@@ -1,6 +1,7 @@
+import path from "path"
 import { describe, expect, test } from "bun:test"
 import { Money } from "@opencode/schema/money"
-import { Effect, Fiber, Layer, Ref, Scope, Stream } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Logger, Ref, Scope, Stream } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
@@ -172,14 +173,20 @@ interface MockCache {
   readonly values: Map<string, KV.Value>
 }
 
-const makeMockKV = (cache: MockCache) =>
+const makeMockKV = (cache: MockCache, overrides: Partial<KV.Interface> = {}) =>
   Layer.mock(KV.Service, {
     get: (key) => Effect.sync(() => cache.values.get(key)),
     set: (key, value) => Effect.sync(() => cache.values.set(key, value)).pipe(Effect.asVoid),
     remove: (key) => Effect.sync(() => cache.values.delete(key)).pipe(Effect.asVoid),
+    ...overrides,
   })
 
-const buildLayer = (state: Ref.Ref<MockState>, cache: MockCache, options: ModelsDev.Options = { fetch: false }) =>
+const buildLayer = (
+  state: Ref.Ref<MockState>,
+  cache: MockCache,
+  options: ModelsDev.Options = { fetch: false },
+  kv = makeMockKV(cache),
+) =>
   // Layer.fresh is required because the ModelsDev implementation is a module-level Layer constant,
   // and Effect.provide uses a process-global MemoMap by default — without fresh,
   // every test would reuse the cachedInvalidateWithTTL state from the first run.
@@ -187,7 +194,7 @@ const buildLayer = (state: Ref.Ref<MockState>, cache: MockCache, options: Models
     AppNodeBuilder.build(LayerNode.group([ModelsDev.node, Bus.node]), [
       ModelsDev.node.replace(ModelsDev.configured(options)),
       LayerNodePlatform.httpClient.replace(Layer.succeed(HttpClient.HttpClient, makeMockClient(state))),
-      KV.node.replace(makeMockKV(cache)),
+      KV.node.replace(kv),
     ]),
   )
 
@@ -201,6 +208,12 @@ const makeFailingWriteKV = (cache: MockCache) =>
   })
 
 const makeCache = (): MockCache => ({ values: new Map() })
+
+const cacheLogger = (warnings: unknown[]) =>
+  Logger.map(Logger.formatStructured, (entry) => {
+    if (Array.isArray(entry.message) && entry.message[0] === "Failed to load models.dev catalog cache")
+      warnings.push(entry.message[1])
+  })
 
 const writeCacheText = (cache: MockCache, text: string, updatedAt = Date.now()) =>
   cache.values.set(cacheKey, { updatedAt, digest: bodyDigest(text), body: text })
@@ -323,6 +336,93 @@ describe("ModelsDev Service", () => {
       expect(final.calls).toEqual([])
     }),
   )
+
+  it.live("get() falls back to the bundled snapshot when the KV read defects", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      const warnings: unknown[] = []
+      const state = yield* Ref.make(initialState)
+      const result = yield* ModelsDev.Service.use((service) => service.get()).pipe(
+        Effect.provide(buildLayer(
+          state, cache, { fetch: false },
+          makeMockKV(cache, { get: () => Effect.die(new Error("KV read failed")) }),
+        )),
+        Effect.provide(Logger.layer([cacheLogger(warnings)])),
+      )
+      expect(result.length).toBeGreaterThan(0)
+      expect(result.some((snapshot) => snapshot.info.id === "anthropic")).toBe(true)
+      expect(warnings).toHaveLength(1)
+      expect((yield* Ref.get(state)).calls).toEqual([])
+    }),
+  )
+
+  it.live("get() falls back to the bundled snapshot when invalid KV cleanup defects", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      cache.values.set(cacheKey, "invalid")
+      const warnings: unknown[] = []
+      const state = yield* Ref.make(initialState)
+      const result = yield* ModelsDev.Service.use((service) => service.get()).pipe(
+        Effect.provide(buildLayer(
+          state, cache, { fetch: false },
+          makeMockKV(cache, { remove: () => Effect.die(new Error("KV remove failed")) }),
+        )),
+        Effect.provide(Logger.layer([cacheLogger(warnings)])),
+      )
+      expect(result.length).toBeGreaterThan(0)
+      expect(result.some((snapshot) => snapshot.info.id === "anthropic")).toBe(true)
+      expect(warnings).toHaveLength(1)
+      expect(cache.values.get(cacheKey)).toBe("invalid")
+      expect((yield* Ref.get(state)).calls).toEqual([])
+    }),
+  )
+
+  for (const scenario of [
+    { name: "pure KV-read interruption", cleanup: false, mixed: false },
+    { name: "mixed KV-read interruption and defect", cleanup: false, mixed: true },
+    { name: "mixed KV-cleanup interruption and defect", cleanup: true, mixed: true },
+  ]) {
+    it.live(`get() preserves ${scenario.name}`, () =>
+      Effect.gen(function* () {
+        const cache = makeCache()
+        if (scenario.cleanup) cache.values.set(cacheKey, "invalid")
+        const warnings: unknown[] = []
+        const state = yield* Ref.make(initialState)
+        const cause = scenario.mixed
+          ? Cause.combine(Cause.interrupt(), Cause.die(new Error("KV mixed defect")))
+          : Cause.interrupt()
+        const failure = () => Effect.failCause(cause)
+        const exit = yield* ModelsDev.Service.use((service) => service.get()).pipe(
+          Effect.provide(buildLayer(
+            state, cache, { fetch: false },
+            makeMockKV(cache, scenario.cleanup ? { remove: failure } : { get: failure }),
+          )),
+          Effect.provide(Logger.layer([cacheLogger(warnings)])),
+          Effect.exit,
+        )
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isSuccess(exit)) return
+        expect(Cause.hasInterrupts(exit.cause)).toBe(true)
+        expect(Cause.hasDies(exit.cause)).toBe(scenario.mixed)
+        expect(warnings).toHaveLength(0)
+        expect((yield* Ref.get(state)).calls).toEqual([])
+      }),
+    )
+  }
+
+  test("get() keeps corrupt bundled snapshot bytes fatal even after a KV-read defect", async () => {
+    const child = Bun.spawn({
+      cmd: [process.execPath, "--no-env-file", "test", path.join(import.meta.dir, "fixture", "models-dev-corrupt-snapshot.case.ts")],
+      cwd: path.join(import.meta.dir, ".."),
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const [stdout, stderr, exit] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect(exit, `${stdout}\n${stderr}`).toBe(0)
+    expect(`${stdout}\n${stderr}`).toContain("2 pass")
+  })
 
   it.live("get() recovers from a corrupted KV entry by fetching a fresh catalog", () =>
     Effect.gen(function* () {

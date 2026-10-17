@@ -331,17 +331,23 @@ export const layer = (options?: Options) =>
       const ttl = Duration.minutes(5)
       const lock = Semaphore.makeUnsafe(1)
 
-      const loadFromCache = Effect.fnUntraced(function* () {
-        const value = yield* kv.get(key)
-        const cached = Schema.decodeUnknownOption(Cache)(value)
-        if (Option.isSome(cached))
-          return {
-            catalog: cached.value.body as Record<string, SourceProvider>,
-            updatedAt: cached.value.updatedAt,
-            digest: cached.value.digest,
-          }
-        if (value !== undefined) yield* kv.remove(key)
-      })
+      const loadFromCache = Effect.fnUntraced(
+        function* () {
+          const value = yield* kv.get(key)
+          const cached = Schema.decodeUnknownOption(Cache)(value)
+          if (Option.isSome(cached))
+            return {
+              catalog: cached.value.body as Record<string, SourceProvider>,
+              updatedAt: cached.value.updatedAt,
+              digest: cached.value.digest,
+            }
+          if (value !== undefined) yield* kv.remove(key)
+        },
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          (cause) => Effect.logWarning("Failed to load models.dev catalog cache", { cause }).pipe(Effect.as(undefined)),
+        ),
+      )
 
       const fetchApi = Effect.fn("ModelsDev.fetchApi")(function* () {
         return yield* HttpClientRequest.get(`${source}/api.json`).pipe(
