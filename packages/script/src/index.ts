@@ -1,6 +1,6 @@
 import semver from "semver"
 import path from "path"
-import { git } from "./git-environment.js"
+import { git } from "./git.js"
 
 const rootPkgPath = path.resolve(import.meta.dir, "../../../package.json")
 const rootPkg = await Bun.file(rootPkgPath).json()

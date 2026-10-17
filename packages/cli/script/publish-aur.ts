@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { Script } from "@opencode/script"
-import { git } from "@opencode/script/git-environment"
+import { git } from "@opencode/script/git"
 import { $ } from "bun"
 import { mkdir, rm } from "node:fs/promises"
 import path from "node:path"

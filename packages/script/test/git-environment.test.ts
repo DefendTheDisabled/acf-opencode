@@ -3,8 +3,10 @@ import { describe, expect, test } from "bun:test"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
+import { pathToFileURL } from "node:url"
 import ts from "typescript"
-import { git, gitEnvironment } from "../src/git-environment"
+import { git } from "../src/git"
+import { gitEnvironment } from "../src/git-environment"
 
 const redirects = [
   "GIT_DIR",
@@ -70,6 +72,33 @@ describe("script Git child environment", () => {
     expect(contaminated).toBe(expected)
   })
 
+  test("pure environment export runs in Node without importing Bun", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "sn-"))
+    try {
+      const node = Bun.which("node")
+      if (!node) throw new Error("The approved Node executable is unavailable")
+      const source = await Bun.file(path.join(import.meta.dir, "../src/git-environment.ts")).text()
+      const compiled = new Bun.Transpiler({ loader: "ts", target: "node" }).transformSync(source)
+      const module = path.join(root, "environment.mjs")
+      await Bun.write(module, compiled)
+      const child = Bun.spawn([
+        node,
+        "--input-type=module",
+        "--eval",
+        `import { gitEnvironment } from ${JSON.stringify(pathToFileURL(module).href)}; console.log(JSON.stringify(gitEnvironment({ GIT_DIR: "foreign", CONTROL: "retained" })))`,
+      ], { stdout: "pipe", stderr: "pipe" })
+      const [exit, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ])
+      expect(exit, stderr).toBe(0)
+      expect(JSON.parse(stdout)).toEqual({ CONTROL: "retained" })
+    } finally {
+      await fs.rm(root, { recursive: true, force: true })
+    }
+  })
+
   test("census guard discriminates raw calls from per-command construction, not unrelated env occurrences", () => {
     expect(unsafe('Bun.spawnSync(["git", "status"], { env: gitEnvironment(process.env) })')).toEqual([])
     expect(unsafe('Bun.spawnSync(["git", "status"]); const unrelated = gitEnvironment(process.env)')).toHaveLength(1)
@@ -81,6 +110,8 @@ describe("script Git child environment", () => {
     expect(unsafe('ChildProcess.make(gitExecutable, args, { env: GitEnvironment.gitEnvironment(process.env), extendEnv: true })')).toHaveLength(1)
     expect(unsafe('exec(["git", "--exec-path"])')).toEqual([])
     expect(unsafe('exec(["git", "status"])')).toHaveLength(1)
+    expect(unsafe('const value = <number>1; Bun.spawnSync(["git", "status"]);', "sample.ts")).toHaveLength(1)
+    expect(unsafe('const value = <number>1; Bun.spawnSync(["git", "status"], { env: gitEnvironment(process.env) });', "sample.ts")).toEqual([])
   })
 
   test("package operational Git launch sites use constructed environments", async () => {
@@ -94,7 +125,7 @@ describe("script Git child environment", () => {
     for (const file of files) {
       const source = await Bun.file(path.join(root, file)).text()
       if (!source.includes("git") && !source.includes("Git")) continue
-      offenders.push(...unsafe(source).map((line) => `${file}:${line}`))
+      offenders.push(...unsafe(source, file).map((line) => `${file}:${line}`))
     }
     expect(offenders).toEqual([])
   })
@@ -102,8 +133,12 @@ describe("script Git child environment", () => {
 
 // Bounded to literal Git tags/Bun/Node launches and the resolved Core executable.
 // Dynamic command arrays and shell command strings still need source review.
-function unsafe(source: string) {
-  const file = ts.createSourceFile("census.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+function unsafe(source: string, filename = "census.ts") {
+  const kind = filename.endsWith(".tsx") ? ts.ScriptKind.TSX
+    : filename.endsWith(".jsx") ? ts.ScriptKind.JSX
+    : /\.[cm]?js$/.test(filename) ? ts.ScriptKind.JS
+    : ts.ScriptKind.TS
+  const file = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, kind)
   const failures: number[] = []
   const constructed = (node: ts.Node | undefined) =>
     node && ts.isCallExpression(node) && /(?:^|\.)gitEnvironment$/.test(node.expression.getText(file))

@@ -1,5 +1,3 @@
-import { $, type ShellExpression } from "bun"
-
 const redirects = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
@@ -16,8 +14,4 @@ export function gitEnvironment(input: Readonly<Record<string, string | undefined
         entry[1] !== undefined && !redirects.has(process.platform === "win32" ? entry[0].toUpperCase() : entry[0]),
     ),
   )
-}
-
-export function git(strings: TemplateStringsArray, ...expressions: ShellExpression[]) {
-  return $(strings, ...expressions).env(gitEnvironment(process.env))
 }

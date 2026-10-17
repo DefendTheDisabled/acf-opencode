@@ -216,13 +216,15 @@ describe("Git redirect contamination", () => {
     const result = (await runProbe(
       { mode: "git", project: fixture.project, clone, output: path.join(root.path, "o") },
       environment,
-    )) as { repository: string; gitDirectory: string; commonDirectory: string; head: string; clone: string; cloneHead: string; worktrees: string[]; remaining: string[] }
+    )) as { repository: string; gitDirectory: string; commonDirectory: string; head: string; clone: string; cloneHead: string; linkedHead: string; worktrees: string[]; remaining: string[] }
     expect(result.repository).toBe(fixture.project)
     expect(result.gitDirectory).toBe(path.join(fixture.project, ".git"))
     expect(result.commonDirectory).toBe(path.join(fixture.project, ".git"))
     expect(result.head).toBe(intended)
     expect(result.cloneHead).toBe(intended)
     expect(result.clone).toBe(await fs.realpath(clone))
+    expect(result.worktrees[0]).toBe(fixture.project)
+    expect(result.linkedHead).toBe(intended)
     expect(result.worktrees).toContain(`${clone}-linked`)
     expect(result.remaining).not.toContain(`${clone}-linked`)
     expect((await Bun.file(path.join(clone, "README.md")).text()).replace(/\r\n/g, "\n")).toBe("intended\n")
@@ -244,7 +246,10 @@ describe("Git redirect contamination", () => {
     expect(await directoryState(path.join(fixture.foreign, ".git"))).toEqual(before)
   })
 
-  test.each(["GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"] as const)("captures and restores without using inherited %s", async (name) => {
+  test.each([
+    ["GIT_INDEX_FILE", "preservation tripwire"],
+    ["GIT_OBJECT_DIRECTORY", "redirect discrimination"],
+  ] as const)("capture/restore with inherited %s (%s)", async (name, _proof) => {
     await using root = await tmpdir("s-")
     const fixture = await repositories(root.path)
     const before = await directoryState(path.join(fixture.foreign, ".git"))
@@ -267,15 +272,19 @@ describe("Git redirect contamination", () => {
     const fixture = await repositories(root.path)
     await Bun.write(path.join(fixture.project, "README.md"), "changed\n")
     await Bun.write(path.join(fixture.project, "untracked.txt"), "new\n")
+    await Bun.write(path.join(fixture.project, "untracked2.txt"), "another\n")
     const before = await directoryState(path.join(fixture.foreign, ".git"))
     const index = await fs.readFile(path.join(fixture.project, ".git", "index"))
     const result = (await runProbe(
       { mode: "vcs", project: fixture.project, output: path.join(root.path, "o") },
       { [name]: name === "GIT_DIR" ? path.join(fixture.foreign, ".git") : fixture.foreign },
     )) as { status: Array<{ file: string; status: string }>; diff: Array<{ file: string; patch: string }> }
-    expect(result.status.map((item) => [item.file, item.status])).toEqual([["README.md", "modified"], ["untracked.txt", "added"]])
-    expect(result.diff.map((item) => item.file)).toEqual(["README.md", "untracked.txt"])
+    expect(result.status.map((item) => [item.file, item.status])).toEqual([
+      ["README.md", "modified"], ["untracked.txt", "added"], ["untracked2.txt", "added"],
+    ])
+    expect(result.diff.map((item) => item.file)).toEqual(["README.md", "untracked.txt", "untracked2.txt"])
     expect(result.diff[1]?.patch).toContain("+new")
+    expect(result.diff[2]?.patch).toContain("+another")
     expect(await fs.readFile(path.join(fixture.project, ".git", "index"))).toEqual(index)
     expect(await directoryState(path.join(fixture.foreign, ".git"))).toEqual(before)
   })

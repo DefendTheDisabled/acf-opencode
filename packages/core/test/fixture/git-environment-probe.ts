@@ -23,7 +23,8 @@ const git = Effect.gen(function* () {
   if (!repository) throw new Error("Intended repository was not discovered")
   const clone = yield* service.repo.clone({ remote: input.project!, directory: AbsolutePath.make(input.clone!) })
   const linked = AbsolutePath.make(`${input.clone}-linked`)
-  yield* service.worktree.create({ repository, directory: linked })
+  const created = yield* service.worktree.create({ repository, directory: linked })
+  const linkedHead = yield* service.history.head(created)
   const worktrees = (yield* service.worktree.list(repository)).map((item) => item.directory)
   yield* service.worktree.remove({ repository, directory: linked, force: false })
   return {
@@ -32,6 +33,7 @@ const git = Effect.gen(function* () {
     commonDirectory: repository.commonDirectory,
     head: yield* service.history.head(repository),
     worktrees,
+    linkedHead,
     remaining: (yield* service.worktree.list(repository)).map((item) => item.directory),
     clone: clone.worktree,
     cloneHead: yield* service.history.head(clone),

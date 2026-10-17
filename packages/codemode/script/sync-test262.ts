@@ -6,7 +6,7 @@
 // Usage: bun run script/sync-test262.ts /path/to/test262
 import path from "node:path"
 import { rm } from "node:fs/promises"
-import { git } from "@opencode/script/git-environment"
+import { git } from "@opencode/script/git"
 
 type Frontmatter = { flags?: Array<string>; features?: Array<string>; includes?: Array<string> }
 

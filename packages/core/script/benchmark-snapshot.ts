@@ -7,7 +7,7 @@
  * Every timed scenario also reports how many git processes it spawned.
  */
 import { $ } from "bun"
-import { git } from "@opencode/script/git-environment"
+import { git } from "@opencode/script/git"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
