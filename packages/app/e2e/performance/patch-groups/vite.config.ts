@@ -1,6 +1,7 @@
 import { defineConfig } from "vite"
 import solid from "vite-plugin-solid"
 import tailwindcss from "@tailwindcss/vite"
+import { gitEnvironment } from "@opencode/script/git-environment"
 import { fileURLToPath } from "node:url"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
@@ -27,7 +28,11 @@ export default defineConfig({
         )
           return
 
-        return execFileSync("git", ["show", `${process.env.PATCH_REVISION}:${file}`], { cwd: root, encoding: "utf8" })
+        return execFileSync("git", ["show", `${process.env.PATCH_REVISION}:${file}`], {
+          cwd: root,
+          encoding: "utf8",
+          env: gitEnvironment(process.env),
+        })
       },
       transform(code, id) {
         if (process.env.PATCH_COUNTERS !== "1") return

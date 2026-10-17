@@ -1,5 +1,6 @@
 import { build } from "vite"
 import solid from "vite-plugin-solid"
+import { gitEnvironment } from "@opencode/script/git-environment"
 import path from "node:path"
 import { realpathSync } from "node:fs"
 import { createHash } from "node:crypto"
@@ -32,7 +33,7 @@ const hash = createHash("sha256")
 for (const file of files.sort()) hash.update(file).update(new Uint8Array(await Bun.file(path.join(outDir, file)).arrayBuffer()))
 
 await Bun.write(path.join(outDir, "build.json"), JSON.stringify({
-  revision: Bun.spawnSync(["git", "rev-parse", "HEAD"]).stdout.toString().trim(),
-  sourceDiff: Bun.spawnSync(["git", "diff", "--", "src/components/session-diff.ts", "src/components/file.tsx", "src/pierre/worker.ts"]).stdout.toString(),
+  revision: Bun.spawnSync(["git", "rev-parse", "HEAD"], { env: gitEnvironment(process.env) }).stdout.toString().trim(),
+  sourceDiff: Bun.spawnSync(["git", "diff", "--", "src/components/session-diff.ts", "src/components/file.tsx", "src/pierre/worker.ts"], { env: gitEnvironment(process.env) }).stdout.toString(),
   bundle: hash.digest("hex"), bun: Bun.version, ui, util,
 }, null, 2))

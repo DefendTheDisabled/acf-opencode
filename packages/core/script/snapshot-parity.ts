@@ -6,6 +6,7 @@
  *   bun run script/snapshot-parity.ts <result.json> [scenario...]
  */
 import { $ } from "bun"
+import { gitEnvironment } from "@opencode/script/git-environment"
 import crypto from "crypto"
 import fs from "fs/promises"
 import os from "os"
@@ -564,7 +565,7 @@ async function run(name: string, scenario: Scenario) {
   const git = (args: string[], cwd = dir) =>
     $`git -c core.fsmonitor=false -c core.splitIndex=false -c init.defaultBranch=main ${args}`
       .cwd(cwd)
-      .env(env)
+      .env(gitEnvironment(env))
       .quiet()
       .text()
   await git(["init", "-q"])
@@ -667,7 +668,7 @@ async function listing(data: string, tree: string) {
     .split("\n")
     .filter(Boolean)
   for (const store of stores) {
-    const result = await $`git --git-dir ${store} ls-tree -r -z ${tree}`.quiet().nothrow()
+    const result = await $`git --git-dir ${store} ls-tree -r -z ${tree}`.env(gitEnvironment(process.env)).quiet().nothrow()
     if (result.exitCode === 0) return result.stdout.toString().split("\0").filter(Boolean)
   }
   return null

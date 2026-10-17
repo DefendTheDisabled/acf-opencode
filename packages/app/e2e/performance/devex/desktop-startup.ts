@@ -1,4 +1,5 @@
 import { Service } from "@opencode/client/service"
+import { gitEnvironment } from "@opencode/script/git-environment"
 import { chromium, expect, type Browser, type Page, type TestInfo } from "@playwright/test"
 import { Schema } from "effect"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
@@ -86,10 +87,10 @@ export async function runDesktopStartup(run: number, testInfo: TestInfo) {
 
 export async function desktopBenchmarkContext(runs: number) {
   const pkg = JSON.parse(await readFile(join(repository, "packages/desktop/package.json"), "utf8"))
-  const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repository })
+  const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repository, env: gitEnvironment(process.env) })
 
   if (revision.status !== 0) throw new Error("Failed to read the benchmark Git revision")
-  const status = spawnSync("git", ["status", "--porcelain"], { cwd: repository })
+  const status = spawnSync("git", ["status", "--porcelain"], { cwd: repository, env: gitEnvironment(process.env) })
 
   if (status.status !== 0) throw new Error("Failed to read the benchmark Git status")
   const bun = spawnSync("bun", ["--version"], { cwd: repository })

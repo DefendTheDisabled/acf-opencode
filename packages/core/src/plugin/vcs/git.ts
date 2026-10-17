@@ -14,6 +14,7 @@ import { Location } from "../../location.js"
 import type { Adapter, BranchOptions, DiffOptions } from "../../vcs.js"
 import { DiffError } from "../../vcs.js"
 import { gitExecutable } from "../../util/git-executable.js"
+import { GitEnvironment } from "../../git-environment.js"
 import {
   chunksByFile,
   emptyPatch,
@@ -44,7 +45,12 @@ export const Plugin = define({
         init: (input) =>
           Effect.gen(function* () {
             const result = yield* processes.run(
-              ChildProcess.make(gitExecutable, ["init"], { cwd: input.worktree, stdin: "ignore" }),
+              ChildProcess.make(gitExecutable, ["init"], {
+                cwd: input.worktree,
+                env: GitEnvironment.gitEnvironment(process.env),
+                extendEnv: false,
+                stdin: "ignore",
+              }),
             )
             if (result.exitCode !== 0) return yield* Effect.fail(new Error("Git initialization failed"))
           }),
@@ -211,8 +217,8 @@ function makeGit(proc: AppProcess.Interface, env?: Record<string, string>) {
       const result = yield* proc.run(
         ChildProcess.make(gitExecutable, [...cfg, ...args], {
           cwd: opts.cwd,
-          env,
-          extendEnv: true,
+          env: GitEnvironment.gitEnvironment(process.env, env),
+          extendEnv: false,
           stdin: "ignore",
         }),
         { maxOutputBytes: opts.maxOutputBytes },

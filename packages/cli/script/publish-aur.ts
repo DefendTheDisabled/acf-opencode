@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { Script } from "@opencode/script"
+import { git } from "@opencode/script/git-environment"
 import { $ } from "bun"
 import { mkdir, rm } from "node:fs/promises"
 import path from "node:path"
@@ -31,8 +32,8 @@ await rm(outdir, { recursive: true, force: true })
 await mkdir(path.dirname(outdir), { recursive: true })
 if (dryRun) await mkdir(outdir)
 if (!dryRun) {
-  await $`git clone ${`ssh://aur@aur.archlinux.org/${name}.git`} ${outdir}`
-  await $`git checkout -B master`.cwd(outdir)
+  await git`git clone ${`ssh://aur@aur.archlinux.org/${name}.git`} ${outdir}`
+  await git`git checkout -B master`.cwd(outdir)
 }
 
 const sources = await Promise.all(
@@ -85,10 +86,10 @@ await Bun.write(path.join(outdir, ".SRCINFO"), await $`makepkg --printsrcinfo`.c
 console.log(`Prepared ${name} ${pkgver} in ${outdir}`)
 if (dryRun) process.exit(0)
 
-await $`git add PKGBUILD .SRCINFO LICENSE opencode2`.cwd(outdir)
-if ((await $`git diff --cached --quiet`.cwd(outdir).nothrow()).exitCode !== 0) {
-  await $`git commit -m ${`chore: update ${name} to ${pkgver}`}`.cwd(outdir)
-  await $`git push origin master`.cwd(outdir)
+await git`git add PKGBUILD .SRCINFO LICENSE opencode2`.cwd(outdir)
+if ((await git`git diff --cached --quiet`.cwd(outdir).nothrow()).exitCode !== 0) {
+  await git`git commit -m ${`chore: update ${name} to ${pkgver}`}`.cwd(outdir)
+  await git`git push origin master`.cwd(outdir)
 }
 await UpdateArtifact.publish({
   channel: Script.channel,

@@ -6,6 +6,7 @@
  *   bun run script/benchmark-snapshot-pack.ts <store>...
  */
 import { $ } from "bun"
+import { git } from "@opencode/script/git-environment"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
@@ -23,7 +24,7 @@ async function objects(store: string) {
   const borrowed = await fs.readFile(alternates, "utf8").catch(() => undefined)
   if (borrowed !== undefined) await fs.rm(alternates)
   const listed =
-    await $`git --git-dir ${store} --work-tree ${store} cat-file --batch-all-objects ${"--batch-check=%(objectname)"}`
+    await git`git --git-dir ${store} --work-tree ${store} cat-file --batch-all-objects ${"--batch-check=%(objectname)"}`
       .quiet()
       .text()
   if (borrowed !== undefined) await fs.writeFile(alternates, borrowed)

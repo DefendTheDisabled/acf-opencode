@@ -1,6 +1,7 @@
 import fs from "fs/promises"
 import path from "path"
 import { tmpdir } from "../test/fixture/tmpdir"
+import { GitEnvironment } from "../src/git-environment"
 
 await using directory = await tmpdir("oc-")
 const home = directory.path
@@ -37,7 +38,7 @@ const environment = {
 const child = Bun.spawn({
   // The 30s default timeout matches cli and tui; npm.test's Git package installs ran past Bun's 5s default on Windows.
   cmd: [process.execPath, "test", "--only-failures", "--timeout=30000", ...process.argv.slice(2)],
-  env: environment,
+  env: GitEnvironment.gitEnvironment(environment),
   stdin: "inherit",
   stdout: "inherit",
   stderr: "inherit",

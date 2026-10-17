@@ -6,6 +6,7 @@
 // Usage: bun run script/sync-test262.ts /path/to/test262
 import path from "node:path"
 import { rm } from "node:fs/promises"
+import { git } from "@opencode/script/git-environment"
 
 type Frontmatter = { flags?: Array<string>; features?: Array<string>; includes?: Array<string> }
 
@@ -24,7 +25,7 @@ if (checkout === undefined) {
   console.error("usage: bun run script/sync-test262.ts /path/to/test262")
   process.exit(1)
 }
-const head = (await Bun.$`git -C ${checkout} rev-parse HEAD`.text()).trim()
+const head = (await git`git -C ${checkout} rev-parse HEAD`.text()).trim()
 if (head !== manifest.revision) {
   console.error(`checkout is at ${head}; manifest pins ${manifest.revision}`)
   process.exit(1)

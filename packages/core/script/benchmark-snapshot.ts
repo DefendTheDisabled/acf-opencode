@@ -7,6 +7,7 @@
  * Every timed scenario also reports how many git processes it spawned.
  */
 import { $ } from "bun"
+import { git } from "@opencode/script/git-environment"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
@@ -68,9 +69,9 @@ async function cloneOpencode() {
   const dir = path.join(root, "fixtures", "opencode")
   if (await Bun.file(path.join(dir, ".bench-ready")).exists()) return dir
   await fs.rm(dir, { recursive: true, force: true })
-  const source = (await $`git rev-parse --show-toplevel`.cwd(import.meta.dir).text()).trim()
+  const source = (await git`git rev-parse --show-toplevel`.cwd(import.meta.dir).text()).trim()
   console.error(`cloning ${source} into fixture opencode`)
-  await $`git clone --quiet --local --no-hardlinks ${source} ${dir}`.quiet()
+  await git`git clone --quiet --local --no-hardlinks ${source} ${dir}`.quiet()
   // A realistic ignored dependency tree without paying for a full install.
   await writeMany(
     Array.from({ length: 30_000 }, (_, index) => [
@@ -84,15 +85,15 @@ async function cloneOpencode() {
 }
 
 async function gitInit(dir: string) {
-  await $`git init -q`.cwd(dir).quiet()
+  await git`git init -q`.cwd(dir).quiet()
   await Bun.write(path.join(dir, ".git", "info", "exclude"), ".bench-ready\n")
-  await $`git -c core.fsmonitor=false add -A`.cwd(dir).quiet()
-  await $`git -c user.email=bench@opencode.test -c user.name=Bench commit -q --no-gpg-sign -m initial`.cwd(dir).quiet()
+  await git`git -c core.fsmonitor=false add -A`.cwd(dir).quiet()
+  await git`git -c user.email=bench@opencode.test -c user.name=Bench commit -q --no-gpg-sign -m initial`.cwd(dir).quiet()
 }
 
 async function reset(dir: string) {
-  await $`git -c core.fsmonitor=false reset -q --hard`.cwd(dir).quiet()
-  await $`git -c core.fsmonitor=false clean -qfd`.cwd(dir).quiet()
+  await git`git -c core.fsmonitor=false reset -q --hard`.cwd(dir).quiet()
+  await git`git -c core.fsmonitor=false clean -qfd`.cwd(dir).quiet()
 }
 
 // ---------- harness ----------
@@ -148,7 +149,7 @@ const edit = (dir: string, files: string[], tag: string) =>
   Effect.promise(() => Promise.all(files.map((file) => Bun.write(path.join(dir, file), `// ${tag}\n${file}\n`))))
 
 function trackedSample(dir: string, count: number) {
-  return $`git ls-files -z`
+  return git`git ls-files -z`
     .cwd(dir)
     .text()
     .then((text) => {

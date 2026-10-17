@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { $ } from "bun"
+import { git } from "@opencode/script/git-environment"
 import { cp, mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -18,10 +18,10 @@ const directory = await mkdtemp(path.join(tmpdir(), "opencode-figma-sync-"))
 const checkout = path.join(directory, "upstream")
 
 try {
-  await $`git clone --quiet --depth 1 --no-checkout ${source.repository} ${checkout}`
-  await $`git -C ${checkout} fetch --quiet --depth 1 origin ${ref}`
-  await $`git -C ${checkout} checkout --quiet --detach FETCH_HEAD`
-  const revision = (await $`git -C ${checkout} rev-parse HEAD`.text()).trim()
+  await git`git clone --quiet --depth 1 --no-checkout ${source.repository} ${checkout}`
+  await git`git -C ${checkout} fetch --quiet --depth 1 origin ${ref}`
+  await git`git -C ${checkout} checkout --quiet --detach FETCH_HEAD`
+  const revision = (await git`git -C ${checkout} rev-parse HEAD`.text()).trim()
   const skills = (
     await Promise.all(
       (await readdir(path.join(checkout, "skills"), { withFileTypes: true })).map(async (entry) => {

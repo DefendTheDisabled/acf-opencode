@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { Script } from "@opencode/script"
-import { $ } from "bun"
+import { git } from "@opencode/script/git-environment"
 import { mkdir, rm } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -47,8 +47,8 @@ if (dryRun) await mkdir(outdir, { recursive: true })
 if (!dryRun) {
   const token = process.env.GITHUB_TOKEN
   if (!token) throw new Error("GITHUB_TOKEN is required to update the Homebrew tap")
-  await $`git clone ${`https://x-access-token:${token}@github.com/anomalyco/homebrew-tap.git`} ${outdir}`
-  await $`git checkout -B master`.cwd(outdir)
+  await git`git clone ${`https://x-access-token:${token}@github.com/anomalyco/homebrew-tap.git`} ${outdir}`
+  await git`git checkout -B master`.cwd(outdir)
 }
 
 const target = (name: string) => {
@@ -106,10 +106,10 @@ await Bun.write(
 console.log(`Prepared ${name} ${Script.version} in ${outdir}`)
 if (dryRun) process.exit(0)
 
-await $`git add ${name + ".rb"}`.cwd(outdir)
-if ((await $`git diff --cached --quiet`.cwd(outdir).nothrow()).exitCode !== 0) {
-  await $`git commit -m ${`chore: update ${name} to ${Script.version}`}`.cwd(outdir)
-  await $`git push origin master`.cwd(outdir)
+await git`git add ${name + ".rb"}`.cwd(outdir)
+if ((await git`git diff --cached --quiet`.cwd(outdir).nothrow()).exitCode !== 0) {
+  await git`git commit -m ${`chore: update ${name} to ${Script.version}`}`.cwd(outdir)
+  await git`git push origin master`.cwd(outdir)
 }
 await UpdateArtifact.publish({
   channel: Script.channel,
