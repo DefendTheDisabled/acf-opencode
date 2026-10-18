@@ -1,8 +1,12 @@
 import { describe, expect } from "bun:test"
-import { LLM, LanguageModel, Message } from "@opencode/ai"
+import { CacheHint, LLM, LanguageModel, Message } from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols"
+import { AnthropicMessagesBody } from "@opencode/ai/protocols/anthropic-messages"
 import { compileRequest } from "@opencode/ai/route/client"
-import { ConfigProvider, Effect, Layer } from "effect"
+import { Agent } from "@opencode/schema/agent"
+import { Money } from "@opencode/schema/money"
+import { Session } from "@opencode/schema/session"
+import { ConfigProvider, DateTime, Effect, Layer, Schema } from "effect"
 import { Headers } from "effect/http"
 import { AISDKNative } from "@opencode/core/aisdk-native"
 import { Credential } from "@opencode/core/credential"
@@ -12,8 +16,27 @@ import { Provider } from "@opencode/core/provider"
 import { Variant } from "@opencode/core/variant"
 import { ModelResolver } from "@opencode/core/model-resolver"
 import { AISDK } from "@opencode/core/aisdk"
+import { Location } from "@opencode/core/location"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Project } from "@opencode/core/project"
+import { AbsolutePath } from "@opencode/core/schema"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { SessionModelTransport } from "@opencode/core/session/model-transport"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Npm } from "@opencode/util/npm"
-import { it } from "./lib/effect"
+import { it, testEffect } from "./lib/effect"
+import { PluginTestLayer } from "./plugin/fixture"
+
+const context = testEffect(PluginTestLayer)
+
+const controls = (body: AnthropicMessagesBody) =>
+  [
+    ...(body.tools ?? []).map((tool) => tool.cache_control),
+    ...(body.system ?? []).map((part) => part.cache_control),
+    ...body.messages.flatMap((message) =>
+      message.content.map((part) => ("cache_control" in part ? part.cache_control : undefined)),
+    ),
+  ].filter((control) => control !== undefined)
 
 interface ModelOptions {
   readonly providerID?: Provider.ID
@@ -82,6 +105,94 @@ function withConfigEnv<A, E, R>(env: Record<string, string>, effect: () => Effec
 }
 
 describe("ModelResolver", () => {
+  it.effect("carries configured Anthropic cache TTL from native settings to generated markers", () =>
+    Effect.gen(function* () {
+      for (const ttl of ["1h", "5m"] as const) {
+        const selected = yield* ModelResolver.fromCatalogModel(
+          model(Provider.aisdk("@ai-sdk/anthropic"), {
+            providerID: Provider.ID.make("anthropic"),
+            modelID: "claude-sonnet-4-5",
+            settings: { cacheControl: { type: "ephemeral", ttl } },
+          }),
+          Credential.Key.make({ type: "key", key: "fixture" }),
+        )
+        const prepared = yield* compileRequest(
+          LLM.request({
+            model: selected,
+            system: [
+              { type: "text", text: "agent", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+              { type: "text", text: "baseline" },
+            ],
+            tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
+            prompt: "hello",
+          }),
+        )
+        const control = { type: "ephemeral", ...(ttl === "1h" ? { ttl } : {}) } as const
+        const body = yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(prepared.body)
+        expect(controls(body)).toEqual(Array.from({ length: 4 }, () => control))
+        expect(body.cache_control).toBeUndefined()
+      }
+    }),
+  )
+
+  context.effect("lets a session.context request-level cacheControl override the native route default", () =>
+    Effect.gen(function* () {
+      const info = model(Provider.aisdk("@ai-sdk/anthropic"), {
+        providerID: Provider.ID.make("anthropic"),
+        modelID: "claude-sonnet-4-5",
+        settings: { cacheControl: { type: "ephemeral", ttl: "1h" } },
+      })
+      const selected = yield* ModelResolver.fromCatalogModel(
+        info,
+        Credential.Key.make({ type: "key", key: "fixture" }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const input = {
+        session: Session.Info.make({
+          id: Session.ID.make("ses_cache_ttl_hook"),
+          projectID: Project.ID.global,
+          cost: Money.USD.zero,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
+          location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
+        }),
+        agent: Agent.ID.make("build"),
+        model: SessionRunnerModel.resolved(selected, info),
+        system: [
+          { type: "text" as const, text: "manual", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+          { type: "text" as const, text: "baseline" },
+        ],
+        messages: [Message.user("hello")],
+      }
+      const baseline = yield* requests.primary(input)
+      const before = yield* compileRequest(baseline.request)
+      expect(controls(yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(before.body))).toEqual(
+        Array.from({ length: 3 }, () => ({ type: "ephemeral", ttl: "1h" })),
+      )
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          event.options.cacheControl = { type: "ephemeral", ttl: "5m" }
+        }),
+      )
+      const overridden = yield* requests.primary(input)
+      expect(overridden.request.providerOptions?.cacheControl).toEqual({ type: "ephemeral", ttl: "5m" })
+      const prepared = yield* compileRequest(overridden.request)
+      const body = yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(prepared.body)
+      expect(controls(body)).toEqual(Array.from({ length: 3 }, () => ({ type: "ephemeral" })))
+      expect(body.cache_control).toEqual({ type: "ephemeral", ttl: "5m" })
+    }).pipe(
+      Effect.provideService(
+        SessionModelTransport.Service,
+        SessionModelTransport.Service.of({
+          bind: () => ({ execute: () => Effect.die("unused WebSocket execution") }),
+          close: () => Effect.void,
+          closeAll: Effect.void,
+        }),
+      ),
+    ),
+  )
+
   it.effect("constructs native Azure requests with deployment IDs and projected resource URLs", () =>
     Effect.gen(function* () {
       const responses = yield* ModelResolver.fromCatalogModel(

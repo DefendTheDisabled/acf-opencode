@@ -1,8 +1,9 @@
 import { describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import { HttpClientRequest } from "effect/http"
 import {
   CacheHint,
+  LanguageModel,
   LLM,
   AIError,
   LLMRequest,
@@ -15,7 +16,7 @@ import {
 import { Auth, Endpoint, LLMClient, Route } from "../../src/route.js"
 import { compileRequest } from "../../src/route/client.js"
 import * as AnthropicMessages from "../../src/protocols/anthropic-messages.js"
-import { GoogleVertexMessages } from "../../src/providers.js"
+import { GoogleVertexMessages, VercelAIGateway } from "../../src/providers.js"
 import { continuationRequest, nativeAnthropicMessagesContinuation } from "../continuation-scenarios.js"
 import { it } from "../lib/effect.js"
 import { dynamicResponse, fixedResponse } from "../lib/http.js"
@@ -67,6 +68,39 @@ const expectToolResult = (body: AnthropicMessages.AnthropicMessagesBody): Anthro
   expect(result).toBeDefined()
   return result!
 }
+
+const wire = (
+  input: LLMRequest,
+  inspect: (body: AnthropicMessages.AnthropicMessagesBody, headers: Readonly<Record<string, string>>) => void,
+) =>
+  LLMClient.generate(input).pipe(
+    Effect.provide(
+      dynamicResponse((sent) =>
+        Effect.gen(function* () {
+          const body = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(AnthropicMessages.AnthropicMessagesBody))(
+            sent.text,
+          )
+          inspect(body, sent.request.headers)
+          return sent.respond(
+            sseEvents(
+              { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } },
+              { type: "message_stop" },
+            ),
+            { headers: { "content-type": "text/event-stream" } },
+          )
+        }),
+      ),
+    ),
+  )
+
+const markers = (body: AnthropicMessages.AnthropicMessagesBody) =>
+  [
+    ...(body.tools ?? []).map((tool) => tool.cache_control),
+    ...(body.system ?? []).map((part) => part.cache_control),
+    ...body.messages.flatMap((message) =>
+      message.content.map((part) => ("cache_control" in part ? part.cache_control : undefined)),
+    ),
+  ].filter((control) => control !== undefined)
 
 describe("Anthropic Messages route", () => {
   it.effect("prepares Anthropic Messages target", () =>
@@ -231,6 +265,7 @@ describe("Anthropic Messages route", () => {
         container: { id: "container_1" },
         inference_geo: "us",
         cache_control: { type: "ephemeral", ttl: "1h" },
+        system: [{ type: "text", text: "You are concise.", cache_control: { type: "ephemeral", ttl: "1h" } }],
         output_config: { format: { type: "json_schema", schema: { type: "object" } } },
       })
       expect(camel.body).toMatchObject({
@@ -238,6 +273,7 @@ describe("Anthropic Messages route", () => {
         container: "container_2",
         inference_geo: "eu",
         cache_control: { type: "ephemeral" },
+        system: [{ type: "text", text: "You are concise.", cache_control: { type: "ephemeral" } }],
         output_config: { effort: "low" },
       })
     }),
@@ -2309,6 +2345,253 @@ describe("Anthropic Messages route", () => {
       expect(prepared.body).toMatchObject({
         system: [{ type: "text", text: "system", cache_control: { type: "ephemeral", ttl: "1h" } }],
       })
+    }),
+  )
+
+  it.effect("serializes configured 1h TTL on every route-selected cache marker", () =>
+    Effect.gen(function* () {
+      for (const providerOptions of [
+        { cacheControl: { type: "ephemeral", ttl: "1h" } },
+        { cache_control: { type: "ephemeral", ttl: "1h" } },
+      ]) {
+        yield* wire(
+          LLM.request({
+            model,
+            http: { headers: { "anthropic-beta": "custom-beta,extended-cache-ttl-2025-04-11" } },
+            providerOptions,
+            tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
+            system: [
+              { type: "text", text: "agent" },
+              { type: "text", text: "baseline" },
+            ],
+            messages: [Message.user("hello")],
+          }),
+          (body, headers) => {
+            expect(markers(body)).toEqual(Array.from({ length: 4 }, () => ({ type: "ephemeral", ttl: "1h" })))
+            expect(body.tools?.[0]?.cache_control?.ttl).toBe("1h")
+            expect(body.system?.map((part) => part.cache_control?.ttl)).toEqual(["1h", "1h"])
+            expect(body.messages.at(-1)?.content.at(-1)).toMatchObject({ cache_control: { ttl: "1h" } })
+            expect(body.cache_control).toBeUndefined()
+            expect(headers["anthropic-beta"]?.split(",")).toEqual([
+              "custom-beta",
+              "extended-cache-ttl-2025-04-11",
+              "interleaved-thinking-2025-05-14",
+            ])
+          },
+        )
+      }
+    }),
+  )
+
+  it.effect("keeps generated 5m markers and omits the extended beta for unset or 5m configuration", () =>
+    Effect.gen(function* () {
+      for (const cacheControl of [undefined, { type: "ephemeral" }, { type: "ephemeral", ttl: "5m" }]) {
+        yield* wire(
+          LLM.request({
+            model,
+            providerOptions: cacheControl ? { cacheControl } : undefined,
+            tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
+            system: [
+              { type: "text", text: "agent" },
+              { type: "text", text: "baseline" },
+            ],
+            messages: [Message.user("hello")],
+          }),
+          (body, headers) => {
+            expect(markers(body)).toEqual(Array.from({ length: 4 }, () => ({ type: "ephemeral" })))
+            expect(body.cache_control).toBeUndefined()
+            expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
+          },
+        )
+      }
+    }),
+  )
+
+  it.effect("keeps manual TTLs without configuration and lets explicit 5m override a 1h hint", () =>
+    Effect.gen(function* () {
+      for (const cacheControl of [undefined, { type: "ephemeral" }, { type: "ephemeral", ttl: "5m" }]) {
+        yield* wire(
+          LLM.request({
+            model,
+            cache: "none",
+            providerOptions: cacheControl ? { cacheControl } : undefined,
+            system: { type: "text", text: "manual", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+            prompt: "hello",
+          }),
+          (body, headers) => {
+            expect(markers(body)).toEqual([
+              cacheControl ? { type: "ephemeral" } : { type: "ephemeral", ttl: "1h" },
+            ])
+            expect(body.cache_control).toEqual(cacheControl)
+            expect(headers["anthropic-beta"]?.includes("extended-cache-ttl-2025-04-11")).toBe(!cacheControl)
+          },
+        )
+      }
+    }),
+  )
+
+  it.effect("keeps top-level automatic caching when no explicit marker survives lowering", () =>
+    Effect.gen(function* () {
+      for (const system of [[], [{ type: "text" as const, text: "", cache: new CacheHint({ type: "ephemeral" }) }]]) {
+        yield* wire(
+          LLM.request({
+            model,
+            cache: "none",
+            providerOptions: { cacheControl: { type: "ephemeral", ttl: "1h" } },
+            system,
+            prompt: "hello",
+          }),
+          (body, headers) => {
+            expect(markers(body)).toHaveLength(0)
+            expect(body.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
+            expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+          },
+        )
+      }
+    }),
+  )
+
+  it.effect("preserves the Alibaba policy when a configured TTL reaches its selected markers", () =>
+    wire(
+      LLM.request({
+        model: LanguageModel.update(model, { compatibility: { cacheFormat: "alibaba" } }),
+        providerOptions: { cacheControl: { type: "ephemeral", ttl: "1h" } },
+        tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
+        system: [
+          { type: "text", text: "agent" },
+          { type: "text", text: "baseline" },
+        ],
+        messages: [Message.user("hello")],
+      }),
+      (body, headers) => {
+        expect(body.tools?.[0]?.cache_control).toBeUndefined()
+        expect(markers(body)).toEqual(Array.from({ length: 3 }, () => ({ type: "ephemeral", ttl: "1h" })))
+        expect(body.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
+        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+      },
+    ),
+  )
+
+  it.effect("preserves gateway Qwen and NONE selections without a configured Anthropic control", () =>
+    Effect.gen(function* () {
+      const gateway = VercelAIGateway.configure({ apiKey: "test", baseURL: "https://gateway.example.test/v1" })
+      for (const id of ["qwen/qwen3-coder", "google/gemini-3"]) {
+        yield* wire(
+          LLM.request({
+            model: gateway.messages(id),
+            tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
+            system: [
+              { type: "text", text: "agent" },
+              { type: "text", text: "baseline" },
+            ],
+            messages: [Message.user("hello")],
+          }),
+          (body, headers) => {
+            expect(body.tools?.[0]?.cache_control).toBeUndefined()
+            expect(markers(body)).toEqual(
+              id.startsWith("qwen/") ? Array.from({ length: 3 }, () => ({ type: "ephemeral" })) : [],
+            )
+            expect(body.cache_control).toBeUndefined()
+            expect(headers["anthropic-beta"] ?? "").not.toContain("extended-cache-ttl-2025-04-11")
+          },
+        )
+      }
+    }),
+  )
+
+  it.effect("suppresses top-level automatic caching when four manual breakpoints exhaust the budget", () =>
+    wire(
+      LLM.request({
+        model,
+        cache: "none",
+        providerOptions: { cacheControl: { type: "ephemeral", ttl: "1h" } },
+        system: ["a", "b", "c", "d"].map((text) => ({
+          type: "text" as const,
+          text,
+          cache: new CacheHint({ type: "ephemeral" }),
+        })),
+        prompt: "hello",
+      }),
+      (body, headers) => {
+        expect(markers(body)).toEqual(Array.from({ length: 4 }, () => ({ type: "ephemeral", ttl: "1h" })))
+        expect(body.cache_control).toBeUndefined()
+        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+      },
+    ),
+  )
+
+  it.effect("adds the extended beta for a tools-only manual 1h breakpoint", () =>
+    wire(
+      LLM.request({
+        model,
+        cache: "none",
+        tools: [
+          {
+            name: "lookup",
+            description: "lookup",
+            inputSchema: { type: "object", properties: {} },
+            cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }),
+          },
+        ],
+        prompt: "hello",
+      }),
+      (body, headers) => {
+        expect(markers(body)).toEqual([{ type: "ephemeral", ttl: "1h" }])
+        expect(body.tools?.[0]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
+        expect(body.cache_control).toBeUndefined()
+        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+      },
+    ),
+  )
+
+  it.effect("adds the extended beta for a messages-only manual 1h tool-result breakpoint", () =>
+    wire(
+      LLM.request({
+        model,
+        cache: "none",
+        tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
+        messages: [
+          Message.user("hello"),
+          Message.assistant([ToolCallPart.make({ id: "call_1", name: "lookup", input: {} })]),
+          Message.tool({
+            id: "call_1",
+            name: "lookup",
+            result: { value: "fixture" },
+            cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }),
+          }),
+        ],
+      }),
+      (body, headers) => {
+        expect(markers(body)).toEqual([{ type: "ephemeral", ttl: "1h" }])
+        expect(expectToolResult(body).cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
+        expect(body.tools?.[0]?.cache_control).toBeUndefined()
+        expect(body.cache_control).toBeUndefined()
+        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+      },
+    ),
+  )
+
+  it.effect("keeps snake-case precedence when both configured TTL aliases are present", () =>
+    Effect.gen(function* () {
+      for (const ttl of ["1h", "5m"] as const) {
+        yield* wire(
+          LLM.request({
+            model,
+            cache: "none",
+            providerOptions: {
+              cacheControl: { type: "ephemeral", ttl: ttl === "1h" ? "5m" : "1h" },
+              cache_control: { type: "ephemeral", ttl },
+            },
+            system: { type: "text", text: "manual", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+            prompt: "hello",
+          }),
+          (body, headers) => {
+            expect(markers(body)).toEqual([ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" }])
+            expect(body.cache_control).toEqual({ type: "ephemeral", ttl })
+            expect(headers["anthropic-beta"]?.includes("extended-cache-ttl-2025-04-11")).toBe(ttl === "1h")
+          },
+        )
+      }
     }),
   )
 

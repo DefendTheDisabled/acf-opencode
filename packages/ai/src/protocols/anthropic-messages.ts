@@ -521,14 +521,18 @@ const ANTHROPIC_BREAKPOINT_CAP = 4
 const EPHEMERAL_5M = { type: "ephemeral" as const }
 const EPHEMERAL_1H = { type: "ephemeral" as const, ttl: "1h" as const }
 
-const cacheControl = (breakpoints: Cache.Breakpoints, cache: CacheHint | undefined) => {
+interface AnthropicBreakpoints extends Cache.Breakpoints {
+  readonly ttl: "5m" | "1h" | undefined
+}
+
+const cacheControl = (breakpoints: AnthropicBreakpoints, cache: CacheHint | undefined) => {
   if (cache?.type !== "ephemeral" && cache?.type !== "persistent") return undefined
   if (breakpoints.remaining <= 0) {
     breakpoints.dropped += 1
     return undefined
   }
   breakpoints.remaining -= 1
-  return Cache.ttlBucket(cache.ttlSeconds) === "1h" ? EPHEMERAL_1H : EPHEMERAL_5M
+  return (breakpoints.ttl ?? Cache.ttlBucket(cache.ttlSeconds)) === "1h" ? EPHEMERAL_1H : EPHEMERAL_5M
 }
 
 const providerMetadata = (key: string, metadata: Record<string, unknown>): ProviderMetadata => ({ [key]: metadata })
@@ -545,7 +549,7 @@ const redactedDataFromMetadata = (metadata: ProviderMetadata | undefined, key: s
   return typeof provider.redactedData === "string" ? provider.redactedData : undefined
 }
 
-const lowerTool = (breakpoints: Cache.Breakpoints, tool: ToolDefinition): AnthropicTool => ({
+const lowerTool = (breakpoints: AnthropicBreakpoints, tool: ToolDefinition): AnthropicTool => ({
   name: tool.name,
   description: tool.description,
   input_schema: tool.inputSchema,
@@ -672,7 +676,7 @@ const citationsFromMetadata = (metadata: MediaPart["metadata"]): AnthropicDocume
 
 const isHttpUrl = (value: string) => /^https?:\/\//i.test(value.trim())
 
-const lowerMedia = Effect.fnUntraced(function* (part: MediaPart, breakpoints?: Cache.Breakpoints) {
+const lowerMedia = Effect.fnUntraced(function* (part: MediaPart, breakpoints?: AnthropicBreakpoints) {
   const mime = part.media.mediaType.toLowerCase()
   const cacheControlValue = breakpoints ? cacheControl(breakpoints, part.cache) : undefined
   const fileId = fileIdFromMetadata(part.metadata)
@@ -842,7 +846,7 @@ const splitsLocalToolResults = (messages: LLMRequest["messages"], index: number)
 
 const lowerNativeSystemUpdate = Effect.fnUntraced(function* (
   message: LLMRequest["messages"][number],
-  breakpoints: Cache.Breakpoints,
+  breakpoints: AnthropicBreakpoints,
 ) {
   const content = yield* ProviderShared.systemUpdateText("Anthropic Messages", message)
   return {
@@ -857,7 +861,7 @@ const lowerNativeSystemUpdate = Effect.fnUntraced(function* (
 
 const lowerWrappedSystemUpdate = Effect.fnUntraced(function* (
   message: LLMRequest["messages"][number],
-  breakpoints: Cache.Breakpoints,
+  breakpoints: AnthropicBreakpoints,
 ) {
   const part = yield* ProviderShared.wrappedSystemUpdate("Anthropic Messages", message)
   return { type: "text" as const, text: part.text, cache_control: cacheControl(breakpoints, part.cache) }
@@ -869,7 +873,7 @@ const appendToUserTurn = (messages: AnthropicMessage[], block: AnthropicUserBloc
   else messages.push({ role: "user", content: [block] })
 }
 
-const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoints: Cache.Breakpoints) {
+const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoints: AnthropicBreakpoints) {
   const messages: AnthropicMessage[] = []
   const providerMetadataKey = request.model.route.providerMetadataKey ?? String(request.model.provider)
   // Text updates stay where they are unless a user turn follows them; then they move after the latest
@@ -1043,10 +1047,14 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
   const format = outputConfig?.format ?? undefined
   const updates = resolveEffortUpdates(request, options.effort ?? outputConfig?.effort ?? undefined)
   const generation = request.generation
+  const control = options.cache_control ?? options.cacheControl
   // Allocate the 4-breakpoint budget in invalidation order: tools → system →
   // messages. Tools live highest in the cache hierarchy, so when callers
   // over-mark we keep their tool hints and shed the message-tail ones first.
-  const breakpoints = Cache.newBreakpoints(ANTHROPIC_BREAKPOINT_CAP)
+  const breakpoints: AnthropicBreakpoints = {
+    ...Cache.newBreakpoints(ANTHROPIC_BREAKPOINT_CAP),
+    ttl: control ? (control.ttl ?? "5m") : undefined,
+  }
   const flattened = ProviderShared.flattenToolRequest(updates.request)
   const tools = flattened.tools.length === 0 ? undefined : flattened.tools.map((tool) => lowerTool(breakpoints, tool))
   // Anthropic rejects tool_choice when tools are absent; "none" is only meaningful with tools present.
@@ -1083,8 +1091,8 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
     stop_sequences: generation?.stop,
     thinking: applyThinkingBindingDefault(request.model, fitThinking(options.thinking, maxTokens)),
     output_config,
-    // top-level passthrough per SDK MessageCreateParamsBase:4638,4643,4649,4654,4670
-    cache_control: options.cache_control ?? options.cacheControl,
+    // Automatic caching needs a free slot; configured TTLs already keep the explicit markers compatible.
+    cache_control: breakpoints.remaining > 0 ? control : undefined,
     container: options.container,
     inference_geo: options.inference_geo ?? options.inferenceGeo ?? undefined,
     metadata: options.metadata,
@@ -1615,7 +1623,10 @@ export const protocol = Protocol.make({
 })
 
 export const transport = <
-  Body extends Pick<AnthropicMessagesBody, "messages" | "context_management" | "thinking">,
+  Body extends Pick<
+    AnthropicMessagesBody,
+    "cache_control" | "messages" | "system" | "tools" | "context_management" | "thinking"
+  >,
 >() => {
   const http = HttpTransport.httpJson<Body, string>({ framing })
   return {
@@ -1642,11 +1653,24 @@ export const transport = <
   }
 }
 
-function requiredBetaHeaders(body: Pick<AnthropicMessagesBody, "messages" | "context_management" | "thinking">) {
+function requiredBetaHeaders(
+  body: Pick<
+    AnthropicMessagesBody,
+    "cache_control" | "messages" | "system" | "tools" | "context_management" | "thinking"
+  >,
+) {
   // Always request interleaved thinking. The API accepts the header on any
   // model and ignores it where unsupported, while manual-thinking models need
   // it for thinking between tool calls.
   const betas: string[] = ["interleaved-thinking-2025-05-14"]
+  const extendedCache =
+    body.cache_control?.ttl === "1h" ||
+    body.tools?.some((tool) => tool.cache_control?.ttl === "1h") ||
+    body.system?.some((part) => part.cache_control?.ttl === "1h") ||
+    body.messages.some((message) =>
+      message.content.some((part) => "cache_control" in part && part.cache_control?.ttl === "1h"),
+    )
+  if (extendedCache) betas.push("extended-cache-ttl-2025-04-11")
   const requestsCompaction = (body.context_management?.edits.length ?? 0) > 0
   const replaysCompaction = body.messages.some((message) =>
     message.content.some((block) => block.type === "compaction"),
