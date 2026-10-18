@@ -456,6 +456,60 @@ describe("ModelsDev Service", () => {
     )
   }
 
+  it.live("refresh retries fallback invalidation until a cache-backed get consumes it", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      writeCache(cache, fixture2)
+      const seeded = structuredClone(cache.values.get(cacheKey))
+      const state = yield* Ref.make(initialState)
+      const failed = yield* Ref.make(true)
+      const warnings: unknown[] = []
+      const writes: KV.Value[] = []
+      const published: string[] = []
+      const kv = makeMockKV(cache, {
+        get: (key) =>
+          Ref.get(failed).pipe(
+            Effect.flatMap((value) =>
+              value ? Effect.die(new Error("Startup KV read failed")) : Effect.sync(() => cache.values.get(key)),
+            ),
+          ),
+        set: (key, value) =>
+          Effect.sync(() => {
+            writes.push(value)
+            cache.values.set(key, value)
+          }),
+      })
+      yield* Effect.gen(function* () {
+        const service = yield* ModelsDev.Service
+        expect((yield* service.get()).some((snapshot) => snapshot.info.id === "anthropic")).toBe(true)
+        yield* Ref.set(failed, false)
+        yield* service.refresh(false)
+        yield* service.refresh(false)
+        expect(published).toEqual([ModelsDev.Event.Refreshed.type, ModelsDev.Event.Refreshed.type])
+        const recovered = yield* service.get()
+        expect(recovered).toEqual(fixture2Snapshot)
+        yield* service.refresh(false)
+        expect(yield* service.get()).toBe(recovered)
+      }).pipe(
+        Effect.provide(
+          buildLayer(
+            state,
+            cache,
+            { fetch: false },
+            kv,
+            makeBus((type) => Effect.sync(() => published.push(type))),
+          ),
+        ),
+        Effect.provide(Logger.layer([cacheLogger(warnings)])),
+      )
+      expect(warnings).toHaveLength(1)
+      expect(writes).toEqual([])
+      expect(published).toEqual([ModelsDev.Event.Refreshed.type, ModelsDev.Event.Refreshed.type])
+      expect((yield* Ref.get(state)).calls).toEqual([])
+      expect(cache.values.get(cacheKey)).toEqual(seeded)
+    }),
+  )
+
   it.live("get() fetches when both guarded cache reads fail and the bundled snapshot is disabled", () =>
     Effect.gen(function* () {
       const cache = makeCache()

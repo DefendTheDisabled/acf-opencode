@@ -398,7 +398,10 @@ export const layer = (options?: Options) =>
           ),
         )
         const cached = options?.file ? undefined : yield* cache
-        if (cached) return normalize(cached.catalog)
+        if (cached) {
+          yield* Ref.set(fallback, false)
+          return normalize(cached.catalog)
+        }
         const bundled = yield* loadSnapshot
         if (bundled) return bundled
         if (!fetch) return []
@@ -434,11 +437,10 @@ export const layer = (options?: Options) =>
               // A successful cache miss is Some(undefined); only a cache-loading failure skips this cycle.
               if (Option.isNone(cached)) return
               const stored = cached.value
-              // A recovered cache must replace a memoized boot fallback even when it needs no fetch or rewrite.
+              // Keep recovery pending until population consumes it; invalidation can overlap an in-flight fallback.
               if (stored && (yield* Ref.get(fallback))) {
                 yield* invalidate
                 yield* bus.publish(ModelsDev.Event.Refreshed, {}, { global: true })
-                yield* Ref.set(fallback, false)
               }
               if (!force && stored && Date.now() - stored.updatedAt < Duration.toMillis(ttl)) return
               const text = yield* fetchApi()
@@ -451,7 +453,6 @@ export const layer = (options?: Options) =>
               yield* writeCache(text, digest)
               yield* invalidate
               yield* bus.publish(ModelsDev.Event.Refreshed, {}, { global: true })
-              yield* Ref.set(fallback, false)
             }),
           )
           .pipe(
