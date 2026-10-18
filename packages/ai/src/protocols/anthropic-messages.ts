@@ -1623,10 +1623,7 @@ export const protocol = Protocol.make({
 })
 
 export const transport = <
-  Body extends Pick<
-    AnthropicMessagesBody,
-    "cache_control" | "messages" | "system" | "tools" | "context_management" | "thinking"
-  >,
+  Body extends Pick<AnthropicMessagesBody, "messages" | "context_management" | "thinking">,
 >() => {
   const http = HttpTransport.httpJson<Body, string>({ framing })
   return {
@@ -1653,24 +1650,11 @@ export const transport = <
   }
 }
 
-function requiredBetaHeaders(
-  body: Pick<
-    AnthropicMessagesBody,
-    "cache_control" | "messages" | "system" | "tools" | "context_management" | "thinking"
-  >,
-) {
+function requiredBetaHeaders(body: Pick<AnthropicMessagesBody, "messages" | "context_management" | "thinking">) {
   // Always request interleaved thinking. The API accepts the header on any
   // model and ignores it where unsupported, while manual-thinking models need
   // it for thinking between tool calls.
   const betas: string[] = ["interleaved-thinking-2025-05-14"]
-  const extendedCache =
-    body.cache_control?.ttl === "1h" ||
-    body.tools?.some((tool) => tool.cache_control?.ttl === "1h") ||
-    body.system?.some((part) => part.cache_control?.ttl === "1h") ||
-    body.messages.some((message) =>
-      message.content.some((part) => "cache_control" in part && part.cache_control?.ttl === "1h"),
-    )
-  if (extendedCache) betas.push("extended-cache-ttl-2025-04-11")
   const requestsCompaction = (body.context_management?.edits.length ?? 0) > 0
   const replaysCompaction = body.messages.some((message) =>
     message.content.some((block) => block.type === "compaction"),

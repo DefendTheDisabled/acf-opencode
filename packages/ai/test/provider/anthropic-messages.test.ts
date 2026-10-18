@@ -2423,7 +2423,7 @@ describe("Anthropic Messages route", () => {
               cacheControl ? { type: "ephemeral" } : { type: "ephemeral", ttl: "1h" },
             ])
             expect(body.cache_control).toEqual(cacheControl)
-            expect(headers["anthropic-beta"]?.includes("extended-cache-ttl-2025-04-11")).toBe(!cacheControl)
+            expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
           },
         )
       }
@@ -2444,7 +2444,7 @@ describe("Anthropic Messages route", () => {
           (body, headers) => {
             expect(markers(body)).toHaveLength(0)
             expect(body.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
-            expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+            expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
           },
         )
       }
@@ -2467,7 +2467,7 @@ describe("Anthropic Messages route", () => {
         expect(body.tools?.[0]?.cache_control).toBeUndefined()
         expect(markers(body)).toEqual(Array.from({ length: 3 }, () => ({ type: "ephemeral", ttl: "1h" })))
         expect(body.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
-        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+        expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
       },
     ),
   )
@@ -2515,12 +2515,12 @@ describe("Anthropic Messages route", () => {
       (body, headers) => {
         expect(markers(body)).toEqual(Array.from({ length: 4 }, () => ({ type: "ephemeral", ttl: "1h" })))
         expect(body.cache_control).toBeUndefined()
-        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+        expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
       },
     ),
   )
 
-  it.effect("adds the extended beta for a tools-only manual 1h breakpoint", () =>
+  it.effect("keeps a tools-only manual 1h breakpoint without adding the extended beta", () =>
     wire(
       LLM.request({
         model,
@@ -2539,12 +2539,12 @@ describe("Anthropic Messages route", () => {
         expect(markers(body)).toEqual([{ type: "ephemeral", ttl: "1h" }])
         expect(body.tools?.[0]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
         expect(body.cache_control).toBeUndefined()
-        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+        expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
       },
     ),
   )
 
-  it.effect("adds the extended beta for a messages-only manual 1h tool-result breakpoint", () =>
+  it.effect("keeps a messages-only manual 1h tool-result breakpoint without adding the extended beta", () =>
     wire(
       LLM.request({
         model,
@@ -2566,7 +2566,7 @@ describe("Anthropic Messages route", () => {
         expect(expectToolResult(body).cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
         expect(body.tools?.[0]?.cache_control).toBeUndefined()
         expect(body.cache_control).toBeUndefined()
-        expect(headers["anthropic-beta"]).toContain("extended-cache-ttl-2025-04-11")
+        expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
       },
     ),
   )
@@ -2588,7 +2588,7 @@ describe("Anthropic Messages route", () => {
           (body, headers) => {
             expect(markers(body)).toEqual([ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" }])
             expect(body.cache_control).toEqual({ type: "ephemeral", ttl })
-            expect(headers["anthropic-beta"]?.includes("extended-cache-ttl-2025-04-11")).toBe(ttl === "1h")
+            expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
           },
         )
       }
