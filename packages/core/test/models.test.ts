@@ -1,8 +1,9 @@
 import path from "path"
 import { describe, expect, test } from "bun:test"
 import { Money } from "@opencode/schema/money"
-import { Cause, Effect, Exit, Fiber, Layer, Logger, Ref, Scope, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, Ref, Scope, Stream } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
+import { TestClock } from "effect/testing"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -181,11 +182,24 @@ const makeMockKV = (cache: MockCache, overrides: Partial<KV.Interface> = {}) =>
     ...overrides,
   })
 
+const makeBus = (publish: (type: string) => Effect.Effect<unknown>) =>
+  Layer.effect(
+    Bus.Service,
+    Effect.map(Bus.Service, (service) =>
+      Bus.Service.of({
+        ...service,
+        publish: (definition, data, options) =>
+          service.publish(definition, data, options).pipe(Effect.tap(() => publish(definition.type))),
+      }),
+    ),
+  ).pipe(Layer.provide(AppNodeBuilder.build(Bus.node)))
+
 const buildLayer = (
   state: Ref.Ref<MockState>,
   cache: MockCache,
   options: ModelsDev.Options = { fetch: false },
   kv = makeMockKV(cache),
+  bus?: Layer.Layer<Bus.Service>,
 ) =>
   // Layer.fresh is required because the ModelsDev implementation is a module-level Layer constant,
   // and Effect.provide uses a process-global MemoMap by default — without fresh,
@@ -195,6 +209,7 @@ const buildLayer = (
       ModelsDev.node.replace(ModelsDev.configured(options)),
       LayerNodePlatform.httpClient.replace(Layer.succeed(HttpClient.HttpClient, makeMockClient(state))),
       KV.node.replace(kv),
+      ...(bus ? [Bus.node.replace(bus)] : []),
     ]),
   )
 
@@ -533,6 +548,182 @@ describe("ModelsDev Service", () => {
       expect(final.calls.length).toBe(1)
       expect(final.calls[0].url).toContain("/api.json")
       expect(final.calls[0].userAgent).toContain("/opencode")
+    }),
+  )
+
+  it.live("refresh(false) logs persistent KV-read defects without changing the catalog or publishing", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      writeCache(cache, fixture, Date.now() - 10 * 60 * 1000)
+      const seeded = structuredClone(cache.values.get(cacheKey))
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
+      const failed = yield* Ref.make(false)
+      const writes: KV.Value[] = []
+      const published: string[] = []
+      const errors: unknown[] = []
+      const logger = Logger.map(Logger.formatStructured, (entry) => {
+        if (Array.isArray(entry.message) && entry.message[0] === "Failed to load models.dev catalog cache during refresh")
+          errors.push(entry.message[1])
+      })
+      // Trace the awaited publication boundary; absence needs no subscriber timeout.
+      const bus = makeBus((type) => Effect.sync(() => published.push(type)))
+      const kv = makeMockKV(cache, {
+        get: (key) => Ref.get(failed).pipe(
+          Effect.flatMap((value) => value
+            ? Effect.die(new Error("Persistent KV read failure"))
+            : Effect.sync(() => cache.values.get(key)),
+          ),
+        ),
+        set: (key, value) =>
+          Effect.sync(() => {
+            writes.push(value)
+            cache.values.set(key, value)
+          }),
+      })
+      const layer = buildLayer(state, cache, { fetch: false }, kv, bus)
+      const result = yield* Effect.gen(function* () {
+        const service = yield* ModelsDev.Service
+        const before = yield* service.get()
+        yield* Ref.set(failed, true)
+        const first = yield* service.refresh(false).pipe(Effect.exit)
+        const second = yield* service.refresh(false).pipe(Effect.exit)
+        const after = yield* service.get()
+        return { before, after, first, second }
+      }).pipe(Effect.provide(layer), Effect.provide(Logger.layer([logger])))
+      expect({
+        http: (yield* Ref.get(state)).calls.length,
+        writes: writes.length,
+        published: published.length,
+        logged: errors.length,
+      }).toEqual({ http: 0, writes: 0, published: 0, logged: 2 })
+      ;[result.first, result.second].forEach((exit) => expect(Exit.isSuccess(exit)).toBe(true))
+      expect(result.before).toEqual(fixtureSnapshot)
+      expect(result.after).toEqual(result.before)
+      expect(cache.values.get(cacheKey)).toEqual(seeded)
+    }),
+  )
+
+  for (const mixed of [false, true]) {
+    it.live(`refresh preserves ${mixed ? "mixed" : "pure"} cache-read interruption`, () =>
+      Effect.gen(function* () {
+        const cache = makeCache()
+        const state = yield* Ref.make(initialState)
+        const cause = mixed
+          ? Cause.combine(Cause.interrupt(), Cause.die(new Error("Interrupted cache read")))
+          : Cause.interrupt()
+        const exit = yield* ModelsDev.Service.use((service) => service.refresh(false)).pipe(
+          Effect.provide(buildLayer(state, cache, { fetch: false }, makeMockKV(cache, {
+            get: () => Effect.failCause(cause),
+          }))),
+          Effect.provide(Logger.layer([])),
+          Effect.exit,
+        )
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isSuccess(exit)) return
+        expect(Cause.hasInterrupts(exit.cause)).toBe(true)
+        expect(Cause.hasDies(exit.cause)).toBe(mixed)
+        expect((yield* Ref.get(state)).calls).toEqual([])
+      }),
+    )
+  }
+
+  it.live("refresh skips an invalid-cache-removal defect without fetch, write or publication", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      cache.values.set(cacheKey, "invalid")
+      const state = yield* Ref.make(initialState)
+      const writes: KV.Value[] = []
+      const published: string[] = []
+      const errors: unknown[] = []
+      const logger = Logger.map(Logger.formatStructured, (entry) => {
+        if (Array.isArray(entry.message) && entry.message[0] === "Failed to load models.dev catalog cache during refresh")
+          errors.push(entry.message[1])
+      })
+      const kv = makeMockKV(cache, {
+        remove: () => Effect.die(new Error("KV removal failed")),
+        set: (key, value) => Effect.sync(() => {
+          writes.push(value)
+          cache.values.set(key, value)
+        }),
+      })
+      yield* ModelsDev.Service.use((service) => service.refresh(false)).pipe(
+        Effect.provide(buildLayer(state, cache, { fetch: false }, kv,
+          makeBus((type) => Effect.sync(() => published.push(type))),
+        )),
+        Effect.provide(Logger.layer([logger])),
+      )
+      expect({
+        http: (yield* Ref.get(state)).calls.length,
+        writes: writes.length,
+        published: published.length,
+        logged: errors.length,
+      }).toEqual({ http: 0, writes: 0, published: 0, logged: 1 })
+      expect(cache.values.get(cacheKey)).toBe("invalid")
+    }),
+  )
+
+  it.effect("scheduled refresh reaches the recovery tick after a KV-read defect", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
+      const failed = yield* Ref.make(true)
+      const reads = yield* Ref.make(0)
+      const first = yield* Deferred.make<void>()
+      const complete = yield* Deferred.make<void>()
+      const writes: KV.Value[] = []
+      const published: string[] = []
+      const errors: unknown[] = []
+      const logger = Logger.map(Logger.formatStructured, (entry) => {
+        if (Array.isArray(entry.message) && (
+          entry.message[0] === "Failed to fetch models.dev" ||
+          entry.message[0] === "Failed to load models.dev catalog cache during refresh"
+        )) errors.push(entry.message[1])
+      })
+      const kv = makeMockKV(cache, {
+        get: (key) => Effect.gen(function* () {
+          yield* Ref.update(reads, (value) => value + 1)
+          if (yield* Ref.get(failed)) {
+            yield* Deferred.succeed(first, undefined)
+            return yield* Effect.die(new Error("First refresh KV read failed"))
+          }
+          return cache.values.get(key)
+        }),
+        set: (key, value) => Effect.sync(() => {
+          writes.push(value)
+          cache.values.set(key, value)
+        }),
+      })
+      const bus = makeBus((type) => Effect.gen(function* () {
+        published.push(type)
+        if (type === ModelsDev.Event.Refreshed.type) yield* Deferred.succeed(complete, undefined)
+      }))
+      yield* Effect.gen(function* () {
+        const service = yield* ModelsDev.Service
+        yield* Deferred.await(first)
+        yield* Effect.yieldNow
+        expect({
+          reads: yield* Ref.get(reads),
+          http: (yield* Ref.get(state)).calls.length,
+          writes: writes.length,
+          published: published.length,
+          logged: errors.length,
+        }).toEqual({ reads: 1, http: 0, writes: 0, published: 0, logged: 1 })
+        yield* Ref.set(failed, false)
+        yield* TestClock.adjust("5 minutes")
+        yield* Effect.yieldNow
+        // A dead polling fiber fails here instead of hanging on the publication latch.
+        expect(yield* Ref.get(reads)).toBe(2)
+        yield* Deferred.await(complete)
+        expect((yield* Ref.get(state)).calls.length).toBe(1)
+        expect(writes).toHaveLength(1)
+        expect(published).toEqual([ModelsDev.Event.Refreshed.type])
+        expect(errors).toHaveLength(1)
+        expect(yield* service.get()).toEqual(fixture2Snapshot)
+        expect(cache.values.get(cacheKey)).toMatchObject({ body: JSON.stringify(fixture2) })
+      }).pipe(
+        Effect.provide(buildLayer(state, cache, { fetch: true }, kv, bus)),
+        Effect.provide(Logger.layer([logger])),
+      )
     }),
   )
 

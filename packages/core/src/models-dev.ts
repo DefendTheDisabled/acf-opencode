@@ -331,23 +331,17 @@ export const layer = (options?: Options) =>
       const ttl = Duration.minutes(5)
       const lock = Semaphore.makeUnsafe(1)
 
-      const loadFromCache = Effect.fnUntraced(
-        function* () {
-          const value = yield* kv.get(key)
-          const cached = Schema.decodeUnknownOption(Cache)(value)
-          if (Option.isSome(cached))
-            return {
-              catalog: cached.value.body as Record<string, SourceProvider>,
-              updatedAt: cached.value.updatedAt,
-              digest: cached.value.digest,
-            }
-          if (value !== undefined) yield* kv.remove(key)
-        },
-        Effect.catchCauseIf(
-          (cause) => !Cause.hasInterrupts(cause),
-          (cause) => Effect.logWarning("Failed to load models.dev catalog cache", { cause }).pipe(Effect.as(undefined)),
-        ),
-      )
+      const loadFromCache = Effect.fnUntraced(function* () {
+        const value = yield* kv.get(key)
+        const cached = Schema.decodeUnknownOption(Cache)(value)
+        if (Option.isSome(cached))
+          return {
+            catalog: cached.value.body as Record<string, SourceProvider>,
+            updatedAt: cached.value.updatedAt,
+            digest: cached.value.digest,
+          }
+        if (value !== undefined) yield* kv.remove(key)
+      })
 
       const fetchApi = Effect.fn("ModelsDev.fetchApi")(function* () {
         return yield* HttpClientRequest.get(`${source}/api.json`).pipe(
@@ -392,14 +386,20 @@ export const layer = (options?: Options) =>
       const populate = Effect.gen(function* () {
         const fromFile = yield* loadFromFile
         if (fromFile) return normalize(fromFile)
-        const cached = options?.file ? undefined : yield* loadFromCache()
+        const cache = loadFromCache().pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterrupts(cause),
+            (cause) => Effect.logWarning("Failed to load models.dev catalog cache", { cause }).pipe(Effect.as(undefined)),
+          ),
+        )
+        const cached = options?.file ? undefined : yield* cache
         if (cached) return normalize(cached.catalog)
         const bundled = yield* loadSnapshot
         if (bundled) return bundled
         if (!fetch) return []
         const catalog = yield* lock.withPermit(
           Effect.gen(function* () {
-            const stored = options?.file ? undefined : yield* loadFromCache()
+            const stored = options?.file ? undefined : yield* cache
             if (stored) return stored.catalog
             return yield* fetchAndWrite()
           }),
@@ -415,7 +415,18 @@ export const layer = (options?: Options) =>
         yield* lock
           .withPermit(
             Effect.gen(function* () {
-              const stored = yield* loadFromCache()
+              const cached = yield* loadFromCache().pipe(
+                Effect.map(Option.some),
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterrupts(cause),
+                  (cause) => Effect.logError("Failed to load models.dev catalog cache during refresh", { cause }).pipe(
+                    Effect.as(Option.none()),
+                  ),
+                ),
+              )
+              // A successful cache miss is Some(undefined); only a cache-loading failure skips this cycle.
+              if (Option.isNone(cached)) return
+              const stored = cached.value
               if (!force && stored && Date.now() - stored.updatedAt < Duration.toMillis(ttl)) return
               const text = yield* fetchApi()
               const digest = bodyDigest(text)
