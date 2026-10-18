@@ -91,7 +91,9 @@ describe("Git child constructors", () => {
         yield* git.worktree.list(repository)
         yield* git.remote.get(repository)
       }).pipe(
-        Effect.provide(AppNodeBuilder.build(Git.node, [AppProcess.node.replace(Layer.succeed(AppProcess.Service, fake))])),
+        Effect.provide(
+          AppNodeBuilder.build(Git.node, [AppProcess.node.replace(Layer.succeed(AppProcess.Service, fake))]),
+        ),
       )
       expect(observed).toHaveLength(4)
       observed.forEach((command) => expectEnvironment(command, worktree))
@@ -106,8 +108,9 @@ describe("Git child constructors", () => {
 
   testEffect(Layer.empty).live("capture commands retain the command-owned private index", () =>
     Effect.gen(function* () {
-      const root = yield* Effect.acquireRelease(Effect.promise(() => tmpdir("x-")), (dir) =>
-        Effect.promise(() => dir[Symbol.asyncDispose]()),
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir("x-")),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
       )
       yield* Effect.promise(() => initRepo(root.path))
       yield* Effect.promise(() => Bun.write(path.join(root.path, "tracked.txt"), "private-index\n"))
@@ -126,8 +129,10 @@ describe("Git child constructors", () => {
         if (!repository) throw new Error("Fixture repository was not discovered")
         observed.length = 0
         yield* git.tree.capture({ repository, scopes: [RelativePath.make(".")] })
-        const indexed = observed.filter((command) => ChildProcess.isStandardCommand(command) &&
-          command.args.some((arg) => ["diff-files", "ls-files", "update-index", "write-tree"].includes(arg)),
+        const indexed = observed.filter(
+          (command) =>
+            ChildProcess.isStandardCommand(command) &&
+            command.args.some((arg) => ["diff-files", "ls-files", "update-index", "write-tree"].includes(arg)),
         )
         expect(indexed).toHaveLength(4)
         const indexes = new Set<string>()
@@ -141,14 +146,19 @@ describe("Git child constructors", () => {
           expect(command.options.extendEnv).toBe(false)
         }
         expect(indexes.size).toBe(1)
-      }).pipe(Effect.provide(AppNodeBuilder.build(Git.node, [AppProcess.node.replace(Layer.succeed(AppProcess.Service, tracing))])))
+      }).pipe(
+        Effect.provide(
+          AppNodeBuilder.build(Git.node, [AppProcess.node.replace(Layer.succeed(AppProcess.Service, tracing))]),
+        ),
+      )
     }),
   )
 
   testEffect(Layer.empty).live("constructs VCS helper and new direct initializer commands", () =>
     Effect.gen(function* () {
-      const root = yield* Effect.acquireRelease(Effect.promise(() => tmpdir("v-")), (dir) =>
-        Effect.promise(() => dir[Symbol.asyncDispose]()),
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir("v-")),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
       )
       const processes = yield* AppProcess.Service.pipe(Effect.provide(AppNodeBuilder.build(AppProcess.node)))
       const observed: ChildProcess.Command[] = []
@@ -176,10 +186,9 @@ describe("Git child constructors", () => {
         }),
       })
       const context = host()
-      yield* VcsGitPlugin.Plugin.effect(host({ vcs: { ...context.vcs, transform: state.transform, reload: state.reload } })).pipe(
-        Effect.provideService(Location.Service, value),
-        Effect.provideService(AppProcess.Service, fake),
-      )
+      yield* VcsGitPlugin.Plugin.effect(
+        host({ vcs: { ...context.vcs, transform: state.transform, reload: state.reload } }),
+      ).pipe(Effect.provideService(Location.Service, value), Effect.provideService(AppProcess.Service, fake))
       const definition = state.get().get("git")
       if (!definition?.init) throw new Error("Git initializer was not registered")
       const scope = { directory, worktree: directory, canonical: directory }
@@ -189,7 +198,9 @@ describe("Git child constructors", () => {
       observed.forEach((command) => expectEnvironment(command, directory))
       const first = observed[0]
       expect(first && ChildProcess.isStandardCommand(first) ? first.args : []).toEqual(["init"])
-      expect(observed.some((command) => ChildProcess.isStandardCommand(command) && command.args.includes("--porcelain=v1"))).toBe(true)
+      expect(
+        observed.some((command) => ChildProcess.isStandardCommand(command) && command.args.includes("--porcelain=v1")),
+      ).toBe(true)
     }),
   )
 })
@@ -216,7 +227,17 @@ describe("Git redirect contamination", () => {
     const result = (await runProbe(
       { mode: "git", project: fixture.project, clone, output: path.join(root.path, "o") },
       environment,
-    )) as { repository: string; gitDirectory: string; commonDirectory: string; head: string; clone: string; cloneHead: string; linkedHead: string; worktrees: string[]; remaining: string[] }
+    )) as {
+      repository: string
+      gitDirectory: string
+      commonDirectory: string
+      head: string
+      clone: string
+      cloneHead: string
+      linkedHead: string
+      worktrees: string[]
+      remaining: string[]
+    }
     expect(result.repository).toBe(fixture.project)
     expect(result.gitDirectory).toBe(path.join(fixture.project, ".git"))
     expect(result.commonDirectory).toBe(path.join(fixture.project, ".git"))
@@ -239,10 +260,12 @@ describe("Git redirect contamination", () => {
     await Bun.write(path.join(fixture.project, ".git", "info", "exclude"), "intended.ignored\n")
     await Bun.write(path.join(fixture.foreign, ".git", "info", "exclude"), "foreign.ignored\n")
     const before = await directoryState(path.join(fixture.foreign, ".git"))
-    expect(await runProbe(
-      { mode: "ignored", project: fixture.project, output: path.join(root.path, "o") },
-      { GIT_COMMON_DIR: path.join(fixture.foreign, ".git") },
-    )).toEqual(["intended.ignored"])
+    expect(
+      await runProbe(
+        { mode: "ignored", project: fixture.project, output: path.join(root.path, "o") },
+        { GIT_COMMON_DIR: path.join(fixture.foreign, ".git") },
+      ),
+    ).toEqual(["intended.ignored"])
     expect(await directoryState(path.join(fixture.foreign, ".git"))).toEqual(before)
   })
 
@@ -255,7 +278,12 @@ describe("Git redirect contamination", () => {
     const before = await directoryState(path.join(fixture.foreign, ".git"))
     const index = await fs.readFile(path.join(fixture.project, ".git", "index"))
     const result = (await runProbe(
-      { mode: "snapshot", project: fixture.project, data: path.join(root.path, "d"), output: path.join(root.path, "o") },
+      {
+        mode: "snapshot",
+        project: fixture.project,
+        data: path.join(root.path, "d"),
+        output: path.join(root.path, "o"),
+      },
       { [name]: path.join(fixture.foreign, ".git", name === "GIT_INDEX_FILE" ? "index" : "objects") },
     )) as { files: string[]; diff: Array<{ file: string; patch: string }>; restored: string }
     expect(result.files).toEqual(["README.md"])
@@ -267,27 +295,32 @@ describe("Git redirect contamination", () => {
     expect(await directoryState(path.join(fixture.foreign, ".git"))).toEqual(before)
   })
 
-  test.each(["GIT_DIR", "GIT_WORK_TREE"] as const)("VCS untracked diffs preserve both indexes under inherited %s", async (name) => {
-    await using root = await tmpdir("v-")
-    const fixture = await repositories(root.path)
-    await Bun.write(path.join(fixture.project, "README.md"), "changed\n")
-    await Bun.write(path.join(fixture.project, "untracked.txt"), "new\n")
-    await Bun.write(path.join(fixture.project, "untracked2.txt"), "another\n")
-    const before = await directoryState(path.join(fixture.foreign, ".git"))
-    const index = await fs.readFile(path.join(fixture.project, ".git", "index"))
-    const result = (await runProbe(
-      { mode: "vcs", project: fixture.project, output: path.join(root.path, "o") },
-      { [name]: name === "GIT_DIR" ? path.join(fixture.foreign, ".git") : fixture.foreign },
-    )) as { status: Array<{ file: string; status: string }>; diff: Array<{ file: string; patch: string }> }
-    expect(result.status.map((item) => [item.file, item.status])).toEqual([
-      ["README.md", "modified"], ["untracked.txt", "added"], ["untracked2.txt", "added"],
-    ])
-    expect(result.diff.map((item) => item.file)).toEqual(["README.md", "untracked.txt", "untracked2.txt"])
-    expect(result.diff[1]?.patch).toContain("+new")
-    expect(result.diff[2]?.patch).toContain("+another")
-    expect(await fs.readFile(path.join(fixture.project, ".git", "index"))).toEqual(index)
-    expect(await directoryState(path.join(fixture.foreign, ".git"))).toEqual(before)
-  })
+  test.each(["GIT_DIR", "GIT_WORK_TREE"] as const)(
+    "VCS untracked diffs preserve both indexes under inherited %s",
+    async (name) => {
+      await using root = await tmpdir("v-")
+      const fixture = await repositories(root.path)
+      await Bun.write(path.join(fixture.project, "README.md"), "changed\n")
+      await Bun.write(path.join(fixture.project, "untracked.txt"), "new\n")
+      await Bun.write(path.join(fixture.project, "untracked2.txt"), "another\n")
+      const before = await directoryState(path.join(fixture.foreign, ".git"))
+      const index = await fs.readFile(path.join(fixture.project, ".git", "index"))
+      const result = (await runProbe(
+        { mode: "vcs", project: fixture.project, output: path.join(root.path, "o") },
+        { [name]: name === "GIT_DIR" ? path.join(fixture.foreign, ".git") : fixture.foreign },
+      )) as { status: Array<{ file: string; status: string }>; diff: Array<{ file: string; patch: string }> }
+      expect(result.status.map((item) => [item.file, item.status])).toEqual([
+        ["README.md", "modified"],
+        ["untracked.txt", "added"],
+        ["untracked2.txt", "added"],
+      ])
+      expect(result.diff.map((item) => item.file)).toEqual(["README.md", "untracked.txt", "untracked2.txt"])
+      expect(result.diff[1]?.patch).toContain("+new")
+      expect(result.diff[2]?.patch).toContain("+another")
+      expect(await fs.readFile(path.join(fixture.project, ".git", "index"))).toEqual(index)
+      expect(await directoryState(path.join(fixture.foreign, ".git"))).toEqual(before)
+    },
+  )
 
   test("new VCS initializer creates the intended repository without reinitializing the foreign repository", async () => {
     await using root = await tmpdir("n-")
@@ -295,10 +328,12 @@ describe("Git redirect contamination", () => {
     const project = path.join(root.path, "new")
     await fs.mkdir(project)
     const before = await directoryState(path.join(fixture.foreign, ".git"))
-    expect(await runProbe(
-      { mode: "init", project, output: path.join(root.path, "o") },
-      { GIT_DIR: path.join(fixture.foreign, ".git"), GIT_WORK_TREE: fixture.foreign },
-    )).toEqual({ initialized: true })
+    expect(
+      await runProbe(
+        { mode: "init", project, output: path.join(root.path, "o") },
+        { GIT_DIR: path.join(fixture.foreign, ".git"), GIT_WORK_TREE: fixture.foreign },
+      ),
+    ).toEqual({ initialized: true })
     expect(await Bun.file(path.join(project, ".git", "HEAD")).exists()).toBe(true)
     expect(await directoryState(path.join(fixture.foreign, ".git"))).toEqual(before)
   })
@@ -309,7 +344,13 @@ describe("Core test wrapper Git environment", () => {
     await using root = await tmpdir("w-")
     const output = path.join(root.path, "o")
     const child = Bun.spawn({
-      cmd: [process.execPath, "--no-env-file", path.join(import.meta.dir, "..", "script", "test.ts"), "--no-env-file", path.join(import.meta.dir, "fixture", "git-environment-wrapper.test.ts")],
+      cmd: [
+        process.execPath,
+        "--no-env-file",
+        path.join(import.meta.dir, "..", "script", "test.ts"),
+        "--no-env-file",
+        path.join(import.meta.dir, "fixture", "git-environment-wrapper.test.ts"),
+      ],
       cwd: path.join(import.meta.dir, ".."),
       env: {
         ...GitEnvironment.gitEnvironment(process.env),
@@ -322,7 +363,11 @@ describe("Core test wrapper Git environment", () => {
       stdout: "pipe",
       stderr: "pipe",
     })
-    const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
     expect(exit, `${stdout}\n${stderr}`).toBe(0)
     expect(await Bun.file(output).json()).toEqual({ redirect: name, sentinel: "retained" })
   })
@@ -348,7 +393,9 @@ function expectEnvironment(command: ChildProcess.Command, cwd: string) {
   expect(command.options.cwd).toBe(cwd)
   expect(command.options.env).toEqual(GitEnvironment.gitEnvironment(process.env))
   expect(command.options.extendEnv).toBe(false)
-  expect(Object.keys(command.options.env ?? {}).filter((name) =>
-    redirects.includes((process.platform === "win32" ? name.toUpperCase() : name) as (typeof redirects)[number]),
-  )).toEqual([])
+  expect(
+    Object.keys(command.options.env ?? {}).filter((name) =>
+      redirects.includes((process.platform === "win32" ? name.toUpperCase() : name) as (typeof redirects)[number]),
+    ),
+  ).toEqual([])
 }

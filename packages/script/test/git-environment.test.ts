@@ -18,14 +18,23 @@ const redirects = [
 ]
 
 describe("script Git child environment", () => {
-  test.each(redirects)("removes inherited %s and its Windows case variant without dropping auth or ordinary values", (name) => {
-    const preserved = { PATH: "inert-path", HOME: "inert-home", TEMP: "inert-temp", GIT_ASKPASS: "inert-askpass", CONTROL: "retained" }
-    const mixed = name.toLowerCase().replace("git", "GiT")
-    expect(gitEnvironment({ ...preserved, [name]: "foreign", UNDEFINED: undefined })).toEqual(preserved)
-    expect(gitEnvironment({ ...preserved, [mixed]: "foreign" })).toEqual(
-      process.platform === "win32" ? preserved : { ...preserved, [mixed]: "foreign" },
-    )
-  })
+  test.each(redirects)(
+    "removes inherited %s and its Windows case variant without dropping auth or ordinary values",
+    (name) => {
+      const preserved = {
+        PATH: "inert-path",
+        HOME: "inert-home",
+        TEMP: "inert-temp",
+        GIT_ASKPASS: "inert-askpass",
+        CONTROL: "retained",
+      }
+      const mixed = name.toLowerCase().replace("git", "GiT")
+      expect(gitEnvironment({ ...preserved, [name]: "foreign", UNDEFINED: undefined })).toEqual(preserved)
+      expect(gitEnvironment({ ...preserved, [mixed]: "foreign" })).toEqual(
+        process.platform === "win32" ? preserved : { ...preserved, [mixed]: "foreign" },
+      )
+    },
+  )
 
   test("raw branch query sees the foreign repository; Script.channel sees the intended branch", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "sg-"))
@@ -45,12 +54,15 @@ describe("script Git child environment", () => {
         OPENCODE_VERSION: "",
       }
       expect((await $`git branch --show-current`.cwd(intended).env(environment).text()).trim()).toBe("safe02-foreign")
-      const child = Bun.spawn([process.execPath, "--no-env-file", path.join(import.meta.dir, "fixture", "channel.ts")], {
-        cwd: intended,
-        env: environment,
-        stdout: "pipe",
-        stderr: "pipe",
-      })
+      const child = Bun.spawn(
+        [process.execPath, "--no-env-file", path.join(import.meta.dir, "fixture", "channel.ts")],
+        {
+          cwd: intended,
+          env: environment,
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
       const [exit, stdout, stderr] = await Promise.all([
         child.exited,
         new Response(child.stdout).text(),
@@ -67,7 +79,10 @@ describe("script Git child environment", () => {
   test("the updater's --exec-path identity query does not consume any of the six redirect channels", async () => {
     const expected = await git`git --exec-path`.text()
     const contaminated = await $`git --exec-path`
-      .env({ ...gitEnvironment(process.env), ...Object.fromEntries(redirects.map((name) => [name, "inert-invalid-path"])) })
+      .env({
+        ...gitEnvironment(process.env),
+        ...Object.fromEntries(redirects.map((name) => [name, "inert-invalid-path"])),
+      })
       .text()
     expect(contaminated).toBe(expected)
   })
@@ -81,12 +96,15 @@ describe("script Git child environment", () => {
       const compiled = new Bun.Transpiler({ loader: "ts", target: "node" }).transformSync(source)
       const module = path.join(root, "environment.mjs")
       await Bun.write(module, compiled)
-      const child = Bun.spawn([
-        node,
-        "--input-type=module",
-        "--eval",
-        `import { gitEnvironment } from ${JSON.stringify(pathToFileURL(module).href)}; console.log(JSON.stringify(gitEnvironment({ GIT_DIR: "foreign", CONTROL: "retained" })))`,
-      ], { stdout: "pipe", stderr: "pipe" })
+      const child = Bun.spawn(
+        [
+          node,
+          "--input-type=module",
+          "--eval",
+          `import { gitEnvironment } from ${JSON.stringify(pathToFileURL(module).href)}; console.log(JSON.stringify(gitEnvironment({ GIT_DIR: "foreign", CONTROL: "retained" })))`,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      )
       const [exit, stdout, stderr] = await Promise.all([
         child.exited,
         new Response(child.stdout).text(),
@@ -104,23 +122,39 @@ describe("script Git child environment", () => {
     expect(unsafe('Bun.spawnSync(["git", "status"]); const unrelated = gitEnvironment(process.env)')).toHaveLength(1)
     expect(unsafe('execFileSync("git", ["show"], { env: gitEnvironment(process.env) })')).toEqual([])
     expect(unsafe('execFileSync("git", ["show"], { env: process.env })')).toHaveLength(1)
-    expect(unsafe('$`git status`.cwd(root).env(gitEnvironment(env)).text()')).toEqual([])
-    expect(unsafe('$`git status`.cwd(root).env(env).text()')).toHaveLength(1)
-    expect(unsafe('ChildProcess.make(gitExecutable, args, { env: GitEnvironment.gitEnvironment(process.env), extendEnv: false })')).toEqual([])
-    expect(unsafe('ChildProcess.make(gitExecutable, args, { env: GitEnvironment.gitEnvironment(process.env), extendEnv: true })')).toHaveLength(1)
+    expect(unsafe("$`git status`.cwd(root).env(gitEnvironment(env)).text()")).toEqual([])
+    expect(unsafe("$`git status`.cwd(root).env(env).text()")).toHaveLength(1)
+    expect(
+      unsafe(
+        "ChildProcess.make(gitExecutable, args, { env: GitEnvironment.gitEnvironment(process.env), extendEnv: false })",
+      ),
+    ).toEqual([])
+    expect(
+      unsafe(
+        "ChildProcess.make(gitExecutable, args, { env: GitEnvironment.gitEnvironment(process.env), extendEnv: true })",
+      ),
+    ).toHaveLength(1)
     expect(unsafe('exec(["git", "--exec-path"])')).toEqual([])
     expect(unsafe('exec(["git", "status"])')).toHaveLength(1)
     expect(unsafe('const value = <number>1; Bun.spawnSync(["git", "status"]);', "sample.ts")).toHaveLength(1)
-    expect(unsafe('const value = <number>1; Bun.spawnSync(["git", "status"], { env: gitEnvironment(process.env) });', "sample.ts")).toEqual([])
+    expect(
+      unsafe(
+        'const value = <number>1; Bun.spawnSync(["git", "status"], { env: gitEnvironment(process.env) });',
+        "sample.ts",
+      ),
+    ).toEqual([])
   })
 
   test("package operational Git launch sites use constructed environments", async () => {
     const root = path.resolve(import.meta.dir, "../../..")
-    const files = (await git`git ls-files -z --cached --others --exclude-standard -- packages`.cwd(root).text()).split("\0").filter((file) =>
-      /\.[cm]?[jt]sx?$/.test(file) &&
-      !/(^|\/)(test|tests|test-browser)(\/|$)/.test(file) &&
-      !/\.(test|spec)\.[cm]?[jt]sx?$/.test(file),
-    )
+    const files = (await git`git ls-files -z --cached --others --exclude-standard -- packages`.cwd(root).text())
+      .split("\0")
+      .filter(
+        (file) =>
+          /\.[cm]?[jt]sx?$/.test(file) &&
+          !/(^|\/)(test|tests|test-browser)(\/|$)/.test(file) &&
+          !/\.(test|spec)\.[cm]?[jt]sx?$/.test(file),
+      )
     const offenders: string[] = []
     for (const file of files) {
       const source = await Bun.file(path.join(root, file)).text()
@@ -134,10 +168,13 @@ describe("script Git child environment", () => {
 // Bounded to literal Git tags/Bun/Node launches and the resolved Core executable.
 // Dynamic command arrays and shell command strings still need source review.
 function unsafe(source: string, filename = "census.ts") {
-  const kind = filename.endsWith(".tsx") ? ts.ScriptKind.TSX
-    : filename.endsWith(".jsx") ? ts.ScriptKind.JSX
-    : /\.[cm]?js$/.test(filename) ? ts.ScriptKind.JS
-    : ts.ScriptKind.TS
+  const kind = filename.endsWith(".tsx")
+    ? ts.ScriptKind.TSX
+    : filename.endsWith(".jsx")
+      ? ts.ScriptKind.JSX
+      : /\.[cm]?js$/.test(filename)
+        ? ts.ScriptKind.JS
+        : ts.ScriptKind.TS
   const file = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, kind)
   const failures: number[] = []
   const constructed = (node: ts.Node | undefined) =>
@@ -146,8 +183,12 @@ function unsafe(source: string, filename = "census.ts") {
     if (!node || !ts.isObjectLiteralExpression(node)) return false
     const env = node.properties.find((property) => property.name?.getText(file) === "env")
     const extend = node.properties.find((property) => property.name?.getText(file) === "extendEnv")
-    return !!(env && ts.isPropertyAssignment(env) && constructed(env.initializer) &&
-      (!effect || (extend && ts.isPropertyAssignment(extend) && extend.initializer.kind === ts.SyntaxKind.FalseKeyword)))
+    return !!(
+      env &&
+      ts.isPropertyAssignment(env) &&
+      constructed(env.initializer) &&
+      (!effect || (extend && ts.isPropertyAssignment(extend) && extend.initializer.kind === ts.SyntaxKind.FalseKeyword))
+    )
   }
   const shell = (node: ts.Node): boolean => {
     const property = node.parent
@@ -160,7 +201,8 @@ function unsafe(source: string, filename = "census.ts") {
   const walk = (node: ts.Node) => {
     if (ts.isTaggedTemplateExpression(node) && ["$", "Bun.$"].includes(node.tag.getText(file))) {
       const text = ts.isNoSubstitutionTemplateLiteral(node.template) ? node.template.text : node.template.head.text
-      if (/^git(?:\s|$)/.test(text) && !shell(node)) failures.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1)
+      if (/^git(?:\s|$)/.test(text) && !shell(node))
+        failures.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1)
     }
     if (ts.isCallExpression(node)) {
       const first = node.arguments[0]
@@ -170,11 +212,17 @@ function unsafe(source: string, filename = "census.ts") {
       const name = node.expression.getText(file)
       const effect = name === "ChildProcess.make"
       // The CLI updater only locates Git Bash; this exact query never opens a repository/index/object store.
-      const identity = name === "exec" && first && ts.isArrayLiteralExpression(first) && first.elements.length === 2 &&
-        ts.isStringLiteral(first.elements[1]!) && first.elements[1].text === "--exec-path"
+      const identity =
+        name === "exec" &&
+        first &&
+        ts.isArrayLiteralExpression(first) &&
+        first.elements.length === 2 &&
+        ts.isStringLiteral(first.elements[1]!) &&
+        first.elements[1].text === "--exec-path"
       if ((literal || resolved) && (effect || /(?:^|\.)(?:spawn|spawnSync|execFile|execFileSync|exec)$/.test(name))) {
         const configured = node.arguments[effect ? 2 : first && ts.isArrayLiteralExpression(first) ? 1 : 2]
-        if (!identity && !options(configured, effect)) failures.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1)
+        if (!identity && !options(configured, effect))
+          failures.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1)
       }
     }
     ts.forEachChild(node, walk)

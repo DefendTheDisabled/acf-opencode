@@ -52,32 +52,39 @@ const ignored = Effect.gen(function* () {
   ]
 }).pipe(Effect.provide(AppNodeBuilder.build(Git.node)), Effect.scoped)
 
-const snapshot = () => Effect.gen(function* () {
-  const service = yield* Snapshot.Service
-  const before = yield* service.capture()
-  if (!before) throw new Error("Initial snapshot capture was unavailable")
-  yield* Effect.promise(() => Bun.write(path.join(input.project!, "README.md"), "two\n"))
-  const after = yield* service.capture()
-  if (!after) throw new Error("Changed snapshot capture was unavailable")
-  const files = yield* service.files({ from: before, to: after })
-  const diff = yield* service.diff({ from: before, to: after })
-  yield* service.restore({ files: new Map([[RelativePath.make("README.md"), before]]) })
-  return { files, diff, restored: yield* Effect.promise(() => Bun.file(path.join(input.project!, "README.md")).text()) }
-}).pipe(
-  Effect.provide(
-    AppNodeBuilder.build(Snapshot.node, [
-      Location.node.replace(Location.boundNode(Location.Ref.make({ directory: AbsolutePath.make(input.project!) }))),
-      Global.node.replace(Global.layerWith({ data: input.data!, config: path.join(input.data!, "c") })),
-    ]),
-  ),
-  Effect.scoped,
-)
+const snapshot = () =>
+  Effect.gen(function* () {
+    const service = yield* Snapshot.Service
+    const before = yield* service.capture()
+    if (!before) throw new Error("Initial snapshot capture was unavailable")
+    yield* Effect.promise(() => Bun.write(path.join(input.project!, "README.md"), "two\n"))
+    const after = yield* service.capture()
+    if (!after) throw new Error("Changed snapshot capture was unavailable")
+    const files = yield* service.files({ from: before, to: after })
+    const diff = yield* service.diff({ from: before, to: after })
+    yield* service.restore({ files: new Map([[RelativePath.make("README.md"), before]]) })
+    return {
+      files,
+      diff,
+      restored: yield* Effect.promise(() => Bun.file(path.join(input.project!, "README.md")).text()),
+    }
+  }).pipe(
+    Effect.provide(
+      AppNodeBuilder.build(Snapshot.node, [
+        Location.node.replace(Location.boundNode(Location.Ref.make({ directory: AbsolutePath.make(input.project!) }))),
+        Global.node.replace(Global.layerWith({ data: input.data!, config: path.join(input.data!, "c") })),
+      ]),
+    ),
+    Effect.scoped,
+  )
 
 const vcs = () => {
   const ref = Location.Ref.make({ directory: AbsolutePath.make(input.project!) })
   const value = location(ref, {
     projectDirectory: ref.directory,
-    ...(input.mode === "init" ? {} : { vcs: { type: "git", store: AbsolutePath.make(path.join(input.project!, ".git")) } }),
+    ...(input.mode === "init"
+      ? {}
+      : { vcs: { type: "git", store: AbsolutePath.make(path.join(input.project!, ".git")) } }),
   })
   const layer = LayerNode.compile(LayerNode.group([Vcs.node, Bus.node, Location.node, AppProcess.node, FSUtil.node]), {
     replacements: [Location.node.replace(Layer.succeed(Location.Service, Location.Service.of(value)))],
@@ -85,7 +92,9 @@ const vcs = () => {
   return Effect.gen(function* () {
     const service = yield* Vcs.Service
     const context = host()
-    yield* VcsGitPlugin.Plugin.effect(host({ vcs: { ...context.vcs, transform: service.transform, reload: service.reload } }))
+    yield* VcsGitPlugin.Plugin.effect(
+      host({ vcs: { ...context.vcs, transform: service.transform, reload: service.reload } }),
+    )
     if (input.mode === "init") {
       yield* service.initialize("git")
       return { initialized: true }

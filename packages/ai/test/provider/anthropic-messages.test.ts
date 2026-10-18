@@ -77,9 +77,9 @@ const wire = (
     Effect.provide(
       dynamicResponse((sent) =>
         Effect.gen(function* () {
-          const body = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(AnthropicMessages.AnthropicMessagesBody))(
-            sent.text,
-          )
+          const body = yield* Schema.decodeUnknownEffect(
+            Schema.fromJsonString(AnthropicMessages.AnthropicMessagesBody),
+          )(sent.text)
           inspect(body, sent.request.headers)
           return sent.respond(
             sseEvents(
@@ -2383,6 +2383,35 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
+  it.effect("serializes configured TTLs on native and wrapped chronological system updates", () =>
+    Effect.gen(function* () {
+      for (const target of [opus48, model]) {
+        for (const ttl of ["1h", "5m"] as const) {
+          yield* wire(
+            LLM.request({
+              model: target,
+              cache: "none",
+              providerOptions: { cacheControl: { type: "ephemeral", ttl } },
+              messages: [
+                Message.user("Before."),
+                Message.system([
+                  { type: "text", text: "Update.", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+                ]),
+                Message.assistant("After."),
+              ],
+            }),
+            (body, headers) => {
+              expect(markers(body)).toEqual([ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" }])
+              expect(body.messages.some((message) => message.role === "system")).toBe(target === opus48)
+              expect(body.cache_control).toEqual({ type: "ephemeral", ttl })
+              expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
+            },
+          )
+        }
+      }
+    }),
+  )
+
   it.effect("keeps generated 5m markers and omits the extended beta for unset or 5m configuration", () =>
     Effect.gen(function* () {
       for (const cacheControl of [undefined, { type: "ephemeral" }, { type: "ephemeral", ttl: "5m" }]) {
@@ -2419,9 +2448,7 @@ describe("Anthropic Messages route", () => {
             prompt: "hello",
           }),
           (body, headers) => {
-            expect(markers(body)).toEqual([
-              cacheControl ? { type: "ephemeral" } : { type: "ephemeral", ttl: "1h" },
-            ])
+            expect(markers(body)).toEqual([cacheControl ? { type: "ephemeral" } : { type: "ephemeral", ttl: "1h" }])
             expect(body.cache_control).toEqual(cacheControl)
             expect(headers["anthropic-beta"]).not.toContain("extended-cache-ttl-2025-04-11")
           },

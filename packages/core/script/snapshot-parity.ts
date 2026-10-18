@@ -668,7 +668,10 @@ async function listing(data: string, tree: string) {
     .split("\n")
     .filter(Boolean)
   for (const store of stores) {
-    const result = await $`git --git-dir ${store} ls-tree -r -z ${tree}`.env(gitEnvironment(process.env)).quiet().nothrow()
+    const result = await $`git --git-dir ${store} ls-tree -r -z ${tree}`
+      .env(gitEnvironment(process.env))
+      .quiet()
+      .nothrow()
     if (result.exitCode === 0) return result.stdout.toString().split("\0").filter(Boolean)
   }
   return null

@@ -3,13 +3,17 @@ import { CacheHint, LLM, LanguageModel, Message } from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { AnthropicMessagesBody } from "@opencode/ai/protocols/anthropic-messages"
 import { compileRequest } from "@opencode/ai/route/client"
+import { LLMClient, RequestExecutor } from "@opencode/ai/route"
 import { Agent } from "@opencode/schema/agent"
+import { Document, Info as ConfigInfo } from "@opencode/schema/config"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
 import { ConfigProvider, DateTime, Effect, Layer, Schema } from "effect"
-import { Headers } from "effect/http"
+import { Headers, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { AISDKNative } from "@opencode/core/aisdk-native"
 import { Credential } from "@opencode/core/credential"
+import { Config } from "@opencode/core/config"
+import { ConfigProviderPlugin } from "@opencode/core/config/plugin/provider"
 import { Integration } from "@opencode/core/integration"
 import { Compatibility, ID, Info, Model, VariantID } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
@@ -17,12 +21,12 @@ import { Variant } from "@opencode/core/variant"
 import { ModelResolver } from "@opencode/core/model-resolver"
 import { AISDK } from "@opencode/core/aisdk"
 import { Location } from "@opencode/core/location"
-import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHost } from "@opencode/core/plugin/host"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
-import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Npm } from "@opencode/util/npm"
 import { it, testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
@@ -135,16 +139,44 @@ describe("ModelResolver", () => {
     }),
   )
 
-  context.effect("lets a session.context request-level cacheControl override the native route default", () =>
+  context.effect("carries config TTL through ModelResolver and session.context into encoded bytes and headers", () =>
     Effect.gen(function* () {
-      const info = model(Provider.aisdk("@ai-sdk/anthropic"), {
-        providerID: Provider.ID.make("anthropic"),
-        modelID: "claude-sonnet-4-5",
-        settings: { cacheControl: { type: "ephemeral", ttl: "1h" } },
-      })
-      const selected = yield* ModelResolver.fromCatalogModel(
-        info,
-        Credential.Key.make({ type: "key", key: "fixture" }),
+      const host = yield* PluginHost.make(yield* Plugin.Service)
+      yield* ConfigProviderPlugin.Plugin.effect(host).pipe(
+        Effect.provide(
+          Config.testLayer([
+            new Document({
+              type: "document",
+              info: Schema.decodeUnknownSync(ConfigInfo)({
+                providers: {
+                  "cache-ttl": {
+                    package: "@opencode/ai/providers/anthropic",
+                    headers: { "anthropic-beta": "fixture-beta" },
+                    settings: {
+                      apiKey: "fixture",
+                      baseURL: "https://api.anthropic.test/v1/",
+                      cacheControl: { type: "ephemeral", ttl: "1h" },
+                    },
+                    models: {
+                      "claude-sonnet-4-5": {
+                        capabilities: { tools: true, input: ["text"], output: ["text"] },
+                        limit: { context: 128_000, output: 1024 },
+                      },
+                    },
+                  },
+                },
+              }),
+            }),
+          ]),
+        ),
+      )
+      const info = yield* Model.Service.use((models) =>
+        models.get(Provider.ID.make("cache-ttl"), Model.ID.make("claude-sonnet-4-5")),
+      )
+      if (!info) throw new Error("Configured cache-TTL model was not materialized")
+      expect(info.settings?.cacheControl).toEqual({ type: "ephemeral", ttl: "1h" })
+      const selected = yield* ModelResolver.Service.use((resolver) => resolver.resolveModel(info)).pipe(
+        Effect.provide(ModelResolver.layer),
       )
       const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
       const input = {
@@ -157,30 +189,56 @@ describe("ModelResolver", () => {
           location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
         }),
         agent: Agent.ID.make("build"),
-        model: SessionRunnerModel.resolved(selected, info),
+        model: selected,
         system: [
           { type: "text" as const, text: "manual", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
           { type: "text" as const, text: "baseline" },
         ],
         messages: [Message.user("hello")],
       }
-      const baseline = yield* requests.primary(input)
-      const before = yield* compileRequest(baseline.request)
-      expect(controls(yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(before.body))).toEqual(
-        Array.from({ length: 3 }, () => ({ type: "ephemeral", ttl: "1h" })),
+      const sent: Array<{ body: AnthropicMessagesBody; headers: Readonly<Record<string, string>> }> = []
+      const http = HttpClient.make((request) =>
+        Effect.gen(function* () {
+          const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie)
+          const text = yield* Effect.promise(() => web.text())
+          const body = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(AnthropicMessagesBody))(text).pipe(
+            Effect.orDie,
+          )
+          sent.push({ body, headers: request.headers })
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}\n\n' +
+                'data: {"type":"message_stop"}\n\n',
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+          )
+        }),
       )
-      const hooks = yield* PluginHooks.Service
-      yield* hooks.register("session", "context", (event) =>
+      const client = Layer.fresh(
+        LLMClient.layer.pipe(
+          Layer.provide(RequestExecutor.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, http)))),
+        ),
+      )
+      const baseline = yield* requests.primary(input)
+      yield* LLMClient.generate(baseline.request).pipe(Effect.provide(client))
+      yield* host.session.hook("context", (event) =>
         Effect.sync(() => {
           event.options.cacheControl = { type: "ephemeral", ttl: "5m" }
         }),
       )
       const overridden = yield* requests.primary(input)
       expect(overridden.request.providerOptions?.cacheControl).toEqual({ type: "ephemeral", ttl: "5m" })
-      const prepared = yield* compileRequest(overridden.request)
-      const body = yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(prepared.body)
-      expect(controls(body)).toEqual(Array.from({ length: 3 }, () => ({ type: "ephemeral" })))
-      expect(body.cache_control).toEqual({ type: "ephemeral", ttl: "5m" })
+      yield* LLMClient.generate(overridden.request).pipe(Effect.provide(client))
+      expect(sent).toHaveLength(2)
+      expect(controls(sent[0]!.body)).toEqual(Array.from({ length: 3 }, () => ({ type: "ephemeral", ttl: "1h" })))
+      expect(sent[0]!.body.cache_control).toEqual({ type: "ephemeral", ttl: "1h" })
+      expect(controls(sent[1]!.body)).toEqual(Array.from({ length: 3 }, () => ({ type: "ephemeral" })))
+      expect(sent[1]!.body.cache_control).toEqual({ type: "ephemeral", ttl: "5m" })
+      expect(sent.map((request) => request.headers["anthropic-beta"])).toEqual([
+        "fixture-beta,interleaved-thinking-2025-05-14",
+        "fixture-beta,interleaved-thinking-2025-05-14",
+      ])
     }).pipe(
       Effect.provideService(
         SessionModelTransport.Service,

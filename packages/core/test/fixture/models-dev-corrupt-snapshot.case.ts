@@ -18,15 +18,17 @@ for (const broken of [false, true]) {
   test(`corrupt bundled models.dev bytes remain fatal with ${broken ? "failed" : "empty"} KV`, async () => {
     const http = HttpClient.make(() => Effect.die(new Error("Unexpected HTTP request")))
     const kv = Layer.mock(KV.Service, {
-      get: () => broken ? Effect.die(new Error("KV read failed")) : Effect.undefined,
+      get: () => (broken ? Effect.die(new Error("KV read failed")) : Effect.undefined),
       set: () => Effect.void,
       remove: () => Effect.void,
     })
-    const layer = Layer.fresh(AppNodeBuilder.build(LayerNode.group([ModelsDev.node, Bus.node]), [
-      ModelsDev.node.replace(ModelsDev.configured({ fetch: false })),
-      LayerNodePlatform.httpClient.replace(Layer.succeed(HttpClient.HttpClient, http)),
-      KV.node.replace(kv),
-    ]))
+    const layer = Layer.fresh(
+      AppNodeBuilder.build(LayerNode.group([ModelsDev.node, Bus.node]), [
+        ModelsDev.node.replace(ModelsDev.configured({ fetch: false })),
+        LayerNodePlatform.httpClient.replace(Layer.succeed(HttpClient.HttpClient, http)),
+        KV.node.replace(kv),
+      ]),
+    )
     const exit = await Effect.runPromiseExit(
       ModelsDev.Service.use((service) => service.get()).pipe(Effect.scoped, Effect.provide(layer)),
     )

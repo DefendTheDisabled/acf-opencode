@@ -88,7 +88,9 @@ async function gitInit(dir: string) {
   await git`git init -q`.cwd(dir).quiet()
   await Bun.write(path.join(dir, ".git", "info", "exclude"), ".bench-ready\n")
   await git`git -c core.fsmonitor=false add -A`.cwd(dir).quiet()
-  await git`git -c user.email=bench@opencode.test -c user.name=Bench commit -q --no-gpg-sign -m initial`.cwd(dir).quiet()
+  await git`git -c user.email=bench@opencode.test -c user.name=Bench commit -q --no-gpg-sign -m initial`
+    .cwd(dir)
+    .quiet()
 }
 
 async function reset(dir: string) {
