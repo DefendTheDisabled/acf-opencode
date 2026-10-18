@@ -2395,7 +2395,11 @@ describe("Anthropic Messages route", () => {
               messages: [
                 Message.user("Before."),
                 Message.system([
-                  { type: "text", text: "Update.", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+                  {
+                    type: "text",
+                    text: "Update.",
+                    cache: new CacheHint({ type: "ephemeral", ttlSeconds: ttl === "5m" ? 3600 : undefined }),
+                  },
                 ]),
                 Message.assistant("After."),
               ],
