@@ -1,4 +1,4 @@
-import { Cause, Context, Duration, Effect, Layer, Option, Schedule, Schema, Semaphore } from "effect"
+import { Cause, Context, Duration, Effect, Layer, Option, Ref, Schedule, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/http"
 import { ModelsDev } from "@opencode/schema/models-dev"
 import { Money } from "@opencode/schema/money"
@@ -330,6 +330,7 @@ export const layer = (options?: Options) =>
       const key = cacheKey(source)
       const ttl = Duration.minutes(5)
       const lock = Semaphore.makeUnsafe(1)
+      const fallback = yield* Ref.make(false)
 
       const loadFromCache = Effect.fnUntraced(function* () {
         const value = yield* kv.get(key)
@@ -389,7 +390,11 @@ export const layer = (options?: Options) =>
         const cache = loadFromCache().pipe(
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterrupts(cause),
-            (cause) => Effect.logWarning("Failed to load models.dev catalog cache", { cause }).pipe(Effect.as(undefined)),
+            (cause) =>
+              Effect.logWarning("Failed to load models.dev catalog cache", { cause }).pipe(
+                Effect.andThen(Ref.set(fallback, true)),
+                Effect.as(undefined),
+              ),
           ),
         )
         const cached = options?.file ? undefined : yield* cache
@@ -404,6 +409,7 @@ export const layer = (options?: Options) =>
             return yield* fetchAndWrite()
           }),
         )
+        yield* Ref.set(fallback, false)
         return normalize(catalog)
       }).pipe(Effect.withSpan("ModelsDev.populate"), Effect.orDie)
 
@@ -419,14 +425,21 @@ export const layer = (options?: Options) =>
                 Effect.map(Option.some),
                 Effect.catchCauseIf(
                   (cause) => !Cause.hasInterrupts(cause),
-                  (cause) => Effect.logError("Failed to load models.dev catalog cache during refresh", { cause }).pipe(
-                    Effect.as(Option.none()),
-                  ),
+                  (cause) =>
+                    Effect.logError("Failed to load models.dev catalog cache during refresh", { cause }).pipe(
+                      Effect.as(Option.none()),
+                    ),
                 ),
               )
               // A successful cache miss is Some(undefined); only a cache-loading failure skips this cycle.
               if (Option.isNone(cached)) return
               const stored = cached.value
+              // A recovered cache must replace a memoized boot fallback even when it needs no fetch or rewrite.
+              if (stored && (yield* Ref.get(fallback))) {
+                yield* invalidate
+                yield* bus.publish(ModelsDev.Event.Refreshed, {}, { global: true })
+                yield* Ref.set(fallback, false)
+              }
               if (!force && stored && Date.now() - stored.updatedAt < Duration.toMillis(ttl)) return
               const text = yield* fetchApi()
               const digest = bodyDigest(text)
@@ -438,6 +451,7 @@ export const layer = (options?: Options) =>
               yield* writeCache(text, digest)
               yield* invalidate
               yield* bus.publish(ModelsDev.Event.Refreshed, {}, { global: true })
+              yield* Ref.set(fallback, false)
             }),
           )
           .pipe(
