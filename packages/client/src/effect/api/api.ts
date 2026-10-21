@@ -1577,6 +1577,20 @@ export type IntegrationCommandStatusOperation<E = never> = (
   input: IntegrationCommandStatusInput,
 ) => Effect.Effect<IntegrationCommandStatusOutput, E>
 
+export type IntegrationActionRunInput = {
+  readonly integrationID: Integration.ID
+  readonly actionID: Integration.ActionID
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly answer?: Form.Answer | undefined
+}
+export type IntegrationActionRunOutput = {
+  readonly location: Location.PublicRef
+  readonly data: Integration.ActionResult
+}
+export type IntegrationActionRunOperation<E = never> = (
+  input: IntegrationActionRunInput,
+) => Effect.Effect<IntegrationActionRunOutput, E>
+
 export type IntegrationCommandCancelInput = {
   readonly integrationID: Integration.ID
   readonly attemptID: Integration.AttemptID
@@ -1606,6 +1620,7 @@ export interface IntegrationApi<E = never> {
     readonly status: IntegrationCommandStatusOperation<E>
     readonly cancel: IntegrationCommandCancelOperation<E>
   }
+  readonly action: { readonly run: IntegrationActionRunOperation<E> }
 }
 
 export type McpListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }

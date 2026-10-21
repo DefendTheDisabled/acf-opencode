@@ -137,6 +137,8 @@ import type {
   IntegrationCommandConnectOutput,
   IntegrationCommandStatusInput,
   IntegrationCommandStatusOutput,
+  IntegrationActionRunInput,
+  IntegrationActionRunOutput,
   IntegrationCommandCancelInput,
   IntegrationCommandCancelOutput,
   McpListInput,
@@ -1356,6 +1358,21 @@ export function make(options: ClientOptions) {
               successStatus: 204,
               declaredStatuses: [400, 401, 404],
               empty: true,
+            },
+            requestOptions,
+          ),
+      },
+      action: {
+        run: (input: IntegrationActionRunInput, requestOptions?: RequestOptions) =>
+          request<IntegrationActionRunOutput>(
+            {
+              method: "POST",
+              path: `/api/integration/${encodeURIComponent(input.integrationID)}/action/${encodeURIComponent(input.actionID)}`,
+              query: { location: input["location"] },
+              body: { answer: input["answer"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
             },
             requestOptions,
           ),

@@ -210,6 +210,23 @@ export const IntegrationGroup = HttpApiGroup.make("server.integration")
       ),
   )
   .add(
+    HttpApiEndpoint.post("integration.action.run", "/api/integration/:integrationID/action/:actionID", {
+      params: { integrationID: Integration.ID, actionID: Integration.ActionID },
+      query: LocationQuery,
+      payload: Schema.Struct({ answer: Schema.optional(Form.Answer) }),
+      success: Location.response(Integration.ActionResult),
+      error: [IntegrationNotFoundError, InvalidRequestError],
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "integration.action.run",
+          summary: "Run integration action",
+          description: "Run an integration action, such as account management, and return its result.",
+        }),
+      ),
+  )
+  .add(
     HttpApiEndpoint.delete("integration.command.cancel", "/api/integration/:integrationID/connect/command/:attemptID", {
       params: { integrationID: Integration.ID, attemptID: Integration.AttemptID },
       query: LocationQuery,

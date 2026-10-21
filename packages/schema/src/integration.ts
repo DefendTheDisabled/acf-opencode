@@ -58,6 +58,29 @@ export const Method = Schema.Union([OAuthMethod, CommandMethod, KeyMethod, Exter
   .annotate({ identifier: "Integration.Method" })
 export type Method = typeof Method.Type
 
+export const ActionID = Schema.String.pipe(
+  Schema.brand("Integration.ActionID"),
+  Schema.annotate({ identifier: "Integration.ActionID" }),
+)
+export type ActionID = typeof ActionID.Type
+
+/** A task an integration offers besides signing in, such as managing its accounts. It never stores a credential. */
+export interface Action extends Schema.Schema.Type<typeof Action> {}
+export const Action = Schema.Struct({
+  id: ActionID,
+  label: Schema.String,
+  form: optional(Form.Fields),
+}).annotate({ identifier: "Integration.Action" })
+
+/** What an action reports: `message` as a notification, and an optional longer `report` to show in a dialog. */
+export interface ActionResult extends Schema.Schema.Type<typeof ActionResult> {}
+export const ActionResult = Schema.Struct({
+  message: Schema.String,
+  title: optional(Schema.String),
+  variant: optional(Schema.Literals(["info", "success", "warning", "error"])),
+  report: optional(Schema.String),
+}).annotate({ identifier: "Integration.ActionResult" })
+
 const Updated = ephemeral({
   type: "integration.updated",
   schema: {},
@@ -76,6 +99,8 @@ export const Info = Schema.Struct({
   name: Schema.String,
   metadata: optional(Schema.Record(Schema.String, Schema.Any)),
   methods: Schema.Array(Method),
+  /** Present only when the integration offers an action. */
+  actions: optional(Schema.Array(Action)),
   connections: Schema.Array(Connection.Info),
 }).annotate({ identifier: "Integration.Info" })
 export interface Info extends Schema.Schema.Type<typeof Info> {}

@@ -143,6 +143,8 @@ import type {
   IntegrationCommandConnectOutput,
   IntegrationCommandStatusInput,
   IntegrationCommandStatusOutput,
+  IntegrationActionRunInput,
+  IntegrationActionRunOutput,
   IntegrationCommandCancelInput,
   IntegrationCommandCancelOutput,
   McpListInput,
@@ -997,6 +999,15 @@ const EndpointIntegrationCommandStatus =
       }).pipe(Effect.mapError(mapClientError)),
     )
 
+const EndpointIntegrationActionRun = (raw: RawClient["server.integration"]) => (input: IntegrationActionRunInput) =>
+  preserveEffect<IntegrationActionRunOutput>()(
+    raw["integration.action.run"]({
+      params: { integrationID: input["integrationID"], actionID: input["actionID"] },
+      query: { location: input["location"] },
+      payload: { answer: input["answer"] },
+    }).pipe(Effect.mapError(mapClientError)),
+  )
+
 const EndpointIntegrationCommandCancel =
   (raw: RawClient["server.integration"]) => (input: IntegrationCommandCancelInput) =>
     preserveEffect<IntegrationCommandCancelOutput>()(
@@ -1022,6 +1033,7 @@ const adaptGroupIntegration = (raw: RawClient["server.integration"]) => ({
     status: EndpointIntegrationCommandStatus(raw),
     cancel: EndpointIntegrationCommandCancel(raw),
   },
+  action: { run: EndpointIntegrationActionRun(raw) },
 })
 
 const EndpointMcpList = (raw: RawClient["server.mcp"]) => (input?: McpListInput) =>

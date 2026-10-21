@@ -7070,6 +7070,145 @@
         "summary": "Cancel command connection"
       }
     },
+    "/api/integration/{integrationID}/action/{actionID}": {
+      "post": {
+        "tags": ["integration"],
+        "operationId": "integration.action.run",
+        "parameters": [
+          {
+            "name": "integrationID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Integration.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "actionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Integration.ActionID"
+            },
+            "required": true
+          },
+          {
+            "name": "location",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "directory": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false,
+            "style": "deepObject",
+            "explode": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "$ref": "#/components/schemas/Location.PublicRef"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Integration.ActionResult"
+                    }
+                  },
+                  "required": ["location", "data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "IntegrationNotFoundError | LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/IntegrationNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Run an integration action, such as account management, and return its result.",
+        "summary": "Run integration action",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "answer": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Form.Answer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
+      }
+    },
     "/api/mcp": {
       "get": {
         "tags": ["mcp"],
@@ -15339,6 +15478,18 @@
           "$ref": "#/components/schemas/Form.Field"
         }
       },
+      "Form.Fields_4": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "$ref": "#/components/schemas/Form.Field"
+          }
+        ],
+        "minItems": 1,
+        "items": {
+          "$ref": "#/components/schemas/Form.Field"
+        }
+      },
       "Form.ID": {
         "type": "string",
         "pattern": "^frm_"
@@ -15852,6 +16003,45 @@
         "required": ["_tag", "actualBytes", "maxBytes", "message"],
         "additionalProperties": false
       },
+      "Integration.Action": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Integration.ActionID"
+          },
+          "label": {
+            "type": "string"
+          },
+          "form": {
+            "$ref": "#/components/schemas/Form.Fields_4"
+          }
+        },
+        "required": ["id", "label"],
+        "additionalProperties": false
+      },
+      "Integration.ActionID": {
+        "type": "string"
+      },
+      "Integration.ActionResult": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "variant": {
+            "type": "string",
+            "enum": ["info", "success", "warning", "error"]
+          },
+          "report": {
+            "type": "string"
+          }
+        },
+        "required": ["message"],
+        "additionalProperties": false
+      },
       "Integration.AttemptEncoded": {
         "type": "object",
         "properties": {
@@ -16359,6 +16549,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Integration.Method"
+            }
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Integration.Action"
             }
           },
           "connections": {
@@ -19805,6 +20001,10 @@
             },
             "required": ["body"],
             "additionalProperties": false
+          },
+          "retryAfterMs": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "required": ["type", "message"],

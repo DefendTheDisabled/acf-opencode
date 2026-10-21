@@ -190,6 +190,8 @@ export type IntegrationMethodID = string
 
 export type IntegrationEnvMethod = { type: "env"; names: Array<string> }
 
+export type IntegrationActionID = string
+
 export type CredentialID = string
 
 export type ConnectionStatus = { status: "needs_auth"; message: string; url?: string }
@@ -221,6 +223,13 @@ export type IntegrationCommandAttemptStatus =
       status: "expired"
       time: { created: number | "Infinity" | "-Infinity" | "NaN"; expires: number | "Infinity" | "-Infinity" | "NaN" }
     }
+
+export type IntegrationActionResult = {
+  message: string
+  title?: string
+  variant?: "info" | "success" | "warning" | "error"
+  report?: string
+}
 
 export type McpStatusConnected = { status: "connected" }
 
@@ -2460,6 +2469,8 @@ export type IntegrationKeyMethod = { type: "key"; label?: string; form?: FormFie
 
 export type IntegrationExternalMethod = { id: IntegrationMethodID; type: "external"; label: string; form?: FormFields }
 
+export type IntegrationAction = { id: IntegrationActionID; label: string; form?: FormFields }
+
 export type FormInfo1 = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields2 }
 
 export type SessionMessageInfo =
@@ -2562,6 +2573,7 @@ export type IntegrationInfo = {
   name: string
   metadata?: { [x: string]: any }
   methods: Array<IntegrationMethod>
+  actions?: Array<IntegrationAction>
   connections: Array<ConnectionInfo>
 }
 
@@ -5132,6 +5144,17 @@ export type IntegrationCommandStatusInput = {
 }
 
 export type IntegrationCommandStatusOutput = { location: LocationPublicRef; data: IntegrationCommandAttemptStatus }
+
+export type IntegrationActionRunInput = {
+  readonly integrationID: { readonly integrationID: string; readonly actionID: string }["integrationID"]
+  readonly actionID: { readonly integrationID: string; readonly actionID: string }["actionID"]
+  readonly location?: { readonly location?: { readonly directory?: string | undefined } | undefined }["location"]
+  readonly answer?: {
+    readonly answer?: { readonly [x: string]: string | number | boolean | ReadonlyArray<string> } | undefined
+  }["answer"]
+}
+
+export type IntegrationActionRunOutput = { location: LocationPublicRef; data: IntegrationActionResult }
 
 export type IntegrationCommandCancelInput = {
   readonly integrationID: { readonly integrationID: string; readonly attemptID: string }["integrationID"]
