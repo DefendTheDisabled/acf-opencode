@@ -160,7 +160,8 @@ async function main() {
     }
     for (const entry of pending) {
       writeFileSync(absolute(entry[0]), entry[1])
-      if (!readFileSync(absolute(entry[0])).equals(entry[1])) throw new Error(`rollback verification failed: ${entry[0]}`)
+      if (!readFileSync(absolute(entry[0])).equals(entry[1]))
+        throw new Error(`rollback verification failed: ${entry[0]}`)
       console.error(`   restored ${entry[0]}`)
     }
     pending.clear()
@@ -220,7 +221,8 @@ async function main() {
 
   const problems: string[] = []
   if (selected.length === 0) problems.push(`filter selected no mutants: ${JSON.stringify(filter)}`)
-  if (abortAfterApply && !captureDirty) problems.push("MUTATION_TEST_ABORT_AFTER_APPLY requires MUTATION_CAPTURE_DIRTY=1")
+  if (abortAfterApply && !captureDirty)
+    problems.push("MUTATION_TEST_ABORT_AFTER_APPLY requires MUTATION_CAPTURE_DIRTY=1")
   if (abortAfterApply && !selected.some((mutant) => mutant.id === abortAfterApply))
     problems.push(`MUTATION_TEST_ABORT_AFTER_APPLY does not name a selected mutant: ${abortAfterApply}`)
   for (const file of targets)
@@ -249,7 +251,9 @@ async function main() {
       const text = data.toString("utf8")
       const hits = occurrences(text, adapt(text, edit).find)
       if (hits !== 1)
-        problems.push(`${mutant.id}: find matched ${hits} times in ${edit.file} (need exactly 1): ${edit.find.split("\n")[0]}`)
+        problems.push(
+          `${mutant.id}: find matched ${hits} times in ${edit.file} (need exactly 1): ${edit.find.split("\n")[0]}`,
+        )
     }
   }
 
@@ -279,7 +283,9 @@ async function main() {
   console.log(`platform  ${process.platform}`)
   console.log(`mutants   ${selected.length} of ${manifest.length}${filter ? ` (filter "${filter}")` : ""}`)
   console.log(`sources   ${targets.join(", ")}`)
-  console.log(`tree      ${startDirt.length === 0 ? "clean" : captureDirty ? "dirty (durably captured)" : "dirty (allowed)"}`)
+  console.log(
+    `tree      ${startDirt.length === 0 ? "clean" : captureDirty ? "dirty (durably captured)" : "dirty (allowed)"}`,
+  )
   if (durable.active) console.log(`capture   ${durable.active.directory}`)
   console.log("")
 
@@ -296,7 +302,9 @@ async function main() {
     let result = await go()
     let attempt = 1
     while (result.outcome !== "survived" && attempt < attempts) {
-      console.log(`baseline  RED  ${result.pass} pass / ${result.fail} fail  ${label(suite)} - retrying (${attempt + 1} of ${attempts})`)
+      console.log(
+        `baseline  RED  ${result.pass} pass / ${result.fail} fail  ${label(suite)} - retrying (${attempt + 1} of ${attempts})`,
+      )
       result = await go()
       attempt++
     }
@@ -305,7 +313,9 @@ async function main() {
       `baseline  ${result.outcome === "survived" ? "green" : "RED"}  ${result.pass} pass / ${result.fail} fail / ${result.skip} skip  ${label(suite)}${unstable}`,
     )
     if (result.outcome !== "survived") {
-      console.error(`\n!! baseline is not green (${result.why || result.outcome}) - a kill measured against it proves nothing.`)
+      console.error(
+        `\n!! baseline is not green (${result.why || result.outcome}) - a kill measured against it proves nothing.`,
+      )
       console.error(result.output.trim().split("\n").slice(-25).join("\n"))
       if (durable.active) {
         MutationCapture.close(durable.active)
@@ -384,7 +394,14 @@ async function main() {
         ? { ...classify("", -1), outcome: "errored" as const, why: misses.join("; ") }
         : await applyAndRun(drafts, mutant)
     restore(mutant)
-    results.push({ id: mutant.id, expect: mutant.expect, outcome: result.outcome, why: result.why, pass: result.pass, fail: result.fail })
+    results.push({
+      id: mutant.id,
+      expect: mutant.expect,
+      outcome: result.outcome,
+      why: result.why,
+      pass: result.pass,
+      fail: result.fail,
+    })
     const mark = result.outcome === mutant.expect ? " " : "!"
     console.log(
       `${mark} ${result.outcome.toUpperCase().padEnd(8)} expect=${mutant.expect.padEnd(8)} ${mutant.id.padEnd(32)} ${result.pass} pass / ${result.fail} fail${result.why ? `  <- ${result.why}` : ""}`,
@@ -431,7 +448,8 @@ async function main() {
   for (const result of errored) console.log(`\nERRORED  ${result.id}\n  ${result.why}`)
   if (unexpected.length > 0) {
     console.log(`\n${unexpected.length} outcome(s) disagree with the manifest:`)
-    for (const result of unexpected) console.log(`  ${result.id}: expected ${result.expect}, observed ${result.outcome}`)
+    for (const result of unexpected)
+      console.log(`  ${result.id}: expected ${result.expect}, observed ${result.outcome}`)
     process.exit(1)
   }
   console.log("\nall outcomes match the manifest")

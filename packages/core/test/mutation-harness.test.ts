@@ -31,7 +31,9 @@ const calibrate = (...names: Array<keyof typeof cases | "missing">) =>
 beforeAll(async () => {
   state.directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "mutation-calibration-")))
   await Promise.all(
-    Object.entries(cases).map(([name, lines]) => fs.writeFile(file(name as keyof typeof cases), lines.join("\n") + "\n")),
+    Object.entries(cases).map(([name, lines]) =>
+      fs.writeFile(file(name as keyof typeof cases), lines.join("\n") + "\n"),
+    ),
   )
 })
 afterAll(() => fs.rm(state.directory, { recursive: true, force: true }))
@@ -79,46 +81,34 @@ describe("mutation harness calibration", () => {
     ])
   })
 
-  test(
-    "a requested timeout reaches the test process",
-    async () => {
-      const result = await run({
-        repository,
-        runner: process.execPath,
-        suite: { package: "core", files: [file("slow")] },
-        timeout: "200",
-      })
-      expect({ outcome: result.outcome, fail: result.fail }).toEqual({ outcome: "killed", fail: 1 })
-    },
-    60_000,
-  )
+  test("a requested timeout reaches the test process", async () => {
+    const result = await run({
+      repository,
+      runner: process.execPath,
+      suite: { package: "core", files: [file("slow")] },
+      timeout: "200",
+    })
+    expect({ outcome: result.outcome, fail: result.fail }).toEqual({ outcome: "killed", fail: 1 })
+  }, 60_000)
 
-  test(
-    "a passing selection is green, and its test ran on the harness's own executable",
-    async () => {
-      const result = await calibrate("pass")
-      expect({ outcome: result.outcome, pass: result.pass, fail: result.fail }).toEqual({
-        outcome: "survived",
-        pass: 1,
-        fail: 0,
-      })
-      expect(result.output).toContain(`calibration-runtime=${process.execPath}`)
-    },
-    60_000,
-  )
+  test("a passing selection is green, and its test ran on the harness's own executable", async () => {
+    const result = await calibrate("pass")
+    expect({ outcome: result.outcome, pass: result.pass, fail: result.fail }).toEqual({
+      outcome: "survived",
+      pass: 1,
+      fail: 0,
+    })
+    expect(result.output).toContain(`calibration-runtime=${process.execPath}`)
+  }, 60_000)
 
-  test(
-    "an assertion failure is a kill",
-    async () => {
-      const result = await calibrate("fail")
-      expect({ outcome: result.outcome, fail: result.fail, errors: result.errors }).toEqual({
-        outcome: "killed",
-        fail: 1,
-        errors: 0,
-      })
-    },
-    60_000,
-  )
+  test("an assertion failure is a kill", async () => {
+    const result = await calibrate("fail")
+    expect({ outcome: result.outcome, fail: result.fail, errors: result.errors }).toEqual({
+      outcome: "killed",
+      fail: 1,
+      errors: 0,
+    })
+  }, 60_000)
 
   for (const [name, selection] of [
     ["a skip-only selection", ["skip"]],
@@ -127,12 +117,8 @@ describe("mutation harness calibration", () => {
     ["a passing file beside one that fails to load", ["pass", "load"]],
     ["a test path that does not exist", ["missing"]],
   ] as const)
-    test(
-      `${name} is an error, never a kill or a green baseline`,
-      async () => {
-        const result = await calibrate(...selection)
-        expect(result.outcome, `${result.why}\n${result.output}`).toBe("errored")
-      },
-      60_000,
-    )
+    test(`${name} is an error, never a kill or a green baseline`, async () => {
+      const result = await calibrate(...selection)
+      expect(result.outcome, `${result.why}\n${result.output}`).toBe("errored")
+    }, 60_000)
 })

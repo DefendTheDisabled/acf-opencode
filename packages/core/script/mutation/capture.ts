@@ -81,8 +81,7 @@ export namespace MutationCapture {
   function parseFile(value: unknown, root: string): FileRecord {
     if (!object(value)) fail("file record is not an object")
     if (typeof value.file !== "string") fail("file record has no path")
-    if (typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256))
-      fail(`invalid hash for ${value.file}`)
+    if (typeof value.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.sha256)) fail(`invalid hash for ${value.file}`)
     if (typeof value.data !== "string") fail(`missing bytes for ${value.file}`)
     location(root, value.file)
     const result = { file: value.file, sha256: value.sha256, data: value.data }
@@ -142,14 +141,16 @@ export namespace MutationCapture {
   }
 
   async function alive(pid: number) {
-    return Promise.resolve()
-      .then(() => {
-        process.kill(pid, 0)
-        return true
-      })
-      // Only an authoritative "no such process" proves orphanhood. Permission and platform errors
-      // fail closed as live, because recovering a capture owned by a running process is destructive.
-      .catch((error: unknown) => !(object(error) && error.code === "ESRCH"))
+    return (
+      Promise.resolve()
+        .then(() => {
+          process.kill(pid, 0)
+          return true
+        })
+        // Only an authoritative "no such process" proves orphanhood. Permission and platform errors
+        // fail closed as live, because recovering a capture owned by a running process is destructive.
+        .catch((error: unknown) => !(object(error) && error.code === "ESRCH"))
+    )
   }
 
   function restore(active: Active) {
@@ -172,7 +173,8 @@ export namespace MutationCapture {
       )
 
     for (const entry of reads) {
-      if (!entry.current.equals(entry.original)) writeFileSync(location(active.record.root, entry.entry.file), entry.original)
+      if (!entry.current.equals(entry.original))
+        writeFileSync(location(active.record.root, entry.entry.file), entry.original)
     }
     return verify(active)
   }
@@ -201,7 +203,8 @@ export namespace MutationCapture {
     for (const entry of staged) {
       const match = /^staging-(\d+)-/.exec(entry.name)
       const pid = match ? Number(match[1]) : 0
-      if (pid > 0 && (await alive(pid))) fail(`capture staging belongs to live harness pid ${pid}; refusing concurrent run`)
+      if (pid > 0 && (await alive(pid)))
+        fail(`capture staging belongs to live harness pid ${pid}; refusing concurrent run`)
       console.error(`!! removing incomplete orphaned mutation capture ${entry.name}; no source mutation was armed`)
       rmSync(resolve(directory, entry.name), { recursive: true, force: false })
     }

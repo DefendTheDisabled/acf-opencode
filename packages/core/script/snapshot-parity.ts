@@ -590,7 +590,9 @@ async function run(name: string, scenario: Scenario) {
         }).pipe(Effect.exit),
       )
       // A refused restore (CP-ocp-056) records its reason and path, so intended refusals can be told from regressions.
-      .then((exit) => (exit._tag === "Success" ? { ok: exit.value } : { error: true, ...refusal(Cause.squash(exit.cause)) }))
+      .then((exit) =>
+        exit._tag === "Success" ? { ok: exit.value } : { error: true, ...refusal(Cause.squash(exit.cause)) },
+      )
   const tree = (label: string) => {
     const id = trees.get(label)
     if (!id) throw new Error(`no tree ${label}`)

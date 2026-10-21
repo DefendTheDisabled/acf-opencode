@@ -174,12 +174,10 @@ describe("Session.revert files", () => {
           const plugins = yield* Plugin.Service
           yield* plugins.awaitActivation
           const seen: string[] = []
-          yield* bus
-            .subscribe([SessionEvent.RevertEvent.Staged, SessionEvent.RevertEvent.Cleared])
-            .pipe(
-              Stream.runForEach((event) => Effect.sync(() => seen.push(event.type))),
-              Effect.forkScoped({ startImmediately: true }),
-            )
+          yield* bus.subscribe([SessionEvent.RevertEvent.Staged, SessionEvent.RevertEvent.Cleared]).pipe(
+            Stream.runForEach((event) => Effect.sync(() => seen.push(event.type))),
+            Effect.forkScoped({ startImmediately: true }),
+          )
           const snapshot = yield* Snapshot.Service
           const before = yield* snapshot.capture()
           if (!before) throw new Error("Initial snapshot missing")

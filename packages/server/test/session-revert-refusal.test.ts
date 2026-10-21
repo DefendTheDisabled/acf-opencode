@@ -38,7 +38,9 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
       capture: () => Effect.succeed(Snapshot.ID.make("tree-current")),
       files: () => Effect.succeed([]),
       diff: () =>
-        Effect.succeed([{ file: "nested/inner.txt", patch: "", additions: 1, deletions: 0, status: "modified" as const }]),
+        Effect.succeed([
+          { file: "nested/inner.txt", patch: "", additions: 1, deletions: 0, status: "modified" as const },
+        ]),
       restore: (input) => {
         const next = outcome.next
         if (next === "failure") return Effect.fail(new Snapshot.Error({ operation: "restore", message: "Git failed" }))
@@ -102,9 +104,12 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
         ],
       },
     )
-    const fetch = Object.assign((input: string | URL | Request, init?: RequestInit) => handler(new Request(input, init)), {
-      preconnect: globalThis.fetch.preconnect,
-    })
+    const fetch = Object.assign(
+      (input: string | URL | Request, init?: RequestInit) => handler(new Request(input, init)),
+      {
+        preconnect: globalThis.fetch.preconnect,
+      },
+    )
     const api = OpenCode.make({ baseUrl: "http://opencode.local", fetch })
     const raw = (method: string, path: string, body?: unknown) =>
       Effect.promise(async () => {
@@ -121,7 +126,9 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
     const viaEffect = <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) =>
       effect.pipe(Effect.provide(FetchHttpClient.layer), Effect.provideService(FetchHttpClient.Fetch, fetch))
     const revision = () =>
-      raw("GET", `/api/session/${sessionID}`).pipe(Effect.map((result) => (result.body as { data: { revert?: { messageID: string } } }).data.revert))
+      raw("GET", `/api/session/${sessionID}`).pipe(
+        Effect.map((result) => (result.body as { data: { revert?: { messageID: string } } }).data.revert),
+      )
 
     const created = yield* raw("POST", "/api/session", { location: { directory: tmp.path } })
     const sessionID = Session.ID.make((created.body as { data: { id: string } }).data.id)
@@ -131,7 +138,8 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
 
     // Undo refused at a nested repository: the exact wire body, then the promise client's thrown Error.
     outcome.next = { reason: "nested_repository_boundary", path: "nested/" }
-    const message = "Undo refused: nested/ is inside a separate Git repository, which is never changed. No files were changed."
+    const message =
+      "Undo refused: nested/ is inside a separate Git repository, which is never changed. No files were changed."
     expect(yield* raw("POST", stage, { messageID: ids.user })).toEqual({
       status: 409,
       body: { _tag: "SnapshotRefusalError", reason: "nested_repository_boundary", path: "nested/", sessionID, message },
@@ -151,7 +159,11 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
         return yield* client.session.revert.stage({ sessionID, messageID: ids.user }).pipe(Effect.flip)
       }),
     )
-    expect(decoded).toMatchObject({ _tag: "SnapshotRefusalError", reason: "nested_repository_boundary", path: "nested/" })
+    expect(decoded).toMatchObject({
+      _tag: "SnapshotRefusalError",
+      reason: "nested_repository_boundary",
+      path: "nested/",
+    })
     expect(yield* revision()).toBeUndefined()
 
     // A path that is unsafe to show, or longer than 512 code points, is omitted, never echoed. 512 still shows.
