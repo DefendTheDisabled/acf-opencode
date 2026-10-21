@@ -1,7 +1,13 @@
 import { Session } from "@opencode/core/session"
 import type { Snapshot } from "@opencode/core/snapshot"
-import { MessageNotFoundError, SessionNotFoundError, UnknownError } from "@opencode/protocol/errors"
-import { Effect } from "effect"
+import {
+  MessageNotFoundError,
+  SessionNotFoundError,
+  SnapshotRefusalError,
+  UnknownError,
+} from "@opencode/protocol/errors"
+import { Snapshot as SnapshotSchema } from "@opencode/schema/snapshot"
+import { Effect, Schema } from "effect"
 
 export function missingSession(error: Session.NotFoundError) {
   return new SessionNotFoundError({
@@ -26,6 +32,47 @@ export function failedMessageDecode(error: Session.MessageDecodeError) {
       Effect.fail(new UnknownError({ message: "Unexpected server error. Check server logs for details.", ref })),
     ),
   )
+}
+
+const isRefusal = Schema.is(SnapshotSchema.Refusal)
+const unsafePath = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+
+const refusalText: Record<SnapshotSchema.RefusalReason, (target: string) => string> = {
+  nested_repository_boundary: (target) => `${target} is inside a separate Git repository, which is never changed.`,
+  gitlink_pointer: (target) =>
+    `the snapshot records ${target} as a pointer to a separate Git repository, not as file content.`,
+  invalid_restore_target: (target) =>
+    `${target} is not a plain file that can be safely restored (for example, it is a directory or a link).`,
+}
+
+/**
+ * A refused undo or redo changed no file and the user can act on its reason, so it reaches the client as a 409.
+ * Any other restore failure keeps the generic log-reference response.
+ */
+export function failedRestore(operation: "stage" | "clear", sessionID: Session.ID) {
+  const fallback = failedSnapshot(`${operation} session revert`, sessionID)
+  return (error: Snapshot.Error): Effect.Effect<never, SnapshotRefusalError | UnknownError> => {
+    const refusal = error.operation === "restore" && isRefusal(error.refusal) ? error.refusal : undefined
+    if (!refusal) return fallback(error)
+    const path =
+      refusal.path !== undefined && Array.from(refusal.path).length <= 512 && !unsafePath.test(refusal.path)
+        ? refusal.path
+        : undefined
+    const action = operation === "stage" ? "Undo" : "Redo"
+    return Effect.logInfo(`refused ${operation} session revert`, { reason: refusal.reason, path }).pipe(
+      Effect.annotateLogs({ sessionID }),
+      Effect.andThen(
+        Effect.fail(
+          new SnapshotRefusalError({
+            reason: refusal.reason,
+            ...(path === undefined ? {} : { path }),
+            sessionID,
+            message: `${action} refused: ${refusalText[refusal.reason](path ?? "a selected path")} No files were changed.`,
+          }),
+        ),
+      ),
+    )
+  }
 }
 
 /** Snapshot repositories are host state clients cannot repair, so surface only a log reference. */

@@ -1,6 +1,7 @@
 import { Schema } from "effect"
 import { Skill } from "@opencode/schema/skill"
 import { Location } from "@opencode/schema/location"
+import { Snapshot } from "@opencode/schema/snapshot"
 
 export class LocationNotFoundError extends Schema.TaggedError<LocationNotFoundError>()(
   "LocationNotFoundError",
@@ -49,6 +50,18 @@ export class ConflictError extends Schema.TaggedError<ConflictError>()(
   {
     message: Schema.String,
     resource: Schema.optional(Schema.String),
+  },
+  { httpApiStatus: 409 },
+) {}
+
+/** Undo or redo was refused before it changed any file; `message` says why and is safe to show. */
+export class SnapshotRefusalError extends Schema.TaggedError<SnapshotRefusalError>()(
+  "SnapshotRefusalError",
+  {
+    reason: Snapshot.RefusalReason,
+    path: Schema.optional(Schema.String),
+    sessionID: Schema.String,
+    message: Schema.String,
   },
   { httpApiStatus: 409 },
 ) {}
