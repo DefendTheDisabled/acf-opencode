@@ -106,7 +106,8 @@ describe("subagent observer lifetime", () => {
                 sessionID: child.id,
                 description: "Review fixture",
                 prompt: "Review the fixture",
-                background: true,
+                // ACF (CP-ocp-055): the model-visible flag is `async`; `background` is refused.
+                async: true,
               },
             },
           })
