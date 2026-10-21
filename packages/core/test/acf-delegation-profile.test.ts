@@ -250,6 +250,46 @@ describe("DelegationProfile.resolve", () => {
     ).toEqual(refuse(DelegationText.refusal.invalidRecord("profiled")))
   })
 
+  test("a running recorded child keeps its P6 supplement after its target's list is removed (confirmation C1)", () => {
+    const empty = { id: "profiled", profiles: [] }
+    const running = child({ model: "test/child", running: true, stored: stored("one", "test/child") })
+    const kept = DelegationProfile.resolve({ target: empty, existing: running })
+    expect(kept).toMatchObject({ type: "select", alias: "one", model: ref("test/child"), explicit: false })
+    expect(kept.type === "select" ? kept.pass : "refused").toBeUndefined()
+    expect(DelegationProfile.resolve({ target: empty, named: "one", existing: running })).toEqual(
+      refuse(DelegationText.refusal.running("ses_child")),
+    )
+    expect(
+      DelegationProfile.resolve({
+        target: empty,
+        existing: child({ model: "test/parent", running: true, stored: stored("one", "test/child") }),
+      }),
+    ).toEqual(refuse(DelegationText.refusal.drift("profiled", "one")))
+    // Controls: an unbound record gives no history; an undecodable one is refused even while running.
+    expect(
+      DelegationProfile.resolve({
+        target: empty,
+        existing: child({ model: "test/child", running: true, stored: stored("one", "test/child"), bound: false }),
+      }),
+    ).toEqual(refuse(DelegationText.refusal.unprofiled("profiled")))
+    expect(
+      DelegationProfile.resolve({
+        target: empty,
+        existing: child({ model: "test/child", running: true, stored: { type: "invalid" } }),
+      }),
+    ).toEqual(refuse(DelegationText.refusal.invalidRecord("profiled")))
+    // As in v1, a running recorded child refuses any named profile as running, listed or not.
+    expect(DelegationProfile.resolve({ target, named: "nope", existing: running })).toEqual(
+      refuse(DelegationText.refusal.running("ses_child")),
+    )
+  })
+
+  test("format writes a default variant as no variant (confirmation C2)", () => {
+    expect(DelegationProfile.format(ref("test/child#default"))).toBe("test/child")
+    expect(DelegationProfile.format(ref("test/child"))).toBe("test/child")
+    expect(DelegationProfile.format(ref("test/override#fast"))).toBe("test/override#fast")
+  })
+
   test("bound requires the session's current agent and parent", () => {
     const value = record("one", "test/child")
     expect(DelegationProfile.bound(value, { agent: "profiled", parentID: "ses_parent" })).toBe(true)

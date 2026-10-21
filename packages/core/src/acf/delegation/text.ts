@@ -76,8 +76,9 @@ const list = (aliases: ReadonlyArray<string>) => aliases.join(", ")
 export const refusal = {
   background:
     "`background` is not accepted. Use `async: true` for asynchronous execution; omit it or use `async: false` for synchronous execution.",
+  // With no listed aliases (the target's list was removed under a running recorded child), the remedy is omitted.
   rawModel: (agent: string, aliases: ReadonlyArray<string>) =>
-    `Target "${agent}" uses model profiles; the model parameter is not accepted for it. Use model_profile with one of: ${list(aliases)}.`,
+    `Target "${agent}" uses model profiles; the model parameter is not accepted for it.${aliases.length === 0 ? "" : ` Use model_profile with one of: ${list(aliases)}.`}`,
   unprofiled: (agent: string) => `Target "${agent}" has no model profiles; omit model_profile for it.`,
   // v1 task.ts profileAliases: the caller's text is JSON-quoted and the first (default) alias is marked.
   invalidAlias: (alias: string, agent: string, aliases: ReadonlyArray<string>) =>

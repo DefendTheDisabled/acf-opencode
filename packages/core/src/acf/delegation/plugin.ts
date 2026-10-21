@@ -127,7 +127,8 @@ export const Plugin = {
       const bound =
         existing !== undefined && stored?.type === "record" && DelegationProfile.bound(stored.record, existing)
       // A child with a profile history stays governed even if its target's profile list has since been removed: the
-      // resolver then refuses every call to it, a raw model included, so nothing unlocks ungoverned execution.
+      // resolver refuses an idle one, and a running one only takes an omitted-profile prompt on its recorded model
+      // (P6), so a raw model never unlocks ungoverned execution.
       const history = stored?.type === "invalid" || bound
       const governed = profiles.length > 0 || history
       const decision = !governed
@@ -155,6 +156,8 @@ export const Plugin = {
         if (keeps) return yield* fail(DelegationText.refusal.target(existing.id, target.id))
       }
       if (decision?.type === "refuse") return yield* fail(decision.message)
+      // Reached only with no listed profiles (a listed one refused above): a running recorded child's P6 supplement.
+      if (history && input.model !== undefined) return yield* fail(DelegationText.refusal.rawModel(target.id, aliases))
       if (!governed && input.model_profile !== undefined)
         return yield* fail(DelegationText.refusal.unprofiled(target.id))
       // Preflight the profile the child will run on, whether or not upstream must switch to it (v1 preflightProfile).

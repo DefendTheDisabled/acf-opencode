@@ -70,8 +70,13 @@ export const same = (left: Model.Ref, right: Model.Ref | undefined) =>
   left.id === right.id &&
   (left.variant ?? "default") === (right.variant ?? "default")
 
+/**
+ * The native subagent tool's model string. A "default" variant is written as no variant: the tool validates any suffix
+ * against the catalog's named variants (subagent.ts resolveModel), while the runner reads "default" as none
+ * (model-resolver.ts).
+ */
 export const format = (model: Model.Ref) =>
-  `${model.providerID}/${model.id}${model.variant === undefined ? "" : `#${model.variant}`}`
+  `${model.providerID}/${model.id}${model.variant === undefined || model.variant === "default" ? "" : `#${model.variant}`}`
 
 type Profile = NonNullable<Agent.Info["modelProfiles"]>[number]
 
@@ -107,10 +112,20 @@ export function resolve(input: {
 }): Decision {
   const profiles = input.target.profiles
   const aliases = profiles.map((profile) => profile.alias)
-  // The target's profile list was removed while this child still has a profile history: it cannot be resumed.
+  const early = input.existing
+  if (early?.stored.type === "invalid") return refuse(DelegationText.refusal.invalidRecord(input.target.id))
+  // P6 first, whatever the target now declares (v1 task.ts reads the stored profile of a running Task before its
+  // declarations): a running recorded child takes an omitted-profile prompt on its recorded model, and refuses a named
+  // one.
+  const running = early?.running && early.bound && early.stored.type === "record" ? early.stored.record : undefined
+  if (early !== undefined && running !== undefined) {
+    if (input.named !== undefined) return refuse(DelegationText.refusal.running(early.id))
+    if (!same(running.model, early.model)) return refuse(DelegationText.refusal.drift(input.target.id, running.alias))
+    return { type: "select", alias: running.alias, model: running.model, explicit: false, previous: running }
+  }
+  // The target's profile list was removed while this idle child still has a profile history: it cannot be resumed.
   if (profiles.length === 0) {
     const stored = input.existing?.stored
-    if (stored?.type === "invalid") return refuse(DelegationText.refusal.invalidRecord(input.target.id))
     if (stored?.type === "record" && input.existing?.bound)
       return refuse(DelegationText.refusal.removedNoProvider(input.target.id, stored.record.alias))
     return refuse(DelegationText.refusal.unprofiled(input.target.id))
@@ -133,7 +148,6 @@ export function resolve(input: {
   }
 
   const live = existing.model
-  if (existing.stored.type === "invalid") return refuse(DelegationText.refusal.invalidRecord(input.target.id))
   const record = existing.stored.type === "record" && existing.bound ? existing.stored.record : undefined
 
   // A named profile: refused while running or across providers; otherwise it selects (and repairs drift). The
@@ -163,11 +177,8 @@ export function resolve(input: {
     return { type: "select", alias: match.alias, model: live, explicit: false }
   }
 
-  // P3/P6 drift: the child's model changed under its record.
+  // P3 drift: the idle child's model changed under its record (a running one was handled above).
   if (!same(record.model, live)) return refuse(DelegationText.refusal.drift(input.target.id, record.alias))
-  // P6: a running child keeps its model; the prompt joins its turn.
-  if (existing.running)
-    return { type: "select", alias: record.alias, model: record.model, explicit: false, previous: record }
   const profile = profiles.find((item) => item.alias === record.alias)
   // P4: the record's alias was removed from configuration.
   if (profile === undefined) {

@@ -710,6 +710,26 @@ describe("ACF delegation governance", () => {
           gone,
         )
         expect((yield* sessions.get(plain)).model).toMatchObject({ id: "child" })
+        // While it runs, it still takes an omitted-profile prompt on its recorded model (P6, v1 task.ts:494-501);
+        // naming a profile or a raw model is refused (confirmation C1).
+        running.add(plain)
+        expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain })).toMatchObject({
+          status: "completed",
+        })
+        expect(
+          yield* call(setup.registry, caller, { agent: "plain", sessionID: plain, model: "test/override#fast" }),
+        ).toEqual(refused(DelegationText.refusal.rawModel("plain", [])))
+        expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain, model_profile: "one" })).toEqual(
+          refused(DelegationText.refusal.running(plain)),
+        )
+        yield* sessions.switchModel({ sessionID: plain, model: ref("test/parent") })
+        expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain })).toEqual(
+          refused(DelegationText.refusal.drift("plain", "one")),
+        )
+        running.delete(plain)
+        yield* sessions.switchModel({ sessionID: plain, model: ref("test/child") })
+        expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain })).toEqual(gone)
+        expect(yield* DelegationProfile.read(setup.records, plain)).toMatchObject({ record: { alias: "one" } })
         yield* setup.records.set(DelegationProfile.key(plain), { version: 9 })
         expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain })).toEqual(
           refused(DelegationText.refusal.invalidRecord("plain")),
@@ -948,6 +968,44 @@ describe("ACF delegation governance", () => {
         )
         // The malformed declaration is skipped as upstream skips any malformed agent entry; the rest still loads.
         expect(yield* call(setup.registry, caller, { agent: "broken" })).toEqual(refused("Unknown agent: broken"))
+      }),
+    ),
+  )
+
+  it.live("hands upstream a profile's default variant as no variant (confirmation C2)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir, {
+          agents: {
+            dflt: {
+              mode: "subagent",
+              model_profiles: [
+                { alias: "base", model: "test/child#default" },
+                { alias: "two", model: "test/override#fast" },
+              ],
+            },
+          },
+        })
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_c2") }
+        // A new child on the `#default` profile: `test/child` has no named variants, so upstream would refuse a suffix.
+        const child = outputSessionID((yield* call(setup.registry, caller, { agent: "dflt" })).metadata)
+        expect((yield* sessions.get(child)).model).toMatchObject({ providerID: "test", id: "child" })
+        // An actual switch back to it from another profile.
+        expect(
+          yield* call(setup.registry, caller, { agent: "dflt", sessionID: child, model_profile: "two" }),
+        ).toMatchObject({ status: "completed" })
+        expect(
+          yield* call(setup.registry, caller, { agent: "dflt", sessionID: child, model_profile: "base" }),
+        ).toMatchObject({ status: "completed" })
+        expect((yield* sessions.get(child)).model).toMatchObject({
+          providerID: "test",
+          id: "child",
+          variant: "default",
+        })
+        expect(yield* DelegationProfile.read(setup.records, child)).toMatchObject({ record: { alias: "base" } })
+        // Control: a named variant keeps its suffix.
+        expect(DelegationProfile.format(ref("test/override#fast"))).toBe("test/override#fast")
       }),
     ),
   )

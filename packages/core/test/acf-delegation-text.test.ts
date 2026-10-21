@@ -78,6 +78,8 @@ Set \`model_profile\` only for a target whose entry below includes \`model_profi
     expect(r.invalidAlias('a"b', "p", all)).toBe(
       'Invalid model_profile "a\\"b" for target "p". Valid aliases: one (default), two.',
     )
+    // With no listed aliases (a removed list under a running recorded child) the remedy is omitted.
+    expect(r.rawModel("p", [])).toBe('Target "p" uses model profiles; the model parameter is not accepted for it.')
     expect([
       r.background,
       r.rawModel("p", all),
