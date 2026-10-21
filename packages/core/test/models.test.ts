@@ -1000,6 +1000,54 @@ describe("ModelsDev Service", () => {
     }),
   )
 
+  // BOOT-02's recovery publish is a second Refreshed site; like the fetch path it must reach every location.
+  it.live("refresh publishes a recovered fallback's Refreshed globally across locations", () =>
+    Effect.gen(function* () {
+      const cache = makeCache()
+      writeCache(cache, fixture2)
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
+      const failed = yield* Ref.make(true)
+      const kv = makeMockKV(cache, {
+        get: (key) =>
+          Ref.get(failed).pipe(
+            Effect.flatMap((value) =>
+              value ? Effect.die(new Error("Startup KV read failed")) : Effect.sync(() => cache.values.get(key)),
+            ),
+          ),
+      })
+      yield* Effect.gen(function* () {
+        const service = yield* ModelsDev.Service
+        const bus = yield* Bus.Service
+        yield* service.get()
+        yield* Ref.set(failed, false)
+        const fiber = yield* bus.subscribe(ModelsDev.Event.Refreshed).pipe(
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.provideService(
+            Location.Service,
+            Location.Service.of(location({ directory: AbsolutePath.make("/other-location") })),
+          ),
+          Effect.forkScoped,
+        )
+        yield* Effect.yieldNow
+        yield* service.refresh(false).pipe(
+          Effect.provideService(
+            Location.Service,
+            Location.Service.of(location({ directory: AbsolutePath.make("/initial-location") })),
+          ),
+        )
+        const refreshed = yield* Fiber.join(fiber)
+        expect(refreshed.length).toBe(1)
+        expect(refreshed[0]?.location).toBeUndefined()
+      }).pipe(
+        Effect.provide(buildLayer(state, cache, { fetch: false }, kv)),
+        Effect.provide(Logger.layer([cacheLogger([])])),
+      )
+      // A fresh cache recovers without fetching, so the recovery branch is the only publisher here.
+      expect((yield* Ref.get(state)).calls).toEqual([])
+    }),
+  )
+
   it.live("refresh(false) stays quiet when the fetched body matches the cached digest", () =>
     Effect.gen(function* () {
       const cache = makeCache()
