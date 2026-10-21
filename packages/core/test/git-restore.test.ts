@@ -530,43 +530,44 @@ describe("Git restore admission", () => {
     }),
   )
 
-  // On a case-insensitive or Unicode-normalizing filesystem (macOS can be both) a key the tree spells differently
-  // can name the file the tree records; removing it would lose that file. On NTFS the two Unicode forms are
-  // distinct files, so here the refusal is conservative, but it exercises the same decision. On macOS the two forms
-  // name one file, so the setup itself cannot run there.
-  ;(process.platform === "darwin" ? it.live.skip : it.live)(
-    "refuses to remove an existing file the tree records under another spelling",
-    () =>
-      Effect.gen(function* () {
-        const composed = "caf\u00e9.txt"
-        const decomposed = "cafe\u0301.txt"
-        const fx = yield* fixture({ "peer.txt": "p1\n", [composed]: "tree\n" })
-        const tree = yield* fx.capture()
-        yield* Effect.promise(() => write(fx.at("peer.txt"), "p2\n"))
-        // Missing now: removing it does nothing, so it is admitted.
-        yield* fx.restore([[decomposed, tree]])
-        yield* Effect.promise(() => write(fx.at(decomposed), "now\n"))
-        expect(
-          yield* refusal(
-            fx.restore([
-              ["peer.txt", tree],
-              [decomposed, tree],
-            ]),
-          ),
-        ).toEqual({
-          reason: "invalid_restore_target",
-          path: decomposed,
-        })
-        expect(yield* contents(fx.project, ["peer.txt", composed, decomposed])).toEqual({
-          "peer.txt": "p2\n",
-          [composed]: "tree\n",
-          [decomposed]: "now\n",
-        })
-      }),
-  )
+  // On a case-insensitive or Unicode-normalizing filesystem a key the tree spells differently can name the file the
+  // tree records; removing it would lose that file. macOS can join both pairs below (Unicode forms; capital and final
+  // sigma under full case folding). NTFS and Linux keep them distinct (probed: NTFS does not join the sigmas), so the
+  // refusal is conservative here, but it exercises the same decision. On macOS the setup itself cannot run.
+  for (const [recorded, spelled] of [
+    ["caf\u00e9.txt", "cafe\u0301.txt"],
+    ["\u03a3.txt", "\u03c2.txt"],
+  ] as const) {
+    const live = process.platform === "darwin" ? it.live.skip : it.live
+    live(
+      `refuses to remove an existing file the tree records under another spelling (${JSON.stringify(spelled)})`,
+      () =>
+        Effect.gen(function* () {
+          const fx = yield* fixture({ "peer.txt": "p1\n", [recorded]: "tree\n" })
+          const tree = yield* fx.capture()
+          yield* Effect.promise(() => write(fx.at("peer.txt"), "p2\n"))
+          // Missing now: removing it does nothing, so it is admitted.
+          yield* fx.restore([[spelled, tree]])
+          yield* Effect.promise(() => write(fx.at(spelled), "now\n"))
+          expect(
+            yield* refusal(
+              fx.restore([
+                ["peer.txt", tree],
+                [spelled, tree],
+              ]),
+            ),
+          ).toEqual({ reason: "invalid_restore_target", path: spelled })
+          expect(yield* contents(fx.project, ["peer.txt", recorded, spelled])).toEqual({
+            "peer.txt": "p2\n",
+            [recorded]: "tree\n",
+            [spelled]: "now\n",
+          })
+        }),
+    )
+  }
 
-  // The plan-created form of the file-over-path conflict: restoring a recorded link would otherwise let a later removal of a path
-  // beneath it reach into the repository the link points at.
+  // The plan-created form of the file-over-path conflict: restoring a recorded link would otherwise let a later
+  // removal of a path beneath it reach into the repository the link points at.
   ;(fileLinks ? it.live : it.live.skip)(
     "refuses restoring a snapshot link together with a path beneath it (needs symlink privilege)",
     () =>

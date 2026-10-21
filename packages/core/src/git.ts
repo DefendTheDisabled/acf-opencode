@@ -1517,9 +1517,13 @@ function restoreIdentity(file: string) {
   return process.platform === "win32" ? file.toLowerCase() : file
 }
 
-/** The widest identity any common filesystem applies: case-insensitive and Unicode-normalizing (as macOS can be). */
+/**
+ * A deliberately wide name fold: Unicode forms, then lower and upper case, so pairs that only full case folding joins
+ * (macOS joins final and capital sigma, for example) fold together too. It is wider than any one filesystem, so it
+ * is only ever used to refuse.
+ */
 function looseRestoreIdentity(file: string) {
-  return file.normalize("NFC").toLowerCase()
+  return file.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC")
 }
 
 /** Windows device names, with or without an extension; they never name a file in the worktree. */

@@ -379,6 +379,19 @@ export const manifest: readonly Mutant[] = [
     ],
   },
   {
+    id: "fold-simple-case",
+    description: "the wide fold stops at lower case, so capital and final sigma no longer count as one name",
+    suite: restoreTests("under another spelling"),
+    expect: "killed",
+    edits: [
+      {
+        file: git,
+        find: 'return file.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC")',
+        replace: 'return file.normalize("NFC").toLowerCase()',
+      },
+    ],
+  },
+  {
     id: "removal-first",
     description: "removals run after the checkouts, so a link a checkout leaves can redirect a removal",
     suite: restoreTests("runs every removal before any checkout"),
