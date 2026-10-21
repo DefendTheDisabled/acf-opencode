@@ -2,6 +2,7 @@ import { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import type {
   ConnectionInfo,
+  IntegrationAction,
   IntegrationCommandConnectOutput,
   IntegrationInfo,
   IntegrationOauthConnectOutput,
@@ -31,6 +32,7 @@ import {
   DialogLayout,
   useDialog,
 } from "../ui/dialog"
+import { DialogAlert } from "../ui/dialog-alert"
 import { DialogPrompt } from "../ui/dialog-prompt"
 import { DialogSelect } from "../ui/dialog-select"
 import { Link } from "../ui/link"
@@ -82,6 +84,13 @@ export function connectMethods(integration: IntegrationInfo): ConnectMethod[] {
     .toSorted((a, b) => Number(a.type === "key") - Number(b.type === "key"))
 }
 
+/** Tasks besides signing in, such as account management; Connect lists them beside "Add account", never inside it. */
+export function integrationActions(integration: IntegrationInfo): IntegrationAction[] {
+  return [...(integration.actions ?? [])]
+}
+
+const actionValue = (id: string) => `action:${id}`
+
 export function credentialConnections(integration: IntegrationInfo) {
   return integration.connections.filter(
     (connection): connection is Extract<ConnectionInfo, { type: "credential" }> => connection.type === "credential",
@@ -115,17 +124,17 @@ export function DialogIntegration(
     if (!props.autoConnect) return
     const integration = integrations()[0]
     if (!integration) return
-    const methods = connectMethods(integration)
     if (credentialConnections(integration).length) {
-      manageConnections(integration, methods, location, dialog, props.onConnected)
+      manageConnections(integration, location, dialog, props.onConnected)
       return
     }
-    selectMethod(integration, methods, location, dialog, props.onConnected)
+    selectMethod(integration, location, dialog, props.onConnected, "start")
   })
 
   const options = createMemo(() => {
     return integrations().map((integration) => {
       const methods = connectMethods(integration)
+      const actions = integrationActions(integration)
       const credentials = credentialConnections(integration)
       let category = "Services"
       if (integration.id in INTEGRATION_PRIORITY) category = "Popular"
@@ -134,18 +143,18 @@ export function DialogIntegration(
       return {
         title: integration.name,
         value: integration.id,
-        description: methods.length === 0 ? "Environment only" : undefined,
+        description: methods.length === 0 && actions.length === 0 ? "Environment only" : undefined,
         footer: status ? "Sign in required →" : connectionSummary(integration) || undefined,
         footerColor: status ? theme.text.feedback.warning.base : undefined,
         category,
-        disabled: methods.length === 0 && credentials.length === 0,
+        disabled: methods.length === 0 && credentials.length === 0 && actions.length === 0,
         gutter:
           integration.connections.length > 0 && !status
             ? () => <text fg={theme.text.feedback.success.base}>✓</text>
             : undefined,
         onSelect: () => {
-          if (credentials.length) return manageConnections(integration, methods, location, dialog, props.onConnected)
-          return selectMethod(integration, methods, location, dialog, props.onConnected)
+          if (credentials.length) return manageConnections(integration, location, dialog, props.onConnected)
+          return selectMethod(integration, location, dialog, props.onConnected, "start")
         },
       }
     })
@@ -171,7 +180,6 @@ export function DialogIntegration(
 
 function manageConnections(
   integration: IntegrationInfo,
-  methods: ConnectMethod[],
   location: LocationRef,
   dialog: ReturnType<typeof useDialog>,
   onConnected?: OnIntegrationConnected,
@@ -184,15 +192,24 @@ function manageConnections(
     const shortcuts = Keymap.useShortcuts()
     const newDesigns = useNewDesigns()
     const [deleting, setDeleting] = createSignal<string>()
-    const [selected, setSelected] = createSignal(methods.length ? "add" : credentialConnections(integration)[0]?.id)
+    const [selected, setSelected] = createSignal(
+      connectMethods(integration).length
+        ? "add"
+        : (integrationActions(integration).map((action) => actionValue(action.id))[0] ??
+            credentialConnections(integration)[0]?.id),
+    )
     const current = createMemo(() =>
       data.location.integration.list(location)?.find((item) => item.id === integration.id),
     )
+    // Rows come from the live store, which integration updates refresh while this screen is open.
+    const live = () => current() ?? integration
+    const credentialRow = (value: string | undefined) =>
+      credentialConnections(live()).some((connection) => connection.id === value)
 
     return (
       <DialogSelect
         title={integration.name}
-        current={credentialConnections(current() ?? integration)[0]?.id}
+        current={credentialConnections(live())[0]?.id}
         focusCurrent={false}
         preserveSelection
         onMove={(option) => {
@@ -200,16 +217,30 @@ function manageConnections(
           setDeleting(undefined)
         }}
         options={[
-          ...(methods.length
+          ...(connectMethods(live()).length
             ? [
                 {
                   title: "Add account",
                   value: "add",
-                  onSelect: () => selectMethod(current() ?? integration, methods, location, dialog, onConnected),
+                  onSelect: () => selectMethod(live(), location, dialog, onConnected, "add"),
                 },
               ]
             : []),
-          ...credentialConnections(current() ?? integration)
+          ...integrationActions(live()).map((action) => ({
+            title: action.label,
+            value: actionValue(action.id),
+            onSelect: () =>
+              void runAction({
+                integrationID: integration.id,
+                actionID: action.id,
+                location,
+                dialog,
+                data,
+                toast,
+                onConnected,
+              }),
+          })),
+          ...credentialConnections(live())
             .toSorted((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
             .map((connection) => {
               const confirming = deleting() === connection.id
@@ -225,9 +256,8 @@ function manageConnections(
                 fg: confirming ? theme.text.action.destructive.focused : undefined,
                 onSelect: () => {
                   if (connection.status?.url) return void openUrl(connection.status.url).catch(toast.error)
-                  if (connection.status)
-                    return selectMethod(current() ?? integration, methods, location, dialog, onConnected)
-                  if (credentialConnections(current() ?? integration)[0]?.id === connection.id) return
+                  if (connection.status) return selectMethod(live(), location, dialog, onConnected, "add")
+                  if (credentialConnections(live())[0]?.id === connection.id) return
                   void client.api.credential.activate({ credentialID: connection.id }).catch(toast.error)
                 },
               }
@@ -237,22 +267,21 @@ function manageConnections(
           {
             command: "dialog.integration.rename",
             title: "rename",
-            hidden: selected() === "add",
-            disabled: (option) => !option || option.value === "add",
+            // Rename and remove act on saved sign-ins only, not on "Add account" or an action row.
+            hidden: !credentialRow(selected()),
+            disabled: (option) => !option || !credentialRow(option.value),
             onTrigger: (option) => {
               dialog.replace(() => (
                 <DialogPrompt
                   title="Rename account"
                   placeholder="Account name"
-                  value={
-                    credentialConnections(current() ?? integration).find((item) => item.id === option.value)?.label
-                  }
+                  value={credentialConnections(live()).find((item) => item.id === option.value)?.label}
                   onConfirm={(value) => {
                     const label = value.trim()
                     if (!label) return
                     void client.api.credential
                       .update({ credentialID: option.value, label })
-                      .then(() => manageConnections(integration, methods, location, dialog, onConnected))
+                      .then(() => manageConnections(integration, location, dialog, onConnected))
                       .catch(toast.error)
                   }}
                 />
@@ -262,11 +291,11 @@ function manageConnections(
           {
             command: "dialog.integration.delete",
             title: newDesigns() ? "remove account" : "delete",
-            hidden: selected() === "add",
-            disabled: (option) => !option || option.value === "add",
+            hidden: !credentialRow(selected()),
+            disabled: (option) => !option || !credentialRow(option.value),
             onTrigger: (option) => {
               if (deleting() !== option.value) return setDeleting(option.value)
-              const final = credentialConnections(current() ?? integration).length === 1
+              const final = credentialConnections(live()).length === 1
               void client.api.credential
                 .remove({ credentialID: option.value })
                 .then(() => {
@@ -287,28 +316,181 @@ function manageConnections(
   })
 }
 
+// "add" lists only ways to sign in ("Add account"); "start" is the first screen with nothing signed in, which also lists
+// the integration's actions after its sign-in methods.
+type MethodContext = "add" | "start"
+
 function selectMethod(
   integration: IntegrationInfo,
-  methods: ConnectMethod[],
   location: LocationRef,
   dialog: ReturnType<typeof useDialog>,
   onConnected?: OnIntegrationConnected,
+  context: MethodContext = "add",
+  shortcut = true,
 ) {
-  if (methods.length === 1) return openMethod(integration, methods[0], location, dialog, onConnected)
+  const methods = connectMethods(integration)
+  const actions = context === "start" ? integrationActions(integration) : []
+  // One sign-in method and nothing else opens it directly.
+  if (shortcut && methods.length === 1 && actions.length === 0)
+    return openMethod(integration, methods[0], location, dialog, onConnected)
   dialog.replace(() => {
+    const data = useData()
+    const toast = useToast()
     const newDesigns = useNewDesigns()
+    const live = createMemo(
+      () => data.location.integration.list(location)?.find((item) => item.id === integration.id) ?? integration,
+    )
     return (
       <DialogSelect
         title={`Connect ${integration.name}`}
         renderFilter={!newDesigns()}
-        options={methods.map((method) => ({
-          title: method.type === "key" ? (method.label ?? "API key") : method.label,
-          value: method.type === "key" ? "key" : method.id,
-          onSelect: () => openMethod(integration, method, location, dialog, onConnected),
-        }))}
+        options={[
+          ...connectMethods(live()).map((method) => ({
+            title: method.type === "key" ? (method.label ?? "API key") : method.label,
+            value: method.type === "key" ? "key" : method.id,
+            onSelect: () => openMethod(live(), method, location, dialog, onConnected),
+          })),
+          ...(context === "start"
+            ? integrationActions(live()).map((action) => ({
+                title: action.label,
+                value: actionValue(action.id),
+                onSelect: () =>
+                  void runAction({
+                    integrationID: integration.id,
+                    actionID: action.id,
+                    location,
+                    dialog,
+                    data,
+                    toast,
+                    onConnected,
+                  }),
+              }))
+            : []),
+        ]}
       />
     )
   })
+}
+
+type ActionRun = {
+  readonly integrationID: string
+  readonly actionID: string
+  readonly location: LocationRef
+  readonly dialog: ReturnType<typeof useDialog>
+  readonly data: ReturnType<typeof useData>
+  readonly toast: ReturnType<typeof useToast>
+  readonly onConnected?: OnIntegrationConnected
+}
+
+async function runAction(input: ActionRun) {
+  // Read the current action and form immediately before starting: the screen may have been open across an update.
+  const integration = input.data.location.integration
+    .list(input.location)
+    ?.find((item) => item.id === input.integrationID)
+  const action = integration && integrationActions(integration).find((item) => item.id === input.actionID)
+  if (!integration || !action) {
+    input.toast.show({ variant: "error", message: "This action is no longer available." })
+    return
+  }
+  // Esc in the form closes the dialog with nothing run, as in every other Connect form. Answers to a form that changed
+  // while open are sent as given; Core's validation refuses a stale answer.
+  const answer = action.form ? await formAnswer(input.dialog, action.label, action.form) : undefined
+  if (answer === null) return
+  input.dialog.replace(() => (
+    <ActionRunning
+      integration={integration}
+      action={action}
+      location={input.location}
+      answer={answer}
+      onConnected={input.onConnected}
+    />
+  ))
+}
+
+function ActionRunning(props: {
+  integration: IntegrationInfo
+  action: IntegrationAction
+  location: LocationRef
+  answer?: FormAnswer
+  onConnected?: OnIntegrationConnected
+}) {
+  const data = useData()
+  const dialog = useDialog()
+  const client = useClient()
+  const toast = useToast()
+  // While this pending view is showing, the result may reopen Connect; once the user has left it, only notify.
+  let showing = true
+  onCleanup(() => {
+    showing = false
+  })
+  const reopen = () => reopenIntegration(props.integration.id, props.location, data, dialog, props.onConnected)
+
+  onMount(() => {
+    void client.api.integration.action
+      .run({
+        integrationID: props.integration.id,
+        actionID: props.action.id,
+        location: locationQuery(props.location),
+        ...(props.answer ? { answer: props.answer } : {}),
+      })
+      .then(async (result) => {
+        toast.show({
+          variant: result.data.variant ?? "success",
+          ...(result.data.title ? { title: result.data.title } : {}),
+          message: result.data.message,
+        })
+        const refreshed = await refreshIntegration(props.location, data).then(
+          () => true,
+          () => false,
+        )
+        if (!refreshed)
+          toast.show({ variant: "warning", message: "Done; Connect may show the old list until reopened." })
+        if (!showing) return
+        const report = result.data.report
+        if (!report) return reopen()
+        dialog.replace(
+          () => <DialogAlert title={props.action.label} message={report} />,
+          // Closing the report (Enter or Esc) empties the dialog stack; another dialog replacing it does not.
+          () =>
+            queueMicrotask(() => {
+              if (dialog.stack.length === 0) reopen()
+            }),
+        )
+      })
+      .catch((cause) => {
+        toast.show({ variant: "error", message: errorMessage(cause) })
+        if (showing) reopen()
+      })
+  })
+
+  return <OAuthView title={props.action.label} message="Working…" />
+}
+
+function refreshIntegration(location: LocationRef, data: ReturnType<typeof useData>) {
+  data.location.integration.invalidate(location)
+  data.location.model.invalidate(location)
+  data.location.provider.invalidate(location)
+  return Promise.all([
+    data.location.integration.sync(location),
+    data.location.model.sync(location),
+    data.location.provider.sync(location),
+  ])
+}
+
+// Opens the integration screen from the current data: accounts when a sign-in row remains, else the first screen.
+function reopenIntegration(
+  integrationID: string,
+  location: LocationRef,
+  data: ReturnType<typeof useData>,
+  dialog: ReturnType<typeof useDialog>,
+  onConnected?: OnIntegrationConnected,
+) {
+  const integration = data.location.integration.list(location)?.find((item) => item.id === integrationID)
+  if (!integration) return dialog.clear()
+  if (credentialConnections(integration).length) return manageConnections(integration, location, dialog, onConnected)
+  if (connectMethods(integration).length === 0 && integrationActions(integration).length === 0) return dialog.clear()
+  // Never start a sign-in by itself after an action.
+  return selectMethod(integration, location, dialog, onConnected, "start", false)
 }
 
 function openMethod(
