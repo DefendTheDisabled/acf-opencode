@@ -97,9 +97,11 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
     return undefined
   }, events)
 
+  let probe: ReturnType<typeof useDialog> | undefined
   function Probe() {
     const data = useData()
     const dialog = useDialog()
+    probe = dialog
     onMount(() => {
       void data.location.integration
         .sync(undefined)
@@ -163,6 +165,11 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
       return app.waitFor(() => reads.integration > before)
     },
     frame: () => app.captureCharFrame(),
+    // Another part of the TUI opens its own dialog over whatever is showing.
+    replaceDialog(text: string) {
+      probe?.replace(() => <text>{text}</text>)
+      return app.waitForFrame((frame) => frame.includes(text))
+    },
     async focus() {
       await app.waitFor(() => app.renderer.currentFocusedEditor instanceof InputRenderable)
     },
@@ -362,6 +369,71 @@ test("one dispatch per choice, and leaving the pending view leaves only the noti
     await Bun.sleep(50)
     expect(fixture.frame()).not.toContain("Connected accounts")
     expect(fixture.requests).toHaveLength(1)
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("a late failure after another dialog replaced the pending view notifies without replacing that dialog", async () => {
+  const fixture = await renderConnect(acme())
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    let release = () => {}
+    fixture.replies.push({
+      wait: new Promise<void>((resolve) => (release = resolve)),
+      status: 400,
+      message: "Failed late",
+    })
+    fixture.app.mockInput.pressArrow("down")
+    fixture.app.mockInput.pressArrow("down")
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitForFrame((frame) => frame.includes("Working"))
+    await fixture.replaceDialog("Another dialog")
+    release()
+    await fixture.app.waitForFrame((frame) => frame.includes("Failed late"))
+    await Bun.sleep(50)
+    expect(fixture.frame()).toContain("Another dialog")
+    expect(fixture.frame()).not.toContain("Connected accounts")
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("Esc on an action's report returns to the account screen, as Enter does", async () => {
+  const fixture = await renderConnect(acme())
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    fixture.replies.push({ data: { message: "Usage refreshed", report: "alpha 12% of 5-hour limit" } })
+    fixture.app.mockInput.pressArrow("down")
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitForFrame((frame) => frame.includes("What next?"))
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitForFrame((frame) => frame.includes("alpha 12% of 5-hour limit"))
+    fixture.app.mockInput.pressEscape()
+    await fixture.app.waitForFrame((frame) => accountScreen(frame) && !frame.includes("alpha 12%"))
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("a report replaced by another dialog does not reopen Connect over it", async () => {
+  const fixture = await renderConnect(acme())
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    fixture.replies.push({ data: { message: "Usage refreshed", report: "alpha 12% of 5-hour limit" } })
+    fixture.app.mockInput.pressArrow("down")
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitForFrame((frame) => frame.includes("What next?"))
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitForFrame((frame) => frame.includes("alpha 12% of 5-hour limit"))
+    await fixture.replaceDialog("Another dialog")
+    await Bun.sleep(50)
+    expect(fixture.frame()).toContain("Another dialog")
+    expect(fixture.frame()).not.toContain("Connected accounts")
+    expect(fixture.frame()).not.toContain("alpha 12%")
   } finally {
     fixture.app.renderer.destroy()
   }

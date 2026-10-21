@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Context, Effect, Exit, Layer, Scope } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import type { Plugin as PluginApi } from "@opencode/plugin/effect"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
 import { Bus } from "@opencode/core/bus"
@@ -9,6 +9,7 @@ import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { Plugin } from "@opencode/core/plugin"
 import { AbsolutePath } from "@opencode/core/schema"
+import { WorkspaceID } from "@opencode/schema/workspace-id"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
@@ -23,6 +24,24 @@ const it = testEffect(
   ]),
 )
 const pluginIt = testEffect(PluginTestLayer)
+const workspace = WorkspaceID.make("wrk_cp058")
+const owning = Location.Ref.make({ directory, workspaceID: workspace })
+const workspaceIt = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node]), [
+    Location.node.replace(Layer.succeed(Location.Service, Location.Service.of(location(owning)))),
+  ]),
+)
+const Done = Bus.ephemeral({ type: "test.cp058.done", schema: {} })
+// The locations of the integration notices a subscriber scoped to `ref` receives, until Done.
+const watch = (bus: Bus.Interface, ref: Location.Ref) =>
+  bus.subscribe([Integration.Event.Updated, Done]).pipe(
+    Stream.takeUntil((event) => event.type === Done.type),
+    Stream.filter((event) => event.type === Integration.Event.Updated.type),
+    Stream.map((event) => event.location),
+    Stream.runCollect,
+    Effect.provideService(Location.Service, location(ref)),
+    Effect.forkScoped({ startImmediately: true }),
+  )
 
 const acme = Integration.ID.make("acme")
 const other = Integration.ID.make("other")
@@ -378,6 +397,42 @@ describe("S3: directory-stamped integration updates", () => {
       }
       yield* Scope.close(scope, Exit.void)
       expect(stamps).toHaveLength(3)
+    }),
+  )
+
+  // The stamp names the owning directory AND workspace; a location-scoped subscriber elsewhere receives nothing.
+  // (The server's event feed spans all locations, so this is resource-key isolation, not per-window traffic.)
+  workspaceIt.effect("delivers stamped notices only to the owning directory and workspace", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const bus = yield* Bus.Service
+      const owner = yield* watch(bus, owning)
+      const otherDirectory = yield* watch(
+        bus,
+        Location.Ref.make({ directory: AbsolutePath.make("/cp058-other"), workspaceID: workspace }),
+      )
+      const otherWorkspace = yield* watch(
+        bus,
+        Location.Ref.make({ directory, workspaceID: WorkspaceID.make("wrk_other") }),
+      )
+      const scope = yield* Scope.fork(yield* Scope.Scope)
+      yield* integrations
+        .transform((editor) => editor.update(acme, (item) => (item.name = "Acme")))
+        .pipe(Effect.provideContext(Context.make(Scope.Scope, scope)))
+      yield* integrations.connection
+        .status({
+          integrationID: acme,
+          connection: { type: "env", name: "ACME_KEY" },
+          status: { status: "needs_auth", message: "Sign in again" },
+        })
+        .pipe(Effect.provideContext(Context.empty()))
+      yield* bus.publish(Done, {}, { global: true })
+
+      const received = yield* Fiber.join(owner)
+      expect(received).toEqual([owning, owning])
+      expect(yield* Fiber.join(otherDirectory)).toEqual([])
+      expect(yield* Fiber.join(otherWorkspace)).toEqual([])
+      yield* Scope.close(scope, Exit.void)
     }),
   )
 })
