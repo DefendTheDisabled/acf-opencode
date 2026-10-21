@@ -1519,11 +1519,17 @@ function restoreIdentity(file: string) {
 
 /**
  * A deliberately wide name fold: Unicode forms, then lower and upper case, so pairs that only full case folding joins
- * (macOS joins final and capital sigma, for example) fold together too. It is wider than any one filesystem, so it
- * is only ever used to refuse.
+ * (macOS joins final and capital sigma, for example) fold together too, and without ignorable and format characters,
+ * which HFS+ skips when it compares names. It is meant to join more names than any one filesystem does, so it is only
+ * ever used to refuse.
  */
 function looseRestoreIdentity(file: string) {
-  return file.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC")
+  return file
+    .normalize("NFC")
+    .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, "")
+    .toLowerCase()
+    .toUpperCase()
+    .normalize("NFC")
 }
 
 /** Windows device names, with or without an extension; they never name a file in the worktree. */

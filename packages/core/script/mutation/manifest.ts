@@ -386,8 +386,21 @@ export const manifest: readonly Mutant[] = [
     edits: [
       {
         file: git,
-        find: 'return file.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC")',
-        replace: 'return file.normalize("NFC").toLowerCase()',
+        find: "    .toLowerCase()\n    .toUpperCase()\n",
+        replace: "    .toLowerCase()\n",
+      },
+    ],
+  },
+  {
+    id: "fold-ignorables",
+    description: "the wide fold keeps zero-width and format characters, which HFS+ ignores when comparing names",
+    suite: restoreTests("under another spelling"),
+    expect: "killed",
+    edits: [
+      {
+        file: git,
+        find: '.replace(/[\\p{Default_Ignorable_Code_Point}\\p{Cf}]/gu, "")',
+        replace: '.replace(/(?!)/gu, "")',
       },
     ],
   },

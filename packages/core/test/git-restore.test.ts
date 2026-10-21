@@ -531,12 +531,14 @@ describe("Git restore admission", () => {
   )
 
   // On a case-insensitive or Unicode-normalizing filesystem a key the tree spells differently can name the file the
-  // tree records; removing it would lose that file. macOS can join both pairs below (Unicode forms; capital and final
-  // sigma under full case folding). NTFS and Linux keep them distinct (probed: NTFS does not join the sigmas), so the
-  // refusal is conservative here, but it exercises the same decision. On macOS the setup itself cannot run.
+  // tree records; removing it would lose that file. macOS can join each pair below (Unicode forms; capital and final
+  // sigma under full case folding; HFS+ ignores the zero-width joiner). NTFS and Linux keep them distinct (probed:
+  // NTFS does not join the sigmas), so the refusal is conservative here, but it exercises the same decision. On
+  // macOS the setup itself cannot run.
   for (const [recorded, spelled] of [
     ["caf\u00e9.txt", "cafe\u0301.txt"],
     ["\u03a3.txt", "\u03c2.txt"],
+    ["a\u200db.txt", "ab.txt"],
   ] as const) {
     const live = process.platform === "darwin" ? it.live.skip : it.live
     live(
