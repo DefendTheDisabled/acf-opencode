@@ -1,5 +1,7 @@
 # V2 Session Contract
 
+Edited by: Partner-GPT 2026-10-21T17:27-05:00 — CP-ocp-054 retry policy and compaction status
+
 Status: **Current semantic overview.** Protocol owns public operations, Schema owns public shapes and durable events, and Core owns execution and persistence behavior.
 
 ## Prompt Admission Precedes Execution
@@ -81,9 +83,13 @@ After a local outcome, continuation reloads projected history and begins a new S
 
 ## Retry Is Narrow And Observable
 
-Generic scheduled retry covers rate-limit and provider-internal failures, transport failures that are unsent or have unknown delivery, and provider output classified as an incomplete stream. The initial request plus at most four retries use jittered exponential backoff, increased when the provider supplies a longer retry delay.
+Generic scheduled retry covers rate-limit and provider-internal failures, transport failures that are unsent or have unknown delivery, and provider output classified as an incomplete stream. By default a request gets at most ten retries, with jittered 2–10-second gaps and stated waits capped at fifteen minutes; timeout retries are limited to three. The shared buffered-generation policy is unchanged.
+
+Opt-in `retry.persistent` applies to primary steps and compaction deliveries. Failures after output or incomplete streams retain their own ten-retry/three-timeout allowance. A retryable refusal marked `x-opencode-retry: limit` with a stated wait uses that exact wait, capped at seven days per wait, without a cutoff. Other retryable failures use jittered outage pacing capped at sixty seconds and a failure-checked outage budget (`give_up_after`, default three hours; `false` disables it). Vouched waits pause an already-started outage clock, but do not reset it. Expired budgets stop before retry hooks; hook stops and final delays otherwise prevail.
 
 Before durable output, generic retries retain the logical step number and assistant message ID and do not consume another agent-step allowance. An incomplete stream after durable output instead preserves the failed partial assistant, adds a synthetic continuation instruction, and continues with a new assistant message ID under the same retry budget. Provider continuation rejection permits one immediate full-context rebuild without a scheduled-retry event. `session.retry.scheduled` records generic backoff; later activity or a terminal execution event clears projected retry state.
+
+`session.compaction.retry.scheduled` records a compaction's proposed attempt, absolute due time and error on its single running entry; completion and failure remove it. Summary progress is tracked per physical request, including reasoning and template-correction requests. Buffered native compaction cannot report progress, so read failures conservatively use the incomplete allowance. Restart recovery does not preserve policy counters or the in-memory delay: a new operation may resume early under the existing bounded execution-claim recovery mechanism.
 
 A normalized content-filter finish fails the Step. Any partial streamed content remains visible.
 

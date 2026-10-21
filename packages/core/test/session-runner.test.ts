@@ -39,6 +39,7 @@ import { Session } from "@opencode/core/session"
 import { Snapshot } from "@opencode/core/snapshot"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
@@ -481,6 +482,7 @@ const layer = Layer.unwrap(
         Config.node,
         Snapshot.node,
         SessionCompaction.node,
+        SessionRetrySettings.node,
         LayerNodePlatform.llmClient,
         SessionRunnerLLM.node,
         SessionExecution.node,
@@ -6832,3 +6834,208 @@ describe("SessionRunnerLLM", () => {
     expect(defect.message).toBe("Tool input delta before start: call-1")
   })
 })
+
+const vouchedLimit = (delay: number) =>
+  new AIError({
+    reason: new RateLimitError({
+      message: "This request would exceed your account's rate limit. Please try again later.",
+      retryAfterMs: delay,
+      http: new HttpContext({
+        url: "https://fixture.invalid/messages",
+        status: 429,
+        headers: { "x-opencode-retry": "limit", "retry-after-ms": String(delay), "x-should-retry": "true" },
+      }),
+    }),
+  })
+const persistentSettings = (giveUpAfter: number | false = false) =>
+  Effect.gen(function* () {
+    const settings = yield* SessionRetrySettings.Service
+    yield* settings.transform((editor) => editor.configure({ persistent: true, giveUpAfter }))
+  })
+
+scenario("CP-054 primary pre-output reads do not spend incomplete retries", function* (s) {
+  yield* persistentSettings()
+  const hooks = yield* PluginHooks.Service
+  yield* hooks.register("session", "retry", (event) =>
+    Effect.sync(() => {
+      event.decision = { retry: true, delay: 0 }
+    }),
+  )
+  yield* s.llm.push(
+    ...Array.from({ length: 12 }, () => Stream.fail(streamDisconnected())),
+    TestLLM.text("Recovered", "done"),
+  )
+  yield* s.runPrompt("Recover before output")
+  expect(s.requests).toHaveLength(13)
+})
+
+scenario("CP-054 primary actual output uses the incomplete timeout bound before hooks", function* (s) {
+  yield* persistentSettings()
+  const hooks = yield* PluginHooks.Service
+  const attempts: number[] = []
+  yield* hooks.register("session", "retry", (event) =>
+    Effect.sync(() => {
+      attempts.push(event.attempt)
+      event.decision = { retry: true, delay: 0 }
+    }),
+  )
+  const failure = new AIError({
+    reason: new TransportError({ message: "timeout", transport: "http", operation: "read", code: "Timeout" }),
+  })
+  yield* s.llm.always(
+    TestLLM.failAfter(
+      failure,
+      LLMEvent.stepStart({ index: 0 }),
+      LLMEvent.textStart({ id: "partial" }),
+      LLMEvent.textDelta({ id: "partial", text: "Partial" }),
+    ),
+  )
+  expect(yield* s.runPrompt("Bound spent attempts").pipe(Effect.flip)).toBe(failure)
+  expect(s.requests).toHaveLength(4)
+  expect(attempts).toEqual([2, 3, 4])
+})
+
+scenario("CP-054 primary long waits interrupt without starting a resend", function* (s) {
+  yield* persistentSettings()
+  yield* s.admit("Wait without a cutoff")
+  yield* s.llm.push(Stream.fail(vouchedLimit(7_200_000)), TestLLM.text("Must not run", "unused"))
+  const scheduled = yield* subscribeRetries(s)
+  const run = yield* s.resume.pipe(Effect.forkChild)
+  yield* Queue.take(scheduled)
+  expect((yield* s.messages).find((message) => message.type === "assistant")).toMatchObject({ retry: { attempt: 2 } })
+  yield* s.session.interrupt(sessionID)
+  const exit = yield* Fiber.await(run)
+  expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+  yield* TestClock.adjust(7_200_000)
+  expect(s.requests).toHaveLength(1)
+})
+
+scenario("CP-054 outage expiry is checked after the wait and request, before the next hook", function* (s) {
+  yield* persistentSettings(100)
+  const hooks = yield* PluginHooks.Service
+  let hooksRun = 0
+  yield* hooks.register("session", "retry", (event) =>
+    Effect.sync(() => {
+      hooksRun++
+      event.decision = { retry: true, delay: 200 }
+    }),
+  )
+  yield* s.admit("Outage budget")
+  yield* s.llm.always(Stream.fail(providerUnavailable()))
+  const scheduled = yield* subscribeRetries(s)
+  const run = yield* s.resume.pipe(Effect.exit, Effect.forkChild)
+  yield* Queue.take(scheduled)
+  yield* TestClock.adjust(199)
+  expect(s.requests).toHaveLength(1)
+  yield* TestClock.adjust(1)
+  expect(Exit.isFailure(yield* Fiber.join(run))).toBe(true)
+  expect(s.requests).toHaveLength(2)
+  expect(hooksRun).toBe(1)
+})
+
+for (const native of [false])
+  for (const manual of [false, true])
+    scenario(
+      `CP-054 ${manual ? "manual" : "auto"} ${native ? "native" : "summary"} compaction persists and clears its long retry`,
+      function* (s) {
+        yield* persistentSettings()
+        if (native) {
+          s.currentModel = LanguageModel.make({ id: "retry-native", provider: "openai", route: OpenAIResponses.route })
+          modelLimits.set("retry-native", { context: 200_000, output: 1_000 })
+          s.compaction = { type: "native" }
+        }
+        yield* s.llm.push(TestLLM.textWithUsage("History", "history", 199_000))
+        yield* s.runPrompt("Earlier question")
+        s.requests.length = 0
+        const finished = native
+          ? CompactionCheckpointResponse.make({
+              responseID: "resp_retry",
+              checkpoint: { type: "compaction", provider: s.currentModel.provider, encrypted: "retry-window" },
+            })
+          : TestLLM.text("## Objective\n- Retained summary", "summary")
+        yield* s.llm.push(Stream.fail(vouchedLimit(7_200_000)), finished, TestLLM.text("After compaction", "after"))
+        if (manual) yield* s.session.compact({ sessionID })
+        if (!manual) yield* s.admit("Continue after compaction")
+        const scheduled = yield* Queue.unbounded<SessionEvent.Compaction.RetryScheduled>()
+        yield* s.bus.subscribe(SessionEvent.Compaction.RetryScheduled).pipe(
+          Stream.runForEach((event) => Queue.offer(scheduled, event)),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+        const run = yield* s.resume.pipe(Effect.forkChild)
+        const event = yield* Queue.take(scheduled)
+        expect(event.data.attempt).toBe(2)
+        expect((yield* s.messages).filter((message) => message.type === "compaction")).toHaveLength(1)
+        const waiting = (yield* s.messages).find((message) => message.type === "compaction")
+        expect(waiting).toMatchObject({ status: "running", retry: { attempt: 2 } })
+        yield* replaySessionProjection(sessionID)
+        expect((yield* s.messages).find((message) => message.type === "compaction")).toMatchObject({
+          status: "running",
+          retry: { attempt: 2 },
+        })
+        yield* TestClock.adjust(7_199_999)
+        expect(s.requests).toHaveLength(1)
+        yield* TestClock.adjust(1)
+        yield* Fiber.join(run)
+        const completed = (yield* s.messages).find((message) => message.type === "compaction")
+        expect(completed).toMatchObject({ status: "completed" })
+        expect(completed).not.toHaveProperty("retry")
+        expect(s.requests).toHaveLength(manual ? 2 : 3)
+      },
+    )
+
+for (const manual of [false, true])
+  scenario(`CP-054 ${manual ? "manual" : "auto"} compaction interruption clears its long retry`, function* (s) {
+    yield* persistentSettings()
+    yield* s.llm.push(TestLLM.textWithUsage("History", "history", 199_000))
+    yield* s.runPrompt("Earlier question")
+    s.requests.length = 0
+    yield* s.llm.push(Stream.fail(vouchedLimit(7_200_000)))
+    if (manual) yield* s.session.compact({ sessionID })
+    if (!manual) yield* s.admit("Continue")
+    const scheduled = yield* Queue.unbounded<void>()
+    yield* s.bus.subscribe(SessionEvent.Compaction.RetryScheduled).pipe(
+      Stream.runForEach(() => Queue.offer(scheduled, undefined)),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* s.session.interrupt(sessionID)
+    const exit = yield* Fiber.await(run)
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+    const failed = (yield* s.messages).find((message) => message.type === "compaction")
+    expect(failed).toMatchObject({ status: "failed" })
+    expect(failed).not.toHaveProperty("retry")
+    yield* TestClock.adjust(7_200_000)
+    expect(s.requests).toHaveLength(1)
+  })
+
+for (const type of ["text", "reasoning", "nudge"] as const)
+  scenario(`CP-054 summary ${type} progress is tracked per physical request`, function* (s) {
+    yield* persistentSettings()
+    yield* s.llm.push(TestLLM.text("History", "history"))
+    yield* s.runPrompt("Earlier question")
+    s.requests.length = 0
+    const hooks = yield* PluginHooks.Service
+    let hooked = 0
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        hooked++
+        event.decision = { retry: true, delay: 0 }
+        if (type === "nudge" && hooked === 12) event.decision = { retry: false }
+      }),
+    )
+    const failure = new AIError({
+      reason: new TransportError({ message: "timeout", operation: "read", transport: "http", code: "Timeout" }),
+    })
+    const progress =
+      type === "reasoning"
+        ? [LLMEvent.reasoningStart({ id: "reasoning" }), LLMEvent.reasoningDelta({ id: "reasoning", text: "Thinking" })]
+        : [LLMEvent.textStart({ id: "text" }), LLMEvent.textDelta({ id: "text", text: "Partial" })]
+    if (type === "nudge") yield* s.llm.push(TestLLM.text("No template", "invalid"))
+    yield* s.llm.always(type === "nudge" ? Stream.fail(failure) : TestLLM.failAfter(failure, ...progress))
+    yield* s.session.compact({ sessionID })
+    yield* s.resume
+    expect(s.requests).toHaveLength(type === "nudge" ? 13 : 4)
+    expect(hooked).toBe(type === "nudge" ? 12 : 3)
+    expect((yield* s.messages).find((message) => message.type === "compaction")).toMatchObject({ status: "failed" })
+  })

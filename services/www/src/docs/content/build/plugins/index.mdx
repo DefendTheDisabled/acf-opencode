@@ -1,4 +1,5 @@
 ---
+# Edited by: Partner-GPT 2026-10-21T17:27-05:00 — CP-ocp-054 retry response contract
 title: "Overview"
 ---
 
@@ -1557,10 +1558,24 @@ retryable or vetoing a proposed retry.
 Retry decisions follow these rules:
 
 - Multiple hooks run in registration order, and later hooks see the current decision.
-- The built-in maximum attempt count remains a hard limit.
+- In standard mode, the built-in maximum attempt count remains a hard limit. With [persistent retry](/retry),
+  incomplete-response limits and the outage-time budget stop before the hook; vouched usage limits have no policy cutoff.
 - `attempt` is the physical attempt under consideration. The initial request is `1`, so the first retry is `2`.
 - Invalid delays such as `NaN`, infinity, or negative values fall back to the computed delay.
 - Context-overflow recovery is separate because it compacts the conversation instead of retrying the same request.
+
+Provider plugins can vouch for a usage-limit wait in `http.response`. Return `x-opencode-retry: limit`,
+`retry-after-ms` with the remaining milliseconds, and `x-should-retry: true` on the refused response.
+See the [retry contract](/retry#provider-plugins) for header precedence, stream errors and both modes.
+
+```ts
+const headers = new Headers(event.response.headers)
+headers.set("x-opencode-retry", "limit")
+headers.set("retry-after-ms", "20000")
+headers.set("x-should-retry", "true")
+headers.delete("retry-after")
+event.response = new Response(event.response.body, { status: event.response.status, headers })
+```
 
 #### Session reference
 

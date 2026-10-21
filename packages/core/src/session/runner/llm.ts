@@ -26,6 +26,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { llmClient } from "../../effect/app-node-platform.js"
 import { StepFailedError } from "../error.js"
 import { SessionRunnerRetry } from "./retry.js"
+import { SessionRetrySettings } from "../retry-settings.js"
 import { SessionStep } from "./step.js"
 import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
@@ -50,6 +51,7 @@ const layer = Layer.effect(
     const plugins = yield* Plugin.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
+    const retries = yield* SessionRetrySettings.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -203,7 +205,9 @@ const layer = Layer.effect(
     const runStep = Effect.fn("SessionRunner.runStep")(function* (first: SessionContext.Loaded, step: number) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
-      const retry = yield* SessionRunnerRetry.make(bus, sessionID)
+      const retry = yield* SessionRunnerRetry.make(bus, sessionID).pipe(
+        Effect.provideService(SessionRetrySettings.Service, retries),
+      )
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
       let recoverContinuation = true
@@ -246,7 +250,7 @@ const layer = Layer.effect(
           agent: loaded.agent.id,
           model: loaded.model,
           prepared,
-          retry: (cause, error, proposed) =>
+          retry: (cause, error, proposed, started) =>
             retry.decide({
               cause,
               error,
@@ -254,6 +258,7 @@ const layer = Layer.effect(
               model: loaded.model.ref,
               hook: prepared.retry,
               retry: proposed,
+              started,
             }),
           recoverContinuation,
           recoverOverflow: Effect.suspend(() =>
@@ -393,6 +398,7 @@ export const node = makeLocationNode({
     SessionModelTransport.node,
     SessionStore.node,
     SessionCompaction.node,
+    SessionRetrySettings.node,
     Plugin.node,
     SessionTitle.node,
     Snapshot.node,

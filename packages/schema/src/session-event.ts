@@ -594,6 +594,18 @@ export const RetryScheduled = Event.durable({
 export type RetryScheduled = typeof RetryScheduled.Type
 
 export namespace Compaction {
+  export const RetryScheduled = Event.durable({
+    type: "session.compaction.retry.scheduled",
+    ...options,
+    schema: {
+      ...Base,
+      attempt: PositiveInt,
+      at: NonNegativeInt,
+      error: SessionError.Error,
+    },
+  })
+  export type RetryScheduled = typeof RetryScheduled.Type
+
   export const Started = Event.durable({
     type: "session.compaction.started",
     ...options,
@@ -706,6 +718,7 @@ export const Definitions = Event.inventory(
   Tool.Failed,
   RetryScheduled,
   Compaction.Started,
+  Compaction.RetryScheduled,
   Compaction.Delta,
   Compaction.Ended,
   Compaction.Failed,
