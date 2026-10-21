@@ -88,15 +88,12 @@ export function command(input: Dispatch) {
   const files = input.suite.files.map((file) => (path.isAbsolute(file) ? file : `./${file}`))
   const pattern = input.suite.pattern ? ["--test-name-pattern", input.suite.pattern] : []
   const cwd = path.join(input.repository, "packages", input.suite.package)
+  // The test process gets its own --no-env-file/--no-install: script/test.ts starts a fresh executable, which does
+  // not inherit the wrapper's options. Its --timeout comes after the wrapper's default, so it wins.
+  const restricted = ["--no-env-file", "--no-install", "--timeout", input.timeout ?? "30000", ...files, ...pattern]
   if (input.suite.package === "core")
-    return {
-      cwd,
-      cmd: [input.runner, "--no-env-file", "--no-install", "run", "script/test.ts", "--no-env-file", ...files, ...pattern],
-    }
-  return {
-    cwd,
-    cmd: [input.runner, "--no-env-file", "test", "--timeout", input.timeout ?? "30000", ...files, ...pattern],
-  }
+    return { cwd, cmd: [input.runner, "--no-env-file", "--no-install", "run", "script/test.ts", ...restricted] }
+  return { cwd, cmd: [input.runner, "test", ...restricted] }
 }
 
 export async function run(input: Dispatch) {

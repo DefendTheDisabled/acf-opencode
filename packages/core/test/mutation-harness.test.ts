@@ -19,6 +19,7 @@ const cases = {
   ],
   fail: ['import { expect, test } from "bun:test"', 'test("fails", () => expect(1).toBe(2))'],
   skip: ['import { expect, test } from "bun:test"', 'test.skip("skipped", () => expect(1).toBe(1))'],
+  slow: ['import { test } from "bun:test"', 'test("slow", () => Bun.sleep(2000))'],
   load: ['import { test } from "bun:test"', 'throw new Error("calibration load failure")', 'test("never", () => {})'],
   syntax: ['import { test } from "bun:test"', 'test("never", () => { const = 1 })'],
 }
@@ -41,6 +42,7 @@ describe("mutation harness calibration", () => {
       repository,
       runner: process.execPath,
       suite: { package: "core", files: ["test/git-restore.test.ts"], pattern: "gitlink" },
+      timeout: "45000",
     })
     expect(invocation.cwd).toBe(path.join(repository, "packages", "core"))
     expect(invocation.cmd).toEqual([
@@ -50,11 +52,46 @@ describe("mutation harness calibration", () => {
       "run",
       "script/test.ts",
       "--no-env-file",
+      "--no-install",
+      "--timeout",
+      "45000",
       "./test/git-restore.test.ts",
       "--test-name-pattern",
       "gitlink",
     ])
   })
+
+  test("dispatches other packages straight to their own test runner with the same restrictions", () => {
+    const invocation = command({
+      repository,
+      runner: process.execPath,
+      suite: { package: "server", files: ["test/session-revert-refusal.test.ts"] },
+    })
+    expect(invocation.cwd).toBe(path.join(repository, "packages", "server"))
+    expect(invocation.cmd).toEqual([
+      process.execPath,
+      "test",
+      "--no-env-file",
+      "--no-install",
+      "--timeout",
+      "30000",
+      "./test/session-revert-refusal.test.ts",
+    ])
+  })
+
+  test(
+    "a requested timeout reaches the test process",
+    async () => {
+      const result = await run({
+        repository,
+        runner: process.execPath,
+        suite: { package: "core", files: [file("slow")] },
+        timeout: "200",
+      })
+      expect({ outcome: result.outcome, fail: result.fail }).toEqual({ outcome: "killed", fail: 1 })
+    },
+    60_000,
+  )
 
   test(
     "a passing selection is green, and its test ran on the harness's own executable",

@@ -346,6 +346,83 @@ export const manifest: readonly Mutant[] = [
     ],
   },
   {
+    id: "ancestor-selection",
+    description: "a selected path inside another selected path is admitted, so one name is both file and directory",
+    suite: restoreTests("inside another selected path"),
+    expect: "killed",
+    edits: [
+      {
+        file: git,
+        find: 'if (ancestor) return yield* refused(repository, "invalid_restore_target", ancestor.file)',
+        replace: 'if (false) return yield* refused(repository, "invalid_restore_target", ancestor.file)',
+      },
+    ],
+  },
+  {
+    id: "removal-first",
+    description: "removals run after the checkouts, so a link a checkout leaves can redirect a removal",
+    suite: restoreTests("runs every removal before any checkout"),
+    expect: "killed",
+    edits: [
+      {
+        file: git,
+        find: "            const removals = yield* Effect.forEach(",
+        replace: "            const removeAll = Effect.forEach(",
+      },
+      {
+        file: git,
+        find: "            const failed = removals.find(Exit.isFailure)",
+        replace: ["            const removals = yield* removeAll", "            const failed = removals.find(Exit.isFailure)"].join(
+          "\n",
+        ),
+      },
+    ],
+  },
+  {
+    id: "physical-absence",
+    description: "a name missing from the directory listing is taken as missing, though a short name reaches it",
+    suite: restoreTests("short name"),
+    expect: windowsOnly,
+    note: windows
+      ? "Needs 8.3 short names on the test volume; without them the named test is skipped and the run errors."
+      : windowsNote,
+    edits: [
+      {
+        file: git,
+        find: "            if (yield* absent(path.join(directory, name))) break\n",
+        replace: "            break\n",
+      },
+    ],
+  },
+  {
+    id: "first-wins",
+    description: "a later selection of the same Windows path replaces the first one and its tree",
+    suite: restoreTests("first selection"),
+    expect: windowsOnly,
+    note: windowsNote,
+    edits: [
+      {
+        file: git,
+        find: "if (!targets.has(identity)) targets.set(identity, { file: RelativePath.make(key), tree })",
+        replace: "targets.set(identity, { file: RelativePath.make(key), tree })",
+      },
+    ],
+  },
+  {
+    id: "path-windows-namespace",
+    description: "a Windows stream selector or device name in a selected path is admitted",
+    suite: restoreTests("unsafe selected paths"),
+    expect: windowsOnly,
+    note: windowsNote,
+    edits: [
+      {
+        file: git,
+        find: 'if (process.platform === "win32" && parts.some((part) => part.includes(":") || windowsDeviceName.test(part)))',
+        replace: "if (false)",
+      },
+    ],
+  },
+  {
     id: "snapshot-refusal-propagation",
     description: "Snapshot.Error drops the restore refusal Git reported",
     suite: { package: "core", files: ["test/snapshot.test.ts"], pattern: "refuses a path beneath a file" },
