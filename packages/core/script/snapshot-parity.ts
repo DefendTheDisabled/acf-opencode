@@ -11,7 +11,7 @@ import crypto from "crypto"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
-import { Effect, Layer, Logger, ManagedRuntime } from "effect"
+import { Cause, Effect, Layer, Logger, ManagedRuntime } from "effect"
 import { AppNodeBuilder } from "../src/effect/app-node-builder"
 import { Location } from "../src/location"
 import { AbsolutePath, RelativePath } from "../src/schema"
@@ -589,7 +589,8 @@ async function run(name: string, scenario: Scenario) {
           return yield* body(yield* Snapshot.Service)
         }).pipe(Effect.exit),
       )
-      .then((exit) => (exit._tag === "Success" ? { ok: exit.value } : { error: true }))
+      // A refused restore (CP-ocp-056) records its reason and path, so intended refusals can be told from regressions.
+      .then((exit) => (exit._tag === "Success" ? { ok: exit.value } : { error: true, ...refusal(Cause.squash(exit.cause)) }))
   const tree = (label: string) => {
     const id = trees.get(label)
     if (!id) throw new Error(`no tree ${label}`)
@@ -653,6 +654,10 @@ async function run(name: string, scenario: Scenario) {
   if (process.env.PARITY_KEEP) console.error(`kept ${base}`)
   if (!process.env.PARITY_KEEP) await fs.rm(base, { recursive: true, force: true })
   return log
+}
+
+function refusal(error: unknown) {
+  return error instanceof Snapshot.Error && error.refusal ? { refusal: error.refusal } : {}
 }
 
 function snapshotLayer(data: string, directory: string) {
