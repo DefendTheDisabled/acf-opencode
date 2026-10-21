@@ -331,7 +331,7 @@ export const layer = Layer.effect(
         budget - overhead,
         send,
         { fit: fit - overhead, history: withoutTail(prepared.request, split.keepID) },
-        Ref.get(started),
+        () => Ref.get(started),
       )
       if (!split.keepID) return result
       // A compaction hook may choose its own kept range.
@@ -387,7 +387,9 @@ export const layer = Layer.effect(
         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
       }
 
-      return yield* deliver(trigger, prepared, budget, send)
+      return yield* deliver(trigger, prepared, budget, send, undefined, (cause) =>
+        Effect.succeed(cause.reason._tag === "Transport" && cause.reason.operation === "read"),
+      )
     })
 
     /**
@@ -407,7 +409,7 @@ export const layer = Layer.effect(
       target: number,
       send: (request: LLMRequest) => Effect.Effect<Result, AIError | Failure>,
       shrink: { readonly fit: number; readonly history: LLMRequest } = { fit: target, history: prepared.request },
-      started: Effect.Effect<boolean> = Effect.succeed(false),
+      started: (cause: AIError) => Effect.Effect<boolean> = () => Effect.succeed(false),
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       // The runner opened the manual compaction's message when it delivered the `/compact` item.
@@ -481,11 +483,7 @@ export const layer = Layer.effect(
           retry: SessionRunnerRetry.isRetryable(cause),
           // Native buffered compaction exposes no progress: a read failure may have spent output
           // tokens. Summary compaction instead supplies the failed physical request's tracker.
-          started:
-            (yield* started) ||
-            (context.model.compaction?.type === "native" &&
-              cause.reason._tag === "Transport" &&
-              cause.reason.operation === "read"),
+          started: yield* started(cause),
         })
         if (!decision.retry) return yield* Effect.fail<Failure>({ error })
         const scheduled = yield* Clock.currentTimeMillis

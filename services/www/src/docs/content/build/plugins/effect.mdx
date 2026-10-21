@@ -1,5 +1,5 @@
 ---
-# Edited by: Partner-GPT 2026-10-21T17:27-05:00 — CP-ocp-054 retry response contract
+# Edited by: Partner-GPT 2026-10-21T17:52-05:00 — CP-ocp-054 owned-refusal guard and valid Effect example
 title: "Effect"
 ---
 
@@ -1385,18 +1385,26 @@ Vouch in `http.response`, before Core's policy runs. Include a retryable refusal
 and the mark; see [the shared contract](/retry#provider-plugins) for both modes and stream failures.
 
 ```ts
-yield *
-  ctx.session.hook("http.response", (event) =>
-    Effect.sync(() => {
-      const headers = new Headers(event.response.headers)
-      headers.set("x-opencode-retry", "limit")
-      headers.set("retry-after-ms", "20000")
-      headers.set("x-should-retry", "true")
-      headers.delete("retry-after")
-      event.response = new Response(event.response.body, { status: event.response.status, headers })
-    }),
-  )
+effect: (ctx) =>
+  Effect.gen(function* () {
+    yield* ctx.session.hook("http.response", (event) =>
+      Effect.sync(() => {
+        const limit = classifyOwnedUsageLimit(event.response)
+        if (!limit) return
+        const headers = new Headers(event.response.headers)
+        headers.set("x-opencode-retry", "limit")
+        headers.set("retry-after-ms", String(Math.max(0, Math.ceil(limit.retryAt - Date.now()))))
+        headers.set("x-should-retry", "true")
+        headers.delete("retry-after")
+        event.response = new Response(event.response.body, { status: event.response.status, headers })
+      }),
+    )
+  }),
 ```
+
+`classifyOwnedUsageLimit` is your plugin's provider-specific classifier, not an OpenCode API.
+It returns an absolute `retryAt` only for an owned usage-limit refusal, never for successes,
+ordinary rate limits or outages. A `503` or `retry-after` alone must not match.
 
 #### Reference
 

@@ -211,6 +211,7 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
   return {
     currentModel: model,
     compaction,
+    replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
     modelResolveHook: resolvesModel,
     systemBaseline: "Initial context",
     systemRemoved: false,
@@ -330,7 +331,8 @@ const layer = Layer.unwrap(
               cost: [],
               limit: modelLimits.get(String(selected.id)) ?? defaultModelLimit,
               variant: session.model?.variant,
-              compaction: state.compaction,
+              compaction:
+                selected === replacementModel ? (state.replacementCompaction ?? state.compaction) : state.compaction,
             })
           }),
         ),
@@ -7008,6 +7010,37 @@ for (const manual of [false, true])
     yield* TestClock.adjust(7_200_000)
     expect(s.requests).toHaveLength(1)
   })
+
+scenario("CP-054 summary pre-output reads stay outage when its selected model can compact natively", function* (s) {
+  yield* persistentSettings()
+  yield* s.llm.push(TestLLM.text("History", "history"))
+  yield* s.runPrompt("Earlier question")
+  s.requests.length = 0
+  s.replacementCompaction = { type: "native" }
+  const agents = yield* Agent.Service
+  yield* agents.transform((editor) =>
+    editor.update(Agent.ID.make("compaction"), (agent) => {
+      agent.model = Model.Ref.make({ providerID: Provider.ID.make("fake"), id: Model.ID.make("replacement") })
+    }),
+  )
+  const hooks = yield* PluginHooks.Service
+  yield* hooks.register("session", "retry", (event) =>
+    Effect.sync(() => {
+      event.decision = { retry: true, delay: 0 }
+    }),
+  )
+  const failure = new AIError({
+    reason: new TransportError({ message: "timeout", operation: "read", transport: "http", code: "Timeout" }),
+  })
+  yield* s.llm.push(
+    ...Array.from({ length: 5 }, () => Stream.fail(failure)),
+    TestLLM.text("## Objective\n- Retained summary", "summary"),
+  )
+  yield* s.session.compact({ sessionID })
+  yield* s.resume
+  expect(s.requests).toHaveLength(6)
+  expect((yield* s.messages).find((message) => message.type === "compaction")).toMatchObject({ status: "completed" })
+})
 
 for (const type of ["text", "reasoning", "nudge"] as const)
   scenario(`CP-054 summary ${type} progress is tracked per physical request`, function* (s) {

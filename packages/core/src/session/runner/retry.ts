@@ -32,6 +32,11 @@ export interface Decision {
   readonly delay: number
 }
 
+const pace = (index: number) =>
+  Random.nextBetween(0.8, 1.2).pipe(
+    Effect.map((jitter) => Math.min(60_000, Math.ceil(Math.min(2_000 * 2 ** Math.min(index, 5), 60_000) * jitter))),
+  )
+
 export const policy = (sessionID: SessionSchema.ID) =>
   Effect.gen(function* () {
     const service = yield* SessionRetrySettings.Service
@@ -82,19 +87,17 @@ export const policy = (sessionID: SessionSchema.ID) =>
               ? { ...next, attempt, delay: Math.max(next.delay, Math.min(stated ?? 0, 900_000)) }
               : undefined
           }
-          if (!input.retry) return { attempt, retry: false, delay: 0 }
+          if (!input.retry) return { attempt, retry: false, delay: yield* pace(backoff) }
           if (vouched) {
             backoff = 0
             zeros = stated === 0 ? zeros + 1 : 0
             return {
               attempt,
               retry: true,
-              delay:
-                zeros > 1 ? Math.ceil(2_000 * (yield* Random.nextBetween(0.8, 1.2))) : Math.min(stated, 7 * 86_400_000),
+              delay: zeros > 1 ? yield* pace(zeros - 2) : Math.min(stated, 7 * 86_400_000),
             }
           }
-          const base = Math.min(2_000 * 2 ** Math.min(backoff++, 5), 60_000)
-          const guessed = Math.min(60_000, Math.ceil(base * (yield* Random.nextBetween(0.8, 1.2))))
+          const guessed = yield* pace(backoff++)
           return { attempt, retry: true, delay: Math.max(guessed, Math.min(stated ?? 0, 900_000)) }
         })
         if (!next) return { retry: false as const }

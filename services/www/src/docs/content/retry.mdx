@@ -1,5 +1,6 @@
 ---
 # Author: Partner-GPT 2026-10-21T17:27-05:00
+# Edited by: Partner-GPT 2026-10-21T17:52-05:00 — Growing zero-wait safeguard
 title: "Retry"
 ---
 
@@ -37,11 +38,11 @@ no output + ordinary retryable failure  -> outage pacing
 output started + retryable failure      -> bounded incomplete retry
 ```
 
-| Lane                | Delay                                                                                                   | Stopping rule                                                                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Incomplete response | Standard jittered 2–10 seconds, raised to a stated wait up to 15 minutes                                | Ten retries, or three retries after incomplete timeouts.                                                                                                   |
-| Vouched usage limit | Exact stated wait, capped at seven days per wait; no jitter or minimum                                  | No retry-policy cutoff. The provider is asked again after each wait. A second consecutive zero wait is paced at about two seconds to prevent a tight loop. |
-| Outage              | Jittered exponential 2, 4, 8, 16, 32, then at most 60 seconds; raised to a stated wait up to 15 minutes | First failure after `give_up_after` of outage time.                                                                                                        |
+| Lane                | Delay                                                                                                   | Stopping rule                                                                                                                                                                                           |
+| ------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Incomplete response | Standard jittered 2–10 seconds, raised to a stated wait up to 15 minutes                                | Ten retries, or three retries after incomplete timeouts.                                                                                                                                                |
+| Vouched usage limit | Exact stated wait, capped at seven days per wait; no jitter or minimum                                  | No retry-policy cutoff. The provider is asked again after each wait. Consecutive zero waits after the first use growing outage pacing (about 2 seconds to 60 seconds), still outside the outage budget. |
+| Outage              | Jittered exponential 2, 4, 8, 16, 32, then at most 60 seconds; raised to a stated wait up to 15 minutes | First failure after `give_up_after` of outage time.                                                                                                                                                     |
 
 Vouched waits scheduled after the outage clock starts pause it; neither a hold nor
 an incomplete response resets that clock. A successful step or compaction ends its policy instance.

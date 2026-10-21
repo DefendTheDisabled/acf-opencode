@@ -113,14 +113,15 @@ describe("persistent session retries (CP-ocp-054)", () => {
         }),
       )
 
-  it.effect("T-2 consecutive zero marks pace but never spend the outage budget", () =>
+  it.effect("T-2 consecutive zero marks grow to outage pacing but never spend its budget", () =>
     exact(
       Effect.gen(function* () {
         const policy = yield* persistent(1)
         expect(yield* policy(input(limit(0)))).toMatchObject({ delay: 0 })
         for (let i = 0; i < 50; i++) {
-          expect(yield* policy(input(limit(0)))).toMatchObject({ retry: true, delay: 2_000 })
-          yield* TestClock.adjust(2_000)
+          const delay = Math.min(2_000 * 2 ** Math.min(i, 5), 60_000)
+          expect(yield* policy(input(limit(0)))).toMatchObject({ retry: true, delay })
+          yield* TestClock.adjust(delay)
         }
         // A non-vouched failure breaks consecutiveness.
         expect((yield* policy(input(internal))).retry).toBe(true)
@@ -319,6 +320,23 @@ describe("persistent session retries (CP-ocp-054)", () => {
       yield* TestClock.adjust(100)
       expect(yield* policy(input(quota({ "x-should-retry": "true" })))).toEqual({ retry: false })
     }),
+  )
+
+  it.effect("T-7 invalid hook-flip delays use the proposed outage gap, not a tight loop", () =>
+    exact(
+      Effect.gen(function* () {
+        for (const delay of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+          const policy = yield* persistent()
+          expect(
+            yield* policy(
+              input(fatal, false, (event) => {
+                event.decision = { retry: true, delay }
+              }),
+            ),
+          ).toMatchObject({ retry: true, delay: 2_000 })
+        }
+      }),
+    ),
   )
 
   it.effect("T-12 settings snapshot applies only to new policies, and scoped transforms dispose", () =>

@@ -1,5 +1,5 @@
 ---
-# Edited by: Partner-GPT 2026-10-21T17:27-05:00 — CP-ocp-054 retry response contract
+# Edited by: Partner-GPT 2026-10-21T17:52-05:00 — CP-ocp-054 owned-refusal guard
 title: "Overview"
 ---
 
@@ -1569,13 +1569,20 @@ Provider plugins can vouch for a usage-limit wait in `http.response`. Return `x-
 See the [retry contract](/retry#provider-plugins) for header precedence, stream errors and both modes.
 
 ```ts
-const headers = new Headers(event.response.headers)
-headers.set("x-opencode-retry", "limit")
-headers.set("retry-after-ms", "20000")
-headers.set("x-should-retry", "true")
-headers.delete("retry-after")
-event.response = new Response(event.response.body, { status: event.response.status, headers })
+const limit = classifyOwnedUsageLimit(event.response)
+if (limit) {
+  const headers = new Headers(event.response.headers)
+  headers.set("x-opencode-retry", "limit")
+  headers.set("retry-after-ms", String(Math.max(0, Math.ceil(limit.retryAt - Date.now()))))
+  headers.set("x-should-retry", "true")
+  headers.delete("retry-after")
+  event.response = new Response(event.response.body, { status: event.response.status, headers })
+}
 ```
+
+`classifyOwnedUsageLimit` is your plugin's provider-specific classifier, not an OpenCode API.
+It returns an absolute `retryAt` only for a usage-limit refusal the plugin owns. Successes, ordinary
+rate limits and outages must not match; a `503` or `retry-after` alone is not a vouched usage limit.
 
 #### Session reference
 
