@@ -66,16 +66,22 @@ export const Plugin = {
     const models = yield* Model.Service
     const budget = DelegationBudget.make()
 
+    // A Session reads back an unset variant as "default", which the runner treats as no variant
+    // (session/info.ts; model-resolver.ts), so "default" needs no catalog entry.
     const available = Effect.fnUntraced(function* (model: Model.Ref) {
       const found = (yield* models.available()).find(
         (item) => item.providerID === model.providerID && item.id === model.id,
       )
       if (found === undefined) return false
-      return model.variant === undefined || found.variants.some((variant) => variant.id === model.variant)
+      return (
+        model.variant === undefined ||
+        model.variant === "default" ||
+        found.variants.some((variant) => variant.id === model.variant)
+      )
     })
 
-    // Decide everything that can refuse before any effect. Returns the upstream input, the budget slot to hold and
-    // what to record when the child commits.
+    // Decide everything that can refuse before any effect. Returns the upstream input, the budget slot to reserve
+    // and what to record when the child commits. Reservation itself happens in `execute`.
     const govern = Effect.fnUntraced(function* (input: Input, context: Tool.Context) {
       const upstream = {
         agent: input.agent,
@@ -85,7 +91,7 @@ export const Plugin = {
         ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
         ...(input.async === undefined ? {} : { background: input.async }),
       }
-      const passthrough = { upstream, slot: undefined, record: undefined }
+      const passthrough = { upstream, slot: undefined, cap: undefined, record: undefined }
       const target = yield* agents.resolve(input.agent)
       // Unknown and primary targets, and children the caller does not own, are upstream's to refuse.
       if (target === undefined || target.mode === "primary") return passthrough
@@ -107,61 +113,61 @@ export const Plugin = {
         existing === undefined && cap !== undefined
           ? yield* sessions.get(context.sessionID).pipe(Effect.orElseSucceed(() => undefined))
           : undefined
-      const turn =
-        parent?.parentID === undefined || cap === undefined
-          ? undefined
-          : yield* DelegationBudget.turn(sessions, context.sessionID, context.messageID)
+      const nested = parent?.parentID !== undefined && cap !== undefined
+      if (nested && cap === 0) return yield* fail(DelegationText.refusal.budgetZero(context.agent))
+      const turn = nested ? yield* DelegationBudget.turn(sessions, context.sessionID, context.messageID) : undefined
       const slot = turn === undefined ? undefined : { caller: context.sessionID, turn }
-      if (parent?.parentID !== undefined && cap !== undefined) {
-        if (cap === 0) return yield* fail(DelegationText.refusal.budgetZero(context.agent))
+      if (nested) {
         if (slot === undefined) return yield* fail(DelegationText.refusal.turn)
-        const used = yield* budget.used(slot)
+        const used = budget.used(slot)
         if (used >= cap) return yield* fail(DelegationText.refusal.budgetExhausted(used, cap))
       }
 
       const stored = existing === undefined ? undefined : yield* DelegationProfile.read(ctx.storage, existing.id)
       const bound =
         existing !== undefined && stored?.type === "record" && DelegationProfile.bound(stored.record, existing)
-      const decision =
-        profiles.length === 0
-          ? undefined
-          : DelegationProfile.resolve({
-              target: { id: target.id, profiles },
-              named: input.model_profile,
-              existing:
-                existing === undefined || stored === undefined
-                  ? undefined
-                  : {
-                      id: existing.id,
-                      model: existing.model,
-                      running: (yield* sessions.active).has(existing.id),
-                      stored,
-                      bound,
-                    },
-            })
+      // A child with a profile history stays governed even if its target's profile list has since been removed: the
+      // resolver then refuses every call to it, a raw model included, so nothing unlocks ungoverned execution.
+      const history = stored?.type === "invalid" || bound
+      const governed = profiles.length > 0 || history
+      const decision = !governed
+        ? undefined
+        : DelegationProfile.resolve({
+            target: { id: target.id, profiles },
+            named: input.model_profile,
+            existing:
+              existing === undefined || stored === undefined
+                ? undefined
+                : {
+                    id: existing.id,
+                    model: existing.model,
+                    running: (yield* sessions.active).has(existing.id),
+                    stored,
+                    bound,
+                  },
+          })
 
       // P8: a profile-governed child keeps its target agent.
       if (existing !== undefined && existing.agent !== target.id) {
-        const governed =
-          profiles.length > 0 ||
-          bound ||
+        const keeps =
+          governed ||
           (existing.agent !== undefined && ((yield* agents.get(existing.agent))?.modelProfiles?.length ?? 0) > 0)
-        if (governed) return yield* fail(DelegationText.refusal.target(existing.id, target.id))
+        if (keeps) return yield* fail(DelegationText.refusal.target(existing.id, target.id))
       }
-      if (profiles.length === 0 && input.model_profile !== undefined)
-        return yield* fail(DelegationText.refusal.unprofiled(target.id))
       if (decision?.type === "refuse") return yield* fail(decision.message)
-      if (decision?.pass !== undefined && !(yield* available(decision.pass)))
+      if (!governed && input.model_profile !== undefined)
+        return yield* fail(DelegationText.refusal.unprofiled(target.id))
+      // Preflight the profile the child will run on, whether or not upstream must switch to it (v1 preflightProfile).
+      if (decision?.type === "select" && !(yield* available(decision.model)))
         return yield* fail(DelegationText.refusal.unavailable(target.id, decision.alias))
 
-      if (slot !== undefined && cap !== undefined && !(yield* budget.reserve(slot, cap)))
-        return yield* fail(DelegationText.refusal.budgetExhausted(yield* budget.used(slot), cap))
       return {
         upstream: {
           ...upstream,
           ...(decision?.pass === undefined ? {} : { model: DelegationProfile.format(decision.pass) }),
         },
         slot,
+        cap,
         record:
           decision === undefined
             ? undefined
@@ -181,38 +187,50 @@ export const Plugin = {
         tool.input = Input
         tool.description = DelegationText.description
         tool.execute = (input: Input, context: Tool.Context) =>
-          Effect.gen(function* () {
-            const governed = yield* govern(input, context)
-            const state = { committed: false }
-            // Upstream reports the child once, after creating or switching it and before prompting it.
-            const progress = (update: Tool.Metadata) =>
-              Effect.gen(function* () {
-                if (!state.committed && typeof update.sessionID === "string") {
-                  state.committed = true
-                  if (governed.slot !== undefined) yield* budget.consume(governed.slot)
-                  const record = governed.record
-                  if (record !== undefined) {
-                    const now = Date.now()
-                    const lastExplicitAt = record.explicit ? now : record.previous?.lastExplicitAt
-                    yield* DelegationProfile.write(ctx.storage, update.sessionID, {
-                      version: 1,
-                      alias: record.alias,
-                      model: record.model,
-                      agent: record.target,
-                      parentID: context.sessionID,
-                      selectedAt: now,
-                      ...(lastExplicitAt === undefined ? {} : { lastExplicitAt }),
+          // Only the hand-off from reserving a budget slot to installing its release is uninterruptible: an interrupt
+          // there would leave a pending slot charged with no child. Governance and upstream's execution (permission
+          // waits, record I/O, the foreground run) stay interruptible.
+          Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              const governed = yield* restore(govern(input, context))
+              const slot = governed.slot
+              if (slot !== undefined && governed.cap !== undefined && !budget.reserve(slot, governed.cap))
+                return yield* fail(DelegationText.refusal.budgetExhausted(budget.used(slot), governed.cap))
+              const state = { committed: false }
+              // Upstream reports the child once, after creating or switching it and before prompting it.
+              const progress = (update: Tool.Metadata) =>
+                Effect.gen(function* () {
+                  if (!state.committed && typeof update.sessionID === "string") {
+                    yield* Effect.sync(() => {
+                      state.committed = true
+                      if (slot !== undefined) budget.consume(slot)
                     })
+                    const record = governed.record
+                    if (record !== undefined) {
+                      const now = Date.now()
+                      const lastExplicitAt = record.explicit ? now : record.previous?.lastExplicitAt
+                      yield* DelegationProfile.write(ctx.storage, update.sessionID, {
+                        version: 1,
+                        alias: record.alias,
+                        model: record.model,
+                        agent: record.target,
+                        parentID: context.sessionID,
+                        selectedAt: now,
+                        ...(lastExplicitAt === undefined ? {} : { lastExplicitAt }),
+                      })
+                    }
                   }
-                }
-                yield* context.progress(update)
-              })
-            return yield* original(governed.upstream, { ...context, progress }).pipe(
-              Effect.onExit(() =>
-                state.committed || governed.slot === undefined ? Effect.void : budget.release(governed.slot),
-              ),
-            )
-          })
+                  yield* context.progress(update)
+                })
+              return yield* restore(original(governed.upstream, { ...context, progress })).pipe(
+                Effect.onExit(() =>
+                  Effect.sync(() => {
+                    if (!state.committed && slot !== undefined) budget.release(slot)
+                  }),
+                ),
+              )
+            }),
+          )
       }),
     )
 

@@ -212,6 +212,44 @@ describe("DelegationProfile.resolve", () => {
       ).toEqual(refuse(DelegationText.refusal.invalidRecord("profiled")))
   })
 
+  test("a named profile is anchored to the recorded provider, not a live model switched elsewhere", () => {
+    const moved = child({ model: "other/remote", stored: stored("one", "test/child") })
+    // Rebinding to the live provider is refused; repair on the recorded provider is allowed.
+    expect(DelegationProfile.resolve({ target, named: "far", existing: moved })).toEqual(
+      refuse(DelegationText.refusal.providerNamed("profiled", "far")),
+    )
+    expect(DelegationProfile.resolve({ target, named: "one", existing: moved })).toMatchObject({
+      type: "select",
+      alias: "one",
+      pass: ref("test/child"),
+      explicit: true,
+    })
+    // Control: with no record, the live model is the anchor.
+    const unrecorded = child({ model: "other/remote" })
+    expect(DelegationProfile.resolve({ target, named: "far", existing: unrecorded })).toMatchObject({
+      type: "select",
+      alias: "far",
+    })
+    expect(DelegationProfile.resolve({ target, named: "one", existing: unrecorded })).toEqual(
+      refuse(DelegationText.refusal.providerNamed("profiled", "one")),
+    )
+  })
+
+  test("a child with profile history cannot resume once its target lists no profiles", () => {
+    const empty = { id: "profiled", profiles: [] }
+    const history = child({ model: "test/child", stored: stored("one", "test/child") })
+    for (const named of [undefined, "one"])
+      expect(DelegationProfile.resolve({ target: empty, named, existing: history })).toEqual(
+        refuse(DelegationText.refusal.removedNoProvider("profiled", "one")),
+      )
+    expect(
+      DelegationProfile.resolve({
+        target: empty,
+        existing: child({ model: "test/child", stored: { type: "invalid" } }),
+      }),
+    ).toEqual(refuse(DelegationText.refusal.invalidRecord("profiled")))
+  })
+
   test("bound requires the session's current agent and parent", () => {
     const value = record("one", "test/child")
     expect(DelegationProfile.bound(value, { agent: "profiled", parentID: "ses_parent" })).toBe(true)

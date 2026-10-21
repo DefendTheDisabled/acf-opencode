@@ -3,7 +3,7 @@
 // model run is faked, as in tool-subagent.test.ts.
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Effect, Fiber, Layer, Schema, Stream } from "effect"
+import { Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { LLM } from "@opencode/ai"
 import { AnthropicMessages, Gemini, OpenAIResponses } from "@opencode/ai/protocols"
 import { compileRequest } from "@opencode/ai/route/client"
@@ -16,6 +16,7 @@ import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
+import { Permission } from "@opencode/core/permission"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Agent } from "@opencode/core/agent"
@@ -132,6 +133,20 @@ const configuration = {
       permissions: [{ action: "subagent", resource: "plain", effect: "deny" }],
     },
     hidden: { mode: "subagent", hidden: true },
+    asker: {
+      mode: "subagent",
+      task_budget: 1,
+      permissions: [{ action: "subagent", resource: "plain", effect: "ask" }],
+    },
+  },
+  commands: {
+    review: { description: "Review", template: "Review $ARGUMENTS", agent: "profiled" },
+    elsewhere: {
+      description: "Review elsewhere",
+      template: "Review $ARGUMENTS",
+      agent: "profiled",
+      model: "test/parent",
+    },
   },
 }
 
@@ -159,11 +174,18 @@ const project = Effect.fn("AcfDelegationTest.project")(function* (dir: string, c
 })
 
 type Caller = { readonly sessionID: Session.ID; readonly agent: string; readonly messageID: SessionMessage.ID }
-const call = (registry: Tool.Interface, caller: Caller, input: Record<string, unknown>, id = "call") =>
+const call = (
+  registry: Tool.Interface,
+  caller: Caller,
+  input: Record<string, unknown>,
+  id = "call",
+  progress?: (update: Tool.Metadata) => Effect.Effect<void>,
+) =>
   executeTool(registry, {
     sessionID: caller.sessionID,
     agent: Agent.ID.make(caller.agent),
     messageID: caller.messageID,
+    ...(progress === undefined ? {} : { progress }),
     call: {
       type: "tool-call",
       id,
@@ -221,6 +243,11 @@ describe("ACF delegation governance", () => {
         expect(properties.toSorted()).toEqual(
           ["agent", "async", "description", "model", "model_profile", "prompt", "sessionID"].toSorted(),
         )
+        // The lowered definition carries the approved field descriptions (their wording: acf-delegation-text.test.ts).
+        const described = (definition?.inputSchema as { properties: Record<string, { description?: string }> })
+          .properties
+        for (const field of ["agent", "model", "sessionID", "async", "model_profile"] as const)
+          expect(described[field]?.description).toBe(DelegationText.field[field])
         const tool = (yield* setup.registry.list()).find((item) => item.id === SubagentTool.name)
         expect(tool?.options).toEqual({ codemode: false })
 
@@ -358,6 +385,17 @@ describe("ACF delegation governance", () => {
         ).toMatchObject({ status: "completed" })
         expect((yield* sessions.get(firstID)).model).toEqual(ref("test/override#fast"))
         expect(yield* record(firstID)).toMatchObject({ record: { alias: "two" } })
+        // An omitted resume keeps the exact time of the last caller-named selection (Track D's evidence).
+        const switched = yield* record(firstID)
+        const explicitAt = switched.type === "record" ? switched.record.lastExplicitAt : undefined
+        expect(explicitAt).toBeNumber()
+        yield* Effect.sleep("5 millis")
+        expect(yield* call(setup.registry, caller, { agent: "profiled", sessionID: firstID })).toMatchObject({
+          status: "completed",
+        })
+        const kept = yield* record(firstID)
+        expect(kept.type === "record" ? kept.record.lastExplicitAt : undefined).toBe(explicitAt)
+        expect(kept.type === "record" ? kept.record.selectedAt : 0).toBeGreaterThan(explicitAt ?? Infinity)
         // A different provider needs a new subagent.
         expect(
           yield* call(setup.registry, caller, { agent: "profiled", sessionID: firstID, model_profile: "far" }),
@@ -591,6 +629,325 @@ describe("ACF delegation governance", () => {
             'Subagent depth limit reached (3). Increase "experimental.subagent_depth" to allow nested subagents.',
           ),
         )
+      }),
+    ),
+  )
+
+  it.live("reports a new child once, after creating it and recording its profile, before prompting it (T-13)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_t13") }
+        const seen: Array<{ exists: boolean; record: string; prompts: number }> = []
+        // Read at the moment upstream reports the child: does it exist, is its profile recorded, has a prompt been
+        // admitted to it (queued in its inbox or already in its history)?
+        const probe = (update: Tool.Metadata) =>
+          Effect.gen(function* () {
+            if (typeof update.sessionID !== "string") return
+            const id = Session.ID.make(update.sessionID)
+            const exists = yield* sessions.get(id).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            )
+            const stored = yield* DelegationProfile.read(setup.records, id)
+            const queued = (yield* sessions.inbox(id).pipe(Effect.orElseSucceed(() => []))).length
+            const admitted = (yield* sessions.context(id)).filter((message) => message.type === "user").length
+            seen.push({
+              exists,
+              record: stored.type === "record" ? stored.record.alias : stored.type,
+              prompts: queued + admitted,
+            })
+          }).pipe(Effect.orDie)
+        const result = yield* call(setup.registry, caller, { agent: "profiled", model_profile: "two" }, "probe", probe)
+        expect(result).toMatchObject({ status: "completed" })
+        expect(seen).toEqual([{ exists: true, record: "two", prompts: 0 }])
+        const childID = outputSessionID(result.metadata)
+        const after =
+          (yield* sessions.inbox(childID).pipe(Effect.orElseSucceed(() => []))).length +
+          (yield* sessions.context(childID)).filter((message) => message.type === "user").length
+        expect(after).toBe(1)
+      }),
+    ),
+  )
+
+  it.live("keeps a recorded child bound to its provider and its profile history (audit 2)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_a2") }
+        // A human moved a child recorded on provider `test` to provider `other`: naming an alias on `other` cannot
+        // rebind it, while naming one on its recorded provider repairs it.
+        const child = outputSessionID((yield* call(setup.registry, caller, { agent: "profiled" })).metadata)
+        yield* sessions.switchModel({ sessionID: child, model: ref("other/remote") })
+        expect(
+          yield* call(setup.registry, caller, { agent: "profiled", sessionID: child, model_profile: "far" }),
+        ).toEqual(refused(DelegationText.refusal.providerNamed("profiled", "far")))
+        expect(yield* DelegationProfile.read(setup.records, child)).toMatchObject({ record: { alias: "one" } })
+        expect(
+          yield* call(setup.registry, caller, { agent: "profiled", sessionID: child, model_profile: "one" }),
+        ).toMatchObject({ status: "completed" })
+        expect((yield* sessions.get(child)).model).toMatchObject({ providerID: "test", id: "child" })
+
+        // A recorded child whose target no longer lists profiles stays governed: no call reaches upstream, a raw
+        // model included. Simulated by recording a profile for a child of the unprofiled `plain` target.
+        const plain = outputSessionID((yield* call(setup.registry, caller, { agent: "plain" })).metadata)
+        yield* DelegationProfile.write(setup.records, plain, {
+          version: 1,
+          alias: "one",
+          model: ref("test/child"),
+          agent: "plain",
+          parentID: setup.root.id,
+          selectedAt: 1,
+        })
+        const gone = refused(DelegationText.refusal.removedNoProvider("plain", "one"))
+        expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain })).toEqual(gone)
+        expect(
+          yield* call(setup.registry, caller, { agent: "plain", sessionID: plain, model: "test/override#fast" }),
+        ).toEqual(gone)
+        expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain, model_profile: "one" })).toEqual(
+          gone,
+        )
+        expect((yield* sessions.get(plain)).model).toMatchObject({ id: "child" })
+        yield* setup.records.set(DelegationProfile.key(plain), { version: 9 })
+        expect(yield* call(setup.registry, caller, { agent: "plain", sessionID: plain })).toEqual(
+          refused(DelegationText.refusal.invalidRecord("plain")),
+        )
+        // Control: an unrecorded child of the same target keeps upstream's raw model.
+        const free = outputSessionID((yield* call(setup.registry, caller, { agent: "plain" })).metadata)
+        expect(
+          yield* call(setup.registry, caller, { agent: "plain", sessionID: free, model: "test/override#fast" }),
+        ).toMatchObject({ status: "completed" })
+      }),
+    ),
+  )
+
+  it.live("preflights the selected profile even when the child needs no switch (audit 3)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_a3") }
+        const fast = outputSessionID(
+          (yield* call(setup.registry, caller, { agent: "profiled", model_profile: "two" })).metadata,
+        )
+        const plainVariant = outputSessionID((yield* call(setup.registry, caller, { agent: "profiled" })).metadata)
+        // The catalog drops the `fast` variant; the profile and the child's model are unchanged.
+        yield* Provider.Service.use((providers) =>
+          providers.transform((editor) =>
+            editor.models.update(Provider.ID.make("test"), Model.ID.make("override"), (model) => {
+              model.variants = []
+            }),
+          ),
+        ).pipe(Effect.provide(setup.scoped))
+        const unavailable = refused(DelegationText.refusal.unavailable("profiled", "two"))
+        expect(yield* call(setup.registry, caller, { agent: "profiled", sessionID: fast })).toEqual(unavailable)
+        running.add(fast)
+        expect(yield* call(setup.registry, caller, { agent: "profiled", sessionID: fast })).toEqual(unavailable)
+        running.delete(fast)
+        expect(yield* call(setup.registry, caller, { agent: "profiled", model_profile: "two" })).toEqual(unavailable)
+        // Control: a profile without a variant reads back as "default" and stays available.
+        expect(yield* call(setup.registry, caller, { agent: "profiled", sessionID: plainVariant })).toMatchObject({
+          status: "completed",
+        })
+      }),
+    ),
+  )
+
+  it.live("releases a pending slot when the call is interrupted or declined while upstream asks (audit 1)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const permission = yield* Permission.Service.pipe(Effect.provide(setup.scoped))
+        const asker = yield* sessions.create({
+          parentID: setup.root.id,
+          agent: Agent.ID.make("asker"),
+          model: ref("test/parent"),
+          title: "asker caller",
+        })
+        const asked = Effect.fn("AcfDelegationTest.asked")(function* () {
+          for (const _ of Array.from({ length: 400 })) {
+            const pending = yield* permission.forSession(asker.id)
+            if (pending[0]) return pending[0]
+            yield* Effect.sleep("5 millis")
+          }
+          return yield* Effect.die("expected a permission request")
+        })
+        const children = () => sessions.list({ parentID: asker.id }).pipe(Effect.map((list) => list.data.length))
+
+        yield* deliver(asker.id, { type: "user", text: "first" })
+        const first = { sessionID: asker.id, agent: "asker", messageID: yield* step(asker.id, "asker") }
+        const waiting = yield* call(setup.registry, first, { agent: "plain" }, "ask").pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        )
+        yield* asked()
+        // While upstream asks, the pending slot counts against the allowance of one (D-12 residual 1).
+        expect(yield* call(setup.registry, first, { agent: "budgeted" }, "during")).toEqual(
+          refused(DelegationText.refusal.budgetExhausted(1, 1)),
+        )
+        yield* Fiber.interrupt(waiting)
+        // Interrupted before any child existed: the allowance is whole again.
+        expect(yield* call(setup.registry, first, { agent: "budgeted" }, "after")).toMatchObject({
+          status: "completed",
+        })
+        expect(yield* call(setup.registry, first, { agent: "budgeted" }, "over")).toEqual(
+          refused(DelegationText.refusal.budgetExhausted(1, 1)),
+        )
+        expect(yield* children()).toBe(1)
+
+        yield* deliver(asker.id, { type: "user", text: "second" })
+        const second = { sessionID: asker.id, agent: "asker", messageID: yield* step(asker.id, "asker") }
+        const declined = yield* call(setup.registry, second, { agent: "plain" }, "decline").pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        )
+        const request = yield* asked()
+        yield* permission.reply({ requestID: request.id, reply: "reject" })
+        // Upstream's decline ends the call (in this direct-execution fixture it surfaces as the permission error
+        // itself; the session runner maps it for the model). Either way no child was created.
+        const exit = yield* Fiber.await(declined)
+        expect(Exit.isFailure(exit)).toBe(true)
+        expect(JSON.stringify(exit)).toContain("Permission.DeclinedError")
+        expect(yield* call(setup.registry, second, { agent: "budgeted" }, "next")).toMatchObject({
+          status: "completed",
+        })
+        expect(yield* children()).toBe(2)
+      }),
+    ),
+  )
+
+  it.live("derives the allowance turn across message pages and only from the caller's own history (T-10)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const nested = yield* sessions.create({
+          parentID: setup.root.id,
+          agent: Agent.ID.make("budgeted"),
+          model: ref("test/parent"),
+          title: "long caller",
+        })
+        yield* deliver(nested.id, { type: "user", text: "start" })
+        for (const _ of Array.from({ length: 60 })) yield* deliver(nested.id, { type: "synthetic", source: "other" })
+        const turn = { sessionID: nested.id, agent: "budgeted", messageID: yield* step(nested.id, "budgeted") }
+        expect(yield* call(setup.registry, turn, { agent: "plain" })).toMatchObject({ status: "completed" })
+        // An anchor message from another session is not this caller's turn.
+        const foreign = { ...turn, messageID: yield* step(setup.root.id, "build") }
+        expect(yield* call(setup.registry, foreign, { agent: "plain" })).toEqual(refused(DelegationText.refusal.turn))
+      }),
+    ),
+  )
+
+  it.live("leaves effective session permission rules with upstream (T-2)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_t2") }
+        // A session rule denying a target the agent allows.
+        yield* sessions.setPermissions({
+          sessionID: setup.root.id,
+          permissions: [{ action: "subagent", resource: "plain", effect: "deny" }],
+        })
+        expect(yield* call(setup.registry, caller, { agent: "plain" })).toMatchObject({
+          status: "error",
+          error: { type: "permission.rejected" },
+        })
+        expect(yield* call(setup.registry, caller, { agent: "profiled" })).toMatchObject({ status: "completed" })
+        // A session rule allowing a target the agent denies.
+        const picky = yield* sessions.create({
+          parentID: setup.root.id,
+          agent: Agent.ID.make("picky"),
+          model: ref("test/parent"),
+          title: "picky caller",
+        })
+        yield* sessions.setPermissions({
+          sessionID: picky.id,
+          permissions: [{ action: "subagent", resource: "plain", effect: "allow" }],
+        })
+        yield* deliver(picky.id, { type: "user", text: "go" })
+        const turn = { sessionID: picky.id, agent: "picky", messageID: yield* step(picky.id, "picky") }
+        expect(yield* call(setup.registry, turn, { agent: "plain" })).toMatchObject({ status: "completed" })
+      }),
+    ),
+  )
+
+  it.live("adopts a slash-command child of a profiled target on its first tool resume (T-18)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_t18") }
+        const commandChild = Effect.fn("AcfDelegationTest.commandChild")(function* (command: string) {
+          const before = new Set((yield* sessions.list({ parentID: setup.root.id })).data.map((item) => item.id))
+          yield* sessions.command({ sessionID: setup.root.id, command, text: "changes" })
+          const created = (yield* sessions.list({ parentID: setup.root.id })).data.filter(
+            (item) => !before.has(item.id),
+          )
+          expect(created).toHaveLength(1)
+          return created[0]!
+        })
+        // The command runs the target's agent model, which is its first profile: the resume adopts that profile.
+        const reviewed = yield* commandChild("review")
+        expect(reviewed).toMatchObject({ agent: "profiled", model: { providerID: "test", id: "child" } })
+        expect(yield* DelegationProfile.read(setup.records, reviewed.id)).toEqual({ type: "absent" })
+        yield* sessions.wait(setup.root.id)
+        expect(yield* call(setup.registry, caller, { agent: "profiled", sessionID: reviewed.id })).toMatchObject({
+          status: "completed",
+        })
+        expect(yield* DelegationProfile.read(setup.records, reviewed.id)).toMatchObject({ record: { alias: "one" } })
+        // A command that chose a model outside the profiles leaves nothing to adopt.
+        const elsewhere = yield* commandChild("elsewhere")
+        yield* sessions.wait(setup.root.id)
+        expect(yield* call(setup.registry, caller, { agent: "profiled", sessionID: elsewhere.id })).toEqual(
+          refused(DelegationText.refusal.unrecorded("profiled", ["one", "two", "far"])),
+        )
+      }),
+    ),
+  )
+
+  it.live("exposes the validated record to Track D through current (C-3)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_c3") }
+        const child = outputSessionID((yield* call(setup.registry, caller, { agent: "profiled" })).metadata)
+        const session = { id: child, agent: "profiled", parentID: setup.root.id }
+        expect(yield* DelegationProfile.current(setup.records, session)).toMatchObject({ alias: "one" })
+        expect(yield* DelegationProfile.current(setup.records, { ...session, agent: "plain" })).toBeUndefined()
+        expect(yield* DelegationProfile.current(setup.records, { ...session, id: "ses_missing" })).toBeUndefined()
+        yield* setup.records.set(DelegationProfile.key(child), { version: 9 })
+        expect(yield* DelegationProfile.current(setup.records, session)).toBeUndefined()
+      }),
+    ),
+  )
+
+  it.live("keeps upstream's unset depth default and skips a malformed profile declaration (T-17, T-14)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir, {
+          agents: {
+            plain: { mode: "subagent", model: "test/child" },
+            broken: { mode: "subagent", model_profiles: [{ alias: "Not An Alias", model: "test/child" }] },
+          },
+        })
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_t17") }
+        expect(yield* call(setup.registry, caller, { agent: "plain" })).toMatchObject({ status: "completed" })
+        const depth1 = yield* sessions.create({ parentID: setup.root.id, agent: Agent.ID.make("plain"), title: "d1" })
+        expect(
+          yield* call(
+            setup.registry,
+            { sessionID: depth1.id, agent: "plain", messageID: SessionMessage.ID.make("msg_d1") },
+            { agent: "plain" },
+          ),
+        ).toEqual(
+          refused(
+            'Subagent depth limit reached (1). Increase "experimental.subagent_depth" to allow nested subagents.',
+          ),
+        )
+        // The malformed declaration is skipped as upstream skips any malformed agent entry; the rest still loads.
+        expect(yield* call(setup.registry, caller, { agent: "broken" })).toEqual(refused("Unknown agent: broken"))
       }),
     ),
   )

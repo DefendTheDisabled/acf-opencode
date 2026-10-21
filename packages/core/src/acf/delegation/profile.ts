@@ -107,6 +107,14 @@ export function resolve(input: {
 }): Decision {
   const profiles = input.target.profiles
   const aliases = profiles.map((profile) => profile.alias)
+  // The target's profile list was removed while this child still has a profile history: it cannot be resumed.
+  if (profiles.length === 0) {
+    const stored = input.existing?.stored
+    if (stored?.type === "invalid") return refuse(DelegationText.refusal.invalidRecord(input.target.id))
+    if (stored?.type === "record" && input.existing?.bound)
+      return refuse(DelegationText.refusal.removedNoProvider(input.target.id, stored.record.alias))
+    return refuse(DelegationText.refusal.unprofiled(input.target.id))
+  }
   const named = input.named === undefined ? undefined : profiles.find((profile) => profile.alias === input.named)
   if (input.named !== undefined && named === undefined)
     return refuse(DelegationText.refusal.invalidAlias(input.named, input.target.id, aliases))
@@ -128,10 +136,13 @@ export function resolve(input: {
   if (existing.stored.type === "invalid") return refuse(DelegationText.refusal.invalidRecord(input.target.id))
   const record = existing.stored.type === "record" && existing.bound ? existing.stored.record : undefined
 
-  // A named profile: refused while running or across providers; otherwise it selects (and repairs drift).
+  // A named profile: refused while running or across providers; otherwise it selects (and repairs drift). The
+  // provider a recorded child is bound to is its record's, even if its live model was switched elsewhere; only a
+  // child with no record is anchored to its live model (v1 task.ts compares the declared and stored providers).
   if (named !== undefined) {
     if (existing.running) return refuse(DelegationText.refusal.running(existing.id))
-    if (live !== undefined && live.providerID !== named.model.providerID)
+    const anchor = record?.model.providerID ?? live?.providerID
+    if (anchor !== undefined && anchor !== named.model.providerID)
       return refuse(DelegationText.refusal.providerNamed(input.target.id, named.alias))
     return {
       type: "select",

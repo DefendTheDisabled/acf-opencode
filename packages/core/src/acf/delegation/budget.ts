@@ -37,7 +37,10 @@ export interface Slot {
   readonly turn: string
 }
 
-/** Per caller session: the turn being counted, children consumed in it and calls holding a pending slot. */
+/**
+ * Per caller session: the turn being counted, children consumed in it and calls holding a pending slot. The
+ * operations are synchronous so a caller can combine one with its own bookkeeping in a single uninterruptible step.
+ */
 export function make() {
   const counts = new Map<string, { turn: string; consumed: number; pending: number }>()
   const entry = (slot: Slot) => {
@@ -49,33 +52,29 @@ export function make() {
   }
   return {
     /** Calls already counted against the turn: consumed plus pending. */
-    used: (slot: Slot) =>
-      Effect.sync(() => {
-        const current = entry(slot)
-        return current.consumed + current.pending
-      }),
-    /** Atomically re-checks the cap and holds a pending slot; false when the turn is exhausted. */
-    reserve: (slot: Slot, budget: number) =>
-      Effect.sync(() => {
-        const current = entry(slot)
-        if (current.consumed + current.pending >= budget) return false
-        current.pending++
-        return true
-      }),
+    used: (slot: Slot) => {
+      const current = entry(slot)
+      return current.consumed + current.pending
+    },
+    /** Re-checks the cap and holds a pending slot; false when the turn is exhausted. */
+    reserve: (slot: Slot, budget: number) => {
+      const current = entry(slot)
+      if (current.consumed + current.pending >= budget) return false
+      current.pending++
+      return true
+    },
     /** The child exists: the pending slot becomes a consumed one. */
-    consume: (slot: Slot) =>
-      Effect.sync(() => {
-        const current = counts.get(slot.caller)
-        if (current?.turn !== slot.turn) return
-        current.pending--
-        current.consumed++
-      }),
+    consume: (slot: Slot) => {
+      const current = counts.get(slot.caller)
+      if (current?.turn !== slot.turn) return
+      current.pending--
+      current.consumed++
+    },
     /** The call ended before a child was committed. */
-    release: (slot: Slot) =>
-      Effect.sync(() => {
-        const current = counts.get(slot.caller)
-        if (current?.turn !== slot.turn) return
-        current.pending--
-      }),
+    release: (slot: Slot) => {
+      const current = counts.get(slot.caller)
+      if (current?.turn !== slot.turn) return
+      current.pending--
+    },
   }
 }
