@@ -85,6 +85,7 @@ import { deduplicateVisibleImages } from "../../prompt/attachment"
 import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
+import { closePickerOnPermission } from "./picker-close"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
@@ -234,6 +235,12 @@ export function Session(props: {
   onCleanup(() => props.onTerminalPicker?.(undefined))
   createEffect(() => {
     if (props.promptMuted && composer.open) setComposer("open", false)
+  })
+  closePickerOnPermission({
+    first: () => promptedPermissions()[0]?.id,
+    open: () => composer.open,
+    child: () => !!session()?.parentID,
+    close: () => setComposer("open", false),
   })
   const disabled = createMemo(() => promptedPermissions().length > 0 || forms().length > 0)
 
