@@ -492,6 +492,7 @@ function agentInfo(value: Agent.Info) {
       body: { ...value.request.body },
     },
     permissions: value.permissions.map((permission) => ({ ...permission })),
+    modelProfiles: value.modelProfiles?.map((profile) => ({ alias: profile.alias, model: { ...profile.model } })),
   }
 }
 
