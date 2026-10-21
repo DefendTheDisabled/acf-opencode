@@ -188,6 +188,33 @@ test("a SAMS-sized request scrolls in the collapsed prompt without overwriting r
   }
 })
 
+test("the mouse wheel scrolls a long request's body to its last notice", async () => {
+  await using tmp = await tmpdir()
+  const metadata: Record<string, string> = {
+    reason: "Many fields",
+    operation: "UPDATE",
+    target: "notes",
+    expected_rows: "3",
+    query: "UPDATE notes SET archived = 1",
+  }
+  for (let i = 1; i <= 45; i += 1) metadata[`field${String(i).padStart(2, "0")}`] = `value ${i}`
+  const prompt = await mountPrompt(tmp.path, request(metadata), 100)
+  try {
+    await prompt.app.waitForFrame((frame) => frame.includes("Many fields"))
+    expect(prompt.app.captureCharFrame()).not.toContain("+5 more fields")
+    const lines = prompt.app.captureCharFrame().split("\n")
+    const row = lines.findIndex((line) => line.includes("operation: UPDATE"))
+    for (let i = 0; i < 20; i += 1) await prompt.app.mockMouse.scroll(20, row, "down")
+    await prompt.app.waitForFrame((frame) => frame.includes("+5 more fields"))
+    // Scrolled, not collapsed onto itself: the last extra and the notice are whole lines.
+    const after = bodyLines(prompt.app.captureCharFrame()).map((line) => line.replace(/\s*[█▀▄▐▌]+$/, ""))
+    expect(after).toContain("field40: value 40")
+    expect(after).toContain("+5 more fields")
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
 test("an ESC byte inside a value is shown escaped, never emitted", async () => {
   await using tmp = await tmpdir()
   const prompt = await mountPrompt(tmp.path, request({ reason: "hostile", query: "SELECT 1\x1b[2J" }))
