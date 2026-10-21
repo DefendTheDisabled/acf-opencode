@@ -58,6 +58,7 @@ function acme(input: Partial<IntegrationInfo> = {}): IntegrationInfo {
 async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: boolean } = {}) {
   const events = createEventStream()
   const requests: Array<{ path: string; body: unknown }> = []
+  const credentialRequests: string[] = []
   const reads = { integration: 0 }
   const state = { integration: initial, failRead: false }
   const replies: Reply[] = []
@@ -77,6 +78,10 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
     }
     if (url.pathname === "/api/model" || url.pathname === "/api/provider")
       return json({ location: location(directory), data: [] })
+    if (url.pathname.startsWith("/api/credential")) {
+      credentialRequests.push(`${request.method} ${url.pathname}`)
+      return new Response(null, { status: 204 })
+    }
     const action = url.pathname.match(/^\/api\/integration\/acme\/action\/([^/]+)$/)
     if (request.method === "POST" && action) {
       requests.push({ path: url.pathname, body: await request.json() })
@@ -140,6 +145,7 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
   return {
     app,
     requests,
+    credentialRequests,
     reads,
     replies,
     state,
@@ -176,14 +182,19 @@ test("lists actions under Add account on the account screen and keeps them out o
     expect(frame.indexOf("Refresh usage")).toBeLessThan(frame.indexOf("Connected accounts"))
     expect(frame).not.toContain("rename")
 
-    // Rename and remove belong to saved sign-ins, not to action rows.
+    // Rename and remove belong to saved sign-ins: no hint and no effect on an action row.
     fixture.app.mockInput.pressArrow("down")
-    await fixture.app.waitForFrame((current) => current.includes("Manage accounts"))
+    fixture.app.mockInput.pressKey("r", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    await Bun.sleep(100)
     expect(fixture.frame()).not.toContain("rename")
-    fixture.app.mockInput.pressKey("d", { ctrl: true })
-    fixture.app.mockInput.pressKey("d", { ctrl: true })
-    expect(fixture.frame()).not.toContain("again to confirm")
+    expect(fixture.frame()).not.toContain("Rename account")
+    expect(fixture.credentialRequests).toEqual([])
+    // The second action row too; the first sign-in row then shows the hints.
     fixture.app.mockInput.pressArrow("down")
+    await Bun.sleep(50)
+    expect(fixture.frame()).not.toContain("rename")
     fixture.app.mockInput.pressArrow("down")
     await fixture.app.waitForFrame((current) => current.includes("rename"))
 
