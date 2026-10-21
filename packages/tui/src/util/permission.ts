@@ -1,4 +1,5 @@
 import { Locale } from "./locale"
+import { buildMetadataDisplay, type MetadataDisplay } from "./permission-metadata"
 import { canonicalToolName, finiteNumber, webSearchProviderLabel } from "./tool-display"
 
 type Dict = Record<string, unknown>
@@ -10,6 +11,9 @@ export type PermissionPresentation = {
   diff?: string
   patch?: string
   file?: string
+  // Set only by the fallback (plugin and MCP tools) when the request carries metadata, so the full
+  // TUI can style it; `lines` holds the same content as plain text for the mini footer.
+  metadata?: MetadataDisplay
 }
 
 export type PermissionPresentationInput = {
@@ -136,10 +140,25 @@ export function permissionPresentation(
     }
   }
 
+  // Plugin and MCP tools: show what the request says it is for (ACF CP-ocp-057). Only the request's
+  // own metadata is consent text; the running tool's progress metadata merged above is not.
+  const display = buildMetadataDisplay(source.metadata)
+  if (display.empty) {
+    return {
+      icon: "⚙",
+      title: `Call tool ${source.action}`,
+      lines: [`Tool: ${source.action}`],
+    }
+  }
   return {
     icon: "⚙",
     title: `Call tool ${source.action}`,
-    lines: [`Tool: ${source.action}`],
+    lines: [
+      ...(display.reason ? [display.reason] : display.reasonMissing ? ["(no reason provided)"] : []),
+      ...display.rows.map((row) => `${row.label}: ${row.value}`),
+      ...display.notices,
+    ],
+    metadata: display,
   }
 }
 

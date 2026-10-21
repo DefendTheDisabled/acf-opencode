@@ -6,7 +6,7 @@ import { optional } from "./schema.js"
 import { Model } from "./model.js"
 import { Permission } from "./permission.js"
 import { Provider } from "./provider.js"
-import { PositiveInt, statics } from "./schema.js"
+import { NonNegativeInt, PositiveInt, statics } from "./schema.js"
 
 const Updated = ephemeral({ type: "agent.updated", schema: {} })
 
@@ -18,6 +18,13 @@ export type Name = typeof Name.Type
 
 export const Color = Schema.String.annotate({ identifier: "Agent.Color" })
 export type Color = typeof Color.Type
+
+/** ACF (CP-ocp-055): a target-owned model profile, selected by alias through the subagent tool's `model_profile`. */
+export interface ModelProfile extends Schema.Schema.Type<typeof ModelProfile> {}
+export const ModelProfile = Schema.Struct({
+  alias: Schema.String,
+  model: Model.Ref,
+}).annotate({ identifier: "Agent.ModelProfile" })
 
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 export const Info = Schema.Struct({
@@ -32,6 +39,10 @@ export const Info = Schema.Struct({
   color: Color.pipe(optional),
   steps: PositiveInt.pipe(optional),
   permissions: Permission.Ruleset,
+  /** ACF (CP-ocp-055): ordered profiles; the first is the default and sets `model`. */
+  modelProfiles: Schema.Array(ModelProfile).pipe(optional),
+  /** ACF (CP-ocp-055): fresh subagents this agent may start per turn when it runs as a subagent. */
+  taskBudget: NonNegativeInt.pipe(optional),
 })
   .annotate({ identifier: "Agent.Info" })
   .pipe(

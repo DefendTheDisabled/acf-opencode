@@ -1,6 +1,6 @@
 import path, { dirname, isAbsolute, join, relative, sep } from "path"
 import { realpathSync } from "fs"
-import { readdir } from "fs/promises"
+import { readdir, unlink } from "fs/promises"
 import { lookup } from "mime-types"
 import { Context, Effect, FileSystem, Layer, Schema } from "effect"
 import type { PlatformError } from "effect/PlatformError"
@@ -47,6 +47,11 @@ export namespace FSUtil {
     readonly ensureDir: (path: string) => Effect.Effect<void, Error>
     readonly writeWithDirs: (path: string, content: string | Uint8Array, mode?: number) => Effect.Effect<void, Error>
     readonly readDirectoryEntries: (path: string) => Effect.Effect<DirEntry[], Error>
+    /**
+     * Remove exactly one non-directory entry: a file, or a link itself rather than its target. A directory is
+     * never removed, and an already-missing path succeeds.
+     */
+    readonly unlink: (path: string) => Effect.Effect<void, FileSystemError>
     readonly resolve: (path: string) => Effect.Effect<string>
     readonly findUp: (target: string, start: string, stop?: string) => Effect.Effect<string[], Error>
     readonly up: (options: UpOptions) => Effect.Effect<string[], Error>
@@ -100,6 +105,18 @@ export namespace FSUtil {
             )
           },
           catch: (cause) => new FileSystemError({ method: "readDirectoryEntries", cause }),
+        })
+      })
+
+      // Not the injected FileSystem's `remove`: unlink(2) cannot delete a directory or follow a link.
+      const unlinkFile = Effect.fn("FileSystem.unlink")(function* (target: string) {
+        return yield* Effect.tryPromise({
+          try: () =>
+            unlink(target).catch((cause: unknown) => {
+              if (cause instanceof globalThis.Error && "code" in cause && cause.code === "ENOENT") return
+              throw cause
+            }),
+          catch: (cause) => new FileSystemError({ method: "unlink", cause }),
         })
       })
 
@@ -219,6 +236,7 @@ export namespace FSUtil {
         isDir,
         isFile,
         readDirectoryEntries,
+        unlink: unlinkFile,
         resolve,
         readJson,
         writeJson,

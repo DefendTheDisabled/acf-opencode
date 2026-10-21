@@ -1,6 +1,7 @@
 export * as PluginInternal from "./internal.js"
 
 import { LLMClient } from "@opencode/ai"
+import { AcfDelegation } from "../acf/delegation/plugin.js"
 import type { Plugin } from "@opencode/plugin/effect/plugin"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
@@ -215,6 +216,8 @@ export const requirements = LayerNode.group([
 export type InternalPlugin = Plugin<Requirements | Scope.Scope>
 
 const pre = [
+  // ACF (CP-ocp-055): must precede input repair, which drops the obsolete `background` key before later hooks see it.
+  AcfDelegation.InputGuard,
   ToolInputRepairPlugin.Plugin,
   ConfigWorktreePlugin.Plugin,
   ConfigMcpPlugin.Plugin,
@@ -244,6 +247,8 @@ const pre = [
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,
+  // ACF (CP-ocp-055): must follow SubagentTool.Plugin, whose tool it adapts and whose description hook it overrides.
+  AcfDelegation.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,
   WebSearchTool.Plugin,

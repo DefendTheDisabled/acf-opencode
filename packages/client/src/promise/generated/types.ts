@@ -905,6 +905,8 @@ export type ReferenceSource = ReferenceLocalSource | ReferenceGitSource
 
 export type WorktreeList = Array<WorktreeDirectory>
 
+export type AgentModelProfile = { alias: string; model: ModelRef }
+
 export type SessionStatsModelUsage = { model: ModelRef; steps: number; tokens: TokenUsageInfo; cost: MoneyUSD }
 
 export type SessionMessageModelSelected = {
@@ -2121,6 +2123,8 @@ export type AgentInfo = {
   color?: AgentColor
   steps?: number
   permissions: PermissionRuleset
+  modelProfiles?: Array<AgentModelProfile>
+  taskBudget?: number
 }
 
 export type SessionInfo = {
@@ -2206,6 +2210,11 @@ export type ConfigEntry =
             steps?: number
             disabled?: boolean
             permissions?: PermissionRuleset
+            model_profiles?: [
+              { alias: string; model: string | { providerID: string; model: string; variant?: string } },
+              ...Array<{ alias: string; model: string | { providerID: string; model: string; variant?: string } }>,
+            ]
+            task_budget?: number
           }
         }
         snapshots?: boolean
@@ -2782,6 +2791,16 @@ export type SessionBusyError = {
 }
 export const isSessionBusyError = (value: unknown): value is SessionBusyError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionBusyError"
+
+export type SnapshotRefusalError = {
+  readonly _tag: "SnapshotRefusalError"
+  readonly reason: "invalid_restore_target" | "nested_repository_boundary" | "gitlink_pointer"
+  readonly path?: string | undefined
+  readonly sessionID: string
+  readonly message: string
+}
+export const isSnapshotRefusalError = (value: unknown): value is SnapshotRefusalError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SnapshotRefusalError"
 
 export type InstructionEntryValueTooLargeError = {
   readonly _tag: "InstructionEntryValueTooLargeError"

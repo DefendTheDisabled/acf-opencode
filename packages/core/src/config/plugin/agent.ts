@@ -17,6 +17,7 @@ import type { FileAccess } from "../../file-access.js"
 import type { ReadTool } from "../../tool/plugin/read.js"
 import type { EditTool } from "../../tool/plugin/edit.js"
 import { AbsolutePath } from "../../schema.js"
+import { AcfDelegationConfig } from "../../acf/delegation/config.js"
 
 const legacySources = [
   { pattern: "{agent,agents}/**/*.md", primary: false },
@@ -49,7 +50,10 @@ export const Plugin = define({
       ).pipe(Effect.map((documents) => documents.filter((document): document is Document => document !== undefined)))
     })
     const load = Effect.fn("ConfigAgentPlugin.load")(function* () {
-      return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
+      return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(
+        Effect.map((documents) => documents.flat()),
+        Effect.tap(AcfDelegationConfig.diagnose),
+      )
     })
     const loaded = { documents: [] as Document[] }
     const reload = load().pipe(
@@ -102,7 +106,9 @@ export const Plugin = define({
           const exists = editor.get(agentID) !== undefined
           editor.update(agentID, (agent) => {
             if (!exists) agent.permissions.push(...permissions)
-            if (item.model !== undefined)
+            // ACF (CP-ocp-055 D-9): profiles set the model; a scalar model never overrides an agent with profiles.
+            AcfDelegationConfig.apply(agent, item)
+            if (item.model !== undefined && agent.modelProfiles === undefined)
               agent.model = {
                 id: item.model.model,
                 providerID: item.model.providerID,

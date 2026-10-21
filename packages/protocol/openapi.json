@@ -2949,11 +2949,18 @@
             }
           },
           "409": {
-            "description": "SessionBusyError",
+            "description": "SessionBusyError | SnapshotRefusalError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SnapshotRefusalErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -3057,11 +3064,18 @@
             }
           },
           "409": {
-            "description": "SessionBusyError",
+            "description": "SessionBusyError | SnapshotRefusalError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SnapshotRefusalErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -13865,9 +13879,32 @@
           },
           "permissions": {
             "$ref": "#/components/schemas/Permission.Ruleset"
+          },
+          "modelProfiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Agent.ModelProfile"
+            }
+          },
+          "taskBudget": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "required": ["id", "name", "request", "mode", "hidden", "permissions"],
+        "additionalProperties": false
+      },
+      "Agent.ModelProfile": {
+        "type": "object",
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "model": {
+            "$ref": "#/components/schemas/Model.Ref"
+          }
+        },
+        "required": ["alias", "model"],
         "additionalProperties": false
       },
       "AgentNotFoundErrorEncoded": {
@@ -14005,6 +14042,45 @@
           },
           "permissions": {
             "$ref": "#/components/schemas/Permission.Ruleset"
+          },
+          "model_profiles": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "object",
+                "properties": {
+                  "alias": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9._-]{0,31}$"
+                  },
+                  "model": {
+                    "$ref": "#/components/schemas/Config.ModelSelectionEncoded"
+                  }
+                },
+                "required": ["alias", "model"],
+                "additionalProperties": false
+              }
+            ],
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "alias": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9._-]{0,31}$"
+                },
+                "model": {
+                  "$ref": "#/components/schemas/Config.ModelSelectionEncoded"
+                }
+              },
+              "required": ["alias", "model"],
+              "additionalProperties": false
+            },
+            "description": "Ordered model profiles a caller selects by alias through the subagent tool's model_profile; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored."
+          },
+          "task_budget": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -14765,6 +14841,33 @@
           }
         },
         "additionalProperties": false
+      },
+      "Config.ModelSelectionEncoded": {
+        "anyOf": [
+          {
+            "type": "string",
+            "pattern": "^[^/#]+\\/[^#]+(?:#[^#]+)?$"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "providerID": {
+                "type": "string",
+                "pattern": "^[^/#]+$"
+              },
+              "model": {
+                "type": "string",
+                "pattern": "^[^#]+$"
+              },
+              "variant": {
+                "type": "string",
+                "pattern": "^[^#]+$"
+              }
+            },
+            "required": ["providerID", "model"],
+            "additionalProperties": false
+          }
+        ]
       },
       "Config.Patch": {
         "type": "object",
@@ -20522,6 +20625,40 @@
       },
       "Snapshot.ID": {
         "type": "string"
+      },
+      "Snapshot.RefusalReason": {
+        "type": "string",
+        "enum": ["invalid_restore_target", "nested_repository_boundary", "gitlink_pointer"]
+      },
+      "SnapshotRefusalErrorEncoded": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["SnapshotRefusalError"]
+          },
+          "reason": {
+            "$ref": "#/components/schemas/Snapshot.RefusalReason"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "reason", "sessionID", "message"],
+        "additionalProperties": false
       },
       "TokenUsage.Info": {
         "type": "object",

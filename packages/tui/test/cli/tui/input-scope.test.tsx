@@ -277,3 +277,42 @@ test("permission rejection text keeps its draft and regains focus when its scope
     panes.app.renderer.destroy()
   }
 })
+
+// ACF CP-ocp-057: a plugin request with details renders a scrollable body; it must not take focus or keys
+// from the focused peer either, including when the wheel scrolls over it.
+test("an inactive plugin request with details leaves the focused peer's keys alone, even under the wheel", async () => {
+  await using tmp = await tmpdir()
+  const metadata: Record<string, string> = { reason: "Remove one row", operation: "DELETE", query: "DELETE FROM t" }
+  for (let i = 1; i <= 20; i += 1) metadata[`field${i}`] = `value ${i}`
+  const plugin = {
+    id: "per_scoped_plugin",
+    sessionID: "ses_scoped",
+    action: "acf_consent_fixture",
+    resources: ["acf_consent_fixture:c1"],
+    save: ["acf_consent_fixture:c1"],
+    metadata,
+  } satisfies PermissionRequest
+  const panes = await mountPanes(tmp.path, () => <PermissionPrompt request={plugin} />)
+  try {
+    await panes.app.waitForFrame((frame) => frame.includes("Remove one row"))
+    const row = panes.app
+      .captureCharFrame()
+      .split("\n")
+      .findIndex((line) => line.includes("operation: DELETE"))
+    await panes.app.mockMouse.scroll(20, row, "down")
+    panes.app.mockInput.pressEnter()
+    panes.app.mockInput.pressArrow("right")
+    panes.app.mockInput.pressEscape()
+    expect(panes.submissions).toEqual(["peer"])
+    expect(panes.replies).toEqual([])
+    expect(panes.app.renderer.currentFocusedEditor?.id).toBe(panes.peer.id)
+
+    panes.setActive(true)
+    panes.app.mockInput.pressEnter()
+    await panes.app.waitFor(() => panes.replies.length === 1)
+    expect(panes.replies).toEqual([{ decision: "once" }])
+    expect(panes.submissions).toHaveLength(1)
+  } finally {
+    panes.app.renderer.destroy()
+  }
+})
