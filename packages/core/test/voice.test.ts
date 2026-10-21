@@ -74,6 +74,7 @@ it.effect("uses the first key or env connection Integration lists and never a Ch
                     status: () => Effect.die("unused"),
                     cancel: () => Effect.die("unused"),
                   },
+                  action: { run: () => Effect.die("unused") },
                 }),
                 RequestExecutor.layer.pipe(
                   Layer.provide(

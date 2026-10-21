@@ -1,7 +1,7 @@
 export * as Credential from "./credential.js"
 
 import { asc, desc, eq } from "drizzle-orm"
-import { Cause, Context, Effect, Layer, Schema } from "effect"
+import { Cause, Context, Effect, Layer, Option, Schema } from "effect"
 import { Credential } from "@opencode/schema/credential"
 import { CredentialLegacy } from "@opencode/schema/credential-legacy"
 import { Integration } from "@opencode/schema/integration"
@@ -35,6 +35,10 @@ export class Info extends Schema.Class<Info>("Credential.Info")({
   value: Value,
 }) {}
 
+/** `foreign`: refused by `allow`; `active`: refused by `ifInactive`. */
+export type RemoveResult = "removed" | "absent" | "foreign" | "active"
+export type UpdateResult = "updated" | "absent" | "foreign"
+
 export interface Interface {
   /** Returns every stored credential. */
   readonly all: () => Effect.Effect<Info[]>
@@ -55,10 +59,24 @@ export interface Interface {
   }) => Effect.Effect<Info>
   /** Selects a stored credential for its integration. */
   readonly activate: (id: ID) => Effect.Effect<void>
-  /** Updates the label or secret value of a stored credential. */
-  readonly update: (id: ID, updates: Partial<Pick<Info, "label" | "value">>) => Effect.Effect<void>
-  /** Removes a stored credential. */
-  readonly remove: (id: ID) => Effect.Effect<void>
+  /**
+   * Updates the label or secret value of a stored credential. With `allow`, the read, the check and the write happen in
+   * one transaction, and a row `allow` rejects (or that cannot be decoded) is left unchanged as `foreign`.
+   */
+  readonly update: (
+    id: ID,
+    updates: Partial<Pick<Info, "label" | "value">>,
+    options?: { readonly allow?: (credential: Info) => boolean },
+  ) => Effect.Effect<UpdateResult>
+  /**
+   * Removes a stored credential. Inside the removal transaction, `allow` may refuse the row as `foreign`, and
+   * `ifInactive` refuses the integration's active row as `active`. Removing the active row selects the newest remaining
+   * row, as before.
+   */
+  readonly remove: (
+    id: ID,
+    options?: { readonly allow?: (credential: Info) => boolean; readonly ifInactive?: boolean },
+  ) => Effect.Effect<RemoveResult>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Credential") {}
@@ -84,6 +102,14 @@ const layer = Layer.effect(
         const credential = stored(row)
         return credential ? [credential] : []
       })
+    // A custody check never throws: a row without an integration or with an undecodable value is not permitted.
+    const decodeOption = Schema.decodeUnknownOption(CredentialLegacy.Value)
+    const permitted = (row: typeof CredentialTable.$inferSelect, allow: (credential: Info) => boolean) => {
+      if (!row.integration_id) return false
+      const value = decodeOption(row.value)
+      if (Option.isNone(value)) return false
+      return allow(new Info({ id: row.id, integrationID: row.integration_id, label: row.label, value: value.value }))
+    }
 
     return Service.of({
       all: Effect.fn("Credential.all")(() =>
@@ -207,8 +233,50 @@ const layer = Layer.effect(
           yield* bus.publish(Event.Switched, { integrationID, credentialID: id }, { global: true })
         }
       }),
-      update: Effect.fn("Credential.update")(function* (id, updates) {
-        if (updates.label === undefined && updates.value === undefined) return
+      update: Effect.fn("Credential.update")(function* (id, updates, options) {
+        const allow = options?.allow
+        if (allow) {
+          const checked = yield* db
+            .transaction((tx) =>
+              Effect.gen(function* () {
+                const row = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
+                if (!row?.integration_id) return { result: "absent" as const }
+                if (!permitted(row, allow)) return { result: "foreign" as const, integrationID: row.integration_id }
+                const labelChanged = updates.label !== undefined && updates.label !== row.label
+                if (!labelChanged && updates.value === undefined)
+                  return { result: "updated" as const, integrationID: row.integration_id, labelChanged, written: false }
+                yield* tx
+                  .update(CredentialTable)
+                  .set({ label: updates.label, value: updates.value })
+                  .where(eq(CredentialTable.id, id))
+                  .run()
+                return { result: "updated" as const, integrationID: row.integration_id, labelChanged, written: true }
+              }),
+            )
+            .pipe(
+              Effect.onError((cause) =>
+                Effect.logError("credential update failed", {
+                  credentialID: id,
+                  errors: ErrorSummary.from(Cause.squash(cause)),
+                }),
+              ),
+              Effect.orDie,
+            )
+          if (checked.result !== "updated") {
+            yield* Effect.logWarning("credential update refused", { credentialID: id, reason: checked.result })
+            return checked.result
+          }
+          if (!checked.written) return checked.result
+          yield* Effect.logInfo("credential updated", {
+            credentialID: id,
+            integrationID: checked.integrationID,
+            valueChanged: updates.value !== undefined,
+            labelChanged: checked.labelChanged,
+          })
+          if (checked.labelChanged) yield* bus.publish(Event.Updated, {}, { global: true })
+          return checked.result
+        }
+        if (updates.label === undefined && updates.value === undefined) return "updated"
         const credential = yield* db
           .select({ integrationID: CredentialTable.integration_id, label: CredentialTable.label })
           .from(CredentialTable)
@@ -225,9 +293,9 @@ const layer = Layer.effect(
           )
         if (!credential?.integrationID) {
           yield* Effect.logWarning("credential update skipped", { credentialID: id, reason: "credential_missing" })
-          return
+          return "absent"
         }
-        if (updates.label === credential.label && updates.value === undefined) return
+        if (updates.label === credential.label && updates.value === undefined) return "updated"
         const updated = yield* db
           .update(CredentialTable)
           .set({ label: updates.label, value: updates.value })
@@ -246,7 +314,7 @@ const layer = Layer.effect(
           )
         if (!updated) {
           yield* Effect.logWarning("credential update skipped", { credentialID: id, reason: "credential_removed" })
-          return
+          return "absent"
         }
         yield* Effect.logInfo("credential updated", {
           credentialID: id,
@@ -256,13 +324,15 @@ const layer = Layer.effect(
         })
         if (updates.label !== undefined && updates.label !== credential.label)
           yield* bus.publish(Event.Updated, {}, { global: true })
+        return "updated"
       }),
-      remove: Effect.fn("Credential.remove")(function* (id) {
+      remove: Effect.fn("Credential.remove")(function* (id, options) {
         const removed = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
               const credential = yield* tx.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get()
-              if (!credential) return
+              if (!credential) return { result: "absent" as const }
+              if (options?.allow && !permitted(credential, options.allow)) return { result: "foreign" as const }
               const active = credential.integration_id
                 ? yield* tx
                     .select({ id: CredentialTable.id })
@@ -271,9 +341,14 @@ const layer = Layer.effect(
                     .orderBy(desc(CredentialTable.active), desc(CredentialTable.time_created), desc(CredentialTable.id))
                     .get()
                 : undefined
+              if (options?.ifInactive && active?.id === id) return { result: "active" as const }
               yield* tx.delete(CredentialTable).where(eq(CredentialTable.id, id)).run()
               if (!credential.integration_id || active?.id !== id)
-                return { switched: false as const, integrationID: credential.integration_id }
+                return {
+                  result: "removed" as const,
+                  switched: false as const,
+                  integrationID: credential.integration_id,
+                }
               const replacement = yield* tx
                 .select({ id: CredentialTable.id })
                 .from(CredentialTable)
@@ -293,6 +368,7 @@ const layer = Layer.effect(
                   .run()
               }
               return {
+                result: "removed" as const,
                 switched: true as const,
                 integrationID: credential.integration_id,
                 credentialID: replacement?.id ?? null,
@@ -308,7 +384,11 @@ const layer = Layer.effect(
             ),
             Effect.orDie,
           )
-        if (!removed) return
+        if (removed.result !== "removed") {
+          if (removed.result !== "absent")
+            yield* Effect.logInfo("credential remove refused", { credentialID: id, reason: removed.result })
+          return removed.result
+        }
         yield* Effect.logInfo("credential removed", {
           credentialID: id,
           integrationID: removed.integrationID,
@@ -322,6 +402,7 @@ const layer = Layer.effect(
             { integrationID: removed.integrationID, credentialID: removed.credentialID },
             { global: true },
           )
+        return removed.result
       }),
     })
   }),

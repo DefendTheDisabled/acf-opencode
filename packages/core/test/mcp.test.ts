@@ -360,6 +360,7 @@ function resourceMcpLayer(
             status: unusedIntegration,
             cancel: unusedIntegration,
           },
+          action: { run: unusedIntegration },
         }),
         Layer.mock(Credential.Service, {}),
         overrides?.environment ?? hostEnvironmentLayer,

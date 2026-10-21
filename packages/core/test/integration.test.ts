@@ -8,11 +8,22 @@ import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { Integration } from "@opencode/core/integration"
+import { Location } from "@opencode/core/location"
+import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
+import { location } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
-const it = testEffect(AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node])))
+const locationLayer = Layer.succeed(
+  Location.Service,
+  Location.Service.of(location({ directory: AbsolutePath.make("/integration-test") })),
+)
+const it = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node]), [
+    Location.node.replace(locationLayer),
+  ]),
+)
 const failingCredentialNode = makeGlobalNode({
   service: Credential.Service,
   layer: Layer.succeed(
@@ -23,14 +34,17 @@ const failingCredentialNode = makeGlobalNode({
       get: () => Effect.undefined,
       create: () => Effect.die(new Error("credential persistence failed")),
       activate: () => Effect.void,
-      update: () => Effect.void,
-      remove: () => Effect.void,
+      update: () => Effect.succeed("absent" as const),
+      remove: () => Effect.succeed("absent" as const),
     }),
   ),
   deps: [],
 })
 const failingIt = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Integration.node, Bus.node]), [Credential.node.replace(failingCredentialNode)]),
+  AppNodeBuilder.build(LayerNode.group([Integration.node, Bus.node]), [
+    Credential.node.replace(failingCredentialNode),
+    Location.node.replace(locationLayer),
+  ]),
 )
 
 // Bounded by elapsed time rather than attempts, so a slow child process start on a busy machine still fits.

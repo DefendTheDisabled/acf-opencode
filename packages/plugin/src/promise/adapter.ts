@@ -430,14 +430,29 @@ export function fromPromise(plugin: Plugin) {
                       },
                       remove: editor.method.remove,
                     },
+                    action: {
+                      list: editor.action.list,
+                      update: (input) =>
+                        editor.action.update({
+                          ...input,
+                          // A rejection is a failure carrying its message, not a defect the server answers with 500.
+                          run: (answer) => Effect.tryPromise({ try: () => input.run(answer), catch: (cause) => cause }),
+                        }),
+                      remove: editor.action.remove,
+                    },
                   }),
                 ),
               ),
+            action: {
+              run: adaptApiMethod(IntegrationEndpoints["integration.action.run"], host.integration.action.run),
+            },
             reload: () => run(host.integration.reload()),
             connection: {
               active: (id) => Effect.runPromiseWith(runtime)(host.integration.connection.active(id)),
               resolve: (connection) => Effect.runPromiseWith(runtime)(host.integration.connection.resolve(connection)),
               status: (input) => run(host.integration.connection.status(input)),
+              remove: (credentialID, options) => run(host.integration.connection.remove(credentialID, options)),
+              update: (credentialID, input) => run(host.integration.connection.update(credentialID, input)),
             },
           },
           mcp: {

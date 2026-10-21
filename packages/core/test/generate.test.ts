@@ -62,6 +62,7 @@ const integrations = Layer.mock(Integration.Service, {
     status: () => Effect.die("unused"),
     cancel: () => Effect.die("unused"),
   },
+  action: { run: () => Effect.die("unused") },
 })
 const npm = Layer.mock(Npm.Service, {
   add: () => Effect.die("unused"),

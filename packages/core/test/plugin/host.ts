@@ -94,12 +94,17 @@ export function host(overrides: Overrides = {}): Plugin.Context {
         status: () => Effect.die("unused integration.command.status"),
         cancel: () => Effect.die("unused integration.command.cancel"),
       },
+      action: {
+        run: () => Effect.die("unused integration.action.run"),
+      },
       transform: () => Effect.die("unused integration.transform"),
       reload: () => Effect.die("unused integration.reload"),
       connection: {
         active: () => Effect.die("unused integration.connection.active"),
         resolve: () => Effect.die("unused integration.connection.resolve"),
         status: () => Effect.die("unused integration.connection.status"),
+        remove: () => Effect.die("unused integration.connection.remove"),
+        update: () => Effect.die("unused integration.connection.update"),
       },
     },
     mcp: overrides.mcp ?? {
@@ -236,13 +241,15 @@ export function providerHost(providers: Provider.Interface): Plugin.Context["pro
   return {
     list: () => providers.available().pipe(Effect.map(located)),
     get: (input) =>
-      providers.get(Provider.ID.make(input.providerID)).pipe(
-        Effect.flatMap((provider) =>
-          provider === undefined
-            ? Effect.fail(new Error(`Provider not found: ${input.providerID}`))
-            : Effect.succeed(located(provider)),
+      providers
+        .get(Provider.ID.make(input.providerID))
+        .pipe(
+          Effect.flatMap((provider) =>
+            provider === undefined
+              ? Effect.fail(new Error(`Provider not found: ${input.providerID}`))
+              : Effect.succeed(located(provider)),
+          ),
         ),
-      ),
     reload: providers.reload,
     transform: (callback) =>
       providers.transform((editor) =>
@@ -316,8 +323,13 @@ export function integrationHost(integration: Integration.Interface): Plugin.Cont
       status: () => Effect.die("unused integration.command.status"),
       cancel: () => Effect.die("unused integration.command.cancel"),
     },
+    action: {
+      run: () => Effect.die("unused integration.action.run"),
+    },
     reload: integration.reload,
     connection: {
+      remove: () => Effect.die("unused integration.connection.remove"),
+      update: () => Effect.die("unused integration.connection.update"),
       active: (id) => integration.connection.active(Integration.ID.make(id)),
       resolve: (connection) =>
         integration.connection.resolve(
@@ -432,6 +444,17 @@ export function integrationHost(integration: Integration.Interface): Plugin.Cont
               })
             },
             remove: (id, item) => editor.method.remove(Integration.ID.make(id), internalMethod(item)),
+          },
+          action: {
+            list: (id) => editor.action.list(Integration.ID.make(id)),
+            update: (input) =>
+              editor.action.update({
+                integrationID: Integration.ID.make(input.integrationID),
+                action: { ...input.action, id: Integration.ActionID.make(input.action.id) },
+                run: input.run,
+              }),
+            remove: (id, actionID) =>
+              editor.action.remove(Integration.ID.make(id), Integration.ActionID.make(actionID)),
           },
         }),
       ),

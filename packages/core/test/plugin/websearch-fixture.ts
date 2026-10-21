@@ -7,7 +7,10 @@ import { Config } from "@opencode/core/config"
 import { Bus } from "@opencode/core/bus"
 import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
+import { Location } from "@opencode/core/location"
+import { AbsolutePath } from "@opencode/core/schema"
 import { WebSearch } from "@opencode/core/websearch"
+import { location } from "../fixture/location"
 import { testEffect } from "../lib/effect"
 
 interface WebSearchRequest {
@@ -57,6 +60,12 @@ export const webSearchIntegrationTest = testEffect(
   Layer.merge(
     AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node, Form.node, WebSearch.node]), [
       Config.node.replace(Config.testLayer()),
+      Location.node.replace(
+        Layer.succeed(
+          Location.Service,
+          Location.Service.of(location({ directory: AbsolutePath.make("/websearch-test") })),
+        ),
+      ),
     ]),
     http,
   ),

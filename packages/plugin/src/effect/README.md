@@ -80,6 +80,37 @@ Effect.gen(function* () {
 })
 ```
 
+Integration transforms register sign-in methods and actions. An action is a task Connect lists beside "Add account",
+never inside it, such as account management; it never stores a credential. `run` receives the action's form answers,
+which Core validates first, and runs in a scope closed when it ends. Its `message` becomes a notification, `report`
+(optional) is shown in a dialog, and a failure is shown with its message:
+
+```ts
+Effect.gen(function* () {
+  yield* ctx.integration.transform((editor) => {
+    editor.action.update({
+      integrationID: "acme",
+      action: { id: "manage", label: "Manage Acme accounts" },
+      run: () => Effect.succeed({ message: "Nothing to change.", variant: "info" as const }),
+    })
+  })
+})
+```
+
+A plugin may remove or rename stored rows of an OAuth or external sign-in method that it currently registers on the
+row's integration — its registration is the one in effect, not overridden by another plugin. Any other row is
+`"foreign"`. `ifInactive` refuses the integration's active row as `"active"`; the checks and the removal happen in one
+transaction. Rename changes only the label. Both calls keep this plugin's custody from any fiber, such as an action's
+`run`:
+
+```ts
+Effect.gen(function* () {
+  const result = yield* ctx.integration.connection.remove(credentialID, { ifInactive: true })
+  // "removed" | "absent" | "foreign" | "active"
+  yield* ctx.integration.connection.update(credentialID, { label: "Work" })
+})
+```
+
 ## Runtime Hooks
 
 Runtime hooks intercept live operations rather than rebuilding domain state:

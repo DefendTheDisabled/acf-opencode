@@ -253,6 +253,37 @@ export const IntegrationHandler = HttpApiBuilder.group(Api, "server.integration"
         }),
       )
       .handle(
+        "integration.action.run",
+        Effect.fn(function* (ctx) {
+          const service = yield* Integration.Service
+          if (!(yield* service.get(ctx.params.integrationID)))
+            return yield* new IntegrationNotFoundError({
+              integrationID: ctx.params.integrationID,
+              message: `Integration not found: ${ctx.params.integrationID}`,
+            })
+          return yield* response(
+            service.action
+              .run({
+                integrationID: ctx.params.integrationID,
+                actionID: ctx.params.actionID,
+                answer: ctx.payload.answer,
+              })
+              .pipe(
+                Effect.mapError(
+                  (error) =>
+                    new InvalidRequestError({
+                      message: error.message.trim() || "Action failed",
+                      kind:
+                        error._tag === "Integration.ActionNotFound"
+                          ? "integration_action_not_found"
+                          : "integration_action",
+                    }),
+                ),
+              ),
+          )
+        }),
+      )
+      .handle(
         "integration.command.cancel",
         Effect.fn(function* (ctx) {
           const service = yield* Integration.Service

@@ -22,6 +22,7 @@ import { Integration } from "@opencode/schema/integration"
 import { Credential } from "./credential.js"
 import { State } from "./state.js"
 import { Bus } from "./bus.js"
+import { Location } from "./location.js"
 import { IntegrationConnection } from "./integration/connection.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
@@ -107,6 +108,28 @@ export type Implementation =
   | ExternalImplementation
   | EnvImplementation
 
+export const ActionID = Integration.ActionID
+export type ActionID = Integration.ActionID
+
+export const Action = Integration.Action
+export type Action = Integration.Action
+
+export const ActionResult = Integration.ActionResult
+export type ActionResult = Integration.ActionResult
+
+/** Account management or another integration task that is not a way to sign in and never stores a credential. */
+export interface ActionImplementation {
+  readonly integrationID: ID
+  readonly action: Action
+  readonly run: (answer: Form.Answer) => Effect.Effect<ActionResult, unknown, Scope.Scope>
+}
+
+/**
+ * Opaque identity of the plugin activation that registered a sign-in method. The activation whose registration
+ * currently wins for an OAuth or external method may edit that method's stored rows (`connection.remove`/`update`).
+ */
+export type Owner = object
+
 export const Attempt = Integration.Attempt
 export type Attempt = Integration.Attempt
 
@@ -138,7 +161,26 @@ export class AttemptNotFoundError extends Schema.TaggedError<AttemptNotFoundErro
   attemptID: AttemptID,
 }) {}
 
-export type Error = CodeRequiredError | AuthorizationError | AttemptNotFoundError
+export class ActionError extends Schema.TaggedError<ActionError>()("Integration.Action", {
+  cause: Schema.Defect(),
+}) {
+  override get message() {
+    const cause = this.cause
+    if (cause instanceof Error && cause.message) return cause.message
+    return "Action failed"
+  }
+}
+
+export class ActionNotFoundError extends Schema.TaggedError<ActionNotFoundError>()("Integration.ActionNotFound", {
+  integrationID: ID,
+  actionID: ActionID,
+}) {
+  override get message() {
+    return `Integration action not found: ${this.integrationID}/${this.actionID}`
+  }
+}
+
+export type Error = CodeRequiredError | AuthorizationError | AttemptNotFoundError | ActionError | ActionNotFoundError
 
 export { Event } from "@opencode/schema/integration"
 
@@ -149,7 +191,21 @@ type Entry = {
   ref: Types.DeepMutable<Ref>
   methods: Types.DeepMutable<Method>[]
   implementations: Map<MethodID, Types.DeepMutable<OAuthImplementation>>
+  /** Owner of each OAuth or external method's winning registration, keyed by `ownerKey`. */
+  owners: Map<string, Owner>
+  actions: Map<ActionID, ActionImplementation>
 }
+
+const entry = (id: ID): Entry => ({
+  ref: { id, name: id },
+  methods: [],
+  implementations: new Map(),
+  owners: new Map(),
+  actions: new Map(),
+})
+
+// An OAuth and an external method may share an ID; they are separate methods with separate rows.
+const ownerKey = (type: "oauth" | "external", id: MethodID) => `${type}:${id}`
 
 type Data = {
   integrations: Map<ID, Entry>
@@ -162,8 +218,15 @@ export type Editor = {
   remove: (id: ID) => void
   method: {
     list: (integrationID: ID) => readonly Method[]
-    update: (implementation: Implementation) => void
+    /** `owner` identifies a registering plugin activation; a later registration of the same method replaces it. */
+    update: (implementation: Implementation, owner?: Owner) => void
     remove: (integrationID: ID, method: Method) => void
+  }
+  action: {
+    list: (integrationID: ID) => readonly Action[]
+    /** Adds an action, or replaces the one with the same ID in place. */
+    update: (implementation: ActionImplementation) => void
+    remove: (integrationID: ID, actionID: ActionID) => void
   }
 }
 
@@ -206,13 +269,23 @@ export interface Interface extends State.Transformable<Editor> {
     }) => Effect.Effect<void, AuthorizationError>
     /** Selects a stored credential as the active integration connection. */
     readonly activate: (credentialID: Credential.ID) => Effect.Effect<void>
-    /** Updates a stored credential exposed as a connection. */
+    /**
+     * Updates a stored credential exposed as a connection. With `owner`, only an OAuth or external row whose method's
+     * winning registration belongs to that owner is updated; any other row is `foreign`.
+     */
     readonly update: (
       credentialID: Credential.ID,
       updates: Partial<Pick<Credential.Info, "label">>,
-    ) => Effect.Effect<void>
-    /** Removes a stored credential connection. */
-    readonly remove: (credentialID: Credential.ID) => Effect.Effect<void>
+      options?: { readonly owner?: Owner },
+    ) => Effect.Effect<Credential.UpdateResult>
+    /**
+     * Removes a stored credential connection. With `owner`, custody is checked as for `update`; with `ifInactive`, the
+     * integration's active row is refused as `active`. Both checks and the deletion happen in one transaction.
+     */
+    readonly remove: (
+      credentialID: Credential.ID,
+      options?: { readonly owner?: Owner; readonly ifInactive?: boolean },
+    ) => Effect.Effect<Credential.RemoveResult>
     /** Reports or clears a runtime problem with a connection; `get` and `list` project it onto the connection. */
     readonly status: (input: {
       readonly integrationID: ID
@@ -253,6 +326,14 @@ export interface Interface extends State.Transformable<Editor> {
       readonly attemptID: AttemptID
     }) => Effect.Effect<CommandAttemptStatus, AttemptNotFoundError>
     readonly cancel: (input: { readonly integrationID: ID; readonly attemptID: AttemptID }) => Effect.Effect<void>
+  }
+  readonly action: {
+    /** Runs an action with its form answers. No attempt is recorded and no credential is stored. */
+    readonly run: (input: {
+      readonly integrationID: ID
+      readonly actionID: ActionID
+      readonly answer?: Form.Answer
+    }) => Effect.Effect<ActionResult, ActionError | ActionNotFoundError>
   }
 }
 
@@ -307,6 +388,11 @@ const layer = Layer.effect(
     const credentials = yield* Credential.Service
     const bus = yield* Bus.Service
     const processes = yield* AppProcess.Service
+    const location = yield* Location.Service
+    // Plugins publish from a context without a location; stamp the registry's own so open windows on it re-read.
+    const published = {
+      location: Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
+    }
     const scope = yield* Scope.Scope
     const attempts = SynchronizedRef.makeUnsafe(new Map<AttemptID, AttemptEntry>())
     const commandAttempts = SynchronizedRef.makeUnsafe(new Map<AttemptID, CommandAttemptEntry>())
@@ -321,11 +407,7 @@ const layer = Layer.effect(
         list: () => Array.from(editor.integrations.values(), (entry) => entry.ref) as Ref[],
         get: (id) => editor.integrations.get(id)?.ref as Ref | undefined,
         update: (id, update) => {
-          const current = editor.integrations.get(id) ?? {
-            ref: { id, name: id },
-            methods: [],
-            implementations: new Map(),
-          }
+          const current = editor.integrations.get(id) ?? entry(id)
           if (!editor.integrations.has(id)) editor.integrations.set(id, current)
           update(current.ref)
           current.ref.id = id
@@ -333,15 +415,8 @@ const layer = Layer.effect(
         remove: (id) => editor.integrations.delete(id),
         method: {
           list: (integrationID) => (editor.integrations.get(integrationID)?.methods as Method[] | undefined) ?? [],
-          update: (implementation) => {
-            const current = editor.integrations.get(implementation.integrationID) ?? {
-              ref: {
-                id: implementation.integrationID,
-                name: implementation.integrationID,
-              },
-              methods: [],
-              implementations: new Map<MethodID, Types.DeepMutable<OAuthImplementation>>(),
-            }
+          update: (implementation, owner) => {
+            const current = editor.integrations.get(implementation.integrationID) ?? entry(implementation.integrationID)
             if (!editor.integrations.has(implementation.integrationID)) {
               editor.integrations.set(implementation.integrationID, current)
             }
@@ -363,6 +438,11 @@ const layer = Layer.effect(
                 implementation as Types.DeepMutable<OAuthImplementation>,
               )
             }
+            if (implementation.method.type === "oauth" || implementation.method.type === "external") {
+              const key = ownerKey(implementation.method.type, implementation.method.id)
+              if (owner) current.owners.set(key, owner)
+              if (!owner) current.owners.delete(key)
+            }
           },
           remove: (integrationID, method) => {
             const current = editor.integrations.get(integrationID)
@@ -376,11 +456,34 @@ const layer = Layer.effect(
             })
             if (index !== -1) current.methods.splice(index, 1)
             if (method.type === "oauth") current.implementations.delete(method.id)
+            if (method.type === "oauth" || method.type === "external")
+              current.owners.delete(ownerKey(method.type, method.id))
+          },
+        },
+        action: {
+          list: (integrationID) =>
+            Array.from(editor.integrations.get(integrationID)?.actions.values() ?? [], (item) => item.action),
+          update: (implementation) => {
+            const current = editor.integrations.get(implementation.integrationID) ?? entry(implementation.integrationID)
+            if (!editor.integrations.has(implementation.integrationID)) {
+              editor.integrations.set(implementation.integrationID, current)
+            }
+            current.actions.set(implementation.action.id, implementation)
+          },
+          remove: (integrationID, actionID) => {
+            editor.integrations.get(integrationID)?.actions.delete(actionID)
           },
         },
       }),
-      notify: () => bus.publish(Integration.Event.Updated, {}).pipe(Effect.asVoid),
+      notify: () => bus.publish(Integration.Event.Updated, {}, published).pipe(Effect.asVoid),
     })
+
+    // Custody of a stored row: its method, of the same kind, currently wins with this owner's registration.
+    const custody = (owner: Owner) => (credential: Credential.Info) => {
+      if (credential.value.type === "key") return false
+      const current = state.get().integrations.get(credential.integrationID)
+      return current?.owners.get(ownerKey(credential.value.type, credential.value.methodID)) === owner
+    }
 
     const createCredential = Effect.fnUntraced(function* (input: Parameters<Credential.Interface["create"]>[0]) {
       if (input.label !== undefined) return yield* credentials.create(input)
@@ -415,6 +518,8 @@ const layer = Layer.effect(
         name: entry.ref.name,
         ...(entry.ref.metadata === undefined ? {} : { metadata: entry.ref.metadata }),
         methods: entry.methods,
+        // Omitted when empty, so integrations without actions keep their payload unchanged.
+        ...(entry.actions.size === 0 ? {} : { actions: Array.from(entry.actions.values(), (item) => item.action) }),
         connections: connections.map((connection) => {
           const status = statuses.get(statusKey(entry.ref.id, connection))
           return status ? { ...connection, status } : connection
@@ -789,16 +894,41 @@ const layer = Layer.effect(
           })
         }),
         activate: Effect.fn("Integration.connection.activate")((credentialID) => credentials.activate(credentialID)),
-        update: Effect.fn("Integration.connection.update")((credentialID, updates) =>
-          credentials.update(credentialID, updates),
+        update: Effect.fn("Integration.connection.update")((credentialID, updates, options) =>
+          credentials.update(credentialID, updates, options?.owner ? { allow: custody(options.owner) } : undefined),
         ),
-        remove: Effect.fn("Integration.connection.remove")((credentialID) => credentials.remove(credentialID)),
+        remove: Effect.fn("Integration.connection.remove")((credentialID, options) =>
+          credentials.remove(credentialID, {
+            ...(options?.owner ? { allow: custody(options.owner) } : {}),
+            ...(options?.ifInactive ? { ifInactive: true } : {}),
+          }),
+        ),
         status: Effect.fn("Integration.connection.status")(function* (input) {
           const key = statusKey(input.integrationID, input.connection)
           if (Equal.equals(statuses.get(key), input.status)) return
           if (input.status) statuses.set(key, input.status)
           if (!input.status) statuses.delete(key)
-          yield* bus.publish(Integration.Event.Updated, {})
+          yield* bus.publish(Integration.Event.Updated, {}, published)
+        }),
+      },
+      action: {
+        run: Effect.fn("Integration.action.run")(function* (input) {
+          const implementation = state.get().integrations.get(input.integrationID)?.actions.get(input.actionID)
+          if (!implementation)
+            return yield* new ActionNotFoundError({ integrationID: input.integrationID, actionID: input.actionID })
+          const answer = input.answer ?? {}
+          const form = implementation.action.form
+          if (form) {
+            const invalid = Form.validateFields(form) ?? Form.validateAnswer(form, answer)
+            if (invalid) return yield* new ActionError({ cause: new Error(invalid) })
+          }
+          if (!form && Object.keys(answer).length > 0) {
+            return yield* new ActionError({ cause: new Error("Action does not accept a form answer") })
+          }
+          return yield* implementation.run(answer).pipe(
+            Effect.scoped,
+            Effect.mapError((cause) => new ActionError({ cause })),
+          )
         }),
       },
       oauth: {
@@ -882,5 +1012,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Credential.node, Bus.node, AppProcess.node],
+  deps: [Credential.node, Bus.node, AppProcess.node, Location.node],
 })

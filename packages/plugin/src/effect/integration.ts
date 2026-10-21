@@ -87,6 +87,32 @@ export type IntegrationMethodRegistration =
       readonly method: IntegrationEnvMethod
     }
 
+/** A task shown beside "Add account" in Connect, such as account management. It never stores a credential. */
+export interface IntegrationAction {
+  readonly id: string
+  readonly label: string
+  readonly form?: Form.Fields
+}
+
+/** `message` is shown as a notification; `report`, when present, in a dialog titled with the action's label. */
+export interface IntegrationActionResult {
+  readonly message: string
+  readonly title?: string
+  readonly variant?: "info" | "success" | "warning" | "error"
+  readonly report?: string
+}
+
+export type IntegrationActionRegistration = {
+  readonly integrationID: string
+  readonly action: IntegrationAction
+  /** A failure is shown to the user with its message. The scope closes when the run ends. */
+  readonly run: (answer: Form.Answer) => Effect.Effect<IntegrationActionResult, unknown, Scope.Scope>
+}
+
+/** `foreign`: not a row of a sign-in method this plugin currently registers; `active`: refused by `ifInactive`. */
+export type IntegrationConnectionRemoveResult = "removed" | "absent" | "foreign" | "active"
+export type IntegrationConnectionUpdateResult = "updated" | "absent" | "foreign"
+
 export interface IntegrationEditor {
   list(): readonly IntegrationRef[]
   get(id: string): IntegrationRef | undefined
@@ -96,6 +122,12 @@ export interface IntegrationEditor {
     list(integrationID: string): readonly IntegrationMethod[]
     update(input: IntegrationMethodRegistration): void
     remove(integrationID: string, method: IntegrationMethod): void
+  }
+  readonly action: {
+    list(integrationID: string): readonly IntegrationAction[]
+    /** Adds an action, or replaces the one with the same ID in place. */
+    update(input: IntegrationActionRegistration): void
+    remove(integrationID: string, actionID: string): void
   }
 }
 
@@ -111,5 +143,18 @@ export interface IntegrationDomain extends Omit<IntegrationApi<unknown>, "wellkn
       readonly connection: ConnectionInfo
       readonly status: Connection.Status | undefined
     }) => Effect.Effect<void>
+    /**
+     * Removes a stored OAuth or external row whose sign-in method this plugin currently registers on the row's
+     * integration (its registration is the one in effect). `ifInactive` refuses the integration's active row.
+     */
+    readonly remove: (
+      credentialID: string,
+      options?: { readonly ifInactive?: boolean },
+    ) => Effect.Effect<IntegrationConnectionRemoveResult>
+    /** Renames a row under the same rule as `remove`. Only the label changes. */
+    readonly update: (
+      credentialID: string,
+      input: { readonly label: string },
+    ) => Effect.Effect<IntegrationConnectionUpdateResult>
   }
 }

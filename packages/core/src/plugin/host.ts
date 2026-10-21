@@ -1,7 +1,7 @@
 export * as PluginHost from "./host.js"
 
 import { Plugin } from "@opencode/plugin/effect"
-import type { IntegrationMethodRegistration } from "@opencode/plugin/effect/integration"
+import type { IntegrationActionRegistration, IntegrationMethodRegistration } from "@opencode/plugin/effect/integration"
 import { EventManifest } from "@opencode/schema/event-manifest"
 import type { Event } from "@opencode/schema/event"
 import { ServerConfig } from "@opencode/schema/mcp"
@@ -95,6 +95,8 @@ export const make = Effect.fn("PluginHost.make")(function* (
 
   const decodeWorktree = Schema.decodeUnknownEffect(Worktree.Info)
   const decodeWorktrees = Schema.decodeUnknownEffect(Schema.Array(Worktree.ListEntry))
+  // A context made here directly (tests, built-ins) has one owner; plugin activations each get their own (`activation`).
+  const owned = ownedIntegration(integration, {})
 
   const listAgents = Effect.fn("PluginHost.listAgents")((ref: Location.Ref) =>
     Effect.gen(function* () {
@@ -348,8 +350,20 @@ export const make = Effect.fn("PluginHost.make")(function* (
             attemptID: Integration.AttemptID.make(input.attemptID),
           }),
       },
+      action: {
+        run: (input) =>
+          response(
+            integration.action.run({
+              integrationID: Integration.ID.make(input.integrationID),
+              actionID: Integration.ActionID.make(input.actionID),
+              answer: input.answer,
+            }),
+          ),
+      },
       reload: integration.reload,
       connection: {
+        remove: owned.remove,
+        update: owned.update,
         active: (id) => integration.connection.active(Integration.ID.make(id)),
         resolve: (connection) =>
           integration.connection.resolve(
@@ -365,21 +379,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
             status: input.status,
           }),
       },
-      transform: (callback) =>
-        integration.transform((editor) => {
-          callback({
-            list: () => mutable(editor.list()),
-            get: (id) => mutable(editor.get(Integration.ID.make(id))),
-            update: (id, update) => editor.update(Integration.ID.make(id), update),
-            remove: (id) => editor.remove(Integration.ID.make(id)),
-            method: {
-              list: (id) => editor.method.list(Integration.ID.make(id)),
-              update: (input) => editor.method.update(methodImplementation(input)),
-              remove: (id, method) =>
-                editor.method.remove(Integration.ID.make(id), Schema.decodeUnknownSync(Integration.Method)(method)),
-            },
-          })
-        }),
+      transform: owned.transform,
     },
     mcp: {
       list: (input) => {
@@ -646,6 +646,76 @@ export function storage(kv: KV.Interface, pluginID: string): Plugin.Context["sto
             return { entries, next: result.next.slice(namespace.length) }
           }),
         ),
+  }
+}
+
+/**
+ * The context one plugin activation receives: its own storage namespace, and its own `Integration.Owner` for the
+ * sign-in methods it registers and the stored rows of those methods it may remove or rename. The owner is captured
+ * here, so it holds whichever fiber later calls the plugin's functions (an action's run, an RPC or event handler).
+ */
+export function activation(
+  host: Plugin.Context,
+  input: { readonly pluginID: string; readonly kv: KV.Interface; readonly integration: Integration.Interface },
+): Plugin.Context {
+  const owned = ownedIntegration(input.integration, {})
+  return {
+    ...host,
+    storage: storage(input.kv, input.pluginID),
+    integration: {
+      ...host.integration,
+      transform: owned.transform,
+      connection: { ...host.integration.connection, remove: owned.remove, update: owned.update },
+    },
+  }
+}
+
+type IntegrationDomain = Plugin.Context["integration"]
+
+function ownedIntegration(integration: Integration.Interface, owner: Integration.Owner) {
+  const transform: IntegrationDomain["transform"] = (callback) =>
+    integration.transform((editor) => {
+      callback({
+        list: () => mutable(editor.list()),
+        get: (id) => mutable(editor.get(Integration.ID.make(id))),
+        update: (id, update) => editor.update(Integration.ID.make(id), update),
+        remove: (id) => editor.remove(Integration.ID.make(id)),
+        method: {
+          list: (id) => editor.method.list(Integration.ID.make(id)),
+          update: (input) => editor.method.update(methodImplementation(input), owner),
+          remove: (id, method) =>
+            editor.method.remove(Integration.ID.make(id), Schema.decodeUnknownSync(Integration.Method)(method)),
+        },
+        action: {
+          list: (id) => editor.action.list(Integration.ID.make(id)),
+          update: (input) => editor.action.update(actionImplementation(input)),
+          remove: (id, actionID) => editor.action.remove(Integration.ID.make(id), Integration.ActionID.make(actionID)),
+        },
+      })
+    })
+  const remove: IntegrationDomain["connection"]["remove"] = (credentialID, options) =>
+    integration.connection.remove(Credential.ID.make(credentialID), {
+      owner,
+      ifInactive: options?.ifInactive === true,
+    })
+  // Only the label is forwarded, whatever else the caller passes.
+  const update: IntegrationDomain["connection"]["update"] = (credentialID, input) =>
+    integration.connection.update(Credential.ID.make(credentialID), { label: input.label }, { owner })
+  return { transform, remove, update }
+}
+
+const decodeActionResult = Schema.decodeUnknownEffect(Integration.ActionResult)
+
+function actionImplementation(input: IntegrationActionRegistration): Integration.ActionImplementation {
+  return {
+    integrationID: Integration.ID.make(input.integrationID),
+    action: {
+      id: Integration.ActionID.make(input.action.id),
+      label: input.action.label,
+      ...(input.action.form === undefined ? {} : { form: input.action.form }),
+    },
+    // A malformed result is a refusal with a message, not a response the server cannot encode.
+    run: (answer) => input.run(answer).pipe(Effect.flatMap(decodeActionResult)),
   }
 }
 
