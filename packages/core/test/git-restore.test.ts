@@ -2,7 +2,10 @@
 // gitlink, link or directory refuses the whole request, and deletion removes exactly one non-directory entry.
 import { describe, expect } from "bun:test"
 import { $ } from "bun"
+import { spawnSync } from "child_process"
+import { mkdirSync, mkdtempSync, rmSync } from "fs"
 import fs from "fs/promises"
+import os from "os"
 import path from "path"
 import { Effect, Layer } from "effect"
 import { ChildProcess } from "effect/process"
@@ -19,6 +22,8 @@ const it = testEffect(Layer.empty)
 const windows = process.platform === "win32"
 // Unprivileged Windows cannot create symbolic links; directory junctions stand in for a linked directory there.
 const fileLinks = !windows
+// Whether this volume gives long names a Windows 8.3 short name; it can be disabled per volume.
+const shortNames = windows && probeShortNames()
 
 interface Instruments {
   readonly process?: (real: AppProcess.Interface) => AppProcess.Interface
@@ -353,15 +358,31 @@ describe("Git restore admission", () => {
         "rtl\u202e.txt",
         "line\u2028.txt",
         "a".repeat(513),
-        ...(windows ? ["C:peer.txt", "\\peer.txt", "sub/a.txt.", "sub /a.txt"] : []),
+        ...(windows
+          ? [
+              "C:peer.txt",
+              "\\peer.txt",
+              "sub/a.txt.",
+              "sub /a.txt",
+              "sub/a.txt::$DATA",
+              "peer.txt:stream",
+              "CON",
+              "nul.txt",
+              "sub/aux.md",
+              "com1",
+            ]
+          : []),
       ]
       for (const file of unsafe)
         expect(yield* refusal(fx.restore([["peer.txt", tree], [file, tree]])), JSON.stringify(file)).toEqual({
           reason: "invalid_restore_target",
         })
       expect(yield* contents(fx.project, ["peer.txt", "sub/a.txt"])).toEqual({ "peer.txt": "p2\n", "sub/a.txt": "a\n" })
-      // 512 code points, the longest admitted key, is accepted and simply absent from the tree.
-      yield* fx.restore([["\u00e9".repeat(512), tree]])
+      // 512 code points, the longest admitted key, is accepted and simply absent from the tree. Each component
+      // stays within every filesystem's name limit, so only the total length is under test.
+      const longest = ["a".repeat(200), "b".repeat(200), "c".repeat(110)].join("/")
+      expect(Array.from(longest)).toHaveLength(512)
+      yield* fx.restore([[longest, tree]])
     }),
   )
 
@@ -387,6 +408,101 @@ describe("Git restore admission", () => {
         "real/sentinel.txt": "kept\n",
         "lnk/sentinel.txt": "kept\n",
       })
+    }),
+  )
+
+  it.live("refuses a selected path inside another selected path, before restoring anything", () =>
+    Effect.gen(function* () {
+      const fx = yield* fixture({ "peer.txt": "p1\n", alias: "file\n" })
+      const withFile = yield* fx.capture()
+      yield* Effect.promise(async () => {
+        await fs.rm(fx.at("alias"))
+        await nestedRepository(fx.at("nested"))
+      })
+      const without = yield* fx.capture()
+      yield* Effect.promise(() => write(fx.at("peer.txt"), "p2\n"))
+      for (const selection of [
+        [["peer.txt", withFile], ["alias", withFile], ["alias/inner.txt", without]],
+        [["peer.txt", withFile], ["alias/inner.txt", without], ["alias", withFile]],
+      ] as const)
+        expect(yield* refusal(fx.restore(selection))).toEqual({ reason: "invalid_restore_target", path: "alias" })
+      expect(yield* contents(fx.project, ["peer.txt", "nested/inner.txt"])).toEqual({
+        "peer.txt": "p2\n",
+        "nested/inner.txt": "inner\n",
+      })
+      expect(yield* Effect.promise(() => exists(fx.at("alias")))).toBe(false)
+    }),
+  )
+
+  // The plan-created form of that conflict: restoring a recorded link would otherwise let a later removal of a path
+  // beneath it reach into the repository the link points at.
+  ;(fileLinks ? it.live : it.live.skip)(
+    "refuses restoring a snapshot link together with a path beneath it (needs symlink privilege)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture({ "peer.txt": "p1\n" })
+        yield* Effect.promise(() => nestedRepository(fx.at("nested")))
+        const before = yield* fx.capture()
+        yield* Effect.promise(() => fs.symlink("nested", fx.at("alias")))
+        const linked = yield* fx.capture()
+        expect(yield* treeEntry(fx.repository.gitDirectory, linked, "alias")).toStartWith("120000 blob ")
+        yield* Effect.promise(async () => {
+          await fs.rm(fx.at("alias"))
+          await write(fx.at("peer.txt"), "p2\n")
+        })
+        expect(
+          yield* refusal(
+            fx.restore([
+              ["peer.txt", before],
+              ["alias", linked],
+              ["alias/inner.txt", before],
+            ]),
+          ),
+        ).toEqual({ reason: "invalid_restore_target", path: "alias" })
+        expect(yield* contents(fx.project, ["peer.txt", "nested/inner.txt"])).toEqual({
+          "peer.txt": "p2\n",
+          "nested/inner.txt": "inner\n",
+        })
+        expect(yield* Effect.promise(() => exists(fx.at("alias")))).toBe(false)
+      }),
+  )
+
+  // A Windows short name is a second spelling the directory listing never shows; it must not read as missing.
+  ;(shortNames ? it.live : it.live.skip)(
+    "refuses a short name that reaches an existing entry the listing spells differently (needs 8.3 names)",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture({ "peer.txt": "p1\n" })
+        yield* Effect.promise(() => nestedRepository(fx.at("nested-repository-long")))
+        const tree = yield* fx.capture()
+        yield* Effect.promise(() => write(fx.at("peer.txt"), "p2\n"))
+        const alias = shortName(fx.at("nested-repository-long"))
+        expect(alias).toBeDefined()
+        const file = `${alias}/inner.txt`
+        expect(yield* refusal(fx.restore([["peer.txt", tree], [file, tree]]))).toEqual({
+          reason: "invalid_restore_target",
+          path: file,
+        })
+        expect(yield* contents(fx.project, ["peer.txt", "nested-repository-long/inner.txt"])).toEqual({
+          "peer.txt": "p2\n",
+          "nested-repository-long/inner.txt": "inner\n",
+        })
+      }),
+  )
+
+  it.live("keeps the first selection of a path, with its tree, when Windows spells it twice", () =>
+    Effect.gen(function* () {
+      const fx = yield* fixture({ "note.txt": "zero\n" })
+      const zero = yield* fx.capture()
+      yield* Effect.promise(() => write(fx.at("note.txt"), "one\n"))
+      const one = yield* fx.capture()
+      yield* Effect.promise(() => write(fx.at("note.txt"), "now\n"))
+      yield* fx.restore([
+        ["NOTE.TXT", one],
+        ["note.txt", zero],
+      ])
+      // POSIX keeps the two spellings apart: `NOTE.TXT` is absent from its tree and `note.txt` comes from `zero`.
+      expect(yield* contents(fx.project, ["note.txt"])).toEqual({ "note.txt": windows ? "one\n" : "zero\n" })
     }),
   )
 
@@ -501,16 +617,16 @@ describe("Git restore execution", () => {
             process: (real) =>
               AppProcess.Service.of({
                 ...real,
-                // After the present peer's real checkout succeeds, a concurrent writer replaces the absent-in-tree
-                // file with a directory, then the checkout's own result is returned unchanged.
+                // After the real tree listing, the last step of admission, a concurrent writer replaces the
+                // absent-in-tree file with a directory, then the listing's own result is returned unchanged.
                 run: (command, options) =>
                   real.run(command, options).pipe(
                     Effect.tap(() =>
-                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("checkout")
+                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("ls-tree")
                         ? Effect.promise(async () => {
                             swap.done = true
-                            await fs.rm(path.join(command.options.cwd ?? "", "late.txt"))
-                            await write(path.join(command.options.cwd ?? "", "late.txt", "sentinel.txt"), "kept\n")
+                            await fs.rm(fx.at("late.txt"))
+                            await write(fx.at("late.txt/sentinel.txt"), "kept\n")
                           })
                         : Effect.void,
                     ),
@@ -526,12 +642,13 @@ describe("Git restore execution", () => {
         swap.armed = true
         const error = yield* fx.restore([[peer, tree], ["late.txt", tree]]).pipe(Effect.flip)
         expect(swap.done).toBe(true)
-        // An execution failure after admission is not a no-change refusal.
+        // An execution failure after admission is not a no-change refusal, and the other file is still restored.
         expect(error.refusal).toBeUndefined()
         expect(yield* contents(fx.project, [peer, "late.txt/sentinel.txt"])).toEqual({
           [peer]: "p1\n",
           "late.txt/sentinel.txt": "kept\n",
         })
+        expect(yield* temporaryIndexes(fx.repository.gitDirectory)).toEqual([])
       }),
     )
 
@@ -547,12 +664,11 @@ describe("Git restore execution", () => {
                 run: (command, options) =>
                   real.run(command, options).pipe(
                     Effect.tap(() =>
-                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("checkout")
+                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("ls-tree")
                         ? Effect.promise(async () => {
                             swap.done = true
-                            const cwd = command.options.cwd ?? ""
-                            await fs.rm(path.join(cwd, "late"))
-                            await directoryLink(path.join(cwd, "real"), path.join(cwd, "late"))
+                            await fs.rm(fx.at("late"))
+                            await directoryLink(fx.at("real"), fx.at("late"))
                           })
                         : Effect.void,
                     ),
@@ -573,6 +689,44 @@ describe("Git restore execution", () => {
           [peer]: "p1\n",
           "real/sentinel.txt": "kept\n",
         })
+      }),
+    )
+
+    // Stands in for a checkout that itself creates a link (a snapshot symlink, or its Windows short name) above a
+    // path the same restore removes: whatever a checkout leaves behind, no removal runs after it.
+    it.live(`runs every removal before any checkout, so a link left by a checkout cannot redirect one, on the ${route} route`, () =>
+      Effect.gen(function* () {
+        const swap = { armed: false, done: false }
+        const fx = yield* fixture(
+          { [peer]: "p1\n", "real/x.txt": "kept\n" },
+          {
+            process: (real) =>
+              AppProcess.Service.of({
+                ...real,
+                run: (command, options) =>
+                  real.run(command, options).pipe(
+                    Effect.tap(() =>
+                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("checkout")
+                        ? Effect.promise(async () => {
+                            swap.done = true
+                            await fs.rm(fx.at("d"), { recursive: true, force: true })
+                            await directoryLink(fx.at("real"), fx.at("d"))
+                          })
+                        : Effect.void,
+                    ),
+                  ),
+              }),
+          },
+        )
+        const tree = yield* fx.capture()
+        yield* Effect.promise(async () => {
+          await write(fx.at(peer), "p2\n")
+          await write(fx.at("d/x.txt"), "absent from the tree\n")
+        })
+        swap.armed = true
+        yield* fx.restore([[peer, tree], ["d/x.txt", tree]])
+        expect(swap.done).toBe(true)
+        expect(yield* contents(fx.project, [peer, "real/x.txt"])).toEqual({ [peer]: "p1\n", "real/x.txt": "kept\n" })
       }),
     )
   }
@@ -626,6 +780,7 @@ describe("Git restore execution", () => {
       })
       expect((yield* index()).equals(before.index)).toBe(true)
       expect(yield* staged()).toBe(before.staged)
+      expect(yield* temporaryIndexes(fx.repository.gitDirectory)).toEqual([])
     }),
   )
 })
@@ -693,4 +848,27 @@ async function nestedRepository(directory: string) {
 /** A directory link: a junction on Windows, where symbolic links need a privilege; a symbolic link elsewhere. */
 function directoryLink(target: string, link: string) {
   return fs.symlink(target, link, windows ? "junction" : "dir")
+}
+
+/** The Windows 8.3 short name the filesystem itself gave `file`, if it differs from the long name. */
+function shortName(file: string) {
+  const result = spawnSync("cmd.exe", ["/d", "/s", "/c", `"for %I in ("${file}") do @echo %~snxI"`], {
+    windowsVerbatimArguments: true,
+    encoding: "utf8",
+  })
+  const name = result.status === 0 ? result.stdout.trim() : ""
+  return name && name.toLowerCase() !== path.basename(file).toLowerCase() ? name : undefined
+}
+
+function probeShortNames() {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "short-name-"))
+  mkdirSync(path.join(directory, "long-directory-name"))
+  const available = shortName(path.join(directory, "long-directory-name")) !== undefined
+  rmSync(directory, { recursive: true, force: true })
+  return available
+}
+
+/** Private temporary indexes still present in a snapshot store. */
+function temporaryIndexes(store: string) {
+  return Effect.promise(async () => (await fs.readdir(store)).filter((name) => name.startsWith("index.opencode-")))
 }

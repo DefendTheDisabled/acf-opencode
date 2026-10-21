@@ -3,6 +3,7 @@ export * as Git from "./git.js"
 import path from "path"
 import { Cause, Context, Effect, Exit, Layer, Option, Schedule, Schema } from "effect"
 import { ChildProcess } from "effect/process"
+import type { PlatformError } from "effect/PlatformError"
 import { AbsolutePath, RelativePath } from "./schema.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { AppProcess } from "@opencode/util/process"
@@ -942,7 +943,8 @@ const layer = Layer.effect(
 
     /**
      * Normalize every selected path to one strict descendant of the worktree. The first entry for each path
-     * identity wins, with its source tree; one unsafe path refuses the whole request.
+     * identity wins, with its source tree; one unsafe path refuses the whole request. So does a selected path
+     * inside another selected path: the request would make one name both a file or link and a directory.
      */
     const admit = Effect.fnUntraced(function* (repository: Repository, files: ReadonlyMap<RelativePath, TreeID>) {
       const targets = new Map<string, RestoreTarget>()
@@ -952,13 +954,37 @@ const layer = Layer.effect(
         const identity = restoreIdentity(key)
         if (!targets.has(identity)) targets.set(identity, { file: RelativePath.make(key), tree })
       }
+      for (const target of targets.values()) {
+        const parts = target.file.split("/")
+        const ancestor = parts
+          .slice(1)
+          .map((_, index) => targets.get(restoreIdentity(parts.slice(0, index + 1).join("/"))))
+          .find((entry) => entry !== undefined)
+        if (ancestor) return yield* refused(repository, "invalid_restore_target", ancestor.file)
+      }
       return [...targets.values()]
     })
 
     /**
+     * True only when nothing exists at `file`, not even a link. A name the directory listing lacks can still reach
+     * an existing entry through a Windows short name, or on a case-insensitive or normalizing filesystem.
+     */
+    const absent = (file: string) => {
+      const missing = <A>(probe: Effect.Effect<A, PlatformError>) =>
+        probe.pipe(
+          Effect.as(false),
+          Effect.catch((error) => Effect.succeed(error.reason._tag === "NotFound")),
+        )
+      return Effect.all([missing(fs.stat(file)), missing(fs.readLink(file))]).pipe(
+        Effect.map((results) => results.every(Boolean)),
+      )
+    }
+
+    /**
      * Walk each target's current path without following links. A link or special entry, a non-directory
      * ancestor, a directory target, and any directory holding a `.git` entry refuse; a missing component ends
-     * the walk, because restore may create it. The `.git` check comes first so the reason names the repository.
+     * the walk, because restore may create it, but only once nothing at all answers to that name. The `.git`
+     * check comes first so the reason names the repository.
      */
     const inspectWorktree = Effect.fnUntraced(function* (repository: Repository, targets: readonly RestoreTarget[]) {
       const listings = new Map<string, readonly FSUtil.DirEntry[] | undefined>()
@@ -978,7 +1004,10 @@ const layer = Layer.effect(
           const matches = entries.filter((entry) => restoreIdentity(entry.name) === restoreIdentity(name))
           if (matches.length > 1) return yield* refused(repository, "invalid_restore_target", target.file)
           const found = matches[0]
-          if (!found) break
+          if (!found) {
+            if (yield* absent(path.join(directory, name))) break
+            return yield* refused(repository, "invalid_restore_target", target.file)
+          }
           const last = index === names.length - 1
           if (found.type === "symlink" || found.type === "other")
             return yield* refused(repository, "invalid_restore_target", target.file)
@@ -1083,13 +1112,25 @@ const layer = Layer.effect(
             const targets = yield* admit(input.repository, input.files)
             yield* inspectWorktree(input.repository, targets)
             const plan = yield* planTrees(input.repository, targets)
-            if (!canBatchRestore(plan.map((step) => step.checkout ?? step.file)))
-              return yield* Effect.forEach(plan, (step) => restoreStep(input.repository, step), { discard: true })
+            const batched = canBatchRestore(plan.map((step) => step.checkout ?? step.file))
+            // Every removal runs before any checkout, so no removal can pass through a link or directory that
+            // this restore itself created. A failed removal is reported after the checkouts, so it cannot stop
+            // the other files from being restored.
+            const removals = yield* Effect.forEach(
+              plan.filter((step) => step.checkout === undefined),
+              (step) => unlinkPath(input.repository, step.file).pipe(Effect.exit),
+              { concurrency: batched ? 16 : 1 },
+            )
+            if (!batched)
+              yield* Effect.forEach(
+                plan.filter((step) => step.checkout !== undefined),
+                (step) => restoreStep(input.repository, step),
+                { discard: true },
+              )
             const checkouts = new Map<TreeID, string[]>()
-            for (const step of plan)
+            for (const step of batched ? plan : [])
               if (step.checkout !== undefined)
                 checkouts.set(step.tree, [...(checkouts.get(step.tree) ?? []), step.checkout])
-            // Checkouts go first, so one failing removal cannot stop the other files from being restored.
             if (checkouts.size)
               yield* withTemporaryIndex(input.repository, (index) =>
                 Effect.forEach(
@@ -1104,11 +1145,8 @@ const layer = Layer.effect(
                   { discard: true },
                 ),
               )
-            yield* Effect.forEach(
-              plan.filter((step) => step.checkout === undefined),
-              (step) => unlinkPath(input.repository, step.file),
-              { concurrency: 16, discard: true },
-            )
+            const failed = removals.find(Exit.isFailure)
+            if (failed) return yield* Effect.failCause(failed.cause)
           }),
         ),
     )
@@ -1464,10 +1502,14 @@ function restoreIdentity(file: string) {
   return process.platform === "win32" ? file.toLowerCase() : file
 }
 
+/** Windows device names, with or without an extension; they never name a file in the worktree. */
+const windowsDeviceName = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(?:\.|$)/i
+
 /**
  * The strict worktree-relative key for a selected path, or undefined when it is not a safe descendant: absolute
  * or drive-rooted, the worktree itself, outside it, a control or format character, a `.git` component, or longer
- * than 512 code points. Windows also rejects components ending in a dot or space, which it would silently alias.
+ * than 512 code points. Windows also rejects components ending in a dot or space, which it would silently alias,
+ * a `:` (alternate data streams) and device names.
  */
 function restoreKey(worktree: string, file: string) {
   if (!file || unsafeRestoreCharacter.test(file) || path.isAbsolute(file)) return undefined
@@ -1480,6 +1522,8 @@ function restoreKey(worktree: string, file: string) {
   const parts = key.split("/")
   if (parts.some((part) => restoreIdentity(part) === ".git")) return undefined
   if (process.platform === "win32" && parts.some((part) => /[. ]$/.test(part))) return undefined
+  if (process.platform === "win32" && parts.some((part) => part.includes(":") || windowsDeviceName.test(part)))
+    return undefined
   return key
 }
 
