@@ -115,33 +115,52 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
 // ordered `label: value` rows, then notices. Plain verbatim text, never markdown, so an approved value
 // such as SQL containing * _ ` shows exactly as it will run. Only rendered when the request carries
 // metadata; otherwise the generic `Tool: <action>` line stays.
+// The body scrolls inside the prompt, as EditBody's diff does: a SAMS-sized request (reason plus eight rows)
+// is taller than the collapsed prompt (maxHeight 15), and unscrolled rows were squeezed onto each other,
+// overwriting the operation and expected_rows rows (v1 CP-004 shows the same overlap; it deferred a scrollbox).
+// Safety slots come first, so the collapsed view shows them; fullscreen and scrolling reach the rest.
 function MetadataBody(props: { display: MetadataDisplay }) {
   const theme = useTheme()
+  const config = useConfig().data
+  const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   return (
-    <box flexDirection="column" gap={1} paddingLeft={1}>
-      <Show when={props.display.reason}>
-        <text fg={theme.text.base}>{props.display.reason}</text>
-      </Show>
-      <Show when={props.display.reasonMissing}>
-        <text fg={theme.text.muted}>(no reason provided)</text>
-      </Show>
-      <Show when={props.display.rows.length > 0}>
-        <box flexDirection="column">
-          <For each={props.display.rows}>
-            {(row) => (
-              <text fg={theme.text.base}>
-                <span style={{ fg: theme.text.muted }}>{row.label + ": "}</span>
-                {row.value}
-              </text>
-            )}
-          </For>
+    <box flexDirection="column" gap={1}>
+      <scrollbox
+        height="100%"
+        scrollAcceleration={scrollAcceleration()}
+        verticalScrollbarOptions={{
+          trackOptions: {
+            backgroundColor: theme.background.base,
+            foregroundColor: theme.scrollbar.base,
+          },
+        }}
+      >
+        <box flexDirection="column" gap={1} paddingLeft={1}>
+          <Show when={props.display.reason}>
+            <text fg={theme.text.base}>{props.display.reason}</text>
+          </Show>
+          <Show when={props.display.reasonMissing}>
+            <text fg={theme.text.muted}>(no reason provided)</text>
+          </Show>
+          <Show when={props.display.rows.length > 0}>
+            <box flexDirection="column">
+              <For each={props.display.rows}>
+                {(row) => (
+                  <text fg={theme.text.base}>
+                    <span style={{ fg: theme.text.muted }}>{row.label + ": "}</span>
+                    {row.value}
+                  </text>
+                )}
+              </For>
+            </box>
+          </Show>
+          <Show when={props.display.notices.length > 0}>
+            <box flexDirection="column">
+              <For each={props.display.notices}>{(notice) => <text fg={theme.text.muted}>{notice}</text>}</For>
+            </box>
+          </Show>
         </box>
-      </Show>
-      <Show when={props.display.notices.length > 0}>
-        <box flexDirection="column">
-          <For each={props.display.notices}>{(notice) => <text fg={theme.text.muted}>{notice}</text>}</For>
-        </box>
-      </Show>
+      </scrollbox>
     </box>
   )
 }

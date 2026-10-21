@@ -142,6 +142,52 @@ test("SAMS-shaped metadata: reason, then label: value rows in slot order, labels
   }
 })
 
+test("a SAMS-sized request scrolls in the collapsed prompt without overwriting rows", async () => {
+  await using tmp = await tmpdir()
+  // reason + eight rows + two extras: taller than the collapsed prompt (maxHeight 15).
+  const rows = [
+    "operation: DELETE",
+    "target_table: state_entries",
+    "expected_rows: 1",
+    "query: DELETE FROM state_entries WHERE id = ? AND project_id = ?",
+    'params: [1742,"opencode-pr"]',
+    'write_tables: ["state_entries"]',
+    'affected_entry_ids: ["opencode-pr:1742"]',
+    "case: C1",
+    "call: call_consent",
+  ]
+  const prompt = await mountPrompt(
+    tmp.path,
+    request({
+      reason: "Remove the duplicate entry left by the failed merge",
+      operation: "DELETE",
+      target_table: "state_entries",
+      expected_rows: "1",
+      query: "DELETE FROM state_entries WHERE id = ? AND project_id = ?",
+      params: '[1742,"opencode-pr"]',
+      write_tables: '["state_entries"]',
+      affected_entry_ids: '["opencode-pr:1742"]',
+      case: "C1",
+      call: "call_consent",
+    }),
+    100,
+  )
+  try {
+    await prompt.app.waitForFrame((frame) => frame.includes("Remove the duplicate entry left by the failed merge"))
+    // Strip the scrollbar column; every visible body line must be one whole row, in order from the first.
+    const collapsed = bodyLines(prompt.app.captureCharFrame()).map((line) => line.replace(/\s*[█▀▄▐▌]+$/, ""))
+    const start = collapsed.indexOf("Remove the duplicate entry left by the failed merge")
+    const visible = collapsed.slice(start + 2).filter((line) => line.includes(": "))
+    expect(visible.length).toBeGreaterThanOrEqual(4)
+    expect(visible.length).toBeLessThan(rows.length)
+    expect(visible).toEqual(rows.slice(0, visible.length))
+    // Fullscreen (ctrl+f) is checked in the harness walk: it positions the prompt upward from the bottom of a
+    // full session screen, which this standalone mount does not have.
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
+
 test("an ESC byte inside a value is shown escaped, never emitted", async () => {
   await using tmp = await tmpdir()
   const prompt = await mountPrompt(tmp.path, request({ reason: "hostile", query: "SELECT 1\x1b[2J" }))
