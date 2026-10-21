@@ -319,7 +319,7 @@ describe("Snapshot", () => {
     ),
   )
 
-  testEffect(Layer.empty).live("restores the other files when removing one path fails", () =>
+  testEffect(Layer.empty).live("refuses a path beneath a file before restoring anything, keeping the reason", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
       (tmp) =>
@@ -334,21 +334,90 @@ describe("Snapshot", () => {
             const snapshot = yield* Snapshot.Service
             const first = yield* snapshot.capture()
             if (!first) throw new globalThis.Error("capture failed")
-            // Removing `a/b` fails on POSIX because `a` is now a file.
+            // `a` is now a file, so `a/b` has a non-directory ancestor: the whole selection is refused.
             yield* Effect.promise(async () => {
               await fs.writeFile(path.join(project, "c.txt"), "changed\n")
               await fs.writeFile(path.join(project, "a"), "file\n")
             })
-            yield* snapshot
+            const error = yield* snapshot
               .restore({
                 files: new Map([
                   [RelativePath.make("a/b"), first],
                   [RelativePath.make("c.txt"), first],
                 ]),
               })
-              .pipe(Effect.exit)
-            expect(yield* read(path.join(project, "c.txt"))).toBe("old\n")
+              .pipe(Effect.flip)
+            expect({ operation: error.operation, refusal: error.refusal }).toEqual({
+              operation: "restore",
+              refusal: { reason: "invalid_restore_target", path: "a/b" },
+            })
+            expect(yield* read(path.join(project, "c.txt"))).toBe("changed\n")
+            expect(yield* read(path.join(project, "a"))).toBe("file\n")
           }).pipe(Effect.provide(snapshotLayer(tmp.path, project)))
+        }),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
+  testEffect(Layer.empty).live("treats an empty restore as no work, even while snapshots are disabled", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) =>
+        Effect.gen(function* () {
+          const project = path.join(tmp.path, "project")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(project)
+            await fs.writeFile(path.join(project, "tracked.txt"), "one\n")
+            await initGit(project)
+          })
+          const git = yield* Git.Service.pipe(Effect.provide(AppNodeBuilder.build(Git.node)))
+          const calls = { discover: 0, restore: 0 }
+          const counting = Git.Service.of({
+            ...git,
+            repo: {
+              ...git.repo,
+              discover: (input) => {
+                calls.discover++
+                return git.repo.discover(input)
+              },
+            },
+            tree: {
+              ...git.tree,
+              restore: (input) => {
+                calls.restore++
+                return git.tree.restore(input)
+              },
+            },
+          })
+          const layer = AppNodeBuilder.build(Snapshot.node, [
+            Location.node.replace(Location.boundNode(Location.Ref.make({ directory: AbsolutePath.make(project) }))),
+            Global.node.replace(Global.layerWith({ data: tmp.path, config: path.join(tmp.path, "config") })),
+            Git.node.replace(Layer.succeed(Git.Service, counting)),
+          ])
+          yield* Effect.gen(function* () {
+            const snapshot = yield* Snapshot.Service
+            // Location boot may consult Git itself; only what restore does from here is counted.
+            calls.discover = 0
+            yield* snapshot.restore({ files: new Map() })
+            const registration = yield* snapshot.transform((editor) => editor.configure(false))
+            yield* snapshot.restore({ files: new Map() })
+            expect(calls).toEqual({ discover: 0, restore: 0 })
+            // A non-empty selection while disabled still fails, without reaching Git.
+            const error = yield* snapshot
+              .restore({ files: new Map([[RelativePath.make("tracked.txt"), Snapshot.ID.make("0".repeat(40))]]) })
+              .pipe(Effect.flip)
+            expect({ message: error.message, refusal: error.refusal }).toEqual({
+              message: "Snapshots are disabled",
+              refusal: undefined,
+            })
+            expect(calls).toEqual({ discover: 0, restore: 0 })
+            yield* registration.dispose
+            // Positive control: once enabled, a non-empty selection does reach repository discovery and Git.
+            yield* snapshot
+              .restore({ files: new Map([[RelativePath.make("tracked.txt"), Snapshot.ID.make("0".repeat(40))]]) })
+              .pipe(Effect.exit)
+            expect(calls).toEqual({ discover: 1, restore: 1 })
+          }).pipe(Effect.provide(layer))
         }),
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),

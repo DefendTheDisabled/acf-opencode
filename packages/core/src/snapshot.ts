@@ -9,16 +9,18 @@ import { Git } from "./git.js"
 import { Global } from "@opencode/util/global"
 import { Location } from "./location.js"
 import { AbsolutePath, RelativePath } from "./schema.js"
-import { ID } from "@opencode/schema/snapshot"
+import { ID, Refusal } from "@opencode/schema/snapshot"
 import { Hash } from "@opencode/util/hash"
 import { State } from "./state.js"
 
-export { ID }
+export { ID, Refusal }
 
 export class Error extends Schema.TaggedError<Error>()("Snapshot.Error", {
   operation: Schema.Literals(["capture", "files", "diff", "restore"]),
   message: Schema.String,
   cause: Schema.optional(Schema.Defect()),
+  /** Set only when a restore was refused before it changed any file. */
+  refusal: Schema.optional(Refusal),
 }) {}
 
 export interface CompareInput {
@@ -63,6 +65,9 @@ export interface Interface extends State.Transformable<Editor> {
   /**
    * Restore selected project-relative paths from their associated trees. A path
    * absent from its selected tree is removed; paths outside the map are untouched.
+   * Every path is checked first: a directory, link, nested repository or gitlink
+   * refuses the whole request with `refusal` set, before any file changes. An
+   * empty map does nothing, even while snapshots are disabled.
    */
   readonly restore: (input: RestoreInput) => Effect.Effect<void, Error>
 }
@@ -193,22 +198,15 @@ const layer = Layer.effect(
       return diffs.filter((file) => !skipped.has(RelativePath.make(file.file)))
     })
 
-    const plan = Effect.fnUntraced(function* (worktree: AbsolutePath, input: RestoreInput) {
-      const files = new Map<RelativePath, Git.TreeID>()
-      for (const [file, snapshot] of input.files) {
-        const absolute = path.resolve(worktree, file)
-        if (!FSUtil.contains(worktree, absolute))
-          return yield* new Error({ operation: "restore", message: `Path escapes the project: ${file}` })
-        files.set(file, Git.TreeID.make(snapshot))
-      }
-      return files
-    })
-
     const restore = Effect.fn("Snapshot.restore")(function* (input: RestoreInput) {
+      // An empty selection names nothing to restore; it never means the whole tree.
+      if (!input.files.size) return
       if (!enabled()) return yield* new Error({ operation: "restore", message: "Snapshots are disabled" })
       const repo = yield* repository.pipe(Effect.mapError((cause) => failure("restore", cause)))
+      // Git.tree.restore admits each path (containment, `.git`, links, repository boundaries) before any change.
+      const files = new Map([...input.files].map(([file, snapshot]) => [file, Git.TreeID.make(snapshot)] as const))
       yield* git.tree
-        .restore({ repository: repo.snapshotRepository, files: yield* plan(repo.worktree, input) })
+        .restore({ repository: repo.snapshotRepository, files })
         .pipe(Effect.mapError((cause) => failure("restore", cause)))
     })
 
@@ -236,9 +234,15 @@ export const noopLayer = Layer.succeed(
 
 function failure(operation: Error["operation"], cause: unknown) {
   if (cause instanceof Error && cause.operation === operation) return cause
+  // Only a refused restore keeps its reason; any other failure stays an ordinary error.
+  const refusal =
+    operation === "restore" && cause instanceof Git.OperationError && cause.operation === "restore"
+      ? cause.refusal
+      : undefined
   return new Error({
     operation,
     message: cause instanceof globalThis.Error ? cause.message : String(cause),
     cause,
+    ...(refusal ? { refusal } : {}),
   })
 }
