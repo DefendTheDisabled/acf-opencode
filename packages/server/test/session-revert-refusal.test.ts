@@ -154,18 +154,22 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
     expect(decoded).toMatchObject({ _tag: "SnapshotRefusalError", reason: "nested_repository_boundary", path: "nested/" })
     expect(yield* revision()).toBeUndefined()
 
-    // A path that is unsafe to show is omitted, never echoed.
-    outcome.next = { reason: "invalid_restore_target", path: "bell\u0007.txt" }
-    expect(yield* raw("POST", stage, { messageID: ids.user })).toEqual({
-      status: 409,
-      body: {
-        _tag: "SnapshotRefusalError",
-        reason: "invalid_restore_target",
-        sessionID,
-        message:
-          "Undo refused: a selected path is not a plain file that can be safely restored (for example, it is a directory or a link). No files were changed.",
-      },
-    })
+    // A path that is unsafe to show, or longer than 512 code points, is omitted, never echoed. 512 still shows.
+    for (const unsafe of ["bell\u0007.txt", "\u00e9".repeat(513)]) {
+      outcome.next = { reason: "invalid_restore_target", path: unsafe }
+      expect(yield* raw("POST", stage, { messageID: ids.user })).toEqual({
+        status: 409,
+        body: {
+          _tag: "SnapshotRefusalError",
+          reason: "invalid_restore_target",
+          sessionID,
+          message:
+            "Undo refused: a selected path is not a plain file that can be safely restored (for example, it is a directory or a link). No files were changed.",
+        },
+      })
+    }
+    outcome.next = { reason: "invalid_restore_target", path: "\u00e9".repeat(512) }
+    expect((yield* raw("POST", stage, { messageID: ids.user })).body).toMatchObject({ path: "\u00e9".repeat(512) })
 
     // Any other restore failure keeps the generic response and its log reference.
     outcome.next = "failure"
