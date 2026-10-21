@@ -76,6 +76,14 @@ const windowsNote = windows
   ? undefined
   : "Path identity is exact on POSIX, so this guard has no observable effect off Windows."
 
+function escapeEdit(): Edit {
+  return {
+    file: git,
+    find: "if (!relative || path.isAbsolute(relative) || relative === \"..\" || relative.startsWith(`..${path.sep}`))",
+    replace: "if (!relative)",
+  }
+}
+
 export const manifest: readonly Mutant[] = [
   {
     id: "unlink-recursive",
@@ -238,12 +246,37 @@ export const manifest: readonly Mutant[] = [
     id: "path-escape",
     description: "a selected path outside the worktree is admitted",
     suite: restoreTests("unsafe selected paths"),
-    expect: "killed",
+    expect: windows ? "survived" : "killed",
+    note: windows
+      ? "On Windows every escaping key keeps a `..` component, which the trailing dot/space rule also rejects, and other drives or roots are refused earlier; path-escape-and-trailing-dot removes both."
+      : undefined,
+    edits: [escapeEdit()],
+  },
+  {
+    id: "path-trailing-dot",
+    description: "a Windows component ending in a dot or space is admitted, so `a.txt.` aliases `a.txt`",
+    suite: restoreTests("unsafe selected paths"),
+    expect: windowsOnly,
+    note: windowsNote,
     edits: [
       {
         file: git,
-        find: "if (!relative || path.isAbsolute(relative) || relative === \"..\" || relative.startsWith(`..${path.sep}`))",
-        replace: "if (!relative)",
+        find: 'if (process.platform === "win32" && parts.some((part) => /[. ]$/.test(part))) return undefined',
+        replace: "if (false) return undefined",
+      },
+    ],
+  },
+  {
+    id: "path-escape-and-trailing-dot",
+    description: "both the containment check and the Windows trailing dot/space rule are removed",
+    suite: restoreTests("unsafe selected paths"),
+    expect: "killed",
+    edits: [
+      escapeEdit(),
+      {
+        file: git,
+        find: 'if (process.platform === "win32" && parts.some((part) => /[. ]$/.test(part))) return undefined',
+        replace: "if (false) return undefined",
       },
     ],
   },
