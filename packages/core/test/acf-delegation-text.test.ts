@@ -74,6 +74,10 @@ Set \`model_profile\` only for a target whose entry below includes \`model_profi
   test("refusals", () => {
     const r = DelegationText.refusal
     const all = ["one", "two"]
+    // The caller's alias is JSON-quoted, as v1 did.
+    expect(r.invalidAlias('a"b', "p", all)).toBe(
+      'Invalid model_profile "a\\"b" for target "p". Valid aliases: one (default), two.',
+    )
     expect([
       r.background,
       r.rawModel("p", all),
@@ -96,7 +100,7 @@ Set \`model_profile\` only for a target whose entry below includes \`model_profi
       "`background` is not accepted. Use `async: true` for asynchronous execution; omit it or use `async: false` for synchronous execution.",
       'Target "p" uses model profiles; the model parameter is not accepted for it. Use model_profile with one of: one, two.',
       'Target "p" has no model profiles; omit model_profile for it.',
-      'Invalid model_profile "x" for target "p". Valid aliases: one, two.',
+      'Invalid model_profile "x" for target "p". Valid aliases: one (default), two.',
       'Target "p" model profile "one" is unavailable. Ask an operator to verify its model and variant configuration, or select another listed alias.',
       'Subagent "ses_c" is still running, so its model profile cannot change now. Omit model_profile to add this prompt to its current turn, or name it again after the subagent finishes.',
       'Cannot resume subagent for target "p": the Session model no longer matches profile alias "one". Name model_profile to select a profile again, or start a new subagent.',

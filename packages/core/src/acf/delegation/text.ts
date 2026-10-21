@@ -79,8 +79,9 @@ export const refusal = {
   rawModel: (agent: string, aliases: ReadonlyArray<string>) =>
     `Target "${agent}" uses model profiles; the model parameter is not accepted for it. Use model_profile with one of: ${list(aliases)}.`,
   unprofiled: (agent: string) => `Target "${agent}" has no model profiles; omit model_profile for it.`,
+  // v1 task.ts profileAliases: the caller's text is JSON-quoted and the first (default) alias is marked.
   invalidAlias: (alias: string, agent: string, aliases: ReadonlyArray<string>) =>
-    `Invalid model_profile "${alias}" for target "${agent}". Valid aliases: ${list(aliases)}.`,
+    `Invalid model_profile ${JSON.stringify(alias)} for target "${agent}". Valid aliases: ${list(aliases.map((item, index) => (index === 0 ? `${item} (default)` : item)))}.`,
   unavailable: (agent: string, alias: string) =>
     `Target "${agent}" model profile "${alias}" is unavailable. Ask an operator to verify its model and variant configuration, or select another listed alias.`,
   running: (sessionID: string) =>
