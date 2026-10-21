@@ -2949,11 +2949,18 @@
             }
           },
           "409": {
-            "description": "SessionBusyError",
+            "description": "SessionBusyError | SnapshotRefusalError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SnapshotRefusalErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -3057,11 +3064,18 @@
             }
           },
           "409": {
-            "description": "SessionBusyError",
+            "description": "SessionBusyError | SnapshotRefusalError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SnapshotRefusalErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -20322,6 +20336,40 @@
       },
       "Snapshot.ID": {
         "type": "string"
+      },
+      "Snapshot.RefusalReason": {
+        "type": "string",
+        "enum": ["invalid_restore_target", "nested_repository_boundary", "gitlink_pointer"]
+      },
+      "SnapshotRefusalErrorEncoded": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["SnapshotRefusalError"]
+          },
+          "reason": {
+            "$ref": "#/components/schemas/Snapshot.RefusalReason"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "reason", "sessionID", "message"],
+        "additionalProperties": false
       },
       "TokenUsage.Info": {
         "type": "object",

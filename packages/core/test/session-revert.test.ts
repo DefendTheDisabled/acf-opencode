@@ -2,7 +2,7 @@ import { $ } from "bun"
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Effect } from "effect"
+import { Effect, Layer, Stream } from "effect"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -34,6 +34,35 @@ const it = testEffect(
       Bus.node.replace(Bus.configured({ persist: true })),
       Global.node.replace(tempGlobalLayer),
       SessionExecution.node.replace(SessionExecution.noopLayer),
+      offlineModels,
+    ],
+  ),
+)
+
+// Counts wakes, so a refused redo can be shown not to resume the session.
+const wakes = { count: 0 }
+const counted = testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([Database.node, Bus.node, SessionProjector.node, Session.node, LocationServiceMap.node]),
+    [
+      Bus.node.replace(Bus.configured({ persist: true })),
+      Global.node.replace(tempGlobalLayer),
+      SessionExecution.node.replace(
+        Layer.succeed(
+          SessionExecution.Service,
+          SessionExecution.Service.of({
+            active: Effect.succeed(new Set()),
+            isActive: () => Effect.succeed(false),
+            resume: () => Effect.void,
+            wake: () =>
+              Effect.sync(() => {
+                wakes.count++
+              }),
+            interrupt: () => Effect.succeed(false),
+            awaitIdle: () => Effect.void,
+          }),
+        ),
+      ),
       offlineModels,
     ],
   ),
@@ -117,5 +146,120 @@ describe("Session.revert files", () => {
       }),
     // Real Location/plugin startup and Git snapshots can exceed five seconds under CI load.
     { timeout: 15_000 },
+  )
+
+  counted.live(
+    "refuses an undo or redo that would cross a repository boundary or replace a directory, changing nothing",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* tmpdirScoped()
+        const directory = path.join(tmp.path, "project")
+        const peer = path.join(directory, "peer.txt")
+        const nested = path.join(directory, "sub")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(directory)
+          await Bun.write(peer, "before\n")
+          await $`git init -q`.cwd(directory).quiet()
+          await $`git -c core.fsmonitor=false add .`.cwd(directory).quiet()
+        })
+
+        const session = yield* Session.Service
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const created = yield* session.create({ location: { directory: AbsolutePath.make(directory) } })
+        const prompt = yield* session.prompt({ sessionID: created.id, text: "Clone a library", resume: false })
+        yield* SessionInbox.promote(database.db, bus, created.id, "steer")
+
+        yield* Effect.gen(function* () {
+          const plugins = yield* Plugin.Service
+          yield* plugins.awaitActivation
+          const seen: string[] = []
+          yield* bus.subscribe([SessionEvent.RevertEvent.Staged, SessionEvent.RevertEvent.Cleared]).pipe(
+            Stream.runForEach((event) => Effect.sync(() => seen.push(event.type))),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          const snapshot = yield* Snapshot.Service
+          const before = yield* snapshot.capture()
+          if (!before) throw new Error("Initial snapshot missing")
+          const assistantMessageID = SessionMessage.ID.create()
+          yield* bus.publish(SessionEvent.Step.Started, {
+            sessionID: created.id,
+            assistantMessageID,
+            agent: Agent.defaultID,
+            model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test-provider") },
+            snapshot: before,
+            started: 0,
+          })
+          // The turn edits a file and creates an independent repository with its own history.
+          yield* Effect.promise(async () => {
+            await Bun.write(peer, "turn\n")
+            await fs.mkdir(nested)
+            await Bun.write(path.join(nested, "inner.txt"), "inner\n")
+            await $`git init -q`.cwd(nested).quiet()
+            await $`git -c core.fsmonitor=false add .`.cwd(nested).quiet()
+            await $`git -c user.email=test@opencode.test -c user.name=Test commit -q --no-gpg-sign -m inner`
+              .cwd(nested)
+              .quiet()
+          })
+          const after = yield* snapshot.capture()
+          if (!after) throw new Error("Turn snapshot missing")
+          const changed = yield* snapshot.files({ from: before, to: after })
+          expect([...changed]).toEqual<string[]>(["peer.txt", "sub"])
+          yield* bus.publish(SessionEvent.Step.Ended, {
+            sessionID: created.id,
+            assistantMessageID,
+            finish: "stop",
+            cost: Money.USD.zero,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            snapshot: after,
+            files: changed,
+          })
+          const head = () => Effect.promise(() => $`git rev-parse HEAD`.cwd(nested).text())
+          const history = yield* head()
+
+          // Undo would delete the nested repository: refused before the peer is touched.
+          const undo = yield* session.revert.stage({ sessionID: created.id, messageID: prompt.id }).pipe(Effect.flip)
+          expect(undo._tag === "Snapshot.Error" ? undo.refusal : undo).toEqual({
+            reason: "nested_repository_boundary",
+            path: "sub/",
+          })
+          expect(yield* Effect.promise(() => Bun.file(peer).text())).toBe("turn\n")
+          expect(yield* Effect.promise(() => Bun.file(path.join(nested, "inner.txt")).text())).toBe("inner\n")
+          expect(yield* head()).toBe(history)
+          expect((yield* session.get(created.id)).revert).toBeUndefined()
+
+          // Once the user removes that repository, the same undo succeeds and publishes its event.
+          yield* Effect.promise(() => fs.rm(nested, { recursive: true, force: true }))
+          yield* session.revert.stage({ sessionID: created.id, messageID: prompt.id })
+          expect(yield* Effect.promise(() => Bun.file(peer).text())).toBe("before\n")
+          const staged = (yield* session.get(created.id)).revert
+          expect(staged?.messageID).toBe(prompt.id)
+
+          // Redo would replace a directory the user created at the peer's path: refused, the revert stays staged.
+          yield* Effect.promise(async () => {
+            await fs.rm(peer)
+            await Bun.write(path.join(peer, "sentinel.txt"), "kept\n")
+          })
+          wakes.count = 0
+          const redo = yield* session.revert.clear(created.id).pipe(Effect.flip)
+          expect(redo._tag === "Snapshot.Error" ? redo.refusal : redo).toEqual({
+            reason: "invalid_restore_target",
+            path: "peer.txt",
+          })
+          expect(yield* Effect.promise(() => Bun.file(path.join(peer, "sentinel.txt")).text())).toBe("kept\n")
+          expect((yield* session.get(created.id)).revert).toEqual(staged)
+          expect(wakes.count).toBe(0)
+
+          // With the directory gone, redo restores the turn's file and wakes the session.
+          yield* Effect.promise(() => fs.rm(peer, { recursive: true }))
+          yield* session.revert.clear(created.id)
+          expect(yield* Effect.promise(() => Bun.file(peer).text())).toBe("turn\n")
+          expect((yield* session.get(created.id)).revert).toBeUndefined()
+          expect(wakes.count).toBe(1)
+          yield* Effect.sleep("50 millis")
+          expect(seen).toEqual([SessionEvent.RevertEvent.Staged.type, SessionEvent.RevertEvent.Cleared.type])
+        }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
+      }),
+    { timeout: 30_000 },
   )
 })

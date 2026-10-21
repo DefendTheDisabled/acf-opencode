@@ -2780,6 +2780,16 @@ export type SessionBusyError = {
 export const isSessionBusyError = (value: unknown): value is SessionBusyError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionBusyError"
 
+export type SnapshotRefusalError = {
+  readonly _tag: "SnapshotRefusalError"
+  readonly reason: "invalid_restore_target" | "nested_repository_boundary" | "gitlink_pointer"
+  readonly path?: string | undefined
+  readonly sessionID: string
+  readonly message: string
+}
+export const isSnapshotRefusalError = (value: unknown): value is SnapshotRefusalError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SnapshotRefusalError"
+
 export type InstructionEntryValueTooLargeError = {
   readonly _tag: "InstructionEntryValueTooLargeError"
   readonly actualBytes: number
