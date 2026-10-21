@@ -137,7 +137,7 @@ describe("Git restore admission", () => {
 
     it.live(`refuses a selected file whose current path is a directory, on the ${route} route`, () =>
       Effect.gen(function* () {
-        const fx = yield* fixture({ [peer]: "p1\n", "a": "file\n" })
+        const fx = yield* fixture({ [peer]: "p1\n", a: "file\n" })
         const tree = yield* fx.capture()
         yield* Effect.promise(async () => {
           await write(fx.at(peer), "p2\n")
@@ -145,7 +145,14 @@ describe("Git restore admission", () => {
           await write(fx.at("a/sentinel.txt"), "unselected\n")
         })
         // `a` is a file in the tree, so the checkout branch would replace the directory holding the sentinel.
-        expect(yield* refusal(fx.restore([[peer, tree], ["a", tree]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              [peer, tree],
+              ["a", tree],
+            ]),
+          ),
+        ).toEqual({
           reason: "invalid_restore_target",
           path: "a",
         })
@@ -158,7 +165,7 @@ describe("Git restore admission", () => {
 
     it.live(`refuses a selected file whose current path is an embedded repository, on the ${route} route`, () =>
       Effect.gen(function* () {
-        const fx = yield* fixture({ [peer]: "p1\n", "a": "file\n" })
+        const fx = yield* fixture({ [peer]: "p1\n", a: "file\n" })
         const tree = yield* fx.capture()
         yield* Effect.promise(async () => {
           await write(fx.at(peer), "p2\n")
@@ -166,7 +173,14 @@ describe("Git restore admission", () => {
           await nestedRepository(fx.at("a"))
         })
         const head = yield* revision(fx.at("a"))
-        expect(yield* refusal(fx.restore([[peer, tree], ["a", tree]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              [peer, tree],
+              ["a", tree],
+            ]),
+          ),
+        ).toEqual({
           reason: "nested_repository_boundary",
           path: "a/",
         })
@@ -184,7 +198,14 @@ describe("Git restore admission", () => {
           await write(fx.at("d/sentinel.txt"), "unselected\n")
           await nestedRepository(fx.at("d/deeper"))
         })
-        expect(yield* refusal(fx.restore([[peer, tree], ["d", tree]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              [peer, tree],
+              ["d", tree],
+            ]),
+          ),
+        ).toEqual({
           reason: "invalid_restore_target",
           path: "d",
         })
@@ -218,7 +239,14 @@ describe("Git restore admission", () => {
         ["sub", "sub/"],
         ["un/f.txt", "un/"],
       ] as const)
-        expect(yield* refusal(fx.restore([["peer.txt", tree], [file, tree]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              ["peer.txt", tree],
+              [file, tree],
+            ]),
+          ),
+        ).toEqual({
           reason: "nested_repository_boundary",
           path: boundary,
         })
@@ -245,7 +273,14 @@ describe("Git restore admission", () => {
       })
       const gitfile = yield* Effect.promise(() => fs.readFile(fx.at("m/.git"), "utf8"))
       const head = yield* revision(fx.at("m"))
-      expect(yield* refusal(fx.restore([["peer.txt", tree], ["m/lib.txt", tree]]))).toEqual({
+      expect(
+        yield* refusal(
+          fx.restore([
+            ["peer.txt", tree],
+            ["m/lib.txt", tree],
+          ]),
+        ),
+      ).toEqual({
         reason: "nested_repository_boundary",
         path: "m/",
       })
@@ -269,7 +304,14 @@ describe("Git restore admission", () => {
         await write(fx.at("peer.txt"), "p2\n")
       })
       for (const file of ["sub", "sub/inner.txt"])
-        expect(yield* refusal(fx.restore([["peer.txt", linked], [file, linked]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              ["peer.txt", linked],
+              [file, linked],
+            ]),
+          ),
+        ).toEqual({
           reason: "gitlink_pointer",
           path: "sub/",
         })
@@ -328,7 +370,10 @@ describe("Git restore admission", () => {
         return Git.TreeID.make((await $`git --git-dir ${store} mktree < ${Buffer.from(listing)}`.text()).trim())
       })
       yield* Effect.promise(() => write(fx.at("peer.txt"), "p2\n"))
-      const restored = fx.restore([["peer.txt", base], ["a.txt", crafted]])
+      const restored = fx.restore([
+        ["peer.txt", base],
+        ["a.txt", crafted],
+      ])
       if (windows) {
         expect(yield* refusal(restored)).toEqual({ reason: "invalid_restore_target", path: "a.txt" })
         expect(yield* contents(fx.project, ["peer.txt"])).toEqual({ "peer.txt": "p2\n" })
@@ -374,7 +419,15 @@ describe("Git restore admission", () => {
           : []),
       ]
       for (const file of unsafe)
-        expect(yield* refusal(fx.restore([["peer.txt", tree], [file, tree]])), JSON.stringify(file)).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              ["peer.txt", tree],
+              [file, tree],
+            ]),
+          ),
+          JSON.stringify(file),
+        ).toEqual({
           reason: "invalid_restore_target",
         })
       expect(yield* contents(fx.project, ["peer.txt", "sub/a.txt"])).toEqual({ "peer.txt": "p2\n", "sub/a.txt": "a\n" })
@@ -388,7 +441,7 @@ describe("Git restore admission", () => {
 
   it.live("refuses a linked directory at the selected path or one of its ancestors", () =>
     Effect.gen(function* () {
-      const fx = yield* fixture({ "peer.txt": "p1\n", "lnk/x.txt": "x\n", "leaf": "file\n" })
+      const fx = yield* fixture({ "peer.txt": "p1\n", "lnk/x.txt": "x\n", leaf: "file\n" })
       const tree = yield* fx.capture()
       yield* Effect.promise(async () => {
         await write(fx.at("peer.txt"), "p2\n")
@@ -399,7 +452,14 @@ describe("Git restore admission", () => {
         await directoryLink(fx.at("real"), fx.at("leaf"))
       })
       for (const file of ["lnk/x.txt", "leaf"])
-        expect(yield* refusal(fx.restore([["peer.txt", tree], [file, tree]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              ["peer.txt", tree],
+              [file, tree],
+            ]),
+          ),
+        ).toEqual({
           reason: "invalid_restore_target",
           path: file,
         })
@@ -411,7 +471,7 @@ describe("Git restore admission", () => {
     }),
   )
 
-  it.live("refuses a selected path inside another selected path, before restoring anything", () =>
+  it.live("refuses restoring a file together with a selected path beneath it, before restoring anything", () =>
     Effect.gen(function* () {
       const fx = yield* fixture({ "peer.txt": "p1\n", alias: "file\n" })
       const withFile = yield* fx.capture()
@@ -422,8 +482,16 @@ describe("Git restore admission", () => {
       const without = yield* fx.capture()
       yield* Effect.promise(() => write(fx.at("peer.txt"), "p2\n"))
       for (const selection of [
-        [["peer.txt", withFile], ["alias", withFile], ["alias/inner.txt", without]],
-        [["peer.txt", withFile], ["alias/inner.txt", without], ["alias", withFile]],
+        [
+          ["peer.txt", withFile],
+          ["alias", withFile],
+          ["alias/inner.txt", without],
+        ],
+        [
+          ["peer.txt", withFile],
+          ["alias/inner.txt", without],
+          ["alias", withFile],
+        ],
       ] as const)
         expect(yield* refusal(fx.restore(selection))).toEqual({ reason: "invalid_restore_target", path: "alias" })
       expect(yield* contents(fx.project, ["peer.txt", "nested/inner.txt"])).toEqual({
@@ -434,7 +502,70 @@ describe("Git restore admission", () => {
     }),
   )
 
-  // The plan-created form of that conflict: restoring a recorded link would otherwise let a later removal of a path
+  // Real session history can select a path and a path beneath it that are both absent now, e.g. a file `a` created
+  // then deleted, then `a/b` created then deleted with its directory. Nothing there needs to become a directory.
+  it.live("restores overlapping selections whose outer path is absent from its tree", () =>
+    Effect.gen(function* () {
+      const fx = yield* fixture({ "peer.txt": "p1\n" })
+      const empty = yield* fx.capture()
+      yield* Effect.promise(() => write(fx.at("a/b"), "b1\n"))
+      const nested = yield* fx.capture()
+      yield* Effect.promise(async () => {
+        await fs.rm(fx.at("a"), { recursive: true })
+        await write(fx.at("peer.txt"), "p2\n")
+      })
+      yield* fx.restore([
+        ["peer.txt", empty],
+        ["a", empty],
+        ["a/b", empty],
+      ])
+      expect(yield* contents(fx.project, ["peer.txt"])).toEqual({ "peer.txt": "p1\n" })
+      expect(yield* Effect.promise(() => exists(fx.at("a")))).toBe(false)
+      // Redo of the same shape: `a` stays absent as a file while `a/b` comes back beneath it.
+      yield* fx.restore([
+        ["a", empty],
+        ["a/b", nested],
+      ])
+      expect(yield* contents(fx.project, ["a/b"])).toEqual({ "a/b": "b1\n" })
+    }),
+  )
+
+  // On a case-insensitive or Unicode-normalizing filesystem (macOS can be both) a key the tree spells differently
+  // can name the file the tree records; removing it would lose that file. On NTFS the two Unicode forms are
+  // distinct files, so here the refusal is conservative, but it exercises the same decision. On macOS the two forms
+  // name one file, so the setup itself cannot run there.
+  ;(process.platform === "darwin" ? it.live.skip : it.live)(
+    "refuses to remove an existing file the tree records under another spelling",
+    () =>
+      Effect.gen(function* () {
+        const composed = "caf\u00e9.txt"
+        const decomposed = "cafe\u0301.txt"
+        const fx = yield* fixture({ "peer.txt": "p1\n", [composed]: "tree\n" })
+        const tree = yield* fx.capture()
+        yield* Effect.promise(() => write(fx.at("peer.txt"), "p2\n"))
+        // Missing now: removing it does nothing, so it is admitted.
+        yield* fx.restore([[decomposed, tree]])
+        yield* Effect.promise(() => write(fx.at(decomposed), "now\n"))
+        expect(
+          yield* refusal(
+            fx.restore([
+              ["peer.txt", tree],
+              [decomposed, tree],
+            ]),
+          ),
+        ).toEqual({
+          reason: "invalid_restore_target",
+          path: decomposed,
+        })
+        expect(yield* contents(fx.project, ["peer.txt", composed, decomposed])).toEqual({
+          "peer.txt": "p2\n",
+          [composed]: "tree\n",
+          [decomposed]: "now\n",
+        })
+      }),
+  )
+
+  // The plan-created form of the file-over-path conflict: restoring a recorded link would otherwise let a later removal of a path
   // beneath it reach into the repository the link points at.
   ;(fileLinks ? it.live : it.live.skip)(
     "refuses restoring a snapshot link together with a path beneath it (needs symlink privilege)",
@@ -479,7 +610,14 @@ describe("Git restore admission", () => {
         const alias = shortName(fx.at("nested-repository-long"))
         expect(alias).toBeDefined()
         const file = `${alias}/inner.txt`
-        expect(yield* refusal(fx.restore([["peer.txt", tree], [file, tree]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              ["peer.txt", tree],
+              [file, tree],
+            ]),
+          ),
+        ).toEqual({
           reason: "invalid_restore_target",
           path: file,
         })
@@ -505,7 +643,6 @@ describe("Git restore admission", () => {
       expect(yield* contents(fx.project, ["note.txt"])).toEqual({ "note.txt": windows ? "one\n" : "zero\n" })
     }),
   )
-
   ;(fileLinks ? it.live : it.live.skip)(
     "refuses a current file link but checks out a link recorded in the snapshot (needs symlink privilege)",
     () =>
@@ -581,7 +718,14 @@ describe("Git restore tree inspection", () => {
             await write(fx.at("other.txt"), "o2\n")
           })
           listing.rewrite = true
-          expect(yield* refusal(fx.restore([[peer, tree], ["other.txt", tree]]))).toEqual({
+          expect(
+            yield* refusal(
+              fx.restore([
+                [peer, tree],
+                ["other.txt", tree],
+              ]),
+            ),
+          ).toEqual({
             reason: "invalid_restore_target",
             path: peer,
           })
@@ -594,7 +738,14 @@ describe("Git restore tree inspection", () => {
         const fx = yield* fixture({ [peer]: "p1\n" })
         const tree = yield* fx.capture()
         yield* Effect.promise(() => write(fx.at(peer), "p2\n"))
-        expect(yield* refusal(fx.restore([[peer, tree], ["x.txt", Git.TreeID.make("0".repeat(40))]]))).toEqual({
+        expect(
+          yield* refusal(
+            fx.restore([
+              [peer, tree],
+              ["x.txt", Git.TreeID.make("0".repeat(40))],
+            ]),
+          ),
+        ).toEqual({
           reason: "invalid_restore_target",
           path: "x.txt",
         })
@@ -608,48 +759,58 @@ describe("Git restore execution", () => {
   for (const route of ["batched", "ordered"] as const) {
     const peer = route === "batched" ? "peer.txt" : "p\u00e9er.txt"
 
-    it.live(`removes only the admitted leaf when it turns into a directory after admission, on the ${route} route`, () =>
-      Effect.gen(function* () {
-        const swap = { armed: false, done: false }
-        const fx = yield* fixture(
-          { [peer]: "p1\n" },
-          {
-            process: (real) =>
-              AppProcess.Service.of({
-                ...real,
-                // After the real tree listing, the last step of admission, a concurrent writer replaces the
-                // absent-in-tree file with a directory, then the listing's own result is returned unchanged.
-                run: (command, options) =>
-                  real.run(command, options).pipe(
-                    Effect.tap(() =>
-                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("ls-tree")
-                        ? Effect.promise(async () => {
-                            swap.done = true
-                            await fs.rm(fx.at("late.txt"))
-                            await write(fx.at("late.txt/sentinel.txt"), "kept\n")
-                          })
-                        : Effect.void,
+    it.live(
+      `removes only the admitted leaf when it turns into a directory after admission, on the ${route} route`,
+      () =>
+        Effect.gen(function* () {
+          const swap = { armed: false, done: false }
+          const fx = yield* fixture(
+            { [peer]: "p1\n" },
+            {
+              process: (real) =>
+                AppProcess.Service.of({
+                  ...real,
+                  // After the real tree listing, the last step of admission, a concurrent writer replaces the
+                  // absent-in-tree file with a directory, then the listing's own result is returned unchanged.
+                  run: (command, options) =>
+                    real.run(command, options).pipe(
+                      Effect.tap(() =>
+                        swap.armed &&
+                        !swap.done &&
+                        ChildProcess.isStandardCommand(command) &&
+                        command.args.includes("ls-tree")
+                          ? Effect.promise(async () => {
+                              swap.done = true
+                              await fs.rm(fx.at("late.txt"))
+                              await write(fx.at("late.txt/sentinel.txt"), "kept\n")
+                            })
+                          : Effect.void,
+                      ),
                     ),
-                  ),
-              }),
-          },
-        )
-        const tree = yield* fx.capture()
-        yield* Effect.promise(async () => {
-          await write(fx.at(peer), "p2\n")
-          await write(fx.at("late.txt"), "absent from the tree\n")
-        })
-        swap.armed = true
-        const error = yield* fx.restore([[peer, tree], ["late.txt", tree]]).pipe(Effect.flip)
-        expect(swap.done).toBe(true)
-        // An execution failure after admission is not a no-change refusal, and the other file is still restored.
-        expect(error.refusal).toBeUndefined()
-        expect(yield* contents(fx.project, [peer, "late.txt/sentinel.txt"])).toEqual({
-          [peer]: "p1\n",
-          "late.txt/sentinel.txt": "kept\n",
-        })
-        expect(yield* temporaryIndexes(fx.repository.gitDirectory)).toEqual([])
-      }),
+                }),
+            },
+          )
+          const tree = yield* fx.capture()
+          yield* Effect.promise(async () => {
+            await write(fx.at(peer), "p2\n")
+            await write(fx.at("late.txt"), "absent from the tree\n")
+          })
+          swap.armed = true
+          const error = yield* fx
+            .restore([
+              [peer, tree],
+              ["late.txt", tree],
+            ])
+            .pipe(Effect.flip)
+          expect(swap.done).toBe(true)
+          // An execution failure after admission is not a no-change refusal, and the other file is still restored.
+          expect(error.refusal).toBeUndefined()
+          expect(yield* contents(fx.project, [peer, "late.txt/sentinel.txt"])).toEqual({
+            [peer]: "p1\n",
+            "late.txt/sentinel.txt": "kept\n",
+          })
+          expect(yield* temporaryIndexes(fx.repository.gitDirectory)).toEqual([])
+        }),
     )
 
     it.live(`removes a link that replaces the leaf after admission, never its target, on the ${route} route`, () =>
@@ -664,7 +825,10 @@ describe("Git restore execution", () => {
                 run: (command, options) =>
                   real.run(command, options).pipe(
                     Effect.tap(() =>
-                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("ls-tree")
+                      swap.armed &&
+                      !swap.done &&
+                      ChildProcess.isStandardCommand(command) &&
+                      command.args.includes("ls-tree")
                         ? Effect.promise(async () => {
                             swap.done = true
                             await fs.rm(fx.at("late"))
@@ -682,7 +846,10 @@ describe("Git restore execution", () => {
           await write(fx.at("late"), "absent from the tree\n")
         })
         swap.armed = true
-        yield* fx.restore([[peer, tree], ["late", tree]])
+        yield* fx.restore([
+          [peer, tree],
+          ["late", tree],
+        ])
         expect(swap.done).toBe(true)
         expect(yield* Effect.promise(() => exists(fx.at("late")))).toBe(false)
         expect(yield* contents(fx.project, [peer, "real/sentinel.txt"])).toEqual({
@@ -694,40 +861,48 @@ describe("Git restore execution", () => {
 
     // Stands in for a checkout that itself creates a link (a snapshot symlink, or its Windows short name) above a
     // path the same restore removes: whatever a checkout leaves behind, no removal runs after it.
-    it.live(`runs every removal before any checkout, so a link left by a checkout cannot redirect one, on the ${route} route`, () =>
-      Effect.gen(function* () {
-        const swap = { armed: false, done: false }
-        const fx = yield* fixture(
-          { [peer]: "p1\n", "real/x.txt": "kept\n" },
-          {
-            process: (real) =>
-              AppProcess.Service.of({
-                ...real,
-                run: (command, options) =>
-                  real.run(command, options).pipe(
-                    Effect.tap(() =>
-                      swap.armed && !swap.done && ChildProcess.isStandardCommand(command) && command.args.includes("checkout")
-                        ? Effect.promise(async () => {
-                            swap.done = true
-                            await fs.rm(fx.at("d"), { recursive: true, force: true })
-                            await directoryLink(fx.at("real"), fx.at("d"))
-                          })
-                        : Effect.void,
+    it.live(
+      `runs every removal before any checkout, so a link left by a checkout cannot redirect one, on the ${route} route`,
+      () =>
+        Effect.gen(function* () {
+          const swap = { armed: false, done: false }
+          const fx = yield* fixture(
+            { [peer]: "p1\n", "real/x.txt": "kept\n" },
+            {
+              process: (real) =>
+                AppProcess.Service.of({
+                  ...real,
+                  run: (command, options) =>
+                    real.run(command, options).pipe(
+                      Effect.tap(() =>
+                        swap.armed &&
+                        !swap.done &&
+                        ChildProcess.isStandardCommand(command) &&
+                        command.args.includes("checkout")
+                          ? Effect.promise(async () => {
+                              swap.done = true
+                              await fs.rm(fx.at("d"), { recursive: true, force: true })
+                              await directoryLink(fx.at("real"), fx.at("d"))
+                            })
+                          : Effect.void,
+                      ),
                     ),
-                  ),
-              }),
-          },
-        )
-        const tree = yield* fx.capture()
-        yield* Effect.promise(async () => {
-          await write(fx.at(peer), "p2\n")
-          await write(fx.at("d/x.txt"), "absent from the tree\n")
-        })
-        swap.armed = true
-        yield* fx.restore([[peer, tree], ["d/x.txt", tree]])
-        expect(swap.done).toBe(true)
-        expect(yield* contents(fx.project, [peer, "real/x.txt"])).toEqual({ [peer]: "p1\n", "real/x.txt": "kept\n" })
-      }),
+                }),
+            },
+          )
+          const tree = yield* fx.capture()
+          yield* Effect.promise(async () => {
+            await write(fx.at(peer), "p2\n")
+            await write(fx.at("d/x.txt"), "absent from the tree\n")
+          })
+          swap.armed = true
+          yield* fx.restore([
+            [peer, tree],
+            ["d/x.txt", tree],
+          ])
+          expect(swap.done).toBe(true)
+          expect(yield* contents(fx.project, [peer, "real/x.txt"])).toEqual({ [peer]: "p1\n", "real/x.txt": "kept\n" })
+        }),
     )
   }
 
@@ -748,7 +923,12 @@ describe("Git restore execution", () => {
         await write(fx.at("c.txt"), "changed\n")
         await write(fx.at("added.txt"), "added\n")
       })
-      const error = yield* fx.restore([["added.txt", tree], ["c.txt", tree]]).pipe(Effect.flip)
+      const error = yield* fx
+        .restore([
+          ["added.txt", tree],
+          ["c.txt", tree],
+        ])
+        .pipe(Effect.flip)
       expect(error.refusal).toBeUndefined()
       expect(error.message).toBe("Failed to remove added.txt")
       expect(yield* contents(fx.project, ["c.txt", "added.txt"])).toEqual({ "c.txt": "old\n", "added.txt": "added\n" })

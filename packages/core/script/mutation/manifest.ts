@@ -79,7 +79,7 @@ const windowsNote = windows
 function escapeEdit(): Edit {
   return {
     file: git,
-    find: "if (!relative || path.isAbsolute(relative) || relative === \"..\" || relative.startsWith(`..${path.sep}`))",
+    find: 'if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`))',
     replace: "if (!relative)",
   }
 }
@@ -138,7 +138,7 @@ export const manifest: readonly Mutant[] = [
       {
         file: git,
         find: 'if (found.mode === "160000") return yield* refused(',
-        replace: 'if (false) return yield* refused(',
+        replace: "if (false) return yield* refused(",
       },
     ],
   },
@@ -346,15 +346,35 @@ export const manifest: readonly Mutant[] = [
     ],
   },
   {
-    id: "ancestor-selection",
-    description: "a selected path inside another selected path is admitted, so one name is both file and directory",
-    suite: restoreTests("inside another selected path"),
+    id: "file-over-path",
+    description: "a file restored at one selected path is admitted with another selected path beneath it",
+    suite: restoreTests("together with a selected path beneath it"),
     expect: "killed",
     edits: [
       {
         file: git,
-        find: 'if (ancestor) return yield* refused(repository, "invalid_restore_target", ancestor.file)',
-        replace: 'if (false) return yield* refused(repository, "invalid_restore_target", ancestor.file)',
+        find: 'if (outer) return yield* refused(repository, "invalid_restore_target", outer.file)',
+        replace: 'if (false) return yield* refused(repository, "invalid_restore_target", outer.file)',
+      },
+    ],
+  },
+  {
+    id: "any-overlap",
+    description: "every selected path beneath another is refused, even when the outer path is absent and harmless",
+    suite: restoreTests("outer path is absent"),
+    expect: "killed",
+    edits: [{ file: git, find: ".find((entry) => entry?.checkout !== undefined)", replace: ".find(Boolean)" }],
+  },
+  {
+    id: "tree-twin",
+    description: "an existing file the tree records under another spelling is removed instead of refused",
+    suite: restoreTests("under another spelling"),
+    expect: "killed",
+    edits: [
+      {
+        file: git,
+        find: "if (twin(target.tree, prefix) && !(yield* absent(path.join(repository.worktree, target.file))))",
+        replace: "if (false)",
       },
     ],
   },
@@ -372,9 +392,10 @@ export const manifest: readonly Mutant[] = [
       {
         file: git,
         find: "            const failed = removals.find(Exit.isFailure)",
-        replace: ["            const removals = yield* removeAll", "            const failed = removals.find(Exit.isFailure)"].join(
-          "\n",
-        ),
+        replace: [
+          "            const removals = yield* removeAll",
+          "            const failed = removals.find(Exit.isFailure)",
+        ].join("\n"),
       },
     ],
   },
@@ -447,6 +468,8 @@ export const manifest: readonly Mutant[] = [
     description: "a refused stage or clear falls back to the generic 500",
     suite: { package: "server", files: ["test/session-revert-refusal.test.ts"] },
     expect: "killed",
-    edits: [{ file: sessionError, find: "if (!refusal) return fallback(error)", replace: "if (true) return fallback(error)" }],
+    edits: [
+      { file: sessionError, find: "if (!refusal) return fallback(error)", replace: "if (true) return fallback(error)" },
+    ],
   },
 ]

@@ -924,12 +924,7 @@ const layer = Layer.effect(
       }
     })
 
-    const refused = (
-      repository: Repository,
-      reason: SnapshotSchema.RefusalReason,
-      file?: string,
-      cause?: unknown,
-    ) =>
+    const refused = (repository: Repository, reason: SnapshotSchema.RefusalReason, file?: string, cause?: unknown) =>
       new OperationError({
         operation: "restore",
         directory: repository.worktree,
@@ -943,8 +938,7 @@ const layer = Layer.effect(
 
     /**
      * Normalize every selected path to one strict descendant of the worktree. The first entry for each path
-     * identity wins, with its source tree; one unsafe path refuses the whole request. So does a selected path
-     * inside another selected path: the request would make one name both a file or link and a directory.
+     * identity wins, with its source tree; one unsafe path refuses the whole request.
      */
     const admit = Effect.fnUntraced(function* (repository: Repository, files: ReadonlyMap<RelativePath, TreeID>) {
       const targets = new Map<string, RestoreTarget>()
@@ -953,14 +947,6 @@ const layer = Layer.effect(
         if (key === undefined) return yield* refused(repository, "invalid_restore_target")
         const identity = restoreIdentity(key)
         if (!targets.has(identity)) targets.set(identity, { file: RelativePath.make(key), tree })
-      }
-      for (const target of targets.values()) {
-        const parts = target.file.split("/")
-        const ancestor = parts
-          .slice(1)
-          .map((_, index) => targets.get(restoreIdentity(parts.slice(0, index + 1).join("/"))))
-          .find((entry) => entry !== undefined)
-        if (ancestor) return yield* refused(repository, "invalid_restore_target", ancestor.file)
       }
       return [...targets.values()]
     })
@@ -1056,22 +1042,51 @@ const layer = Layer.effect(
       const listings = new Map<TreeID, ReadonlyMap<string, readonly TreeEntry[]>>()
       for (const target of targets)
         if (!listings.has(target.tree)) listings.set(target.tree, yield* listTree(repository, target.tree, target.file))
+      // Each tree's names folded for case and Unicode form, built only when a removal of an existing path needs it.
+      const folded = new Map<TreeID, ReadonlySet<string>>()
+      const twin = (tree: TreeID, prefix: string) => {
+        const names =
+          folded.get(tree) ??
+          new Set([...listings.get(tree)!.values()].flat().map((entry) => looseRestoreIdentity(entry.path)))
+        folded.set(tree, names)
+        return names.has(looseRestoreIdentity(prefix))
+      }
       const steps: RestoreStep[] = []
       for (const target of targets) {
         const entries = listings.get(target.tree)!
         const names = target.file.split("/")
         let found: TreeEntry | undefined
         for (const index of names.keys()) {
-          const matches = entries.get(restoreIdentity(names.slice(0, index + 1).join("/"))) ?? []
+          const prefix = names.slice(0, index + 1).join("/")
+          const matches = entries.get(restoreIdentity(prefix)) ?? []
           if (matches.length > 1) return yield* refused(repository, "invalid_restore_target", target.file)
           found = matches[0]
-          if (!found) break
+          if (!found) {
+            // The tree lacks this spelling, so the path would be removed. When it exists now and the tree spells
+            // it another way that a case-insensitive or normalizing filesystem treats as the same name, the
+            // removal could delete the very file the tree records: refuse rather than guess the host's rules.
+            if (twin(target.tree, prefix) && !(yield* absent(path.join(repository.worktree, target.file))))
+              return yield* refused(repository, "invalid_restore_target", target.file)
+            break
+          }
           if (found.mode === "160000") return yield* refused(repository, "gitlink_pointer", `${found.path}/`)
           const last = index === names.length - 1
           if (last ? found.mode === "040000" : found.mode !== "040000")
             return yield* refused(repository, "invalid_restore_target", target.file)
         }
         steps.push({ ...target, checkout: found?.path })
+      }
+      // A file or link restored at one selected path cannot also hold another selected path beneath it. An outer
+      // path absent from its tree is harmless: inspection already refused a file or directory there, so it is
+      // missing now and its removal does nothing, whatever is restored or removed beneath it.
+      const byIdentity = new Map(steps.map((step) => [restoreIdentity(step.file), step] as const))
+      for (const step of steps) {
+        const parts = step.file.split("/")
+        const outer = parts
+          .slice(1)
+          .map((_, index) => byIdentity.get(restoreIdentity(parts.slice(0, index + 1).join("/"))))
+          .find((entry) => entry?.checkout !== undefined)
+        if (outer) return yield* refused(repository, "invalid_restore_target", outer.file)
       }
       return steps
     })
@@ -1500,6 +1515,11 @@ const treeEntryKinds = new Set(["100644 blob", "100755 blob", "120000 blob", "04
 /** Restore paths match the way the host's filesystems do: case-insensitively on Windows, exactly elsewhere. */
 function restoreIdentity(file: string) {
   return process.platform === "win32" ? file.toLowerCase() : file
+}
+
+/** The widest identity any common filesystem applies: case-insensitive and Unicode-normalizing (as macOS can be). */
+function looseRestoreIdentity(file: string) {
+  return file.normalize("NFC").toLowerCase()
 }
 
 /** Windows device names, with or without an extension; they never name a file in the worktree. */
