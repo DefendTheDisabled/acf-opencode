@@ -1042,7 +1042,7 @@ const layer = Layer.effect(
       const listings = new Map<TreeID, ReadonlyMap<string, readonly TreeEntry[]>>()
       for (const target of targets)
         if (!listings.has(target.tree)) listings.set(target.tree, yield* listTree(repository, target.tree, target.file))
-      // Each tree's names folded for case and Unicode form, built only when a removal of an existing path needs it.
+      // Each tree's names under the wide fold, built once per tree and only when that tree plans a removal.
       const folded = new Map<TreeID, ReadonlySet<string>>()
       const twin = (tree: TreeID, prefix: string) => {
         const names =
