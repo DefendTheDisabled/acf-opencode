@@ -14449,6 +14449,27 @@
             },
             "additionalProperties": false
           },
+          "retry": {
+            "type": "object",
+            "properties": {
+              "persistent": {
+                "type": "boolean"
+              },
+              "give_up_after": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  {
+                    "type": "boolean",
+                    "enum": [false]
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
           "skills": {
             "type": "array",
             "items": {
@@ -19555,6 +19576,9 @@
           },
           "summary": {
             "type": "string"
+          },
+          "retry": {
+            "$ref": "#/components/schemas/Session.Message.Assistant.Retry"
           }
         },
         "required": ["type", "id", "time", "status", "reason", "summary"],

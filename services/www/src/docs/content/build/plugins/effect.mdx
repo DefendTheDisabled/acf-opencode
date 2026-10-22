@@ -1,4 +1,5 @@
 ---
+# Edited by: Partner-GPT 2026-10-21T17:52-05:00 — CP-ocp-054 owned-refusal guard and valid Effect example
 title: "Effect"
 ---
 
@@ -1374,10 +1375,36 @@ effect: (ctx) =>
 ```
 
 The initial `decision` is OpenCode's policy, so hooks may make a normally terminal provider failure retryable or veto a
-proposed retry. Multiple hooks run in registration order and later hooks see the current decision. The built-in maximum
-attempt count remains a hard limit. `attempt` is the physical attempt being proposed; the initial request is attempt `1`,
+proposed retry. Multiple hooks run in registration order and later hooks see the current decision. In standard mode the built-in maximum
+attempt count remains a hard limit. With [persistent retry](/retry), incomplete-response limits and the outage-time budget stop
+before the hook; vouched usage-limit waits have no policy cutoff. `attempt` is the physical attempt being proposed; the initial request is attempt `1`,
 so the first retry is attempt `2`. Invalid delays (`NaN`, infinity, or negative values) fall back to the computed delay.
 Context-overflow recovery remains separate because it compacts the conversation instead of retrying the same request.
+
+Vouch in `http.response`, before Core's policy runs. Include a retryable refusal, its remaining wait,
+and the mark; see [the shared contract](/retry#provider-plugins) for both modes and stream failures.
+
+```ts
+effect: (ctx) =>
+  Effect.gen(function* () {
+    yield* ctx.session.hook("http.response", (event) =>
+      Effect.sync(() => {
+        const limit = classifyOwnedUsageLimit(event.response)
+        if (!limit) return
+        const headers = new Headers(event.response.headers)
+        headers.set("x-opencode-retry", "limit")
+        headers.set("retry-after-ms", String(Math.max(0, Math.ceil(limit.retryAt - Date.now()))))
+        headers.set("x-should-retry", "true")
+        headers.delete("retry-after")
+        event.response = new Response(event.response.body, { status: event.response.status, headers })
+      }),
+    )
+  }),
+```
+
+`classifyOwnedUsageLimit` is your plugin's provider-specific classifier, not an OpenCode API.
+It returns an absolute `retryAt` only for an owned usage-limit refusal, never for successes,
+ordinary rate limits or outages. A `503` or `retry-after` alone must not match.
 
 #### Reference
 

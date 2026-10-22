@@ -1,4 +1,5 @@
 ---
+# Edited by: Partner-GPT 2026-10-21T17:27-05:00 — CP-ocp-054 retry reference
 title: "Config"
 ---
 
@@ -390,6 +391,23 @@ selected model's usable input budget. Provider checkpoints keep recent user mess
 Top-level `compaction.auto: false` disables new automatic compaction without
 discarding installed checkpoints. See the [compaction guide](/compaction) for
 budgeting and overflow recovery.
+
+### Retry
+
+Keep primary steps and compaction requests retrying through longer provider outages.
+Persistent retry is disabled by default; buffered generation and titles do not use it.
+
+```jsonc
+{
+  "retry": {
+    "persistent": true,
+    "give_up_after": 10800000, // milliseconds of outage time; false means no outage cutoff
+  },
+}
+```
+
+Only a provider plugin's vouched usage-limit waits are excluded from the outage clock.
+See the [retry guide](/retry) for the lanes, plugin contract, stopping rules and costs.
 
 ### Warming
 

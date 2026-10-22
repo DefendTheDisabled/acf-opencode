@@ -1,0 +1,110 @@
+---
+# Author: Partner-GPT 2026-10-21T17:27-05:00
+# Edited by: Partner-GPT 2026-10-21T17:52-05:00 — Growing zero-wait safeguard
+title: "Retry"
+---
+
+Persistent retry keeps unattended primary steps and compaction requests alive through
+longer provider failures. It is disabled by default.
+
+```jsonc title="opencode.jsonc"
+{
+  "retry": { "persistent": true, "give_up_after": 10800000 },
+}
+```
+
+## Options
+
+Settings follow the project's effective configuration and are read once when a step
+or compaction delivery begins. A change affects the next operation, not a wait already scheduled.
+
+```jsonc
+{ "retry": { "persistent": true, "give_up_after": false } }
+```
+
+| Field           | Default    | Meaning                                                                                                                                                        |
+| --------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `persistent`    | `false`    | Use the persistent retry lanes for primary and compaction requests.                                                                                            |
+| `give_up_after` | `10800000` | Positive integer milliseconds of outage time, excluding vouched limit waits. `false` disables the outage cutoff. It has no effect unless `persistent` is true. |
+
+## Retry lanes
+
+A failure after output started, an incomplete stream, or a native-compaction read
+failure has priority over a vouched limit. Normally fatal errors remain fatal unless a retry hook changes the decision.
+
+```text
+no output + retryable marked usage limit -> exact plugin wait
+no output + ordinary retryable failure  -> outage pacing
+output started + retryable failure      -> bounded incomplete retry
+```
+
+| Lane                | Delay                                                                                                   | Stopping rule                                                                                                                                                                                           |
+| ------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Incomplete response | Standard jittered 2–10 seconds, raised to a stated wait up to 15 minutes                                | Ten retries, or three retries after incomplete timeouts.                                                                                                                                                |
+| Vouched usage limit | Exact stated wait, capped at seven days per wait; no jitter or minimum                                  | No retry-policy cutoff. The provider is asked again after each wait. Consecutive zero waits after the first use growing outage pacing (about 2 seconds to 60 seconds), still outside the outage budget. |
+| Outage              | Jittered exponential 2, 4, 8, 16, 32, then at most 60 seconds; raised to a stated wait up to 15 minutes | First failure after `give_up_after` of outage time.                                                                                                                                                     |
+
+Vouched waits scheduled after the outage clock starts pause it; neither a hold nor
+an incomplete response resets that clock. A successful step or compaction ends its policy instance.
+
+## Provider plugins
+
+Account switching and quota decisions stay in the provider plugin. Its HTTP response
+hook runs first; Core then classifies the returned failure, before calling the retry hook.
+Vouch only for a retryable usage limit the plugin owns, never a guessed transport outage.
+
+```ts
+const headers = new Headers(response.headers)
+headers.set("x-opencode-retry", "limit")
+headers.set("retry-after-ms", String(millisecondsUntilEffectiveDeadline))
+headers.set("x-should-retry", "true")
+headers.delete("retry-after") // or align it with the same deadline
+const refused = new Response(response.body, {
+  status: response.status,
+  statusText: response.statusText,
+  headers,
+})
+```
+
+Use the time remaining **when handing back the response**, not the original interval.
+The wait is the typed `retryAfterMs`, or the shared HTTP parser: `retry-after-ms` first,
+then `retry-after` seconds or an HTTP date. The same headers work for an opening error inside an HTTP-200 stream.
+
+A mark without a usable wait is an outage. A wait without the mark is also an outage.
+In standard mode the mark changes no policy: its ten-retry, timeout and 15-minute delay limits still apply.
+
+## Hooks and stopping
+
+A retry hook may stop a proposed retry or replace its delay. Its finite, non-negative
+delay is rounded up and used without the policy's caps. Expired outage or incomplete
+budgets stop **before** the hook; a hook cannot revive them.
+
+```text
+outage budget: 3 hours
+failure at 2h 59m -> wait 15m -> request -> next failure stops
+```
+
+The budget is failure-checked, not a wall-clock deadline: a scheduled wait and the
+following request may exceed it. Interruption ends the wait without another resend.
+The TUI shows long waits in minutes, hours or days with a local next-attempt time;
+running compactions retain retry status across client reloads.
+
+## Scope and costs
+
+Persistent mode does not change buffered session/stateless generation, titles,
+provider-specific fatal limits, or a plugin's own stop decision. Web and desktop
+clients receive the retry state, but this change adds long-wait rendering only to the full TUI.
+
+```text
+server restart during wait -> claimed work may resume immediately
+                           -> new policy, fresh counters and outage clock
+```
+
+Server recovery preserves execution claims, not the in-memory wait. Its separate
+ten-resume budget still applies; exactly-once requests are not guaranteed. Stale
+running compactions are failed before the resumed drain proceeds.
+
+Waiting retains the session and its caller, repeats provider requests, and may require
+provider cache rewrites after expiry. A spoofed or mistaken usage-limit mark can keep
+work waiting indefinitely; the wait remains visible and interruptible. Enable this
+only with provider plugins whose timing and mark contract you have verified.

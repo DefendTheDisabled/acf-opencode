@@ -45,6 +45,7 @@ import type {
 } from "@opencode/client"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
+import { retryCountdown } from "./retry"
 import { FilePath } from "../../ui/file-path"
 import {
   canonicalToolName,
@@ -2220,6 +2221,7 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
         </box>
         <box border={["top"]} borderColor={color()} flexGrow={1} />
       </box>
+      <AssistantRetry retry={props.message.status === "running" ? props.message.retry : undefined} compaction />
       <Show when={content()}>
         <box paddingTop={1} paddingLeft={3}>
           <markdown
@@ -2545,16 +2547,20 @@ function FreeLimitNotice(props: { message: Pick<SessionMessageAssistant, "error"
   )
 }
 
-function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
+function AssistantRetry(props: { retry: SessionMessageAssistant["retry"]; compaction?: boolean }) {
   const theme = useTheme()
-  const [seconds, setSeconds] = createSignal(0)
+  const [now, setNow] = createSignal(Date.now())
   createEffect(() => {
     const at = props.retry?.at
     if (at === undefined) return
-    const update = () => setSeconds(Math.max(0, Math.ceil((at - Date.now()) / 1_000)))
-    if (update() === 0) return
+    const update = () => {
+      const time = Date.now()
+      setNow(time)
+      return at - time
+    }
+    if (update() <= 0) return
     const timer = setInterval(() => {
-      if (update() === 0) clearInterval(timer)
+      if (update() <= 0) clearInterval(timer)
     }, 1_000)
     onCleanup(() => clearInterval(timer))
   })
@@ -2563,7 +2569,7 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
       {(retry) => (
         <box paddingLeft={3}>
           <text fg={theme.text.feedback.warning.base}>
-            ⚠ {seconds() > 0 ? `Retrying in ${seconds()}s` : "Retry due"} · attempt {retry().attempt} ·{" "}
+            ⚠ {retryCountdown(retry().at, now(), props.compaction)} · attempt {retry().attempt} ·{" "}
             {retry().error.message}
           </text>
         </box>

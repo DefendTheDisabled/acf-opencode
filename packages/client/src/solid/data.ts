@@ -1060,6 +1060,13 @@ export function createData(config: CreateDataInput) {
       case "session.execution.started":
         setSessionActive(event.data.sessionID, "running")
         return
+      case "session.compaction.retry.scheduled":
+        message.update(event.data.sessionID, (draft) => {
+          const current = message.compaction(draft)
+          if (current?.status === "running")
+            current.retry = { attempt: event.data.attempt, at: event.data.at, error: event.data.error }
+        })
+        return
       case "session.compaction.started":
         if (event.data.inputID) removePending(event.data.sessionID, event.data.inputID)
         message.insert(event.data.sessionID, {
@@ -1153,6 +1160,7 @@ export function createData(config: CreateDataInput) {
           const position = draft.findLastIndex((item) => item.type === "compaction" && item.status === "running")
           const current = draft[position]
           if (current?.type === "compaction") {
+            if (current.status === "running") delete current.retry
             Object.assign(current, {
               status: "completed",
               reason: event.data.reason,
@@ -1183,6 +1191,7 @@ export function createData(config: CreateDataInput) {
         message.update(event.data.sessionID, (draft, index) => {
           const position = draft.findLastIndex((item) => item.type === "compaction" && item.status === "running")
           const current = draft[position]
+          if (current?.type === "compaction" && current.status === "running") delete current.retry
           const failed: Extract<SessionMessageInfo, { type: "compaction"; status: "failed" }> = {
             id: current?.id ?? event.data.inputID ?? messageIDFromEvent(event.id),
             type: "compaction",

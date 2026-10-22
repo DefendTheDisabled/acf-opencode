@@ -1,4 +1,5 @@
 ---
+# Edited by: Partner-GPT 2026-10-21T17:27-05:00 — CP-ocp-054 timeout retry scope
 title: "Providers"
 ---
 
@@ -154,8 +155,8 @@ WebSocket transport, `chunkTimeout` bounds the gap between frames instead and de
 }
 ```
 
-A request that exceeds either limit fails with a transport error. OpenCode retries a timed-out request up to three
-times before giving up.
+A request that exceeds either limit fails with a transport error. Standard retry allows up to three timeout retries.
+With [persistent retry](/retry), pre-output timeouts use the outage-time budget; incomplete timeouts remain bounded at three retries.
 
 ## Request encoding
 

@@ -13,6 +13,7 @@ import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -24,7 +25,8 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionStore } from "@opencode/core/session/store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { DateTime, Deferred, Effect, Fiber, Schema } from "effect"
+import { DateTime, Deferred, Effect, Fiber, Option, Schema, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { testEffect } from "./lib/effect"
 
 const decode = (checkpoint: { readonly native: { readonly messages: unknown } }) =>
@@ -39,6 +41,7 @@ const it = testEffect(
       SessionInbox.node,
       SessionStore.node,
       SessionCompaction.node,
+      SessionRetrySettings.node,
       SessionModelRequest.node,
       PluginHooks.node,
       llmClient,
@@ -61,7 +64,7 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
   const hooks = yield* PluginHooks.Service
   const blocked = Deferred.makeUnsafe<void>()
   const hanging = Promise.withResolvers<Response>()
-  const state = { failure: false, flaky: false, hang: false, overflow: false, calls: 0 }
+  const state = { failure: false, flaky: false, hang: false, overflow: false, calls: 0, wait: 0 }
   const bodies: Record<string, unknown>[] = []
   const headers: Headers[] = []
   const server = yield* Effect.acquireRelease(
@@ -87,7 +90,18 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
             state.flaky = false
             return Response.json(
               { error: { message: "fixture rate limit", type: "rate_limit_error" } },
-              { status: 429, headers: retry ? {} : { "x-should-retry": "false" } },
+              {
+                status: 429,
+                headers: state.wait
+                  ? {
+                      "x-opencode-retry": "limit",
+                      "retry-after-ms": String(state.wait),
+                      "x-should-retry": "true",
+                    }
+                  : retry
+                    ? {}
+                    : { "x-should-retry": "false" },
+              },
             )
           }
           const trigger = JSON.stringify(bodies.at(-1)).includes("compaction_trigger")
@@ -423,3 +437,81 @@ test("retained user budget counts attachments and drops whole oldest messages", 
     SessionCompaction.recentUserMessages([user("x".repeat(63_000 * 4)), { ...newest, text: "new" }], model, 64_000),
   ).toHaveLength(1)
 })
+
+// Use the existing loopback protocol fixture: TestLLM.compact accepts only successful checkpoint
+// values (ai/src/testing.ts:152–174), not its streaming failure fixture.
+for (const endpoint of [false, true])
+  for (const manual of [false, true])
+    it.effect(
+      `CP-054 native ${endpoint ? "endpoint" : "trigger"} ${manual ? "manual" : "auto"} long retry is durable`,
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* setup({ endpoint })
+          const settings = yield* SessionRetrySettings.Service
+          yield* settings.transform((editor) => editor.configure({ persistent: true, giveUpAfter: false }))
+          yield* fixture.prompt("Retain this request")
+          fixture.state.flaky = true
+          fixture.state.wait = 7_200_000
+          const bus = yield* Bus.Service
+          const scheduled = yield* bus
+            .subscribe(SessionEvent.Compaction.RetryScheduled)
+            .pipe(Stream.runHead, Effect.forkScoped({ startImmediately: true }))
+          const run = yield* (manual ? fixture.compact : fixture.overflow).pipe(Effect.forkChild)
+          const retry = Option.getOrThrow(yield* Fiber.join(scheduled))
+          expect(retry.data.attempt).toBe(2)
+          expect(
+            (yield* fixture.store.messages({ sessionID: fixture.sessionID })).filter(
+              (message) => message.type === "compaction",
+            ),
+          ).toHaveLength(1)
+          expect(
+            (yield* fixture.store.messages({ sessionID: fixture.sessionID })).find(
+              (message) => message.type === "compaction",
+            ),
+          ).toMatchObject({ status: "running", retry: { attempt: 2 } })
+          yield* TestClock.adjust(7_199_999)
+          expect(fixture.state.calls).toBe(1)
+          yield* TestClock.adjust(1)
+          expect(yield* Fiber.join(run)).toEqual({ status: "completed" })
+          const completed = yield* fixture.checkpoint
+          expect(completed).not.toHaveProperty("retry")
+          expect(fixture.state.calls).toBe(2)
+        }),
+    )
+
+for (const endpoint of [false, true])
+  it.effect(`CP-054 native ${endpoint ? "endpoint" : "trigger"} read failures are incomplete and bounded`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ endpoint })
+      const settings = yield* SessionRetrySettings.Service
+      yield* settings.transform((editor) => editor.configure({ persistent: true, giveUpAfter: false }))
+      yield* fixture.prompt("A native request")
+      // Fail the already-received response body, not the server's send: the latter can fail before
+      // headers, which is correctly an outage rather than a native-compaction read failure.
+      yield* fixture.hooks.register("session", "http.response", (event) =>
+        Effect.sync(() => {
+          event.response = new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error("fixture read connection closed"))
+              },
+            }),
+            { status: 200, headers: event.response.headers },
+          )
+        }),
+      )
+      yield* fixture.hooks.register("session", "retry", (event) =>
+        Effect.sync(() => {
+          expect(event.error.type).toBe("provider.transport")
+          event.decision = event.attempt > 12 ? { retry: false } : { retry: true, delay: 0 }
+        }),
+      )
+      expect(yield* fixture.compact).toMatchObject({ status: "failed", error: { type: "provider.transport" } })
+      expect(fixture.state.calls).toBe(11)
+      expect(
+        (yield* fixture.store.messages({ sessionID: fixture.sessionID })).find(
+          (message) => message.type === "compaction",
+        ),
+      ).not.toHaveProperty("retry")
+    }),
+  )

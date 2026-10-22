@@ -401,16 +401,6 @@ export type SessionMessageSystem = {
   description?: string
 }
 
-export type SessionMessageCompactionRunning = {
-  type: "compaction"
-  id: SessionMessageID
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  status: "running"
-  reason: "auto" | "manual"
-  summary: string
-}
-
 export type FileSystemEntry = { path: RelativePath; type: "file" | "directory" }
 
 export type SessionRevert = {
@@ -989,6 +979,17 @@ export type SessionMessageToolStateError = {
   metadata?: { [x: string]: JsonValue }
 }
 
+export type SessionMessageCompactionRunning = {
+  type: "compaction"
+  id: SessionMessageID
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  status: "running"
+  reason: "auto" | "manual"
+  summary: string
+  retry?: SessionMessageAssistantRetry
+}
+
 export type SessionAgentSelected = {
   id: EventID
   created: number
@@ -1402,6 +1403,16 @@ export type SessionCompactionStarted = {
   durable: { aggregateID: string; seq: EventSeq; version: 1 }
   location?: LocationRef
   data: { sessionID: SessionID; reason: "auto" | "manual"; inputID?: SessionMessageID }
+}
+
+export type SessionCompactionRetryScheduled = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.compaction.retry.scheduled"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: { sessionID: SessionID; attempt: number; at: number; error: SessionStructuredError }
 }
 
 export type SessionCompactionEnded = {
@@ -2085,11 +2096,6 @@ export type SessionStatsInfo = {
   models: Array<SessionStatsModelUsage>
 }
 
-export type SessionMessageCompaction =
-  | SessionMessageCompactionRunning
-  | SessionMessageCompactionCompleted
-  | SessionMessageCompactionFailed
-
 export type ModelInfo = {
   id: string
   modelID: string
@@ -2282,6 +2288,7 @@ export type ConfigEntry =
           }
         }
         compaction?: { auto?: boolean; keep?: { tokens?: number }; buffer?: number }
+        retry?: { persistent?: boolean; give_up_after?: number | false }
         skills?: Array<string>
         commands?: {
           [x: string]: {
@@ -2388,6 +2395,11 @@ export type SessionMessageAssistantTool = {
     | SessionMessageToolStateError
   time: { created: number; ran?: number; completed?: number }
 }
+
+export type SessionMessageCompaction =
+  | SessionMessageCompactionRunning
+  | SessionMessageCompactionCompleted
+  | SessionMessageCompactionFailed
 
 export type SessionInboxItem =
   | { type: "user"; payload: SessionInboxUserPayload1; delivery: SessionInboxDelivery }
@@ -2569,6 +2581,7 @@ export type SessionEventDurable =
   | SessionToolFailed
   | SessionRetryScheduled
   | SessionCompactionStarted
+  | SessionCompactionRetryScheduled
   | SessionCompactionEnded
   | SessionCompactionFailed
   | SessionRevertStaged
@@ -2640,6 +2653,7 @@ export type V2Event =
   | SessionToolFailed
   | SessionRetryScheduled
   | SessionCompactionStarted
+  | SessionCompactionRetryScheduled
   | SessionCompactionDelta
   | SessionCompactionEnded
   | SessionCompactionFailed

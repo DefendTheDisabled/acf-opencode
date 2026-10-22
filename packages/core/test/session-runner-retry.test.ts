@@ -5,9 +5,12 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/core/provider"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionRunnerRetry } from "@opencode/core/session/runner/retry"
+import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { toSessionError } from "@opencode/core/session/to-session-error"
 import { Effect } from "effect"
-import { it } from "./lib/effect"
+import { testEffect } from "./lib/effect"
+
+const it = testEffect(SessionRetrySettings.layer)
 
 const timeout = new AIError({
   reason: new TransportError({ message: "Timed out", transport: "http", operation: "request", code: "Timeout" }),

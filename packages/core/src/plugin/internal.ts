@@ -18,6 +18,7 @@ import { llmClient } from "../effect/app-node-platform.js"
 import { ConfigAgentPlugin } from "../config/plugin/agent.js"
 import { ConfigCommandPlugin } from "../config/plugin/command.js"
 import { ConfigCompactionPlugin } from "../config/plugin/compaction.js"
+import { ConfigRetryPlugin } from "../config/plugin/retry.js"
 import { ConfigFormatterPlugin } from "../config/plugin/formatter.js"
 import { ConfigImagePlugin } from "../config/plugin/image.js"
 import { ConfigInstructionPlugin } from "../config/plugin/instruction.js"
@@ -61,6 +62,7 @@ import { WebSearch } from "../websearch.js"
 import { Ripgrep } from "../ripgrep.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
+import { SessionRetrySettings } from "../session/retry-settings.js"
 import { SessionInstructions } from "../session/instructions.js"
 import { SubagentJob } from "../session/subagent-job.js"
 import { Shell } from "../shell.js"
@@ -144,6 +146,7 @@ const services = [
   Ripgrep.Service,
   Session.Service,
   SessionCompaction.Service,
+  SessionRetrySettings.Service,
   SessionInstructions.Service,
   SubagentJob.Service,
   Shell.Service,
@@ -198,6 +201,7 @@ export const requirements = LayerNode.group([
   Ripgrep.node,
   Session.node,
   SessionCompaction.node,
+  SessionRetrySettings.node,
   SessionInstructions.node,
   SubagentJob.node,
   Shell.node,
@@ -263,6 +267,7 @@ const post = [
   BrowserPlugin,
   ConfigCommandPlugin.Plugin,
   ConfigCompactionPlugin.Plugin,
+  ConfigRetryPlugin.Plugin,
   ConfigFormatterPlugin.Plugin,
   ConfigImagePlugin.Plugin,
   ConfigLocationWatcherPlugin.Plugin,

@@ -18,7 +18,7 @@ import type { StreamOptions } from "@opencode/ai/route"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Effect, Layer, Result, Stream } from "effect"
+import { Clock, Context, Effect, Layer, Ref, Result, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
@@ -33,6 +33,7 @@ import type { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
+import { SessionRetrySettings } from "./retry-settings.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
@@ -194,6 +195,7 @@ export const layer = Layer.effect(
     const models = yield* SessionRunnerModel.Service
     const db = (yield* Database.Service).db
     const requests = yield* SessionModelRequest.Service
+    const retries = yield* SessionRetrySettings.Service
 
     const state = State.create<Settings, Editor>({
       name: "session-compaction",
@@ -287,6 +289,7 @@ export const layer = Layer.effect(
       const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
       const prepared = yield* prepare(context, context.messages, budget)
+      const started = yield* Ref.make(false)
 
       // Hooks saw the request without the summary prompt, so it is appended here. A reply that ignores the
       // template gets one reminder before it counts as a failure.
@@ -296,14 +299,14 @@ export const layer = Layer.effect(
             LLMRequest.update(request, { messages: [...request.messages, Message.user(prompt)] }),
             context.model.limit,
           )
-          const reply = yield* stream(context, prompted, prepared.options)
+          const reply = yield* stream(context, prompted, prepared.options, started)
           if (filled(reply.text)) return reply
 
           const nudged = fitOutput(
             LLMRequest.update(prompted, { messages: [...prompted.messages, Message.user(NUDGE)] }),
             context.model.limit,
           )
-          const retry = yield* stream(context, nudged, prepared.options)
+          const retry = yield* stream(context, nudged, prepared.options, started)
           if (filled(retry.text)) return retry
           return yield* Effect.fail<Failure>({
             error: {
@@ -322,10 +325,14 @@ export const layer = Layer.effect(
       // for the tail would leave them in neither the summary nor the tail. Where 15% of the window is under
       // `RESERVE_MIN`, the ceiling equals `summaryRoom`, so automatic compaction always takes this fallback.
       const fit = trigger.reason === "overflow" ? budget : Math.max(budget, summaryRoom(context.model.limit))
-      const result = yield* deliver(trigger, prepared, budget - overhead, send, {
-        fit: fit - overhead,
-        history: withoutTail(prepared.request, split.keepID),
-      })
+      const result = yield* deliver(
+        trigger,
+        prepared,
+        budget - overhead,
+        send,
+        { fit: fit - overhead, history: withoutTail(prepared.request, split.keepID) },
+        () => Ref.get(started),
+      )
       if (!split.keepID) return result
       // A compaction hook may choose its own kept range.
       return { ...result, metadata: { keepID: split.keepID, ...result.metadata } }
@@ -380,7 +387,9 @@ export const layer = Layer.effect(
         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
       }
 
-      return yield* deliver(trigger, prepared, budget, send)
+      return yield* deliver(trigger, prepared, budget, send, undefined, (cause) =>
+        Effect.succeed(cause.reason._tag === "Transport" && cause.reason.operation === "read"),
+      )
     })
 
     /**
@@ -400,6 +409,7 @@ export const layer = Layer.effect(
       target: number,
       send: (request: LLMRequest) => Effect.Effect<Result, AIError | Failure>,
       shrink: { readonly fit: number; readonly history: LLMRequest } = { fit: target, history: prepared.request },
+      started: (cause: AIError) => Effect.Effect<boolean> = () => Effect.succeed(false),
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       // The runner opened the manual compaction's message when it delivered the `/compact` item.
@@ -408,7 +418,9 @@ export const layer = Layer.effect(
       }
       if (prepared.event.result) return yield* fromHook(context, prepared.event.result)
 
-      const policy = yield* SessionRunnerRetry.policy(context.session.id)
+      const policy = yield* SessionRunnerRetry.policy(context.session.id).pipe(
+        Effect.provideService(SessionRetrySettings.Service, retries),
+      )
       let rejections = 0
       let rejected: number | undefined
       let asText = false
@@ -469,9 +481,19 @@ export const layer = Layer.effect(
           model: context.model.ref,
           hook: prepared.retry,
           retry: SessionRunnerRetry.isRetryable(cause),
+          // Native buffered compaction exposes no progress: a read failure may have spent output
+          // tokens. Summary compaction instead supplies the failed physical request's tracker.
+          started: yield* started(cause),
         })
         if (!decision.retry) return yield* Effect.fail<Failure>({ error })
-        yield* Effect.sleep(decision.delay)
+        const scheduled = yield* Clock.currentTimeMillis
+        yield* bus.publish(SessionEvent.Compaction.RetryScheduled, {
+          sessionID: context.session.id,
+          attempt: decision.attempt,
+          at: scheduled + decision.delay,
+          error,
+        })
+        yield* Effect.sleep(Math.max(0, scheduled + decision.delay - (yield* Clock.currentTimeMillis)))
       }
     })
 
@@ -525,60 +547,76 @@ export const layer = Layer.effect(
       })
     }
 
-    const stream = (context: SessionContext.Loaded, request: LLMRequest, options: StreamOptions) => {
+    const stream = (
+      context: SessionContext.Loaded,
+      request: LLMRequest,
+      options: StreamOptions,
+      started: Ref.Ref<boolean>,
+    ) => {
       const sessionID = context.session.id
       const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
 
-      return llm.stream(request, options).pipe(
-        Stream.runFoldEffect(
-          (): Streamed => ({ text: "" }),
-          (streamed, event): Effect.Effect<Streamed, AIError | Failure> => {
-            if (LLMEvent.is.providerError(event)) {
-              if (event.classification === undefined)
-                return unusable({ type: "provider.error", message: event.message })
-              return Effect.fail(
-                new AIError({
-                  reason: new InvalidRequestError({ message: event.message, classification: event.classification }),
-                }),
-              )
-            }
-
-            if (LLMEvent.is.textDelta(event)) {
-              return bus
-                .publish(SessionEvent.Compaction.Delta, { sessionID, text: event.text })
-                .pipe(Effect.as({ ...streamed, text: streamed.text + event.text }))
-            }
-
-            if (LLMEvent.is.stepFinish(event)) {
-              return spend(sessionID, SessionUsage.record(event.usage, context.model.cost)).pipe(Effect.as(streamed))
-            }
-
-            if (!LLMEvent.is.finish(event)) return Effect.succeed(streamed)
-            switch (event.reason.normalized) {
-              case "unknown":
-                return Effect.fail(
-                  new AIError({
-                    reason: new InvalidProviderOutputError({
-                      message: "The provider response ended with an unknown finish reason.",
-                      classification: "incomplete-stream",
+      return Ref.set(started, false).pipe(
+        Effect.andThen(
+          llm.stream(request, options).pipe(
+            Stream.tap((event) =>
+              event.type.startsWith("text-") || event.type.startsWith("reasoning-")
+                ? Ref.set(started, true)
+                : Effect.void,
+            ),
+            Stream.runFoldEffect(
+              (): Streamed => ({ text: "" }),
+              (streamed, event): Effect.Effect<Streamed, AIError | Failure> => {
+                if (LLMEvent.is.providerError(event)) {
+                  if (event.classification === undefined)
+                    return unusable({ type: "provider.error", message: event.message })
+                  return Effect.fail(
+                    new AIError({
+                      reason: new InvalidRequestError({ message: event.message, classification: event.classification }),
                     }),
-                  }),
-                )
-              case "error":
-                return Effect.fail(
-                  new AIError({ reason: new UnknownProviderError({ message: "Compaction generation failed" }) }),
-                )
-              case "length":
-                return unusable({
-                  type: "compaction.failed",
-                  message: "Compaction summary reached the output token limit",
-                })
-              case "content-filter":
-                return unusable(contentFilterError("Compaction summary was blocked by the provider", event.reason))
-              default:
-                return Effect.succeed(streamed)
-            }
-          },
+                  )
+                }
+
+                if (LLMEvent.is.textDelta(event)) {
+                  return bus
+                    .publish(SessionEvent.Compaction.Delta, { sessionID, text: event.text })
+                    .pipe(Effect.as({ ...streamed, text: streamed.text + event.text }))
+                }
+
+                if (LLMEvent.is.stepFinish(event)) {
+                  return spend(sessionID, SessionUsage.record(event.usage, context.model.cost)).pipe(
+                    Effect.as(streamed),
+                  )
+                }
+
+                if (!LLMEvent.is.finish(event)) return Effect.succeed(streamed)
+                switch (event.reason.normalized) {
+                  case "unknown":
+                    return Effect.fail(
+                      new AIError({
+                        reason: new InvalidProviderOutputError({
+                          message: "The provider response ended with an unknown finish reason.",
+                          classification: "incomplete-stream",
+                        }),
+                      }),
+                    )
+                  case "error":
+                    return Effect.fail(
+                      new AIError({ reason: new UnknownProviderError({ message: "Compaction generation failed" }) }),
+                    )
+                  case "length":
+                    return unusable({
+                      type: "compaction.failed",
+                      message: "Compaction summary reached the output token limit",
+                    })
+                  case "content-filter":
+                    return unusable(contentFilterError("Compaction summary was blocked by the provider", event.reason))
+                  default:
+                    return Effect.succeed(streamed)
+                }
+              },
+            ),
+          ),
         ),
       )
     }
@@ -693,7 +731,16 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Agent.node, Bus.node, Database.node, llmClient, Model.node, SessionModelRequest.node, SessionRunnerModel.node],
+  deps: [
+    Agent.node,
+    Bus.node,
+    Database.node,
+    llmClient,
+    Model.node,
+    SessionModelRequest.node,
+    SessionRunnerModel.node,
+    SessionRetrySettings.node,
+  ],
 })
 
 /** History loads from the latest completed compaction, so a previous one is always the first message. */

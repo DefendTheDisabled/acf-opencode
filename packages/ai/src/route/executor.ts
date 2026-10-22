@@ -19,7 +19,7 @@ const normalizedHeaders = (headers: Headers.Headers) =>
 
 const clampRetryAfterMs = (millis: number) => Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.ceil(millis)))
 
-const retryAfterMs = (headers: Record<string, string>) => {
+export const retryAfterMs = (headers: Record<string, string>) => {
   const millis = Number(headers["retry-after-ms"])
   if (Number.isFinite(millis)) return clampRetryAfterMs(millis)
 

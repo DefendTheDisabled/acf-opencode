@@ -2771,3 +2771,100 @@ test.each([44, 100])(
   },
   15_000,
 )
+
+test.each([44, 100])("CP-054 compaction retry reload, live updates and terminal clears at width %s", async (width) => {
+  await using state = await tmpdir()
+  const session = {
+    id: "ses_compaction_retry",
+    projectID: "proj_test",
+    location: { directory },
+    title: "Compaction retry",
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 1, updated: 1 },
+  }
+  const error = { type: "provider.rate-limit" as const, message: "Usage reset wait" }
+  const model = { id: "model", providerID: "provider" }
+  let reads = 0
+  await using setup = await createAppFixture({
+    width,
+    state: state.path,
+    args: { sessionID: session.id },
+    config: { animations: false, tabs: { mode: "off" } },
+    fetch: (url) => {
+      if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+      if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
+      if (url.pathname === `/api/session/${session.id}/message`) {
+        reads++
+        return json({
+          data: [
+            {
+              id: "msg_compaction_retry",
+              type: "compaction",
+              status: "running",
+              reason: "manual",
+              summary: "",
+              retry: { attempt: 2, at: Date.now() + 94_501_000, error },
+              time: { created: 1 },
+            },
+          ],
+          cursor: {},
+        })
+      }
+      if ([`/api/session/${session.id}/inbox`, `/api/session/${session.id}/permission`].includes(url.pathname))
+        return json({ data: [] })
+      return undefined
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("Retrying in 1d 3h"))
+  const before = reads
+  setup.events.emit({
+    id: "evt_compaction_retry_1",
+    created: 2,
+    type: "session.compaction.retry.scheduled",
+    durable: { aggregateID: session.id, seq: 1, version: 1 },
+    data: { sessionID: session.id, attempt: 3, at: Date.now() + 2_523_000, error },
+  })
+  await setup.waitForFrame((frame) => frame.includes("Retrying in 43m") && frame.includes("attempt 3"))
+  expect(reads).toBe(before)
+  setup.events.emit({
+    id: "evt_compaction_retry_2",
+    created: 3,
+    type: "session.compaction.retry.scheduled",
+    durable: { aggregateID: session.id, seq: 2, version: 1 },
+    data: { sessionID: session.id, attempt: 4, at: Date.now() - 1, error },
+  })
+  await setup.waitForFrame((frame) => frame.includes("Retrying now") && frame.includes("attempt 4"))
+  setup.events.emit({
+    id: "evt_compaction_end",
+    created: 4,
+    type: "session.compaction.ended",
+    durable: { aggregateID: session.id, seq: 3, version: 1 },
+    data: { sessionID: session.id, reason: "manual", model, text: "Completed summary" },
+  })
+  await setup.waitForFrame((frame) => !frame.includes("Retrying"))
+  setup.events.emit({
+    id: "evt_compaction_again",
+    created: 5,
+    type: "session.compaction.started",
+    durable: { aggregateID: session.id, seq: 4, version: 1 },
+    data: { sessionID: session.id, reason: "auto" },
+  })
+  setup.events.emit({
+    id: "evt_compaction_retry_3",
+    created: 6,
+    type: "session.compaction.retry.scheduled",
+    durable: { aggregateID: session.id, seq: 5, version: 1 },
+    data: { sessionID: session.id, attempt: 2, at: Date.now() + 7_200_000, error },
+  })
+  await setup.waitForFrame((frame) => frame.includes("Retrying in 2h"))
+  setup.events.emit({
+    id: "evt_compaction_interrupted",
+    created: 7,
+    type: "session.compaction.failed",
+    durable: { aggregateID: session.id, seq: 6, version: 1 },
+    data: { sessionID: session.id, reason: "auto", error: { type: "aborted", message: "Compaction cancelled" } },
+  })
+  await setup.waitForFrame((frame) => !frame.includes("Retrying"))
+})

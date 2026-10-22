@@ -412,6 +412,15 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
           }
         })
       },
+      "session.compaction.retry.scheduled": (event) =>
+        Effect.gen(function* () {
+          const current = yield* adapter.getCompaction()
+          if (current?.status !== "running") return
+          yield* adapter.updateCompaction({
+            ...current,
+            retry: { attempt: event.data.attempt, at: DateTime.makeUnsafe(event.data.at), error: event.data.error },
+          })
+        }),
       "session.compaction.started": (event) =>
         adapter.appendMessage(
           SessionMessage.CompactionRunning.make({
@@ -428,8 +437,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
         Effect.gen(function* () {
           const current = yield* adapter.getCompaction()
           if (current?.status === "running") {
+            const { retry, ...previous } = current
             yield* adapter.updateCompaction({
-              ...current,
+              ...previous,
               status: "completed",
               metadata: event.metadata ? { ...current.metadata, ...event.metadata } : current.metadata,
               reason: event.data.reason,

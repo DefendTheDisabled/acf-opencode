@@ -43,6 +43,7 @@ export const docsSections: DocsSection[] = [
           { title: "Network", slug: "network" },
           { title: "Snapshots", slug: "snapshots" },
           { title: "Compaction", slug: "compaction" },
+          { title: "Retry", slug: "retry" },
           { title: "Formatters", slug: "formatters" },
           { title: "References", slug: "references" },
           { title: "Attachments", slug: "attachments" },
