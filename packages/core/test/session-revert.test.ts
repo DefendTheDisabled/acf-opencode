@@ -54,7 +54,7 @@ const counted = testEffect(
             active: Effect.succeed(new Set()),
             isActive: () => Effect.succeed(false),
             isStopping: () => Effect.succeed(false),
-            awaitInterrupted: () => Effect.void,
+            closing: () => Effect.succeed(Effect.void),
             resume: () => Effect.void,
             wake: () =>
               Effect.sync(() => {

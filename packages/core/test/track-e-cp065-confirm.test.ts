@@ -4,7 +4,7 @@
 import { expect } from "bun:test"
 import { Effect, Fiber, Layer, Stream } from "effect"
 import { testEffect } from "./lib/effect"
-import { Controls, callTool, gatedSay, newWorld, probe, quiesce, say, sayWithHook, textsOf, until } from "./track-e-harness"
+import { Controls, buildRuntime, callTool, gatedSay, globalAt, newDir, newWorld, probe, quiesce, ready, say, sayWithHook, textsOf, until, vacuumInto } from "./track-e-harness"
 import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SessionEvent } from "@opencode/core/session/event"
 
@@ -136,3 +136,176 @@ it.live("confirmation an early notice in flight cannot wake the parent after Sto
   console.log("CONFIRM late-early", { before, after: w.rt.script.count("R") })
   expect(w.rt.script.count("R")).toBe(before)
 })), 20_000)
+
+// N1: the gate opens only once the record is written. A starter waiting while the first launch's readiness write
+// fails must not join that doomed generation; it starts its own, and its answer is delivered.
+it.live("confirmation a starter waiting through a failed readiness write starts its own run", () => probe("cf-ready-joiner", (t) => Effect.gen(function* () {
+  const controls = new Controls()
+  const w = yield* newWorld({ trace: t, controls, config: ON, rootPrompt: "[[R]] parent", steps: { C: [() => say("P2-ANSWER")] } })
+  const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
+  const set = w.rt.kv.set
+  const attach = w.rt.jobs.attach
+  let failed = false
+  ;(w.rt.kv as any).set = (key: string, value: any) => {
+    if (failed || !key.startsWith("job.background/") || value.id !== child.id) return set(key, value)
+    failed = true
+    return Effect.die(new Error("injected readiness write failure"))
+  }
+  ;(w.rt.jobs as any).attach = (input: any) => attach(input).pipe(Effect.tap((attached: any) => input.id === child.id && attached.type === "wait" ? controls.signal("p2-waiting") : Effect.void))
+  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.kv as any).set = set; (w.rt.jobs as any).attach = attach }).pipe(Effect.andThen(controls.release("first"))))
+  const first = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
+    // P1 is held in its admission so that P2 waits on the unready gate before P1's readiness write fails.
+    admit: controls.signal("first").pipe(Effect.andThen(controls.hold("first")), Effect.andThen(w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] P1", resume: false }))),
+  }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+  yield* controls.reached("first")
+  const call = yield* w.call({ agent: "reviewer", description: "P2", sessionID: child.id, prompt: "[[C]] P2", background: true }, "cf-P2").pipe(Effect.forkChild({ startImmediately: true }))
+  yield* controls.reached("p2-waiting")
+  yield* controls.release("first")
+  expect((yield* Fiber.join(first))._tag).toBe("Failure")
+  const join = yield* Fiber.join(call)
+  yield* until("P2's answer reached R", () => Effect.gen(function* () {
+    const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]
+    return rows.some((row) => row.type === "synthetic" && String(row.text ?? row.payload?.text).includes("P2-ANSWER"))
+  }).pipe(Effect.orDie))
+  console.log("CONFIRM ready-joiner", { receipt: join.metadata })
+  expect(join.metadata?.receipt).toBe("started")
+})), 20_000)
+
+// Second confirmation R1: a launch a recovered run still owes with no receipt (the crash lost it) counts from the
+// restart notice: a reply after it is a yield, a reply before it keeps its eligibility.
+it.effect("confirmation a receiptless recovered launch counts from the restart notice", () => Effect.sync(() => {
+  const a0 = reply("msg_a0", "A0 written before the crash")
+  const y = reply("msg_y", "waiting for G")
+  const a1 = reply("msg_a1", "G is done")
+  const restart: any = { id: "msg_restart", type: "synthetic", metadata: { notice: "restart" }, text: "The server restarted" }
+  const messages = [prompt("msg_p0"), a0, prompt("msg_p1"), restart, y, notice(), a1]
+  const answers = SubagentCompletion.eligibility(messages, [], [{ notificationID: "msg_g" }])
+  expect(answers.get(a0.id)).toBe(true)
+  expect(answers.get(y.id)).toBe(false)
+  expect(answers.get(a1.id)).toBe(true)
+  // Without the recovered launch, the waiting reply would pass as an answer.
+  expect(SubagentCompletion.eligibility(messages).get(y.id)).toBe(true)
+  // After a second crash, the launch still counts from the first restart: the reply between the two stays a yield.
+  const again: any = { ...restart, id: "msg_restart_2" }
+  const twice = SubagentCompletion.eligibility([prompt("msg_p0"), a0, prompt("msg_p1"), restart, y, again, notice(), a1], [], [{ notificationID: "msg_g" }])
+  expect(twice.get(a0.id)).toBe(true)
+  expect(twice.get(y.id)).toBe(false)
+}))
+
+// Second confirmation R3: the completion route exists even when the optional early-answer watcher cannot start.
+it.live("confirmation a failed watcher setup keeps the completion route", () => probe("cf-watch-setup", (t) => Effect.gen(function* () {
+  const w = yield* newWorld({ trace: t, config: ON, rootPrompt: "[[R]] parent", steps: { C: [() => say("C-answer")] } })
+  const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
+  const get = w.rt.store.get
+  const ready = w.rt.jobs.ready
+  let armed = false
+  let fired = false
+  ;(w.rt.jobs as any).ready = (...args: any[]) => (ready as any)(...args).pipe(Effect.tap(() => Effect.sync(() => { if (args[0] === child.id) armed = true })))
+  ;(w.rt.store as any).get = (id: any) => {
+    if (!armed || fired || id !== child.id) return get(id)
+    fired = true
+    return Effect.die(new Error("injected child lookup failure in watcher setup"))
+  }
+  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.store as any).get = get; (w.rt.jobs as any).ready = ready }))
+  const exit = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
+    admit: w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] task", resume: false }),
+  }).pipe(Effect.exit)
+  console.log("CONFIRM watch-setup", { fired, exit: exit._tag })
+  expect(fired).toBe(true)
+  expect(exit._tag).toBe("Success")
+  yield* until("C's notice reached R", () => Effect.gen(function* () {
+    const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]
+    return rows.some((row) => row.type === "synthetic" && String(row.text ?? row.payload?.text).includes("C-answer"))
+  }).pipe(Effect.orDie))
+})), 20_000)
+
+// Second confirmation R2: Stop of a delegated session whose execution is already settling ends its invocation; the
+// run does not go on to drain input admitted during settlement. The input stays queued for a later continuation.
+it.live("confirmation stop during settlement does not drain later input", () => probe("cf-stop-settling", (t) => Effect.gen(function* () {
+  const controls = new Controls()
+  const w = yield* newWorld({ trace: t, controls, config: ON, wake: true, rootPrompt: "[[R]] launch C", steps: {
+    R: [() => callTool("subagent", { agent: "reviewer", description: "C", prompt: "[[C]] first", background: true }), () => say("R-idle")],
+    C: [() => say("C-first"), () => say("C-second")],
+  } })
+  const publish = w.rt.bus.publish
+  let held = false
+  ;(w.rt.bus as any).publish = (def: any, data: any, options: any) => {
+    if (held || def !== SessionEvent.Execution.Succeeded || data?.sessionID === w.root.id) return publish(def, data, options)
+    held = true
+    return controls.signal("settle").pipe(Effect.andThen(controls.hold("settle")), Effect.andThen(publish(def, data, options)))
+  }
+  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.bus as any).publish = publish }).pipe(Effect.andThen(controls.release("settle"))))
+  yield* controls.reached("settle")
+  const child = t.idOf("C")!
+  yield* w.call({ agent: "reviewer", description: "P2", sessionID: child, prompt: "[[C]] P2", background: true }, "cf-P2")
+  const stop = yield* w.rt.subagents.stop(child as never).pipe(Effect.forkChild({ startImmediately: true }))
+  yield* Effect.sleep(30)
+  yield* controls.release("settle")
+  yield* Fiber.join(stop)
+  yield* quiesce(w.rt)
+  yield* Effect.sleep(100)
+  const job = yield* w.rt.jobs.get(child)
+  const inbox: any[] = yield* w.rt.sessions.inbox(child as never)
+  console.log("CONFIRM stop-settling", { requests: w.rt.script.count("C"), job: job?.status, queued: inbox.length })
+  expect(w.rt.script.count("C")).toBe(1)
+  expect(job === undefined || job.status !== "running").toBe(true)
+  // The input admitted during settlement is not deleted; it waits for a later real continuation.
+  expect(inbox.length).toBeGreaterThan(0)
+})), 20_000)
+
+// Second confirmation R1, end to end: C launches async G, and the server dies once G's record is durable but before
+// C's tool result (G's receipt) is. After recovery C waits for G and a follow-up arrives: neither waiting reply reaches
+// R, early or as an earlier answer; G's real result does, and C's final answer follows it.
+it.live("confirmation a recovered run whose launch receipt was lost keeps its waiting replies out", () => probe("cf-receiptless", (t) => Effect.gen(function* () {
+  const controls = new Controls()
+  const w = yield* newWorld({ trace: t, controls, config: ON, rootPrompt: "[[R]] parent", steps: {
+    C: [() => callTool("subagent", { agent: "reviewer", description: "G", prompt: "[[G]] work", background: true })],
+  } })
+  const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
+  t.label(child.id, "C")
+  const jobReady = w.rt.jobs.ready
+  ;(w.rt.jobs as any).ready = (...args: any[]) => (jobReady as any)(...args).pipe(Effect.tap(() => Effect.gen(function* () {
+    if ((yield* w.rt.store.get(args[0]))?.parentID !== child.id) return
+    yield* controls.signal("g-ready")
+    yield* controls.hold("g-ready")
+  })))
+  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.jobs as any).ready = jobReady }).pipe(Effect.andThen(controls.release("g-ready"))))
+  yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
+    admit: w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] launch G", resume: false }),
+  })
+  yield* controls.reached("g-ready")
+  const receipts = (yield* w.rt.store.messages({ sessionID: child.id, order: "asc" })).flatMap((message: any) => message.type === "assistant" ? message.content.filter((part: any) => part.type === "tool" && part.state?.status === "completed") : [])
+  const snapshot = yield* newDir("cf-receiptless-")
+  const image = `${snapshot.path}/image.db`
+  yield* vacuumInto(w.rt, image)
+  const after = new Controls()
+  const fresh = yield* buildRuntime({ name: "rt2", trace: t, controls: after, global: globalAt(`${snapshot.path}/rt2-home`), db: image, steps: {
+    C: [() => say("Y-WAITING-FOR-G"), () => say("Z-STILL-WAITING"), () => say("C-FINAL")],
+    G: [() => gatedSay(after, "g-run", "G-RESULT")],
+    R: [() => say("R-after"), () => say("R-after-2"), () => say("R-after-3")],
+  } })
+  yield* Effect.addFinalizer(() => after.release("g-run"))
+  yield* ready(fresh, w.location)
+  yield* fresh.restart.resumeSuspendedSessions
+  yield* after.reached("g-run")
+  yield* until("C waiting", () => Effect.sync(() => textsOf(t, "C", "rt2").includes("Y-WAITING-FOR-G")))
+  yield* fresh.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
+    admit: fresh.sessions.prompt({ sessionID: child.id, text: "[[C]] follow-up", resume: false }),
+  })
+  yield* until("C answered the follow-up", () => Effect.sync(() => textsOf(t, "C", "rt2").includes("Z-STILL-WAITING")))
+  yield* Effect.sleep(100)
+  yield* after.release("g-run")
+  yield* until("C's final answer reached R", () => Effect.gen(function* () {
+    const rows: any[] = [...(yield* fresh.sessions.inbox(w.root.id)), ...(yield* fresh.store.messages({ sessionID: w.root.id, order: "asc" }))]
+    return rows.some((row) => row.type === "synthetic" && String(row.text ?? row.payload?.text).includes("C-FINAL"))
+  }).pipe(Effect.orDie))
+  const rows: any[] = [...(yield* fresh.sessions.inbox(w.root.id)), ...(yield* fresh.store.messages({ sessionID: w.root.id, order: "asc" }))]
+  const texts = rows.filter((row) => row.type === "synthetic").map((row) => String(row.text ?? row.payload?.text))
+  const transcript = (yield* fresh.store.messages({ sessionID: child.id, order: "asc" })).map((message: any) => ({ id: message.id, type: message.type, finish: message.finish, completed: message.time?.completed !== undefined, error: message.error?.type, notice: message.metadata?.notice, parts: message.type === "assistant" ? message.content.map((part: any) => `${part.type}:${part.state?.status ?? ""}:${String(part.text ?? "").slice(0, 30)}`) : String(message.text ?? "").slice(0, 40) }))
+  console.log("CONFIRM receiptless", { receiptsAtCrash: receipts.length, texts, transcript })
+  expect(receipts.length).toBe(0)
+  expect(texts.some((text) => text.includes("Y-WAITING-FOR-G") || text.includes("Z-STILL-WAITING"))).toBe(false)
+  expect(texts.some((text) => text.includes("C-FINAL"))).toBe(true)
+  // The launch step the crash cut off (completed by restart, with no finish) is not a reply, so nothing is bundled.
+  expect(texts.some((text) => text.includes(SubagentCompletion.EARLIER_HEADING))).toBe(false)
+})), 30_000)

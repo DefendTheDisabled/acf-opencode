@@ -92,7 +92,13 @@ const RETRY = [1_000, 4_000, 15_000]
 const ROUNDS = 3
 
 /** One run: where it began, whether early sends stopped, and the async launches still owed as it began (F2). */
-type Run = { since?: number; blocked: boolean; debt: ReadonlyArray<SubagentCompletion.Launch> }
+type Run = {
+  since?: number
+  blocked: boolean
+  debt: ReadonlyArray<SubagentCompletion.Launch>
+  /** Launches a recovered run still owes with no recorded receipt, counted from its restart notice. */
+  recovered: ReadonlyArray<SubagentCompletion.Launch>
+}
 type Intent = {
   readonly id: string
   readonly cause: string
@@ -302,7 +308,7 @@ const make = (options?: Options) =>
       // A yield (async work it launched, in this run or before it, still owes it a result) is never an answer. The
       // whole run is read, so launch debt is placed at its receipt (confirmation N2); a reply's eligibility depends
       // only on what precedes it.
-      if (SubagentCompletion.eligibility(messages, run.debt).get(reply.id) !== true) return
+      if (SubagentCompletion.eligibility(messages, run.debt, run.recovered).get(reply.id) !== true) return
       const id = SubagentCompletion.earlyID(reply.id)
       if (yield* AttachedReturn.admitted(db, recovery.parentSessionID, id)) return
       // Passive under a stop covering the parent, or once this generation is marked by one (confirmation F6).
@@ -390,7 +396,7 @@ const make = (options?: Options) =>
         run.since === undefined
           ? SubagentCompletion.legacyRun(yield* store.messages({ sessionID: child, order: "asc" }))
           : yield* store.messages({ sessionID: child, order: "asc", afterSeq: run.since })
-      const selected = SubagentCompletion.select(messages, run.debt)
+      const selected = SubagentCompletion.select(messages, run.debt, run.recovered)
       const on = yield* enabled(child)
       const sent = (message: SessionMessage.Info) =>
         AttachedReturn.admitted(db, parent, SubagentCompletion.earlyID(message.id))
@@ -467,7 +473,7 @@ const make = (options?: Options) =>
           const refused = Effect.gen(function* () {
             return (yield* execution.isStopping(caller)) || (yield* fenced(caller))
           })
-          const run: Run = { blocked: false, debt: [] }
+          const run: Run = { blocked: false, debt: [], recovered: [] }
           const generation = { value: 0 }
           const admitted = Deferred.makeUnsafe<void, unknown>()
           while (true) {
@@ -560,7 +566,8 @@ const make = (options?: Options) =>
       const id = key(recovery.childSessionID, accepted.generation)
       if (observed.has(id)) return
       observed.add(id)
-      yield* watch(recovery, accepted.generation)
+      // The completion route first, so it exists whatever happens to the optional early-answer watcher; a watcher
+      // that cannot be set up degrades to ordered bundling in the final result (second confirmation R3).
       yield* fork(
         accepted.outcome.pipe(
           Effect.flatMap((info) =>
@@ -569,16 +576,33 @@ const make = (options?: Options) =>
           Effect.ensuring(Effect.sync(() => observed.delete(id))),
         ),
       )
+      yield* watch(recovery, accepted.generation).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.sync(() => {
+                const run = runs.get(id)
+                if (run !== undefined) run.blocked = true
+              }).pipe(
+                Effect.andThen(
+                  Effect.logError("Early subagent answer watcher could not start").pipe(
+                    Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                  ),
+                ),
+              ),
+        ),
+      )
     })
 
     const recover: Interface["recover"] = Effect.fn("SubagentJob.recover")(function* (background, recovery) {
-      // The run's own launch debt, as recorded when it began (confirmation N2); an older record without it reads the
-      // child's outstanding records now, which the answer rule places at their receipts.
-      const debt =
-        recovery.debt === undefined
-          ? yield* debtOf(recovery.childSessionID)
-          : recovery.debt.map((notificationID) => ({ notificationID }))
-      const run: Run = { since: recovery.since, blocked: false, debt }
+      // The run's own launch debt, as recorded when it began (confirmation N2). Launches the child still owes that
+      // the record does not hold (all of them, for an older record) lost their receipt in the crash: they count from
+      // the restart notice (second confirmation R1).
+      const debt = (recovery.debt ?? []).map((notificationID) => ({ notificationID }))
+      const recovered = (yield* debtOf(recovery.childSessionID)).filter(
+        (launch) => !debt.some((owed) => owed.notificationID === launch.notificationID),
+      )
+      const run: Run = { since: recovery.since, blocked: false, debt, recovered }
       const generation = { value: 0 }
       const attached = yield* jobs
         .attach({
@@ -683,12 +707,10 @@ const make = (options?: Options) =>
           if (target.record === undefined) {
             const current = yield* jobs.get(target.session)
             if (!(current?.status === "running" && (current.generation ?? 0) > intent.epoch)) {
+              // Captured before the interrupt, so the wait is bound to the execution this stop ends (R2).
+              const settles = yield* execution.closing(target.session)
               yield* execution.interrupt(target.session)
-              closing.push(
-                yield* execution
-                  .awaitInterrupted(target.session)
-                  .pipe(Effect.forkChild({ startImmediately: true })),
-              )
+              closing.push(yield* settles.pipe(Effect.forkChild({ startImmediately: true })))
             }
           }
           // Then cancel the captured generation. It reports the outcome that generation actually reached, also when
@@ -770,14 +792,21 @@ const make = (options?: Options) =>
       )
       return yield* Effect.gen(function* () {
         const own = yield* jobs.get(sessionID)
-        if (own?.status === "running" && own.type === "subagent")
-          yield* jobs.mark({ id: sessionID, generation: own.generation }, { cause: intent.cause })
+        const selected =
+          own?.status === "running" && own.type === "subagent" && (own.generation ?? 0) <= intent.epoch
+            ? own.generation
+            : undefined
+        if (selected !== undefined) yield* jobs.mark({ id: sessionID, generation: selected }, { cause: intent.cause })
         const resume = input?.resume === true && (yield* steered(sessionID))
+        // Audit F8: the stopped session's own execution is part of the closure the request waits for. It is captured
+        // before the interrupt, so the wait never extends to a successor (second confirmation R2).
+        const settles = yield* execution.closing(sessionID)
         const interrupted = yield* execution.interrupt(sessionID, resume ? { resume: true } : undefined)
-        // Audit F8: the stopped session's own interrupted execution is part of the closure the request waits for.
-        const closing = yield* execution
-          .awaitInterrupted(sessionID)
-          .pipe(Effect.forkChild({ startImmediately: true }))
+        // Without a person's steer to continue with, the stopped session's own invocation ends with the stop, also
+        // when its execution was already settling and the interrupt was not accepted: its run must not go on to drain
+        // input admitted before the stop (second confirmation R2). Queued input stays for a later real continuation.
+        if (selected !== undefined && !resume) yield* jobs.cancel(sessionID, { generation: selected })
+        const closing = yield* settles.pipe(Effect.forkChild({ startImmediately: true }))
         const targets: Target[] = []
         const walk = yield* Effect.exit(branch(sessionID, intent, targets).pipe(Effect.ensuring(Fiber.join(closing))))
         const status = Exit.isSuccess(walk) ? walk.value : "failed"

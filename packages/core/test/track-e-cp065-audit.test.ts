@@ -67,6 +67,11 @@ for (const mode of ["evidence control", "ordinary crossing", "after intent"] as 
         ;(w.rt.sessions as any).synthetic = (input: any) => input.metadata?.source === "subagent"
           ? controls.signal("admission").pipe(Effect.andThen(controls.hold("admission")), Effect.andThen(original(input)))
           : original(input)
+        // The delivery is held between its commit and its wake decision (at the version bump), so the stop registers
+        // and finishes in between: the wake decision must then find the stop and leave R asleep.
+        const bump = w.rt.jobs.bump
+        ;(w.rt.jobs as any).bump = controls.signal("bumped").pipe(Effect.andThen(controls.hold("bump")), Effect.andThen(bump))
+        yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.jobs as any).bump = bump }).pipe(Effect.andThen(controls.release("bump"))))
         const delivery = yield* w.rt.subagents.deliver({ ...info, recovery }).pipe(Effect.forkChild({ startImmediately: true }))
         yield* controls.reached("admission")
         const stop = yield* w.rt.subagents.stop(w.root.id).pipe(Effect.forkChild({ startImmediately: true }))
@@ -74,8 +79,10 @@ for (const mode of ["evidence control", "ordinary crossing", "after intent"] as 
         // The stop registers its intent only after the admission in progress has committed.
         expect(stop.pollUnsafe()).toBeUndefined()
         yield* controls.release("admission")
-        yield* Fiber.join(delivery)
+        yield* controls.reached("bumped")
         yield* Fiber.join(stop)
+        yield* controls.release("bump")
+        yield* Fiber.join(delivery)
       }
       yield* quiesce(w.rt)
       const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]

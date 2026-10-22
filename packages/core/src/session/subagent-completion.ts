@@ -31,14 +31,16 @@ export function text(message: SessionMessage.Info | undefined) {
 }
 
 /**
- * A finished reply: a completed, error-free assistant message that is not a tool-call step, a refusal, an error stop
- * or truncated output (`length`, which the runner continues). An `unknown` finish still ends a reply.
+ * A finished reply: a completed, error-free assistant message whose step ended (it has a finish; a step cut off by a
+ * crash or interrupt is completed without one) and that is not a tool-call step, a refusal, an error stop or
+ * truncated output (`length`, which the runner continues). An `unknown` finish still ends a reply.
  */
 export function final(message: SessionMessage.Info): message is SessionMessage.Assistant {
   return (
     message.type === "assistant" &&
     message.time.completed !== undefined &&
     message.error === undefined &&
+    message.finish !== undefined &&
     message.finish !== "tool-calls" &&
     message.finish !== "content-filter" &&
     message.finish !== "error" &&
@@ -58,17 +60,29 @@ export type Launch = { readonly notificationID?: string; readonly childID?: stri
  * its result is the message whose ID is the receipt's notificationID (receipts without one match the first unmatched
  * completion notice of that child). `debt` holds launches made before these messages and still owed at their start
  * (audit F2); a debt entry whose receipt is among the messages counts from that receipt, never earlier (confirmation
- * N2). Returns, per finished reply in order, whether it is an answer.
+ * N2). `recovered` holds launches a recovered run still owes whose receipt a crash lost: they count from the run's
+ * first restart notice, which follows every such launch made before the first crash. After several crashes in one run
+ * that errs toward treating a reply as a yield, never a yield as an answer (second confirmation R1). Returns, per
+ * finished reply in order, whether it is an answer.
  */
-export function eligibility(messages: ReadonlyArray<SessionMessage.Info>, debt: ReadonlyArray<Launch> = []) {
+export function eligibility(
+  messages: ReadonlyArray<SessionMessage.Info>,
+  debt: ReadonlyArray<Launch> = [],
+  recovered: ReadonlyArray<Launch> = [],
+) {
   const receipts = new Set(
     messages.flatMap((message) =>
       message.type === "assistant" ? message.content.flatMap((part) => launchOf(part)?.notificationID ?? []) : [],
     ),
   )
-  const pending: Launch[] = debt.filter((launch) => launch.notificationID === undefined || !receipts.has(launch.notificationID))
+  const unseen = (launch: Launch) => launch.notificationID === undefined || !receipts.has(launch.notificationID)
+  const pending: Launch[] = debt.filter(unseen)
+  const restart = messages.findIndex(
+    (message) => message.type === "synthetic" && record(message.metadata)?.notice === "restart",
+  )
   const result = new Map<SessionMessage.ID, boolean>()
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
+    if (index === restart) pending.push(...recovered.filter(unseen))
     if (message.type === "synthetic") {
       const metadata = record(message.metadata)
       if (metadata?.source !== "subagent" || metadata.reply !== undefined) continue
@@ -106,8 +120,12 @@ function launchOf(part: SessionMessage.Assistant["content"][number]): Launch | u
  * Run-bounded selection (CP-ocp-065 C-2) over one run's messages in stored order: the result is the last finished
  * reply; earlier answers are the other finished replies that are answers, oldest first. Yields never appear.
  */
-export function select(messages: ReadonlyArray<SessionMessage.Info>, debt: ReadonlyArray<Launch> = []) {
-  const answers = eligibility(messages, debt)
+export function select(
+  messages: ReadonlyArray<SessionMessage.Info>,
+  debt: ReadonlyArray<Launch> = [],
+  recovered: ReadonlyArray<Launch> = [],
+) {
+  const answers = eligibility(messages, debt, recovered)
   const finals = messages.filter(final)
   const result = finals.at(-1)
   const earlier = finals.slice(0, -1).filter((message) => answers.get(message.id) === true)

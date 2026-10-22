@@ -46,7 +46,7 @@ const execution = Layer.succeed(
     active: Effect.sync(() => new Set(activeSessions)),
     isActive: (sessionID) => Effect.sync(() => activeSessions.has(sessionID)),
     isStopping: () => Effect.succeed(false),
-    awaitInterrupted: () => Effect.void,
+    closing: () => Effect.succeed(Effect.void),
     resume: (sessionID) =>
       Effect.sync(() => {
         executionCalls.push(sessionID)

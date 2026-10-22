@@ -25,10 +25,11 @@ export interface Coordinator<Key, E, Reason = never> {
   /** Resolves once no execution is active for the key. Returns immediately when already idle and never starts work. */
   readonly awaitIdle: (key: Key) => Effect.Effect<void>
   /**
-   * Resolves once the key's interrupted execution, if one is still cleaning up, settles. Returns at once when the
-   * active execution is not stopping, so it never waits for a successor (CP-ocp-065 C-3).
+   * Captures the key's current execution, whatever its state, and returns an effect that resolves once that
+   * execution settles (at once when there is none). Bound to the captured execution, it never waits for a successor,
+   * including a successor later stopped by another request (CP-ocp-065 C-3).
    */
-  readonly awaitInterrupted: (key: Key) => Effect.Effect<void>
+  readonly closing: (key: Key) => Effect.Effect<Effect.Effect<void>>
 }
 
 /**
@@ -232,10 +233,10 @@ export const make = <Key, E, Reason = never>(options: {
         return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(awaitIdle(key)))
       })
 
-    const awaitInterrupted = (key: Key): Effect.Effect<void> =>
-      Effect.suspend(() => {
+    const closing = (key: Key): Effect.Effect<Effect.Effect<void>> =>
+      Effect.sync(() => {
         const execution = executions.get(key)
-        return execution?.stopping === true ? Deferred.await(execution.done).pipe(Effect.ignoreCause) : Effect.void
+        return execution === undefined ? Effect.void : Deferred.await(execution.done).pipe(Effect.ignoreCause)
       })
 
     const isStopping = (key: Key) => Effect.sync(() => executions.get(key)?.stopping === true)
@@ -248,6 +249,6 @@ export const make = <Key, E, Reason = never>(options: {
       wake,
       interrupt,
       awaitIdle,
-      awaitInterrupted,
+      closing,
     }
   })
