@@ -15,6 +15,8 @@ import { tmpdirScoped } from "./fixture/tmpdir"
 import { it } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { toolIdentity } from "./lib/tool"
+import { Global } from "@opencode/util/global"
+import { tempGlobalLayer } from "./fixture/global"
 
 const invocation = {
   ...toolIdentity,
@@ -25,8 +27,9 @@ const slash = (file: string) => file.replaceAll("\\", "/")
 
 function provide(requests: Permission.AssertInput[], denied?: string) {
   return Effect.provide(
-    AppNodeBuilder.build(LayerNode.group([FileAccess.node, Location.node]), [
+    AppNodeBuilder.build(LayerNode.group([FileAccess.node, Location.node, Global.node]), [
       Location.node.replace(tempLocationLayer),
+      Global.node.replace(tempGlobalLayer),
       Permission.node.replace(
         permissionLayer({
           assert: (input) =>
@@ -173,6 +176,87 @@ describe("FileAccess.authorizeRead", () => {
       expect(requests).toHaveLength(2)
       expect(requests[1].resources).toEqual([slash(path.join(git, "nested", "*"))])
       expect(Object.hasOwn(requests[1], "metadata")).toBe(false)
+    }).pipe(provide(requests))
+  })
+})
+
+describe("CP062 temp policy", () => {
+  it.live("exempts system-temp reads before guidance but preserves the read permission", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      const file = path.join(global.systemTmp!, "other-app", "missing.txt")
+      const error = yield* access.authorizeRead(file, invocation).pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Permission.BlockedError)
+      expect(requests.map((item) => item.action)).toEqual(["read"])
+    }).pipe(provide(requests, "read"))
+  })
+
+  it.live("refuses known writes irrespective of existence, then reviews only the same session/path", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      yield* Effect.promise(() => fs.mkdir(global.systemTmp!, { recursive: true }))
+      const file = path.join(global.systemTmp!, "existing.txt")
+      yield* Effect.promise(() => Bun.write(file, "original"))
+      for (const value of [file, path.join(global.systemTmp!, "missing.txt")]) {
+        const target = yield* access.resolve({ path: value, kind: "file" })
+        const first = yield* access
+          .authorizeExternal([target], invocation, undefined, { intent: "write" })
+          .pipe(Effect.flip)
+        expect(first.message).toContain("Refusing to write inside the shared OS temp root")
+        expect(first.message).toContain(global.tmp)
+        expect(first.message).toContain("repeat the identical request")
+        const count = requests.length
+        yield* access.authorizeExternal([target], invocation, undefined, { intent: "write" })
+        expect(requests.length).toBe(count + 1)
+        const other = yield* access
+          .authorizeExternal([target], { ...invocation, sessionID: Session.ID.make("ses_other_temp") }, undefined, {
+            intent: "write",
+          })
+          .pipe(Effect.flip)
+        expect(other.message).toContain("Refusing to write")
+      }
+      expect(requests.map((item) => item.action)).toEqual(["external_directory", "external_directory"])
+      expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("original")
+    }).pipe(provide(requests))
+  })
+
+  it.live("never bypasses scratch write permission or its evaluation hook", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      const target = yield* access.resolve({ path: path.join(global.tmp, "nested", "file.txt"), kind: "file" })
+      const error = yield* access
+        .authorizeExternal([target], invocation, undefined, { intent: "write" })
+        .pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Permission.BlockedError)
+      expect(requests).toHaveLength(1)
+      expect(requests[0].resources).toEqual([slash(path.join(global.tmp, "nested", "*"))])
+    }).pipe(provide(requests, "external_directory"))
+  })
+
+  it.live("shell paths retain the existing-directory fallback and repeated-request review", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      const existing = path.join(global.systemTmp!, "other-app")
+      yield* Effect.promise(() => fs.mkdir(existing, { recursive: true }))
+      const target = yield* access.resolve({ path: existing, kind: "directory" })
+      yield* access.authorizeExternal([target], invocation, undefined, { intent: "shell" })
+      expect(requests).toHaveLength(1)
+      const missing = yield* access.resolve({ path: path.join(existing, "invented"), kind: "directory" })
+      const error = yield* access
+        .authorizeExternal([missing], invocation, undefined, { intent: "shell" })
+        .pipe(Effect.flip)
+      expect(error.message).toContain("Refusing to write")
+      expect(requests).toHaveLength(1)
+      yield* access.authorizeExternal([missing], invocation, undefined, { intent: "shell" })
+      expect(requests).toHaveLength(2)
     }).pipe(provide(requests))
   })
 })

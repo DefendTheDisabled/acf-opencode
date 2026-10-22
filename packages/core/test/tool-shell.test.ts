@@ -3,7 +3,7 @@ import { realpathSync, watch } from "node:fs"
 import os from "os"
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Scope, Stream } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Schedule, Scope, Stream } from "effect"
 import { Money } from "@opencode/schema/money"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -39,12 +39,14 @@ import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { Tool } from "@opencode/core/tool"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir"
-import { tempGlobalLayer } from "./fixture/global"
+import { nestedTempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { Expected } from "./lib/session-message"
 import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { SessionEnvironment } from "@opencode/core/session/environment"
 
 const sessionID = Session.ID.make("ses_shell_tool_test")
 const sessionModel = Model.Ref.make({ id: Model.ID.make("test"), providerID: Provider.ID.make("test") })
@@ -131,6 +133,9 @@ const shellPluginSupervisor = makeLocationNode({
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
     Config.node,
+    FSUtil.node,
+    Global.node,
+    Location.node,
     Environment.node,
     FileAccess.node,
     Permission.node,
@@ -152,11 +157,12 @@ const nodes = LayerNode.group([
   filesystem,
   FSUtil.node,
   Global.node,
+  SessionEnvironment.node,
 ])
 const replacements = [
   SessionExecution.node.replace(executionNode),
   Permission.node.replace(permission),
-  Global.node.replace(tempGlobalLayer),
+  Global.node.replace(nestedTempGlobalLayer),
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
@@ -166,7 +172,7 @@ const it = testEffect(
 const permissionIt = testEffect(
   AppNodeBuilder.build(LayerNode.group([nodes, PermissionSaved.node]), [
     SessionExecution.node.replace(executionNode),
-    Global.node.replace(tempGlobalLayer),
+    Global.node.replace(nestedTempGlobalLayer),
     PluginSupervisor.node.replace(shellPluginSupervisor),
     offlineModels,
   ]),
@@ -288,6 +294,252 @@ const runPermissionCommand = (
     expect(yield* Queue.size(queue)).toBe(0)
     return { exit, requests }
   }).pipe(Effect.scoped, Effect.timeout(Duration.seconds(5)))
+
+describe("CP062 agent shell temp policy", () => {
+  it.live("remaps all temp names before hooks, preserves inherited variables and exports the validated handoff", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      reset()
+      return yield* withSession(directory.path, (registry) =>
+        Effect.gen(function* () {
+          const global = yield* Global.Service
+          const environments = yield* SessionEnvironment.Service
+          yield* environments.set(sessionID, {
+            ...process.env,
+            Temp: "wrong",
+            tmpdir: "wrong",
+            KEEP_CP062: "inherited",
+          } as Record<string, string>)
+          const hooks = yield* PluginHooks.Service
+          yield* hooks.register("shell", "create.before", (event) =>
+            Effect.sync(() => {
+              expect(event.env.TEMP).toBe(global.tmp)
+              expect(event.env.TMP).toBe(global.tmp)
+              expect(event.env.TMPDIR).toBe(global.tmp)
+              expect(event.env[Global.SYSTEM_TMP_ENV]).toBe(global.systemTmp)
+              expect(event.env.Temp).toBeUndefined()
+              expect(event.env.tmpdir).toBeUndefined()
+              expect(event.env.KEEP_CP062).toBe("inherited")
+            }),
+          )
+          const command = isWindows
+            ? 'Write-Output "$env:TEMP|$env:TMP|$env:TMPDIR|$env:OPENCODE_SYSTEM_TMPDIR|$env:KEEP_CP062"'
+            : 'printf "%s|%s|%s|%s|%s" "$TEMP" "$TMP" "$TMPDIR" "$OPENCODE_SYSTEM_TMPDIR" "$KEEP_CP062"'
+          const result = yield* executeTool(registry, call({ command }))
+          expect(result.status).toBe("completed")
+          const text = result.content?.[0]?.type === "text" ? result.content[0].text.trim() : ""
+          expect(text).toBe([global.tmp, global.tmp, global.tmp, global.systemTmp, "inherited"].join("|"))
+        }),
+      )
+    }),
+  )
+
+  it.live("plugin overrides are final and scanner authorization follows the actual child environment", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const override = path.join(directory.path, "override")
+      const active = path.join(directory.path, "active")
+      yield* Effect.promise(() => Promise.all([fs.mkdir(override), fs.mkdir(active)]))
+      reset()
+      return yield* withSession(active, (registry) =>
+        Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          yield* hooks.register("shell", "create.before", (event) =>
+            Effect.sync(() => {
+              event.env.TEMP = override
+              event.env.TMP = override
+              event.env.TMPDIR = override
+            }),
+          )
+          const command = isWindows
+            ? 'Set-Content -LiteralPath "$env:TEMP/file.txt" -Value ok; Get-Content -LiteralPath "$env:TEMP/file.txt"'
+            : 'printf ok > "$TMPDIR/file.txt"; cat "' + override.replaceAll("\\", "/") + '/file.txt"'
+          const result = yield* executeTool(registry, call({ command }))
+          expect(result.status).toBe("completed")
+          expect(result.metadata?.exit).toBe(0)
+          expect(yield* Effect.promise(() => Bun.file(path.join(override, "file.txt")).text())).toContain("ok")
+          expect(
+            assertions
+              .filter((request) => request.action === "external_directory")
+              .flatMap((request) => request.resources),
+          ).toEqual([path.join(override, "*").replaceAll("\\", "/")])
+        }),
+      )
+    }),
+  )
+
+  it.live("an invented shell temp directory returns guidance without killing subsequent tool execution", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      reset()
+      return yield* withSession(directory.path, (registry) =>
+        Effect.gen(function* () {
+          const global = yield* Global.Service
+          const missing = path.join(global.systemTmp!, "invented", "file.txt")
+          const command = isWindows ? `Set-Content -LiteralPath '${missing}' -Value ok` : `touch '${missing}'`
+          const result = yield* executeTool(registry, call({ command }))
+          expect(result.status).toBe("error")
+          expect(result.error?.message).toContain("Refusing to write inside the shared OS temp root")
+          expect(assertions).toEqual([])
+          expect(yield* Effect.promise(() => Bun.file(missing).exists())).toBe(false)
+          expect((yield* executeTool(registry, call({ command: cwdCommand }))).status).toBe("completed")
+        }),
+      )
+    }),
+  )
+
+  for (const portable of [false, true]) {
+    const test = isWindows ? permissionIt.live : permissionIt.live.skip
+    test(`${portable}: Get-ChildItem outside paths require approval, internal paths do not`, () =>
+      withScanner(
+        portable,
+        (registry, fixture) =>
+          Effect.gen(function* () {
+            const agents = yield* Agent.Service
+            yield* agents.transform((editor) =>
+              editor.update(toolIdentity.agent, (agent) => {
+                agent.permissions = [{ action: "shell", resource: "*", effect: "allow" }]
+              }),
+            )
+            const marker = path.join(fixture.active, "marker")
+            const command = `Get-ChildItem -LiteralPath '${fixture.outside}' -File | Sort-Object LastWriteTime; Set-Content -LiteralPath '${marker}' -Value done`
+            const denied = yield* runPermissionCommand(registry, command, marker, ["reject"])
+            expect(denied.requests).toMatchObject([
+              { action: "external_directory", resources: [path.join(fixture.outside, "*").replaceAll("\\", "/")] },
+            ])
+            expect(Exit.isFailure(denied.exit)).toBe(true)
+            expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+            const allowed = yield* runPermissionCommand(registry, command, marker, ["once"])
+            expect(allowed.exit).toMatchObject({
+              _tag: "Success",
+              value: { status: "completed", metadata: { exit: 0 } },
+            })
+            yield* Effect.promise(() => fs.rm(marker))
+            const internal = yield* runPermissionCommand(
+              registry,
+              command.replace(fixture.outside, fixture.active),
+              marker,
+              [],
+            )
+            expect(internal.requests).toEqual([])
+            expect(internal.exit).toMatchObject({
+              _tag: "Success",
+              value: { status: "completed", metadata: { exit: 0 } },
+            })
+          }),
+        "pwsh",
+      ))
+  }
+
+  permissionIt.live("scratch permission rules still allow, ask and deny in normal order", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      return yield* withSession(directory.path, (registry) =>
+        Effect.gen(function* () {
+          const global = yield* Global.Service
+          const agents = yield* Agent.Service
+          const hooks = yield* PluginHooks.Service
+          const evaluated: string[] = []
+          yield* hooks.register("permission", "evaluate", (event) =>
+            Effect.sync(() => {
+              evaluated.push(event.action)
+            }),
+          )
+          const marker = path.join(global.tmp, "permission-marker")
+          const command = isWindows ? `Set-Content -LiteralPath '${marker}' -Value done` : `touch '${marker}'`
+          const rules: Permission.Ruleset = [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "external_directory", resource: "*", effect: "ask" },
+            {
+              action: "external_directory",
+              resource: path.join(global.tmp, "*").replaceAll("\\", "/"),
+              effect: "allow",
+            },
+          ]
+          yield* agents.transform((editor) =>
+            editor.update(toolIdentity.agent, (agent) => {
+              agent.permissions = [...rules]
+            }),
+          )
+          expect((yield* runPermissionCommand(registry, command, marker, [])).exit).toMatchObject({
+            _tag: "Success",
+            value: { status: "completed", metadata: { exit: 0 } },
+          })
+          expect(evaluated).toContain("external_directory")
+          yield* Effect.promise(() => fs.rm(marker))
+          yield* agents.transform((editor) =>
+            editor.update(toolIdentity.agent, (agent) => {
+              agent.permissions = [...rules, { action: "external_directory", resource: "*", effect: "deny" }]
+            }),
+          )
+          const denied = yield* executeTool(registry, call({ command }))
+          expect(denied.status).toBe("error")
+          expect(denied.error?.message).toContain("Permission denied: external_directory")
+          expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+        }),
+      )
+    }),
+  )
+})
+
+describe("CP062 orphan-descendant shell settlement", () => {
+  for (const mode of ["exit", "timeout", "tool"] as const) {
+    const test = Bun.which("node") ? it.live : it.live.skip
+    test(mode, () =>
+      Effect.gen(function* () {
+        const directory = yield* tmpdirScoped()
+        const pid = path.join(directory.path, "orphan.pid")
+        const release = path.join(directory.path, "release")
+        const done = path.join(directory.path, "done")
+        const ready = path.join(directory.path, "shell.ready")
+        const exists = (file: string) =>
+          Effect.promise(() => Bun.file(file).exists()).pipe(
+            Effect.repeat({ until: Boolean, schedule: Schedule.spaced("10 millis") }),
+            Effect.timeout("5 seconds"),
+          )
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => Bun.write(release, "release")).pipe(Effect.andThen(exists(done)), Effect.ignore),
+        )
+        const args = [path.join(import.meta.dir, "fixture/shell-orphan.cjs"), "parent", pid, release, done]
+        const quote = (text: string) => `'${text.replaceAll("'", "''")}'`
+        const launch = isWindows
+          ? `$p = Start-Process -FilePath ${quote(Bun.which("node")!)} -ArgumentList @(${args.map((arg) => quote('"' + arg + '"')).join(",")}) -NoNewWindow -PassThru; $p.WaitForExit(); Write-Output foreground; Set-Content -LiteralPath ${quote(ready)} -Value ready; ${mode === "timeout" ? "Start-Sleep -Seconds 60" : "exit 0"}`
+          : `${quote(Bun.which("node")!)} ${args.map(quote).join(" ")}; printf 'foreground\\n'; touch ${quote(ready)}; ${mode === "timeout" ? "sleep 60" : "exit 0"}`
+        reset()
+        return yield* withSession(directory.path, (registry) =>
+          Effect.gen(function* () {
+            const shell = yield* Shell.Service
+            const output =
+              mode === "tool"
+                ? yield* executeTool(registry, call({ command: launch })).pipe(
+                    Effect.map((result) => {
+                      expect(result.status).toBe("completed")
+                      expect(result.metadata?.exit).toBe(0)
+                      return result.content?.[0]?.type === "text" ? result.content[0].text : ""
+                    }),
+                    Effect.timeout("5 seconds"),
+                  )
+                : yield* Effect.gen(function* () {
+                    const started = yield* shell.create({ command: launch, timeout: 0 })
+                    yield* exists(ready)
+                    if (mode === "timeout") yield* shell.timeout(started.id, 1)
+                    const result = yield* shell.result(started).pipe(Effect.timeout("5 seconds"))
+                    expect(result.info.status).toBe(mode === "timeout" ? "timeout" : "exited")
+                    if (mode === "exit") expect(result.info.exit).toBe(0)
+                    return result.capture?.output ?? ""
+                  })
+            expect(output).toContain("foreground")
+            expect(output).toContain("descendant-out")
+            expect(output).toContain("descendant-err")
+            const child = Number(yield* Effect.promise(() => Bun.file(pid).text()))
+            expect(() => process.kill(child, 0)).not.toThrow()
+            expect(yield* Effect.promise(() => Bun.file(done).exists())).toBe(false)
+          }),
+        )
+      }),
+    )
+  }
+})
 
 // Directory cases still document inherited limitations; fixed scanner cases require matching behavior.
 describe("ShellTool scanner permissions", () => {
@@ -1312,6 +1564,9 @@ describe("ShellTool", () => {
           ),
           deps: [
             Config.node,
+            FSUtil.node,
+            Global.node,
+            Location.node,
             Environment.node,
             FileAccess.node,
             Permission.node,

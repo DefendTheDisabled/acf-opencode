@@ -44,6 +44,11 @@ export interface ReadOptions {
   readonly siblingOf: Target
 }
 
+export interface ExternalOptions {
+  /** Read is the v1 default; shell paths have unknown intent and use the existence fallback. */
+  readonly intent: "read" | "write" | "shell"
+}
+
 export interface Interface {
   /** Resolve a lexical path and its permission resources, without requesting approval. */
   readonly resolve: (input: ResolveInput) => Effect.Effect<Target, FSUtil.Error>
@@ -52,6 +57,7 @@ export interface Interface {
     targets: readonly Target[],
     context: Invocation,
     metadata?: Permission.AssertInput["metadata"],
+    options?: ExternalOptions,
   ) => Effect.Effect<void, Error | SessionErrors.NotFoundError>
   /** Resolve a read target and obtain external-directory approval before read approval. */
   readonly authorizeRead: (
@@ -89,6 +95,9 @@ const layer = Layer.effect(
     const fs = yield* FSUtil.Service
     const location = yield* Location.Service
     const permission = yield* Permission.Service
+    const global = yield* Global.Service
+    const refused = new Map<string, Set<string>>()
+    const canon = (value: string) => FSUtil.normalizePath(value)
 
     const resolve = Effect.fn("FileAccess.resolve")(function* (input: ResolveInput) {
       const absolute = AbsolutePath.make(resolvePath(location.directory, input.path))
@@ -126,9 +135,55 @@ const layer = Layer.effect(
       targets: readonly Target[],
       context: Invocation,
       metadata?: Permission.AssertInput["metadata"],
+      options?: ExternalOptions,
     ) {
+      const roots =
+        location.workspaceID === undefined && global.systemTmp !== undefined
+          ? { system: canon(global.systemTmp), scratch: canon(global.tmp) }
+          : undefined
+      const reviewed: Target[] = []
+      for (const target of targets) {
+        if (!target.externalDirectory) continue
+        const intent = options?.intent ?? "read"
+        const full = roots ? canon(target.absolute) : target.absolute
+        if (roots && FSUtil.contains(roots.system, full)) {
+          // Read-only temp access skips only the external-directory gate, never the tool's own permission.
+          if (intent === "read") continue
+          if (!FSUtil.contains(roots.scratch, full)) {
+            const candidate = intent === "write" ? full : canon(target.externalDirectory.directory)
+            const exists =
+              intent === "shell" &&
+              (yield* fs.stat(candidate).pipe(
+                Effect.map(() => true),
+                Effect.orElseSucceed(() => false),
+              ))
+            const key = process.platform === "win32" ? candidate.toLowerCase() : candidate
+            const seen = refused.get(context.sessionID) ?? new Set<string>()
+            if (!exists && !seen.has(key)) {
+              if (seen.size >= 64) seen.clear()
+              seen.add(key)
+              refused.set(context.sessionID, seen)
+              return yield* Effect.fail(
+                new Error(
+                  [
+                    `Refusing to write inside the shared OS temp root: ${candidate}`,
+                    "",
+                    `${global.tmp} is the directory agents are authorized to use for temporary files,`,
+                    "and is where $TMPDIR / %TEMP% already resolve.",
+                    `Retry with ${path.join(global.tmp, path.basename(candidate))}, or another path beneath it.`,
+                    "",
+                    "If this exact path is genuinely required, repeat the identical request.",
+                    "It will follow the configured permission rules, including user review when approval is required.",
+                  ].join("\n"),
+                ),
+              )
+            }
+          }
+        }
+        reviewed.push(target)
+      }
       const external = Array.dedupeWith(
-        targets.flatMap((target) => (target.externalDirectory ? [target.externalDirectory] : [])),
+        reviewed.flatMap((target) => (target.externalDirectory ? [target.externalDirectory] : [])),
         (left, right) => left.resource === right.resource,
       )
       if (external.length === 0) return
@@ -164,4 +219,8 @@ const layer = Layer.effect(
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer, deps: [FSUtil.node, Location.node, Permission.node] })
+export const node = makeLocationNode({
+  service: Service,
+  layer,
+  deps: [FSUtil.node, Global.node, Location.node, Permission.node],
+})

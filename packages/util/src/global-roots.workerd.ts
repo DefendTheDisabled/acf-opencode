@@ -12,5 +12,7 @@ export function roots(app: string) {
     config: path.join(root, "config"),
     state: path.join(root, "state"),
     tmp: path.join(root, "tmp"),
+    // No shared local-OS temp policy on workerd's single writable storage root.
+    systemTmp: undefined as string | undefined,
   }
 }

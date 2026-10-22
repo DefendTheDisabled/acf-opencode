@@ -21,6 +21,7 @@ describe("global roots", () => {
       config: path.join(env.XDG_CONFIG_HOME, "opencode"),
       state: path.join(env.XDG_STATE_HOME, "opencode"),
       tmp: path.join(os.tmpdir(), "opencode"),
+      systemTmp: os.tmpdir(),
     })
   })
 
@@ -41,6 +42,7 @@ describe("global roots", () => {
       config: path.join(home, ".config", "opencode"),
       state: path.join(home, ".local", "state", "opencode"),
       tmp: path.join(os.tmpdir(), "opencode"),
+      systemTmp: os.tmpdir(),
     })
   })
 })
@@ -52,7 +54,14 @@ function run(env: Record<string, string>) {
       "-e",
       `const { roots } = await import(${JSON.stringify(module)}); console.log(JSON.stringify(roots("opencode")))`,
     ],
-    env: { ...process.env, ...env },
+    env: {
+      ...process.env,
+      TEMP: os.tmpdir(),
+      TMP: os.tmpdir(),
+      TMPDIR: os.tmpdir(),
+      OPENCODE_SYSTEM_TMPDIR: undefined,
+      ...env,
+    },
     stdout: "pipe",
     stderr: "pipe",
   })

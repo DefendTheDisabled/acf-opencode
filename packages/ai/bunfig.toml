@@ -1,0 +1,2 @@
+[test]
+preload = ["../util/src/test-temp-preload.ts"]

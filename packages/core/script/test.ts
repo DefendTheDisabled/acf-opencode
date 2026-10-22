@@ -2,7 +2,9 @@ import fs from "fs/promises"
 import path from "path"
 import { tmpdir } from "../test/fixture/tmpdir"
 import { GitEnvironment } from "../src/git-environment"
+import { TMP_ENV, containTemp } from "../test/tmp-root"
 
+await containTemp()
 await using directory = await tmpdir("oc-")
 const home = directory.path
 const temporary = path.join(home, "tmp")
@@ -32,6 +34,7 @@ const environment = {
   OPENCODE_CONFIG: undefined,
   OPENCODE_CONFIG_CONTENT: undefined,
   TMPDIR: temporary,
+  [TMP_ENV]: temporary,
   ...(process.platform === "win32" ? { USERPROFILE: home, TMP: temporary, TEMP: temporary } : {}),
 }
 

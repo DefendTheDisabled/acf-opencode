@@ -206,6 +206,7 @@ describe("current native and legacy parity gaps", () => {
           { resource: "Remove-Item victim", save: "Remove-Item *" },
         ],
         directories: [],
+        paths: [{ path: "victim" }],
       },
     },
     {
@@ -260,5 +261,23 @@ describe("legacy directory command behavior", () => {
       ],
       directories: ["/outside", "/elsewhere", "/stack"],
     })
+  })
+})
+
+describe("CP062 known filesystem-operand parser gaps", () => {
+  test.each([
+    {
+      command: "chmod 755 /outside/file",
+      legacy: [{ path: "/outside/file" }],
+      native: [{ path: "755" }, { path: "/outside/file" }],
+    },
+    { command: "rm 123", legacy: undefined, native: [{ path: "123" }] },
+    { command: "cat $'/outside/a'", legacy: undefined, native: [{ path: "/outside/a" }] },
+  ])("native retains literal words absent from legacy AST nodes: $command", async (fixture) => {
+    const legacy = await Effect.runPromise(ShellParse.scan(fixture.command, "/bin/bash", "/workspace"))
+    const native = await Effect.runPromise(ShellParse.scanPortable(fixture.command, "/bin/bash", "/workspace"))
+    expect(legacy.paths).toEqual(fixture.legacy ? [...fixture.legacy] : undefined)
+    expect(native.paths).toEqual([...fixture.native])
+    expect(native.commands.map((item) => item.resource)).toEqual(legacy.commands.map((item) => item.resource))
   })
 })

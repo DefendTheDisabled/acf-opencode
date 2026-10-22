@@ -1,5 +1,6 @@
 import os from "os"
 import path from "path"
+import { GlobalTemp } from "./global-temp.js"
 
 const home = os.homedir()
 const data = process.env.XDG_DATA_HOME || (home ? path.join(home, ".local", "share") : undefined)
@@ -14,6 +15,6 @@ export function roots(app: string) {
     cache: path.join(cache!, app),
     config: path.join(config!, app),
     state: path.join(state!, app),
-    tmp: path.join(os.tmpdir(), app),
+    ...GlobalTemp.paths(app),
   }
 }

@@ -8,9 +8,11 @@ import { Context, Effect, Layer } from "effect"
 import { roots } from "#global-roots"
 import { Flock } from "./flock.js"
 import { makeGlobalNode } from "./effect/app-node.js"
+import { GlobalTemp } from "./global-temp.js"
 
 const app = "opencode"
-const { data, cache, config, state, tmp } = roots(app)
+const { data, cache, config, state, tmp, systemTmp } = roots(app)
+export const SYSTEM_TMP_ENV = GlobalTemp.SYSTEM_TMP_ENV
 
 const paths = {
   get home() {
@@ -24,6 +26,7 @@ const paths = {
   config,
   state,
   tmp,
+  systemTmp,
 }
 
 export const Path = paths
@@ -39,6 +42,7 @@ export interface Interface {
   readonly config: string
   readonly state: string
   readonly tmp: string
+  readonly systemTmp?: string
   readonly bin: string
   readonly log: string
   readonly repos: string
@@ -53,6 +57,7 @@ export function make(input: Partial<Interface> = {}): Interface {
     config: Path.config,
     state: Path.state,
     tmp: input.tmp ?? Path.tmp,
+    systemTmp: Path.systemTmp,
     bin: Path.bin,
     log: Path.log,
     repos: Path.repos,
@@ -71,7 +76,14 @@ const acquire = (input: Partial<Interface>) =>
       ),
     )
     const canonicalTmp = yield* Effect.promise(() => fs.promises.realpath(service.tmp))
-    return Service.of({ ...service, tmp: input.tmp ?? canonicalTmp })
+    const system = service.systemTmp
+    const canonicalSystem =
+      input.systemTmp ?? (system === undefined ? undefined : yield* Effect.promise(() => fs.promises.realpath(system)))
+    return Service.of({
+      ...service,
+      tmp: input.tmp ?? canonicalTmp,
+      systemTmp: input.systemTmp ?? canonicalSystem,
+    })
   })
 
 const layer = Layer.effect(
