@@ -127,11 +127,20 @@ export function connectionGroups(integration: IntegrationInfo) {
 
 const groupValue = (methodID: string) => `group:${methodID}`
 
-// A count keeps several long labels from squeezing the integration name off the row.
+// A count keeps several long labels from squeezing the integration name off the row. A grouped method's rows count as
+// one connection, as the integration's own screen lists them (CP-ocp-058 S4): Core keeps one row per saved sign-in, not
+// per account, so counting the rows would overstate what is connected.
 export function connectionSummary(integration: IntegrationInfo) {
-  const connections = integration.connections
-  if (connections.length > 1) return `${connections.length} connections`
-  const connection = connections[0]
+  const groups = connectionGroups(integration)
+  const grouped = new Set(groups.flatMap((group) => group.rows.map((row) => row.id)))
+  const rest = integration.connections.filter(
+    (connection) => connection.type !== "credential" || !grouped.has(connection.id),
+  )
+  const count = groups.length + rest.length
+  if (count > 1) return `${count} connections`
+  const group = groups[0]
+  if (group) return group.label
+  const connection = rest[0]
   if (!connection) return ""
   return connection.type === "credential" ? connection.label : `$${connection.name}`
 }

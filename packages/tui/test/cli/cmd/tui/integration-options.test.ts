@@ -90,4 +90,52 @@ describe("connectionSummary", () => {
       ),
     ).toBe("2 connections")
   })
+
+  // CP-ocp-058 S4: while a method's rows are grouped on the integration's screen, they count as one connection there.
+  const subscription = {
+    id: "subscription",
+    type: "oauth" as const,
+    label: "Sign in",
+    group: { label: "Acme subscription" },
+  }
+  const row = (id: string, methodID = "subscription") => ({
+    type: "credential" as const,
+    method: "oauth" as const,
+    methodID,
+    id,
+    label: `Claude ${id}`,
+  })
+  const key = { type: "credential" as const, method: "key" as const, id: "cred_key", label: "Work key" }
+  const grouped = (value: Partial<IntegrationInfo>) =>
+    integration({
+      id: "acme",
+      name: "Acme",
+      methods: [subscription, { type: "key", label: "Key" }],
+      actions: [{ id: "manage", label: "Manage" }],
+      ...value,
+    })
+
+  test("counts a grouped method's saved sign-ins as one connection", () => {
+    expect(connectionSummary(grouped({ connections: [row("one"), row("again"), row("two"), key] }))).toBe(
+      "2 connections",
+    )
+  })
+
+  test("names the group when it is the only connection", () => {
+    expect(connectionSummary(grouped({ connections: [row("one"), row("again")] }))).toBe("Acme subscription")
+  })
+
+  test("counts every saved sign-in as before when grouping is not active", () => {
+    const connections = [row("one"), row("again"), row("two"), key]
+    // No action offered: Connect lists the rows one by one, so the summary counts them.
+    expect(connectionSummary(grouped({ connections, actions: undefined }))).toBe("4 connections")
+    // No group declared.
+    expect(connectionSummary(grouped({ connections, methods: [{ ...subscription, group: undefined }] }))).toBe(
+      "4 connections",
+    )
+    // Rows of another method are not part of the group.
+    expect(connectionSummary(grouped({ connections: [row("one"), row("other", "elsewhere"), key] }))).toBe(
+      "3 connections",
+    )
+  })
 })

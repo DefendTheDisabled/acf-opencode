@@ -790,3 +790,29 @@ test("removing the action while the grouped entry is focused gives the newly foc
     rows.app.renderer.destroy()
   }
 })
+
+test("the integration list counts a grouped method's sign-ins once, as the Anthropic screen shows them", async () => {
+  // Three saved sign-ins of the grouped method plus a key: two connections, as the account screen lists them.
+  const fixture = await renderConnect(
+    pool({
+      connections: [
+        saved("cred_one", "Claude one@example.com"),
+        saved("cred_again", "Claude one@example.com"),
+        saved("cred_two", "Claude two@example.com"),
+        keyRow,
+      ],
+    }),
+    { autoConnect: false },
+  )
+  try {
+    await fixture.app.waitForFrame((frame) => frame.includes("Connect an integration") && frame.includes("Acme"))
+    const line = fixture
+      .frame()
+      .split("\n")
+      .find((item) => item.includes("Acme"))
+    expect(line).toContain("2 connections")
+    expect(fixture.frame()).not.toContain("4 connections")
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
