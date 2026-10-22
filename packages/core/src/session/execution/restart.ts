@@ -171,11 +171,12 @@ export const layer = (options?: Options) =>
         }
 
         // The recovered run uses the same sealed whole-run loop and run-bounded selection as a launched one.
-        yield* subagents.recover(background, recovery)
-        yield* jobs.wait({ id: background.id }).pipe(
-          Effect.flatMap((result) => (result.info ? notify(result.info) : Effect.void)),
-          Effect.forkIn(scope),
-        )
+        // Its observer is bound to the recovered generation (M3); restart's suspended set decides the wake.
+        const accepted = yield* subagents.recover(background, recovery)
+        if (accepted === undefined) return
+        yield* subagents.observe(recovery, accepted, {
+          resume: () => (suspended.has(recovery.parentSessionID) ? false : undefined),
+        })
       })
 
       return Service.of({

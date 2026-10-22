@@ -129,6 +129,10 @@ export type StartInput = {
   metadata?: Record<string, unknown>
   recovery?: Recovery
   notificationID?: SessionMessage.ID
+  /** Registers a recoverable new generation as background from the outset, with its notice record (CP-ocp-065). */
+  background?: boolean
+  /** Marks a recovered generation carries over from its record. */
+  marks?: Marks
   run: Effect.Effect<string, unknown>
 }
 
@@ -145,6 +149,8 @@ export type WaitResult = {
 export type BlockInput = {
   id: string
   sessionID: SessionSchema.ID
+  /** Blocks on this generation only; returns undefined when the slot holds another (CP-ocp-065 M3). */
+  generation?: number
 }
 
 export type BlockResult = { type: "finished"; info: Info } | { type: "backgrounded"; info: Info }
@@ -160,8 +166,15 @@ export type BackgroundAllInput = {
  * the registry lock (a generation still installing its run mark, or sealed and settling).
  */
 export type Attach =
-  | { readonly type: "started"; readonly info: Info; readonly generation: number }
-  | { readonly type: "joined"; readonly info: Info; readonly generation: number }
+  | { readonly type: "started"; readonly info: Info; readonly generation: number; readonly outcome: Effect.Effect<Info> }
+  | {
+      readonly type: "joined"
+      readonly info: Info
+      readonly generation: number
+      readonly outcome: Effect.Effect<Info>
+      /** Whether the joined generation runs in the background (its caller is not blocked on it). */
+      readonly background: boolean
+    }
   | { readonly type: "wait"; readonly until: Effect.Effect<void> }
 
 /** A live generation for Stop's census (CP-ocp-065 C-3): running, or settled with its notice not yet acknowledged. */
@@ -178,7 +191,8 @@ export interface Interface {
   readonly start: (input: StartInput) => Effect.Effect<Info>
   readonly wait: (input: WaitInput) => Effect.Effect<WaitResult>
   readonly block: (input: BlockInput) => Effect.Effect<BlockResult | undefined>
-  readonly background: (id: string) => Effect.Effect<Info | undefined>
+  /** With `generation`, backgrounds that generation only (a replaced slot is untouched). */
+  readonly background: (id: string, options?: { readonly generation?: number }) => Effect.Effect<Info | undefined>
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
   /** Cancels the running generation; with `generation`, only that generation (a replaced slot is untouched). */
   readonly cancel: (id: string, options?: { readonly generation?: number }) => Effect.Effect<Info | undefined>
@@ -351,7 +365,9 @@ export const make = Effect.gen(function* () {
   const begin = <J>(
     input: StartInput,
     options: { readonly ready: boolean; readonly join: (existing: Active) => J },
-  ): Effect.Effect<{ readonly joined: J } | { readonly info: Info; readonly generation: number }> =>
+  ): Effect.Effect<
+    { readonly joined: J } | { readonly info: Info; readonly generation: number; readonly outcome: Effect.Effect<Info> }
+  > =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const started_at = yield* Clock.currentTimeMillis
@@ -366,6 +382,7 @@ export const make = Effect.gen(function* () {
             if (existing?.info.status === "running") return [{ joined: options.join(existing) }, jobs]
             const scope = yield* Scope.fork(state.scope, "parallel")
             const generation = ++counter.generations
+            const background = input.background === true && input.recovery !== undefined
             const job: Active = {
               info: {
                 id: input.id,
@@ -374,20 +391,24 @@ export const make = Effect.gen(function* () {
                 status: "running" as const,
                 started_at,
                 metadata: input.metadata,
-                ...(input.notificationID ? { notificationID: input.notificationID } : {}),
+                ...(input.notificationID || background
+                  ? { notificationID: input.notificationID ?? SessionMessage.ID.create() }
+                  : {}),
+                ...(input.marks?.cause !== undefined ? { cause: input.marks.cause } : {}),
                 generation,
               },
               done,
               backgrounded,
               scope,
               blockingSessions: new Map<SessionSchema.ID, number>(),
-              isBackgrounded: false,
+              isBackgrounded: background,
               consumed: false,
               recovery: input.recovery,
               generation,
               gate: gate(options.ready),
-              marks: {},
+              marks: input.marks ?? {},
             }
+            if (background) yield* persistBackground(job)
             return [{ info: snapshot(job), scope, generation }, new Map(jobs).set(input.id, job)]
           }),
         )
@@ -399,7 +420,7 @@ export const make = Effect.gen(function* () {
             Effect.asVoid,
             Effect.forkIn(result.scope, { startImmediately: true }),
           )
-        return { info: result.info, generation: result.generation }
+        return { info: result.info, generation: result.generation, outcome: Deferred.await(done) }
       }),
     )
 
@@ -416,11 +437,17 @@ export const make = Effect.gen(function* () {
         if (!existing.gate.ready) return { type: "wait", until: Deferred.await(existing.gate.readied) }
         if (existing.gate.sealed) return { type: "wait", until: Deferred.await(existing.done).pipe(Effect.asVoid) }
         existing.gate.reservations++
-        return { type: "joined", info: snapshot(existing), generation: existing.generation }
+        return {
+          type: "joined",
+          info: snapshot(existing),
+          generation: existing.generation,
+          outcome: Deferred.await(existing.done),
+          background: existing.isBackgrounded,
+        }
       },
     })
     if ("joined" in result) return result.joined
-    return { type: "started" as const, info: result.info, generation: result.generation }
+    return { type: "started" as const, info: result.info, generation: result.generation, outcome: result.outcome }
   })
 
   const find = (jobs: Map<string, Active>, id: string, generation: number) => {
@@ -555,7 +582,7 @@ export const make = Effect.gen(function* () {
   const block: Interface["block"] = Effect.fnUntraced(function* (input) {
     const result = yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [BlockStart, Map<string, Active>] => {
       const job = jobs.get(input.id)
-      if (!job) return [{ type: "missing" }, jobs]
+      if (!job || (input.generation !== undefined && job.generation !== input.generation)) return [{ type: "missing" }, jobs]
       if (job.info.status !== "running") return [{ type: "finished", info: snapshot(job), generation: job.scope }, jobs]
       if (job.isBackgrounded) return [{ type: "backgrounded", info: snapshot(job) }, jobs]
       return [
@@ -595,11 +622,12 @@ export const make = Effect.gen(function* () {
     return next
   })
 
-  const background: Interface["background"] = Effect.fn("Job.background")(function* (id) {
+  const background: Interface["background"] = Effect.fn("Job.background")(function* (id, options) {
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [BackgroundResult, Map<string, Active>]> {
         const job = jobs.get(id)
+        if (job && options?.generation !== undefined && job.generation !== options.generation) return [{}, jobs]
         // Recoverable work may finish before the caller backgrounds it.
         if (!job || (job.info.status !== "running" && !job.recovery)) return [{}, jobs]
         if (job.isBackgrounded) return [{ info: snapshot(job) }, jobs]

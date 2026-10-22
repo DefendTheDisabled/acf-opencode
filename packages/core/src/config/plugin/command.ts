@@ -108,9 +108,10 @@ export const Plugin = define({
                     description: command.description ?? name,
                   }
                   // CP-ocp-065 C-2: register the child's Job, then admit its prompt.
-                  const started = yield* subagents
+                  const accepted = yield* subagents
                     .launch({
                       recovery,
+                      background: true,
                       admit: sessions.prompt({
                         ...input.prompt,
                         sessionID: child.id,
@@ -119,14 +120,13 @@ export const Plugin = define({
                       }),
                     })
                     .pipe(
-                      Effect.as(true),
                       Effect.catchTag("SubagentJob.CallerStoppingError", () =>
                         Effect.logWarning("Subagent command not started: its session is stopping", {
                           sessionID: parent.id,
-                        }).pipe(Effect.as(false)),
+                        }).pipe(Effect.as(undefined)),
                       ),
                     )
-                  if (started) yield* subagents.background(recovery)
+                  if (accepted !== undefined) yield* subagents.observe(recovery, accepted)
                   return
                 }
                 if (agent !== undefined) {

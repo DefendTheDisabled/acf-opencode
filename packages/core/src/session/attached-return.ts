@@ -2,7 +2,7 @@ export * as AttachedReturn from "./attached-return.js"
 
 import type { Entry } from "@opencode/schema/config"
 import { and, eq } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { Config } from "../config.js"
 import type { Database } from "../database/database.js"
 import type { Instance } from "../instance/service.js"
@@ -39,14 +39,16 @@ export const enabled = Effect.fnUntraced(function* (
 ) {
   const session = yield* store.get(sessionID)
   if (session === undefined) return false
-  return yield* Config.Service.use((config) => config.entries()).pipe(
+  // A location graph without Config (a test host or embedder) reads as off.
+  return yield* Effect.serviceOption(Config.Service).pipe(
+    Effect.flatMap((config) => (Option.isSome(config) ? config.value.entries() : Effect.succeed([]))),
     instances.provide(session),
     Effect.map(enabledIn),
     Effect.orElseSucceed(() => false),
   )
 })
 
-/** Whether a notice with this id is already in the session's inbox or transcript (native lookup order). */
+/** Whether a notice with this id is already in the session's inbox or transcript as a synthetic row (native order). */
 export const admitted = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
@@ -56,14 +58,22 @@ export const admitted = Effect.fnUntraced(function* (
   const pending = yield* db
     .select({ id: SessionInboxTable.id })
     .from(SessionInboxTable)
-    .where(and(eq(SessionInboxTable.id, id), eq(SessionInboxTable.session_id, sessionID)))
+    .where(
+      and(eq(SessionInboxTable.id, id), eq(SessionInboxTable.session_id, sessionID), eq(SessionInboxTable.type, "synthetic")),
+    )
     .get()
     .pipe(Effect.orDie)
   if (pending !== undefined) return true
   const message = yield* db
     .select({ id: SessionMessageTable.id })
     .from(SessionMessageTable)
-    .where(and(eq(SessionMessageTable.id, id), eq(SessionMessageTable.session_id, sessionID)))
+    .where(
+      and(
+        eq(SessionMessageTable.id, id),
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "synthetic"),
+      ),
+    )
     .get()
     .pipe(Effect.orDie)
   return message !== undefined

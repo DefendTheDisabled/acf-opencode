@@ -8,10 +8,16 @@ type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 export const NO_TEXT = "Subagent completed without a text response."
 /** Result of a run with no finished reply of its own (CP-ocp-065 C-2). */
 export const NO_TEXT_RUN = "Subagent completed without a text response in this run."
-export const EARLIER_HEADING = "Earlier replies in this run (read together with the reply above):"
+export const EARLIER_HEADING = "Earlier answers in this run, not delivered before (oldest first):"
+export const FINAL_HEADING = "Final answer:"
 export const LAST_REPLY = "Last reply (written before that result could arrive):"
 export const EARLY_HEADING =
   "Reply written before your follow-up was read. The subagent is still working on the follow-up; its reply will follow."
+export const alreadySent = (id: string) =>
+  `Subagent completed without a new answer in this run; its last answer (message ${id}) was already delivered.`
+
+/** Tool metadata kinds of the subagent tool's receipts (CP-ocp-065 C-2; reworded by CP-ocp-066). */
+export type Receipt = "started" | "joined-async" | "joined-sync"
 
 export function text(message: SessionMessage.Info | undefined) {
   if (message?.type !== "assistant") return NO_TEXT
@@ -25,8 +31,8 @@ export function text(message: SessionMessage.Info | undefined) {
 }
 
 /**
- * A finished reply: a completed, error-free assistant message that is not a tool-call step, a refusal or an error
- * stop. A `length` or `unknown` finish still ends a reply (some providers report `unknown` for a normal end).
+ * A finished reply: a completed, error-free assistant message that is not a tool-call step, a refusal, an error stop
+ * or truncated output (`length`, which the runner continues). An `unknown` finish still ends a reply.
  */
 export function final(message: SessionMessage.Info): message is SessionMessage.Assistant {
   return (
@@ -35,23 +41,61 @@ export function final(message: SessionMessage.Info): message is SessionMessage.A
     message.error === undefined &&
     message.finish !== "tool-calls" &&
     message.finish !== "content-filter" &&
-    message.finish !== "error"
+    message.finish !== "error" &&
+    message.finish !== "length"
   )
+}
+
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+
+/**
+ * Answer or yield (CP-ocp-065 C-2, v1 CP-032): a finished reply is an answer when every async subagent the child
+ * launched before it has its result in the transcript before it. A launch is an async receipt of the subagent tool;
+ * its result is the message whose ID is the receipt's notificationID (receipts without one match the first unmatched
+ * completion notice of that child). Returns, per finished reply in order, whether it is an answer.
+ */
+export function eligibility(messages: ReadonlyArray<SessionMessage.Info>) {
+  const pending: { readonly notificationID?: string; readonly childID?: string }[] = []
+  const result = new Map<SessionMessage.ID, boolean>()
+  for (const message of messages) {
+    if (message.type === "synthetic") {
+      const metadata = record(message.metadata)
+      if (metadata?.source !== "subagent" || metadata.reply !== undefined) continue
+      const exact = pending.findIndex((launch) => launch.notificationID === message.id)
+      const index =
+        exact >= 0
+          ? exact
+          : pending.findIndex((launch) => launch.notificationID === undefined && launch.childID === metadata.childID)
+      if (index >= 0) pending.splice(index, 1)
+      continue
+    }
+    if (message.type !== "assistant") continue
+    if (final(message)) result.set(message.id, pending.length === 0)
+    for (const part of message.content) {
+      if (part.type !== "tool" || part.name !== "subagent" || part.state.status !== "completed") continue
+      const metadata = record(part.state.metadata)
+      if (metadata?.status !== "running") continue
+      if (metadata.receipt === "joined-async" || metadata.receipt === "joined-sync") continue
+      pending.push({
+        ...(typeof metadata.notificationID === "string" ? { notificationID: metadata.notificationID } : {}),
+        ...(typeof metadata.sessionID === "string" ? { childID: metadata.sessionID } : {}),
+      })
+    }
+  }
+  return result
 }
 
 /**
  * Run-bounded selection (CP-ocp-065 C-2) over one run's messages in stored order: the result is the last finished
- * reply; earlier candidates are finished replies followed by a user message (a follow-up), latest first.
+ * reply; earlier answers are the other finished replies that are answers, oldest first. Yields never appear.
  */
 export function select(messages: ReadonlyArray<SessionMessage.Info>) {
-  const finals = messages.flatMap((message, index) => (final(message) ? [{ message, index }] : []))
+  const answers = eligibility(messages)
+  const finals = messages.filter(final)
   const result = finals.at(-1)
-  const earlier = finals
-    .slice(0, -1)
-    .filter((entry) => messages.slice(entry.index + 1).some((message) => message.type === "user"))
-    .map((entry) => entry.message)
-    .toReversed()
-  return { result: result?.message, earlier }
+  const earlier = finals.slice(0, -1).filter((message) => answers.get(message.id) === true)
+  return { result, earlier }
 }
 
 /** Messages of a run with no stored mark: everything after the child's last user message (older records). */
@@ -60,34 +104,40 @@ export function legacyRun(messages: ReadonlyArray<SessionMessage.Info>) {
   return last < 0 ? messages : messages.slice(last + 1)
 }
 
-/** Stable id of an earlier reply's early notice in the caller (DD-2 B); its presence means the reply was sent. */
+/** Stable id of an earlier answer's early notice in the caller (DD-2 B); its presence means the answer was sent. */
 export const earlyID = (replyID: SessionMessage.ID) => SessionMessage.ID.make(`${replyID}-early`)
 
-const body = (message: SessionMessage.Info | undefined) => (message === undefined ? NO_TEXT_RUN : text(message))
-
-/** The completed result: the run's reply, any undelivered-result headers, then any earlier replies. */
+/**
+ * The completed result: undelivered-result headers, then any earlier answers not delivered before (oldest first),
+ * then the run's final answer. With no earlier answers the body is the reply alone.
+ */
 export function compose(input: {
   readonly result: SessionMessage.Info | undefined
+  readonly sent?: boolean
   readonly earlier: ReadonlyArray<SessionMessage.Assistant>
   readonly undelivered: ReadonlyArray<Recovery>
   readonly sessionID: string
 }) {
-  const reply = body(input.result)
+  const reply =
+    input.result === undefined ? NO_TEXT_RUN : input.sent === true ? alreadySent(input.result.id) : text(input.result)
   const head = input.undelivered.map(
     (recovery) =>
       `Incomplete: the result of async subagent ${recovery.description} (sessionID ${recovery.childSessionID}) could not be delivered to this agent. To recover it, continue this agent (sessionID ${input.sessionID}) and ask it to continue ${recovery.childSessionID}.`,
   )
-  const main = head.length === 0 ? reply : [...head, "", LAST_REPLY, reply].join("\n")
-  if (input.earlier.length === 0) return main
-  return [
-    main,
-    "",
-    EARLIER_HEADING,
-    ...input.earlier.map((message, index) => `${index + 1}. Message ${message.id}:\n${text(message)}`),
-  ].join("\n")
+  const earlier =
+    input.earlier.length === 0
+      ? []
+      : [
+          EARLIER_HEADING,
+          ...input.earlier.map((message, index) => `${index + 1}. Message ${message.id}:\n${text(message)}`),
+          "",
+          FINAL_HEADING,
+        ]
+  const body = [...earlier, reply].join("\n")
+  return head.length === 0 ? body : [...head, "", LAST_REPLY, body].join("\n")
 }
 
-/** The notice wrapper shared by completion, recovery and early replies. */
+/** The notice wrapper shared by completion, recovery and early answers. */
 export function notice(recovery: Recovery, state: Job.Status, content: string) {
   return `<subagent sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}">\n${content}\n</subagent>`
 }
