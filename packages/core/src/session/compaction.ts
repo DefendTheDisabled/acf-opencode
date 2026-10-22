@@ -528,8 +528,8 @@ export const layer = Layer.effect(
       const recent = summary ? SessionRecentText.kept(summary) : ""
 
       // A user message and everything after it, up to the next one, is one exchange: kept or dropped whole. A
-      // request-only user message (a plugin's tail) starts no exchange of its own: it stays with the one before it, so
-      // it is never kept in place of the latest real exchange (ACF CP-ocp-063).
+      // request-only user message (a plugin's tail) joins the exchange before it when there is one (including the
+      // previous summary's kept text), so it is never kept in place of the latest real exchange (ACF CP-ocp-063).
       const exchanges = request.messages.slice(end).reduce<string[]>(
         (groups, message) => {
           const text = flattenMessage(message)
