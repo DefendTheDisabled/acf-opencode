@@ -2826,7 +2826,10 @@ test.each([44, 100])("CP-054 compaction retry reload, live updates and terminal 
     durable: { aggregateID: session.id, seq: 1, version: 1 },
     data: { sessionID: session.id, attempt: 3, at: Date.now() + 2_523_000, error },
   })
-  await setup.waitForFrame((frame) => frame.includes("Retrying in 43m") && frame.includes("attempt 3"))
+  // The retry line wraps at width 44, and where it wraps depends on the local clock's width ("1:27 AM" vs "10:27 AM"),
+  // so read the frame with whitespace collapsed rather than per line.
+  const flat = (frame: string) => frame.replace(/\s+/g, " ")
+  await setup.waitForFrame((frame) => frame.includes("Retrying in 43m") && flat(frame).includes("attempt 3"))
   expect(reads).toBe(before)
   setup.events.emit({
     id: "evt_compaction_retry_2",
@@ -2835,7 +2838,7 @@ test.each([44, 100])("CP-054 compaction retry reload, live updates and terminal 
     durable: { aggregateID: session.id, seq: 2, version: 1 },
     data: { sessionID: session.id, attempt: 4, at: Date.now() - 1, error },
   })
-  await setup.waitForFrame((frame) => frame.includes("Retrying now") && frame.includes("attempt 4"))
+  await setup.waitForFrame((frame) => frame.includes("Retrying now") && flat(frame).includes("attempt 4"))
   setup.events.emit({
     id: "evt_compaction_end",
     created: 4,
