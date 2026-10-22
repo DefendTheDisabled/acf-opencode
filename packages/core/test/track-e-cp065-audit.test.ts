@@ -2,6 +2,7 @@
 // adopted as regression tests for audit findings F1-F11. Each pair runs a contract case and its confusable control.
 import { expect } from "bun:test"
 import { Effect, Fiber, Layer } from "effect"
+import { SessionNotice } from "@opencode/core/session/notice"
 import { testEffect } from "./lib/effect"
 import { Controls, buildRuntime, callTool, gatedSay, globalAt, newDir, newWorld, probe, quiesce, ready, say, sayWithHook, starts, textsOf, until, vacuumInto } from "./track-e-harness"
 
@@ -31,11 +32,13 @@ for (const direct of [false, true])
       expect(yield* Fiber.join(stop)).toBe(true)
     })), 20_000)
 
-// Opposite controls: a pre-marked evidence notice stays passive; the same late notice must be passive when Stop
-// marks it while its already-computed ordinary admission is blocked at the write boundary.
-for (const premarked of [true, false])
-  it.live(`audit delivery crossing Stop: ${premarked ? "evidence control" : "ordinary crossing"}`, () =>
-    probe(`audit-delivery-${premarked}`, (t) => Effect.gen(function* () {
+// Fix (F6, confirmation F6): each admission attempt classifies and commits under the lock a stop takes to register
+// its intent. Three cases: a pre-marked evidence notice stays passive (control); an ordinary admission already
+// committing when the stop begins finishes first, as input the stop finds, and is never woken afterwards; one that
+// begins once the intent exists is a stored notice and never wakes the receiver.
+for (const mode of ["evidence control", "ordinary crossing", "after intent"] as const)
+  it.live(`audit delivery crossing Stop: ${mode}`, () =>
+    probe(`audit-delivery-${mode.replace(" ", "-")}`, (t) => Effect.gen(function* () {
       const controls = new Controls()
       const w = yield* newWorld({ trace: t, controls, config: ON, wake: true, rootPrompt: "[[R]] parent", steps: { R: [() => say("R-idle"), () => say("ORPHAN-AFTER-STOP")] } })
       yield* until("root idle", () => Effect.gen(function* () { return textsOf(t, "R").includes("R-idle") && !(yield* w.rt.execution.isActive(w.root.id)) }))
@@ -44,21 +47,44 @@ for (const premarked of [true, false])
       yield* w.rt.jobs.start({ id: child.id, type: "subagent", recovery, run: Effect.succeed("C-done") })
       yield* w.rt.jobs.wait({ id: child.id })
       const info = (yield* w.rt.jobs.background(child.id))!
-      if (premarked) yield* w.rt.jobs.mark({ id: child.id, generation: info.generation }, { evidence: true })
-      const original = w.rt.sessions.synthetic
-      ;(w.rt.sessions as any).synthetic = (input: any) => input.metadata?.source === "subagent"
-        ? controls.signal("admission").pipe(Effect.andThen(controls.hold("admission")), Effect.andThen(original(input)))
-        : original(input)
-      yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.sessions as any).synthetic = original }).pipe(Effect.andThen(controls.release("admission"))))
-      const delivery = yield* w.rt.subagents.deliver({ ...info, recovery }).pipe(Effect.forkChild({ startImmediately: true }))
-      yield* controls.reached("admission")
-      yield* w.rt.subagents.stop(w.root.id)
+      if (mode === "evidence control") yield* w.rt.jobs.mark({ id: child.id, generation: info.generation }, { evidence: true })
       const before = w.rt.script.count("R")
-      yield* controls.release("admission")
-      yield* Fiber.join(delivery)
+      const original = w.rt.sessions.synthetic
+      const interrupt = w.rt.execution.interrupt
+      yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.sessions as any).synthetic = original; (w.rt.execution as any).interrupt = interrupt }).pipe(Effect.andThen(controls.release("admission")), Effect.andThen(controls.release("stopping"))))
+      if (mode === "after intent") {
+        // Hold the stop after it registered its intent, then deliver.
+        ;(w.rt.execution as any).interrupt = (id: any, options: any) => id === w.root.id
+          ? controls.signal("stopping").pipe(Effect.andThen(controls.hold("stopping")), Effect.andThen(interrupt(id, options)))
+          : interrupt(id, options)
+        const stop = yield* w.rt.subagents.stop(w.root.id).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* controls.reached("stopping")
+        yield* w.rt.subagents.deliver({ ...info, recovery })
+        yield* controls.release("stopping")
+        yield* Fiber.join(stop)
+      } else {
+        ;(w.rt.sessions as any).synthetic = (input: any) => input.metadata?.source === "subagent"
+          ? controls.signal("admission").pipe(Effect.andThen(controls.hold("admission")), Effect.andThen(original(input)))
+          : original(input)
+        const delivery = yield* w.rt.subagents.deliver({ ...info, recovery }).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* controls.reached("admission")
+        const stop = yield* w.rt.subagents.stop(w.root.id).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.sleep(50)
+        // The stop registers its intent only after the admission in progress has committed.
+        expect(stop.pollUnsafe()).toBeUndefined()
+        yield* controls.release("admission")
+        yield* Fiber.join(delivery)
+        yield* Fiber.join(stop)
+      }
       yield* quiesce(w.rt)
-      console.log("AUDIT stop-crossing", { premarked, before, after: w.rt.script.count("R") })
+      const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]
+      const row = rows.find((row) => row.id === info.notificationID)
+      const marker = (row?.payload?.metadata ?? row?.metadata)?.[SessionNotice.KEY]
+      console.log("AUDIT stop-crossing", { mode, before, after: w.rt.script.count("R"), stored: marker !== undefined })
+      expect(row).toBeDefined()
       expect(w.rt.script.count("R")).toBe(before)
+      if (mode === "ordinary crossing") expect(marker).toBeUndefined()
+      else expect(marker).toMatchObject({ producer: "subagent" })
     })), 20_000)
 
 // A running generation appears between restart's initial census and its recover call. Only timing is intercepted;
@@ -269,26 +295,33 @@ it.live("audit a launch waiting behind a seal rechecks its caller's stop fence",
     expect(exit._tag).toBe("Failure")
   })), 20_000)
 
-for (const when of ["admit", "attach"])
+// Fix (F4; confirmation fixture review): interruption pending when `attach` returns (the acquired generation is
+// latched before any preparation) and interruption during admission both settle the generation and run nothing.
+// Interruption that lands while readiness is being published, after admission, leaves a launched async run that is
+// observed: its notice still reaches the caller.
+for (const when of ["attach", "admit", "publication"] as const)
   it.live(`audit interruption while acquiring launch ownership: ${when}`, () =>
     probe(`audit-acquire-${when}`, (t) => Effect.gen(function* () {
       const controls = new Controls()
-      const w = yield* newWorld({ trace: t, controls, config: ON, rootPrompt: "[[R]] parent", steps: { C: [() => say("C-done")] } })
-      yield* Effect.addFinalizer(() => controls.release("critical"))
+      const w = yield* newWorld({ trace: t, controls, config: ON, rootPrompt: "[[R]] parent", steps: { C: [() => gatedSay(controls, "c", "C-done")] } })
+      yield* Effect.addFinalizer(() => controls.release("critical").pipe(Effect.andThen(controls.release("c"))))
       const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
-      const original = w.rt.kv.set
+      const latch = controls.signal("critical").pipe(Effect.andThen(controls.hold("critical")))
+      const attach = w.rt.jobs.attach
+      const set = w.rt.kv.set
+      yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.jobs as any).attach = attach; (w.rt.kv as any).set = set }))
+      if (when === "attach")
+        (w.rt.jobs as any).attach = (input: any) => attach(input).pipe(Effect.tap((accepted: any) => input.id === child.id && accepted.type === "started" ? latch : Effect.void))
       let held = false
-      if (when === "attach") {
-        ;(w.rt.kv as any).set = (key: string, value: any) => original(key, value).pipe(Effect.tap(() => {
+      if (when === "publication")
+        (w.rt.kv as any).set = (key: string, value: any) => set(key, value).pipe(Effect.tap(() => {
           if (held || !key.startsWith("job.background/") || value.id !== child.id) return Effect.void
           held = true
-          return controls.signal("critical").pipe(Effect.andThen(controls.hold("critical")))
+          return latch
         }))
-        yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.kv as any).set = original }))
-      }
       const prompt = w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] actual prompt", resume: false })
       const launch = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
-        admit: when === "admit" ? controls.signal("critical").pipe(Effect.andThen(controls.hold("critical")), Effect.andThen(prompt)) : prompt,
+        admit: when === "admit" ? latch.pipe(Effect.andThen(prompt)) : prompt,
       }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
       yield* controls.reached("critical")
       const interrupt = yield* Fiber.interrupt(launch).pipe(Effect.forkChild({ startImmediately: true }))
@@ -297,8 +330,18 @@ for (const when of ["admit", "attach"])
       yield* Fiber.join(interrupt)
       yield* Effect.sleep(40)
       const job = yield* w.rt.jobs.get(child.id)
-      console.log("AUDIT acquire-interruption", { when, job: job?.status, active: yield* w.rt.execution.isActive(child.id) })
-      expect(job?.status).not.toBe("running")
+      console.log("AUDIT acquire-interruption", { when, job: job?.status, requests: w.rt.script.count("C") })
+      if (when !== "publication") {
+        expect(job?.status).not.toBe("running")
+        expect(w.rt.script.count("C")).toBe(0)
+        return
+      }
+      expect(job?.status).toBe("running")
+      yield* controls.release("c")
+      yield* until("C's notice reached R", () => Effect.gen(function* () {
+        const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]
+        return rows.some((row) => row.type === "synthetic" && (row.payload?.metadata ?? row.metadata)?.childID === child.id)
+      }).pipe(Effect.orDie))
     })), 20_000)
 
 for (const admitted of [true, false])

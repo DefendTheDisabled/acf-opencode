@@ -100,7 +100,7 @@ const setup = Effect.fnUntraced(function* (options?: {
     active: Effect.succeed(new Set<SessionSchema.ID>()),
     isActive: () => Effect.succeed(false),
     isStopping: () => Effect.succeed(false),
-    awaitCurrent: () => Effect.void,
+    awaitInterrupted: () => Effect.void,
     resume: (id) =>
       Effect.sync(() => {
         resumes.push(id)
@@ -631,7 +631,7 @@ describe("Session-owned handles", () => {
           active: coordinator.active,
           isActive: coordinator.isActive,
           isStopping: coordinator.isStopping,
-          awaitCurrent: coordinator.awaitCurrent,
+          awaitInterrupted: coordinator.awaitInterrupted,
           resume: (id) =>
             Effect.gen(function* () {
               resumes.push(id)

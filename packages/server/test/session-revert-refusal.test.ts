@@ -60,7 +60,7 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
           active: Effect.succeed(new Set()),
           isActive: () => Effect.succeed(false),
           isStopping: () => Effect.succeed(false),
-          awaitCurrent: () => Effect.void,
+          awaitInterrupted: () => Effect.void,
           resume: () => Effect.void,
           wake: (sessionID) =>
             Effect.gen(function* () {

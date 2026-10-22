@@ -40,8 +40,11 @@ export interface Interface {
   ) => Effect.Effect<boolean>
   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
   readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
-  /** Resolves once the Session's execution active now, if any, settles; never waits for a successor (CP-ocp-065 C-3). */
-  readonly awaitCurrent: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  /**
+   * Resolves once the Session's interrupted execution, if one is still cleaning up, settles; returns at once when the
+   * active execution is not stopping, so it never waits for a successor (CP-ocp-065 C-3).
+   */
+  readonly awaitInterrupted: (sessionID: SessionSchema.ID) => Effect.Effect<void>
 }
 
 /** Routes execution from a Session ID to its selected instance's runner. */
@@ -187,7 +190,7 @@ export const layer = Layer.effect(
       resume: coordinator.run,
       wake: coordinator.wake,
       awaitIdle: coordinator.awaitIdle,
-      awaitCurrent: coordinator.awaitCurrent,
+      awaitInterrupted: coordinator.awaitInterrupted,
     })
   }),
 )
@@ -209,6 +212,6 @@ export const noopLayer = Layer.succeed(
     wake: () => Effect.void,
     interrupt: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
-    awaitCurrent: () => Effect.void,
+    awaitInterrupted: () => Effect.void,
   }),
 )

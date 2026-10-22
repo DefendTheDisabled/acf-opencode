@@ -243,10 +243,10 @@ describe("CP-ocp-065 Job launch gate and generations", () => {
       expect(yield* records()).toHaveLength(0)
       yield* jobs.mark({ id: "ses_bg", generation: started.generation }, { cause: "kept" })
       expect(yield* records()).toHaveLength(0)
-      yield* jobs.ready("ses_bg", started.generation, 7)
+      yield* jobs.ready("ses_bg", started.generation, 7, ["msg_owed"])
       const written = yield* records()
       expect(written).toHaveLength(1)
-      expect(written[0]).toMatchObject({ status: "running", cause: "kept", recovery: { since: 7 } })
+      expect(written[0]).toMatchObject({ status: "running", cause: "kept", recovery: { since: 7, debt: ["msg_owed"] } })
       yield* Deferred.succeed(hold, undefined)
 
       const failing = yield* jobs.attach({

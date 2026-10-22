@@ -132,8 +132,9 @@ const make = (options?: Options) =>
     const watchers = new Map<string, Fiber.Fiber<void>>()
     // Stop requests whose branch walk is in progress, by stopped session.
     const intents = new Map<SessionSchema.ID, Intent>()
-    // Audit F6: a stop registers its intent, and a delivery decides its wake, under this lock. Notices are always
-    // admitted passively and woken afterwards, so one in flight as a stop begins never wakes the stopped receiver.
+    // Audit F6: a stop registers its intent under this lock, and a delivery classifies and commits each admission
+    // attempt, then decides its wake, under it. A notice committed once a stop has begun is a stored notice, and
+    // none wakes the stopped receiver.
     const lock = Semaphore.makeUnsafe(1)
     const key = (child: SessionSchema.ID, generation: number) => `${child}:${generation}`
     const enabled = (sessionID: SessionSchema.ID) => AttachedReturn.enabled(store, instances, sessionID)
@@ -174,7 +175,10 @@ const make = (options?: Options) =>
       return !(own?.status === "running" && (own.generation ?? 0) > intent.epoch)
     })
 
-    // Admission with C-4's transient retry. Interruption propagates; everything else is retried.
+    // Admission with C-4's transient retry. Interruption propagates; everything else is retried. Every notice is
+    // admitted without waking its receiver (the caller decides the wake). With `passive`, each attempt reads the
+    // stop disposition and commits under the stop lock, so a row committed once a stop has begun is a stored notice
+    // and one committed before it is the stop's own pre-existing input (audit F6, confirmation F6).
     const admit = Effect.fnUntraced(function* (input: {
       readonly id?: SessionMessage.ID
       readonly sessionID: SessionSchema.ID
@@ -183,23 +187,30 @@ const make = (options?: Options) =>
       readonly metadata: Record<string, unknown>
       /** Admit as a stored notice (CP-ocp-060) with this marker. */
       readonly notice?: { readonly producer: string; readonly key: string }
-      readonly resume?: boolean
+      /** Whether the notice must be passive evidence: a stored notice keyed by its id (requires `id`). */
+      readonly passive?: Effect.Effect<boolean>
     }) {
-      const metadata =
-        input.notice === undefined ? input.metadata : { ...input.metadata, [SessionNotice.KEY]: input.notice }
-      const attempt = sessions
-        .synthetic({
-          ...(input.id ? { id: input.id } : {}),
-          sessionID: input.sessionID,
-          ...(input.resume === false ? { resume: false } : {}),
-          description: input.description,
-          text: input.text,
-          metadata,
-        })
-        .pipe(
-          Effect.as("admitted" as const),
-          Effect.catchTag("Session.NotFoundError", () => Effect.succeed("deleted" as const)),
-        )
+      const attempt = lock.withPermit(
+        Effect.gen(function* () {
+          const evidence = input.notice !== undefined || (input.passive === undefined ? false : yield* input.passive)
+          const notice =
+            input.notice ?? (evidence && input.id !== undefined ? { producer: "subagent", key: input.id } : undefined)
+          const outcome = yield* sessions
+            .synthetic({
+              ...(input.id ? { id: input.id } : {}),
+              sessionID: input.sessionID,
+              resume: false,
+              description: input.description,
+              text: input.text,
+              metadata: notice === undefined ? input.metadata : { ...input.metadata, [SessionNotice.KEY]: notice },
+            })
+            .pipe(
+              Effect.as("admitted" as const),
+              Effect.catchTag("Session.NotFoundError", () => Effect.succeed("deleted" as const)),
+            )
+          return { outcome, evidence }
+        }),
+      )
       for (const delay of [0, ...retry]) {
         if (delay > 0) yield* Effect.sleep(delay)
         const exit = yield* Effect.exit(attempt)
@@ -212,7 +223,7 @@ const make = (options?: Options) =>
           Effect.annotateLogs({ cause: Cause.pretty(exit.cause) }),
         )
       }
-      return "failed" as const
+      return { outcome: "failed" as const, evidence: false }
     })
 
     const ack = (notificationID: SessionMessage.ID) =>
@@ -226,8 +237,9 @@ const make = (options?: Options) =>
           ),
         )
 
-    // Wakes an admitted notice's receiver unless, read under the stop lock, it must stay passive. Mirrors the native
-    // admission wake, which a reverted session skips.
+    // Wakes an admitted notice's receiver unless, read again under the stop lock, it must stay passive: a notice
+    // committed just before a stop is input the stop found, never a wake after it. Mirrors the native admission
+    // wake, which a reverted session skips.
     const wake = (receiver: SessionSchema.ID, passive: Effect.Effect<boolean>) =>
       lock.withPermit(
         Effect.gen(function* () {
@@ -245,31 +257,27 @@ const make = (options?: Options) =>
       // Already admitted: acknowledge only, never re-admit or reclassify.
       if (id !== undefined && (yield* AttachedReturn.admitted(db, parent, id))) return yield* ack(id)
       const marks = (id === undefined ? undefined : yield* jobs.marks({ notificationID: id })) ?? input.marks
-      const evidence = marks?.evidence === true || (yield* stopped(parent, input.generation))
       const cause = input.cause ?? marks?.cause
-      const outcome = yield* admit({
+      // The disposition, read at each admission attempt and again at the wake (F6): a stop covering this
+      // generation, or a stop or exhaustion mark on its record.
+      const passive = Effect.gen(function* () {
+        if (yield* stopped(parent, input.generation)) return true
+        const current = id === undefined ? undefined : yield* jobs.marks({ notificationID: id })
+        return (current ?? input.marks)?.evidence === true
+      })
+      const admitted = yield* admit({
         id,
         sessionID: parent,
         description: recovery.description,
         text: SubagentCompletion.notice(recovery, input.status, SubagentCompletion.outcome({ ...input, cause })),
         metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
-        ...(evidence && id !== undefined ? { notice: { producer: "subagent", key: id } } : {}),
-        resume: false,
+        passive,
       })
-      if (outcome === "admitted") {
+      if (admitted.outcome === "admitted") {
         yield* jobs.bump
-        // F6: the disposition is read again at the wake, after any retry: a stop that began, or marked this
-        // record, while the admission was in flight leaves the notice passive.
-        if (input.resume !== false && !evidence)
-          yield* wake(
-            parent,
-            Effect.gen(function* () {
-              if (yield* stopped(parent, input.generation)) return true
-              return id !== undefined && (yield* jobs.marks({ notificationID: id }))?.evidence === true
-            }),
-          )
+        if (input.resume !== false && !admitted.evidence) yield* wake(parent, passive)
       }
-      if (outcome !== "failed") return id === undefined ? undefined : yield* ack(id)
+      if (admitted.outcome !== "failed") return id === undefined ? undefined : yield* ack(id)
       yield* Effect.logError("Subagent result could not be delivered", {
         notificationID: id,
         childSessionID: recovery.childSessionID,
@@ -291,12 +299,18 @@ const make = (options?: Options) =>
         .slice(before.findLastIndex((message) => message.type === "user") + 1)
         .findLast((message) => message.type === "assistant")
       if (reply === undefined || !SubagentCompletion.final(reply)) return
-      // A yield (async work it launched, in this run or before it, still owes it a result) is never an answer.
-      if (SubagentCompletion.eligibility(before, run.debt).get(reply.id) !== true) return
+      // A yield (async work it launched, in this run or before it, still owes it a result) is never an answer. The
+      // whole run is read, so launch debt is placed at its receipt (confirmation N2); a reply's eligibility depends
+      // only on what precedes it.
+      if (SubagentCompletion.eligibility(messages, run.debt).get(reply.id) !== true) return
       const id = SubagentCompletion.earlyID(reply.id)
       if (yield* AttachedReturn.admitted(db, recovery.parentSessionID, id)) return
-      const evidence = yield* stopped(recovery.parentSessionID, generation)
-      const outcome = yield* admit({
+      // Passive under a stop covering the parent, or once this generation is marked by one (confirmation F6).
+      const passive = Effect.gen(function* () {
+        if (yield* stopped(recovery.parentSessionID, generation)) return true
+        return (yield* jobs.marks({ id: recovery.childSessionID, generation }))?.evidence === true
+      })
+      const admitted = yield* admit({
         id,
         sessionID: recovery.parentSessionID,
         description: recovery.description,
@@ -312,15 +326,14 @@ const make = (options?: Options) =>
           state: "completed",
           reply: reply.id,
         },
-        ...(evidence ? { notice: { producer: "subagent", key: id } } : {}),
-        resume: false,
+        passive,
       })
-      if (outcome === "admitted") {
+      if (admitted.outcome === "admitted") {
         yield* jobs.bump
-        if (!evidence) yield* wake(recovery.parentSessionID, stopped(recovery.parentSessionID, generation))
+        if (!admitted.evidence) yield* wake(recovery.parentSessionID, passive)
         return
       }
-      if (outcome !== "failed") return
+      if (admitted.outcome !== "failed") return
       // Separate deliveries must not overtake one another: later answers of this run are bundled instead.
       run.blocked = true
       yield* Effect.logError("Early subagent answer could not be delivered", { id })
@@ -428,9 +441,10 @@ const make = (options?: Options) =>
         yield* unwatch(child, generation.value)
         return yield* result(recovery, run)
       }).pipe(
-        // Audit S1: a failed or cancelled run stops its watcher too.
+        // Audit S1: a failed or cancelled run stops its watcher too. The generation is read at exit, not when the
+        // run is built (it is assigned after registration; confirmation S1).
         Effect.ensuring(
-          unwatch(recovery.childSessionID, generation.value).pipe(
+          Effect.suspend(() => unwatch(recovery.childSessionID, generation.value)).pipe(
             Effect.andThen(Effect.sync(() => runs.delete(key(recovery.childSessionID, generation.value)))),
           ),
         ),
@@ -453,8 +467,6 @@ const make = (options?: Options) =>
           const refused = Effect.gen(function* () {
             return (yield* execution.isStopping(caller)) || (yield* fenced(caller))
           })
-          const refusal = (): Exit.Exit<never, CallerStoppingError> =>
-            Exit.fail(new CallerStoppingError({ sessionID: caller }))
           const run: Run = { blocked: false, debt: [] }
           const generation = { value: 0 }
           const admitted = Deferred.makeUnsafe<void, unknown>()
@@ -476,11 +488,15 @@ const make = (options?: Options) =>
               continue
             }
             if (attached.type === "joined") {
-              // Every exit releases the reservation exactly once; only a successful admission wakes the child, before
-              // the release, so a seal that waits for the release also covers the wake.
-              const exit: Exit.Exit<unknown, E | CallerStoppingError> = (yield* refused)
-                ? refusal()
-                : yield* Effect.exit(restore(input.admit))
+              // Every exit releases the reservation exactly once, including a failed fence read (confirmation N1);
+              // only a successful admission wakes the child, before the release, so a seal that waits for the
+              // release also covers the wake.
+              const exit: Exit.Exit<unknown, E | CallerStoppingError> = yield* Effect.exit(
+                Effect.gen(function* () {
+                  if (yield* refused) return yield* new CallerStoppingError({ sessionID: caller })
+                  return yield* restore(input.admit)
+                }),
+              )
               if (Exit.isSuccess(exit)) yield* execution.wake(child)
               yield* jobs.release(child, attached.generation)
               if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause)
@@ -493,31 +509,43 @@ const make = (options?: Options) =>
               }
             }
             // A new generation: its run mark is read after registration, then its prompt is admitted. It stays
-            // non-joinable, with no recoverable record, until that admission succeeds (audit F3, F11). On any other
-            // exit the run fails and settles, which opens the gate: a waiting starter then registers anew.
+            // non-joinable, with no recoverable record, until that admission succeeds and its readiness (mark,
+            // record, gate) is published (audit F3, F11; confirmation N1). On any other exit, a failed fence read or
+            // readiness write included, the run fails and settles, which opens the gate: a waiting starter then
+            // registers anew.
             generation.value = attached.generation
             runs.set(key(child, attached.generation), run)
-            const exit: Exit.Exit<unknown, E | CallerStoppingError> = (yield* refused)
-              ? refusal()
-              : yield* Effect.exit(
-                  restore(
-                    Effect.gen(function* () {
-                      run.since = yield* store.lastSeq(child)
-                      run.debt = yield* debtOf(child)
-                      yield* input.admit
-                    }),
-                  ),
+            const exit: Exit.Exit<unknown, E | CallerStoppingError> = yield* Effect.exit(
+              Effect.gen(function* () {
+                if (yield* refused) return yield* new CallerStoppingError({ sessionID: caller })
+                yield* restore(
+                  Effect.gen(function* () {
+                    run.since = yield* store.lastSeq(child)
+                    run.debt = yield* debtOf(child)
+                    yield* input.admit
+                  }),
                 )
+                yield* jobs.ready(
+                  child,
+                  attached.generation,
+                  run.since,
+                  run.debt.flatMap((launch) => launch.notificationID ?? []),
+                )
+              }),
+            )
             if (Exit.isSuccess(exit)) {
-              yield* jobs.ready(child, attached.generation, run.since)
               yield* Deferred.done(admitted, Exit.void)
-              return {
+              const accepted = {
                 type: "started" as const,
                 info: attached.info,
                 generation: attached.generation,
                 outcome: attached.outcome,
                 background: input.background === true,
               }
+              // An async run is observed before the launch returns, so a caller interrupted on the way out never
+              // leaves it running unobserved; the caller's own `observe` is then a no-op.
+              if (accepted.background) yield* observe(recovery, accepted)
+              return accepted
             }
             yield* Deferred.done(admitted, Exit.failCause(exit.cause))
             // The failed launch is reported to its caller; it must not become a notice too.
@@ -544,7 +572,13 @@ const make = (options?: Options) =>
     })
 
     const recover: Interface["recover"] = Effect.fn("SubagentJob.recover")(function* (background, recovery) {
-      const run: Run = { since: recovery.since, blocked: false, debt: yield* debtOf(recovery.childSessionID) }
+      // The run's own launch debt, as recorded when it began (confirmation N2); an older record without it reads the
+      // child's outstanding records now, which the answer rule places at their receipts.
+      const debt =
+        recovery.debt === undefined
+          ? yield* debtOf(recovery.childSessionID)
+          : recovery.debt.map((notificationID) => ({ notificationID }))
+      const run: Run = { since: recovery.since, blocked: false, debt }
       const generation = { value: 0 }
       const attached = yield* jobs
         .attach({
@@ -633,7 +667,8 @@ const make = (options?: Options) =>
       for (let round = 0; round < ROUNDS; round++) {
         const fresh = (yield* census(sessionID, intent)).filter((target) => !done.has(ident(target)))
         if (fresh.length === 0) return "complete" as const
-        // Closure is the end of each execution this stop interrupted, not of successors started afterwards (F9).
+        // Closure is the end of each execution this stop interrupted, not of successors started afterwards (F9): a
+        // wait returns at once once the interrupted execution has settled (confirmation N3).
         const closing: Fiber.Fiber<void>[] = []
         for (const target of fresh) {
           done.add(ident(target))
@@ -651,7 +686,7 @@ const make = (options?: Options) =>
               yield* execution.interrupt(target.session)
               closing.push(
                 yield* execution
-                  .awaitCurrent(target.session)
+                  .awaitInterrupted(target.session)
                   .pipe(Effect.forkChild({ startImmediately: true })),
               )
             }
@@ -701,9 +736,8 @@ const make = (options?: Options) =>
         ),
         metadata: { source: "subagent-stop" },
         notice: { producer: "subagent-stop", key: intent.id },
-        resume: false,
       })
-      if (outcome === "failed") yield* Effect.logError("Stop summary could not be stored", { sessionID })
+      if (outcome.outcome === "failed") yield* Effect.logError("Stop summary could not be stored", { sessionID })
     })
 
     // M6: steering input in the stopped session other than subagent results (a person's steer) may resume it.
@@ -719,8 +753,9 @@ const make = (options?: Options) =>
     const stop: Interface["stop"] = Effect.fn("SubagentJob.stop")(function* (sessionID, input) {
       if (!(yield* enabled(sessionID))) return yield* execution.interrupt(sessionID, input)
       const records = new Set((yield* jobs.pendingBackground).map((record) => record.notificationID))
-      // Registered before the native interrupt, and under the delivery lock (audit F6): a delivery that has not yet
-      // decided its wake finds the intent, so nothing wakes the stopped owner during or after the walk.
+      // Registered before the native interrupt, and under the delivery lock (audit F6): an admission in progress
+      // commits first, as input that predates the stop; every later attempt and every wake decision finds the intent,
+      // so nothing wakes the stopped owner during or after the walk.
       const intent = yield* lock.withPermit(
         Effect.gen(function* () {
           const intent: Intent = {
@@ -741,7 +776,7 @@ const make = (options?: Options) =>
         const interrupted = yield* execution.interrupt(sessionID, resume ? { resume: true } : undefined)
         // Audit F8: the stopped session's own interrupted execution is part of the closure the request waits for.
         const closing = yield* execution
-          .awaitCurrent(sessionID)
+          .awaitInterrupted(sessionID)
           .pipe(Effect.forkChild({ startImmediately: true }))
         const targets: Target[] = []
         const walk = yield* Effect.exit(branch(sessionID, intent, targets).pipe(Effect.ensuring(Fiber.join(closing))))

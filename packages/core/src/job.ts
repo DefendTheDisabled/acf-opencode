@@ -24,6 +24,8 @@ const Background = Schema.Struct({
       description: Schema.String,
       /** Child's last stored message position when this run began (CP-ocp-065 C-2); absent on older records. */
       since: Schema.optionalKey(Schema.Number),
+      /** Notice ids of the async launches the child still owed when this run began (CP-ocp-065 C-2). */
+      debt: Schema.optionalKey(Schema.Array(Schema.String)),
     }),
   ]),
   status: Schema.Literals(["running", "completed", "error", "cancelled"]),
@@ -203,8 +205,16 @@ export interface Interface {
   readonly completeBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
   /** Starts a gated generation, joins a ready one with a reservation, or asks the caller to wait (CP-ocp-065 C-2). */
   readonly attach: (input: StartInput) => Effect.Effect<Attach>
-  /** Installs the run mark and opens a started generation to joiners. Idempotent. */
-  readonly ready: (id: string, generation: number, since: number | undefined) => Effect.Effect<void>
+  /**
+   * Installs the run mark (position and launch debt), writes a background generation's record, then opens the
+   * generation to joiners. A failed write leaves it closed. Idempotent.
+   */
+  readonly ready: (
+    id: string,
+    generation: number,
+    since: number | undefined,
+    debt?: ReadonlyArray<string>,
+  ) => Effect.Effect<void>
   /** Releases one joiner's reservation. Call exactly once per join. */
   readonly release: (id: string, generation: number) => Effect.Effect<void>
   /** Stops joins to the generation and waits, outside the lock, until its reservations are released. */
@@ -305,8 +315,8 @@ export const make = Effect.gen(function* () {
 
   // A generation whose initial prompt is not yet admitted (an unready gate) has no recoverable record: restart
   // must never run a task that was never admitted (CP-ocp-065 audit F11). `ready` writes the record.
-  const persistBackground = Effect.fnUntraced(function* (job: Active) {
-    if (!job.recovery || !job.info.notificationID || !job.gate.ready) return
+  const persistBackground = Effect.fnUntraced(function* (job: Active, opening = false) {
+    if (!job.recovery || !job.info.notificationID || !(job.gate.ready || opening)) return
     yield* kv.set(`${backgroundPrefix}${job.info.notificationID}`, {
       id: job.info.id,
       notificationID: job.info.notificationID,
@@ -459,20 +469,28 @@ export const make = Effect.gen(function* () {
     return job?.generation === generation ? job : undefined
   }
 
-  const ready: Interface["ready"] = Effect.fn("Job.ready")(function* (id, generation, since) {
+  const ready: Interface["ready"] = Effect.fn("Job.ready")(function* (id, generation, since, debt) {
     yield* SynchronizedRef.updateEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs) {
         const job = find(jobs, id, generation)
         if (!job) return jobs
-        const opened = !job.gate.ready
-        openGate(job.gate)
+        const opening = !job.gate.ready
         const next =
-          since === undefined || job.recovery?.kind !== "subagent"
+          job.recovery?.kind !== "subagent" || (since === undefined && debt === undefined)
             ? job
-            : { ...job, recovery: { ...job.recovery, since } }
-        // The record a background generation could not write before its initial admission.
-        if (opened || next !== job) yield* persistBackground(next)
+            : {
+                ...job,
+                recovery: {
+                  ...job.recovery,
+                  ...(since === undefined ? {} : { since }),
+                  ...(debt === undefined ? {} : { debt: [...debt] }),
+                },
+              }
+        // The record a background generation could not write before its initial admission; the gate opens only
+        // once it is written (confirmation N1).
+        if (opening || next !== job) yield* persistBackground(next, opening)
+        openGate(job.gate)
         return next === job ? jobs : new Map(jobs).set(id, next)
       }),
     )

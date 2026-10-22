@@ -57,10 +57,16 @@ export type Launch = { readonly notificationID?: string; readonly childID?: stri
  * launched before it has its result in the transcript before it. A launch is an async receipt of the subagent tool;
  * its result is the message whose ID is the receipt's notificationID (receipts without one match the first unmatched
  * completion notice of that child). `debt` holds launches made before these messages and still owed at their start
- * (audit F2). Returns, per finished reply in order, whether it is an answer.
+ * (audit F2); a debt entry whose receipt is among the messages counts from that receipt, never earlier (confirmation
+ * N2). Returns, per finished reply in order, whether it is an answer.
  */
 export function eligibility(messages: ReadonlyArray<SessionMessage.Info>, debt: ReadonlyArray<Launch> = []) {
-  const pending: Launch[] = [...debt]
+  const receipts = new Set(
+    messages.flatMap((message) =>
+      message.type === "assistant" ? message.content.flatMap((part) => launchOf(part)?.notificationID ?? []) : [],
+    ),
+  )
+  const pending: Launch[] = debt.filter((launch) => launch.notificationID === undefined || !receipts.has(launch.notificationID))
   const result = new Map<SessionMessage.ID, boolean>()
   for (const message of messages) {
     if (message.type === "synthetic") {
@@ -77,20 +83,23 @@ export function eligibility(messages: ReadonlyArray<SessionMessage.Info>, debt: 
     if (message.type !== "assistant") continue
     if (final(message)) result.set(message.id, pending.length === 0)
     for (const part of message.content) {
-      if (part.type !== "tool" || part.name !== "subagent" || part.state.status !== "completed") continue
-      const metadata = record(part.state.metadata)
-      if (metadata?.status !== "running") continue
-      if (metadata.receipt === "joined-async" || metadata.receipt === "joined-sync") continue
-      // A launch already counted in the debt (made as the run began) is one launch.
-      if (typeof metadata.notificationID === "string" && pending.some((launch) => launch.notificationID === metadata.notificationID))
-        continue
-      pending.push({
-        ...(typeof metadata.notificationID === "string" ? { notificationID: metadata.notificationID } : {}),
-        ...(typeof metadata.sessionID === "string" ? { childID: metadata.sessionID } : {}),
-      })
+      const launch = launchOf(part)
+      if (launch !== undefined) pending.push(launch)
     }
   }
   return result
+}
+
+/** The launch an async receipt of the subagent tool records; joins are not launches. */
+function launchOf(part: SessionMessage.Assistant["content"][number]): Launch | undefined {
+  if (part.type !== "tool" || part.name !== "subagent" || part.state.status !== "completed") return undefined
+  const metadata = record(part.state.metadata)
+  if (metadata?.status !== "running") return undefined
+  if (metadata.receipt === "joined-async" || metadata.receipt === "joined-sync") return undefined
+  return {
+    ...(typeof metadata.notificationID === "string" ? { notificationID: metadata.notificationID } : {}),
+    ...(typeof metadata.sessionID === "string" ? { childID: metadata.sessionID } : {}),
+  }
 }
 
 /**
