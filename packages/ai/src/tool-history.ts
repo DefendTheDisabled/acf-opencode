@@ -78,6 +78,7 @@ function normalizeToolMessage(message: Message, pending: Map<string, ToolCallPar
     metadata: message.metadata,
     providerMetadata: message.providerMetadata,
     native: message.native,
+    requestOnly: message.requestOnly,
   })
 }
 

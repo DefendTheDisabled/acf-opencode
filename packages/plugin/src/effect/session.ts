@@ -51,6 +51,14 @@ export interface SessionRequest {
   readonly model: Model.Ref
   system: Array<SystemPart>
   messages: Array<Message>
+  /**
+   * Messages for this request only (ACF, CP-ocp-063): push here, not onto `messages`, anything the model should read
+   * in this request that is not part of the stored conversation. After every hook has run, the host appends these
+   * after `messages`, in order, and keeps automatic cache breakpoints off them, so the conversation's cached prefix
+   * keeps advancing. Hosts without this capability (stock OpenCode) do not provide the array and never send what is
+   * put on it: check `Array.isArray(event.tail)` first.
+   */
+  tail?: Array<Message>
   options: SessionRequestOptions
 }
 

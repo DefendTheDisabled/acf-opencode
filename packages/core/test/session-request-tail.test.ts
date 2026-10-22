@@ -1,0 +1,152 @@
+// ACF CP-ocp-063: request hooks get `event.tail`; the host appends it last and keeps cache breakpoints off it.
+import { describe, expect } from "bun:test"
+import { Message } from "@opencode/ai"
+import { Auth } from "@opencode/ai/route"
+import { compileRequest } from "@opencode/ai/route/client"
+import { AnthropicMessages } from "@opencode/ai/protocols"
+import { Agent } from "@opencode/schema/agent"
+import { Money } from "@opencode/schema/money"
+import { Session } from "@opencode/schema/session"
+import type { SessionRequestKind } from "@opencode/plugin/effect/session"
+import { Location } from "@opencode/core/location"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Project } from "@opencode/core/project"
+import { AbsolutePath } from "@opencode/core/schema"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { SessionModelTransport } from "@opencode/core/session/model-transport"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { DateTime, Effect } from "effect"
+import { testEffect } from "./lib/effect"
+import { PluginTestLayer } from "./plugin/fixture"
+
+const it = testEffect(PluginTestLayer)
+
+const session = Session.Info.make({
+  id: Session.ID.make("ses_request_tail"),
+  projectID: Project.ID.global,
+  cost: Money.USD.zero,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
+  location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
+})
+const model = SessionRunnerModel.resolved(
+  AnthropicMessages.route
+    .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
+    .model({ id: "claude-sonnet-4-5", provider: "anthropic" }),
+  {
+    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    cost: [],
+    limit: { context: 200_000, output: 32_000 },
+  },
+)
+const transport = SessionModelTransport.Service.of({
+  bind: () => ({ execute: () => Effect.die("unused WebSocket execution") }),
+  close: () => Effect.void,
+  closeAll: Effect.void,
+})
+const history = () => [
+  Message.make({ id: "msg_1", role: "user", content: "first question" }),
+  Message.make({ id: "msg_2", role: "assistant", content: "first answer" }),
+  Message.make({ id: "msg_3", role: "user", content: "second question" }),
+]
+const input = (messages: Array<Message>) => ({
+  session,
+  agent: Agent.ID.make("build"),
+  model,
+  system: [{ type: "text" as const, text: "Base agent" }],
+  messages,
+})
+
+type Block = { readonly role: string; readonly text: unknown; readonly cached: boolean }
+const blocks = (body: unknown): Block[] =>
+  (body as { messages: Array<{ role: string; content: Array<Record<string, unknown>> }> }).messages.flatMap((message) =>
+    message.content.map((part) => ({ role: message.role, text: part.text, cached: part.cache_control !== undefined })),
+  )
+
+const prepare = (kind: SessionRequestKind, messages: Array<Message>) =>
+  Effect.gen(function* () {
+    const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+    const prepared = yield* requests[kind](input(messages))
+    return { prepared, body: (yield* compileRequest(prepared.request)).body }
+  }).pipe(Effect.provideService(SessionModelTransport.Service, transport))
+
+describe("SessionModelRequest request tail (CP-ocp-063)", () => {
+  it.effect("T-9a every request hook sees an empty tail array", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      const seen: Array<unknown> = []
+      for (const name of ["context", "compaction", "generate", "title"] as const)
+        yield* hooks.register("session", name, (event) => Effect.sync(() => void seen.push(event.tail)))
+      for (const kind of ["primary", "compaction", "generate", "title"] as const) yield* prepare(kind, history())
+      expect(seen).toEqual([[], [], [], []])
+    }),
+  )
+
+  it.effect("T-9b a tail message goes last, unmarked, and the boundary stays on the last history message", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => void event.tail?.push(Message.user("status: phase indicator"))),
+      )
+      const result = yield* prepare("primary", history())
+      expect(result.prepared.request.messages.map((message) => message.requestOnly === true)).toEqual([
+        false,
+        false,
+        false,
+        true,
+      ])
+      expect(blocks(result.body).map((block) => [block.text, block.cached])).toEqual([
+        ["first question", false],
+        ["first answer", false],
+        ["second question", true],
+        ["status: phase indicator", false],
+      ])
+    }),
+  )
+
+  it.effect("T-9c control: the same message pushed onto messages takes the boundary, as before", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => void event.messages.push(Message.user("status: phase indicator"))),
+      )
+      const result = yield* prepare("primary", history())
+      expect(blocks(result.body).map((block) => [block.text, block.cached])).toEqual([
+        ["first question", false],
+        ["first answer", false],
+        ["second question", false],
+        ["status: phase indicator", true],
+      ])
+    }),
+  )
+
+  it.effect("T-9d a durable synthetic last message keeps the boundary when the tail is empty", () =>
+    Effect.gen(function* () {
+      const notice = Message.make({ id: "msg_4", role: "user", content: "stored notice text" })
+      const result = yield* prepare("primary", [...history(), Message.assistant("second answer"), notice])
+      expect(blocks(result.body).at(-1)).toEqual({ role: "user", text: "stored notice text", cached: true })
+    }),
+  )
+
+  it.effect("T-9e two hooks' tails keep their order, and a reassigned tail is honoured", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => void event.tail?.push(Message.user("one"))),
+      )
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          event.tail = [...(event.tail ?? []), Message.user("two")]
+        }),
+      )
+      const result = yield* prepare("primary", history())
+      expect(blocks(result.body).map((block) => [block.text, block.cached])).toEqual([
+        ["first question", false],
+        ["first answer", false],
+        ["second question", true],
+        ["one", false],
+        ["two", false],
+      ])
+    }),
+  )
+})

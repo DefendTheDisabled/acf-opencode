@@ -293,18 +293,23 @@ export const layer = Layer.effect(
       const started = yield* Ref.make(false)
 
       // Hooks saw the request without the summary prompt, so it is appended here. A reply that ignores the
-      // template gets one reminder before it counts as a failure.
+      // template gets one reminder before it counts as a failure. Both are for this request only, flagged so the
+      // cache breakpoint stays on the conversation (CP-ocp-063).
       const send = (request: LLMRequest) =>
         Effect.gen(function* () {
           const prompted = fitOutput(
-            LLMRequest.update(request, { messages: [...request.messages, Message.user(prompt)] }),
+            LLMRequest.update(request, {
+              messages: [...request.messages, Message.make({ role: "user", content: prompt, requestOnly: true })],
+            }),
             context.model.limit,
           )
           const reply = yield* stream(context, prompted, prepared.options, started)
           if (filled(reply.text)) return reply
 
           const nudged = fitOutput(
-            LLMRequest.update(prompted, { messages: [...prompted.messages, Message.user(NUDGE)] }),
+            LLMRequest.update(prompted, {
+              messages: [...prompted.messages, Message.make({ role: "user", content: NUDGE, requestOnly: true })],
+            }),
             context.model.limit,
           )
           const retry = yield* stream(context, nudged, prepared.options, started)

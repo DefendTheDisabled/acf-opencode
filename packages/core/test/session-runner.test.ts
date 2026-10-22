@@ -5330,6 +5330,9 @@ describe("SessionRunnerLLM", () => {
       role: "assistant",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
+    // CP-ocp-063: the warning is request-only, so cache placement skips it; the conversation before it is not.
+    expect(s.requests[1]?.messages.at(-1)?.requestOnly).toBe(true)
+    expect(s.requests[1]?.messages.slice(0, -1).some((message) => message.requestOnly === true)).toBe(false)
     expect(s.executions).toEqual(["done"])
     expect(yield* s.context).toMatchObject([
       Expected.user("Finish at the limit"),

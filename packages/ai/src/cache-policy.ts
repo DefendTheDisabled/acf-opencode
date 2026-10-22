@@ -10,6 +10,10 @@
 //
 // Manual `cache: CacheHint` placements on individual parts are preserved and
 // count against the four-breakpoint budget; auto only fills remaining slots.
+//
+// Message placement never chooses a `requestOnly` message: the next request
+// will not repeat it, so a breakpoint there caches a prefix nothing can read
+// (ACF CP-ocp-063). The tail boundary lands on the last durable message instead.
 import { CacheHint, type CachePolicy, type CachePolicyObject } from "./schema/options.js"
 import { LLMRequest, Message, ToolDefinition, type ContentPart, type ToolEntry } from "./schema/messages.js"
 import { effortUpdate } from "./effort-updates.js"
@@ -104,8 +108,11 @@ const markSystemBoundaries = (system: LLMRequest["system"], hint: CacheHint, bud
   return changed ? next : system
 }
 
+// Messages automatic placement may choose: durable ones, excluding effort updates (they lower to provider settings).
+const eligible = (message: Message) => message.requestOnly !== true && effortUpdate(message) === undefined
+
 const lastIndexOfRole = (messages: ReadonlyArray<Message>, role: Message["role"]): number =>
-  messages.findLastIndex((m) => m.role === role)
+  messages.findLastIndex((m) => m.role === role && m.requestOnly !== true)
 
 // Mark the last text part of `messages[index]`. If no text part exists, mark
 // the last content part regardless of type — that's the breakpoint position
@@ -149,11 +156,10 @@ const markMessages = (
   let remaining = strategy.tail
   while (remaining > 0 && start > 0) {
     start -= 1
-    if (effortUpdate(messages[start]!) === undefined) remaining -= 1
+    if (eligible(messages[start]!)) remaining -= 1
   }
   let next = messages
-  for (let i = start; i < messages.length; i++)
-    if (effortUpdate(messages[i]!) === undefined) next = markMessageAt(next, i, hint, budget)
+  for (let i = start; i < messages.length; i++) if (eligible(messages[i]!)) next = markMessageAt(next, i, hint, budget)
   return next
 }
 

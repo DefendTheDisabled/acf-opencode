@@ -551,6 +551,9 @@ it.effect("manual compaction summarizes short context instead of no-op", () =>
     expect(JSON.stringify(requests[0]?.messages)).toContain("User shell pwd completed: /project")
     expect(requests[0]?.messages).toHaveLength(hooked + 1)
     expect(JSON.stringify(requests[0]?.messages.at(-1))).toContain("Summarize only what")
+    // CP-ocp-063: the summary instruction is request-only; the conversation before it stays eligible for caching.
+    expect(requests[0]?.messages.at(-1)?.requestOnly).toBe(true)
+    expect(requests[0]?.messages.slice(0, -1).some((message) => message.requestOnly === true)).toBe(false)
     expect(JSON.stringify(requests[0]?.messages)).not.toContain("display-only-output")
     // The compaction message carries its own request usage so clients can show what compacting cost.
     expect(yield* store.context(sessionID)).toMatchObject([
