@@ -200,6 +200,30 @@ describe("CP-ocp-065 Job launch gate and generations", () => {
     }),
   )
 
+  // Confirmation N1: the gate opens only once the record is written. A failed readiness write leaves it closed, so
+  // a waiting starter is not released into the doomed generation and a new starter still waits.
+  jobsIt.live("a failed readiness write leaves the launch gate closed (N1)", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const kv = yield* KV.Service
+      const hold = yield* Deferred.make<void>()
+      const first = yield* jobs.attach({ id: "ses_n1", type: "subagent", recovery: recovery("ses_n1"), background: true, run: Deferred.await(hold).pipe(Effect.as("n1")) })
+      if (first.type !== "started") return yield* Effect.die("expected start")
+      const second = yield* jobs.attach({ id: "ses_n1", type: "subagent", recovery: recovery("ses_n1"), run: Effect.succeed("never") })
+      if (second.type !== "wait") return yield* Effect.die("expected wait")
+      const waiting = yield* second.until.pipe(Effect.forkChild({ startImmediately: true }))
+      const set = kv.set
+      ;(kv as any).set = () => Effect.die(new Error("injected readiness write failure"))
+      const exit = yield* jobs.ready("ses_n1", first.generation, 3).pipe(Effect.exit, Effect.ensuring(Effect.sync(() => { (kv as any).set = set })))
+      expect(exit._tag).toBe("Failure")
+      yield* Effect.yieldNow
+      expect(waiting.pollUnsafe()).toBeUndefined()
+      expect((yield* jobs.attach({ id: "ses_n1", type: "subagent", recovery: recovery("ses_n1"), run: Effect.succeed("never") })).type).toBe("wait")
+      yield* Deferred.succeed(hold, undefined)
+      yield* first.outcome
+    }),
+  )
+
   jobsIt.live("consumers bound to a generation do not touch a later one (M3)", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service
