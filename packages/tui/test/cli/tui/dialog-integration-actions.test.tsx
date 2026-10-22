@@ -12,7 +12,7 @@ import { Keymap } from "../../../src/context/keymap"
 import { LocationProvider } from "../../../src/context/location"
 import { ThemeProvider } from "../../../src/context/theme"
 import { DialogProvider, useDialog } from "../../../src/ui/dialog"
-import { Toast, ToastProvider } from "../../../src/ui/toast"
+import { Toast, ToastProvider, useToast } from "../../../src/ui/toast"
 import { emptyThemeSource } from "../../fixture/fixture"
 import { createApi, createEventStream, createFetch, json } from "../../fixture/tui-client"
 import { TestTuiContexts } from "../../fixture/tui-environment"
@@ -98,10 +98,12 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
   }, events)
 
   let probe: ReturnType<typeof useDialog> | undefined
+  let toast: ReturnType<typeof useToast> | undefined
   function Probe() {
     const data = useData()
     const dialog = useDialog()
     probe = dialog
+    toast = useToast()
     onMount(() => {
       void data.location.integration
         .sync(undefined)
@@ -165,6 +167,7 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
       return app.waitFor(() => reads.integration > before)
     },
     frame: () => app.captureCharFrame(),
+    toast: () => toast,
     // Another part of the TUI opens its own dialog over whatever is showing.
     replaceDialog(text: string) {
       probe?.replace(() => <text>{text}</text>)
@@ -342,6 +345,47 @@ test("a refused action shows its message and returns to the screen", async () =>
       (frame) => frame.includes("Integration action not found: acme/refresh") && accountScreen(frame),
     )
     expect(fixture.requests).toHaveLength(1)
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+// The v2 real-account check saw a MaxListenersExceededWarning (budget 15) painted over the TUI after a failed
+// action. Each mounted dialog part holds one renderer resize listener; a failed action must add only its toast,
+// and the account screen's rename/remove footer only its own one, however often the action fails.
+test("a failed action leaves the account screen holding only its own resize listeners, each time", async () => {
+  const fixture = await renderConnect(acme())
+  const resize = () =>
+    (fixture.app.renderer as unknown as { listenerCount(event: string): number }).listenerCount("resize")
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    const screen = resize()
+    const counts: number[] = []
+    for (const attempt of [1, 2, 3]) {
+      fixture.replies.push({ status: 400, message: `Refused attempt ${attempt}` })
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressEnter()
+      await fixture.app.waitForFrame((frame) => frame.includes(`Refused attempt ${attempt}`) && accountScreen(frame))
+      // Held on screen while counting: the toast's own timer must not decide the count.
+      fixture.toast()?.pause()
+      await fixture.focus()
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressArrow("down")
+      await fixture.app.waitForFrame(
+        (frame) => frame.includes("rename") && frame.includes(`Refused attempt ${attempt}`),
+      )
+      counts.push(resize())
+      fixture.toast()?.dismiss()
+      fixture.app.mockInput.pressArrow("up")
+      fixture.app.mockInput.pressArrow("up")
+      fixture.app.mockInput.pressArrow("up")
+      await fixture.app.waitForFrame((frame) => !frame.includes("rename"))
+    }
+    // The toast and the rename/remove footer, nothing else, and no growth from one failure to the next.
+    expect(counts).toEqual([screen + 2, screen + 2, screen + 2])
   } finally {
     fixture.app.renderer.destroy()
   }

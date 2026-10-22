@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
 import { once } from "node:events"
-import { CliRenderEvents, TextAttributes } from "@opentui/core"
+import { CliRenderEvents, InputRenderable, TextAttributes } from "@opentui/core"
 import path from "path"
 import { testRender } from "@opentui/solid"
 import { createSignal, onMount } from "solid-js"
@@ -733,6 +733,8 @@ test("shows an initial loading shell instead of reporting an empty list", async 
       (frame) => frame.includes("Search sessions and projects") && frame.includes("Refreshing"),
     )
     expect(fixture.app.captureCharFrame()).not.toContain("No items available")
+    // The search input takes focus on a timer after it mounts (dialog-select.tsx); this frame can come first.
+    await fixture.app.waitFor(() => fixture.app.renderer.currentFocusedEditor instanceof InputRenderable)
     await fixture.app.mockInput.typeText("missing")
     await fixture.app.waitForFrame((frame) => frame.includes("Searching sessions and projects"))
     expect(fixture.app.captureCharFrame()).not.toContain("No matches")
