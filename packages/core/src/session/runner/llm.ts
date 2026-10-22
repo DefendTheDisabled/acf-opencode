@@ -375,7 +375,9 @@ const layer = Layer.effect(
         if (message.type !== "assistant") continue
         for (const tool of message.content) {
           if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
-          const metadata = tool.state.status === "running" ? tool.state.metadata : undefined
+          // A row left streaming may be a held local call or a hosted call whose input began; the row cannot say which,
+          // so restart makes no not-run claim, but keeps the input it stored (CP-ocp-053 §3.1, P-19).
+          const metadata = tool.state.status === "running" ? tool.state.metadata : receivedInput(tool.state.input)
           const childID =
             tool.name === "subagent" && typeof metadata?.sessionID === "string" ? metadata.sessionID : undefined
           yield* bus.publish(SessionEvent.Tool.Failed, {
@@ -396,6 +398,22 @@ const layer = Layer.effect(
     return Service.of({ drain })
   }),
 )
+
+/** A stored streaming row's input as not-run metadata: parsed when it is a JSON object, else its raw text. */
+const receivedInput = (input: unknown): Readonly<Record<string, any>> | undefined => {
+  if (typeof input !== "string") return undefined
+  if (input === "") return undefined
+  const parsed: unknown = (() => {
+    try {
+      return JSON.parse(input)
+    } catch {
+      return undefined
+    }
+  })()
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? { received_input: parsed }
+    : { received_text: input }
+}
 
 export const node = makeLocationNode({
   service: Service,

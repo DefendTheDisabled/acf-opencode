@@ -1,7 +1,19 @@
 import { describe, expect } from "bun:test"
+import { readFileSync } from "node:fs"
 import { Deferred, Effect, Fiber } from "effect"
 import * as TestClock from "effect/testing/TestClock"
-import { LLM, AIError, LLMEvent, LLMRequest, Message, ToolCallPart, ToolDefinition, Usage, Media, isRetryable } from "../../src/index.js"
+import {
+  LLM,
+  AIError,
+  LLMEvent,
+  LLMRequest,
+  Message,
+  ToolCallPart,
+  ToolDefinition,
+  Usage,
+  Media,
+  isRetryable,
+} from "../../src/index.js"
 import { Auth, LLMClient } from "../../src/route.js"
 import { compileRequest } from "../../src/route/client.js"
 import * as Gemini from "../../src/protocols/gemini.js"
@@ -1473,7 +1485,9 @@ describe("Gemini route", () => {
     }),
   )
 
-  it.effect("maps tool calls without a finish reason", () =>
+  // A finished Gemini response ends with a terminal finish reason; without one the stream may have been cut off, so
+  // its calls are not a tool-call finish (CP-ocp-053 C-16).
+  it.effect("treats tool calls without a finish reason as unfinished", () =>
     Effect.gen(function* () {
       const response = yield* LLMClient.generate(
         LLMRequest.update(request, {
@@ -1497,7 +1511,55 @@ describe("Gemini route", () => {
         ),
       )
 
-      expect(response.finishReason).toEqual({ normalized: "tool-calls", raw: undefined })
+      expect(response.toolCalls).toMatchObject([{ type: "tool-call", name: "lookup", input: { query: "weather" } }])
+      expect(response.finishReason).toEqual({ normalized: "unknown", raw: undefined })
+    }),
+  )
+
+  // Captured Gemini tool responses (Vertex and direct Google) carry the call and usage in one chunk and the terminal
+  // `STOP` in the next. The full capture is a tool-call finish; the same capture cut after the call chunk is not.
+  const recordedBody = (name: string): string =>
+    JSON.parse(readFileSync(new URL(`../fixtures/recordings/${name}.json`, import.meta.url), "utf8")).interactions[0]
+      .response.body
+  const recordings = ["google-vertex/calls-a-tool", "pdf/gemini-tool-result"]
+
+  it.effect("keeps a tool-call finish for recorded tool responses ending with STOP", () =>
+    Effect.forEach(recordings, (name) =>
+      Effect.gen(function* () {
+        const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(recordedBody(name))))
+        expect(response.toolCalls).toHaveLength(1)
+        expect(response.finishReason).toEqual({ normalized: "tool-calls", raw: "STOP" })
+      }),
+    ),
+  )
+
+  it.effect("treats a recorded tool response cut after its call chunk as unfinished", () =>
+    Effect.forEach(recordings, (name) =>
+      Effect.gen(function* () {
+        const [call] = recordedBody(name).split("\r\n\r\n")
+        expect(call).toContain("functionCall")
+        expect(call).toContain("usageMetadata")
+        expect(call).not.toContain("finishReason")
+        const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(`${call}\r\n\r\n`)))
+        expect(response.toolCalls).toHaveLength(1)
+        expect(response.finishReason).toEqual({ normalized: "unknown", raw: undefined })
+      }),
+    ),
+  )
+
+  it.effect("keeps an unknown finish for a response with neither a finish reason nor tool calls", () =>
+    Effect.gen(function* () {
+      const response = yield* LLMClient.generate(request).pipe(
+        Effect.provide(
+          fixedResponse(
+            sseEvents({
+              candidates: [{ content: { role: "model", parts: [{ text: "Hi" }] } }],
+              usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 1 },
+            }),
+          ),
+        ),
+      )
+      expect(response.finishReason).toEqual({ normalized: "unknown", raw: undefined })
     }),
   )
 
@@ -1962,7 +2024,9 @@ describe("Gemini response continuation", () => {
   it.effect("forgets a block once the resumed request finishes", () =>
     Effect.gen(function* () {
       const server = scripted([
-        sseEvents(text("THIRTEEN", { continuationToken: "checkpoint-1" }), { promptFeedback: { blockReason: "OTHER" } }),
+        sseEvents(text("THIRTEEN", { continuationToken: "checkpoint-1" }), {
+          promptFeedback: { blockReason: "OTHER" },
+        }),
         sseEvents(text(" THOUSAND", { finishReason: "STOP" })),
       ])
       const response = yield* LLMClient.generate(continuedRequest).pipe(Effect.provide(server.layer))
@@ -2057,13 +2121,17 @@ describe("Gemini response continuation", () => {
           pull(controller) {
             if (sent) return new Promise<void>(() => Deferred.doneUnsafe(stalled, Effect.void))
             sent = true
-            controller.enqueue(new TextEncoder().encode(chunks(text("THIRTEEN", { continuationToken: "checkpoint-1" }))))
+            controller.enqueue(
+              new TextEncoder().encode(chunks(text("THIRTEEN", { continuationToken: "checkpoint-1" }))),
+            )
           },
         }),
       ])
-      const fiber = yield* LLMClient.generate(
-        LLMRequest.update(continuedRequest, { http: { timeout: 1_000 } }),
-      ).pipe(Effect.provide(server.layer), Effect.flip, Effect.forkChild({ startImmediately: true }))
+      const fiber = yield* LLMClient.generate(LLMRequest.update(continuedRequest, { http: { timeout: 1_000 } })).pipe(
+        Effect.provide(server.layer),
+        Effect.flip,
+        Effect.forkChild({ startImmediately: true }),
+      )
       yield* Deferred.await(stalled)
       yield* TestClock.adjust("1 second")
       const error = yield* Fiber.join(fiber)

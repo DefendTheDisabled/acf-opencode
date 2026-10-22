@@ -52,6 +52,9 @@ import { createStore, produce, reconcile } from "solid-js/store"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
 import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
 export type DataSessionStatus = "idle" | "running"
 /**
  * Where a pending user prompt stands relative to the runner: `starting` is promoted at the next idle boundary,
@@ -1021,7 +1024,13 @@ export function createData(config: CreateDataInput) {
           tool.state = {
             status: "error",
             error: event.data.error,
-            input: typeof tool.state.input === "string" ? {} : tool.state.input,
+            // A call that was never run keeps the input it arrived with (CP-ocp-053 §3.1).
+            input:
+              typeof tool.state.input !== "string"
+                ? tool.state.input
+                : isRecord(event.data.metadata?.received_input)
+                  ? event.data.metadata.received_input
+                  : {},
             metadata: event.data.metadata,
             content: event.data.content,
           }

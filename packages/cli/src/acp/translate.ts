@@ -397,7 +397,8 @@ function sessionEvent(
           ...errorToolUpdate({
             toolCallId: event.data.id,
             toolName: tool.name,
-            input: tool.input,
+            // A call that was never run reports the input it arrived with (CP-ocp-053 §3.1).
+            input: isInputRecord(event.data.metadata?.received_input) ? event.data.metadata.received_input : tool.input,
             metadata: event.data.metadata ?? tool.metadata,
             content: event.data.content ?? [],
             error: event.data.error.message,
@@ -410,6 +411,9 @@ function sessionEvent(
       return { state, outputs: [] }
   }
 }
+
+const isInputRecord = (value: unknown): value is Tool["input"] =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
 
 function newTool(sessionID: string, id: string, name = "tool"): Tool {
   return { sessionID, id, name, input: {}, metadata: {} }

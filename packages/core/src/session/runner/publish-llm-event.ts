@@ -112,6 +112,12 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     progress?: Tool.Metadata
     input?: InputExcerpt
     malformed?: boolean
+    /** A local call's `tool-call` arrived; it waits for its response to be accepted (CP-ocp-053 §3.1). */
+    received?: boolean
+    /** The received call's parsed input and call-side provider state, published by `Tool.Called` at admission. */
+    call?: { readonly input: Record<string, unknown>; readonly native?: Record<string, unknown> }
+    /** The full ended argument text, kept for a not-run record. */
+    raw?: string
   }
   const tools = new Map<string, ToolState>()
   const failureSnapshot = (tool: { readonly progress?: Tool.Metadata }, metadata?: Tool.Metadata) => {
@@ -233,7 +239,16 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
         yield* publishDelta(id)
       }
     })
-    return { start, append, end, flush, publishPending, has: (id: string) => chunks.has(id) }
+    return {
+      start,
+      append,
+      end,
+      flush,
+      publishPending,
+      has: (id: string) => chunks.has(id),
+      /** Text received so far for an open fragment. */
+      value: (id: string) => chunks.get(id)?.values.join("") ?? "",
+    }
   }
 
   const text = fragments(
@@ -288,6 +303,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       if (!tool) return yield* Effect.die(new Error(`Tool input end before start: ${id}`))
       // Keep a bounded excerpt for recovery errors; the full argument text is persisted below.
       tool.input = inputExcerpt(value)
+      tool.raw = value
       yield* bus.publish(SessionEvent.Tool.Input.Ended, {
         sessionID: input.sessionID,
         assistantMessageID,
@@ -368,9 +384,18 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
 
   const flush = Effect.fn("SessionRunner.flush")(function* () {
     yield* flushFragments()
-    // The finish reason distinguishes invalid JSON from arguments cut off by the output limit.
+    // The finish reason distinguishes invalid JSON from arguments cut off by the output limit. Local calls wait for the
+    // response's acceptance: a rejected response settles them not-run instead (CP-ocp-053 §3.1).
     for (const [id, tool] of tools) {
-      if (!tool.malformed || tool.settled) continue
+      if (!tool.malformed || tool.settled || !tool.providerExecuted) continue
+      yield* failToolInput(id, tool, "malformed")
+    }
+  })
+
+  /** On an accepted response, settles malformed local calls exactly as `flush` does for hosted ones. */
+  const settleMalformed = Effect.fn("SessionRunner.settleMalformed")(function* () {
+    for (const [id, tool] of tools) {
+      if (!tool.malformed || tool.settled || tool.providerExecuted) continue
       yield* failToolInput(id, tool, "malformed")
     }
   })
@@ -396,7 +421,12 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
   const failTools = Effect.fnUntraced(function* (error: SessionError.Error, mode: "all" | "hosted" | "uncalled") {
     let failed = false
     for (const [id, tool] of tools) {
-      if (tool.settled || (mode === "hosted" && !tool.providerExecuted) || (mode === "uncalled" && tool.called))
+      // The uncalled sweep runs while the response may still be judged; local calls are the gate's to settle.
+      if (
+        tool.settled ||
+        (mode === "hosted" && !tool.providerExecuted) ||
+        (mode === "uncalled" && (tool.called || !tool.providerExecuted))
+      )
         continue
       if (yield* failTool(id, error)) failed = true
     }
@@ -501,12 +531,22 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       case "tool-call": {
         outputStarted = true
         const tool = tools.get(event.id) ?? (yield* startToolInput(event))
-        if (toolInput.has(event.id)) yield* endToolInput(event)
+        // A bare call has no streamed arguments: end its fragment with the parsed input so the row keeps it.
+        if (toolInput.has(event.id))
+          yield* endToolInput(event, toolInput.value(event.id) === "" ? stringify(event.input ?? {}) : undefined)
         if (tool.name !== event.name)
           return yield* Effect.die(new Error(`Tool call name changed for ${event.id}: ${tool.name} -> ${event.name}`))
-        if (tool.called) return yield* Effect.die(new Error(`Duplicate tool call: ${event.id}`))
-        tool.called = true
+        // At most once by rejection: a second call for the same id fails the stream, so none of its calls runs.
+        if (tool.called || tool.received || tool.settled)
+          return yield* Effect.die(new Error(`Duplicate tool call: ${event.id}`))
         tool.providerExecuted = event.providerExecuted === true
+        if (!tool.providerExecuted) {
+          // A local call is held until its response is accepted (CP-ocp-053 §3.1); admission publishes Tool.Called.
+          tool.received = true
+          tool.call = { input: asRecord(event.input), native: native(event.providerMetadata) }
+          return
+        }
+        tool.called = true
         yield* bus.publish(SessionEvent.Tool.Called, {
           sessionID: input.sessionID,
           assistantMessageID,
@@ -612,6 +652,62 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     })
   })
 
+  /**
+   * Admits one held local call after its response was accepted: claims it, then publishes `Tool.Called` with the input
+   * and provider state it arrived with. False when there is nothing to claim; a failed claim must fork nothing.
+   */
+  const admit = Effect.fnUntraced(function* (id: string) {
+    const tool = tools.get(id)
+    if (!tool || !tool.received || tool.called || tool.settled || tool.call === undefined) return false
+    tool.called = true
+    yield* bus.publish(SessionEvent.Tool.Called, {
+      sessionID: input.sessionID,
+      assistantMessageID,
+      id,
+      input: tool.call.input,
+      executed: false,
+      native: tool.call.native,
+    })
+    return true
+  }, Effect.uninterruptible)
+
+  /** Settles every unsettled local call, received or still streaming, as not run; returns how many it settled. */
+  const notRun = Effect.fnUntraced(function* (reason: NotRunReason) {
+    let settled = 0
+    for (const [id, tool] of tools) {
+      if (tool.settled || tool.called || tool.providerExecuted) continue
+      tool.settled = true
+      settled++
+      const parsed = tool.call?.input ?? parseObject(tool.raw)
+      const metadata: Tool.Metadata = {
+        not_run: { reason },
+        ...(parsed !== undefined
+          ? { received_input: parsed }
+          : tool.raw !== undefined
+            ? { received_text: tool.raw }
+            : {}),
+      }
+      yield* bus.publish(SessionEvent.Tool.Failed, {
+        sessionID: input.sessionID,
+        assistantMessageID,
+        id,
+        error: {
+          type: "tool.not-run",
+          message: `Tool not run: the response that requested it was not accepted (reason: ${reason}).`,
+        },
+        metadata,
+        executed: false,
+      })
+    }
+    return settled
+  }, Effect.uninterruptible)
+
+  /** Held local calls in arrival order. */
+  const received = () =>
+    Array.from(tools.entries()).flatMap(([id, tool]) =>
+      tool.received && !tool.called && !tool.settled ? [{ id, name: tool.name }] : [],
+    )
+
   /** Publishes one canonical terminal event for a locally executed tool call. */
   const toolExecution = Effect.fnUntraced(function* (id: string, name: string, result: Tool.NormalizedResult) {
     const tool = tools.get(id)
@@ -646,6 +742,10 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     publishStepFailure,
     failUnsettledTools,
     failIncompleteTools,
+    admit,
+    notRun,
+    received,
+    settleMalformed,
     hasProviderError: () => providerFailed,
     hasStarted: () => stepStarted,
     /** Immutable snapshot of everything recorded for this step so far. */
@@ -662,6 +762,23 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     startAssistant,
     streamed,
   }
+}
+
+/** Why a response's local calls were not run (CP-ocp-053 §3.1). */
+export type NotRunReason = "content-filter" | "error" | "abort" | "unknown-finish" | "missing-finish"
+
+function parseObject(value: string | undefined): Record<string, unknown> | undefined {
+  if (value === undefined || value === "") return undefined
+  const parsed: unknown = (() => {
+    try {
+      return JSON.parse(value)
+    } catch {
+      return undefined
+    }
+  })()
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : undefined
 }
 
 function inputExcerpt(value: string): InputExcerpt {

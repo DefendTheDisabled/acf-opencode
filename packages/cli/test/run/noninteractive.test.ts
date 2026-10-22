@@ -430,7 +430,10 @@ describe("runNonInteractivePrompt", () => {
     }
     expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "global", formID: "frm_live" }, globalOptions)
     expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "ses_1", formID: "frm_pending" })
-    expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "global", formID: "frm_pending_global" }, globalOptions)
+    expect(sdk.session.form.cancel).toHaveBeenCalledWith(
+      { sessionID: "global", formID: "frm_pending_global" },
+      globalOptions,
+    )
     expect(sdk.form.list).toHaveBeenCalledWith({
       location: { directory: "/work tree" },
     })
@@ -445,7 +448,10 @@ describe("runNonInteractivePrompt", () => {
     })
     expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "ses_1", formID: "frm_pending" })
     expect(sdk.form.list).not.toHaveBeenCalled()
-    expect(sdk.session.form.cancel).not.toHaveBeenCalledWith({ sessionID: "global", formID: "frm_live" }, expect.anything())
+    expect(sdk.session.form.cancel).not.toHaveBeenCalledWith(
+      { sessionID: "global", formID: "frm_live" },
+      expect.anything(),
+    )
     expect(sdk.session.form.cancel).not.toHaveBeenCalledWith(
       { sessionID: "global", formID: "frm_pending_global" },
       expect.anything(),
@@ -546,6 +552,51 @@ describe("runNonInteractivePrompt", () => {
         },
       },
     ])
+  })
+
+  // CP-ocp-053 §3.1 (G-20): a call from a rejected response was never called, so it shows the input it arrived with
+  // and no run time.
+  test("renders a not-run tool with its received input and no run time", async () => {
+    const failed: SessionMessageAssistantTool[] = []
+    await capture({
+      turn: (inboxID) => [
+        prompted(inboxID),
+        {
+          id: "evt_not_run_input",
+          created: 1,
+          type: "session.tool.input.started",
+          durable: { aggregateID: "ses_1", seq: 1, version: 1 },
+          data: { sessionID: "ses_1", assistantMessageID: "msg_not_run", id: "call_not_run", name: "shell" },
+        },
+        {
+          id: "evt_not_run_failed",
+          created: 2,
+          type: "session.tool.failed",
+          durable: { aggregateID: "ses_1", seq: 2, version: 2 },
+          data: {
+            sessionID: "ses_1",
+            assistantMessageID: "msg_not_run",
+            id: "call_not_run",
+            error: {
+              type: "tool.not-run",
+              message: "Tool not run: the response that requested it was not accepted (reason: content-filter).",
+            },
+            metadata: { not_run: { reason: "content-filter" }, received_input: { command: "rm -rf build" } },
+            executed: false,
+          },
+        },
+        settled(),
+      ],
+      renderToolError: (part) => {
+        failed.push(part)
+        return Promise.resolve()
+      },
+    })
+
+    expect(failed).toMatchObject([
+      { id: "call_not_run", state: { status: "error", input: { command: "rm -rf build" } } },
+    ])
+    expect(failed[0]?.time.ran).toBeUndefined()
   })
 
   test("keeps failed tool partial output out of the explicit V1 JSON bridge shape", async () => {

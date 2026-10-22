@@ -53,6 +53,8 @@ type ToolState = StartedPart & {
   tool: string
   input: Record<string, JsonValue>
   raw?: string
+  /** Whether `session.tool.called` was seen; a call that never ran was not (CP-ocp-053 §3.1). */
+  called?: boolean
   provider?: unknown
   native?: SessionMessageAssistantTool["native"]
   metadata: Record<string, JsonValue>
@@ -60,6 +62,9 @@ type ToolState = StartedPart & {
 }
 
 type V2Event = EventSubscribeOutput
+
+const isJsonRecord = (value: unknown): value is Record<string, JsonValue> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
 type FormRequest = Extract<V2Event, { type: "form.created" }>["data"]["form"]
 
 // MCP elicitations are temporarily owned by the "global" sentinel instead of a real
@@ -373,6 +378,7 @@ export async function runNonInteractivePrompt(input: Input) {
           tool: current?.tool ?? "tool",
           input: event.data.input,
           raw: current?.raw,
+          called: true,
           provider: { executed: event.data.executed, state: event.data.native },
           native: event.data.native,
           metadata: {},
@@ -437,6 +443,10 @@ export async function runNonInteractivePrompt(input: Input) {
         const error = event.data.error.message
         const metadata = event.data.metadata ?? current.metadata
         const content = event.data.content ?? nonEmptyToolContent(current.content)
+        // A call that was never run keeps the input it arrived with (CP-ocp-053 §3.1).
+        const received = isJsonRecord(event.data.metadata?.received_input)
+          ? event.data.metadata.received_input
+          : current.input
         const tool: SessionMessageAssistantTool = {
           type: "tool",
           id: event.data.id,
@@ -445,12 +455,13 @@ export async function runNonInteractivePrompt(input: Input) {
           native: event.data.native ? { ...current.native, ...event.data.native } : current.native,
           state: {
             status: "error",
-            input: current.input,
+            input: received,
             metadata,
             content,
             error: event.data.error,
           },
-          time: { created: current.timestamp, ran: current.timestamp, completed: time },
+          // Upstream's run time for a called tool; none for a call that never ran.
+          time: { created: current.timestamp, ran: current.called ? current.timestamp : undefined, completed: time },
         }
         const part: MiniToolPart = {
           partID: current.id,
@@ -461,7 +472,7 @@ export async function runNonInteractivePrompt(input: Input) {
           tool: current.tool,
           state: {
             status: "error",
-            input: current.input,
+            input: received,
             error,
             metadata: {
               providerCall: current.provider,

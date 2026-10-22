@@ -851,7 +851,13 @@ const fragmentFixture = (kind: FragmentKind, id: string, chunks: readonly string
       const expectedContent = { type: "tool", id, state: { status: "streaming", input: text } }
       return {
         partialEvents,
-        completeEvents: [...partialEvents, LLMEvent.toolInputEnd({ id, name: "echo" })],
+        // Finished, so the response is accepted and the unfinished call keeps upstream's input-incomplete settlement.
+        completeEvents: [
+          ...partialEvents,
+          LLMEvent.toolInputEnd({ id, name: "echo" }),
+          LLMEvent.stepFinish({ index: 0, reason: { normalized: "stop" } }),
+          LLMEvent.finish({ reason: { normalized: "stop" } }),
+        ],
         expectedAssistant: {
           type: "assistant",
           content: [
@@ -927,7 +933,7 @@ function* verifyPartialFlushOnFailure(s: Scenario, kind: FragmentKind) {
       kind === "tool input"
         ? Expected.failedTool(
             { id: fragmentID(kind, "partial") },
-            { error: { type: "provider.invalid-request", message: "Invalid request" } },
+            { error: { type: "tool.not-run" }, metadata: { received_text: "Partial" } },
           )
         : fixture.expectedContent,
     ]),
@@ -3757,7 +3763,7 @@ describe("SessionRunnerLLM", () => {
     expect(systemTexts(s.requests[1])).toContain("Replacement context")
   })
 
-  scenario("consumes the full provider stream before recording its boundary and settling local tools", function* (s) {
+  scenario("consumes the full provider stream before recording its boundary and admitting local tools", function* (s) {
     yield* s.admit("Echo this")
     const request = yield* s.llm.gate
     const tail = yield* Deferred.make<void>()
@@ -3790,14 +3796,16 @@ describe("SessionRunnerLLM", () => {
     yield* request.started
     yield* TestClock.adjust("2 seconds")
     yield* request.release
-    yield* tools.started
     yield* Deferred.await(tail)
+    // CP-ocp-053 gate: the call is held until the response ends and is accepted.
+    expect(s.executions).toEqual([])
     expect(s.requests).toHaveLength(1)
     expect(yield* recordedEventTypes(sessionID)).not.toContain("session.step.streamed.1")
     expect(requireAssistant(yield* s.context).time.completed).toBeUndefined()
     yield* TestClock.adjust("3 seconds")
     yield* Deferred.succeed(complete, undefined)
     yield* Fiber.join(streamed)
+    yield* tools.started
     expect(yield* Deferred.isDone(finished)).toBe(true)
     const assistant = requireAssistant(yield* s.context)
     expect(assistant.time.streamed).toBeDefined()
@@ -4027,7 +4035,7 @@ describe("SessionRunnerLLM", () => {
     ])
   })
 
-  scenario("starts recorded local tools eagerly and awaits settlement before continuing", function* (s) {
+  scenario("starts accepted local tools together after the response ends and awaits settlement", function* (s) {
     yield* s.admit("Echo five times")
 
     const tools = yield* s.blockTools(5)
@@ -4042,13 +4050,33 @@ describe("SessionRunnerLLM", () => {
       LLMEvent.stepFinish({ index: 0, reason: { normalized: "tool-calls" } }),
       LLMEvent.finish({ reason: { normalized: "tool-calls" } }),
     ])
+    const received = yield* s.bus.subscribe(SessionEvent.Tool.Input.Ended).pipe(
+      Stream.filter((event) => event.data.sessionID === sessionID),
+      Stream.take(5),
+      Stream.runDrain,
+      Effect.forkScoped({ startImmediately: true }),
+    )
     yield* s.llm.push(
       Stream.concat(initial, Stream.fromEffect(Deferred.await(providerGate)).pipe(Stream.flatMap(() => final))),
     )
 
     const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* tools.started
+    yield* Fiber.join(received)
+    expect(s.executions).toEqual([])
+    expect(yield* s.context).toMatchObject([
+      Expected.user("Echo five times"),
+      {
+        type: "assistant",
+        content: Array.from({ length: 5 }, (_, index) => ({
+          type: "tool",
+          id: `call-echo-${index}`,
+          state: { status: "streaming" },
+        })),
+      },
+    ])
 
+    yield* Deferred.succeed(providerGate, undefined)
+    yield* tools.started
     expect(s.executions).toHaveLength(5)
     expect(yield* tools.maxActive).toBe(5)
     expect(yield* s.context).toMatchObject([
@@ -4062,19 +4090,14 @@ describe("SessionRunnerLLM", () => {
         })),
       },
     ])
-
-    yield* Deferred.succeed(providerGate, undefined)
-    yield* Effect.yieldNow
     expect(s.requests).toHaveLength(1)
 
     yield* tools.release
     yield* Fiber.join(run)
 
     expect(s.executions).toHaveLength(5)
-    expect(yield* tools.maxActive).toBe(5)
     expect(s.requests).toHaveLength(2)
   })
-
   scenario("settles repeated provider-local tool call IDs against their owning assistant messages", function* (s) {
     yield* s.admit("Echo twice")
 
@@ -5132,11 +5155,10 @@ describe("SessionRunnerLLM", () => {
     ])
   })
 
-  scenario("awaits started local tools before surfacing provider stream failure", function* (s) {
+  scenario("runs no local call from a response whose stream fails", function* (s) {
     yield* s.admit("Settle before failing")
-    // Non-retryable so the step settles terminally instead of continuing after tool output.
+    // Non-retryable so the step settles terminally.
     const failure = invalidRequest()
-    const tools = yield* s.blockTools()
     yield* s.llm.push(
       TestLLM.failAfter(
         failure,
@@ -5145,30 +5167,40 @@ describe("SessionRunnerLLM", () => {
       ),
     )
 
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* tools.started
-    yield* tools.release
-    expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(failure)
+    expect(yield* s.resume.pipe(Effect.flip)).toBe(failure)
+    expect(s.executions).toEqual([])
 
     const context = yield* s.context
     expect(context).toMatchObject([
       Expected.user("Settle before failing"),
       Expected.assistant({}, [
-        Expected.completedTool({ id: "call-before-failure" }, { content: [Expected.text("settle")] }),
+        Expected.failedTool(
+          { id: "call-before-failure", executed: false },
+          {
+            input: { text: "settle" },
+            error: {
+              type: "tool.not-run",
+              message: "Tool not run: the response that requested it was not accepted (reason: error).",
+            },
+            metadata: { not_run: { reason: "error" }, received_input: { text: "settle" } },
+          },
+        ),
       ]),
     ])
     const assistant = requireAssistant(context)
     expect(yield* recordedStepSettlementTypes(sessionID, assistant.id)).toEqual([
       "session.step.started.1",
-      "session.tool.called.1",
-      "session.tool.success.2",
+      "session.tool.failed.2",
       "session.step.failed.1",
     ])
   })
-
-  scenario("durably fails blocked local tools when a step is interrupted", function* (s) {
+  scenario("settles a held local call not run when its step is interrupted", function* (s) {
     yield* s.admit("Interrupt blocked tool")
-    const tools = yield* s.blockTools()
+    const received = yield* s.bus.subscribe(SessionEvent.Tool.Input.Ended).pipe(
+      Stream.filter((event) => event.data.sessionID === sessionID),
+      Stream.runHead,
+      Effect.forkScoped({ startImmediately: true }),
+    )
     yield* s.llm.push(
       TestLLM.hangAfter(
         LLMEvent.stepStart({ index: 0 }),
@@ -5177,25 +5209,30 @@ describe("SessionRunnerLLM", () => {
     )
 
     const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* tools.started
+    yield* Fiber.join(received)
     yield* s.session.interrupt(sessionID)
 
     expect(yield* Fiber.await(run)).toMatchObject({ _tag: "Failure" })
-    yield* s.session.interrupt(sessionID)
+    expect(s.executions).toEqual([])
     const context = yield* s.context
     expect(context).toMatchObject([
       Expected.user("Interrupt blocked tool"),
       Expected.assistant({}, [
         Expected.failedTool(
           { id: "call-before-interrupt" },
-          { error: { type: "aborted", message: "Tool execution interrupted" } },
+          {
+            input: { text: "blocked" },
+            error: {
+              type: "tool.not-run",
+              message: "Tool not run: the response that requested it was not accepted (reason: abort).",
+            },
+          },
         ),
       ]),
     ])
     const assistant = requireAssistant(context)
     expect(yield* recordedStepSettlementTypes(sessionID, assistant.id)).toEqual([
       "session.step.started.1",
-      "session.tool.called.1",
       "session.tool.failed.2",
       "session.step.failed.1",
     ])
@@ -5211,7 +5248,6 @@ describe("SessionRunnerLLM", () => {
     yield* s.resume
     expect(messageRoles(s.requests[0])).toEqual(["user", "assistant", "tool"])
   })
-
   scenario("interrupts a blocked step without local tool execution", function* (s) {
     yield* s.admit("Interrupt provider")
     const stream = yield* s.llm.gate
@@ -5418,9 +5454,8 @@ describe("SessionRunnerLLM", () => {
     expect(yield* recordedEventTypes(sessionID)).not.toContain("session.step.ended.1")
   })
 
-  scenario("settles a local tool before one content-filter step failure", function* (s) {
+  scenario("runs no local call from a content-filtered response", function* (s) {
     yield* s.admit("Tool before blocked response")
-    const tools = yield* s.blockTools()
     yield* s.llm.push(
       TestLLM.complete(
         { reason: { normalized: "content-filter" } },
@@ -5428,24 +5463,25 @@ describe("SessionRunnerLLM", () => {
       ),
     )
 
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* tools.started
-    yield* tools.release
-    expect((yield* Fiber.join(run).pipe(Effect.flip)).message).toBe("Provider blocked the response")
+    expect((yield* s.resume.pipe(Effect.flip)).message).toBe("Provider blocked the response")
+    expect(s.executions).toEqual([])
 
     const assistant = requireAssistant(yield* s.context)
     const events = yield* recordedStepSettlementEvents(sessionID, assistant.id)
     expect(events.map((event) => event.type)).toEqual([
       "session.step.started.1",
-      "session.tool.called.1",
-      "session.tool.success.2",
+      "session.tool.failed.2",
       "session.step.failed.1",
     ])
-    expect(
-      events.filter((event) => event.type.startsWith("session.step.") && event.type !== "session.step.started.1"),
-    ).toHaveLength(1)
+    expect(events[1]?.data).toMatchObject({
+      error: {
+        type: "tool.not-run",
+        message: "Tool not run: the response that requested it was not accepted (reason: content-filter).",
+      },
+      metadata: { not_run: { reason: "content-filter" }, received_input: { text: "settled" } },
+      executed: false,
+    })
   })
-
   scenario("does not recover context overflow after durable assistant output", function* (s) {
     yield* s.llm.push([
       LLMEvent.stepStart({ index: 0 }),
@@ -5950,7 +5986,7 @@ describe("SessionRunnerLLM", () => {
     })
   }
 
-  scenario("continues an incomplete stream after settling a local tool", function* (s) {
+  scenario("continues an incomplete stream after settling a held local call not run", function* (s) {
     yield* s.admit("Continue after tool")
     yield* s.llm.push(
       TestLLM.failAfter(
@@ -5967,7 +6003,7 @@ describe("SessionRunnerLLM", () => {
     yield* TestClock.adjust("2400 millis")
     yield* Fiber.join(run)
 
-    expect(s.executions).toEqual(["settled"])
+    expect(s.executions).toEqual([])
     expect(s.requests[1]?.messages.slice(-3)).toMatchObject([
       {
         role: "assistant",
@@ -5985,8 +6021,7 @@ describe("SessionRunnerLLM", () => {
       },
     ])
   })
-
-  scenario("continues an incomplete stream after settling a local tool defect", function* (s) {
+  scenario("continues an incomplete stream without running a held defecting tool", function* (s) {
     yield* s.admit("Continue after tool defect")
     yield* s.llm.push(
       TestLLM.failAfter(
@@ -6009,14 +6044,18 @@ describe("SessionRunnerLLM", () => {
       Expected.assistant({}, [
         Expected.failedTool(
           { id: "call-defect-before-close" },
-          { error: { type: "unknown", message: "unexpected tool defect" } },
+          {
+            error: {
+              type: "tool.not-run",
+              message: "Tool not run: the response that requested it was not accepted (reason: error).",
+            },
+          },
         ),
       ]),
       { type: "synthetic", text: INCOMPLETE_STREAM_CONTINUATION },
       Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
     ])
   })
-
   scenario(
     "shares retry accounting and assistant identity across transparent retries and partial continuations",
     function* (s) {
@@ -6171,7 +6210,7 @@ describe("SessionRunnerLLM", () => {
     expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
   })
 
-  scenario("settles malformed streamed tool input before the provider failure", function* (s) {
+  scenario("settles partial streamed tool input not run before the provider failure", function* (s) {
     const failure = new AIError({
       reason: new InvalidProviderOutputError({ message: "Invalid JSON input for tool call echo" }),
     })
@@ -6196,7 +6235,11 @@ describe("SessionRunnerLLM", () => {
         type: "session.tool.failed.2",
         data: {
           id: "call-malformed",
-          error: { type: "provider.invalid-output", message: "Invalid JSON input for tool call echo" },
+          error: {
+            type: "tool.not-run",
+            message: "Tool not run: the response that requested it was not accepted (reason: error).",
+          },
+          metadata: { not_run: { reason: "error" }, received_text: '{"text":"partial' },
         },
       },
       {
@@ -6205,7 +6248,6 @@ describe("SessionRunnerLLM", () => {
       },
     ])
   })
-
   scenario("settles unfinished tool input after an output limit", function* (s) {
     yield* s.llm.push(
       TestLLM.complete(
@@ -6466,13 +6508,18 @@ describe("SessionRunnerLLM", () => {
     )
 
     expect(yield* s.runPrompt("Fail after malformed input").pipe(Effect.flip)).toBe(failure)
+    // The response was rejected, so its malformed call is recorded not run, with its raw text.
     expect(requireAssistant(yield* s.context)).toMatchObject({
       error: { type: "provider.invalid-output", message: "Provider failed after malformed input" },
-      content: [Expected.failedTool({ id: "call-malformed", executed: false }, { error: { type: "tool.input-json" } })],
+      content: [
+        Expected.failedTool(
+          { id: "call-malformed", executed: false },
+          { error: { type: "tool.not-run" }, metadata: { received_text: '{"text":"partial' } },
+        ),
+      ],
     })
     expect(s.requests).toHaveLength(1)
   })
-
   scenario("continues after repeated malformed tool input", function* (s) {
     const malformed = (id: string) =>
       TestLLM.toolCalls(
@@ -6523,30 +6570,24 @@ describe("SessionRunnerLLM", () => {
 
   scenario("does not continue automatically after a provider error follows a local tool call", function* (s) {
     yield* s.admit("Do not continue failed provider")
-    const tools = yield* s.blockTools()
     yield* s.llm.push([
       LLMEvent.stepStart({ index: 0 }),
       LLMEvent.toolCall({ id: "call-before-provider-error", name: "echo", input: { text: "settled" } }),
       LLMEvent.providerError({ message: "Provider unavailable" }),
     ])
 
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* tools.started
-    yield* tools.release
-    expect((yield* Fiber.join(run).pipe(Effect.flip)).message).toBe("Provider unavailable")
+    expect((yield* s.resume.pipe(Effect.flip)).message).toBe("Provider unavailable")
 
     expect(s.requests).toHaveLength(1)
-    expect(s.executions).toEqual(["settled"])
+    expect(s.executions).toEqual([])
     const context = yield* s.context
     const assistant = requireAssistant(context)
     expect(yield* recordedStepSettlementTypes(sessionID, assistant.id)).toEqual([
       "session.step.started.1",
-      "session.tool.called.1",
-      "session.tool.success.2",
+      "session.tool.failed.2",
       "session.step.failed.1",
     ])
   })
-
   scenario("durably fails a hosted tool when its provider errors before returning a result", function* (s) {
     yield* s.llm.push([
       LLMEvent.stepStart({ index: 0 }),
@@ -6571,7 +6612,7 @@ describe("SessionRunnerLLM", () => {
     ])
   })
 
-  scenario("preserves a tool defect before provider failure settlement", function* (s) {
+  scenario("runs no held defecting tool before provider failure settlement", function* (s) {
     yield* s.llm.push([
       LLMEvent.stepStart({ index: 0 }),
       LLMEvent.toolCall({ id: "call-defect-provider-error", name: "defect", input: {} }),
@@ -6585,14 +6626,15 @@ describe("SessionRunnerLLM", () => {
     const events = yield* recordedStepSettlementEvents(sessionID, assistant.id)
     expect(events.map((event) => event.type)).toEqual([
       "session.step.started.1",
-      "session.tool.called.1",
       "session.tool.failed.2",
       "session.step.failed.1",
     ])
-    expect(events[2]?.data.error).toMatchObject({ type: "unknown", message: "unexpected tool defect" })
+    expect(events[1]?.data.error).toMatchObject({
+      type: "tool.not-run",
+      message: "Tool not run: the response that requested it was not accepted (reason: error).",
+    })
   })
-
-  scenario("preserves the provider failure when tool output persistence also fails", function* (s) {
+  scenario("preserves the provider failure without running a held tool", function* (s) {
     let injected = false
     yield* s.bus.project(SessionEvent.Tool.Success, (event) => {
       if (event.data.id !== "call-store-provider-error") return Effect.void
@@ -6611,12 +6653,11 @@ describe("SessionRunnerLLM", () => {
       _tag: "Failure",
     })
 
-    expect(injected).toBe(true)
+    expect(injected).toBe(false)
     expect(requireAssistant(yield* s.context)).toMatchObject({
       error: { type: "provider.unknown", message: "Provider unavailable" },
     })
   })
-
   scenario("durably fails a hosted tool left unresolved at normal provider EOF", function* (s) {
     yield* s.llm.push([LLMEvent.stepStart({ index: 0 }), hostedCall("call-hosted-eof", "effect")])
 
@@ -6665,8 +6706,6 @@ describe("SessionRunnerLLM", () => {
   scenario("settles unresolved local and hosted tools before one raw provider failure", function* (s) {
     yield* s.admit("Fail unresolved tools")
     const failure = invalidRequest()
-    const providerFailed = yield* Deferred.make<void>()
-    const tools = yield* s.blockTools()
     yield* s.llm.push(
       Stream.concat(
         Stream.fromIterable([
@@ -6674,20 +6713,17 @@ describe("SessionRunnerLLM", () => {
           LLMEvent.toolCall({ id: "call-local-raw-failure", name: "defect", input: {} }),
           hostedCall("call-hosted-raw-failure-pair", "effect"),
         ]),
-        Stream.fromEffect(Deferred.succeed(providerFailed, undefined)).pipe(Stream.flatMap(() => Stream.fail(failure))),
+        Stream.fail(failure),
       ),
     )
 
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* Deferred.await(providerFailed)
-    yield* tools.release
-    expect(yield* Fiber.join(run).pipe(Effect.flip)).toBe(failure)
+    expect(yield* s.resume.pipe(Effect.flip)).toBe(failure)
 
     const assistant = requireAssistant(yield* s.context)
     const events = yield* recordedStepSettlementEvents(sessionID, assistant.id)
+    // The held local call is settled not run by the gate first; the hosted call keeps upstream's settlement.
     expect(events.map((event) => ({ type: event.type, id: event.data.id }))).toEqual([
       { type: "session.step.started.1", id: undefined },
-      { type: "session.tool.called.1", id: "call-local-raw-failure" },
       { type: "session.tool.called.1", id: "call-hosted-raw-failure-pair" },
       { type: "session.tool.failed.2", id: "call-local-raw-failure" },
       { type: "session.tool.failed.2", id: "call-hosted-raw-failure-pair" },
@@ -6697,7 +6733,6 @@ describe("SessionRunnerLLM", () => {
       events.filter((event) => event.type.startsWith("session.step.") && event.type !== "session.step.started.1"),
     ).toHaveLength(1)
   })
-
   scenario("durably fails a hosted tool left unresolved by a raw provider stream failure", function* (s) {
     // Non-retryable so the step settles terminally instead of continuing after tool output.
     const failure = invalidRequest()
@@ -7392,5 +7427,303 @@ describe("stored notices (CP-ocp-060)", () => {
     yield* s.runPrompt("Prompt second")
     expect(userTexts(s.requests[0])).toEqual(["Event first", "Prompt second"])
     expect((yield* syntheticRows(s)).filter((message) => SessionNotice.is(message))).toHaveLength(1)
+  })
+})
+describe("accepted-response tool gate (CP-ocp-053)", () => {
+  const notRunMessage = (reason: string) =>
+    `Tool not run: the response that requested it was not accepted (reason: ${reason}).`
+  const echo = (id: string, text: string) => LLMEvent.toolCall({ id, name: "echo", input: { text } })
+
+  scenario("G-9: an output-limit response admits its complete calls only", function* (s) {
+    yield* s.llm.push(
+      TestLLM.complete(
+        { reason: { normalized: "length" } },
+        echo("call-complete", "complete"),
+        LLMEvent.toolInputStart({ id: "call-incomplete", name: "echo" }),
+        LLMEvent.toolInputDelta({ id: "call-incomplete", name: "echo", text: '{"text":"par' }),
+      ),
+      TestLLM.stop(),
+    )
+    yield* s.runPrompt("Length with calls")
+
+    expect(s.executions).toEqual(["complete"])
+    const assistant = (yield* s.context).find((message) => message.type === "assistant")
+    expect(assistant).toMatchObject({
+      content: [
+        Expected.completedTool({ id: "call-complete" }, {}),
+        Expected.failedTool({ id: "call-incomplete" }, { error: { type: "tool.input-incomplete" } }),
+      ],
+    })
+  })
+
+  scenario("G-9 negative: a content-filtered response with the same calls runs none of them", function* (s) {
+    yield* s.llm.push(
+      TestLLM.complete(
+        { reason: { normalized: "content-filter" } },
+        echo("call-complete", "complete"),
+        LLMEvent.toolInputError({ id: "call-malformed", name: "echo", raw: '{"text":"bad' }),
+        LLMEvent.toolInputStart({ id: "call-incomplete", name: "echo" }),
+        LLMEvent.toolInputDelta({ id: "call-incomplete", name: "echo", text: '{"text":"par' }),
+      ),
+    )
+    expect((yield* s.runPrompt("Blocked with calls").pipe(Effect.flip)).message).toBe("Provider blocked the response")
+
+    expect(s.executions).toEqual([])
+    expect(requireAssistant(yield* s.context).content).toMatchObject([
+      Expected.failedTool(
+        { id: "call-complete", executed: false },
+        { input: { text: "complete" }, error: { type: "tool.not-run", message: notRunMessage("content-filter") } },
+      ),
+      Expected.failedTool(
+        { id: "call-malformed" },
+        { error: { type: "tool.not-run" }, metadata: { received_text: '{"text":"bad' } },
+      ),
+      Expected.failedTool(
+        { id: "call-incomplete" },
+        { error: { type: "tool.not-run" }, metadata: { received_text: '{"text":"par' } },
+      ),
+    ])
+  })
+
+  scenario(
+    "G-12 negative: malformed input on an accepted response keeps upstream's failure and empty input",
+    function* (s) {
+      yield* s.llm.push(
+        TestLLM.toolCalls(LLMEvent.toolInputError({ id: "call-malformed", name: "echo", raw: '{"text":"bad' })),
+        TestLLM.stop(),
+      )
+      yield* s.runPrompt("Accepted malformed call")
+
+      expect(s.executions).toEqual([])
+      const assistant = (yield* s.context).find((message) => message.type === "assistant")
+      expect(assistant).toMatchObject({
+        content: [Expected.failedTool({ id: "call-malformed" }, { input: {}, error: { type: "tool.input-json" } })],
+      })
+      if (assistant?.type !== "assistant") throw new Error("Expected assistant")
+      const tool = assistant.content[0]
+      expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.metadata : undefined).toBeUndefined()
+    },
+  )
+
+  scenario("G-14: a finished stream with no finish reason runs none of its calls and continues", function* (s) {
+    yield* s.admit("No finish")
+    yield* s.llm.push(
+      [LLMEvent.stepStart({ index: 0 }), echo("call-no-finish", "held")],
+      TestLLM.text("Recovered", "text-recovered"),
+    )
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("2400 millis")
+    yield* Fiber.join(run)
+
+    expect(s.executions).toEqual([])
+    expect(s.requests).toHaveLength(2)
+    expect(yield* s.context).toMatchObject([
+      { type: "user" },
+      Expected.assistant({}, [
+        Expected.failedTool(
+          { id: "call-no-finish" },
+          { input: { text: "held" }, error: { type: "tool.not-run", message: notRunMessage("missing-finish") } },
+        ),
+      ]),
+      { type: "synthetic", text: INCOMPLETE_STREAM_CONTINUATION },
+      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+    ])
+  })
+
+  scenario("G-14 negative: a finished stream with no finish reason and no calls is unchanged", function* (s) {
+    yield* s.llm.push([
+      LLMEvent.stepStart({ index: 0 }),
+      LLMEvent.textStart({ id: "text-no-finish" }),
+      LLMEvent.textDelta({ id: "text-no-finish", text: "Plain" }),
+      LLMEvent.textEnd({ id: "text-no-finish" }),
+    ])
+    yield* s.runPrompt("No finish, no calls")
+
+    expect(s.requests).toHaveLength(1)
+    expect((yield* s.context).some((message) => message.type === "synthetic")).toBe(false)
+  })
+
+  scenario("G-16: an `error` finish with a complete call runs nothing and takes the bounded path", function* (s) {
+    yield* s.admit("Error finish")
+    yield* s.llm.push(
+      TestLLM.complete({ reason: { normalized: "error" } }, echo("call-error-finish", "held")),
+      TestLLM.text("Recovered", "text-recovered"),
+    )
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    const first = yield* Queue.take(scheduled)
+    yield* TestClock.adjust("2400 millis")
+    yield* Fiber.join(run)
+
+    expect(s.executions).toEqual([])
+    expect(yield* recordedStepSettlementTypes(sessionID, first)).toEqual([
+      "session.step.started.1",
+      "session.tool.failed.2",
+      "session.step.failed.1",
+    ])
+    expect((yield* s.context).at(-1)).toMatchObject(
+      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+    )
+  })
+
+  scenario("G-16: an `error` finish with only an unfinished input fragment takes the bounded path", function* (s) {
+    yield* s.admit("Error finish with fragment")
+    yield* s.llm.push(
+      TestLLM.complete(
+        { reason: { normalized: "error" } },
+        LLMEvent.toolInputStart({ id: "call-fragment", name: "echo" }),
+        LLMEvent.toolInputDelta({ id: "call-fragment", name: "echo", text: '{"text":"fr' }),
+      ),
+      TestLLM.text("Recovered", "text-recovered"),
+    )
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("2400 millis")
+    yield* Fiber.join(run)
+
+    expect(s.executions).toEqual([])
+    expect(yield* s.context).toMatchObject([
+      { type: "user" },
+      Expected.assistant({}, [
+        Expected.failedTool(
+          { id: "call-fragment" },
+          {
+            error: { type: "tool.not-run", message: notRunMessage("error") },
+            metadata: { received_text: '{"text":"fr' },
+          },
+        ),
+      ]),
+      { type: "synthetic", text: INCOMPLETE_STREAM_CONTINUATION },
+      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+    ])
+  })
+
+  scenario("G-16: repeated `error` finishes with calls stop at the existing retry budget", function* (s) {
+    const scheduled = yield* subscribeRetries(s)
+    yield* s.admit("Always error finish")
+    const outcome = TestLLM.complete({ reason: { normalized: "error" } }, echo("call-repeat", "held"))
+    yield* s.llm.push(...RETRY_GAPS.map(() => outcome), outcome)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    for (const delay of RETRY_GAPS_MAX) {
+      yield* Queue.take(scheduled)
+      yield* TestClock.adjust(delay)
+    }
+    expect(yield* Fiber.join(run).pipe(Effect.exit)).toMatchObject({ _tag: "Failure" })
+    expect(s.requests).toHaveLength(RETRY_GAPS.length + 1)
+    expect(s.executions).toEqual([])
+  })
+
+  scenario("G-16 negative: an `error` finish without tool input is unchanged", function* (s) {
+    yield* s.llm.push(
+      TestLLM.complete(
+        { reason: { normalized: "error" } },
+        LLMEvent.textStart({ id: "text-error" }),
+        LLMEvent.textDelta({ id: "text-error", text: "Partial" }),
+        LLMEvent.textEnd({ id: "text-error" }),
+      ),
+    )
+    yield* s.runPrompt("Error finish without tools")
+
+    expect(s.requests).toHaveLength(1)
+    expect((yield* s.context).some((message) => message.type === "synthetic")).toBe(false)
+    expect(requireAssistant(yield* s.context)).toMatchObject({ finish: "error" })
+  })
+
+  scenario("G-17: a refused half-written call keeps its full raw argument text", function* (s) {
+    const raw = `{"text":"${"x".repeat(3000)}`
+    yield* s.llm.push(
+      TestLLM.complete(
+        { reason: { normalized: "content-filter" } },
+        LLMEvent.toolInputStart({ id: "call-long", name: "echo" }),
+        LLMEvent.toolInputDelta({ id: "call-long", name: "echo", text: raw }),
+      ),
+    )
+    yield* s.runPrompt("Long refused arguments").pipe(Effect.flip)
+
+    expect(requireAssistant(yield* s.context).content).toMatchObject([
+      Expected.failedTool(
+        { id: "call-long" },
+        { error: { type: "tool.not-run", message: notRunMessage("content-filter") }, metadata: { received_text: raw } },
+      ),
+    ])
+  })
+
+  scenario("G-18: a duplicate tool call rejects the response and runs nothing", function* (s) {
+    yield* s.llm.push(TestLLM.toolCalls(echo("call-twice", "first"), echo("call-twice", "second")))
+    expect(yield* s.runPrompt("Duplicate call").pipe(Effect.exit)).toMatchObject({ _tag: "Failure" })
+
+    expect(s.executions).toEqual([])
+    expect(requireAssistant(yield* s.context).content).toMatchObject([
+      Expected.failedTool({ id: "call-twice" }, { error: { type: "tool.not-run", message: notRunMessage("error") } }),
+    ])
+  })
+
+  scenario("G-18 negative: distinct calls in an accepted response run in arrival order", function* (s) {
+    yield* s.llm.push(TestLLM.toolCalls(echo("call-a", "a"), echo("call-b", "b")), TestLLM.stop())
+    yield* s.runPrompt("Two calls")
+
+    expect(s.executions).toEqual(["a", "b"])
+  })
+
+  scenario("G-6: an admitted call interrupted while running keeps today's record", function* (s) {
+    yield* s.admit("Interrupt admitted tool")
+    const tools = yield* s.blockTools()
+    yield* s.llm.push(TestLLM.toolCalls(echo("call-admitted", "running")))
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* tools.started
+    yield* s.session.interrupt(sessionID)
+
+    expect(yield* Fiber.await(run)).toMatchObject({ _tag: "Failure" })
+    expect(s.executions).toEqual(["running"])
+    expect(requireAssistant(yield* s.context).content).toMatchObject([
+      Expected.failedTool(
+        { id: "call-admitted" },
+        { input: { text: "running" }, error: { type: "aborted", message: "Tool execution interrupted" } },
+      ),
+    ])
+  })
+
+  scenario("G-19: restart keeps a held call's stored input without claiming it was not run", function* (s) {
+    yield* s.admit("Recover held tool")
+    yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")
+    const assistantMessageID = SessionMessage.ID.create()
+    yield* s.bus.publish(SessionEvent.Step.Started, {
+      sessionID,
+      assistantMessageID,
+      agent: Agent.ID.make("build"),
+      model: { id: ID.make("fake-model"), providerID: Provider.ID.make("fake") },
+      started: 0,
+    })
+    yield* s.bus.publish(SessionEvent.Tool.Input.Started, {
+      sessionID,
+      assistantMessageID,
+      id: "call-held",
+      name: "echo",
+    })
+    yield* s.bus.publish(SessionEvent.Tool.Input.Ended, {
+      sessionID,
+      assistantMessageID,
+      id: "call-held",
+      text: '{"text":"held"}',
+    })
+    yield* s.llm.push([])
+    yield* s.resume
+
+    expect(s.executions).toEqual([])
+    expect((yield* s.context).find((message) => message.type === "assistant")).toMatchObject(
+      Expected.assistant({}, [
+        Expected.failedTool(
+          { id: "call-held" },
+          {
+            input: { text: "held" },
+            error: { type: "aborted", message: "Tool execution interrupted: echo" },
+            metadata: { received_input: { text: "held" } },
+          },
+        ),
+      ]),
+    )
   })
 })

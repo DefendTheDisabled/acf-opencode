@@ -562,7 +562,10 @@ const mapContinuedUsage = (requests: ReadonlyArray<GeminiUsage>, metadataKey: st
 }
 
 const mapFinishReason = (finishReason: string | undefined, hasToolCalls: boolean): FinishReason => {
-  if (finishReason === undefined) return hasToolCalls ? "tool-calls" : "unknown"
+  // Gemini ends a finished response with a terminal finish reason, tool calls or not (captured: Vertex, direct Google
+  // and Antigravity all end `STOP`). Without one the stream may have been cut off, so its calls must not run
+  // (CP-ocp-053 C-16).
+  if (finishReason === undefined) return "unknown"
   if (finishReason === "STOP") return hasToolCalls ? "tool-calls" : "stop"
   if (finishReason === "MAX_TOKENS") return "length"
   if (GeminiGenerateContent.contentFiltered(finishReason)) return "content-filter"
@@ -927,12 +930,10 @@ export const transport: Transport<GeminiBody, Prepared, unknown> = {
         })
       const next = (continuationToken: string) =>
         Stream.unwrap(
-          sse
-            .prepare({ ...prepared.input, body: { ...prepared.input.body, continuationToken } })
-            .pipe(
-              Effect.flatMap((continued) => sse.execute(continued, request, runtime)),
-              Effect.map(respond),
-            ),
+          sse.prepare({ ...prepared.input, body: { ...prepared.input.body, continuationToken } }).pipe(
+            Effect.flatMap((continued) => sse.execute(continued, request, runtime)),
+            Effect.map(respond),
+          ),
         )
       const first = yield* sse.execute(prepared.http, request, runtime)
       return {
