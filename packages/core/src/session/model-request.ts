@@ -256,6 +256,7 @@ export const layer = Layer.effect(
           model: model.ref,
           system: input.system,
           messages: input.messages,
+          tail: [],
           options:
             kind === "primary" || kind === "compaction"
               ? { maxTokens: outputLimit(model.limit, kind, input.inputTokens) }
@@ -276,6 +277,12 @@ export const layer = Layer.effect(
       const generation = Object.fromEntries(entries.filter(([k]) => GENERATION_KEYS.has(k))) as GenerationOptionsFields
       const providerOptions = Object.fromEntries(entries.filter(([k]) => !GENERATION_KEYS.has(k)))
       const affinity = SessionAffinity.get(session)
+      // Plugins' request-only messages go last, after every hook, flagged so automatic cache placement skips them
+      // and the conversation's cached prefix keeps advancing (CP-ocp-063).
+      const messages = [
+        ...shaped.messages,
+        ...(shaped.tail ?? []).map((message) => new Message({ ...Message.make(message), requestOnly: true })),
+      ]
       const base = LLM.request({
         model: model.model,
         http: {
@@ -294,7 +301,7 @@ export const layer = Layer.effect(
         // TODO: Persist cache lineage so nested forks reuse the root session's cache key.
         promptCacheKey: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,
         system: shaped.system,
-        messages: boundImages(unsupportedParts(shaped.messages, model.capabilities, model.model.provider)),
+        messages: boundImages(unsupportedParts(messages, model.capabilities, model.model.provider)),
         tools: Array.from(hooked, ([name, t]) => ({ ...t, name })),
         toolChoice: input.toolChoice,
         generation: Object.keys(generation).length === 0 ? undefined : generation,

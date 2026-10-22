@@ -50,10 +50,12 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       model,
       tools: selection.tools,
       system: transcript.system,
+      // The prompt is for this request only, flagged so the cache breakpoint stays on the session's prefix
+      // (CP-ocp-063). The pending instruction update is not flagged: the next turn stores it as a durable row.
       messages: [
         ...transcript.messages,
         ...(history.instructionUpdate ? [Message.system(history.instructionUpdate)] : []),
-        Message.user(input.prompt),
+        Message.make({ role: "user", content: input.prompt, requestOnly: true }),
       ],
     })
     yield* Effect.logInfo("sending session generation request", {

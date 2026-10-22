@@ -2665,6 +2665,10 @@ describe("SessionRunnerLLM", () => {
           expect(s.requests).toHaveLength(2)
           expect(s.requests[1].messages.slice(0, -1)).toEqual([...s.requests[0].messages])
           expect(userTexts(s.requests[1]).at(-1)).toContain("did not fill in the required summary template")
+          // ACF CP-ocp-063: the summary instruction and the reminder are request-only; the history before them is not.
+          const flags = s.requests[1].messages.map((message) => message.requestOnly === true)
+          expect(flags.slice(-2)).toEqual([true, true])
+          expect(flags.slice(0, -2).some(Boolean)).toBe(false)
           expect(s.requests.every((request) => request.toolChoice === undefined)).toBe(true)
           expect(s.executions).toEqual([])
           expect(JSON.stringify(yield* s.messages)).not.toContain("rejected-summary-state")
@@ -5343,6 +5347,9 @@ describe("SessionRunnerLLM", () => {
       role: "assistant",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
+    // CP-ocp-063: the warning is request-only, so cache placement skips it; the conversation before it is not.
+    expect(s.requests[1]?.messages.at(-1)?.requestOnly).toBe(true)
+    expect(s.requests[1]?.messages.slice(0, -1).some((message) => message.requestOnly === true)).toBe(false)
     expect(s.executions).toEqual(["done"])
     expect(yield* s.context).toMatchObject([
       Expected.user("Finish at the limit"),

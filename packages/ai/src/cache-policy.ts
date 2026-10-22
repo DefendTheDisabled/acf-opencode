@@ -10,6 +10,12 @@
 //
 // Manual `cache: CacheHint` placements on individual parts are preserved and
 // count against the four-breakpoint budget; auto only fills remaining slots.
+//
+// Request-only messages (ACF CP-ocp-063) are not repeated by the next ordinary
+// request, so a breakpoint on one, or after one on the wire, caches a prefix that
+// request cannot read. When a request has any, automatic message placement
+// conservatively chooses only among the messages before the first of them, and
+// skips system updates there because a protocol may move them later on the wire.
 import { CacheHint, type CachePolicy, type CachePolicyObject } from "./schema/options.js"
 import { LLMRequest, Message, ToolDefinition, type ContentPart, type ToolEntry } from "./schema/messages.js"
 import { effortUpdate } from "./effort-updates.js"
@@ -104,8 +110,23 @@ const markSystemBoundaries = (system: LLMRequest["system"], hint: CacheHint, bud
   return changed ? next : system
 }
 
-const lastIndexOfRole = (messages: ReadonlyArray<Message>, role: Message["role"]): number =>
-  messages.findLastIndex((m) => m.role === role)
+// The index of the first request-only message, or the length when there is none. A breakpoint is reusable by the next
+// ordinary request only if everything before it on the wire is durable. Protocols may reorder messages, so automatic
+// placement conservatively stays before this index rather than reasoning about each protocol's lowering.
+const firstRequestOnly = (messages: ReadonlyArray<Message>) => {
+  const index = messages.findIndex((message) => message.requestOnly === true)
+  return index < 0 ? messages.length : index
+}
+
+// Messages automatic placement may choose: those before the first request-only message, excluding effort updates
+// (they lower to provider settings). With request-only content present, system updates are excluded too: protocols may
+// move them later on the wire (Anthropic's native system messages wait for the next assistant turn or the end), which
+// would carry their breakpoint past the request-only content.
+const eligible = (message: Message, index: number, first: number, count: number) =>
+  index < first && effortUpdate(message) === undefined && !(message.role === "system" && first < count)
+
+const lastIndexOfRole = (messages: ReadonlyArray<Message>, role: Message["role"], first: number): number =>
+  messages.findLastIndex((m, index) => index < first && m.role === role)
 
 // Mark the last text part of `messages[index]`. If no text part exists, mark
 // the last content part regardless of type — that's the breakpoint position
@@ -141,19 +162,20 @@ const markMessages = (
   budget: Budget,
 ): ReadonlyArray<Message> => {
   if (messages.length === 0) return messages
+  const first = firstRequestOnly(messages)
   if (strategy === "latest-user-message")
-    return markMessageAt(messages, lastIndexOfRole(messages, "user"), hint, budget)
+    return markMessageAt(messages, lastIndexOfRole(messages, "user", first), hint, budget)
   if (strategy === "latest-assistant")
-    return markMessageAt(messages, lastIndexOfRole(messages, "assistant"), hint, budget)
+    return markMessageAt(messages, lastIndexOfRole(messages, "assistant", first), hint, budget)
   let start = messages.length
   let remaining = strategy.tail
   while (remaining > 0 && start > 0) {
     start -= 1
-    if (effortUpdate(messages[start]!) === undefined) remaining -= 1
+    if (eligible(messages[start]!, start, first, messages.length)) remaining -= 1
   }
   let next = messages
   for (let i = start; i < messages.length; i++)
-    if (effortUpdate(messages[i]!) === undefined) next = markMessageAt(next, i, hint, budget)
+    if (eligible(messages[i]!, i, first, messages.length)) next = markMessageAt(next, i, hint, budget)
   return next
 }
 

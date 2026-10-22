@@ -346,6 +346,9 @@ it.effect(
       expect(instructionUpdates?.[0]).toContain("Changed context")
       expect(instructionUpdates?.[0]).toContain("tools.captured.lookup(): Promise<string>")
       expect(userTexts(requests[0])).toEqual(["Existing durable context", "Summarize privately"])
+      // CP-ocp-063: only the generate prompt is request-only; the instruction update and history stay eligible.
+      expect(requests[0]?.messages.map((message) => message.requestOnly === true).filter(Boolean)).toHaveLength(1)
+      expect(requests[0]?.messages.at(-1)?.requestOnly).toBe(true)
       expect(
         requests[0]?.messages.flatMap((message) =>
           message.role === "assistant"

@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test"
-import { GenerationOptions, LLMClient, LLMEvent, LanguageModel, ToolDefinition, type LLMRequest } from "@opencode/ai"
+import {
+  GenerationOptions,
+  LLMClient,
+  LLMEvent,
+  LanguageModel,
+  Message,
+  ToolDefinition,
+  type LLMRequest,
+} from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -551,6 +559,9 @@ it.effect("manual compaction summarizes short context instead of no-op", () =>
     expect(JSON.stringify(requests[0]?.messages)).toContain("User shell pwd completed: /project")
     expect(requests[0]?.messages).toHaveLength(hooked + 1)
     expect(JSON.stringify(requests[0]?.messages.at(-1))).toContain("Summarize only what")
+    // CP-ocp-063: the summary instruction is request-only; the conversation before it stays eligible for caching.
+    expect(requests[0]?.messages.at(-1)?.requestOnly).toBe(true)
+    expect(requests[0]?.messages.slice(0, -1).some((message) => message.requestOnly === true)).toBe(false)
     expect(JSON.stringify(requests[0]?.messages)).not.toContain("display-only-output")
     // The compaction message carries its own request usage so clients can show what compacting cost.
     expect(yield* store.context(sessionID)).toMatchObject([
@@ -693,6 +704,44 @@ it.effect("compaction lowers the output limit when it sends a request it could n
   }),
 )
 
+// ACF CP-ocp-063: a compaction hook's request-only notice must not count as a newer exchange when shortening, or the
+// shortened request would keep the notice and drop the latest real exchange.
+for (const [label, flagged] of [
+  ["request-only tail stays with", true],
+  ["control: an ordinary pushed user message still replaces", false],
+] as const)
+  it.effect(`compaction shortening: a ${label} the latest real exchange`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const hooks = yield* PluginHooks.Service
+      const session = yield* insertSession(Session.ID.make(flagged ? "ses_tail_shortening" : "ses_push_shortening"))
+      // One exchange estimated at 250k tokens, past the 200k window, as in the unshrinkable case above.
+      const messages = [
+        SessionMessage.User.make({
+          id: SessionMessage.ID.create(),
+          type: "user",
+          text: "x".repeat(1_000_000),
+          time: { created: DateTime.makeUnsafe(0) },
+        }),
+      ]
+      yield* hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          if (flagged) event.tail?.push(Message.user("status notice"))
+          else event.messages.push(Message.user("status notice"))
+        }),
+      )
+
+      expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(1)
+      const texts = requests[0]!.messages.flatMap((message) =>
+        message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+      )
+      const kept = texts.some((text) => text.includes("x".repeat(1_000_000)))
+      const omitted = texts.some((text) => text.includes("older exchange omitted"))
+      expect(texts.some((text) => text.includes("status notice"))).toBe(true)
+      expect([kept, omitted]).toEqual(flagged ? [true, false] : [false, true])
+    }),
+  )
 it.effect("compaction keeps the output limit for a request that fits its target", () =>
   Effect.gen(function* () {
     requests = []

@@ -51,6 +51,16 @@ export interface SessionRequest {
   readonly model: Model.Ref
   system: Array<SystemPart>
   messages: Array<Message>
+  /**
+   * Messages for this request only (ACF, CP-ocp-063): push here, not onto `messages`, anything the model should read
+   * in this request that is not part of the stored conversation. After every hook has run, the host appends these
+   * after `messages`, in order, and keeps automatic cache breakpoints off them, so the conversation's cached prefix
+   * keeps advancing. Text messages only; tool calls and results are not supported here. Not a persistence API: content
+   * the model should see again belongs in the stored conversation. A compaction request may shorten the history and
+   * drop the tail with it, and a hook that supplies `result` makes no model request. Hosts without this capability
+   * (stock OpenCode) do not provide the array and never send what is put on it: check `Array.isArray(event.tail)` first.
+   */
+  tail?: Array<Message>
   options: SessionRequestOptions
 }
 

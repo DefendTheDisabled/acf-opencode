@@ -248,8 +248,13 @@ const layer = Layer.effect(
           model: loaded.model,
           tools: loaded.tools,
           system: transcript.system,
+          // The step-limit warning is for this request only; flagged so the cache breakpoint stays on the conversation
+          // (CP-ocp-063).
           messages: stepLimitReached
-            ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
+            ? [
+                ...transcript.messages,
+                Message.make({ role: "assistant", content: MAX_STEPS_PROMPT, requestOnly: true }),
+              ]
             : transcript.messages,
           // Keep tool definitions on the final Step to preserve the provider's cached prefix.
           toolChoice: stepLimitReached ? "none" : undefined,
