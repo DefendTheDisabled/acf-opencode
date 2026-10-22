@@ -122,7 +122,9 @@ for (const fixture of [
         })
         .pipe(Effect.exit)
       expect(Exit.isSuccess(result)).toBe(fixture.finish === "stop")
-      expect(executions).toBe(fixture.toolChoice === "none" ? 0 : 1)
+      // CP-ocp-053 gate: a call runs only from an accepted response, so a content-filter finish runs nothing.
+      const ran = fixture.finish === "stop" && fixture.toolChoice !== "none"
+      expect(executions).toBe(ran ? 1 : 0)
       if (Exit.isSuccess(result))
         expect(result.value).toEqual(
           SessionStep.Outcome.Completed({ needsContinuation: fixture.toolChoice !== "none" }),
@@ -138,7 +140,7 @@ for (const fixture of [
         finish: fixture.finish,
         tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } },
         snapshot: { start, end, files },
-        content: [{ type: "tool", state: { status: fixture.toolChoice === "none" ? "error" : "completed" } }],
+        content: [{ type: "tool", state: { status: ran ? "completed" : "error" } }],
       })
       expect(message?.data).toHaveProperty("cost", expect.closeTo(0.0000233, 10))
       const events = yield* db
@@ -153,7 +155,7 @@ for (const fixture of [
       expect(types.filter((type) => type === terminal)).toHaveLength(1)
       expect(types.indexOf("session.step.streamed.1")).toBeLessThan(types.indexOf(terminal))
       expect(
-        types.indexOf(fixture.toolChoice === "none" ? "session.tool.failed.2" : "session.tool.success.2"),
+        types.indexOf(ran ? "session.tool.success.2" : "session.tool.failed.2"),
       ).toBeLessThan(types.indexOf(terminal))
     }),
   )
