@@ -13,7 +13,8 @@
 //
 // Message placement never chooses a `requestOnly` message: the next request
 // will not repeat it, so a breakpoint there caches a prefix nothing can read
-// (ACF CP-ocp-063). The tail boundary lands on the last durable message instead.
+// (ACF CP-ocp-063). The tail boundary lands on the last durable message instead,
+// skipping a system update that a protocol could move past the request-only content.
 import { CacheHint, type CachePolicy, type CachePolicyObject } from "./schema/options.js"
 import { LLMRequest, Message, ToolDefinition, type ContentPart, type ToolEntry } from "./schema/messages.js"
 import { effortUpdate } from "./effort-updates.js"
@@ -109,7 +110,13 @@ const markSystemBoundaries = (system: LLMRequest["system"], hint: CacheHint, bud
 }
 
 // Messages automatic placement may choose: durable ones, excluding effort updates (they lower to provider settings).
-const eligible = (message: Message) => message.requestOnly !== true && effortUpdate(message) === undefined
+// A system update followed by a request-only message is excluded too: protocols may move system updates later on
+// the wire (Anthropic's native system messages wait for the next assistant turn or the end), which would carry its
+// breakpoint past the request-only content.
+const eligible = (message: Message, index: number, lastRequestOnly: number) =>
+  message.requestOnly !== true &&
+  effortUpdate(message) === undefined &&
+  !(message.role === "system" && index < lastRequestOnly)
 
 const lastIndexOfRole = (messages: ReadonlyArray<Message>, role: Message["role"]): number =>
   messages.findLastIndex((m) => m.role === role && m.requestOnly !== true)
@@ -152,14 +159,16 @@ const markMessages = (
     return markMessageAt(messages, lastIndexOfRole(messages, "user"), hint, budget)
   if (strategy === "latest-assistant")
     return markMessageAt(messages, lastIndexOfRole(messages, "assistant"), hint, budget)
+  const lastRequestOnly = messages.findLastIndex((message) => message.requestOnly === true)
   let start = messages.length
   let remaining = strategy.tail
   while (remaining > 0 && start > 0) {
     start -= 1
-    if (eligible(messages[start]!)) remaining -= 1
+    if (eligible(messages[start]!, start, lastRequestOnly)) remaining -= 1
   }
   let next = messages
-  for (let i = start; i < messages.length; i++) if (eligible(messages[i]!)) next = markMessageAt(next, i, hint, budget)
+  for (let i = start; i < messages.length; i++)
+    if (eligible(messages[i]!, i, lastRequestOnly)) next = markMessageAt(next, i, hint, budget)
   return next
 }
 

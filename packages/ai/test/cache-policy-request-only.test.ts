@@ -5,12 +5,15 @@ import { CacheHint, LLM, Message, ToolCallPart, ToolResultPart } from "../src/in
 import { Auth } from "../src/route.js"
 import { compileRequest } from "../src/route/client.js"
 import * as AnthropicMessages from "../src/protocols/anthropic-messages.js"
+import * as OpenAIChat from "../src/protocols/openai-chat.js"
 import { applyCachePolicy } from "../src/cache-policy.js"
 import { it } from "./lib/effect.js"
 
-const model = AnthropicMessages.route
-  .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
-  .model({ id: "claude-sonnet-4-5" })
+const anthropic = (id: string) =>
+  AnthropicMessages.route
+    .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
+    .model({ id })
+const model = anthropic("claude-sonnet-4-5")
 
 const tool = { name: "t1", description: "t1", inputSchema: { type: "object", properties: {} } } as const
 const system = [
@@ -173,5 +176,55 @@ describe("cache policy: request-only messages", () => {
         const last = plainBody.messages.at(-1)!.content.at(-1)!
         expect(last.cache_control).toEqual({ type: "ephemeral" })
       }),
+  )
+
+  it.effect("T-8b the flag does not reach an OpenAI Chat body either", () =>
+    Effect.gen(function* () {
+      const chat = OpenAIChat.route
+        .with({ endpoint: { baseURL: "https://api.openai.test/v1/" }, auth: Auth.bearer("test") })
+        .model({ id: "gpt-4o-mini" })
+      const compiled = yield* compileRequest(
+        LLM.request({ model: chat, system, messages: [Message.user("durable user"), only("user", "notice")] }),
+      )
+      const body = JSON.stringify(compiled.body)
+      expect(body).toContain("notice")
+      expect(body).not.toContain("requestOnly")
+    }),
+  )
+
+  // Anthropic holds native system updates until the next assistant turn or the end of the request, so a durable
+  // update before a request-only user message goes on the wire after it. The wrapped path (older models) folds the
+  // update into the preceding user turn instead. On both, the wire breakpoint must precede the request-only text.
+  const wire = (id: string, messages: ReadonlyArray<Message>) =>
+    Effect.gen(function* () {
+      const compiled = yield* compileRequest(LLM.request({ model: anthropic(id), system, messages: [...messages] }))
+      const body = compiled.body as { messages: Array<{ role: string; content: Array<Record<string, unknown>> }> }
+      const blocks = body.messages.flatMap((message) =>
+        message.content.map((part) => ({ role: message.role, text: String(part.text), cached: !!part.cache_control })),
+      )
+      return {
+        blocks,
+        breakpoint: blocks.findIndex((block) => block.cached),
+        notice: blocks.findIndex((block) => block.text === "notice"),
+      }
+    })
+
+  for (const id of ["claude-opus-5-5", "claude-sonnet-4-5"])
+    it.effect(`T-10 ${id}: a durable system update before a request-only message keeps the breakpoint before it`, () =>
+      Effect.gen(function* () {
+        const result = yield* wire(id, [Message.user("durable user"), Message.system("update"), only("user", "notice")])
+        expect(result.blocks.filter((block) => block.cached)).toHaveLength(1)
+        expect(result.breakpoint).toBeLessThan(result.notice)
+        expect(result.blocks[result.breakpoint]).toMatchObject({ text: "durable user" })
+        // The update still reaches the wire; only its cache marker moved.
+        expect(result.blocks.some((block) => block.text.includes("update"))).toBe(true)
+      }),
+    )
+
+  it.effect("T-10 control: without a request-only message the system update keeps the boundary", () =>
+    Effect.gen(function* () {
+      const result = yield* wire("claude-opus-5-5", [Message.user("durable user"), Message.system("update")])
+      expect(result.blocks[result.breakpoint]).toMatchObject({ role: "system", text: "update" })
+    }),
   )
 })

@@ -149,4 +149,22 @@ describe("SessionModelRequest request tail (CP-ocp-063)", () => {
       ])
     }),
   )
+
+  for (const [kind, hook] of [
+    ["compaction", "compaction"],
+    ["generate", "generate"],
+    ["title", "title"],
+  ] as const)
+    it.effect(`T-9f the ${kind} request appends and flags its hook's tail too`, () =>
+      Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", hook, (event) =>
+          Effect.sync(() => void event.tail?.push(Message.user("tail"))),
+        )
+        const result = yield* prepare(kind, history())
+        const last = result.prepared.request.messages.at(-1)!
+        expect(last.requestOnly).toBe(true)
+        expect(last.content).toMatchObject([{ type: "text", text: "tail" }])
+      }),
+    )
 })
