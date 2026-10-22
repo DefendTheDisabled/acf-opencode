@@ -57,6 +57,9 @@ export const ask = Effect.fnUntraced(function* (input: Input) {
     state: { input: toolInput, title: title ? ACPChild.prefixTitle(input.child, title) : input.child?.title },
     cwd: input.cwd,
   })
+  // An Always reply saves the request's `save` patterns, so a request that lists none is offered no Always (the TUI and
+  // web dock hide it the same way).
+  const alwaysOffered = (input.event.data.save?.length ?? 0) > 0
   const result = yield* input.connection.requestPermission({
     sessionId: input.clientSessionID,
     toolCall: {
@@ -67,10 +70,12 @@ export const ask = Effect.fnUntraced(function* (input: Input) {
       ...(previews.length > 0 ? { content: previews } : {}),
       ...(input.child ? { _meta: ACPChild.meta(input.child) } : {}),
     },
-    options,
+    options: alwaysOffered ? options : options.filter((option) => option.optionId !== "always"),
   })
   const selected = result.outcome.outcome === "selected" ? result.outcome.optionId : undefined
-  return selected === "once" || selected === "always" ? selected : "reject"
+  // A client can return an option it was not offered. An Always with nothing to save would read as a persistent grant
+  // that stored none, so it rejects like any other selection that is not an offered allow.
+  return selected === "once" || (selected === "always" && alwaysOffered) ? selected : "reject"
 })
 
 export function respond(input: Input, decision: Permission.Reply) {

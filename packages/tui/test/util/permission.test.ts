@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { permissionPetition, permissionPresentation } from "../../src/util/permission"
+import { permissionAlwaysLines, permissionPetition, permissionPresentation } from "../../src/util/permission"
 
 test("preserves permission roots and self-contained metadata", () => {
   expect(permissionPresentation({ action: "external_directory", resources: ["/*"] }).title).toBe(
@@ -19,6 +19,27 @@ test("preserves permission roots and self-contained metadata", () => {
       title: 'Web Search "releases"',
       lines: ["Query: releases"],
     },
+  )
+})
+
+test("named path title, pattern lines and Always preview agree instead of trimming the first wildcard", () => {
+  for (const pattern of [
+    "C:/ai-work/DTD/opencode-pr/Artifacts_*",
+    "C:/outside/*/bin",
+    "C:/outside/a?",
+    "C:/outside/a[12]",
+  ]) {
+    expect(permissionPresentation({ action: "external_directory", resources: [pattern] })).toMatchObject({
+      title: `Access external directory ${pattern}`,
+      lines: [`- ${pattern}`],
+    })
+    expect(permissionAlwaysLines({ action: "external_directory", save: [pattern] })).toEqual([
+      "This will always allow the following patterns for this project.",
+      `- ${pattern}`,
+    ])
+  }
+  expect(permissionPresentation({ action: "external_directory", resources: ["C:/outside/a[1]/*"] }).title).toBe(
+    "Access external directory C:/outside/a[1]",
   )
 })
 

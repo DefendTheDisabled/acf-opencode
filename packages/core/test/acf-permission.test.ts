@@ -28,7 +28,7 @@ function petition(state: ReturnType<typeof AcfPermissionState.make>, original = 
       ...original,
       id: Permission.ID.create(),
       source: call,
-      metadata: { petition: { originalRequestID: original.id } },
+      metadata: { ...original.metadata, petition: { originalRequestID: original.id } },
     },
     rules: [],
     wait: Effect.never,
@@ -97,6 +97,27 @@ describe("ACF permission bounded state", () => {
     expect(state.consume(request({ resources: ["/root/*"] }), [])).toBe(false)
   })
 
+  test("equal-looking pattern and literal scopes cannot alias a petition or Once grant", () => {
+    const state = AcfPermissionState.make()
+    const pattern = request({
+      action: "external_directory",
+      resources: ["/outside/a[12]/*"],
+      metadata: { [Permission.PATTERNS]: ["/outside/a[12]/*"] },
+    })
+    const pending = petition(state, pattern)
+    expect(
+      state.owned({ ...pending.event.request, metadata: { petition: { originalRequestID: pattern.id } } }),
+    ).toBeUndefined()
+    state.settle(pending.entry, pending.event, { type: "reply", reply: "once" })
+    expect(state.consume({ ...pattern, metadata: undefined }, [])).toBe(false)
+    expect(state.consume(pattern, [])).toBe(true)
+    expect(state.consume(pattern, [])).toBe(false)
+    const literal = AcfPermissionState.make()
+    once(literal, { ...pattern, metadata: undefined })
+    expect(literal.consume(pattern, [])).toBe(false)
+    expect(literal.consume({ ...pattern, metadata: undefined }, [])).toBe(true)
+  })
+
   test("partial scope and combining grants are refused without spending them", () => {
     const state = AcfPermissionState.make()
     once(state, request({ resources: ["a"] }))
@@ -105,6 +126,34 @@ describe("ACF permission bounded state", () => {
     expect(state.consume(request({ resources: ["a", "c"] }), [])).toBe(false)
     expect(state.consume(request({ resources: ["a"] }), [])).toBe(true)
     expect(state.consume(request({ resources: ["b"] }), [])).toBe(true)
+  })
+
+  test("a narrow saved question rule cannot hide a broader query behind an unrelated Once grant", () => {
+    const state = AcfPermissionState.make()
+    const data = request({ action: "external_directory", resources: ["C:/data/*"] })
+    once(state, data)
+    const mixed = request({
+      action: "external_directory",
+      resources: ["C:/data/*", "C:/out/log*"],
+      metadata: { [Permission.PATTERNS]: ["C:/out/log*"] },
+    })
+    expect(state.consume(mixed, [{ action: "external_directory", resource: "C:/out/log?", effect: "allow" }])).toBe(
+      false,
+    )
+    expect(state.consume(data, [])).toBe(true)
+  })
+
+  test("the same raw pattern with a different literal prefix cannot consume an earlier Once", () => {
+    const state = AcfPermissionState.make()
+    const resource = "C:/p[1]/a*"
+    const original = request({
+      action: "external_directory",
+      resources: [resource],
+      metadata: { [Permission.PATTERNS]: [resource], [Permission.PREFIXES]: { [resource]: 8 } },
+    })
+    once(state, original)
+    expect(state.consume({ ...original, metadata: { [Permission.PATTERNS]: [resource] } }, [])).toBe(false)
+    expect(state.consume(original, [])).toBe(true)
   })
 
   test("only the current native Ask remainder needs the one grant", () => {

@@ -48,6 +48,8 @@ describe("acp permissions over the wire", () => {
           }),
           permissionAsked(sessionID, "perm_always", {
             action: "read",
+            // Only a request that lists what it would save is offered Always.
+            save: ["/workspace/file.ts"],
             metadata: { path: "/workspace/file.ts" },
             source: { type: "tool", messageID: "msg_allow", id: "call_always" },
           }),
@@ -72,7 +74,6 @@ describe("acp permissions over the wire", () => {
       },
       options: [
         { optionId: "once", kind: "allow_once", name: "Allow once" },
-        { optionId: "always", kind: "allow_always", name: "Always allow" },
         { optionId: "reject", kind: "reject_once", name: "Reject" },
       ],
     })

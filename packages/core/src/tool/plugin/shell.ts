@@ -6,6 +6,7 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Tool } from "@opencode/schema/tool"
 import { Deferred, Effect, Schema, Scope } from "effect"
+import path from "path"
 import { Config } from "../../config.js"
 import { Environment } from "../../environment/index.js"
 import { Job } from "../../job.js"
@@ -147,12 +148,93 @@ export const Plugin = {
       const paths = yield* Effect.forEach(parsed.paths ?? [], (operand) =>
         Effect.gen(function* () {
           const absolute = FileAccess.resolvePath(target.absolute, operand.path)
+          const cmd = ShellSelect.name(invocation.shell) === "cmd"
+          const relative = !path.isAbsolute(FSUtil.windowsPath(operand.path))
+          const same = path.parse(absolute).root.toLowerCase() === path.parse(target.absolute).root.toLowerCase()
+          // Relative expansion keeps the segment-aligned shared cwd prefix literal, even if it contains brackets.
+          const shared =
+            relative && same
+              ? (() => {
+                  // Walk what was typed, not the cleaned path: `../same[1]` reintroduces a real class.
+                  const input = FSUtil.windowsPath(operand.path)
+                  const parts = (process.platform === "win32" ? input.replace(/^[A-Za-z]:/, "") : input).split(
+                    process.platform === "win32" ? /[\\/]/ : /\//,
+                  )
+                  const levels = parts.reduce(
+                    (state, part) => {
+                      const depth = state.depth + (part === ".." ? -1 : part === "" || part === "." ? 0 : 1)
+                      return { depth, min: Math.min(state.min, depth) }
+                    },
+                    { depth: 0, min: 0 },
+                  )
+                  const parent = FileAccess.resolvePath(target.absolute, Array(-levels.min).fill("..").join(path.sep))
+                  return Math.min(absolute.length, parent.length + (parent.endsWith(path.sep) ? 0 : 1))
+                })()
+              : 0
+          const found = operand.kind === "pattern" ? (cmd ? /[?*]/ : /[?*[]/).exec(absolute.slice(shared)) : undefined
+          const wildcard = found ? shared + found.index : undefined
+          if (wildcard !== undefined) {
+            // Resolve the complete expression before choosing its static approval parent: `..` can escape it.
+            const prefix = absolute.slice(0, wildcard)
+            const parent = prefix.slice(0, Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\")) + 1)
+            const selected = yield* access.resolve({ path: parent, kind: "directory" })
+            const pattern = absolute.replaceAll("\\", "/")
+            return {
+              target: selected.externalDirectory
+                ? {
+                    ...selected,
+                    externalDirectory: {
+                      ...selected.externalDirectory,
+                      resource: pattern,
+                      // Native rules have no bracket-class semantics. Show it unchanged, but never save a wider rule.
+                      save:
+                        selected.externalDirectory.save === undefined ||
+                        operand.unsavable ||
+                        (!cmd && pattern.slice(shared).includes("[")) ||
+                        pattern.endsWith(" *") ||
+                        /^\/\/[?.]\//.test(pattern)
+                          ? undefined
+                          : pattern,
+                    },
+                  }
+                : selected,
+              pattern,
+              prefix: cmd ? pattern.length : shared,
+            }
+          }
           // Like v1: an inaccessible stat does not prevent permission review of the containing directory.
           const directory = operand.kind === "directory" || (yield* fs.isDir(absolute))
-          return yield* access.resolve({ path: absolute, kind: directory ? "directory" : "file" })
+          const selected = yield* access.resolve({ path: absolute, kind: directory ? "directory" : "file" })
+          return {
+            target:
+              selected.externalDirectory && (operand.literal || operand.kind === "pattern")
+                ? {
+                    ...selected,
+                    externalDirectory: {
+                      ...selected.externalDirectory,
+                      save:
+                        selected.externalDirectory.save === undefined ? undefined : selected.externalDirectory.resource,
+                    },
+                  }
+                : selected,
+            pattern: undefined,
+            prefix: undefined,
+          }
         }),
       )
-      yield* access.authorizeExternal([target, ...directories, ...paths], context, undefined, { intent: "shell" })
+      const patterns = paths.flatMap((item) => (item.pattern === undefined ? [] : [item.pattern]))
+      const prefixes = Object.fromEntries(
+        patterns.map((pattern) => [
+          pattern,
+          Math.min(...paths.filter((item) => item.pattern === pattern).map((item) => item.prefix ?? 0)),
+        ]),
+      )
+      yield* access.authorizeExternal(
+        [target, ...directories, ...paths.map((item) => item.target)],
+        context,
+        patterns.length ? { [Permission.PATTERNS]: patterns, [Permission.PREFIXES]: prefixes } : undefined,
+        { intent: "shell" },
+      )
       if (parsed.commands.length > 0)
         yield* permission.assert({
           action: name,
