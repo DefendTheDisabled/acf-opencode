@@ -13,6 +13,7 @@ import { Command } from "../command.js"
 import { Credential } from "../credential.js"
 import { Bus } from "../bus.js"
 import { Integration } from "../integration.js"
+import { IntegrationConnection } from "../integration/connection.js"
 import { KV } from "../kv.js"
 import { Location } from "../location.js"
 import { LocationServiceMap } from "../location-service-map.js"
@@ -38,6 +39,24 @@ import type { Interface } from "../plugin.js"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 
 const mutable = <T>(value: T) => value as DeepMutable<T>
+
+// Plugins hold client-shaped connections (plain string IDs); Core's carry branded IDs.
+function credentialConnection(connection: {
+  readonly id: string
+  readonly label: string
+  readonly method: IntegrationConnection.CredentialInfo["method"]
+  readonly methodID?: string
+  readonly status?: IntegrationConnection.Status
+}): IntegrationConnection.CredentialInfo {
+  return {
+    type: "credential",
+    id: Credential.ID.make(connection.id),
+    label: connection.label,
+    method: connection.method,
+    ...(connection.methodID === undefined ? {} : { methodID: Integration.MethodID.make(connection.methodID) }),
+    ...(connection.status === undefined ? {} : { status: connection.status }),
+  }
+}
 type RpcEvent = Event.Payload & {
   readonly type: `rpc.${string}`
   readonly location: Location.Ref
@@ -211,7 +230,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
                 ...definition,
                 sourceConnection:
                   definition.sourceConnection?.type === "credential"
-                    ? { ...definition.sourceConnection, id: Credential.ID.make(definition.sourceConnection.id) }
+                    ? credentialConnection(definition.sourceConnection)
                     : definition.sourceConnection,
               }),
             update: (id, update) => editor.update(Provider.ID.make(id), update),
@@ -367,15 +386,13 @@ export const make = Effect.fn("PluginHost.make")(function* (
         active: (id) => integration.connection.active(Integration.ID.make(id)),
         resolve: (connection) =>
           integration.connection.resolve(
-            connection.type === "credential" ? { ...connection, id: Credential.ID.make(connection.id) } : connection,
+            connection.type === "credential" ? credentialConnection(connection) : connection,
           ),
         status: (input) =>
           integration.connection.status({
             integrationID: Integration.ID.make(input.integrationID),
             connection:
-              input.connection.type === "credential"
-                ? { ...input.connection, id: Credential.ID.make(input.connection.id) }
-                : input.connection,
+              input.connection.type === "credential" ? credentialConnection(input.connection) : input.connection,
             status: input.status,
           }),
       },

@@ -590,3 +590,86 @@ describe("S1 and S2 through the real plugin host", () => {
     }),
   )
 })
+
+describe("S4: grouped sign-in rows", () => {
+  it.effect("lists each OAuth or external row with the method that saved it; key rows carry none", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const subscription = Integration.MethodID.make("subscription")
+      const source = Integration.MethodID.make("source")
+      yield* register((editor) => {
+        editor.method.update({
+          integrationID: acme,
+          method: { id: subscription, type: "oauth", label: "Sign in", group: { label: "Acme subscription" } },
+          authorize: () => Effect.die("unused authorize"),
+        })
+        editor.method.update(external(acme, source))
+      })
+      const first = yield* credentials.create({ integrationID: acme, label: "One", value: oauthValue(subscription) })
+      // Signing in again to the same account saves a second row for it.
+      const again = yield* credentials.create({ integrationID: acme, label: "One", value: oauthValue(subscription) })
+      const outside = yield* credentials.create({
+        integrationID: acme,
+        label: "Outside",
+        value: Credential.External.make({ type: "external", methodID: source }),
+      })
+      const key = yield* credentials.create({
+        integrationID: acme,
+        label: "Key",
+        value: Credential.Key.make({ type: "key", key: "k" }),
+      })
+
+      const info = yield* integrations.get(acme)
+      expect(info?.methods.find((method) => method.type === "oauth")).toEqual({
+        id: subscription,
+        type: "oauth",
+        label: "Sign in",
+        group: { label: "Acme subscription" },
+      })
+      const rows = new Map(
+        (info?.connections ?? []).flatMap((item) => (item.type === "credential" ? [[item.id, item] as const] : [])),
+      )
+      expect(rows.get(first.id)).toEqual({
+        type: "credential",
+        id: first.id,
+        label: "One",
+        method: "oauth",
+        methodID: subscription,
+      })
+      expect(rows.get(again.id)?.methodID).toBe(subscription)
+      expect(rows.get(outside.id)).toMatchObject({ method: "external", methodID: source })
+      expect(rows.get(key.id)).toEqual({ type: "credential", id: key.id, label: "Key", method: "key" })
+    }),
+  )
+
+  pluginIt.effect("an Effect plugin's method group reaches the integration info through the host", () =>
+    Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      const integrations = yield* Integration.Service
+      const integrationID = Integration.ID.make("host-group")
+      yield* plugins.activate([
+        {
+          id: "grouping",
+          revision: "1",
+          effect: (ctx) =>
+            ctx.integration.transform((editor) =>
+              editor.method.update({
+                integrationID,
+                method: { id: "subscription", type: "oauth", label: "Sign in", group: { label: "Host subscription" } },
+                authorize: () => Effect.die("unused authorize"),
+              }),
+            ),
+        },
+      ])
+      expect((yield* integrations.get(integrationID))?.methods).toEqual([
+        {
+          id: Integration.MethodID.make("subscription"),
+          type: "oauth",
+          label: "Sign in",
+          group: { label: "Host subscription" },
+        },
+      ])
+    }),
+  )
+})

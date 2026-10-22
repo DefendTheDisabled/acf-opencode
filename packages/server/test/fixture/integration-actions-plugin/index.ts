@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin"
 
 // CP-ocp-058 S1: a Promise plugin with integration actions, for the HTTP route test (integration-action.test.ts).
 const integrationID = "cp058-actions"
+const groupedID = "cp058-grouped"
 
 export default Plugin.define({
   id: "test.integration-actions",
@@ -42,6 +43,20 @@ export default Plugin.define({
         run: async () => ({
           message: JSON.stringify(await ctx.integration.action.run({ integrationID, actionID: "ok" })),
         }),
+      })
+      // CP-ocp-058 S4: a sign-in method asking Connect to group its rows, beside a key method and an action.
+      editor.method.update({
+        integrationID: groupedID,
+        method: { id: "subscription", type: "oauth", label: "Sign in", group: { label: "Fixture subscription" } },
+        async authorize() {
+          throw new Error("unused authorize")
+        },
+      })
+      editor.method.update({ integrationID: groupedID, method: { type: "key", label: "Paste key" } })
+      editor.action.update({
+        integrationID: groupedID,
+        action: { id: "manage", label: "Manage" },
+        run: async () => ({ message: "managed" }),
       })
     })
   },

@@ -119,6 +119,19 @@ const result = await ctx.integration.connection.remove(credentialID, { ifInactiv
 await ctx.integration.connection.update(credentialID, { label: "Work" })
 ```
 
+An OAuth method may set `group: { label }` to have Connect show its saved rows as one entry, for example when the plugin
+chooses which of its accounts serves. The entry shows no count, because one account can have several saved rows, and
+offers no rename or remove. Connect groups the rows only while the integration offers an action (so the plugin can
+manage them); otherwise it lists them one by one. A Core without grouping ignores the field:
+
+```ts
+editor.method.update({
+  integrationID: "acme",
+  method: { id: "subscription", type: "oauth", label: "Sign in", group: { label: "Acme subscription" } },
+  authorize: async () => signIn(),
+})
+```
+
 ## Runtime Hooks
 
 Runtime hooks intercept live operations:

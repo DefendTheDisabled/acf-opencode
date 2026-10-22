@@ -8,11 +8,20 @@ import type { Transform } from "./registration.js"
 
 type IntegrationRef = { id: string; name: string }
 
+/**
+ * Asks Connect to show the method's saved sign-in rows as one entry with this label. Connect groups them only while
+ * the integration offers an action that manages them, and shows no count. A Core without this support ignores it.
+ */
+export interface IntegrationMethodGroup {
+  readonly label: string
+}
+
 export interface IntegrationOAuthMethod {
   readonly id: string
   readonly type: "oauth"
   readonly label: string
   readonly form?: Form.Fields
+  readonly group?: IntegrationMethodGroup
 }
 
 export interface IntegrationCommandMethod {

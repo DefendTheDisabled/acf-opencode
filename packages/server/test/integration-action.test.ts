@@ -146,3 +146,64 @@ it.live(
     }),
   30_000,
 )
+
+// CP-ocp-058 S4 at the HTTP boundary: a plugin's method `group` and each sign-in row's `methodID` reach clients.
+it.live(
+  "lists a grouped sign-in method with its group, and each saved sign-in row with the method that made it",
+  () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-integration-group-")))
+      const directory = path.join(tmp.path, "project")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(directory)
+        await fs.mkdir(path.join(tmp.path, "config"))
+        await Bun.write(
+          path.join(directory, "opencode.json"),
+          JSON.stringify({ plugins: [{ package: path.join(import.meta.dir, "fixture/integration-actions-plugin") }] }),
+        )
+      })
+      const server = yield* startServer(path.join(tmp.path, "config"))
+      const api = OpenCode.make({ baseUrl: server.base, headers: server.headers })
+      const location = { directory }
+      const groupedID = "cp058-grouped"
+
+      yield* Effect.promise(async () => {
+        await api.integration.list({ location })
+        const first = await api.credential.create({
+          integrationID: groupedID,
+          label: "Account one",
+          value: { type: "oauth", methodID: "subscription", refresh: "r", access: "a", expires: 0 },
+        })
+        const again = await api.credential.create({
+          integrationID: groupedID,
+          label: "Account one",
+          value: { type: "oauth", methodID: "subscription", refresh: "r2", access: "a2", expires: 0 },
+        })
+        const key = await api.credential.create({
+          integrationID: groupedID,
+          label: "Key",
+          value: { type: "key", key: "not-a-secret" },
+        })
+        const listed = (await api.integration.list({ location })).data.find((item) => item.id === groupedID)
+        expect(listed?.methods.find((method) => method.type === "oauth")).toEqual({
+          id: "subscription",
+          type: "oauth",
+          label: "Sign in",
+          group: { label: "Fixture subscription" },
+        })
+        // The key method carries no group; only OAuth methods can ask for one.
+        expect(listed?.methods.find((method) => method.type === "key")).toEqual({ type: "key", label: "Paste key" })
+        const rows = new Map(
+          (listed?.connections ?? []).flatMap((item) => (item.type === "credential" ? [[item.id, item]] : [])),
+        )
+        expect(rows.get(first.id)).toMatchObject({ method: "oauth", methodID: "subscription" })
+        expect(rows.get(again.id)).toMatchObject({ method: "oauth", methodID: "subscription" })
+        expect(rows.get(key.id)?.method).toBe("key")
+        expect(rows.get(key.id) && "methodID" in rows.get(key.id)!).toBe(false)
+        // Integrations without a group keep their payload: no group key on their methods.
+        const plain = (await api.integration.list({ location })).data.find((item) => item.id === integrationID)
+        expect(plain?.methods.some((method) => "group" in method)).toBe(false)
+      })
+    }),
+  30_000,
+)

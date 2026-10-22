@@ -503,6 +503,8 @@ const layer = Layer.effect(
           id: credential.id,
           label: credential.label,
           method: credential.value.type,
+          // The method that saved the row, so clients can group a method's rows (CP-ocp-058 S4); keys have none.
+          ...(credential.value.type === "key" ? {} : { methodID: credential.value.methodID }),
         }))
         .toReversed()
       const env = (entry?.methods ?? [])
