@@ -323,7 +323,14 @@ const probeWait = (controls: Controls) => ({
               yield* controls.signal(input.label)
               yield* controls.hold(input.label)
               return { output: { ok: true }, content: `probe_wait finished:${input.label}` }
-            }),
+            }).pipe(
+              // A label ending in "!" holds its interruption cleanup at the latch "<label>-cleanup" (CP-ocp-065 T-2e).
+              Effect.onInterrupt(() =>
+                input.label.endsWith("!")
+                  ? controls.signal(`${input.label}-cleanup`).pipe(Effect.andThen(controls.hold(`${input.label}-cleanup`)))
+                  : Effect.void,
+              ),
+            ),
         }),
       )
       .pipe(Effect.orDie),
@@ -365,6 +372,7 @@ export interface Runtime {
   readonly locations: LayerMap.LayerMap<Location.Ref, Instance.Services, Instance.Error>
   readonly database: Database.Interface
   readonly store: SessionStore.Interface
+  readonly subagents: SubagentJob.Interface
   readonly close: Effect.Effect<void>
 }
 
@@ -423,6 +431,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
     SessionExecution.node,
     LocationServiceMap.node,
     SessionRestart.node,
+    SubagentJob.node,
   ])
   const replacements: LayerNode.Replacements = [
     ...(input.db === undefined ? [] : [Database.node.replace(Database.configured({ path: input.db }))]),
@@ -490,6 +499,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
     locations: Context.get(context, LocationServiceMap.Service),
     database: Context.get(context, Database.Service),
     store: Context.get(context, SessionStore.Service),
+    subagents: Context.get(context, SubagentJob.Service),
     close: Scope.close(scope, Exit.void),
   }
   return runtime

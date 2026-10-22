@@ -98,6 +98,8 @@ type Target = {
   readonly depth: number
   readonly job?: Job.Live
   readonly record?: Job.Background
+  /** The outcome the target's run reached, for the stop summary. */
+  readonly outcome?: Job.Status
 }
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -564,9 +566,13 @@ const make = (options?: Options) =>
             )
           if (target.record)
             yield* jobs.mark({ notificationID: target.record.notificationID }, { evidence: true, cause: intent.cause })
+          // Cancelling the captured generation first records the outcome it actually reached (it may have settled).
+          const settled =
+            target.job?.status === "running"
+              ? yield* jobs.cancel(target.job.id, { generation: target.job.generation })
+              : undefined
           yield* execution.interrupt(target.session)
-          if (target.job?.status === "running") yield* jobs.cancel(target.job.id, { generation: target.job.generation })
-          stoppedTargets.push(target)
+          stoppedTargets.push({ ...target, outcome: settled?.status ?? target.job?.status ?? target.record?.status })
         }
         yield* Effect.forEach(fresh, (target) => execution.awaitIdle(target.session), { discard: true })
       }
@@ -586,11 +592,7 @@ const make = (options?: Options) =>
       for (const target of targets) {
         const recovery = target.job?.recovery ?? target.record?.recovery
         const subagent = recovery?.kind === "subagent" ? recovery : undefined
-        const info = target.job ? yield* jobs.get(target.job.id) : undefined
-        const state =
-          target.job && info?.generation === target.job.generation
-            ? info.status
-            : (target.record?.status ?? "unknown")
+        const state = target.outcome ?? "unknown"
         const label = subagent?.description ?? (yield* store.get(target.session))?.title ?? "subagent"
         const agent = subagent?.agent === undefined ? "" : `${subagent.agent}, `
         lines.push(`- ${label} (${agent}sessionID ${target.session}): ${state === "running" ? "unknown" : state}`)

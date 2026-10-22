@@ -247,11 +247,11 @@ export const Plugin = {
                 )
 
               const generation = accepted.generation
-              const receipt = (info: Job.Info) =>
+              const receipt = (info: Job.Info, kind: SubagentCompletion.Receipt = "started") =>
                 ({
                   output: backgroundResult(child.id),
                   extra: {
-                    receipt: "started",
+                    receipt: kind,
                     ...(info.notificationID === undefined ? {} : { notificationID: info.notificationID }),
                   },
                 }) as const
@@ -270,7 +270,8 @@ export const Plugin = {
                     ? ((yield* jobs.background(child.id, { generation })) ?? accepted.info)
                     : accepted.info
                 yield* subagents.observe(recovery, accepted)
-                return receipt(info)
+                // A joined call is not a new launch: answer-or-yield matching counts only the started generation's receipt.
+                return receipt(info, accepted.type === "joined" ? "joined-async" : "started")
               }
 
               const blocked = yield* jobs
