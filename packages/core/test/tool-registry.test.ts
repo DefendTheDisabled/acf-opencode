@@ -707,6 +707,88 @@ describe("Tool", () => {
     }),
   )
 
+  it.effect("refuses forced calls to wholly denied direct tools while allowing permitted snapshots", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      const counter = { value: 0 }
+      yield* transform(
+        service,
+        {
+          sealed: {
+            ...make(),
+            execute: (input) =>
+              Effect.sync(() => {
+                counter.value += 1
+                return { output: { text: input.text }, content: input.text }
+              }),
+          },
+        },
+        { codemode: false },
+      )
+      const rules: Permission.Ruleset = [{ action: "sealed", resource: "*", effect: "deny" }]
+      const denied = yield* service.snapshot(rules)
+      expect(denied.definitions.map((tool) => tool.name)).toEqual(["execute"])
+
+      // No leaf assertion: an unoffered call must not reach the harmless body either.
+      const blocked = yield* denied.execute(call("sealed")).pipe(Effect.catch((error) => Effect.succeed(error)))
+      expect(counter.value).toBe(0)
+      expect(blocked).toBeInstanceOf(Tool.Error)
+      expect(blocked).toMatchObject({
+        message: 'No tool named "sealed" is currently available. Please use a tool from the available tool list.',
+      })
+
+      const allowed = yield* service.snapshot([...rules, { action: "sealed", resource: "*", effect: "allow" }])
+      expect(allowed.definitions.map((tool) => tool.name)).toEqual(["sealed", "execute"])
+      expect((yield* allowed.execute(call("sealed"))).output).toEqual({ text: "sealed" })
+      expect(counter.value).toBe(1)
+    }),
+  )
+
+  it.effect("refuses forced Code Mode calls to wholly denied tools while allowing permitted snapshots", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      const counter = { value: 0 }
+      yield* transform(service, {
+        sealed: {
+          ...make(),
+          execute: (input) =>
+            Effect.sync(() => {
+              counter.value += 1
+              return { output: { text: input.text }, content: input.text }
+            }),
+        },
+      })
+      const rules: Permission.Ruleset = [{ action: "sealed", resource: "*", effect: "deny" }]
+      const denied = yield* service.snapshot(rules)
+      expect(denied.definitions.map((tool) => tool.name)).toEqual(["execute"])
+      expect(codeModeListings(denied.codeModeCatalog!)).toEqual([])
+      const input: Parameters<Tool.Snapshot["execute"]>[0] = {
+        ...call("execute"),
+        call: {
+          type: "tool-call",
+          id: "call-sealed",
+          name: "execute",
+          input: { code: 'return await tools.sealed({ text: "sealed" })' },
+        },
+      }
+
+      const blocked = yield* denied.execute(input)
+      expect(counter.value).toBe(0)
+      expect(blocked.output).toEqual({ output: expect.any(String), toolCalls: [], error: true, files: [] })
+
+      const allowed = yield* service.snapshot([...rules, { action: "sealed", resource: "*", effect: "allow" }])
+      expect(allowed.definitions.map((tool) => tool.name)).toEqual(["execute"])
+      expect(codeModeListings(allowed.codeModeCatalog!).map((tool) => tool.path)).toEqual(["sealed"])
+      const result = yield* allowed.execute(input)
+      expect(counter.value).toBe(1)
+      expect(result.output).toEqual({
+        output: expect.stringContaining("sealed"),
+        toolCalls: [{ tool: "sealed", status: "completed", input: { text: "sealed" } }],
+        files: [],
+      })
+    }),
+  )
+
   it.effect("keeps permission options isolated between registrations", () =>
     Effect.gen(function* () {
       const service = yield* Tool.Service
