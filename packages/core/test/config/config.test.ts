@@ -969,6 +969,121 @@ describe("Config", () => {
     ).pipe(Effect.provide(Logger.layer([logger])))
   })
 
+  // ACF: V1 project files switch a globally defined MCP server on or off with `mcp.<name>: { enabled }`.
+  describe("V1 enabled-only MCP entries", () => {
+    // Mirrors ConfigMcpPlugin: the last document that defines a server wins (config/plugin/mcp.ts).
+    const effective = (entries: readonly Entry[], name: string) =>
+      entries
+        .flatMap((entry) =>
+          entry.type === "document" && entry.info.mcp?.servers?.[name] ? [entry.info.mcp.servers[name]] : [],
+        )
+        .at(-1)
+    const courtlistener = { type: "local", command: ["python", "server.py"], disabled: true, codemode: false }
+    const run = (files: { global?: unknown; project?: unknown }) => {
+      const output: Array<Record<string, unknown>> = []
+      const logger = Logger.map(Logger.formatStructured, (entry) => {
+        if (!Array.isArray(entry.message) || entry.message[0] !== "configuration normalization diagnostic") return
+        const details = entry.message[1]
+        if (typeof details === "object" && details !== null) output.push(details as Record<string, unknown>)
+      })
+      return Effect.acquireUseRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) =>
+          Effect.gen(function* () {
+            const global = path.join(tmp.path, "global")
+            const project = path.join(tmp.path, "project")
+            yield* Effect.promise(async () => {
+              await fs.mkdir(global, { recursive: true })
+              await fs.mkdir(project, { recursive: true })
+              if (files.global) await fs.writeFile(path.join(global, "opencode.json"), JSON.stringify(files.global))
+              if (files.project) await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify(files.project))
+            })
+            const entries = yield* Config.Service.use((config) => config.entries()).pipe(
+              Effect.provide(testLayer(project, global)),
+            )
+            return { entries, output, global, project }
+          }),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(Effect.provide(Logger.layer([logger])))
+    }
+
+    it.live("enables the server a lower-priority file defines, copying its definition", () =>
+      Effect.gen(function* () {
+        const result = yield* run({
+          global: {
+            mcp: { servers: { courtlistener, other: { type: "remote", url: "https://mcp.example.com/mcp" } } },
+          },
+          project: {
+            $schema: "https://opencode.ai/config.json",
+            tools: { x: false },
+            mcp: { courtlistener: { enabled: true } },
+          },
+        })
+        const server = effective(result.entries, "courtlistener")
+        expect(server?.type).toBe("local")
+        expect(server?.disabled).toBe(false)
+        expect(server?.type === "local" ? server.command : undefined).toEqual(["python", "server.py"])
+        expect(server?.codemode).toBe(false)
+        expect(effective(result.entries, "other")?.disabled).toBeUndefined()
+        // The global document itself is unchanged; the project document carries the switched copy.
+        const documents = result.entries.filter((entry): entry is Document => entry.type === "document")
+        expect(
+          documents.find((item) => item.path === path.join(result.global, "opencode.json"))?.info.mcp?.servers
+            ?.courtlistener?.disabled,
+        ).toBe(true)
+        expect(
+          documents.find((item) => item.path === path.join(result.project, "opencode.json"))?.info.mcp?.servers
+            ?.courtlistener?.disabled,
+        ).toBe(false)
+        expect(result.output.filter((item) => item.kind === "unsupported")).toEqual([])
+      }),
+    )
+
+    it.live("disables with enabled: false, as V1 skipped such servers", () =>
+      Effect.gen(function* () {
+        const result = yield* run({
+          global: { mcp: { servers: { courtlistener: { ...courtlistener, disabled: false } } } },
+          project: { mcp: { courtlistener: { enabled: false } } },
+        })
+        expect(effective(result.entries, "courtlistener")?.disabled).toBe(true)
+      }),
+    )
+
+    it.live("still omits an entry no earlier file defines, with the existing warning", () =>
+      Effect.gen(function* () {
+        // The global file's entry precedes the project's definition, so it has nothing to switch.
+        const result = yield* run({
+          global: { mcp: { courtlistener: { enabled: true } } },
+          project: { mcp: { ghost: { enabled: true }, courtlistener: { type: "local", command: ["project"] } } },
+        })
+        expect(effective(result.entries, "ghost")).toBeUndefined()
+        expect(effective(result.entries, "courtlistener")).toMatchObject({ command: ["project"] })
+        expect(effective(result.entries, "courtlistener")?.disabled).toBeUndefined()
+        expect(
+          result.output.map((item) => `${item.source}:${item.path}:${item.kind}:${item.action}`).toSorted(),
+        ).toEqual(
+          [
+            `${path.join(result.global, "opencode.json")}:$.mcp.courtlistener:unsupported:omitted enabled-only legacy MCP entry`,
+            `${path.join(result.project, "opencode.json")}:$.mcp.ghost:unsupported:omitted enabled-only legacy MCP entry`,
+          ].toSorted(),
+        )
+      }),
+    )
+
+    it.live("leaves a full project definition as the project wrote it", () =>
+      Effect.gen(function* () {
+        const result = yield* run({
+          global: { mcp: { servers: { courtlistener } } },
+          project: { mcp: { courtlistener: { type: "local", command: ["project-server"], enabled: true } } },
+        })
+        const server = effective(result.entries, "courtlistener")
+        expect(server?.type === "local" ? server.command : undefined).toEqual(["project-server"])
+        expect(server?.disabled).toBe(false)
+        expect(server?.codemode).toBeUndefined()
+      }),
+    )
+  })
+
   test("migrates arbitrary v1 configuration into valid v2 configuration", () => {
     const json = Schema.fromJsonString(Schema.toCodecJson(ConfigV1.Info))
     const result = Effect.runSync(

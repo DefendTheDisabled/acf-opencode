@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from "node:util"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
 import { Context, Effect, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
+import { ConfigMCP } from "@opencode/schema/config/mcp"
+import { LocalConfig, RemoteConfig, type ServerConfig } from "@opencode/schema/mcp"
 import { Credential } from "./credential.js"
 import { Bus } from "./bus.js"
 import { Watcher } from "./filesystem/watcher.js"
@@ -107,6 +109,11 @@ export const layer = (options?: Options) =>
       const updateLock = Semaphore.makeUnsafe(1)
       const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
       const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
+      // ACF: each decoded document's V1 `mcp.<name>: { enabled }` entries, which `load` applies across documents.
+      const mcpEnabled = new WeakMap<
+        Info,
+        { readonly source: string; readonly enabled: Readonly<Record<string, boolean>> }
+      >()
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
@@ -130,6 +137,8 @@ export const layer = (options?: Options) =>
         )
         if (result.type === "rejected") return
         const info = Option.getOrUndefined(decodeInfo(result.encoded))
+        if (info && result.mcpEnabled && Object.keys(result.mcpEnabled).length)
+          mcpEnabled.set(info, { source, enabled: result.mcpEnabled })
         if (info) return info
         yield* Effect.logWarning("configuration normalization diagnostic", {
           source,
@@ -278,7 +287,7 @@ export const layer = (options?: Options) =>
           Effect.orDie,
           Effect.map((entries) => entries.flat()),
         )
-        return [
+        return yield* applyMcpEnabled([
           ...managedPolicies,
           ...(yield* loadWellknown().pipe(Effect.orDie)),
           ...globalSupplementary,
@@ -287,7 +296,50 @@ export const layer = (options?: Options) =>
           ...projectSupplementary,
           ...content,
           ...managedSettings,
-        ]
+        ])
+      })
+
+      // ACF: V1 deep-merged config files, so a project's `mcp.<name>: { enabled }` switched on or off a server that a
+      // lower-priority file defines (V1 skips `enabled: false`). Apply each such entry to the latest earlier definition
+      // as a copy with `disabled` set, in the document that carries it; never build a server from the entry alone.
+      const applyMcpEnabled = Effect.fnUntraced(function* (entries: Entry[]) {
+        const defined = new Map<string, ServerConfig>()
+        const result: Entry[] = []
+        for (const entry of entries) {
+          if (entry.type !== "document") {
+            result.push(entry)
+            continue
+          }
+          const legacy = mcpEnabled.get(entry.info)
+          const applied: Record<string, ServerConfig> = {}
+          for (const [name, enabled] of Object.entries(legacy?.enabled ?? {})) {
+            const base = defined.get(name)
+            if (base) {
+              applied[name] =
+                base.type === "local"
+                  ? new LocalConfig({ ...base, disabled: !enabled })
+                  : new RemoteConfig({ ...base, disabled: !enabled })
+              continue
+            }
+            yield* Effect.logWarning("configuration normalization diagnostic", {
+              source: legacy?.source,
+              path: `$.mcp.${name}`,
+              kind: "unsupported",
+              action: "omitted enabled-only legacy MCP entry",
+            })
+          }
+          const servers = { ...applied, ...entry.info.mcp?.servers }
+          Object.entries(servers).forEach(([name, server]) => defined.set(name, server))
+          result.push(
+            Object.keys(applied).length
+              ? new Document({
+                  ...entry,
+                  info: new Info({ ...entry.info, mcp: new ConfigMCP.Info({ ...entry.info.mcp, servers }) }),
+                })
+              : entry,
+          )
+        }
+        return result
       })
 
       const initial = yield* ConfigDiscovery.discover(options)

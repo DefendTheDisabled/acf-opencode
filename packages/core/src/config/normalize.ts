@@ -38,6 +38,11 @@ export type Result =
       readonly type: "normalized"
       readonly encoded: Readonly<Record<string, unknown>>
       readonly diagnostics: readonly Diagnostic[]
+      /**
+       * V1 `mcp.<name>: { enabled }` entries, by server name. They name a server another config file defines,
+       * so a single document cannot resolve them; `Config` applies them across documents (ACF).
+       */
+      readonly mcpEnabled?: Readonly<Record<string, boolean>>
     }
   | { readonly type: "rejected"; readonly diagnostics: readonly Diagnostic[] }
 
@@ -190,7 +195,8 @@ export function normalize(input: unknown): Result {
     encoded.plugins = [...legacyPlugins, ...nativePlugins]
 
   normalizeSkills(input, encoded, diagnostics)
-  normalizeMcp(input, encoded, diagnostics)
+  const mcpEnabled: Record<string, boolean> = {}
+  normalizeMcp(input, encoded, diagnostics, mcpEnabled)
   normalizeCompaction(input, encoded, diagnostics)
   normalizePolicies(input, encoded, diagnostics)
   normalizeExperimental(input, encoded, diagnostics)
@@ -228,7 +234,7 @@ export function normalize(input: unknown): Result {
   const instructions = decodeList(input.instructions, Schema.String, ["instructions"], diagnostics, decodeEncoded)
   if (instructions.length || Array.isArray(input.instructions)) encoded.instructions = instructions
 
-  return { type: "normalized", encoded, diagnostics }
+  return { type: "normalized", encoded, diagnostics, ...(Object.keys(mcpEnabled).length ? { mcpEnabled } : {}) }
 }
 
 function normalizeSkills(input: Record<string, unknown>, encoded: Record<string, unknown>, diagnostics: Diagnostic[]) {
@@ -247,7 +253,12 @@ function normalizeSkills(input: Record<string, unknown>, encoded: Record<string,
   ]
 }
 
-function normalizeMcp(input: Record<string, unknown>, encoded: Record<string, unknown>, diagnostics: Diagnostic[]) {
+function normalizeMcp(
+  input: Record<string, unknown>,
+  encoded: Record<string, unknown>,
+  diagnostics: Diagnostic[],
+  enabled: Record<string, boolean>,
+) {
   const legacyServers: Record<string, unknown> = {}
   const nativeServers: Record<string, unknown> = {}
   const timeout: Record<string, unknown> = {}
@@ -269,8 +280,10 @@ function normalizeMcp(input: Record<string, unknown>, encoded: Record<string, un
     if (isRecord(input.mcp)) {
       Object.entries(input.mcp).forEach(([name, value]) => {
         const path = ["mcp", name]
+        // ACF: kept for Config, which applies it to the server an earlier document defines and warns
+        // "omitted enabled-only legacy MCP entry" when none does.
         if (isEnabledOnlyMcp(value)) {
-          diagnostics.push({ kind: "unsupported", path, message: "omitted enabled-only legacy MCP entry" })
+          setOwn(enabled, name, value.enabled)
           return
         }
         if (name === "servers" && !isDirectLegacyMcp(value)) {
@@ -853,7 +866,7 @@ function isDirectLegacyMcp(value: unknown) {
   return isRecord(value) && (value.type === "local" || value.type === "remote")
 }
 
-function isEnabledOnlyMcp(value: unknown) {
+function isEnabledOnlyMcp(value: unknown): value is { readonly enabled: boolean } {
   return isRecord(value) && !own(value, "type") && typeof value.enabled === "boolean"
 }
 

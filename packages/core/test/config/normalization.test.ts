@@ -461,12 +461,11 @@ describe("ConfigNormalize", () => {
       timeout: { type: "remote", url: "https://reserved.example.com", disabled: undefined, timeout: undefined },
     })
 
+    // ACF: enabled-only entries are handed to Config, which applies them across documents (config.test.ts).
     const enabledOnly = normalized({ mcp: { servers: { enabled: true }, timeout: { enabled: false } } })
     expect(enabledOnly.encoded.mcp).toBeUndefined()
-    expect(enabledOnly.diagnostics.map((item) => [item.kind, item.path])).toEqual([
-      ["unsupported", ["mcp", "servers"]],
-      ["unsupported", ["mcp", "timeout"]],
-    ])
+    expect(enabledOnly.diagnostics).toEqual([])
+    expect(enabledOnly.mcpEnabled).toEqual({ servers: true, timeout: false })
   })
 
   test("normalizes MCP timeout fields in schema order with per-leaf recovery", () => {
