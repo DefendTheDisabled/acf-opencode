@@ -19,6 +19,8 @@ import { shellParserWasm } from "#shell-parser-wasm"
 import { ShellParse } from "../../shell/parse.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
+import { Global } from "@opencode/util/global"
+import { Location } from "../../location.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -33,12 +35,13 @@ const OS =
       : process.platform === "linux"
         ? "Linux"
         : process.platform
-const description = (shell?: string) =>
+const description = (shell?: string, tmp?: string) =>
   [
     "Execute a shell command and return its output.",
     ...(shell ? [`Commands run on ${OS} using ${shell}.`] : []),
     "Quote file paths containing spaces or special characters.",
     "Prefer dedicated tools over shell commands when possible.",
+    ...(tmp ? [`This shell's TEMP, TMP and TMPDIR resolve to ${tmp} unless a plugin overrides them.`] : []),
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
     "Commands accept an optional timeout, background commands have no timeout by default.",
@@ -113,6 +116,9 @@ export const Plugin = {
     const compatibleShell = shellSelect.resolve({ priority: "compat" })
     const permission = yield* Permission.Service
     const config = yield* Config.Service
+    const global = yield* Global.Service
+    const location = yield* Location.Service
+    const tmp = location.workspaceID === undefined && global.systemTmp !== undefined ? global.tmp : undefined
 
     const prepare = Effect.fn("ShellTool.prepare")(function* (invocation: ShellCreateBefore, context: Tool.Context) {
       const source = {
@@ -126,14 +132,20 @@ export const Plugin = {
       const portable =
         Config.latest(yield* config.entries(), "experimental")?.portable_shell_scanner ??
         (shellParserWasm.bash === "" || ctx.app.channel === "local" || ctx.app.channel === "dev")
-      const parsed = yield* ShellParse.scan(invocation.command, invocation.shell, target.absolute, { portable })
+      const parsed = yield* ShellParse.scan(invocation.command, invocation.shell, target.absolute, {
+        portable,
+        env: invocation.env,
+      })
       const directories = yield* Effect.forEach(parsed.directories, (directory) =>
         access.resolve({
           path: FileAccess.resolvePath(target.absolute, directory),
           kind: "directory",
         }),
       )
-      yield* access.authorizeExternal([target, ...directories], context)
+      const paths = yield* Effect.forEach(parsed.paths ?? [], (operand) =>
+        access.resolve({ path: FileAccess.resolvePath(target.absolute, operand.path), kind: operand.kind }),
+      )
+      yield* access.authorizeExternal([target, ...directories, ...paths], context, undefined, { intent: "shell" })
       if (parsed.commands.length > 0)
         yield* permission.assert({
           action: name,
@@ -193,7 +205,7 @@ export const Plugin = {
         editor.add({
           name,
           options: { codemode: false },
-          description: description(),
+          description: description(undefined, tmp),
           input: Input,
           output: Output,
           execute: (input, context) =>
@@ -207,6 +219,7 @@ export const Plugin = {
                   timeout,
                   shell: yield* compatibleShell,
                   metadata: { sessionID: context.sessionID },
+                  agentTemp: true,
                 },
                 (invocation) =>
                   Effect.gen(function* () {
@@ -284,7 +297,7 @@ export const Plugin = {
       Effect.gen(function* () {
         const tool = event.tools[name]
         if (!tool) return
-        tool.description = description(ShellSelect.name(yield* compatibleShell))
+        tool.description = description(ShellSelect.name(yield* compatibleShell), tmp)
       })
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)

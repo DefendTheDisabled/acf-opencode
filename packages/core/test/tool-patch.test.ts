@@ -24,6 +24,8 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
+import { Global } from "@opencode/util/global"
+import { tempGlobalLayer } from "./fixture/global"
 
 const sessionHooks = new Map<string, (event: SessionHooks["context"]) => Effect.Effect<void>>()
 const patchToolNode = makeLocationNode({
@@ -135,6 +137,7 @@ const withTool = <A, E, R>(
           })),
         ),
         Location.node.replace(activeLocation),
+        Global.node.replace(tempGlobalLayer),
         Formatter.node.replace(formatter),
         Permission.node.replace(permission),
       ]),

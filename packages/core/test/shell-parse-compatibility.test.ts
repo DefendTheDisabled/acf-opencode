@@ -206,6 +206,7 @@ describe("current native and legacy parity gaps", () => {
           { resource: "Remove-Item victim", save: "Remove-Item *" },
         ],
         directories: [],
+        paths: [{ path: "victim" }],
       },
     },
     {

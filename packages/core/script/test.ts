@@ -2,7 +2,9 @@ import fs from "fs/promises"
 import path from "path"
 import { tmpdir } from "../test/fixture/tmpdir"
 import { GitEnvironment } from "../src/git-environment"
+import { containTemp } from "../test/tmp-root"
 
+await containTemp()
 await using directory = await tmpdir("oc-")
 const home = directory.path
 const temporary = path.join(home, "tmp")

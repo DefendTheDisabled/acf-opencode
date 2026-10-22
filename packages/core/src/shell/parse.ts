@@ -12,13 +12,49 @@ import { Wildcard } from "../util/wildcard.js"
 
 type Part = { type: string; text: string }
 const CWD = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"])
+const FILES = new Set([
+  "rm",
+  "cp",
+  "mv",
+  "mkdir",
+  "touch",
+  "chmod",
+  "chown",
+  "cat",
+  "get-content",
+  "set-content",
+  "add-content",
+  "copy-item",
+  "move-item",
+  "remove-item",
+  "new-item",
+  "rename-item",
+])
+const CMD_FILES = new Set([
+  "copy",
+  "del",
+  "dir",
+  "erase",
+  "md",
+  "mkdir",
+  "move",
+  "rd",
+  "ren",
+  "rename",
+  "rmdir",
+  "type",
+])
+const PS_LIST = new Set(["get-childitem", "gci", "ls", "dir"])
 const POWERSHELL_PATH_FLAG_RE =
   /^-(?:p(?:ath|at|a)?|lp|l(?:i(?:t(?:e(?:r(?:a(?:l(?:p(?:a(?:t(?:h)?)?)?)?)?)?)?)?)?)?|psp(?:a(?:t(?:h)?)?)?):?$/i
 
 export type Result = {
   commands: Array<{ resource: string; save: string }>
   directories: string[]
+  paths?: Array<{ path: string; kind?: "directory" }>
 }
+
+type Options = { portable?: boolean; wasm?: typeof shellParserWasm; env?: NodeJS.ProcessEnv }
 
 const ARITY: Record<string, number> = {
   cat: 1,
@@ -161,20 +197,16 @@ const ARITY: Record<string, number> = {
 }
 const PREFIX_LENGTH = Math.max(...Object.values(ARITY))
 
-export const scan = Effect.fnUntraced(function* (
-  command: string,
-  shell: string,
-  cwd: string,
-  options?: { portable?: boolean; wasm?: typeof shellParserWasm },
-) {
+export const scan = Effect.fnUntraced(function* (command: string, shell: string, cwd: string, options?: Options) {
   if (options?.portable || (options?.wasm ?? shellParserWasm).bash === "")
-    return yield* scanPortable(command, shell, cwd)
-  return yield* scanLegacy(command, shell, cwd)
+    return yield* scanPortable(command, shell, cwd, options)
+  return yield* scanLegacy(command, shell, cwd, options)
 })
 
-const scanLegacy = Effect.fnUntraced(function* (command: string, shell: string, cwd: string) {
+const scanLegacy = Effect.fnUntraced(function* (command: string, shell: string, cwd: string, options?: Options) {
   const parsers = yield* Effect.promise(load)
   const powershell = ShellSelect.ps(shell)
+  const cmd = ShellSelect.name(shell) === "cmd"
   const tree = (powershell ? parsers.ps : parsers.bash).parse(command)
   if (!tree) return yield* Effect.fail(new Error("Failed to parse shell command"))
 
@@ -188,10 +220,14 @@ const scanLegacy = Effect.fnUntraced(function* (command: string, shell: string, 
             const command = parts(node)
             const tokens = command.map((part) => part.text)
             if (tokens.length === 0) return result
-            const name = powershell ? tokens[0].toLowerCase() : tokens[0]
+            const name = powershell || cmd ? tokens[0].toLowerCase() : tokens[0]
             if (CWD.has(name)) {
-              result.directories.push(...directoryArgs(command, powershell, cwd, shell))
+              result.directories.push(...directoryArgs(command, powershell, cwd, shell, options?.env))
               return result
+            }
+            if (FILES.has(name) || (cmd && CMD_FILES.has(name)) || (powershell && PS_LIST.has(name))) {
+              const paths = directoryArgs(command, powershell, cwd, shell, options?.env).flatMap(operand)
+              if (paths.length) (result.paths ??= []).push(...paths)
             }
             result.commands.push({
               resource: (node.parent?.type === "redirected_statement" ? node.parent.text : node.text).trim(),
@@ -199,14 +235,19 @@ const scanLegacy = Effect.fnUntraced(function* (command: string, shell: string, 
             })
             return result
           },
-          { commands: [] as Array<{ resource: string; save: string }>, directories: [] as string[] },
+          { commands: [], directories: [] } as Result,
         ),
       ),
     (tree) => Effect.sync(() => tree.delete()),
   )
 })
 
-export const scanPortable = Effect.fnUntraced(function* (command: string, shell: string, cwd: string) {
+export const scanPortable = Effect.fnUntraced(function* (
+  command: string,
+  shell: string,
+  cwd: string,
+  options?: Options,
+) {
   const { ShellScan } = yield* Effect.tryPromise({
     try: () => import("./scan.js"),
     catch: (cause) => new Error(`Portable shell scanner failed to load: ${cause}`, { cause }),
@@ -233,36 +274,41 @@ export const scanPortable = Effect.fnUntraced(function* (command: string, shell:
       words.slice(1).every((word) => word.startsWith("{"))
     )
       continue
-    const name = powershell ? words[0]?.toLowerCase() : words[0]
-    if (CWD.has(name)) {
-      output.directories.push(
-        ...directoryArgs(
-          powershell
-            ? words.flatMap((raw, index): Part[] => {
-                const text =
-                  !raw.includes("`$") && /['"`]/.test(raw) ? (item.words[index] ?? raw) : raw.replaceAll("`$", "\0")
-                if (!/^-[A-Za-z_?][\w?-]*(?::|$)/.test(raw)) return [{ type: "word", text }]
-                const colon = text.indexOf(":")
-                if (colon >= 0)
-                  return colon + 1 < text.length
-                    ? [
-                        { type: "command_parameter", text: text.slice(0, colon) },
-                        { type: "word", text: text.slice(colon + 1) },
-                      ]
-                    : [{ type: "command_parameter", text: text.slice(0, colon) }]
-                return [{ type: "command_parameter", text }]
-              })
-            : item.rawWords.map((text, index) => ({
-                type: "word",
-                // Only literal quoting resolves to a static directory.
-                text: text.startsWith("$'") || (!/[$`~\\]/.test(text) && /['"]/.test(text)) ? item.words[index] : text,
-              })),
-          powershell,
-          cwd,
-          shell,
-        ),
+    const cmd = name === "cmd"
+    const head = powershell || cmd ? words[0]?.toLowerCase() : words[0]
+    if (CWD.has(head) || FILES.has(head) || (cmd && CMD_FILES.has(head)) || (powershell && PS_LIST.has(head))) {
+      const args = directoryArgs(
+        powershell
+          ? words.flatMap((raw, index): Part[] => {
+              const text =
+                !raw.includes("`$") && /['"`]/.test(raw) ? (item.words[index] ?? raw) : raw.replaceAll("`$", "\0")
+              if (!/^-[A-Za-z_?][\w?-]*(?::|$)/.test(raw)) return [{ type: "word", text }]
+              const colon = text.indexOf(":")
+              if (colon >= 0)
+                return colon + 1 < text.length
+                  ? [
+                      { type: "command_parameter", text: text.slice(0, colon) },
+                      { type: "word", text: text.slice(colon + 1) },
+                    ]
+                  : [{ type: "command_parameter", text: text.slice(0, colon) }]
+              return [{ type: "command_parameter", text }]
+            })
+          : words.map((text, index) => ({
+              type: "word",
+              // Only literal quoting resolves to a static directory.
+              text: text.startsWith("$'") || (!/[$`~\\]/.test(text) && /['"]/.test(text)) ? item.words[index] : text,
+            })),
+        powershell,
+        cwd,
+        shell,
+        options?.env,
       )
-      continue
+      if (CWD.has(head)) {
+        output.directories.push(...args)
+        continue
+      }
+      const paths = args.flatMap(operand)
+      if (paths.length) (output.paths ??= []).push(...paths)
     }
     const selected = prefix(words.slice(0, PREFIX_LENGTH))
     const conventional = `${selected.join(" ")} *`
@@ -303,12 +349,17 @@ function parts(node: Node) {
   })
 }
 
-function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell: string) {
+function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell: string, env?: NodeJS.ProcessEnv) {
   if (!powershell)
     return command
       .slice(1)
-      .filter((part) => !part.text.startsWith("-"))
-      .map((part) => directoryArgument(part.text, powershell, cwd, shell))
+      .filter(
+        (part) =>
+          !part.text.startsWith("-") &&
+          !(ShellSelect.name(shell) === "cmd" && part.text.startsWith("/")) &&
+          !(command[0]?.text === "chmod" && part.text.startsWith("+")),
+      )
+      .map((part) => directoryArgument(part.text, powershell, cwd, shell, env))
       .filter((part) => part !== undefined)
 
   const directories: string[] = []
@@ -320,22 +371,22 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
       continue
     }
     if (path) {
-      const value = directoryArgument(part.text, powershell, cwd, shell)
+      const value = directoryArgument(part.text, powershell, cwd, shell, env)
       if (value) directories.push(value)
       path = false
       continue
     }
     if (!endOfParameters && part.type === "command_parameter") {
-      path = POWERSHELL_PATH_FLAG_RE.test(part.text)
+      path = POWERSHELL_PATH_FLAG_RE.test(part.text) || /^-destination:?$/i.test(part.text)
       continue
     }
-    const value = directoryArgument(part.text, powershell, cwd, shell)
+    const value = directoryArgument(part.text, powershell, cwd, shell, env)
     if (value) directories.push(value)
   }
   return directories
 }
 
-function directoryArgument(value: string, powershell: boolean, cwd: string, shell: string) {
+function directoryArgument(value: string, powershell: boolean, cwd: string, shell: string, env?: NodeJS.ProcessEnv) {
   const quote = value[0]
   const text = (quote === '"' || quote === "'") && value.at(-1) === quote ? value.slice(1, -1) : value
   if (!powershell) return expandKnownDirectory(text)
@@ -344,8 +395,8 @@ function directoryArgument(value: string, powershell: boolean, cwd: string, shel
   // automatic directory variables. Expand only values we can determine without executing code.
   return expandKnownDirectory(
     text
-      .replace(/\$\{env:([^}]+)\}/gi, (_, key: string) => environment(key) ?? "")
-      .replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (_, key: string) => environment(key) ?? "")
+      .replace(/\$\{env:([^}]+)\}/gi, (_, key: string) => environment(key, env) ?? "")
+      .replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (_, key: string) => environment(key, env) ?? "")
       .replace(/\$(?:\{(HOME|PWD|PSHOME)\}|(HOME|PWD|PSHOME)(?=$|[\\/]))/gi, (_, braced?: string, bare?: string) => {
         const key = (braced ?? bare ?? "").toUpperCase()
         if (key === "HOME") return os.homedir()
@@ -366,10 +417,24 @@ function expandKnownDirectory(value: string) {
   return resolved
 }
 
-function environment(key: string) {
-  if (process.platform !== "win32") return process.env[key]
-  const name = Object.keys(process.env).find((item) => item.toLowerCase() === key.toLowerCase())
-  return name ? process.env[name] : undefined
+function environment(key: string, env = process.env) {
+  if (process.platform !== "win32") return env[key]
+  const name = Object.keys(env).find((item) => item.toLowerCase() === key.toLowerCase())
+  return name ? env[name] : undefined
+}
+
+/** Only static filesystem operands: this deliberately does not interpret arbitrary shell programs. */
+function operand(value: string): NonNullable<Result["paths"]> {
+  const provider = /^([A-Za-z]+)::(.*)$/.exec(value)
+  const text = provider ? (provider[1].toLowerCase() === "filesystem" ? provider[2] : undefined) : value
+  if (!text || /^[A-Za-z]{2,}:(?![\\/])/.test(text)) return []
+  const wildcard = /[?*[]/.exec(text)
+  if (!wildcard) return [{ path: text }]
+  if (wildcard.index === 0) return []
+  const prefix = text.slice(0, wildcard.index)
+  const separator = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"))
+  if (separator < 0) return [{ path: ".", kind: "directory" }]
+  return [{ path: prefix.slice(0, separator + 1), kind: "directory" }]
 }
 
 function prefix(tokens: string[]) {

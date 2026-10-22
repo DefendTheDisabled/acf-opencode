@@ -17,6 +17,8 @@ export const tempGlobalLayer = Layer.unwrap(
         config: path.join(tmp.path, "config"),
         state: path.join(tmp.path, "state"),
         tmp: path.join(tmp.path, "tmp"),
+        // Keep permission fixtures outside the policy root unless a test deliberately chooses temp.
+        systemTmp: path.join(tmp.path, "system-temp"),
         bin: path.join(cache, "bin"),
         log: path.join(data, "log"),
         repos: path.join(data, "repos"),

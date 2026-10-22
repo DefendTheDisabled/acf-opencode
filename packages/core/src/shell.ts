@@ -36,6 +36,8 @@ export const DIRECTORY = "shell"
 type Info = Shell.Info
 type CreateInput = Shell.CreateInput & {
   shell?: string
+  /** Agent tools only: local scratch defaults are applied before plugin hooks. */
+  agentTemp?: boolean
 }
 
 type Active = {
@@ -276,7 +278,19 @@ const layer = () =>
           timeout: input.timeout ?? 0,
           shell: input.shell ?? (yield* shell.resolve({ priority: "config" })),
           env: {
-            ...baseEnv,
+            ...(input.agentTemp && location.workspaceID === undefined && global.systemTmp !== undefined
+              ? {
+                  ...Object.fromEntries(
+                    Object.entries(baseEnv ?? {}).filter(
+                      ([key]) => !["TEMP", "TMP", "TMPDIR", Global.SYSTEM_TMP_ENV].includes(key.toUpperCase()),
+                    ),
+                  ),
+                  TEMP: global.tmp,
+                  TMP: global.tmp,
+                  TMPDIR: global.tmp,
+                  [Global.SYSTEM_TMP_ENV]: global.systemTmp,
+                }
+              : baseEnv),
             TERM: "xterm-256color",
             OPENCODE_TERMINAL: "1",
           },
