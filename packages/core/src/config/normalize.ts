@@ -280,10 +280,14 @@ function normalizeMcp(
     if (isRecord(input.mcp)) {
       Object.entries(input.mcp).forEach(([name, value]) => {
         const path = ["mcp", name]
-        // ACF: kept for Config, which applies it to the server an earlier document defines and warns
-        // "omitted enabled-only legacy MCP entry" when none does.
         if (isEnabledOnlyMcp(value)) {
-          setOwn(enabled, name, value.enabled)
+          // ACF: an entry holding only `enabled` is kept for Config, which applies it to the server an earlier
+          // document defines and warns as below when none does. Entries with other fields stay omitted.
+          if (Object.keys(value).length === 1) {
+            setOwn(enabled, name, value.enabled)
+            return
+          }
+          diagnostics.push({ kind: "unsupported", path, message: "omitted enabled-only legacy MCP entry" })
           return
         }
         if (name === "servers" && !isDirectLegacyMcp(value)) {

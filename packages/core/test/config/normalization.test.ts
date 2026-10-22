@@ -466,6 +466,16 @@ describe("ConfigNormalize", () => {
     expect(enabledOnly.encoded.mcp).toBeUndefined()
     expect(enabledOnly.diagnostics).toEqual([])
     expect(enabledOnly.mcpEnabled).toEqual({ servers: true, timeout: false })
+
+    // Only an entry holding nothing but `enabled` is handed on; others stay omitted, as upstream.
+    const mixed = normalized({
+      mcp: { synthetic: { enabled: true, environment: { X: "1" } }, timeout: { startup: 1000, enabled: true } },
+    })
+    expect(mixed.mcpEnabled).toBeUndefined()
+    expect(mixed.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+      ["unsupported", ["mcp", "synthetic"]],
+      ["unsupported", ["mcp", "timeout"]],
+    ])
   })
 
   test("normalizes MCP timeout fields in schema order with per-leaf recovery", () => {

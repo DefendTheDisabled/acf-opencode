@@ -979,7 +979,7 @@ describe("Config", () => {
         )
         .at(-1)
     const courtlistener = { type: "local", command: ["python", "server.py"], disabled: true, codemode: false }
-    const run = (files: { global?: unknown; project?: unknown }) => {
+    const run = (files: { global?: unknown; explicit?: unknown; project?: unknown }) => {
       const output: Array<Record<string, unknown>> = []
       const logger = Logger.map(Logger.formatStructured, (entry) => {
         if (!Array.isArray(entry.message) || entry.message[0] !== "configuration normalization diagnostic") return
@@ -992,16 +992,22 @@ describe("Config", () => {
           Effect.gen(function* () {
             const global = path.join(tmp.path, "global")
             const project = path.join(tmp.path, "project")
+            const explicit = path.join(tmp.path, "explicit.json")
             yield* Effect.promise(async () => {
               await fs.mkdir(global, { recursive: true })
               await fs.mkdir(project, { recursive: true })
               if (files.global) await fs.writeFile(path.join(global, "opencode.json"), JSON.stringify(files.global))
+              if (files.explicit) await fs.writeFile(explicit, JSON.stringify(files.explicit))
               if (files.project) await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify(files.project))
             })
             const entries = yield* Config.Service.use((config) => config.entries()).pipe(
-              Effect.provide(testLayer(project, global)),
+              Effect.provide(
+                testLayer(project, global, project, undefined, undefined, undefined, undefined, {
+                  file: files.explicit ? explicit : undefined,
+                }),
+              ),
             )
-            return { entries, output, global, project }
+            return { entries, output, global, project, explicit }
           }),
         (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
       ).pipe(Effect.provide(Logger.layer([logger])))
@@ -1067,6 +1073,55 @@ describe("Config", () => {
             `${path.join(result.project, "opencode.json")}:$.mcp.ghost:unsupported:omitted enabled-only legacy MCP entry`,
           ].toSorted(),
         )
+      }),
+    )
+
+    it.live("keeps omitting an entry that holds more than enabled, with the existing warning", () =>
+      Effect.gen(function* () {
+        const result = yield* run({
+          global: { mcp: { servers: { courtlistener } } },
+          project: { mcp: { courtlistener: { enabled: true, environment: { EXTRA: "1" } } } },
+        })
+        expect(effective(result.entries, "courtlistener")?.disabled).toBe(true)
+        expect(result.output.map((item) => `${item.source}:${item.path}:${item.kind}`)).toEqual([
+          `${path.join(result.project, "opencode.json")}:$.mcp.courtlistener:unsupported`,
+        ])
+      }),
+    )
+
+    it.live("applies through several files in priority order", () =>
+      Effect.gen(function* () {
+        const result = yield* run({
+          global: { mcp: { servers: { courtlistener } } },
+          explicit: { mcp: { courtlistener: { enabled: true } } },
+          project: { mcp: { courtlistener: { enabled: false } } },
+        })
+        const documents = result.entries.filter((entry): entry is Document => entry.type === "document")
+        expect(
+          documents.find((item) => item.path === result.explicit)?.info.mcp?.servers?.courtlistener?.disabled,
+        ).toBe(false)
+        expect(effective(result.entries, "courtlistener")?.disabled).toBe(true)
+        expect(effective(result.entries, "courtlistener")).toMatchObject({ command: ["python", "server.py"] })
+      }),
+    )
+
+    it.live("copies every field of a remote definition", () =>
+      Effect.gen(function* () {
+        const remote = {
+          type: "remote",
+          url: "https://mcp.example.com/mcp",
+          headers: { "x-test": "1" },
+          oauth: false,
+          timeout: { startup: 5000 },
+          protocol: "auto",
+          codemode: false,
+          disabled: true,
+        }
+        const result = yield* run({
+          global: { mcp: { servers: { remote } } },
+          project: { mcp: { remote: { enabled: true } } },
+        })
+        expect(effective(result.entries, "remote")).toMatchObject({ ...remote, disabled: false })
       }),
     )
 

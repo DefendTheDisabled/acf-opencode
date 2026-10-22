@@ -311,14 +311,17 @@ export const layer = (options?: Options) =>
             continue
           }
           const legacy = mcpEnabled.get(entry.info)
-          const applied: Record<string, ServerConfig> = {}
+          // A Map, not object assignment: any server name, `__proto__` included, must stay an own key.
+          const applied = new Map<string, ServerConfig>()
           for (const [name, enabled] of Object.entries(legacy?.enabled ?? {})) {
             const base = defined.get(name)
             if (base) {
-              applied[name] =
+              applied.set(
+                name,
                 base.type === "local"
                   ? new LocalConfig({ ...base, disabled: !enabled })
-                  : new RemoteConfig({ ...base, disabled: !enabled })
+                  : new RemoteConfig({ ...base, disabled: !enabled }),
+              )
               continue
             }
             yield* Effect.logWarning("configuration normalization diagnostic", {
@@ -328,10 +331,10 @@ export const layer = (options?: Options) =>
               action: "omitted enabled-only legacy MCP entry",
             })
           }
-          const servers = { ...applied, ...entry.info.mcp?.servers }
+          const servers = { ...Object.fromEntries(applied), ...entry.info.mcp?.servers }
           Object.entries(servers).forEach(([name, server]) => defined.set(name, server))
           result.push(
-            Object.keys(applied).length
+            applied.size
               ? new Document({
                   ...entry,
                   info: new Info({ ...entry.info, mcp: new ConfigMCP.Info({ ...entry.info.mcp, servers }) }),
