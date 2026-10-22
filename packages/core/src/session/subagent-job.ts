@@ -802,10 +802,11 @@ const make = (options?: Options) =>
         // before the interrupt, so the wait never extends to a successor (second confirmation R2).
         const settles = yield* execution.closing(sessionID)
         const interrupted = yield* execution.interrupt(sessionID, resume ? { resume: true } : undefined)
-        // Without a person's steer to continue with, the stopped session's own invocation ends with the stop, also
-        // when its execution was already settling and the interrupt was not accepted: its run must not go on to drain
-        // input admitted before the stop (second confirmation R2). Queued input stays for a later real continuation.
-        if (selected !== undefined && !resume) yield* jobs.cancel(sessionID, { generation: selected })
+        // The stopped session's own invocation ends with the stop, as the interrupt's settled hook already ends it when
+        // the interrupt is accepted, also when its execution was already settling and the interrupt was not: its run
+        // must not go on to drain input admitted before the stop (second confirmation R2). Queued input stays for a
+        // later real continuation; a person's steer with `resume:true` continues the session as a new execution.
+        if (selected !== undefined) yield* jobs.cancel(sessionID, { generation: selected })
         const closing = yield* settles.pipe(Effect.forkChild({ startImmediately: true }))
         const targets: Target[] = []
         const walk = yield* Effect.exit(branch(sessionID, intent, targets).pipe(Effect.ensuring(Fiber.join(closing))))
