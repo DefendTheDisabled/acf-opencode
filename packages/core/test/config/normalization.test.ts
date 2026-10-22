@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Arbitrary, Duration, Effect, Schema } from "effect"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
+import { parse } from "jsonc-parser"
 import { Info } from "@opencode/schema/config"
 
 const options = { errors: "all", onExcessProperty: "ignore" } as const
@@ -461,10 +462,25 @@ describe("ConfigNormalize", () => {
       timeout: { type: "remote", url: "https://reserved.example.com", disabled: undefined, timeout: undefined },
     })
 
+    // ACF: enabled-only entries are handed to Config, which applies them across documents (config.test.ts).
     const enabledOnly = normalized({ mcp: { servers: { enabled: true }, timeout: { enabled: false } } })
     expect(enabledOnly.encoded.mcp).toBeUndefined()
-    expect(enabledOnly.diagnostics.map((item) => [item.kind, item.path])).toEqual([
-      ["unsupported", ["mcp", "servers"]],
+    expect(enabledOnly.diagnostics).toEqual([])
+    expect(enabledOnly.mcpEnabled).toEqual({ servers: true, timeout: false })
+
+    // Only an entry holding nothing but `enabled` is handed on; others stay omitted, as upstream.
+    const mixed = normalized({
+      mcp: { synthetic: { enabled: true, environment: { X: "1" } }, timeout: { startup: 1000, enabled: true } },
+    })
+    expect(mixed.mcpEnabled).toBeUndefined()
+    // jsonc-parser turns a `__proto__` key into a prototype, so `enabled` can be inherited beside one own key.
+    const inherited = normalized(
+      parse('{ "mcp": { "x": { "__proto__": { "enabled": true }, "environment": { "A": "1" } } } }'),
+    )
+    expect(inherited.mcpEnabled).toBeUndefined()
+    expect(inherited.diagnostics.map((item) => [item.kind, item.path])).toEqual([["unsupported", ["mcp", "x"]]])
+    expect(mixed.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+      ["unsupported", ["mcp", "synthetic"]],
       ["unsupported", ["mcp", "timeout"]],
     ])
   })
