@@ -9,7 +9,10 @@ import {
   TransportError,
   type LLMRequest,
 } from "@opencode/ai"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { AnthropicMessages, OpenAIChat } from "@opencode/ai/protocols"
+import { LLM } from "@opencode/ai"
+import { Auth } from "@opencode/ai/route"
+import { compileRequest } from "@opencode/ai/route/client"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -227,6 +230,67 @@ it.effect("generates a title from the sole user message and renames the session"
     expect(renamed?.title).toBe("Generated Title")
     expect(renamed?.tokens).toEqual({ input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } })
     expect(renamed?.cost).toBeCloseTo(0.0000233)
+  }),
+)
+
+// The first message of the 2026-10-22 v2 real-account check, whose Claude title was the model's refusal to use a tool
+// ("I can't use tools in this context, and my only job here is to output a thread title..."): the title request sent
+// it unframed, as the request's only user text.
+const INSTRUCTION_FIRST =
+  "Use the read tool once to read tsconfig.json in the current folder, then reply in one short sentence describing it. Use no other tool."
+const FRAMED_FIRST = `Here is the first message of the conversation:\n\n<message>\n${INSTRUCTION_FIRST}\n</message>\n\nReply with only the title.`
+
+it.effect("frames an instruction-shaped first message as text to name, on the Anthropic wire too", () =>
+  Effect.gen(function* () {
+    yield* enableTitleAgent
+    const sessionID = Session.ID.make("ses_title_framed")
+    yield* insertSession(sessionID)
+    yield* prompt(sessionID, INSTRUCTION_FIRST)
+
+    const title = yield* SessionTitle.Service
+    yield* title.generate(sessionID)
+
+    expect(requests).toHaveLength(1)
+    const request = requests[0]!
+    expect(request.messages.map((message) => ({ role: message.role, content: message.content }))).toEqual([
+      { role: "user", content: [{ type: "text", text: FRAMED_FIRST }] },
+    ])
+
+    // The body the Anthropic Messages protocol sends for this request: the title prompt as system text and one user
+    // turn holding the framed message. A sign-in plugin may add its own system blocks to
+    // this body as it could in v1; the user turn is what changed.
+    const anthropic = AnthropicMessages.route
+      .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
+      .model({ id: "claude-haiku-5-5" })
+    const compiled = yield* compileRequest(
+      LLM.request({ model: anthropic, system: request.system, messages: request.messages, cache: "none" }),
+    )
+    expect(compiled.body).toMatchObject({
+      system: [{ type: "text", text: "You are a title generator." }],
+      messages: [{ role: "user", content: [{ type: "text", text: FRAMED_FIRST }] }],
+    })
+    expect((compiled.body as { messages: unknown[] }).messages).toHaveLength(1)
+  }),
+)
+
+it.effect("frames a regeneration's original request as a conversation to name", () =>
+  Effect.gen(function* () {
+    yield* enableTitleAgent
+    const sessionID = Session.ID.make("ses_title_framed_regenerate")
+    yield* insertSession(sessionID, "Original title")
+    yield* prompt(sessionID, INSTRUCTION_FIRST)
+
+    const title = yield* SessionTitle.Service
+    yield* title.generate(sessionID)
+
+    expect(requests[0]?.messages.map((message) => message.content)).toEqual([
+      [
+        {
+          type: "text",
+          text: `Here is the conversation so far:\n\n<conversation>\nOriginal request:\n${INSTRUCTION_FIRST}\n</conversation>\n\nReply with only the title.`,
+        },
+      ],
+    ])
   }),
 )
 
