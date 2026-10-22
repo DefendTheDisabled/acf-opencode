@@ -409,6 +409,20 @@ export function RunPermissionBody(props: {
                       {info().title}
                     </text>
                   </box>
+                  <Show when={info().petition}>
+                    {(petition) => (
+                      <box width="100%" flexDirection="column" paddingLeft={compact() ? 0 : 1} flexShrink={0}>
+                        <text width="100%" fg={props.theme.warning} wrapMode="word" flexShrink={0}>
+                          {petition().label}
+                        </text>
+                        <Show when={petition().reason}>
+                          <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
+                            {petition().reason}
+                          </text>
+                        </Show>
+                      </box>
+                    )}
+                  </Show>
                   <Show
                     when={info().diff}
                     fallback={

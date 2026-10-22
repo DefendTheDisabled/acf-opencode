@@ -14574,6 +14574,13 @@
               "content_filter_fallback": {
                 "$ref": "#/components/schemas/ConfigExperimental.ContentFilterFallback"
               },
+              "permission_timeout": {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              "continue_loop_on_deny": {
+                "type": "boolean"
+              },
               "policies": {
                 "type": "array",
                 "items": {

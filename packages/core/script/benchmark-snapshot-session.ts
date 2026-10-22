@@ -25,6 +25,7 @@ import { Database } from "../src/database/database"
 import { AppNodeBuilder } from "../src/effect/app-node-builder"
 import { Location } from "../src/location"
 import { Project } from "../src/project"
+import { PluginHooks } from "../src/plugin/hooks"
 import { ProjectTable } from "../src/project/sql"
 import { AbsolutePath } from "../src/schema"
 import { Session } from "../src/session"
@@ -168,9 +169,10 @@ const run = (snapshots: Layer.Layer<Snapshot.Service>) =>
     Effect.provide(snapshots),
     Effect.provide(
       Layer.merge(
-        AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionProjector.node, ToolOutput.node]), [
-          Bus.node.replace(Bus.configured({ persist: true })),
-        ]),
+        AppNodeBuilder.build(
+          LayerNode.group([Database.node, Bus.node, SessionProjector.node, ToolOutput.node, PluginHooks.node]),
+          [Bus.node.replace(Bus.configured({ persist: true }))],
+        ),
         TestLLM.testLayer(),
       ),
     ),

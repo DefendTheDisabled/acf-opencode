@@ -193,3 +193,91 @@ describe("run permission shared", () => {
     ])
   })
 })
+
+// ACF CP-ocp-061: a petition's source is the current `request_access` call. The declined call it asks for finished
+// and was pruned from the footer's sources, so the body must not borrow the current call's input.
+describe("run permission shared: access petition", () => {
+  const label = "Access petition: the agent will wait for your answer"
+  const petition = {
+    reason: "The stale build output blocks the retry.",
+    originalRequestID: "per-declined",
+    originalSource: { type: "tool", messageID: "msg-declined", id: "call-declined" },
+  }
+  // The current call carries a `command` of its own so that borrowing it would be visible.
+  const current = canonicalToolPart(
+    "request_access",
+    {
+      status: "running",
+      input: { request_id: "per-declined", reason: petition.reason, command: "echo CURRENT_CALL_INPUT" },
+      metadata: { command: "CURRENT_CALL_METADATA" },
+    },
+    "call-current",
+  )
+  const source = { type: "tool" as const, messageID: "msg-current", id: "call-current" }
+
+  test("falls back to the original request's resources, never the current call's input", () => {
+    const info = permissionInfo(
+      req({ action: "shell", resources: ["git push *"], metadata: { petition }, source, tool: current }),
+    )
+    expect(info).toMatchObject({
+      title: "Shell command",
+      lines: ["- git push *"],
+      petition: { label, reason: petition.reason },
+    })
+    expect(JSON.stringify(info)).not.toContain("CURRENT_CALL")
+
+    // Control: the same current call is an ordinary request's source when there is no petition.
+    expect(permissionInfo(req({ action: "shell", resources: ["git push *"], source, tool: current })).lines).toEqual([
+      "$ echo CURRENT_CALL_INPUT",
+    ])
+  })
+
+  test("keeps the original request's metadata and omits the internal key from its rows", () => {
+    const info = permissionInfo(
+      req({
+        action: "sams_sql:maintenance",
+        resources: ["sams_sql:maintenance:ses_x"],
+        metadata: { petition, reason: "Remove the duplicate", operation: "DELETE", query: "DELETE FROM t" },
+        source,
+        tool: current,
+      }),
+    )
+    expect(info.lines).toEqual(["Remove the duplicate", "operation: DELETE", "query: DELETE FROM t"])
+    expect(info.petition?.label).toBe(label)
+  })
+
+  test("an edit's diff stays below the petition and the title is the original's", () => {
+    const info = permissionInfo(
+      req({
+        action: "edit",
+        resources: ["src/auth.ts"],
+        metadata: { diff: "--- a/src/auth.ts\n+++ b/src/auth.ts\n", petition },
+        source,
+        tool: current,
+      }),
+    )
+    expect(info).toMatchObject({
+      title: "Edit src/auth.ts",
+      diff: "--- a/src/auth.ts\n+++ b/src/auth.ts\n",
+      petition: { label, reason: petition.reason },
+    })
+  })
+
+  test("mono mode keeps the label and maps the reason's leading glyph like every footer line", () => {
+    const out = permissionInfo(
+      req({
+        action: "shell",
+        resources: ["git push *"],
+        metadata: { petition: { ...petition, reason: "→ move the release tag" } },
+        source,
+        tool: current,
+      }),
+      undefined,
+      true,
+    )
+    expect(out.petition).toMatchObject({ label, reason: "-> move the release tag" })
+    expect(out.lines).toEqual(["- git push *"])
+    // Control: an ordinary request has none.
+    expect(permissionInfo(req({ action: "shell", resources: ["ls"] }), undefined, true).petition).toBeUndefined()
+  })
+})
