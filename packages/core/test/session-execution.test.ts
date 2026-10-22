@@ -1209,6 +1209,73 @@ describe("SessionExecution interrupt continuation", () => {
     }),
   )
 
+  // CP-ocp-060 T-15 (review A9): restart recovery forces a claimed turn's drain even when only a stored notice
+  // waits, publishes upstream's restart continuation, and releases the claim; an idle root holding only a notice is
+  // never swept into work. The runner side (one request carrying the notice after a forced drain) is the T-15
+  // scenario in session-runner.test.ts.
+  it.effect(
+    "restart recovery resumes a claimed root with a waiting notice once, and never an idle notice-only root",
+    () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const claimed = Session.ID.make("ses_restart_notice_claimed")
+        const idle = Session.ID.make("ses_restart_notice_idle")
+        yield* seedSessions(database, [claimed], { time_suspended: Date.now() })
+        yield* seedSessions(database, [idle])
+        const notices = [claimed, idle].map((sessionID) => ({
+          id: SessionMessage.ID.create(),
+          session_id: sessionID,
+          type: "synthetic" as const,
+          payload: {
+            text: `notice for ${sessionID}`,
+            metadata: { stored_notice: { producer: "test", key: "k", kind: "event" } },
+          },
+          delivery: "steer" as const,
+          enqueued_seq: 1,
+        }))
+        yield* database.db.insert(SessionInboxTable).values(notices).run().pipe(Effect.orDie)
+
+        const drains: Array<{ sessionID: Session.ID; force: boolean; promotable?: SessionInbox.Promotable }> = []
+        const drained = yield* Deferred.make<void>()
+        const continued: SessionEvent.Synthetic[] = []
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, (input) =>
+          Effect.sync(() => {
+            drains.push({ sessionID: input.sessionID, force: input.force, promotable: input.promotable })
+            Deferred.doneUnsafe(drained, Effect.void)
+          }),
+        )
+        const execution = Context.get(context, SessionExecution.Service)
+        const restart = Context.get(context, SessionRestart.Service)
+        yield* bus.project(SessionEvent.Synthetic, (event) => Effect.sync(() => void continued.push(event)))
+
+        yield* restart.resumeSuspendedSessions
+        yield* Deferred.await(drained)
+        yield* Effect.forEach([claimed, idle], execution.awaitIdle, { discard: true })
+
+        // Forced, so the runner sends the turn although its only waiting item is a notice (which never wakes).
+        expect(drains).toEqual([{ sessionID: claimed, force: true, promotable: "input" }])
+        expect(continued.map((event) => event.data.sessionID)).toEqual([claimed])
+        expect(continued[0]?.data.metadata).toEqual({ notice: "restart" })
+        expect(yield* claims(database)).toEqual({ [claimed]: false, [idle]: false })
+        expect(yield* attempts(database, claimed)).toBe(0)
+        // Neither notice was consumed by recovery itself.
+        const waiting = yield* database.db
+          .select({ id: SessionInboxTable.id })
+          .from(SessionInboxTable)
+          .all()
+          .pipe(Effect.orDie)
+        expect(waiting.map((row) => row.id).toSorted()).toEqual(notices.map((notice) => notice.id).toSorted())
+
+        // A second sweep finds no claim left.
+        yield* restart.resumeSuspendedSessions
+        expect(drains).toHaveLength(1)
+        yield* Scope.close(scope, Exit.void)
+      }),
+  )
+
   it.effect("an interrupt with continue resumes a queued compaction next in line", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

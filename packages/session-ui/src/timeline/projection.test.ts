@@ -331,6 +331,55 @@ describe("createTimelineProjection", () => {
       "assistant-2",
     ])
   })
+
+  // CP-ocp-060 T-12: a stored notice is a synthetic row: hidden unless it carries a description or a state the
+  // timeline must show.
+  const fixtures: ReadonlyArray<{
+    name: string
+    extra: { description?: string }
+    metadata: Record<string, string | number>
+    shown: boolean
+  }> = [
+    { name: "without a description", extra: {}, metadata: {}, shown: false },
+    { name: "with a description", extra: { description: "Loaded project state" }, metadata: {}, shown: true },
+    { name: "with an error state", extra: {}, metadata: { state: "error" }, shown: true },
+    {
+      name: "with a failed shell result",
+      extra: {},
+      metadata: { source: "shell", state: "completed", exit: 1 },
+      shown: true,
+    },
+  ]
+  for (const fixture of fixtures)
+    test(`${fixture.shown ? "shows" : "hides"} a stored notice ${fixture.name}`, () => {
+      const messages: SessionMessageInfo[] = [
+        { id: "user-1", type: "user", text: "first", time: { created: 1 } },
+        {
+          id: "notice-1",
+          type: "synthetic",
+          text: "Session-start state",
+          ...fixture.extra,
+          metadata: { stored_notice: { producer: "sams", key: "start:1", kind: "context" }, ...fixture.metadata },
+          time: { created: 2 },
+        },
+        {
+          id: "assistant-1",
+          type: "assistant",
+          agent: "build",
+          model: { id: "model", providerID: "provider" },
+          content: [{ type: "text", text: "answer" }],
+          time: { created: 3, completed: 4 },
+        },
+      ]
+
+      const result = createTimelineProjection({
+        sessionMessages: messages,
+        status: { type: "idle" },
+        reasoningMode: "full",
+      })
+
+      expect(result.rows.some((row) => JSON.stringify(row).includes('"notice-1"'))).toBe(fixture.shown)
+    })
 })
 
 describe("reasoningHeading", () => {
@@ -359,8 +408,8 @@ describe("reasoningHeading", () => {
     expect(reasoningHeading("## First step\n\nDetails.\n\n## Second step\n\nMore details.")).toBe("Second step")
     expect(reasoningHeading("<h2>First step</h2>\n<p>Body</p>\n<h3>Second step</h3>")).toBe("Second step")
     expect(reasoningHeading("First step\n===\n\nSecond step\n---")).toBe("Second step")
-    expect(
-      reasoningHeading("**Designing Interactive Experience**\n\n**Note** that this line ends with **bold**"),
-    ).toBe("Designing Interactive Experience")
+    expect(reasoningHeading("**Designing Interactive Experience**\n\n**Note** that this line ends with **bold**")).toBe(
+      "Designing Interactive Experience",
+    )
   })
 })

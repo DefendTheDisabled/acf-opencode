@@ -629,6 +629,46 @@ test("places a running compaction barrier before every queued user message", () 
   ])
 })
 
+// CP-ocp-060 T-12: a stored notice is a synthetic row, so the TUI hides it unless it carries a description.
+const storedNotice = (id: string, created: number, description?: string): SessionMessageInfo => ({
+  type: "synthetic",
+  id,
+  text: "Session-start state",
+  ...(description === undefined ? {} : { description }),
+  metadata: { stored_notice: { producer: "sams", key: `start:${created}`, kind: "context" } },
+  time: { created },
+})
+
+test("hides a stored notice without a description and shows one with a description", () => {
+  const answer = assistant("assistant-1", [])
+  answer.finish = "stop"
+  const rows = (description?: string) =>
+    reduceSessionRows([
+      { type: "user", id: "user-1", text: "Question", time: { created: 0 } },
+      storedNotice("notice", 1, description),
+      answer,
+    ]).flatMap((row) => (row.type === "message" ? [row.messageID] : []))
+
+  expect(rows()).toEqual(["user-1"])
+  expect(rows("Loaded project state")).toEqual(["user-1", "notice"])
+})
+
+test("in legacy history without idle markers a stored notice moves the footer's turn start (accepted residual)", () => {
+  const first = assistant("assistant-1", [])
+  first.time = { created: 2_000, completed: 3_000 }
+  const second = assistant("assistant-2", [])
+  second.time = { created: 9_000, completed: 10_000 }
+  const messages: SessionMessageInfo[] = [
+    { type: "user", id: "user-1", text: "Question", time: { created: 1_000 } },
+    first,
+    storedNotice("notice", 5_000),
+    second,
+  ]
+
+  // Display only (CP-060 P-14): the footer measures from the notice, not the user's prompt.
+  expect(turnDuration(second, messages)).toBe(5_000)
+})
+
 function assistant(id: string, content: SessionMessageAssistant["content"]): SessionMessageAssistant {
   return {
     type: "assistant",

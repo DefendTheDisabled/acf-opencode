@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionMessageAssistantTool } from "@opencode/client/promise"
-import { currentToolError, currentToolInput, currentToolMetadata, currentToolOutput } from "./current-tool-state"
+import {
+  currentContentDefaultOpen,
+  currentToolError,
+  currentToolFailed,
+  currentToolInput,
+  currentToolMetadata,
+  currentToolOutput,
+} from "./current-tool-state"
 
 const time = { created: 1 }
 
@@ -84,5 +91,32 @@ describe("current tool state", () => {
 
     expect(currentToolError(tool)).toBe("Command failed")
     expect(currentToolOutput(tool)).toBeUndefined()
+  })
+
+  // CP-ocp-053 G-15 (selector level): a call whose response was not accepted is an ordinary error row with its
+  // received input, not-run metadata and no run time, so the state handed to the existing error card carries the
+  // message and input. The card itself is not mounted here.
+  test("selects a not-run call's message and received input as an ordinary failed tool state", () => {
+    const message = "Tool not run: the response that requested it was not accepted (reason: content-filter)."
+    const input = { command: "rm -rf build" }
+    const tool = {
+      type: "tool",
+      id: "tool_not_run",
+      name: "shell",
+      executed: false,
+      state: {
+        status: "error",
+        input,
+        error: { type: "tool.not-run", message },
+        metadata: { not_run: { reason: "content-filter" }, received_input: input },
+      },
+      time,
+    } satisfies SessionMessageAssistantTool
+
+    expect(currentToolError(tool)).toBe(message)
+    expect(currentToolInput(tool)).toEqual(input)
+    expect(currentToolOutput(tool)).toBeUndefined()
+    expect(currentToolFailed(tool)).toBe(true)
+    expect(currentContentDefaultOpen(tool, true, true)).toBe(false)
   })
 })

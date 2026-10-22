@@ -39,6 +39,7 @@ import { Session } from "@opencode/core/session"
 import { Snapshot } from "@opencode/core/snapshot"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionHistory } from "@opencode/core/session/history"
 import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionNotice } from "@opencode/core/session/notice"
@@ -84,7 +85,7 @@ import { Location } from "@opencode/core/location"
 import { Provider } from "@opencode/core/provider"
 import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Queue, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
-import { asc, desc, eq, sql } from "drizzle-orm"
+import { and, asc, desc, eq, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { promptLocationNode } from "./fixture/prompt-location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -217,6 +218,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     currentModel: model,
     compaction,
     replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
+    // A second resolvable model with its own route, for fallbacks that `replacement` (OpenAI Chat) cannot stand for.
+    fallbackModel: undefined as typeof model | undefined,
     modelResolveHook: resolvesModel,
     systemBaseline: "Initial context",
     systemRemoved: false,
@@ -330,14 +333,22 @@ const layer = Layer.unwrap(
       resolve: (session) =>
         state.modelResolveHook.pipe(
           Effect.map(() => {
-            const selected = session.model?.id === "replacement" ? replacementModel : state.currentModel
+            const fallback =
+              state.fallbackModel !== undefined &&
+              String(session.model?.providerID) === String(state.fallbackModel.provider) &&
+              String(session.model?.id) === String(state.fallbackModel.id)
+                ? state.fallbackModel
+                : undefined
+            const selected = session.model?.id === "replacement" ? replacementModel : (fallback ?? state.currentModel)
             return SessionRunnerModel.resolved(selected, {
               capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
               cost: [],
               limit: modelLimits.get(String(selected.id)) ?? defaultModelLimit,
               variant: session.model?.variant,
               compaction:
-                selected === replacementModel ? (state.replacementCompaction ?? state.compaction) : state.compaction,
+                selected === replacementModel || selected === fallback
+                  ? (state.replacementCompaction ?? state.compaction)
+                  : state.compaction,
             })
           }),
         ),
@@ -7251,6 +7262,43 @@ describe("stored notices (CP-ocp-060)", () => {
     expect(userTexts(s.requests[0])).toEqual(["Forced notice"])
   })
 
+  // T-15: restart recovery publishes its continuation row directly, then resumes the claimed turn. A notice waiting
+  // then must neither stall nor add a request; an unmarked subagent result keeps today's delivery.
+  for (const marked of [true, false])
+    scenario(
+      `T-15${marked ? "" : " negative"}: restart recovery resumes a claimed turn with ${marked ? "a notice" : "an unmarked subagent result"} waiting`,
+      function* (s) {
+        yield* s.admit("Unfinished work")
+        yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")
+        yield* s.session.synthetic({
+          sessionID,
+          text: marked ? "Waiting notice" : "Subagent result",
+          metadata: marked ? notice("restart-wait") : { source: "subagent" },
+          resume: false,
+        })
+        // As `SessionRestart.prepareResume` publishes it (`execution/restart.ts:92–97`).
+        yield* s.bus.publish(SessionEvent.Synthetic, {
+          sessionID,
+          text: "The server restarted. Continue.",
+          description: "Continuing after restart",
+          metadata: { notice: "restart" },
+        })
+        yield* s.llm.push(TestLLM.text("Resumed", "resumed"))
+        yield* s.resume
+
+        expect(s.requests).toHaveLength(1)
+        expect(userTexts(s.requests[0])).toEqual([
+          "Unfinished work",
+          "The server restarted. Continue.",
+          marked ? "Waiting notice" : "Subagent result",
+        ])
+        expect(yield* s.inbox).toEqual([])
+        expect(requireAssistant((yield* s.context).filter((message) => message.type === "assistant"))).toMatchObject(
+          Expected.assistant({ finish: "stop" }, [Expected.text("Resumed")]),
+        )
+      },
+    )
+
   scenario("event writes return the existing copy of a key and refuse malformed markers", function* (s) {
     const first = yield* s.session.synthetic({ sessionID, text: "Key one", metadata: notice("one") })
     const again = yield* s.session.synthetic({
@@ -7279,6 +7327,38 @@ describe("stored notices (CP-ocp-060)", () => {
     const later = yield* s.session.synthetic({ sessionID, text: "Key one later", metadata: notice("one") })
     expect(later.id).toBe(first.id)
     expect(yield* s.inbox).toEqual([])
+  })
+
+  // CP-ocp-060 T-2 (review A15): concurrent writers of one key get one receipt; distinct keys or producers do not.
+  scenario("concurrent writers of one key share one notice; other keys and producers stay distinct", function* (s) {
+    const write = (text: string, key: string, producer = "test") =>
+      s.session.synthetic({
+        sessionID,
+        text,
+        metadata: { stored_notice: { producer, key, kind: "event" } },
+      })
+    const receipts = yield* Effect.all(
+      [
+        write("Same A", "same"),
+        write("Same B", "same"),
+        write("Other key", "other"),
+        write("Same key", "same", "peer"),
+      ],
+      { concurrency: "unbounded" },
+    )
+    expect(receipts[0]!.id).toBe(receipts[1]!.id)
+    expect(new Set(receipts.map((receipt) => receipt.id)).size).toBe(3)
+    expect(yield* s.inbox).toHaveLength(3)
+
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.runPrompt("Deliver")
+    const stored = (yield* syntheticRows(s)).filter((message) => SessionNotice.is(message))
+    expect(stored.map((message) => SessionNotice.marker(message.metadata)?.key).toSorted()).toEqual([
+      "other",
+      "same",
+      "same",
+    ])
+    expect(stored.filter((message) => SessionNotice.marker(message.metadata)?.producer === "test")).toHaveLength(2)
   })
 
   scenario("a revert commit waits for the inbox lock and frees the key it removes", function* (s) {
@@ -7414,6 +7494,122 @@ describe("stored notices (CP-ocp-060)", () => {
     expect(userTexts(s.requests[0])).toEqual(["Attached copy", "Prompt first"])
     expect(yield* s.inbox).toEqual([])
     expect((yield* syntheticRows(s)).filter((message) => SessionNotice.is(message))).toHaveLength(1)
+  })
+
+  // T-2 revert race. The revert commit and a prompt's delivery are serialized by the inbox lock (C-12, the lock-wait
+  // case above), so only two orders exist; neither may leave the prompt stored without its notice.
+  const revertRace = (s: Scenario) =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "prompt", (event) =>
+        Effect.sync(() => {
+          if (event.prompt.text === "Queued prompt")
+            event.notices.push({ text: "Attached copy", stored_notice: { producer: "sams", key: "same" } })
+        }),
+      )
+      // U waits with its attached copy of K from before the revert target B ...
+      yield* s.session.prompt({ sessionID, text: "Queued prompt", delivery: "queue", resume: false })
+      yield* s.session.synthetic({ sessionID, text: "Boundary", metadata: notice("b") })
+      yield* s.session.synthetic({
+        sessionID,
+        text: "Event copy",
+        metadata: { stored_notice: { producer: "sams", key: "same" } },
+      })
+      // ... and K is stored after B.
+      yield* SessionInbox.promoteNotices(s.db, s.bus, sessionID)
+      const stored = yield* s.messages
+      const boundary = stored.find((message) => message.type === "synthetic" && message.text === "Boundary")!
+      expect(stored.toReversed().map((message) => message.type === "synthetic" && message.text)).toEqual([
+        "Boundary",
+        "Event copy",
+      ])
+      const revert = s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: boundary.id })
+      const texts = s.messages.pipe(
+        Effect.map((messages) =>
+          messages
+            .toReversed()
+            .flatMap((message) =>
+              message.type === "synthetic" || message.type === "user" ? [`${message.type}:${message.text}`] : [],
+            ),
+        ),
+      )
+      return { revert, texts }
+    })
+
+  scenario("T-2 revert race: delivery first, then the revert removes the prompt together with K", function* (s) {
+    const race = yield* revertRace(s)
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.resume
+    // U was delivered without its copy, because K was already stored.
+    expect(yield* race.texts).toEqual(["synthetic:Boundary", "synthetic:Event copy", "user:Queued prompt"])
+    yield* race.revert
+
+    expect(yield* race.texts).toEqual([])
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("T-2 revert race: revert first, then the prompt is delivered with its own copy of K", function* (s) {
+    const race = yield* revertRace(s)
+    yield* race.revert
+    expect(yield* race.texts).toEqual([])
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.resume
+
+    expect(yield* race.texts).toEqual(["synthetic:Attached copy", "user:Queued prompt"])
+    expect(userTexts(s.requests[0])).toEqual(["Attached copy", "Queued prompt"])
+  })
+
+  // T-11 failure window: a prompt's attached notices and its delivery are one durable unit.
+  scenario(
+    "T-11: a projector failure inside the delivery unit stores neither the notice nor the prompt",
+    function* (s) {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "prompt", (event) =>
+        Effect.sync(() => {
+          if (event.prompt.text === "Boom prompt")
+            event.notices.push({ text: "Attached notice", stored_notice: { producer: "sams", key: "boom" } })
+        }),
+      )
+      const admitted = yield* s.admit("Boom prompt")
+      // The user row is the unit's last write, so a non-atomic delivery would leave the notice stored.
+      yield* s.db.run(
+        sql`create trigger r53_fail before insert on session_message when new.type = 'user' and json_extract(new.data, '$.text') = 'Boom prompt' begin select raise(abort, 'r53 forced projector failure'); end`,
+      )
+      expect(Exit.isFailure(yield* SessionInbox.promote(s.db, s.bus, sessionID, "input").pipe(Effect.exit))).toBe(true)
+      expect((yield* s.inbox).map((item) => item.id)).toEqual([admitted.id])
+      expect(yield* s.messages).toEqual([])
+
+      yield* s.db.run(sql`drop trigger r53_fail`)
+      expect(yield* SessionInbox.promote(s.db, s.bus, sessionID, "input")).toBe(1)
+      expect(yield* s.inbox).toEqual([])
+      expect(
+        (yield* s.messages)
+          .toReversed()
+          .map((message) => (message.type === "synthetic" || message.type === "user" ? message.text : message.type)),
+      ).toEqual(["Attached notice", "Boom prompt"])
+    },
+  )
+
+  scenario("T-11: the same prompt ID retried while waiting and after delivery stores one notice", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "prompt", (event) =>
+      Effect.sync(() => {
+        event.notices.push({ text: "Attached notice", stored_notice: { producer: "sams", key: "retry" } })
+      }),
+    )
+    const id = SessionMessage.ID.create()
+    const first = yield* s.session.prompt({ id, sessionID, text: "Retried prompt", resume: false })
+    const again = yield* s.session.prompt({ id, sessionID, text: "Retried prompt", resume: false })
+    expect(again.id).toBe(first.id)
+    expect(yield* s.inbox).toHaveLength(1)
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.resume
+    const after = yield* s.session.prompt({ id, sessionID, text: "Retried prompt", resume: false })
+
+    expect(after.id).toBe(first.id)
+    expect(yield* s.inbox).toEqual([])
+    expect((yield* syntheticRows(s)).filter((message) => SessionNotice.is(message))).toHaveLength(1)
+    expect((yield* s.messages).filter((message) => message.type === "user")).toHaveLength(1)
   })
 
   scenario("an event copy delivered first keeps the key; the attached copy is left out", function* (s) {
@@ -7731,6 +7927,241 @@ describe("accepted-response tool gate (CP-ocp-053)", () => {
       ]),
     )
   })
+
+  const stale = (s: Scenario, called: boolean) =>
+    Effect.gen(function* () {
+      yield* s.admit("Recover after a crash")
+      yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")
+      const assistantMessageID = SessionMessage.ID.create()
+      yield* s.bus.publish(SessionEvent.Step.Started, {
+        sessionID,
+        assistantMessageID,
+        agent: Agent.ID.make("build"),
+        model: { id: ID.make("fake-model"), providerID: Provider.ID.make("fake") },
+        started: 0,
+      })
+      yield* s.bus.publish(SessionEvent.Tool.Input.Started, {
+        sessionID,
+        assistantMessageID,
+        id: "call-stale",
+        name: "echo",
+      })
+      if (called) {
+        yield* s.bus.publish(SessionEvent.Tool.Input.Ended, {
+          sessionID,
+          assistantMessageID,
+          id: "call-stale",
+          text: '{"text":"ran"}',
+        })
+        yield* s.bus.publish(SessionEvent.Tool.Called, {
+          sessionID,
+          assistantMessageID,
+          id: "call-stale",
+          input: { text: "ran" },
+          executed: false,
+        })
+      }
+      yield* s.llm.push([])
+      yield* s.resume
+      const assistant = requireAssistant(yield* s.context)
+      const tool = assistant.content[0]
+      if (tool?.type !== "tool") throw new Error("Expected a tool")
+      const state = tool.state
+      if (state.status !== "error") throw new Error("Expected a failed tool")
+      return { executed: tool.executed, state }
+    })
+
+  scenario("G-13 negative: restart keeps today's record for a call that was running", function* (s) {
+    const tool = yield* stale(s, true)
+
+    expect(s.executions).toEqual([])
+    expect(tool.state).toMatchObject({
+      input: { text: "ran" },
+      error: { type: "aborted", message: "Tool execution interrupted: echo" },
+    })
+    expect(tool.state.metadata).toBeUndefined()
+  })
+
+  scenario("G-19 negative: restart after an input start alone makes no not-run claim", function* (s) {
+    // A hosted `server_tool_use` start is stored exactly like this; the row cannot say which kind it was (F22).
+    const tool = yield* stale(s, false)
+
+    expect(tool.executed).toBe(false)
+    expect(tool.state.error).toEqual({ type: "aborted", message: "Tool execution interrupted: echo" })
+    expect(tool.state.metadata).toBeUndefined()
+  })
+
+  for (const accepted of [true, false])
+    scenario(
+      `G-3${accepted ? " negative" : ""}: ${accepted ? "an accepted" : "a refused"} response ${accepted ? "fires" : "fires no"} tool hooks`,
+      function* (s) {
+        const hooks = yield* PluginHooks.Service
+        const log: string[] = []
+        yield* hooks.register("tool", "execute.before", () =>
+          Effect.sync(() => log.push(`before(${s.executions.length})`)),
+        )
+        yield* hooks.register("tool", "execute.after", () =>
+          Effect.sync(() => log.push(`after(${s.executions.length})`)),
+        )
+        yield* s.llm.push(
+          TestLLM.complete(
+            { reason: { normalized: accepted ? "tool-calls" : "content-filter" } },
+            echo("call-hooked", "hooked"),
+          ),
+          TestLLM.stop(),
+        )
+        const run = s.runPrompt("Hooked call")
+        if (accepted) yield* run
+        else yield* run.pipe(Effect.flip)
+
+        // The dispatcher (hooks, permission, question, subagent launch) is reached only through an admitted call.
+        expect(log).toEqual(accepted ? ["before(0)", "after(1)"] : [])
+        expect(s.executions).toEqual(accepted ? ["hooked"] : [])
+      },
+    )
+
+  for (const accepted of [true, false])
+    scenario(
+      `G-5${accepted ? "" : " negative"}: a hosted call in ${accepted ? "an accepted" : "a refused"} response keeps today's record`,
+      function* (s) {
+        yield* s.llm.push(
+          TestLLM.complete(
+            { reason: { normalized: accepted ? "tool-calls" : "content-filter" } },
+            hostedCall("call-hosted", "query"),
+            LLMEvent.toolResult({
+              id: "call-hosted",
+              name: "web_search",
+              result: { type: "text", value: "found" },
+              providerExecuted: true,
+            }),
+            echo("call-local", "local"),
+            // A hosted call still streaming its input when the response ends is upstream's to settle, never "not run".
+            ...(accepted
+              ? []
+              : [
+                  LLMEvent.toolInputStart({ id: "call-hosted-partial", name: "web_search", providerExecuted: true }),
+                  LLMEvent.toolInputDelta({ id: "call-hosted-partial", name: "web_search", text: '{"query":"par' }),
+                ]),
+          ),
+          TestLLM.stop(),
+        )
+        const run = s.runPrompt("Hosted and local")
+        if (accepted) yield* run
+        else yield* run.pipe(Effect.flip)
+
+        const assistant = (yield* s.context).find((message) => message.type === "assistant")
+        const states =
+          assistant?.type === "assistant"
+            ? assistant.content.flatMap((part) =>
+                part.type === "tool"
+                  ? [[part.id, part.state.status, part.state.status === "error" ? part.state.error.type : undefined]]
+                  : [],
+              )
+            : []
+        expect(states.slice(0, 2)).toEqual([
+          ["call-hosted", "completed", undefined],
+          accepted ? ["call-local", "completed", undefined] : ["call-local", "error", "tool.not-run"],
+        ])
+        if (!accepted) {
+          expect(states).toHaveLength(3)
+          // Settled by upstream's refusal path as an ordinary error, not left streaming and not "not run".
+          expect(states[2]).toEqual(["call-hosted-partial", "error", "provider.content-filter"])
+        }
+        // The hosted call's record is today's in both cases: executed by the provider, with its input and result.
+        const hosted =
+          assistant?.type === "assistant"
+            ? assistant.content.find((part) => part.type === "tool" && part.id === "call-hosted")
+            : undefined
+        expect(hosted).toMatchObject({ executed: true, state: { status: "completed", input: { query: "query" } } })
+        expect(JSON.stringify(hosted)).toContain("found")
+        expect(s.executions).toEqual(accepted ? ["local"] : [])
+        if (!assistant) throw new Error("Expected assistant")
+        // The hosted call is called at receipt, mid-stream; the local call only after the stream ends.
+        const types = (yield* s.db
+          .select({ type: EventTable.type, data: EventTable.data })
+          .from(EventTable)
+          .where(eq(EventTable.aggregate_id, sessionID))
+          .orderBy(asc(EventTable.seq))
+          .all()
+          .pipe(Effect.orDie))
+          .filter((event) => event.data.assistantMessageID === assistant.id)
+          .map((event) =>
+            event.type === "session.tool.called.1" ? `called:${(event.data as { id: string }).id}` : event.type,
+          )
+        expect(types.indexOf("called:call-hosted")).toBeLessThan(types.indexOf("session.step.streamed.1"))
+        if (accepted)
+          expect(types.indexOf("called:call-local")).toBeGreaterThan(types.indexOf("session.step.streamed.1"))
+        else expect(types).not.toContain("called:call-local")
+      },
+    )
+
+  scenario(
+    "G-5 negative: a hosted call still streaming when a response ends without a finish keeps upstream's record",
+    function* (s) {
+      yield* s.llm.push([
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.toolInputStart({ id: "call-hosted-partial", name: "web_search", providerExecuted: true }),
+        LLMEvent.toolInputDelta({ id: "call-hosted-partial", name: "web_search", text: '{"query":"par' }),
+      ])
+      // Upstream ends the turn with its missing-result failure; under the gate it is not retried as a rejected call.
+      expect((yield* s.runPrompt("Hosted without a finish").pipe(Effect.flip)).message).toBe(
+        "Provider did not return a tool result",
+      )
+
+      expect(s.requests).toHaveLength(1)
+      expect(requireAssistant(yield* s.context).content).toMatchObject([
+        Expected.failedTool({ id: "call-hosted-partial" }, { error: { type: "tool.result-missing" } }),
+      ])
+    },
+  )
+
+  scenario(
+    "G-8: a transport failure after a call settles it, continues on a new assistant, and never runs it",
+    function* (s) {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "retry", (event) =>
+        Effect.sync(() => {
+          event.decision = { retry: true, delay: 0 }
+        }),
+      )
+      const failure = new AIError({
+        reason: new TransportError({ message: "timeout", operation: "read", transport: "http", code: "Timeout" }),
+      })
+      yield* s.llm.push(
+        TestLLM.tool("call-first", "echo", { text: "first" }),
+        TestLLM.failAfter(failure, LLMEvent.stepStart({ index: 0 }), echo("call-held", "never")),
+        TestLLM.text("Continued", "text-continued"),
+      )
+      yield* s.runPrompt("Fail after a call")
+
+      // Control: the completed earlier step's call ran and keeps its result.
+      expect(s.executions).toEqual(["first"])
+      const assistants = (yield* s.context).filter((message) => message.type === "assistant")
+      expect(assistants).toHaveLength(3)
+      expect(new Set(assistants.map((message) => message.id)).size).toBe(3)
+      expect(assistants[0]).toMatchObject(Expected.assistant({}, [Expected.completedTool({ id: "call-first" }, {})]))
+      expect(assistants[1]).toMatchObject(
+        Expected.assistant({}, [
+          Expected.failedTool(
+            { id: "call-held", executed: false },
+            { input: { text: "never" }, error: { type: "tool.not-run", message: notRunMessage("error") } },
+          ),
+        ]),
+      )
+      expect(assistants[2]).toMatchObject(Expected.assistant({ finish: "stop" }, [Expected.text("Continued")]))
+      // Upstream's incomplete-stream continuation sits between the failed attempt and the new assistant.
+      const context = yield* s.context
+      const continuation = context.findIndex(
+        (message) =>
+          message.type === "synthetic" &&
+          message.text ===
+            "The previous response was interrupted. Continue from where you left off without repeating completed content.",
+      )
+      const position = (id: string) => context.findIndex((message) => message.id === id)
+      expect(continuation).toBeGreaterThan(position(assistants[1]!.id))
+      expect(continuation).toBeLessThan(position(assistants[2]!.id))
+    },
+  )
 })
 describe("content-filter recovery (CP-ocp-053)", () => {
   const PAIR = { models: { "fake/fake-model": "fake/replacement" } }
@@ -7948,4 +8379,469 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     expect(models).toEqual(["replacement"])
     expect(requestedModels(s)).toEqual(["fake-model", "replacement", "replacement"])
   })
+
+  // R-21: history is read for the serving model, so a primary's native window never replays to its fallback.
+  scenario("R-21: a fallback reads the original transcript, not the primary's native window", function* (s) {
+    s.currentModel = LanguageModel.make({ id: "native-primary", provider: "openai", route: OpenAIResponses.route })
+    modelLimits.set("native-primary", { context: 11_000, output: 1_000 })
+    s.compaction = { type: "native" }
+    s.replacementCompaction = { type: "summary" }
+    yield* configure({ models: { "openai/native-primary": "fake/replacement" }, repeat: 1 })
+    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "before-native", 10_000))
+    yield* s.runPrompt("First real request")
+    yield* s.llm.push(
+      CompactionCheckpointResponse.make({
+        responseID: "resp_primary_window",
+        checkpoint: { type: "compaction", provider: s.currentModel.provider, encrypted: "primary-window" },
+      }),
+      TestLLM.text("After native", "after-native"),
+    )
+    yield* s.runPrompt("Second real request")
+    expect((yield* s.messages).filter(SessionHistory.isNativeCompaction)).toHaveLength(1)
+    s.requests.length = 0
+
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback answer", "text-fallback"))
+    yield* s.runPrompt("Third real request")
+
+    expect(requestedModels(s)).toEqual(["native-primary", "replacement"])
+    // Control: the primary still replays its own window in place of the assistant output it stands for.
+    expect(requestTexts(s.requests[0])).toContain('"encrypted":"primary-window"')
+    expect(requestTexts(s.requests[0])).not.toContain("Earlier answer")
+    // The fallback cannot replay that window, so it reads the transcript the window stood for.
+    expect(requestTexts(s.requests[1])).not.toContain("primary-window")
+    expect(userTexts(s.requests[1]!)).toEqual(
+      expect.arrayContaining(["First real request", "Second real request", "Third real request"]),
+    )
+    expect(requestTexts(s.requests[1])).toContain("Earlier answer")
+    expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+  })
+
+  const nativeModel = (id: string) => LanguageModel.make({ id, provider: "openai", route: OpenAIResponses.route })
+  const compactionRows = (s: Scenario) =>
+    s.messages.pipe(Effect.map((messages) => messages.filter((message) => message.type === "compaction")))
+
+  // Review A2: a native window is bound to its model ID as well as its provider.
+  scenario(
+    "R-21: a same-provider fallback with another model ID reads the transcript, not the primary's window",
+    function* (s) {
+      s.currentModel = nativeModel("native-primary")
+      s.fallbackModel = nativeModel("native-fallback")
+      modelLimits.set("native-primary", { context: 11_000, output: 1_000 })
+      s.compaction = { type: "native" }
+      s.replacementCompaction = { type: "native" }
+      yield* configure({ models: { "openai/native-primary": "openai/native-fallback" }, repeat: 1 })
+      yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "before-native", 10_000))
+      yield* s.runPrompt("First real request")
+      yield* s.llm.push(
+        CompactionCheckpointResponse.make({
+          responseID: "resp_primary_window",
+          checkpoint: { type: "compaction", provider: s.currentModel.provider, encrypted: "primary-window" },
+        }),
+        TestLLM.text("After native", "after-native"),
+      )
+      yield* s.runPrompt("Second real request")
+      expect((yield* s.messages).filter(SessionHistory.isNativeCompaction)).toHaveLength(1)
+      s.requests.length = 0
+
+      yield* s.llm.push(refusal(), TestLLM.text("Fallback answer", "text-fallback"))
+      yield* s.runPrompt("Third real request")
+
+      expect(requestedModels(s)).toEqual(["native-primary", "native-fallback"])
+      expect(requestTexts(s.requests[0])).toContain('"encrypted":"primary-window"')
+      expect(requestTexts(s.requests[0])).not.toContain("Earlier answer")
+      // Same provider, both native-capable: only the model ID keeps the window from replaying.
+      expect(requestTexts(s.requests[1])).not.toContain("primary-window")
+      expect(requestTexts(s.requests[1])).toContain("Earlier answer")
+      expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+    },
+  )
+
+  // Review A2: a native-capable fallback compacts natively under its own name, replays that window itself,
+  // and a primary returned by the next real prompt reads the transcript the window stood for.
+  scenario(
+    "R-21/R-12: a native fallback writes its own window, replays it, and a returned primary expands it",
+    function* (s) {
+      s.fallbackModel = nativeModel("native-fallback")
+      s.replacementCompaction = { type: "native" }
+      // Upstream ignores a compaction agent's model in native mode; the serving model writes the window.
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make("compaction"), (agent) => {
+          agent.model = Model.Ref.make({ providerID: Provider.ID.make("fake"), id: Model.ID.make("fake-model") })
+        }),
+      )
+      yield* configure({ models: { "fake/fake-model": "openai/native-fallback" }, repeat: 1 })
+      yield* s.llm.push(refusal(), TestLLM.text("Fallback one", "fallback-one"))
+      yield* s.runPrompt("First real request")
+
+      // Manual compaction while the first episode's fallback still serves (a control item does not return a root).
+      yield* s.session.compact({ sessionID })
+      yield* s.llm.push(
+        CompactionCheckpointResponse.make({
+          responseID: "resp_fallback_window",
+          checkpoint: { type: "compaction", provider: s.fallbackModel!.provider, encrypted: "fallback-window" },
+        }),
+      )
+      yield* s.resume
+      const rows = yield* compactionRows(s)
+      expect(rows).toMatchObject([
+        { status: "completed", reason: "manual", model: { providerID: "openai", id: "native-fallback" } },
+      ])
+      expect(rows.filter(SessionHistory.isNativeCompaction)).toHaveLength(1)
+
+      // A continuation that is not a real prompt keeps the fallback, which replays its own window.
+      s.requests.length = 0
+      yield* s.llm.push(TestLLM.text("Fallback two", "fallback-two"))
+      yield* s.session.synthetic({ sessionID, text: "Continue the task.", resume: false })
+      yield* s.resume
+      yield* s.llm.push(TestLLM.text("Primary three", "primary-three"))
+      yield* s.runPrompt("Second real request")
+
+      expect(requestedModels(s)).toEqual(["native-fallback", "fake-model"])
+      expect(requestTexts(s.requests[0])).toContain('"encrypted":"fallback-window"')
+      expect(requestTexts(s.requests[0])).not.toContain("Fallback one")
+      // The returned primary cannot replay the fallback's window; it reads the original conversation instead.
+      expect(requestTexts(s.requests[1])).not.toContain("fallback-window")
+      expect(userTexts(s.requests[1]!)).toEqual(
+        expect.arrayContaining(["First real request", "Continue the task.", "Second real request"]),
+      )
+      expect(requestTexts(s.requests[1])).toContain("Fallback one")
+      expect(requestTexts(s.requests[1])).toContain("Fallback two")
+      expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+    },
+  )
+
+  // R-12: compaction while the fallback serves follows the fallback's window and is written by it (DD-1 B),
+  // unless a compaction agent names its own model.
+  const bigPrimary = testModel("big-primary", { context: 1_000_000, output: 32_000 })
+  const BIG_PAIR = { models: { "fake/big-primary": "fake/replacement" }, repeat: 1 }
+  const SUMMARY = "## Objective\n- Retained summary"
+  const compactions = (s: Scenario) =>
+    s.messages.pipe(Effect.map((messages) => messages.filter((message) => message.type === "compaction")))
+
+  scenario(
+    "R-12: automatic compaction triggers on the serving fallback's window and the fallback writes it",
+    function* (s) {
+      s.currentModel = bigPrimary
+      yield* configure(BIG_PAIR)
+      yield* s.llm.push(TestLLM.textWithUsage("History", "history", 199_000))
+      yield* s.runPrompt("Earlier question")
+      s.requests.length = 0
+
+      yield* s.llm.push(refusal(), TestLLM.text(SUMMARY, "summary"), TestLLM.text("After compaction", "after"))
+      yield* s.runPrompt("Next")
+
+      // The primary's 1M window does not trigger; once the fallback serves, its 200K window does.
+      expect(requestedModels(s)).toEqual(["big-primary", "replacement", "replacement"])
+      expect(userTexts(s.requests[1]!).at(-1)).toBe(SessionCompaction.buildPrompt(false))
+      expect(yield* compactions(s)).toMatchObject([{ status: "completed", reason: "auto" }])
+      // A completed compaction is not a return: the first fallback still serves the rest of the turn.
+      expect(requestTexts(s.requests[2])).toContain("Retained summary")
+
+      // Review A4: the next real prompt returns this first-episode root, and the primary reads the fallback's summary.
+      yield* s.llm.push(TestLLM.text("Primary again", "primary-again"))
+      yield* s.runPrompt("Back to work")
+      expect(requestedModels(s)).toEqual(["big-primary", "replacement", "replacement", "big-primary"])
+      expect(yield* compactions(s)).toMatchObject([
+        { status: "completed", reason: "auto", model: { providerID: "fake", id: "replacement" } },
+      ])
+      expect(requestTexts(s.requests[3])).toContain("Retained summary")
+      expect(requestTexts(s.requests[3])).toContain("After compaction")
+      expect(userTexts(s.requests[3]!).at(-1)).toBe("Back to work")
+      expect(requestTexts(s.requests[3])).not.toContain("Refused text")
+    },
+  )
+
+  scenario("R-12 negative: the same history on the primary does not compact", function* (s) {
+    s.currentModel = bigPrimary
+    yield* configure(BIG_PAIR)
+    yield* s.llm.push(TestLLM.textWithUsage("History", "history", 199_000))
+    yield* s.runPrompt("Earlier question")
+    s.requests.length = 0
+
+    yield* s.llm.push(TestLLM.text("Answered", "answered"))
+    yield* s.runPrompt("Next")
+
+    expect(requestedModels(s)).toEqual(["big-primary"])
+    expect(yield* compactions(s)).toEqual([])
+  })
+
+  scenario("R-12: a configured compaction agent model writes the summary while the fallback serves", function* (s) {
+    s.currentModel = bigPrimary
+    yield* configure(BIG_PAIR)
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("compaction"), (agent) => {
+        agent.model = Model.Ref.make({ providerID: Provider.ID.make("fake"), id: Model.ID.make("big-primary") })
+      }),
+    )
+    yield* s.llm.push(TestLLM.textWithUsage("History", "history", 199_000))
+    yield* s.runPrompt("Earlier question")
+    s.requests.length = 0
+
+    yield* s.llm.push(refusal(), TestLLM.text(SUMMARY, "summary"), TestLLM.text("After compaction", "after"))
+    yield* s.runPrompt("Next")
+
+    // The trigger is still the fallback's window; the author is the configured agent's model (upstream precedence).
+    expect(requestedModels(s)).toEqual(["big-primary", "big-primary", "replacement"])
+    expect(userTexts(s.requests[1]!).at(-1)).toBe(SessionCompaction.buildPrompt(false))
+    expect(yield* compactions(s)).toMatchObject([{ status: "completed", reason: "auto" }])
+  })
+
+  scenario("R-12: a sticky fallback writes a manual compaction and keeps serving after it", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback one", "fallback-one"))
+    yield* s.runPrompt("First")
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback two", "fallback-two"))
+    yield* s.runPrompt("Second")
+    yield* s.session.compact({ sessionID })
+    yield* s.llm.push(TestLLM.text(SUMMARY, "summary"))
+    yield* s.resume
+    yield* s.llm.push(TestLLM.text("Still fallback", "still-fallback"))
+    yield* s.runPrompt("Third")
+
+    expect(requestedModels(s)).toEqual([
+      "fake-model",
+      "replacement",
+      "fake-model",
+      "replacement",
+      "replacement",
+      "replacement",
+    ])
+    expect(yield* compactions(s)).toMatchObject([{ status: "completed", reason: "manual" }])
+  })
+
+  scenario("R-12 negative: a returned root compacts and continues on its selected model", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback one", "fallback-one"))
+    yield* s.runPrompt("First")
+    yield* s.llm.push(TestLLM.text("Primary two", "primary-two"))
+    yield* s.runPrompt("Second")
+    yield* s.session.compact({ sessionID })
+    yield* s.llm.push(TestLLM.text(SUMMARY, "summary"))
+    yield* s.resume
+    yield* s.llm.push(TestLLM.text("Primary three", "primary-three"))
+    yield* s.runPrompt("Third")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "fake-model", "fake-model", "fake-model"])
+    expect(yield* compactions(s)).toMatchObject([{ status: "completed", reason: "manual" }])
+  })
+
+  const parentID = Session.ID.make("ses_runner_parent")
+  const makeChild = (s: Scenario) =>
+    s.db
+      .update(SessionTable)
+      .set({ parent_id: parentID })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+
+  scenario("R-12: a child keeps its fallback across a prompt and a completed compaction", function* (s) {
+    yield* makeChild(s)
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback one", "fallback-one"))
+    yield* s.runPrompt("First")
+    yield* s.llm.push(TestLLM.text("Fallback two", "fallback-two"))
+    yield* s.runPrompt("Second")
+    yield* s.session.compact({ sessionID })
+    yield* s.llm.push(TestLLM.text(SUMMARY, "summary"))
+    yield* s.resume
+    yield* s.llm.push(TestLLM.text("Fallback three", "fallback-three"))
+    yield* s.runPrompt("Third")
+
+    // The same sequence on a root returns at the second prompt (R-12 negative above).
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "replacement", "replacement", "replacement"])
+    // Review A6: the compaction completed, the fallback wrote it, and its summary reached the next request.
+    expect(yield* compactions(s)).toMatchObject([
+      { status: "completed", reason: "manual", model: { providerID: "fake", id: "replacement" } },
+    ])
+    expect(userTexts(s.requests[3]!).at(-1)).toBe(SessionCompaction.buildPrompt(false))
+    expect(requestTexts(s.requests[4])).toContain("Retained summary")
+  })
+
+  // Review A5: a provider overflow while the fallback serves goes through the attempt's overflow recovery on the
+  // fallback: the fallback writes the summary and answers, and the selection never changes.
+  scenario("R-12: a context overflow on the serving fallback is compacted and retried there", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(TestLLM.text("Earlier answer", "text-earlier"))
+    yield* s.runPrompt("Earlier question ".repeat(700))
+    s.requests.length = 0
+
+    yield* s.llm.push(
+      refusal(),
+      [
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.providerError({ message: "prompt too long", classification: "context-overflow" }),
+      ],
+      TestLLM.text(SUMMARY, "summary"),
+      TestLLM.text("Recovered on fallback", "recovered"),
+    )
+    yield* s.runPrompt("Next")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "replacement", "replacement"])
+    expect(userTexts(s.requests[2]!).at(-1)).toBe(SessionCompaction.buildPrompt(false))
+    // Overflow compactions are stored with reason "auto" (compaction.ts publishes no separate overflow reason).
+    expect(yield* compactions(s)).toMatchObject([
+      { status: "completed", reason: "auto", model: { providerID: "fake", id: "replacement" } },
+    ])
+    expect(requestTexts(s.requests[3])).toContain("Retained summary")
+    expect(requestTexts(s.requests[3])).not.toContain("Refused text")
+    expect((yield* s.context).some((message) => message.type === "model-switched")).toBe(false)
+  })
+
+  // R-8 (runner part): a child's plan, phase and count come from its own history, not its parent's.
+  scenario("R-8: a child of a sticky parent requests its own model with its own count", function* (s) {
+    yield* insertSession(parentID)
+    const record = (basis: null) => ({
+      sessionID: parentID,
+      text: NOTICE,
+      metadata: {
+        content_filter: { action: "switch", selected: { providerID: "fake", id: "fake-model" }, basis },
+        stored_notice: { producer: "opencode", key: `content-filter:${SessionMessage.ID.create()}`, kind: "event" },
+      },
+    })
+    yield* s.bus.publish(SessionEvent.Synthetic, record(null))
+    yield* s.bus.publish(SessionEvent.Synthetic, record(null))
+    // The setup is meaningful: the parent's own history is sticky on its fallback.
+    expect(
+      SessionContentFilter.episode({
+        rows: yield* SessionContentFilter.rows(s.db, parentID),
+        child: false,
+        selected: Model.Ref.make({ providerID: Provider.ID.make("fake"), id: ID.make("fake-model") }),
+        apiID: "fake-model",
+      }),
+    ).toMatchObject({ phase: "sticky", serving: true })
+    yield* makeChild(s)
+    yield* configure(PAIR)
+    yield* s.llm.push(refusal(), TestLLM.text("Child answer", "child-answer"))
+    yield* s.runPrompt("Child work")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "fake-model"])
+    expect(yield* assistantErrors(s)).toEqual([blocked("Retrying automatically (1 of 3)."), undefined])
+  })
+
+  scenario("R-11: the phase is rebuilt from stored history, not remembered", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback one", "fallback-one"))
+    yield* s.runPrompt("First")
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback two", "fallback-two"))
+    yield* s.runPrompt("Second")
+    // Replaying the durable events rebuilds the same sticky phase.
+    yield* replaySessionProjection(sessionID)
+    yield* s.llm.push(TestLLM.text("Still fallback", "still-fallback"))
+    yield* s.runPrompt("Third")
+    // A direct change to stored history is read on the next load: without its records the session is on its selection.
+    yield* s.db
+      .delete(SessionMessageTable)
+      .where(
+        and(
+          eq(SessionMessageTable.session_id, sessionID),
+          sql`json_extract(${SessionMessageTable.data}, '$.metadata.content_filter') is not null`,
+        ),
+      )
+      .run()
+      .pipe(Effect.orDie)
+    yield* s.llm.push(TestLLM.text("Primary again", "primary-again"))
+    yield* s.runPrompt("Fourth")
+
+    expect(requestedModels(s)).toEqual([
+      "fake-model",
+      "replacement",
+      "fake-model",
+      "replacement",
+      "replacement",
+      "fake-model",
+    ])
+  })
+
+  for (const planned of [true, false])
+    scenario(
+      `R-24${planned ? "" : " negative"}: a session with no model of its own uses its resolved default's ${planned ? "plan" : "absence of a plan"}`,
+      function* (s) {
+        expect((yield* s.session.get(sessionID)).model).toBeUndefined()
+        yield* configure(planned ? { ...PAIR, repeat: 1 } : { models: { "fake/other": "fake/replacement" }, repeat: 1 })
+        yield* s.llm.push(refusal(), TestLLM.text("Answer", "answer"))
+        const run = s.runPrompt("Default model")
+        if (planned) yield* run
+        else expect((yield* run.pipe(Effect.flip)).message).toBe("Provider blocked the response (cyber)")
+
+        expect(requestedModels(s)).toEqual(planned ? ["fake-model", "replacement"] : ["fake-model"])
+      },
+    )
+
+  // R-27 (fold and undo): the child's selection is its marked resume prompt, so undoing the prompt undoes it.
+  const marked = (s: Scenario, text: string) =>
+    Effect.gen(function* () {
+      const message = yield* s.session.prompt({
+        sessionID,
+        text,
+        resume: false,
+        metadata: { task_model_selection: true },
+      })
+      yield* s.resume
+      return message
+    })
+
+  scenario("R-27: undoing a child's selecting prompt leaves it on its fallback", function* (s) {
+    yield* makeChild(s)
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback", "fallback"))
+    yield* s.runPrompt("First")
+    yield* s.llm.push(TestLLM.text("Primary", "primary"))
+    const selecting = yield* marked(s, "Resume on the primary")
+    yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: selecting.id })
+    yield* s.llm.push(TestLLM.text("Fallback again", "fallback-again"))
+    yield* s.runPrompt("Resume without naming a model")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "fake-model", "replacement"])
+  })
+
+  scenario("R-27: undoing the second of two selections keeps the first", function* (s) {
+    yield* makeChild(s)
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback", "fallback"))
+    yield* s.runPrompt("First")
+    yield* s.llm.push(TestLLM.text("Primary one", "primary-one"))
+    yield* marked(s, "Select once")
+    yield* s.llm.push(TestLLM.text("Primary two", "primary-two"))
+    const second = yield* marked(s, "Select again")
+    yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: second.id })
+    yield* s.llm.push(TestLLM.text("Still primary", "still-primary"))
+    yield* s.runPrompt("Resume without naming a model")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "fake-model", "fake-model", "fake-model"])
+  })
+
+  for (const completed of [true, false])
+    scenario(
+      `R-12: a ${completed ? "completed compaction floors" : "failed compaction does not floor"} the refusal count`,
+      function* (s) {
+        yield* configure(PAIR)
+        yield* s.llm.push(refusal(), refusal(), TestLLM.text("Recovered", "recovered-one"))
+        yield* s.runPrompt("First")
+        yield* s.session.compact({ sessionID })
+        yield* s.llm.push(completed ? TestLLM.text(SUMMARY, "summary") : refusal("Refused summary"))
+        yield* s.resume
+        s.requests.length = 0
+
+        yield* s.llm.push(refusal(), refusal(), TestLLM.text("Answered", "answered"))
+        yield* s.runPrompt("Second")
+
+        expect(yield* compactions(s)).toMatchObject([{ status: completed ? "completed" : "failed", reason: "manual" }])
+        // Two refusals before and two after: the fourth switches only when nothing floored the count.
+        expect(requestedModels(s)).toEqual(
+          completed ? ["fake-model", "fake-model", "fake-model"] : ["fake-model", "fake-model", "replacement"],
+        )
+        expect(
+          // `messages` lists the newest first.
+          (yield* s.messages)
+            .toReversed()
+            .flatMap((row) =>
+              row.type === "synthetic" && row.metadata?.content_filter !== undefined
+                ? [(row.metadata.content_filter as { action: string }).action]
+                : [],
+            ),
+        ).toEqual(completed ? ["retry", "retry", "retry", "retry"] : ["retry", "retry", "retry", "switch"])
+      },
+    )
 })

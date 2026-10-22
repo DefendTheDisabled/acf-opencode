@@ -1094,4 +1094,48 @@ describe("ACF delegation: explicit child selection marker (CP-ocp-053 C-9, R-27)
       }),
     ),
   )
+
+  // R-27 two-Location cases: plugin instances are per Location, so the child's prompt hook may run in a different
+  // instance from the caller's wrapper. The record travels with the call's fiber, not with an instance.
+  for (const moved of ["child", "parent"] as const)
+    it.live(`marks the resume prompt when only the ${moved} was moved to another Location`, () =>
+      withDir((first) =>
+        withDir((second) =>
+          Effect.gen(function* () {
+            const home = yield* project(first)
+            const away = yield* project(second)
+            const sessions = yield* Session.Service
+            const bus = yield* Bus.Service
+            const marks = (sessionID: Session.ID) =>
+              sessions
+                .inbox(sessionID)
+                .pipe(
+                  Effect.map((items) =>
+                    items.flatMap((item) =>
+                      item.type === "user" ? [item.payload.metadata?.task_model_selection ?? false] : [],
+                    ),
+                  ),
+                )
+            const caller = { sessionID: home.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_r27l") }
+            const childID = outputSessionID((yield* call(home.registry, caller, { agent: "profiled" }, "l-1")).metadata)
+            const target = moved === "child" ? childID : home.root.id
+            yield* bus.publish(SessionEvent.Moved, {
+              sessionID: target,
+              location: away.root.location,
+              projectID: away.root.projectID,
+            })
+            expect((yield* sessions.get(target)).location.directory).toBe(away.root.location.directory)
+            expect((yield* sessions.get(moved === "child" ? home.root.id : childID)).location.directory).toBe(
+              home.root.location.directory,
+            )
+            // The caller runs in its own Location's registry.
+            const registry = moved === "child" ? home.registry : away.registry
+            yield* call(registry, caller, { agent: "profiled", sessionID: childID, model_profile: "one" }, "l-2")
+            yield* call(registry, caller, { agent: "profiled", sessionID: childID }, "l-3")
+
+            expect(yield* marks(childID)).toEqual([false, true, false])
+          }),
+        ),
+      ),
+    )
 })

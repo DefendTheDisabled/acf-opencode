@@ -48,11 +48,32 @@ for (const fixture of [
       const end = Snapshot.ID.make("after")
       const files = [RelativePath.make("changed.ts")]
       let captures = 0
+      let entered = 0
       let executions = 0
+      // G-11: each snapshot records how many tool bodies had started and finished, and which tool events were
+      // already stored, when it was taken. The start snapshot first yields, so anything running concurrently
+      // with it (an admission, a body) would be visible.
+      const order: string[] = []
+      const toolEvents = db
+        .select({ type: EventTable.type })
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, sessionID))
+        .orderBy(asc(EventTable.seq))
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.map((rows) => rows.flatMap((row) => (row.type.startsWith("session.tool.") ? [row.type] : []))),
+        )
       const steps = yield* SessionStep.make.pipe(
         Effect.provide(
           Layer.mock(Snapshot.Service)({
-            capture: () => Effect.sync(() => (captures++ === 0 ? start : end)),
+            capture: () =>
+              Effect.gen(function* () {
+                if (captures === 0) for (let index = 0; index < 20; index++) yield* Effect.yieldNow
+                const stored = yield* toolEvents
+                order.push(`capture:${entered}/${executions}:${stored.join(",")}`)
+                return captures++ === 0 ? start : end
+              }),
             files: (input) => {
               expect(input).toEqual({ from: start, to: end })
               return Effect.succeed(files)
@@ -109,10 +130,13 @@ for (const fixture of [
             retry: () => Effect.void,
             request: LLM.request({ model: model.model, prompt: "Run one tool", toolChoice: fixture.toolChoice }),
             options: {},
+            // Yields before finishing, so a snapshot taken without waiting for the tool would see it unfinished.
             executeTool: () =>
-              Effect.sync(() => {
+              Effect.gen(function* () {
+                entered++
+                for (let index = 0; index < 20; index++) yield* Effect.yieldNow
                 executions++
-                return { content: [{ type: "text", text: "Completed tool" }] }
+                return { content: [{ type: "text" as const, text: "Completed tool" }] }
               }),
           },
           retry: (_cause, _error, retry) =>
@@ -124,6 +148,15 @@ for (const fixture of [
       expect(Exit.isSuccess(result)).toBe(fixture.finish === "stop")
       // CP-ocp-053 gate: a call runs only from an accepted response, so a content-filter finish runs nothing.
       const ran = fixture.finish === "stop" && fixture.toolChoice !== "none"
+      // G-11: the start snapshot precedes every admission; the end snapshot follows the call's terminal record.
+      expect(order[0]).toBe("capture:0/0:")
+      expect(order).toHaveLength(2)
+      const received = "session.tool.input.started.1,session.tool.input.ended.1"
+      expect(order[1]).toBe(
+        fixture.finish === "content-filter"
+          ? `capture:0/0:${received},session.tool.failed.2`
+          : `capture:${ran ? "1/1" : "0/0"}:${received},session.tool.called.1,session.tool.${ran ? "success" : "failed"}.2`,
+      )
       expect(executions).toBe(ran ? 1 : 0)
       if (Exit.isSuccess(result))
         expect(result.value).toEqual(
@@ -136,6 +169,16 @@ for (const fixture of [
         .from(SessionMessageTable)
         .where(eq(SessionMessageTable.id, assistantMessageID))
         .get()
+      // G-10: on the last allowed step an admitted call still returns upstream's disabled-tools error.
+      if (fixture.toolChoice === "none")
+        expect(message?.data).toMatchObject({
+          content: [
+            {
+              type: "tool",
+              state: { status: "error", error: { message: "Tools are disabled after the maximum agent steps" } },
+            },
+          ],
+        })
       expect(message?.data).toMatchObject({
         finish: fixture.finish,
         tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } },
