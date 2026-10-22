@@ -10,9 +10,26 @@ export async function tmpdir() {
   return {
     path: directory,
     async [Symbol.asyncDispose]() {
-      await rm(directory, { recursive: true, force: true })
+      await remove(directory)
     },
   }
+}
+
+// The TUI saves state without awaiting the write (writeJsonAtomic), so on Windows a save still in
+// flight when a test ends can hold a handle and fail removal with EBUSY. Bun ignores rm's
+// maxRetries, so retry briefly here; a handle still held after about two seconds is a real leak
+// and still fails the test.
+const RETRY = new Set(["EBUSY", "EPERM", "ENOTEMPTY"])
+
+async function remove(directory: string, attempt = 1): Promise<void> {
+  const error = await rm(directory, { recursive: true, force: true }).then(
+    () => undefined,
+    (error: NodeJS.ErrnoException) => error,
+  )
+  if (!error) return
+  if (attempt >= 10 || !RETRY.has(error.code ?? "")) throw error
+  await Bun.sleep(50 * attempt)
+  return remove(directory, attempt + 1)
 }
 
 // Copies a plugin from fixture/plugin into a temporary directory that resolves this package's dependencies.
