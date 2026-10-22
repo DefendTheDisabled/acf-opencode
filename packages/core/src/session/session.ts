@@ -309,7 +309,7 @@ export const make = Effect.fn("Session.make")(function* () {
               description: input.description,
               metadata: notice === undefined ? input.metadata : { ...input.metadata, [SessionNotice.KEY]: notice },
             }),
-            delivery: SessionInbox.Delivery.make(notice === undefined ? (input.delivery ?? "steer") : "steer"),
+            delivery: notice === undefined ? (input.delivery ?? "steer") : "steer",
           } satisfies SessionInbox.Item
           const admit = admission
             .admit({

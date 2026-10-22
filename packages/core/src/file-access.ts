@@ -58,13 +58,14 @@ export interface Interface {
     context: Invocation,
     metadata?: Permission.AssertInput["metadata"],
     options?: ExternalOptions,
-  ) => Effect.Effect<void, Error | SessionErrors.NotFoundError>
+    // Error: CP-ocp-062 temp-write guidance fails with a plain Error whose message the model must see.
+  ) => Effect.Effect<void, Permission.Error | Error | SessionErrors.NotFoundError>
   /** Resolve a read target and obtain external-directory approval before read approval. */
   readonly authorizeRead: (
     file: string,
     context: Invocation,
     options?: ReadOptions,
-  ) => Effect.Effect<Target, FSUtil.Error | Error | SessionErrors.NotFoundError>
+  ) => Effect.Effect<Target, FSUtil.Error | Permission.Error | Error | SessionErrors.NotFoundError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/FileAccess") {}

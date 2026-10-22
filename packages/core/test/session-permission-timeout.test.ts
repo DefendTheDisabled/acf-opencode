@@ -8,6 +8,7 @@ import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -27,6 +28,7 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
+import { ToolOutput } from "@opencode/core/tool-output"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { QuestionTool } from "@opencode/core/tool/plugin/question"
 import { Document } from "@opencode/schema/config"
@@ -331,6 +333,8 @@ for (const codemode of [false, true]) {
                   }),
               }),
             ),
+            // McpTool.layer needs ToolOutput since upstream 94bc5662c4 (#57640); upstream's mcp.test.ts provides it the same way.
+            Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
           )
           yield* Context.get(registered, McpTool.Service).flush
           expect(observed).toEqual(["tools"])

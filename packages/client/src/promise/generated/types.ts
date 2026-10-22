@@ -180,6 +180,8 @@ export type MoneyUSDPerMillionTokens = number
 
 export type GenerateTextResponse = { data: { text: string } }
 
+export type VoiceTransportType = "webrtc" | "websocket"
+
 export type VoiceWebRTCTransport = { type: "webrtc"; sdp: string }
 
 export type VoiceWebSocketTransport = { type: "websocket"; url: string; token: string; expiresAt: number }
@@ -668,6 +670,15 @@ export type ModelCost = {
   input: MoneyUSDPerMillionTokens
   output: MoneyUSDPerMillionTokens
   cache: { read: MoneyUSDPerMillionTokens; write: MoneyUSDPerMillionTokens }
+}
+
+export type VoiceModel = {
+  model: string
+  provider: string
+  transports: Array<VoiceTransportType>
+  available: boolean
+  integration?: string | undefined
+  workspace?: string | undefined
 }
 
 export type VoiceTransport = VoiceWebRTCTransport | VoiceWebSocketTransport
@@ -2017,7 +2028,9 @@ export type ProviderInfo = {
   body?: { [x: string]: any }
 }
 
-export type VoiceSessionResponse = { data: { transport: VoiceTransport } }
+export type VoiceModelsResponse = { data: { models: Array<VoiceModel>; default?: string | undefined } }
+
+export type VoiceSessionResponse = { data: { transport: VoiceTransport; session?: { id: string } | undefined } }
 
 export type CredentialValue = CredentialOAuth | CredentialKey | CredentialExternal
 
@@ -5030,6 +5043,8 @@ export type GenerateTextInput = {
 
 export type GenerateTextOutput = GenerateTextResponse["data"]
 
+export type VoiceModelsOutput = VoiceModelsResponse["data"]
+
 export type VoiceSessionInput = {
   readonly model: {
     readonly model: string
@@ -5055,6 +5070,13 @@ export type VoiceSessionInput = {
 }
 
 export type VoiceSessionOutput = VoiceSessionResponse["data"]
+
+export type VoiceInstructionsInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly instructions: { readonly instructions: string }["instructions"]
+}
+
+export type VoiceInstructionsOutput = void
 
 export type ProviderListInput = {
   readonly location?: { readonly location?: { readonly directory?: string | undefined } | undefined }["location"]
