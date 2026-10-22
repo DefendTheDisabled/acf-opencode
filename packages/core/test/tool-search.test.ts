@@ -22,7 +22,14 @@ import { it } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { executeTool, registerToolPlugin, toolIdentity } from "./lib/tool"
 import { Global } from "@opencode/util/global"
-import { tempGlobalLayer } from "./fixture/global"
+
+// Change only the policy root: keep the existing binary/cache lookup contract for offline search tests.
+const policy = Layer.unwrap(
+  Effect.acquireRelease(
+    Effect.promise(() => tmpdir()),
+    (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+  ).pipe(Effect.map((tmp) => Global.layerWith({ systemTmp: path.join(tmp.path, "policy-system-temp") }))),
+)
 
 const globToolNode = makeLocationNode({
   name: "test/glob-tool-plugin",
@@ -47,7 +54,7 @@ const withTools = <A, E, R>(
   }).pipe(
     Effect.provide(
       AppNodeBuilder.build(LayerNode.group([Tool.node, globToolNode, grepToolNode]), [
-        Global.node.replace(tempGlobalLayer),
+        Global.node.replace(policy),
         Location.node.replace(
           Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(directory) }))),
         ),
