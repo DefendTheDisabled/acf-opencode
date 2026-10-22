@@ -34,14 +34,42 @@ describe("CP062 filesystem operands", () => {
       expect((await scan("Get-Content $dynamic")).paths).toBeUndefined()
     })
 
-    test(`${portable}: wildcard prefixes select directories and redirects remain under shell permission`, async () => {
+    test(`${portable}: named wildcard expressions stay complete and redirects remain under shell permission`, async () => {
       expect((await scan("Get-ChildItem -Path 'C:/outside/*.txt'")).paths).toEqual([
-        { path: "C:/outside/", kind: "directory" },
+        { path: "C:/outside/*.txt", kind: "pattern" },
       ])
       expect((await scan("cat C:/outside/*.txt > C:/redirect.txt", "bash")).paths).toEqual([
-        { path: "C:/outside/", kind: "directory" },
+        { path: "C:/outside/*.txt", kind: "pattern" },
       ])
       expect((await scan("Write-Output hi > C:/redirect.txt")).paths).toBeUndefined()
+    })
+
+    test(`${portable}: literal and pattern metacharacters keep their provenance and spelling`, async () => {
+      expect((await scan("Get-ChildItem -LiteralPath 'C:/outside/Artifacts_*'")).paths).toEqual([
+        { path: "C:/outside/Artifacts_*", literal: true },
+      ])
+      expect((await scan("Get-ChildItem -LP:'../outside/a[1]/b.txt'")).paths).toEqual([
+        { path: "../outside/a[1]/b.txt", literal: true },
+      ])
+      for (const expression of [
+        "C:/outside/Artifacts_*",
+        "C:/outside/*/bin",
+        "../outside/a?",
+        "*/../../outside/a[12]",
+      ]) {
+        expect((await scan(`Get-ChildItem -Path '${expression}'`)).paths).toEqual([
+          { path: expression, kind: "pattern" },
+        ])
+      }
+      expect((await scan("Set-Location -LiteralPath 'C:/outside/a[1]'")).paths).toEqual([
+        { path: "C:/outside/a[1]", literal: true, kind: "directory" },
+      ])
+      expect((await scan("Set-Location -Path 'C:/outside/*/bin'")).paths).toEqual([
+        { path: "C:/outside/*/bin", kind: "pattern" },
+      ])
+      expect((await scan("cat '/outside/a*b/file'", "bash")).paths).toEqual([
+        { path: "/outside/a*b/file", kind: "pattern", unsavable: true },
+      ])
     })
 
     test(`${portable}: cmd switches and chmod modes do not become drive-root asks`, async () => {

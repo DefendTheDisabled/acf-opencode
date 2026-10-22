@@ -215,9 +215,8 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
 }
 
 function wildcardDirectory(value: string) {
-  const wildcard = value.indexOf("*")
-  if (wildcard === -1) return value
-  const prefix = value.slice(0, wildcard)
+  if (!value.endsWith("/*") && !value.endsWith("\\*")) return value
+  const prefix = value.slice(0, -1)
   if (/^[\\/]+$/.test(prefix) || /^[A-Za-z]:[\\/]$/.test(prefix)) return prefix
   return prefix.replace(/[\\/]+$/, "")
 }

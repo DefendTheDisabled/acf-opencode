@@ -81,11 +81,53 @@ export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Permissi
 
 export type Error = BlockedError | CorrectedError
 
+/** Core-generated shell pattern provenance; request/save strings remain the full unmodified expression. */
+export const PATTERNS = "opencode.pathPatterns"
+export const PREFIXES = "opencode.pathPrefixes"
+const patternResources = Schema.Array(Schema.String)
+const patternPrefixes = Schema.Record(Schema.String, Schema.Number)
+export function patterns(metadata: Request["metadata"]): ReadonlyArray<string> {
+  const input = metadata?.[PATTERNS]
+  return Schema.is(patternResources)(input) ? input : []
+}
+
+export function prefixes(metadata: Request["metadata"]): Readonly<Record<string, number>> {
+  const input = metadata?.[PREFIXES]
+  return Schema.is(patternPrefixes)(input) ? input : {}
+}
+
+function offset(resource: string, value: number | undefined) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= resource.length ? value : 0
+}
+
+/** Undefined is concrete scope; zero is a pattern without a known literal prefix. */
+export function pattern(metadata: Request["metadata"], resource: string) {
+  return patterns(metadata).includes(resource) ? offset(resource, prefixes(metadata)[resource]) : undefined
+}
+
+export function scoped(input: Pick<AssertInput, "action" | "metadata">) {
+  const selected = input.action === "external_directory" ? patterns(input.metadata) : []
+  const literal = prefixes(input.metadata)
+  return (resource: string, rules: Permission.Ruleset) =>
+    evaluateRule(
+      input.action,
+      resource,
+      rules,
+      selected.includes(resource) ? offset(resource, literal[resource]) : undefined,
+    )
+}
+
 export function evaluate(action: string, resource: string, ...rulesets: Permission.Ruleset[]): Permission.Rule {
+  return evaluateRule(action, resource, rulesets.flat())
+}
+
+function evaluateRule(action: string, resource: string, rules: Permission.Ruleset, query?: number): Permission.Rule {
   return (
-    rulesets
-      .flat()
-      .findLast((rule) => Wildcard.match(action, rule.action) && Wildcard.match(resource, rule.resource)) ?? {
+    rules.findLast(
+      (rule) =>
+        Wildcard.match(action, rule.action) &&
+        Wildcard.match(resource, rule.resource, query !== undefined && rule.effect === "allow", query),
+    ) ?? {
       action,
       resource: "*",
       effect: "ask",
@@ -294,19 +336,17 @@ const layer = Layer.effect(
       return merge(agent?.permissions ?? missingAgentPermissions, session.permissions ?? [])
     })
 
-    function denied(input: Pick<Request, "action" | "resources">, rules: Permission.Ruleset) {
-      return input.resources.some((resource) => evaluate(input.action, resource, rules).effect === "deny")
-    }
-
     function relevant(input: AssertInput, rules: Permission.Ruleset) {
       return rules.filter((rule) => Wildcard.match(input.action, rule.action))
     }
 
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
       const rules = yield* configured(input.sessionID, input.agent)
-      if (denied(input, rules)) return { effect: "deny" as const, rules }
+      const rule = scoped(input)
+      if (input.resources.some((resource) => rule(resource, rules).effect === "deny"))
+        return { effect: "deny" as const, rules }
       const all = [...rules, ...(yield* savedRules())]
-      const effects = input.resources.map((resource) => evaluate(input.action, resource, all).effect)
+      const effects = input.resources.map((resource) => rule(resource, all).effect)
       const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,

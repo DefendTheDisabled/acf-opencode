@@ -182,7 +182,7 @@ test("shows a pending permission dock", async ({ page }) => {
           permission: "shell",
           patterns: ["git status", "git diff"],
           metadata: {},
-          always: [],
+          always: ["git status *", "git diff *"],
         },
       ],
     },
@@ -195,7 +195,11 @@ test("shows a pending permission dock", async ({ page }) => {
   await expect(permission).toBeVisible()
   await expect(permission.getByText("git status")).toBeVisible()
   await expect(permission.getByText("git diff")).toBeVisible()
-  await expect(permission.locator('[data-slot="permission-footer-actions"] button')).toHaveCount(3)
+  await expect(permission.locator('[data-slot="permission-footer-actions"] button')).toHaveText([
+    "Deny",
+    "Allow always",
+    "Allow once",
+  ])
   await expect(page.locator('[data-component="composer"]')).toHaveCount(0)
 
   const reply = page.waitForResponse((response) => response.request().method() === "POST")
@@ -208,6 +212,32 @@ test("shows a pending permission dock", async ({ page }) => {
   await expect(permission).toHaveCount(0)
   await expect(page.locator('[data-component="composer"]')).toBeVisible()
 })
+
+// Allow always saves the request's `save` patterns, so the dock offers it only to a request that lists some.
+for (const [name, save] of [
+  ["omitted", {}],
+  ["empty", { save: [] }],
+] as const) {
+  test(`offers no Allow always when a permission request's save list is ${name}`, async ({ page }) => {
+    await mockServer(page, {
+      sessionPermissions: {
+        [sessionID]: [
+          { id: "permission-request", sessionID, action: "shell", resources: ["git status"], metadata: {}, ...save },
+        ],
+      },
+    })
+
+    await page.goto(sessionHref(sessionID))
+    await expectSessionTitle(page, title)
+
+    const permission = page.locator('[data-component="dock-prompt"][data-kind="permission"]')
+    await expect(permission.getByText("git status")).toBeVisible()
+    await expect(permission.locator('[data-slot="permission-footer-actions"] button')).toHaveText([
+      "Deny",
+      "Allow once",
+    ])
+  })
+}
 
 test("restores the draft caret before typing after a request dock closes", async ({ page }) => {
   const transport = await installSseTransport(page, { server: SERVER, retry: 20 })

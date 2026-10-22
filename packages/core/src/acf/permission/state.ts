@@ -25,7 +25,11 @@ export const make = () => {
   const records = new Map<string, Entry>()
   const grants = new Map<
     SessionSchema.ID,
-    Array<{ readonly action: string; readonly resources: ReadonlyArray<string> }>
+    Array<{
+      readonly action: string
+      readonly resources: ReadonlyArray<string>
+      readonly patterns: Readonly<Record<string, number>>
+    }>
   >()
 
   const trim = () => {
@@ -47,7 +51,16 @@ export const make = () => {
 
   const grant = (entry: Entry) => {
     const list = grants.get(entry.request.sessionID) ?? []
-    list.push({ action: entry.request.action, resources: [...entry.request.resources] })
+    list.push({
+      action: entry.request.action,
+      resources: [...entry.request.resources],
+      patterns: Object.fromEntries(
+        entry.request.resources.flatMap((resource) => {
+          const value = Permission.pattern(entry.request.metadata, resource)
+          return value === undefined ? [] : [[resource, value]]
+        }),
+      ),
+    })
     if (list.length > 20) list.splice(0, list.length - 20)
     grants.set(entry.request.sessionID, list)
   }
@@ -63,7 +76,12 @@ export const make = () => {
       entry.request.action !== input.action ||
       !source(entry.call, input.source) ||
       entry.request.resources.length !== input.resources.length ||
-      !entry.request.resources.every((resource, index) => resource === input.resources[index])
+      !entry.request.resources.every((resource, index) => resource === input.resources[index]) ||
+      (input.action === "external_directory" &&
+        !input.resources.every(
+          (resource) =>
+            Permission.pattern(entry.request.metadata, resource) === Permission.pattern(input.metadata, resource),
+        ))
     )
       return undefined
     return entry
@@ -74,7 +92,18 @@ export const make = () => {
       if (records.get(request.id)?.status === "pending") return
       records.delete(request.id)
       records.set(request.id, {
-        request: { ...request, resources: [...request.resources], save: request.save && [...request.save] },
+        request: {
+          ...request,
+          resources: [...request.resources],
+          save: request.save && [...request.save],
+          metadata: Permission.patterns(request.metadata).length
+            ? {
+                ...request.metadata,
+                [Permission.PATTERNS]: [...Permission.patterns(request.metadata)],
+                [Permission.PREFIXES]: { ...Permission.prefixes(request.metadata) },
+              }
+            : request.metadata,
+        },
         status: "expired",
       })
       trim()
@@ -125,14 +154,20 @@ export const make = () => {
       if (owned(input)) return false
       const list = grants.get(input.sessionID)
       if (!list) return false
-      const remaining = input.resources.filter(
-        (resource) => Permission.evaluate(input.action, resource, rules).effect !== "allow",
-      )
+      const rule = Permission.scoped(input)
+      const remaining = input.resources.filter((resource) => rule(resource, rules).effect !== "allow")
       // A public hook can force Ask over native Allow; its complete scope still needs approval.
       const resources = remaining.length > 0 ? remaining : input.resources
       if (resources.length === 0) return false
       const index = list.findIndex(
-        (item) => item.action === input.action && resources.every((resource) => item.resources.includes(resource)),
+        (item) =>
+          item.action === input.action &&
+          resources.every(
+            (resource) =>
+              item.resources.includes(resource) &&
+              (input.action !== "external_directory" ||
+                item.patterns[resource] === Permission.pattern(input.metadata, resource)),
+          ),
       )
       if (index < 0) return false
       list.splice(index, 1)
