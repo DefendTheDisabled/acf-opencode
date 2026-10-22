@@ -377,8 +377,10 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     if (tool.name !== event.name)
       return yield* Effect.die(new Error(`Tool input name changed for ${event.id}: ${tool.name} -> ${event.name}`))
     if (toolInput.has(event.id)) yield* endToolInput(event, event.raw)
-    // The parser's final raw input may differ from streamed deltas; use it for the recovery excerpt.
+    // The parser's final raw input may differ from streamed deltas, and may arrive after the fragment ended; it is
+    // authoritative for the recovery excerpt and for a not-run record's full text (CP-ocp-053 §3.1).
     tool.input = inputExcerpt(event.raw)
+    tool.raw = event.raw
     tool.malformed = true
   })
 

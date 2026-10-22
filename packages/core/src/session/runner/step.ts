@@ -163,12 +163,13 @@ export const make = Effect.gen(function* () {
         // The accepted-response gate (CP-ocp-053 §3.1, opencode-pr:1710): a local call runs only after the response
         // that issued it finished normally and was accepted. Settle before any other branch of this block.
         const reached = publisher.record()
+        // A refusal the provider finished before a later read failure is still a refusal (I4).
         const rejected: NotRunReason | undefined = streamInterrupted
           ? "abort"
-          : Exit.isFailure(stream)
-            ? "error"
-            : reached.finish?.finish === "content-filter"
-              ? "content-filter"
+          : reached.finish?.finish === "content-filter"
+            ? "content-filter"
+            : Exit.isFailure(stream)
+              ? "error"
               : reached.providerFailed || reached.finish?.finish === "error"
                 ? "error"
                 : reached.finish?.finish === "unknown"
@@ -273,9 +274,11 @@ export const make = Effect.gen(function* () {
         if (toolFailure) yield* publisher.failUnsettledTools(toolFailure)
         if (interrupted) yield* publisher.failAssistant(STEP_INTERRUPTED)
 
-        // Content-filter recovery decides before the failure is stored, so `Step.Failed` carries the amended text.
+        // Content-filter recovery decides before the failure is stored, so `Step.Failed` carries the amended text. Its
+        // exit is captured: an interrupted or failed decision still stores the refusal below, so the refused content is
+        // never replayed, and then propagates (I1).
         const blocked = publisher.record()
-        const refusal =
+        const decided =
           input.refusal && blocked.finish?.finish === "content-filter" && blocked.failure && !interrupted
             ? yield* restore(
                 input.refusal({
@@ -283,8 +286,9 @@ export const make = Effect.gen(function* () {
                   category: blocked.finish.category,
                   explanation: blocked.finish.explanation,
                 }),
-              )
+              ).pipe(Effect.exit)
             : undefined
+        const refusal = decided !== undefined && Exit.isSuccess(decided) ? decided.value : undefined
         if (refusal) publisher.replaceFailure(refusal.error)
 
         // Parsers may leave unfinished calls without an execution event.
@@ -333,6 +337,10 @@ export const make = Effect.gen(function* () {
         )
           return Outcome.Continue({ error: llmError, decision: retry })
 
+        if (decided !== undefined && Exit.isFailure(decided)) return yield* Effect.failCause(decided.cause)
+        // The provider's content-filter finish decides the outcome even if reading the stream failed afterwards (I4);
+        // nothing was interrupted or declined here, or there would be no decision.
+        if (refusal && refusal.action !== "end") return Outcome.Refused({ action: refusal.action })
         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)
         if (Exit.isFailure(admission)) return yield* Effect.failCause(admission.cause)
         if (tools.declines.length > 0) {
@@ -341,7 +349,6 @@ export const make = Effect.gen(function* () {
         }
         if (tools.interrupted && tools.failure) return yield* Effect.failCause(tools.failure)
         if (tools.interrupted && Exit.isFailure(joined)) return yield* Effect.failCause(joined.cause)
-        if (refusal && refusal.action !== "end") return Outcome.Refused({ action: refusal.action })
         if (record.failure) return yield* new StepFailedError({ error: record.failure })
         const needsContinuation = input.prepared.request.toolChoice?.type !== "none" && record.needsContinuation
         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })

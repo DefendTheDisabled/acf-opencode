@@ -93,6 +93,9 @@ export async function runNonInteractivePrompt(input: Input) {
   let submitted = false
   let promoted = false
   let emittedError = false
+  // A failed step printed a diagnostic; 	erminal records that the run's own outcome was then seen (CP-ocp-053 C-13).
+  let stepFailed = false
+  let terminal = false
   let permissionRejected = false
   let formCancelled = false
   let interrupted = false
@@ -477,7 +480,13 @@ export async function runNonInteractivePrompt(input: Input) {
             metadata: {
               providerCall: current.provider,
               providerResult: { executed: event.data.executed, state: event.data.native },
-              rawInput: current.raw,
+              // A not-run record carries its own full received text, which supersedes the streamed fragment cache,
+              // and its diagnostic metadata, as the projected path shows (CP-ocp-053 §3.1).
+              rawInput:
+                typeof event.data.metadata?.received_text === "string"
+                  ? event.data.metadata.received_text
+                  : current.raw,
+              ...(event.data.metadata?.not_run === undefined ? {} : { metadata: event.data.metadata }),
             },
             time: { start: current.timestamp, end: time },
           },
@@ -528,10 +537,12 @@ export async function runNonInteractivePrompt(input: Input) {
         // A failed step is a diagnostic; the run's outcome sets the exit status, since a later step can recover it
         // (CP-ocp-053 C-13).
         emittedError = true
+        stepFailed = true
         if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
         continue
       }
       if (event.type === "session.execution.failed") {
+        terminal = true
         if (input.compatibility === "v1" && (v1InvalidOutput || permissionRejected || formCancelled)) return
         flushStep()
         if (!formCancelled) {
@@ -544,6 +555,7 @@ export async function runNonInteractivePrompt(input: Input) {
         return
       }
       if (event.type === "session.execution.interrupted") {
+        terminal = true
         if (input.compatibility === "v1" && (permissionRejected || formCancelled)) return
         if (event.data.reason === "user" && interrupted) process.exitCode = 130
         // A declined tool call ends the step with an interruption; it was already reported above.
@@ -557,7 +569,10 @@ export async function runNonInteractivePrompt(input: Input) {
         }
         return
       }
-      if (event.type === "session.execution.succeeded") return
+      if (event.type === "session.execution.succeeded") {
+        terminal = true
+        return
+      }
     }
   }
 
@@ -785,6 +800,9 @@ export async function runNonInteractivePrompt(input: Input) {
     ])
     if (input.compatibility === "v1") {
       await completed
+      // This path skips reconciliation: a failed step whose run never reported an outcome (the event stream ended or
+      // failed first) did not succeed (CP-ocp-053 C-13).
+      if (stepFailed && !terminal && process.exitCode !== 130) process.exitCode = 1
       return
     }
 

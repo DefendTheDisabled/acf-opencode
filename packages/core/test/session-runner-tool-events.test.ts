@@ -755,3 +755,32 @@ test("settles held and streaming local calls not run, but leaves hosted calls al
   ])
   expect(await Effect.runPromise(publisher.admit("call-held"))).toBe(false)
 })
+
+// CP-ocp-053 audit I2: a parser's final raw input is authoritative even when it arrives after the fragment ended (the
+// Responses order: input-end, then input-error), so a not-run record carries it in full, not stale deltas.
+test("a not-run record carries the parser's final raw input, longer than the excerpt", async () => {
+  const { published, publisher } = capture()
+  const final = `{"path":"${"x".repeat(3_000)}"`
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      // Streamed deltas, then the parser's authoritative final text.
+      yield* publisher.publish(LLMEvent.toolInputStart({ id: "call-stale", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputDelta({ id: "call-stale", name: "read", text: '{"path":"old"}' }))
+      yield* publisher.publish(LLMEvent.toolInputEnd({ id: "call-stale", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputError({ id: "call-stale", name: "read", raw: final }))
+      // A done-only call: its input lifecycle opens and ends without deltas before the error.
+      yield* publisher.publish(LLMEvent.toolInputStart({ id: "call-done", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputEnd({ id: "call-done", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputError({ id: "call-done", name: "read", raw: final }))
+      yield* publisher.flush()
+    }),
+  )
+  expect(await Effect.runPromise(publisher.notRun("content-filter"))).toBe(2)
+
+  const failed = published.filter((event) => event.type === "session.tool.failed.2").map((event) => event.data)
+  expect(failed).toMatchObject([
+    { id: "call-stale", metadata: { not_run: { reason: "content-filter" }, received_text: final } },
+    { id: "call-done", metadata: { not_run: { reason: "content-filter" }, received_text: final } },
+  ])
+  expect(failed.every((data) => !JSON.stringify(data).includes("received_input"))).toBe(true)
+})

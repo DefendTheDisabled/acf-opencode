@@ -272,3 +272,38 @@ test("T-3: a session or agent change discards the intent; consuming a replaced i
   if (newer) setup.local.model.intent.consume(newer)
   expect(setup.local.model.intent.get()).toBeUndefined()
 })
+
+test("T-4: a prompt claims the intent once; a failed admission returns it unless a newer selection exists", async () => {
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    agents: [agent("build")],
+    sessions: [
+      session("ses_first", { providerID: "provider", id: "first" }),
+      session("ses_second", { providerID: "provider", id: "first" }),
+    ],
+  })
+  await Promise.all([setup.data.session.sync("ses_first"), setup.data.session.sync("ses_second")])
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const claimed = setup.local.model.intent.get()
+  expect(claimed).toBeDefined()
+  if (!claimed) return
+  // The first submission claims it at send: a second submission during that admission finds none to copy.
+  setup.local.model.intent.consume(claimed)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  // Its admission fails: the intent returns for the next prompt.
+  setup.local.model.intent.restore(claimed)
+  expect(setup.local.model.intent.get()).toBe(claimed)
+  // A selection made while a claimed prompt was pending survives that prompt's failure.
+  setup.local.model.intent.consume(claimed)
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const newer = setup.local.model.intent.get()
+  expect(newer).toBeDefined()
+  setup.local.model.intent.restore(claimed)
+  expect(setup.local.model.intent.get()).toBe(newer)
+  // A returned intent for a session the user has left is discarded, not carried there.
+  if (newer) setup.local.model.intent.consume(newer)
+  setup.route.navigate({ type: "session", sessionID: "ses_second" })
+  setup.local.model.intent.restore(claimed)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+})

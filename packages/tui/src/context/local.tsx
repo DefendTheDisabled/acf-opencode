@@ -502,9 +502,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
         intent: {
           get: intent,
-          /** Consumes the intent once its prompt is admitted, unless a newer selection replaced it meanwhile. */
+          /** Claims the intent for the one prompt that carries it, unless a newer selection replaced it meanwhile. */
           consume(value: ModelSelection.Intent) {
             if (intent() === value) setIntent(undefined)
+          },
+          /** Returns a claimed intent after its prompt failed, unless a newer selection exists; a stale one is discarded. */
+          restore(value: ModelSelection.Intent) {
+            if (intent() === undefined) setIntent(value)
           },
         },
         toggleFavorite(model: { providerID: string; modelID: string }) {

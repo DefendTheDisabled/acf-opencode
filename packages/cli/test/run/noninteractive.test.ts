@@ -38,6 +38,9 @@ function prompted(inboxID: string): V2Event {
   }
 }
 
+const EOF = "test.stream.end"
+const streamEnd = { id: "evt_eof", type: EOF, data: {} } as unknown as V2Event
+
 function settled(outcome: "success" | "interrupted" = "success"): V2Event {
   if (outcome === "interrupted")
     return {
@@ -232,6 +235,8 @@ async function run(input: {
         })
         continue
       }
+      // A test marker: the server's event stream ends here (CP-ocp-053 audit I3).
+      if ((value.type as string) === EOF) return
       if (value.type.startsWith("session.execution.")) {
         if (input.terminalDelay) await Bun.sleep(input.terminalDelay)
         setTimeout(wait.resolve, 0)
@@ -588,6 +593,94 @@ describe("runNonInteractivePrompt", () => {
     expect(output.exitCode).toBe(1)
   })
 
+  // Audit I3: a failed step's diagnostic does not let a disconnected event stream pass for success.
+  test.each([
+    { name: "V1 bridge, stream ends after the diagnostic", compatibility: "v1" as const, end: true, exit: 1 },
+    { name: "V1 bridge, the run then succeeds", compatibility: "v1" as const, end: false, exit: 0 },
+    { name: "native, stream ends; the stored assistant failed", compatibility: undefined, end: true, exit: 1 },
+  ])("exit status after a failed step: $name", async (input) => {
+    const output = await capture({
+      format: "json",
+      compatibility: input.compatibility,
+      turn: (inboxID) => [
+        prompted(inboxID),
+        stepStarted(),
+        stepFailed("The response was blocked"),
+        input.end ? streamEnd : settled(),
+      ],
+      // Newest first, as the server lists them.
+      messages: (promptID) => [
+        {
+          id: "msg_assistant",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "test", id: "test-model" },
+          content: [],
+          error: { type: "provider.transport", message: "The response was blocked" },
+          time: { created: 2, completed: 3 },
+        } as unknown as SessionMessageInfo,
+        { id: promptID, type: "user", text: "hello", time: { created: 1 } },
+      ],
+      // The server reports the session idle after the stream has ended.
+      wait: () => Bun.sleep(100),
+    })
+    const errors = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "error")
+    expect(errors).toHaveLength(1)
+    expect(output.exitCode).toBe(input.exit)
+  })
+
+  // Audit I6: live JSON for a not-run call carries its full received text and diagnostic metadata, as projection does.
+  test("live JSON for a not-run tool carries its received text and not-run metadata", async () => {
+    const text = `{"command":"${"x".repeat(3_000)}"`
+    const output = await capture({
+      format: "json",
+      turn: (inboxID) => [
+        prompted(inboxID),
+        {
+          id: "evt_not_run_started",
+          created: 1,
+          type: "session.tool.input.started",
+          durable: { aggregateID: "ses_1", seq: 1, version: 1 },
+          data: { sessionID: "ses_1", assistantMessageID: "msg_not_run", id: "call_not_run", name: "shell" },
+        },
+        {
+          id: "evt_not_run_delta",
+          created: 2,
+          type: "session.tool.input.delta",
+          data: { sessionID: "ses_1", assistantMessageID: "msg_not_run", id: "call_not_run", delta: '{"comm' },
+        } as unknown as V2Event,
+        {
+          id: "evt_not_run_failed",
+          created: 3,
+          type: "session.tool.failed",
+          durable: { aggregateID: "ses_1", seq: 2, version: 2 },
+          data: {
+            sessionID: "ses_1",
+            assistantMessageID: "msg_not_run",
+            id: "call_not_run",
+            error: {
+              type: "tool.not-run",
+              message: "Tool not run: the response that requested it was not accepted (reason: content-filter).",
+            },
+            metadata: { not_run: { reason: "content-filter" }, received_text: text },
+            executed: false,
+          },
+        },
+        settled(),
+      ],
+    })
+    const tool = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .find((event) => event.type === "tool_use")
+    expect(tool.part.state.metadata.rawInput).toBe(text)
+    expect(tool.part.state.metadata.metadata).toEqual({ not_run: { reason: "content-filter" }, received_text: text })
+  })
   // CP-ocp-053 §3.1 (G-20): a call from a rejected response was never called, so it shows the input it arrived with
   // and no run time.
   test("renders a not-run tool with its received input and no run time", async () => {

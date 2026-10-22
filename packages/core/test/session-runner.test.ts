@@ -7905,6 +7905,31 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     expect(requestTexts(s.requests[1])).toContain("A plugin notice")
   })
 
+  // Audit I4: the provider's content-filter finish decides the step even if reading the stream fails afterwards.
+  scenario("a refusal finished before a read failure still recovers", function* (s) {
+    yield* configure(PAIR)
+    yield* s.llm.push(TestLLM.failAfter(providerUnavailable(), ...refusal()), TestLLM.text("Retried", "text-retried"))
+    yield* s.runPrompt("Do the work")
+
+    expect(yield* assistantErrors(s)).toEqual([blocked("Retrying automatically (1 of 3)."), undefined])
+    expect((yield* records(s)).length).toBe(1)
+    expect(requestedModels(s)).toEqual(["fake-model", "fake-model"])
+    expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+  })
+
+  scenario(
+    "with no plan, a refusal before a read failure ends the turn as upstream and is not replayed",
+    function* (s) {
+      yield* s.llm.push(TestLLM.failAfter(providerUnavailable(), ...refusal()))
+      yield* s.runPrompt("Blocked").pipe(Effect.flip)
+      yield* s.llm.push(TestLLM.text("Next", "text-next"))
+      yield* s.runPrompt("Again")
+
+      expect((yield* records(s)).length).toBe(0)
+      expect(requestedModels(s)).toEqual(["fake-model", "fake-model"])
+      expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+    },
+  )
   scenario("R-22: the retry hook names the serving fallback while the selection stays", function* (s) {
     yield* configure({ ...PAIR, repeat: 1 })
     const hooks = yield* PluginHooks.Service

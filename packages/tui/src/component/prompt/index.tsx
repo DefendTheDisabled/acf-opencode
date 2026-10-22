@@ -1359,7 +1359,8 @@ export function Prompt(props: PromptProps) {
         else if (!(await attempt("Failed to send editor context", send))) return false
       }
       // CP-ocp-053 C-10: a deliberate same-model selection rides the next ordinary prompt of the same session, agent
-      // and model; it is consumed once that prompt is admitted and kept if the prompt fails.
+      // and model. That prompt claims it now, so a second submission during the admission cannot copy it; a failed
+      // admission returns it unless a newer selection was made meanwhile.
       const intent = local.model.intent.get()
       const selected = ModelSelection.metadataFor(intent, {
         sessionID: target,
@@ -1367,6 +1368,7 @@ export function Prompt(props: PromptProps) {
         providerID: selection.providerID,
         modelID: selection.modelID,
       })
+      if (intent && selected) local.model.intent.consume(intent)
       // The data layer admits optimistically: the prompt renders immediately
       // and rolls back if the server rejects it, so submission does not wait
       // on the network. On rejection the row is already rolled back; restore
@@ -1386,10 +1388,10 @@ export function Prompt(props: PromptProps) {
           // the server makes an unchanged selection a no-op.
           prepare: commitModel,
         })
-        .then(() => {
-          if (intent && selected) local.model.intent.consume(intent)
+        .catch((error) => {
+          if (intent && selected) local.model.intent.restore(intent)
+          return newSession ? newSession.recover(error) : fail("Failed to send prompt", error)
         })
-        .catch((error) => (newSession ? newSession.recover(error) : fail("Failed to send prompt", error)))
       if (pendingEditorSelection) editor.markSelectionSent()
     }
 

@@ -21,7 +21,7 @@ import { ToolOutput } from "@opencode/core/tool-output"
 import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { asc, eq } from "drizzle-orm"
-import { Effect, Exit, Layer } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(
@@ -154,9 +154,120 @@ for (const fixture of [
       expect(types.filter((type) => type === "session.step.streamed.1")).toHaveLength(1)
       expect(types.filter((type) => type === terminal)).toHaveLength(1)
       expect(types.indexOf("session.step.streamed.1")).toBeLessThan(types.indexOf(terminal))
-      expect(
-        types.indexOf(ran ? "session.tool.success.2" : "session.tool.failed.2"),
-      ).toBeLessThan(types.indexOf(terminal))
+      expect(types.indexOf(ran ? "session.tool.success.2" : "session.tool.failed.2")).toBeLessThan(
+        types.indexOf(terminal),
+      )
+    }),
+  )
+}
+
+// CP-ocp-053 audit I1: the refusal decision runs interruptibly, but an interrupted decision must still store the
+// content-filter failure, or the refused content would stay in the conversation and be sent again. Paired with a
+// decision that completes, which stores the amended failure and returns Refused.
+for (const fixture of [{ interrupt: true }, { interrupt: false }] as const) {
+  it.effect(`stores the refusal when its decision is ${fixture.interrupt ? "interrupted" : "completed"}`, () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const llm = yield* TestLLM.Test
+      const sessionID = Session.ID.create()
+      const assistantMessageID = SessionMessage.ID.create()
+      const start = Snapshot.ID.make("before")
+      const end = Snapshot.ID.make("after")
+      let captures = 0
+      let executions = 0
+      const steps = yield* SessionStep.make.pipe(
+        Effect.provide(
+          Layer.mock(Snapshot.Service)({
+            capture: () => Effect.sync(() => (captures++ === 0 ? start : end)),
+            files: () => Effect.succeed([]),
+          }),
+        ),
+      )
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+        .run()
+      yield* db
+        .insert(SessionTable)
+        .values({ id: sessionID, project_id: Project.ID.global, slug: "step", directory: "/project", version: "test" })
+        .run()
+      const model = SessionRunnerModel.resolved(
+        LanguageModel.make({ id: "test-model", provider: "test", route: OpenAIChat.route }),
+        {
+          capabilities: { tools: true, input: ["text"], output: ["text"] },
+          limit: { context: 100_000, output: 1_000 },
+          cost: [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(2),
+              cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0.5) },
+            },
+          ],
+        },
+      )
+      yield* llm.push(
+        TestLLM.complete(
+          { reason: { normalized: "content-filter", category: "cyber" } },
+          LLMEvent.textStart({ id: "text-refused" }),
+          LLMEvent.textDelta({ id: "text-refused", text: "Refused text" }),
+          LLMEvent.textEnd({ id: "text-refused" }),
+          LLMEvent.toolCall({ id: "call-test", name: "test", input: { path: "a.ts" } }),
+        ),
+      )
+      const entered = yield* Deferred.make<void>()
+      const attempt = yield* steps
+        .attempt({
+          isLocationClosed: () => false,
+          sessionID,
+          assistantMessageID,
+          agent: Agent.defaultID,
+          model,
+          prepared: {
+            retry: () => Effect.void,
+            request: LLM.request({ model: model.model, prompt: "Run one tool" }),
+            options: {},
+            executeTool: () =>
+              Effect.sync(() => {
+                executions++
+                return { content: [{ type: "text", text: "Completed tool" }] }
+              }),
+          },
+          retry: () => Effect.succeed({ retry: false }),
+          refusal: (finish) =>
+            fixture.interrupt
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.succeed({ error: { ...finish.error, message: "Amended" }, action: "retry" as const }),
+          recoverContinuation: true,
+          recoverOverflow: Effect.succeed(false),
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }))
+      if (fixture.interrupt) {
+        yield* Deferred.await(entered)
+        yield* Fiber.interrupt(attempt)
+      }
+      const result = yield* Fiber.await(attempt)
+      if (fixture.interrupt) expect(Exit.hasInterrupts(result)).toBe(true)
+      else expect(result).toEqual(Exit.succeed(SessionStep.Outcome.Refused({ action: "retry" })))
+      expect(executions).toBe(0)
+      const message = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.id, assistantMessageID))
+        .get()
+      // The stored finish is what excludes the refused content from every later request.
+      expect(message?.data).toMatchObject({
+        finish: "content-filter",
+        content: [{ type: "text" }, { type: "tool", state: { status: "error", error: { type: "tool.not-run" } } }],
+      })
+      if (!fixture.interrupt) expect(message?.data).toMatchObject({ error: { message: "Amended" } })
+      const types = (yield* db
+        .select({ type: EventTable.type })
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, sessionID))
+        .orderBy(asc(EventTable.seq))
+        .all()).map((event) => event.type)
+      expect(types.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
+      expect(types.filter((type) => type === "session.tool.failed.2")).toHaveLength(1)
     }),
   )
 }
