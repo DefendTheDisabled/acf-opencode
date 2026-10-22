@@ -137,16 +137,19 @@ const layer = Layer.effect(
       metadata?: Permission.AssertInput["metadata"],
       options?: ExternalOptions,
     ) {
+      const roots =
+        location.workspaceID === undefined && global.systemTmp !== undefined
+          ? { system: canon(global.systemTmp), scratch: canon(global.tmp) }
+          : undefined
       const reviewed: Target[] = []
       for (const target of targets) {
         if (!target.externalDirectory) continue
-        const full = canon(target.absolute)
-        const system = global.systemTmp
         const intent = options?.intent ?? "read"
-        if (location.workspaceID === undefined && system !== undefined && FSUtil.contains(canon(system), full)) {
+        const full = roots ? canon(target.absolute) : target.absolute
+        if (roots && FSUtil.contains(roots.system, full)) {
           // Read-only temp access skips only the external-directory gate, never the tool's own permission.
           if (intent === "read") continue
-          if (!FSUtil.contains(canon(global.tmp), full)) {
+          if (!FSUtil.contains(roots.scratch, full)) {
             const candidate = intent === "write" ? full : canon(target.externalDirectory.directory)
             const exists =
               intent === "shell" &&

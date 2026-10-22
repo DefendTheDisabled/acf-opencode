@@ -17,7 +17,7 @@ import { Tool } from "@opencode/core/tool"
 import { WriteTool } from "@opencode/core/tool/plugin/write"
 import { EditTool } from "@opencode/core/tool/plugin/edit"
 import { PatchTool } from "@opencode/core/tool/plugin/patch"
-import { tempGlobalLayer } from "./fixture/global"
+import { nestedTempGlobalLayer } from "./fixture/global"
 import { tempLocationLayer } from "./fixture/location"
 import { permissionLayer } from "./lib/permission"
 import { testEffect } from "./lib/effect"
@@ -45,7 +45,7 @@ const tools = makeLocationNode({
 })
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([tools, Tool.node, Global.node]), [
-    Global.node.replace(tempGlobalLayer),
+    Global.node.replace(nestedTempGlobalLayer),
     Location.node.replace(tempLocationLayer),
     Formatter.node.replace(Layer.mock(Formatter.Service, { file: () => Effect.succeed(false) })),
     Permission.node.replace(permissionLayer({ assert: (input) => Effect.sync(() => requests.push(input)) })),
@@ -58,6 +58,20 @@ const call = (name: string, input: object) => ({
 })
 
 describe("CP062 declared file-tool writes", () => {
+  it.live("production-layout scratch writes skip guidance but retain external-directory and edit review", () =>
+    Effect.gen(function* () {
+      requests.length = 0
+      const global = yield* Global.Service
+      const registry = yield* Tool.Service
+      expect(global.tmp.startsWith(global.systemTmp! + path.sep)).toBe(true)
+      const file = path.join(global.tmp, "approved.txt")
+      const result = yield* executeTool(registry, call("write", { path: file, content: "approved" }))
+      expect(result.status).toBe("completed")
+      expect(requests.map((request) => request.action)).toEqual(["external_directory", "edit"])
+      expect(requests[0].resources).toEqual([path.join(global.tmp, "*").replaceAll("\\", "/")])
+      expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("approved")
+    }),
+  )
   for (const name of ["write", "edit", "patch"]) {
     it.live(`${name} returns guidance as a model-visible tool error, then permits deliberate review`, () =>
       Effect.gen(function* () {

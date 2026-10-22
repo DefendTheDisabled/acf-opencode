@@ -293,7 +293,7 @@ export const scanPortable = Effect.fnUntraced(function* (
                   : [{ type: "command_parameter", text: text.slice(0, colon) }]
               return [{ type: "command_parameter", text }]
             })
-          : words.map((text, index) => ({
+          : (CWD.has(head) ? item.rawWords : words).map((text, index) => ({
               type: "word",
               // Only literal quoting resolves to a static directory.
               text: text.startsWith("$'") || (!/[$`~\\]/.test(text) && /['"]/.test(text)) ? item.words[index] : text,
@@ -356,6 +356,8 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
       .filter(
         (part) =>
           !part.text.startsWith("-") &&
+          !part.text.startsWith("<(") &&
+          !part.text.startsWith(">(") &&
           !(ShellSelect.name(shell) === "cmd" && part.text.startsWith("/")) &&
           !(command[0]?.text === "chmod" && part.text.startsWith("+")),
       )

@@ -20,6 +20,7 @@ import { ShellParse } from "../../shell/parse.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
 import { Global } from "@opencode/util/global"
+import { FSUtil } from "@opencode/util/fs-util"
 import { Location } from "../../location.js"
 
 export const name = "shell"
@@ -117,6 +118,7 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const config = yield* Config.Service
     const global = yield* Global.Service
+    const fs = yield* FSUtil.Service
     const location = yield* Location.Service
     const tmp = location.workspaceID === undefined && global.systemTmp !== undefined ? global.tmp : undefined
 
@@ -143,7 +145,12 @@ export const Plugin = {
         }),
       )
       const paths = yield* Effect.forEach(parsed.paths ?? [], (operand) =>
-        access.resolve({ path: FileAccess.resolvePath(target.absolute, operand.path), kind: operand.kind }),
+        Effect.gen(function* () {
+          const absolute = FileAccess.resolvePath(target.absolute, operand.path)
+          // Like v1: an inaccessible stat does not prevent permission review of the containing directory.
+          const directory = operand.kind === "directory" || (yield* fs.isDir(absolute))
+          return yield* access.resolve({ path: absolute, kind: directory ? "directory" : "file" })
+        }),
       )
       yield* access.authorizeExternal([target, ...directories, ...paths], context, undefined, { intent: "shell" })
       if (parsed.commands.length > 0)

@@ -39,7 +39,7 @@ import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { Tool } from "@opencode/core/tool"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir"
-import { tempGlobalLayer } from "./fixture/global"
+import { nestedTempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -133,6 +133,7 @@ const shellPluginSupervisor = makeLocationNode({
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
     Config.node,
+    FSUtil.node,
     Global.node,
     Location.node,
     Environment.node,
@@ -161,7 +162,7 @@ const nodes = LayerNode.group([
 const replacements = [
   SessionExecution.node.replace(executionNode),
   Permission.node.replace(permission),
-  Global.node.replace(tempGlobalLayer),
+  Global.node.replace(nestedTempGlobalLayer),
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
@@ -171,7 +172,7 @@ const it = testEffect(
 const permissionIt = testEffect(
   AppNodeBuilder.build(LayerNode.group([nodes, PermissionSaved.node]), [
     SessionExecution.node.replace(executionNode),
-    Global.node.replace(tempGlobalLayer),
+    Global.node.replace(nestedTempGlobalLayer),
     PluginSupervisor.node.replace(shellPluginSupervisor),
     offlineModels,
   ]),
@@ -1563,6 +1564,7 @@ describe("ShellTool", () => {
           ),
           deps: [
             Config.node,
+            FSUtil.node,
             Global.node,
             Location.node,
             Environment.node,

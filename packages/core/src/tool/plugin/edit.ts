@@ -121,9 +121,7 @@ const withRegionEndings = (region: string, replacement: string, fallback: string
   const after = replacement.split("\n")
   const key = (line: string) => normalizeForMatch(line.trimEnd())
   const source = alignLines(before.map(key), after.map(key))
-  return after
-    .map((line, index) => (index === after.length - 1 ? line : line + (endings[source[index]!] ?? fallback)))
-    .join("")
+  return after.map((line, index) => (index === after.length - 1 ? line : line + (endings[source[index]!] ?? fallback))).join("")
 }
 
 /**
