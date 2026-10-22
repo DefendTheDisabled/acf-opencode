@@ -283,7 +283,7 @@ function normalizeMcp(
         if (isEnabledOnlyMcp(value)) {
           // ACF: an entry holding only `enabled` is kept for Config, which applies it to the server an earlier
           // document defines and warns as below when none does. Entries with other fields stay omitted.
-          if (Object.keys(value).length === 1) {
+          if (Object.keys(value).join() === "enabled") {
             setOwn(enabled, name, value.enabled)
             return
           }

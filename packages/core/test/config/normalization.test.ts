@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Arbitrary, Duration, Effect, Schema } from "effect"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
+import { parse } from "jsonc-parser"
 import { Info } from "@opencode/schema/config"
 
 const options = { errors: "all", onExcessProperty: "ignore" } as const
@@ -472,6 +473,12 @@ describe("ConfigNormalize", () => {
       mcp: { synthetic: { enabled: true, environment: { X: "1" } }, timeout: { startup: 1000, enabled: true } },
     })
     expect(mixed.mcpEnabled).toBeUndefined()
+    // jsonc-parser turns a `__proto__` key into a prototype, so `enabled` can be inherited beside one own key.
+    const inherited = normalized(
+      parse('{ "mcp": { "x": { "__proto__": { "enabled": true }, "environment": { "A": "1" } } } }'),
+    )
+    expect(inherited.mcpEnabled).toBeUndefined()
+    expect(inherited.diagnostics.map((item) => [item.kind, item.path])).toEqual([["unsupported", ["mcp", "x"]]])
     expect(mixed.diagnostics.map((item) => [item.kind, item.path])).toEqual([
       ["unsupported", ["mcp", "synthetic"]],
       ["unsupported", ["mcp", "timeout"]],
