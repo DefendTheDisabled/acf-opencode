@@ -12,7 +12,7 @@ import { Keymap } from "../../../src/context/keymap"
 import { LocationProvider } from "../../../src/context/location"
 import { ThemeProvider } from "../../../src/context/theme"
 import { DialogProvider, useDialog } from "../../../src/ui/dialog"
-import { Toast, ToastProvider } from "../../../src/ui/toast"
+import { Toast, ToastProvider, useToast } from "../../../src/ui/toast"
 import { emptyThemeSource } from "../../fixture/fixture"
 import { createApi, createEventStream, createFetch, json } from "../../fixture/tui-client"
 import { TestTuiContexts } from "../../fixture/tui-environment"
@@ -98,10 +98,12 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
   }, events)
 
   let probe: ReturnType<typeof useDialog> | undefined
+  let toast: ReturnType<typeof useToast> | undefined
   function Probe() {
     const data = useData()
     const dialog = useDialog()
     probe = dialog
+    toast = useToast()
     onMount(() => {
       void data.location.integration
         .sync(undefined)
@@ -165,6 +167,7 @@ async function renderConnect(initial: IntegrationInfo, options: { autoConnect?: 
       return app.waitFor(() => reads.integration > before)
     },
     frame: () => app.captureCharFrame(),
+    toast: () => toast,
     // Another part of the TUI opens its own dialog over whatever is showing.
     replaceDialog(text: string) {
       probe?.replace(() => <text>{text}</text>)
@@ -365,6 +368,8 @@ test("a failed action leaves the account screen holding only its own resize list
       fixture.app.mockInput.pressArrow("down")
       fixture.app.mockInput.pressEnter()
       await fixture.app.waitForFrame((frame) => frame.includes(`Refused attempt ${attempt}`) && accountScreen(frame))
+      // Held on screen while counting: the toast's own timer must not decide the count.
+      fixture.toast()?.pause()
       await fixture.focus()
       fixture.app.mockInput.pressArrow("down")
       fixture.app.mockInput.pressArrow("down")
@@ -373,6 +378,7 @@ test("a failed action leaves the account screen holding only its own resize list
         (frame) => frame.includes("rename") && frame.includes(`Refused attempt ${attempt}`),
       )
       counts.push(resize())
+      fixture.toast()?.dismiss()
       fixture.app.mockInput.pressArrow("up")
       fixture.app.mockInput.pressArrow("up")
       fixture.app.mockInput.pressArrow("up")

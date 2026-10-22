@@ -103,7 +103,7 @@ import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/k
 
 import { DialogVariant } from "./component/dialog-variant"
 import { destroyRenderer, setTerminalTitle } from "./util/renderer"
-import { routeProcessWarnings } from "./util/process-warnings"
+import { routeProcessWarnings, warningTags } from "./util/process-warnings"
 import { cliErrorMessage, errorFormat } from "./util/error"
 import { AttentionProvider } from "./context/attention"
 import { StorageProvider, useStorage } from "./context/storage"
@@ -256,11 +256,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       // A printed process warning would paint over the screen, so it goes to the log while the TUI runs. Acquired
       // before the renderer, so the printer comes back only after the renderer has released the terminal.
       yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          routeProcessWarnings((warning) =>
-            log("warn", "Process warning", { name: warning.name, message: warning.message }),
-          ),
-        ),
+        Effect.sync(() => routeProcessWarnings((warning) => log("warn", "Process warning", warningTags(warning)))),
         (restore) => Effect.sync(restore),
       )
       const renderer = yield* Effect.gen(function* () {
