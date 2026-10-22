@@ -1197,6 +1197,14 @@ describe("Config", () => {
     expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_depth).toBe(2)
   })
 
+  // CP-ocp-065 C-1: the attached-return switch is carried; absent means off.
+  test("carries the experimental attached-return switch", () => {
+    expect(migrateV1({ experimental: { subagent_attached_return: true } }).experimental?.subagent_attached_return).toBe(
+      true,
+    )
+    expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_attached_return).toBeUndefined()
+  })
+
   // CP-ocp-053 C-6: the v1 content-filter recovery block is kept with its meaning.
   test("migrates the v1 content-filter fallback", () => {
     const block = {

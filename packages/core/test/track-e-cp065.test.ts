@@ -9,7 +9,6 @@ import {
   Controls,
   callTool,
   childOf,
-  contextOf,
   gatedSay,
   inboxOf,
   newWorld,
@@ -19,11 +18,10 @@ import {
   say,
   sayWithHook,
   starts,
-  syntheticsInto,
   textsOf,
   until,
   wrapUp,
-  type Trace,
+  type WorldType,
 } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
@@ -32,22 +30,22 @@ const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true }
 const cause = (id: string) => `stopped by a stop request to ${id}`
 
 // Synthetic rows admitted into a session, from the database (inbox, then transcript), in admission order.
-const notices = (w: any, id: string) =>
+const notices = (w: WorldType, id: string) =>
   Effect.gen(function* () {
-    const pending = (yield* w.rt.sessions.inbox(id)).flatMap((item: any) =>
+    const pending = (yield* w.rt.sessions.inbox(id as never)).flatMap((item: any) =>
       item.type === "synthetic" ? [{ ...item.payload, at: Number(item.time?.created ?? 0) }] : [],
     )
-    const read = (yield* w.rt.sessions.context(id)).flatMap((message: any) =>
+    const read = (yield* w.rt.sessions.context(id as never)).flatMap((message: any) =>
       message.type === "synthetic"
         ? [{ text: message.text, metadata: message.metadata, at: Number(message.time?.created ?? 0) }]
         : [],
     )
     return [...read, ...pending].toSorted((a: any, b: any) => a.at - b.at)
   }).pipe(Effect.orDie)
-const settledNot = (w: any, id: string) =>
+const settledNot = (w: WorldType, id: string) =>
   w.rt.jobs.get(id).pipe(Effect.map((info: any) => info === undefined || info.status !== "running"))
 const stored = (payload: any) => payload?.metadata?.stored_notice
-const toolResults = (w: any, key: string, n: number) =>
+const toolResults = (w: WorldType, key: string, n: number) =>
   (w.rt.script.requests.find((request: any) => request.key === key && request.n === n)?.rendered ?? []).filter(
     (line: string) => line.includes("tool-result:subagent"),
   )
@@ -61,7 +59,7 @@ describe("CP-ocp-065 (switch on)", () => {
       probe("T-1", (t) =>
         Effect.gen(function* () {
           const controls = new Controls()
-          const w: any = yield* newWorld({
+          const w: WorldType = yield* newWorld({
             trace: t,
             controls,
             config: ON,
@@ -89,7 +87,7 @@ describe("CP-ocp-065 (switch on)", () => {
           yield* until("C holding after its yield", () =>
             Effect.gen(function* () {
               const C = t.idOf("C")
-              return C !== undefined && textsOf(t, "C").some((x) => x.startsWith("Y:")) && (yield* w.rt.execution.isActive(C))
+              return C !== undefined && textsOf(t, "C").some((x) => x.startsWith("Y:")) && (yield* w.rt.execution.isActive(C as never))
             }),
           )
           // Holding: C is active (Stop, subagents tab and revert-busy see it running) and R has no result yet.
@@ -116,7 +114,7 @@ describe("CP-ocp-065 (switch on)", () => {
       probe("T-2", (t) =>
         Effect.gen(function* () {
           const controls = new Controls()
-          const w: any = yield* newWorld({
+          const w: WorldType = yield* newWorld({
             trace: t,
             controls,
             config: ON,
@@ -143,16 +141,16 @@ describe("CP-ocp-065 (switch on)", () => {
           yield* until("C holding", () =>
             Effect.gen(function* () {
               const C = t.idOf("C")
-              return C !== undefined && textsOf(t, "C").some((x) => x.startsWith("Y:")) && (yield* w.rt.execution.isActive(C))
+              return C !== undefined && textsOf(t, "C").some((x) => x.startsWith("Y:")) && (yield* w.rt.execution.isActive(C as never))
             }),
           )
           const C = t.idOf("C")!
           const G = t.idOf("G")!
-          const stopped = yield* w.rt.subagents.stop(C, { resume: true })
+          const stopped = yield* w.rt.subagents.stop(C as never, { resume: true })
           // The request returns only after the branch has settled (M5).
           expect(stopped).toBe(true)
           expect(yield* settledNot(w, G)).toBe(true)
-          expect(yield* w.rt.execution.isActive(G)).toBe(false)
+          expect(yield* w.rt.execution.isActive(G as never)).toBe(false)
           yield* until("R continues", () => Effect.sync(() => textsOf(t, "R").includes("R-after-stop")))
           yield* wrapUp(w.rt, ["R", "C", "G"])
           const result = toolResults(w, "R", 1).join("\n")
@@ -177,7 +175,7 @@ describe("CP-ocp-065 (switch on)", () => {
       probe("T-2b", (t) =>
         Effect.gen(function* () {
           const controls = new Controls()
-          const w: any = yield* newWorld({
+          const w: WorldType = yield* newWorld({
             trace: t,
             controls,
             config: ON,
@@ -204,12 +202,12 @@ describe("CP-ocp-065 (switch on)", () => {
           yield* until("C holding", () =>
             Effect.gen(function* () {
               const C = t.idOf("C")
-              return C !== undefined && textsOf(t, "C").some((x) => x.startsWith("Y:")) && (yield* w.rt.execution.isActive(C))
+              return C !== undefined && textsOf(t, "C").some((x) => x.startsWith("Y:")) && (yield* w.rt.execution.isActive(C as never))
             }),
           )
           const C = t.idOf("C")!
           const G = t.idOf("G")!
-          yield* w.rt.sessions.interrupt(C)
+          yield* w.rt.sessions.interrupt(C as never)
           yield* until("R continues", () => Effect.sync(() => textsOf(t, "R").includes("R-after")))
           expect((yield* w.rt.jobs.get(G))?.status).toBe("running")
           yield* controls.release("g")
@@ -228,7 +226,7 @@ describe("CP-ocp-065 (switch on)", () => {
       probe("T-2c", (t) =>
         Effect.gen(function* () {
           const controls = new Controls()
-          const w: any = yield* newWorld({
+          const w: WorldType = yield* newWorld({
             trace: t,
             controls,
             config: ON,
@@ -287,7 +285,7 @@ describe("CP-ocp-065 (switch on)", () => {
         probe(`T-2d-${steer ? "steer" : "result"}`, (t) =>
           Effect.gen(function* () {
             const controls = new Controls()
-            const w: any = yield* newWorld({
+            const w: WorldType = yield* newWorld({
               trace: t,
               controls,
               config: ON,
@@ -310,7 +308,7 @@ describe("CP-ocp-065 (switch on)", () => {
             })
             yield* controls.reached("r")
             yield* until("C's notice admitted into R", () => notices(w, w.root.id).pipe(Effect.map((list: any[]) => list.length >= 1)))
-            if (steer) yield* w.rt.sessions.prompt({ sessionID: w.root.id, text: "[[R]] a person's steer" })
+            if (steer) yield* w.rt.sessions.prompt({ sessionID: w.root.id, text: "[[R]] a person's steer" }).pipe(Effect.orDie)
             const before = w.rt.script.count("R")
             yield* w.rt.subagents.stop(w.root.id, { resume: true })
             yield* quiesce(w.rt)
@@ -329,7 +327,7 @@ describe("CP-ocp-065 (switch on)", () => {
       probe("T-4-async", (t) =>
         Effect.gen(function* () {
           let parentID = ""
-          const w: any = yield* newWorld({
+          const w: WorldType = yield* newWorld({
             trace: t,
             config: ON,
             rootPrompt: "[[R]] you launched C; wait",
@@ -382,7 +380,7 @@ describe("CP-ocp-065 (switch on)", () => {
     () =>
       probe("T-4-sync", (t) =>
         Effect.gen(function* () {
-          const w: any = yield* newWorld({
+          const w: WorldType = yield* newWorld({
             trace: t,
             config: ON,
             wake: true,
@@ -398,7 +396,7 @@ describe("CP-ocp-065 (switch on)", () => {
                     "A0: first answer",
                     Effect.gen(function* () {
                       const C = t.idOf("C")!
-                      yield* w.rt.sessions.prompt({ sessionID: C, text: "[[C]] a person's follow-up" })
+                      yield* w.rt.sessions.prompt({ sessionID: C as never, text: "[[C]] a person's follow-up" }).pipe(Effect.orDie, Effect.asVoid)
                     }),
                   ),
                 () => say("A1: second answer"),
@@ -428,7 +426,7 @@ describe("CP-ocp-065 (switch on)", () => {
       probe("T-2e", (t) =>
         Effect.gen(function* () {
           const controls = new Controls()
-          const w: any = yield* newWorld({
+          const w: WorldType = yield* newWorld({
             trace: t,
             controls,
             config: ON,
@@ -472,7 +470,7 @@ describe("CP-ocp-065 (switch on)", () => {
           yield* controls.release("c!-cleanup")
           expect(yield* Fiber.join(stop)).toBe(true)
           expect(yield* settledNot(w, C)).toBe(true)
-          expect(yield* w.rt.execution.isActive(C)).toBe(false)
+          expect(yield* w.rt.execution.isActive(C as never)).toBe(false)
           yield* quiesce(w.rt)
         }),
       ),

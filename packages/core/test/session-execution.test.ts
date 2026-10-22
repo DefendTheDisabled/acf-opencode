@@ -686,7 +686,54 @@ describe("SessionRestart background recovery", () => {
   )
 
   for (const shellFirst of [false, true]) {
-    for (const resumeAttempts of [1, 2]) {
+  // CP-ocp-065 C-4 (T-6): a transient admission failure is retried; exhausted retries mark the record evidence and
+  // exhausted, and a later replay admits it as a stored notice that never wakes the parent.
+  for (const failures of [1, Number.POSITIVE_INFINITY])
+    it.live(`C-4: delivery with ${failures === 1 ? "one transient failure" : "exhausted retries"}`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const jobs = yield* Job.Service
+        const sessions = yield* Session.Service
+        const parent = Session.ID.make(`ses_c4_parent_${failures === 1 ? "one" : "all"}`)
+        const child = Session.ID.make(`ses_c4_child_${failures === 1 ? "one" : "all"}`)
+        yield* seedSessions(database, [parent])
+        yield* seedSessions(database, [child], { parent_id: parent })
+        yield* jobs.start({
+          id: child,
+          type: "subagent",
+          recovery: { kind: "subagent", parentSessionID: parent, childSessionID: child, agent: "explore", description: "C-4" },
+          run: Effect.succeed("C-4 result"),
+        })
+        yield* jobs.wait({ id: child })
+        yield* jobs.background(child)
+        let attempts = 0
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const context = yield* buildExecution(scope, () => Effect.void, undefined, undefined, (admit) =>
+          Effect.suspend(() => (attempts++ < failures ? Effect.die(new Error("SQLITE_BUSY")) : admit)),
+        )
+        yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+        const inbox = yield* sessions.inbox(parent)
+        if (failures === 1) {
+          expect(attempts).toBe(2)
+          expect(inbox).toHaveLength(1)
+          expect(yield* jobs.pendingBackground).toEqual([])
+          return
+        }
+        expect(attempts).toBe(4)
+        expect(inbox).toHaveLength(0)
+        expect(yield* jobs.pendingBackground).toMatchObject([{ evidence: true, exhausted: true }])
+        // Replay after restart: admitted passively as evidence, then acknowledged.
+        const replay = yield* buildExecution(scope, () => Effect.die("an evidence notice must not wake the parent"))
+        yield* Context.get(replay, SessionRestart.Service).resumeSuspendedSessions
+        const replayed = yield* sessions.inbox(parent)
+        expect(replayed).toHaveLength(1)
+        expect(replayed[0]).toMatchObject({ type: "synthetic", payload: { metadata: { stored_notice: { producer: "subagent" } } } })
+        expect(yield* jobs.pendingBackground).toEqual([])
+      }),
+    )
+
+  for (const resumeAttempts of [1, 2]) {
       it.effect(
         `recovers a child's shell ${shellFirst ? "before" : "after"} its job record without bypassing attempt ${resumeAttempts + 1}`,
         () =>
@@ -1441,6 +1488,8 @@ function buildExecution(
   drain: (input: Parameters<SessionRunner.Interface["drain"]>[0]) => Effect.Effect<void, SessionRunner.RunError>,
   options?: SessionRestart.Options,
   overrideJobs?: Job.Interface,
+  // CP-ocp-065 C-4: wraps parent-notice admission, e.g. to inject transient failures.
+  wrap?: (effect: Effect.Effect<SessionMessage.ID, never>) => Effect.Effect<SessionMessage.ID, never>,
 ) {
   return Effect.gen(function* () {
     const database = yield* Database.Service
@@ -1454,10 +1503,12 @@ function buildExecution(
         const execution = yield* SessionExecution.Service
         return Session.Service.of({
           ...sessions,
-          synthetic: (input) =>
-            sessions
+          synthetic: (input) => {
+            const admit = sessions
               .synthetic({ ...input, resume: false })
-              .pipe(Effect.tap(() => (input.resume === false ? Effect.void : execution.wake(input.sessionID)))),
+              .pipe(Effect.tap(() => (input.resume === false ? Effect.void : execution.wake(input.sessionID))))
+            return wrap === undefined ? admit : (wrap(admit as never) as unknown as typeof admit)
+          },
         })
       }),
     )
