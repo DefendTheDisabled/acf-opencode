@@ -40,6 +40,8 @@ export interface Interface {
   ) => Effect.Effect<boolean>
   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
   readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  /** Resolves once the Session's execution active now, if any, settles; never waits for a successor (CP-ocp-065 C-3). */
+  readonly awaitCurrent: (sessionID: SessionSchema.ID) => Effect.Effect<void>
 }
 
 /** Routes execution from a Session ID to its selected instance's runner. */
@@ -84,6 +86,9 @@ export const layer = Layer.effect(
     const releaseOnCommit = (sessionID: SessionSchema.ID) => ({
       commit: () => store.release(sessionID),
     })
+    // CP-ocp-065 audit F1: the Job generation running when a deliberate interrupt was accepted. Its settled hook
+    // cancels only that generation, never a successor registered in the slot during cleanup.
+    const interrupted = new Map<SessionSchema.ID, number | undefined>()
     const drain = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
       force: boolean,
@@ -127,13 +132,15 @@ export const layer = Layer.effect(
           sessionID,
           Effect.gen(function* () {
             const outcome = terminal(exit, reason)
+            const generation = interrupted.get(sessionID)
+            interrupted.delete(sessionID)
             if (outcome.type === "succeeded") {
               yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID }, releaseOnCommit(sessionID))
               return
             }
             if (outcome.type === "interrupted") {
               // Deliberate stops release the claim; shutdown keeps it for restart continuity.
-              if (outcome.reason !== "shutdown") yield* jobs.cancel(sessionID)
+              if (outcome.reason !== "shutdown" && generation !== undefined) yield* jobs.cancel(sessionID, { generation })
               yield* bus.publish(
                 SessionEvent.Execution.Interrupted,
                 { sessionID, reason: outcome.reason },
@@ -159,8 +166,10 @@ export const layer = Layer.effect(
       isStopping: coordinator.isStopping,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
-          const interrupted = yield* coordinator.interrupt(sessionID, "user")
-          if (!options?.resume) return interrupted
+          const job = yield* jobs.get(sessionID)
+          const accepted = yield* coordinator.interrupt(sessionID, "user")
+          if (accepted) interrupted.set(sessionID, job?.status === "running" ? job.generation : undefined)
+          if (!options?.resume) return accepted
           // Resume steering input and between-turn control work from the interrupted
           // intent. Queued next-turn prompts stay parked: a steer-scoped drain never
           // promotes them, and a control item behind a queued prompt waits its turn.
@@ -170,14 +179,15 @@ export const layer = Layer.effect(
           // rows inside uninterruptible publications, so a steer row is either still
           // promotable here or was fully delivered and needs no resumption.
           const next = yield* SessionInbox.nextPromotable(db, sessionID, "input")
-          if (next === undefined) return interrupted
+          if (next === undefined) return accepted
           if (next.delivery === "steer" || next.type === "compaction" || next.type === "move")
             yield* coordinator.wake(sessionID, "steer")
-          return interrupted
+          return accepted
         }),
       resume: coordinator.run,
       wake: coordinator.wake,
       awaitIdle: coordinator.awaitIdle,
+      awaitCurrent: coordinator.awaitCurrent,
     })
   }),
 )
@@ -199,5 +209,6 @@ export const noopLayer = Layer.succeed(
     wake: () => Effect.void,
     interrupt: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
+    awaitCurrent: () => Effect.void,
   }),
 )

@@ -15,6 +15,8 @@ import { SubagentJob } from "../subagent-job.js"
 const CONTINUE_AFTER_SERVER_RESTART =
   "The server restarted while you were working. Continue from where you left off without repeating completed work."
 
+const SUPERSEDED = "the server restarted, and other work already held this subagent before its run could resume"
+
 const RESUME_EXHAUSTED = {
   type: "aborted",
   message: "Execution was interrupted repeatedly and will not be resumed automatically.",
@@ -164,7 +166,13 @@ export const layer = (options?: Options) =>
           yield* notify(background)
           return
         }
-        if (yield* execution.isActive(recovery.childSessionID)) return
+        // CP-ocp-065 audit F5: when other work already holds the child, this run cannot resume. Its caller is told
+        // so, rather than left waiting on a record nobody delivers or handed the other work's outcome.
+        const superseded = Effect.gen(function* () {
+          if ((yield* jobs.get(recovery.childSessionID))?.notificationID === background.notificationID) return
+          yield* notify({ status: "cancelled", cause: SUPERSEDED })
+        })
+        if (yield* execution.isActive(recovery.childSessionID)) return yield* superseded
         if (!(yield* prepareResume(recovery.childSessionID))) {
           yield* notify({ status: "error", error: RESUME_EXHAUSTED.message })
           return
@@ -173,7 +181,7 @@ export const layer = (options?: Options) =>
         // The recovered run uses the same sealed whole-run loop and run-bounded selection as a launched one.
         // Its observer is bound to the recovered generation (M3); restart's suspended set decides the wake.
         const accepted = yield* subagents.recover(background, recovery)
-        if (accepted === undefined) return
+        if (accepted === undefined) return yield* superseded
         yield* subagents.observe(recovery, accepted, {
           resume: () => (suspended.has(recovery.parentSessionID) ? false : undefined),
         })
@@ -197,8 +205,14 @@ export const layer = (options?: Options) =>
             // Admit shell outcomes before a recovered child can start its first model request.
             pending.toSorted((a, b) => Number(a.recovery.kind === "subagent") - Number(b.recovery.kind === "subagent")),
             Effect.fnUntraced(function* (background) {
-              if ((yield* jobs.get(background.id))?.status === "running") return
               const recovery = background.recovery
+              const current = yield* jobs.get(background.id)
+              // A subagent record of other work than the running slot is still this sweep's to settle (audit F5).
+              if (
+                current?.status === "running" &&
+                (recovery.kind === "shell" || current.notificationID === background.notificationID)
+              )
+                return
               yield* recovery.kind === "shell"
                 ? recoverShell(background, recovery)
                 : recoverSubagent(background, recovery, suspended)

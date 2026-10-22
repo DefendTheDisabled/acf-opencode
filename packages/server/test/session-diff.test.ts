@@ -29,6 +29,7 @@ it.live("serves turn diffs by user message with range validation", () =>
           active: Effect.succeed(new Set()),
           isActive: () => Effect.succeed(false),
           isStopping: () => Effect.succeed(false),
+          awaitCurrent: () => Effect.void,
           resume: () => Effect.void,
           wake: (sessionID) =>
             Effect.gen(function* () {

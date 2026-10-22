@@ -277,9 +277,13 @@ export const Plugin = {
               const blocked = yield* jobs
                 .block({ id: child.id, sessionID: context.sessionID, generation })
                 .pipe(
+                  // Bound to this call's generation: a slot already holding newer work is left running (audit F1).
                   Effect.onInterrupt(() =>
-                    Effect.all([sessions.interrupt(child.id), jobs.cancel(child.id, { generation })], {
-                      discard: true,
+                    Effect.gen(function* () {
+                      const current = yield* jobs.get(child.id)
+                      if (current?.status === "running" && current.generation === generation)
+                        yield* sessions.interrupt(child.id)
+                      yield* jobs.cancel(child.id, { generation })
                     }),
                   ),
                 )

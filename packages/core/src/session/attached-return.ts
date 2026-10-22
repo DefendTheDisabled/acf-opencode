@@ -80,7 +80,7 @@ export const admitted = Effect.fnUntraced(function* (
 })
 
 /** Durable subagent records parented by the session whose notices have not been admitted there. */
-export const owed = Effect.fnUntraced(function* (
+export const outstanding = Effect.fnUntraced(function* (
   jobs: Pick<Job.Interface, "pendingBackground">,
   db: DatabaseService,
   sessionID: SessionSchema.ID,
@@ -88,12 +88,15 @@ export const owed = Effect.fnUntraced(function* (
   const result: Job.Background[] = []
   for (const record of yield* jobs.pendingBackground) {
     if (record.recovery.kind !== "subagent" || record.recovery.parentSessionID !== sessionID) continue
-    if (record.evidence === true) continue
     if (yield* admitted(db, sessionID, record.notificationID)) continue
     result.push(record)
   }
   return result
 })
+
+/** Outstanding records the session still waits for: evidence never holds it (C-1). */
+export const owed = (jobs: Pick<Job.Interface, "pendingBackground">, db: DatabaseService, sessionID: SessionSchema.ID) =>
+  outstanding(jobs, db, sessionID).pipe(Effect.map((records) => records.filter((record) => record.evidence !== true)))
 
 /** Records parented by the session whose delivery was exhausted (C-4): the session's result says so. */
 export const undelivered = Effect.fnUntraced(function* (

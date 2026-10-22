@@ -373,6 +373,60 @@ describe("CP-ocp-065 (switch on)", () => {
     60_000,
   )
 
+  // Audit S2: when the check for A0's early send fails, A1 must not be sent early ahead of it; both are bundled,
+  // in order, into the final result.
+  it.live(
+    "T-4 async: a failed early check bundles later answers in order",
+    () =>
+      probe("T-4-async-failed-check", (t) =>
+        Effect.gen(function* () {
+          let parentID = ""
+          let failed = false
+          const follow = (prompt: string, label: string, inject: boolean) =>
+            Effect.gen(function* () {
+              const child = (yield* w.rt.sessions.list({ parentID: parentID as never }).pipe(Effect.orDie)).data[0]!
+              if (inject) {
+                const original = w.rt.store.messages
+                ;(w.rt.store as any).messages = (input: any) =>
+                  !failed && input.sessionID === child.id && input.afterSeq !== undefined
+                    ? Effect.sync(() => {
+                        failed = true
+                      }).pipe(Effect.andThen(Effect.die(new Error("injected early-check read failure"))))
+                    : original(input)
+              }
+              yield* w.call({ agent: "reviewer", description: "follow", prompt, sessionID: child.id }, label)
+            })
+          const w: WorldType = yield* newWorld({
+            trace: t,
+            config: ON,
+            rootPrompt: "[[R]] you launched C; wait",
+            steps: {
+              C: [
+                () => sayWithHook("A0: first answer", follow("[[C]] task two", "call-follow-1", true)),
+                () => sayWithHook("A1: second answer", follow("[[C]] task three", "call-follow-2", false)),
+                () => say("A2: third answer"),
+              ],
+            },
+          })
+          parentID = w.root.id
+          yield* w.call(
+            { agent: "reviewer", description: "child C", prompt: "[[C]] task one", background: true },
+            "call-launch",
+          )
+          yield* until("a notice into R", () => notices(w, w.root.id).pipe(Effect.map((list: any[]) => list.length >= 1)))
+          yield* quiesce(w.rt)
+          expect(failed).toBe(true)
+          const intoR: any[] = yield* notices(w, w.root.id)
+          expect(intoR).toHaveLength(1)
+          const text: string = intoR[0].text
+          expect(text).toContain(SubagentCompletion.EARLIER_HEADING)
+          expect(text.indexOf("A0: first answer")).toBeLessThan(text.indexOf("A1: second answer"))
+          expect(text.indexOf("A1: second answer")).toBeLessThan(text.indexOf("A2: third answer"))
+        }),
+      ),
+    60_000,
+  )
+
   // T-4 sync: a person's prompt joins the running foreground call; its result carries A0 under the earlier-answers
   // heading, then A1 under the final-answer heading (chronological).
   it.live(

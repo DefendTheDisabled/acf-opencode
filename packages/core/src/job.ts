@@ -184,6 +184,8 @@ export type Live = {
   readonly status: Status
   readonly recovery: Recovery
   readonly notificationID?: SessionMessage.ID
+  /** This generation's settled outcome, also once its slot is replaced or its entry acknowledged. */
+  readonly outcome: Effect.Effect<Info>
 }
 
 export interface Interface {
@@ -301,8 +303,10 @@ export const make = Effect.gen(function* () {
       return next
     })
 
+  // A generation whose initial prompt is not yet admitted (an unready gate) has no recoverable record: restart
+  // must never run a task that was never admitted (CP-ocp-065 audit F11). `ready` writes the record.
   const persistBackground = Effect.fnUntraced(function* (job: Active) {
-    if (!job.recovery || !job.info.notificationID) return
+    if (!job.recovery || !job.info.notificationID || !job.gate.ready) return
     yield* kv.set(`${backgroundPrefix}${job.info.notificationID}`, {
       id: job.info.id,
       notificationID: job.info.notificationID,
@@ -342,9 +346,9 @@ export const make = Effect.gen(function* () {
             ...(Exit.isFailure(exit) ? { error: errorText(exit.cause) } : {}),
           },
         }
+        if (status !== "cancelled") yield* persistBackground(next)
         // Waiters on an unready gate retry against the settled slot (CP-ocp-065 C-2).
         openGate(job.gate)
-        if (status !== "cancelled") yield* persistBackground(next)
         return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
       }),
     )
@@ -461,11 +465,15 @@ export const make = Effect.gen(function* () {
       Effect.fnUntraced(function* (jobs) {
         const job = find(jobs, id, generation)
         if (!job) return jobs
+        const opened = !job.gate.ready
         openGate(job.gate)
-        if (since === undefined || job.recovery?.kind !== "subagent") return jobs
-        const next = { ...job, recovery: { ...job.recovery, since } }
-        yield* persistBackground(next)
-        return new Map(jobs).set(id, next)
+        const next =
+          since === undefined || job.recovery?.kind !== "subagent"
+            ? job
+            : { ...job, recovery: { ...job.recovery, since } }
+        // The record a background generation could not write before its initial admission.
+        if (opened || next !== job) yield* persistBackground(next)
+        return next === job ? jobs : new Map(jobs).set(id, next)
       }),
     )
   })
@@ -528,7 +536,14 @@ export const make = Effect.gen(function* () {
   })
 
   const marksOf: Interface["marks"] = Effect.fn("Job.marks")(function* (key) {
-    return keyed(yield* SynchronizedRef.get(state.jobs), key)?.marks
+    const entry = keyed(yield* SynchronizedRef.get(state.jobs), key)
+    if (entry !== undefined || "id" in key) return entry?.marks
+    // A record recovered from an earlier process has no entry here: its durable marks.
+    const stored = yield* kv.get(`${backgroundPrefix}${key.notificationID}`)
+    if (stored === undefined) return undefined
+    const decoded = decodeBackground(stored)
+    if (!Result.isSuccess(decoded)) return undefined
+    return { evidence: decoded.success.evidence, exhausted: decoded.success.exhausted, cause: decoded.success.cause }
   })
 
   const live: Interface["live"] = SynchronizedRef.get(state.jobs).pipe(
@@ -542,6 +557,7 @@ export const make = Effect.gen(function* () {
                 status: job.info.status,
                 recovery: job.recovery,
                 ...(job.info.notificationID ? { notificationID: job.info.notificationID } : {}),
+                outcome: Deferred.await(job.done),
               },
             ]
           : [],
@@ -568,10 +584,11 @@ export const make = Effect.gen(function* () {
     )
   })
 
-  const removeBlock = Effect.fnUntraced(function* (input: BlockInput) {
+  // Bound to the blocked generation: a replacement slot keeps its own callers' blocks (CP-ocp-065 audit F1).
+  const removeBlock = Effect.fnUntraced(function* (input: BlockInput, generation: Scope.Closeable) {
     yield* SynchronizedRef.update(state.jobs, (jobs) => {
       const job = jobs.get(input.id)
-      if (!job || job.info.status !== "running" || job.isBackgrounded) return jobs
+      if (!job || job.scope !== generation || job.info.status !== "running" || job.isBackgrounded) return jobs
       return new Map(jobs).set(input.id, {
         ...job,
         blockingSessions: decrementSession(job.blockingSessions, input.sessionID),
@@ -604,7 +621,7 @@ export const make = Effect.gen(function* () {
       Deferred.await(result.wait.backgrounded).pipe(Effect.map((info) => ({ type: "backgrounded" as const, info }))),
     ).pipe(
       Effect.tap((outcome) => (outcome.type === "finished" ? consume(input.id, result.wait.generation) : Effect.void)),
-      Effect.ensuring(removeBlock(input)),
+      Effect.ensuring(removeBlock(input, result.wait.generation)),
     )
   })
 
@@ -681,8 +698,8 @@ export const make = Effect.gen(function* () {
             completed_at,
           },
         }
-        openGate(job.gate)
         yield* persistBackground(next)
+        openGate(job.gate)
         return [
           { info: snapshot(next), done: job.done, scope: job.scope, generation: job.scope },
           new Map(jobs).set(id, next),

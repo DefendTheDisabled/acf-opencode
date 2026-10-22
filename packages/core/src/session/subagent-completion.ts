@@ -49,14 +49,18 @@ export function final(message: SessionMessage.Info): message is SessionMessage.A
 const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
 
+/** An async launch still owed its result: its notice id, or (older receipts) its child. */
+export type Launch = { readonly notificationID?: string; readonly childID?: string }
+
 /**
  * Answer or yield (CP-ocp-065 C-2, v1 CP-032): a finished reply is an answer when every async subagent the child
  * launched before it has its result in the transcript before it. A launch is an async receipt of the subagent tool;
  * its result is the message whose ID is the receipt's notificationID (receipts without one match the first unmatched
- * completion notice of that child). Returns, per finished reply in order, whether it is an answer.
+ * completion notice of that child). `debt` holds launches made before these messages and still owed at their start
+ * (audit F2). Returns, per finished reply in order, whether it is an answer.
  */
-export function eligibility(messages: ReadonlyArray<SessionMessage.Info>) {
-  const pending: { readonly notificationID?: string; readonly childID?: string }[] = []
+export function eligibility(messages: ReadonlyArray<SessionMessage.Info>, debt: ReadonlyArray<Launch> = []) {
+  const pending: Launch[] = [...debt]
   const result = new Map<SessionMessage.ID, boolean>()
   for (const message of messages) {
     if (message.type === "synthetic") {
@@ -77,6 +81,9 @@ export function eligibility(messages: ReadonlyArray<SessionMessage.Info>) {
       const metadata = record(part.state.metadata)
       if (metadata?.status !== "running") continue
       if (metadata.receipt === "joined-async" || metadata.receipt === "joined-sync") continue
+      // A launch already counted in the debt (made as the run began) is one launch.
+      if (typeof metadata.notificationID === "string" && pending.some((launch) => launch.notificationID === metadata.notificationID))
+        continue
       pending.push({
         ...(typeof metadata.notificationID === "string" ? { notificationID: metadata.notificationID } : {}),
         ...(typeof metadata.sessionID === "string" ? { childID: metadata.sessionID } : {}),
@@ -90,8 +97,8 @@ export function eligibility(messages: ReadonlyArray<SessionMessage.Info>) {
  * Run-bounded selection (CP-ocp-065 C-2) over one run's messages in stored order: the result is the last finished
  * reply; earlier answers are the other finished replies that are answers, oldest first. Yields never appear.
  */
-export function select(messages: ReadonlyArray<SessionMessage.Info>) {
-  const answers = eligibility(messages)
+export function select(messages: ReadonlyArray<SessionMessage.Info>, debt: ReadonlyArray<Launch> = []) {
+  const answers = eligibility(messages, debt)
   const finals = messages.filter(final)
   const result = finals.at(-1)
   const earlier = finals.slice(0, -1).filter((message) => answers.get(message.id) === true)

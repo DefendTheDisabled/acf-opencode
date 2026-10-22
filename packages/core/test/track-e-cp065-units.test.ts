@@ -87,6 +87,29 @@ describe("CP-ocp-065 selection and the answer rule", () => {
     }),
   )
 
+  // Audit F2: a launch made before the run, still owed as it began, makes the run's waiting replies yields.
+  it.effect("launch debt carried into a run keeps its replies yields until the owed result arrives", () =>
+    Effect.sync(() => {
+      const waiting = reply("C: still waiting for G")
+      const answer = reply("C: G is done")
+      const debt = [{ notificationID: "msg_g_old" }]
+      const run = [user(), waiting, result("G", "msg_g_old"), answer]
+      const answers = SubagentCompletion.eligibility(run, debt)
+      expect(answers.get(waiting.id)).toBe(false)
+      expect(answers.get(answer.id)).toBe(true)
+      // Without the debt the same run would leak the waiting reply as an answer (the audit counterexample).
+      expect(SubagentCompletion.eligibility(run).get(waiting.id)).toBe(true)
+      expect(SubagentCompletion.select([...run.slice(0, 2), user(), ...run.slice(2)], debt).earlier).toEqual([])
+      // A launch counted in the debt and also seen in the run (made as the run began) is one launch.
+      const again = reply("C: done")
+      expect(
+        SubagentCompletion.eligibility([user(), launch("G", "msg_g_new"), result("G", "msg_g_new"), again], [
+          { notificationID: "msg_g_new" },
+        ]).get(again.id),
+      ).toBe(true)
+    }),
+  )
+
   it.effect("truncated output is not a finished reply; unknown is", () =>
     Effect.sync(() => {
       expect(SubagentCompletion.final(reply("cut", "length"))).toBe(false)
@@ -200,7 +223,9 @@ describe("CP-ocp-065 Job launch gate and generations", () => {
     }),
   )
 
-  jobsIt.live("a background launch registers its notice record at registration", () =>
+  // Audit F11: a background generation is background from registration, but its recoverable record is written
+  // only once its initial prompt is admitted (`ready`); an unadmitted generation that fails leaves no record.
+  jobsIt.live("a background launch writes its notice record once its initial admission succeeds", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service
       const hold = yield* Deferred.make<void>()
@@ -211,11 +236,29 @@ describe("CP-ocp-065 Job launch gate and generations", () => {
         background: true,
         run: Deferred.await(hold).pipe(Effect.as("bg")),
       })
-      expect(started.type).toBe("started")
-      const records = (yield* jobs.pendingBackground).filter((record) => record.id === "ses_bg")
-      expect(records).toHaveLength(1)
-      expect(records[0]?.status).toBe("running")
+      if (started.type !== "started") throw new Error("expected a new generation")
+      expect(started.info.notificationID).toBeDefined()
+      const records = () =>
+        jobs.pendingBackground.pipe(Effect.map((all) => all.filter((record) => record.id === "ses_bg")))
+      expect(yield* records()).toHaveLength(0)
+      yield* jobs.mark({ id: "ses_bg", generation: started.generation }, { cause: "kept" })
+      expect(yield* records()).toHaveLength(0)
+      yield* jobs.ready("ses_bg", started.generation, 7)
+      const written = yield* records()
+      expect(written).toHaveLength(1)
+      expect(written[0]).toMatchObject({ status: "running", cause: "kept", recovery: { since: 7 } })
       yield* Deferred.succeed(hold, undefined)
+
+      const failing = yield* jobs.attach({
+        id: "ses_bg2",
+        type: "subagent",
+        recovery: recovery("ses_bg2"),
+        background: true,
+        run: Effect.fail(new Error("admission failed")),
+      })
+      if (failing.type !== "started") throw new Error("expected a new generation")
+      expect((yield* failing.outcome).status).toBe("error")
+      expect((yield* jobs.pendingBackground).filter((record) => record.id === "ses_bg2")).toHaveLength(0)
     }),
   )
 })
