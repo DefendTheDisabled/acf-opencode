@@ -1,3 +1,4 @@
+import { ModelSelection } from "../../util/model-selection"
 import {
   BoxRenderable,
   RGBA,
@@ -1357,6 +1358,15 @@ export function Prompt(props: PromptProps) {
         if (newSession) newSession.gate = newSession.gate.then(send)
         else if (!(await attempt("Failed to send editor context", send))) return false
       }
+      // CP-ocp-053 C-10: a deliberate same-model selection rides the next ordinary prompt of the same session, agent
+      // and model; it is consumed once that prompt is admitted and kept if the prompt fails.
+      const intent = local.model.intent.get()
+      const selected = ModelSelection.metadataFor(intent, {
+        sessionID: target,
+        agent: agent.id,
+        providerID: selection.providerID,
+        modelID: selection.modelID,
+      })
       // The data layer admits optimistically: the prompt renders immediately
       // and rolls back if the server rejects it, so submission does not wait
       // on the network. On rejection the row is already rolled back; restore
@@ -1365,6 +1375,7 @@ export function Prompt(props: PromptProps) {
         .prompt({
           sessionID: target,
           text: inputText,
+          ...(selected === undefined ? {} : { metadata: selected }),
           files: entry.files,
           agents: entry.agents,
           skills: entry.skills?.length ? entry.skills : undefined,
@@ -1374,6 +1385,9 @@ export function Prompt(props: PromptProps) {
           // compaction setup. Cached state may still precede their SSE echoes;
           // the server makes an unchanged selection a no-op.
           prepare: commitModel,
+        })
+        .then(() => {
+          if (intent && selected) local.model.intent.consume(intent)
         })
         .catch((error) => (newSession ? newSession.recover(error) : fail("Failed to send prompt", error)))
       if (pendingEditorSelection) editor.markSelectionSent()

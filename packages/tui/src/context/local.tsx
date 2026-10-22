@@ -1,7 +1,8 @@
 import { createStore } from "solid-js/store"
 import { dedupeWith } from "effect/Array"
 import { createSimpleContext } from "./helper"
-import { batch, createMemo, onCleanup } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { ModelSelection } from "../util/model-selection"
 import { useEvent } from "./event"
 import path from "path"
 import { useTuiPaths } from "./runtime"
@@ -341,6 +342,31 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           setSessionSelection(sessionID, expected.agentID, undefined)
       }
 
+      // CP-ocp-053 C-10: a deliberate picker or cycle selection, attached to the next ordinary prompt; not persisted.
+      const [intent, setIntent] = createSignal<ModelSelection.Intent | undefined>()
+      const recordIntent = (model: { providerID: string; modelID: string }) => {
+        const current = currentSelection()
+        const selected = agent.current()
+        if (route.data.type !== "session" || !current || !selected) return
+        if (current.providerID !== model.providerID || current.modelID !== model.modelID) return
+        setIntent({
+          sessionID: route.data.sessionID,
+          agent: selected.id,
+          providerID: model.providerID,
+          modelID: model.modelID,
+        })
+      }
+      // Discarded on a session or agent change.
+      createEffect(() => {
+        const pending = intent()
+        if (!pending) return
+        const current = {
+          sessionID: route.data.type === "session" ? route.data.sessionID : undefined,
+          agent: agent.current()?.id,
+        }
+        if (!ModelSelection.stillCurrent(pending, current)) setIntent(undefined)
+      })
+
       onCleanup(event.on("session.model.selected", (evt) => reconcileSessionSelection(evt.data.sessionID)))
       onCleanup(event.on("session.agent.selected", (evt) => reconcileSessionSelection(evt.data.sessionID)))
 
@@ -422,7 +448,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (next >= recent.length) next = 0
           const val = recent[next]
           if (!val) return
-          selectModel({ ...val })
+          if (!selectModel({ ...val })) return
+          if (val.providerID !== current.providerID || val.modelID !== current.modelID) recordIntent(val)
         },
         cycleFavorite(direction: 1 | -1) {
           const favorites = preferences.favorite.filter((item) => isModelValid(item))
@@ -449,6 +476,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           const next = favorites[index]
           if (!next) return
           if (!selectModel({ ...next })) return
+          if (next.providerID !== current?.providerID || next.modelID !== current?.modelID) recordIntent(next)
           setPreferences("recent", recentModels(next, preferences.recent))
           void repository.addRecent(next).catch(() => undefined)
         },
@@ -461,6 +489,23 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               void repository.addRecent(model).catch(() => undefined)
             }
           })
+        },
+        /** A deliberate selection (the picker): `set`, then record the intent when the model is current. */
+        select(model: { providerID: string; modelID: string }) {
+          batch(() => {
+            if (!isModelValid(model)) return
+            if (!selectModel(model)) return
+            setPreferences("recent", recentModels(model, preferences.recent))
+            void repository.addRecent(model).catch(() => undefined)
+            recordIntent(model)
+          })
+        },
+        intent: {
+          get: intent,
+          /** Consumes the intent once its prompt is admitted, unless a newer selection replaced it meanwhile. */
+          consume(value: ModelSelection.Intent) {
+            if (intent() === value) setIntent(undefined)
+          },
         },
         toggleFavorite(model: { providerID: string; modelID: string }) {
           batch(() => {
