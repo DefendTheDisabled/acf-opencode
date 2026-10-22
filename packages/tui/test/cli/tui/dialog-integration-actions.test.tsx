@@ -505,3 +505,204 @@ test("an integration without actions renders its account screen as before", asyn
     fixture.app.renderer.destroy()
   }
 })
+
+// CP-ocp-058 S4: a grouped method's saved sign-ins show as one entry, only while the integration offers an action.
+
+const subscription = {
+  id: "subscription",
+  type: "oauth" as const,
+  label: "Sign in with Acme",
+  group: { label: "Acme subscription" },
+}
+const saved = (id: string, label: string, extra: { status?: { status: "needs_auth"; message: string } } = {}) => ({
+  type: "credential" as const,
+  method: "oauth" as const,
+  methodID: "subscription",
+  id,
+  label,
+  ...extra,
+})
+const keyRow = { type: "credential" as const, method: "key" as const, id: "cred_key", label: "Work key" }
+// Core lists the active row first, then the rest newest first.
+const pool = (input: Partial<IntegrationInfo> = {}) =>
+  acme({
+    methods: [subscription, key],
+    // Signing in again to one account saves a second row for it: two rows, one account.
+    connections: [saved("cred_one", "Claude one@example.com"), saved("cred_again", "Claude one@example.com"), keyRow],
+    ...input,
+  })
+const screenLines = (frame: string) => {
+  const lines = frame
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("Search"))
+  return lines.slice(lines.findIndex((line) => line.startsWith("Acme")) + 1)
+}
+
+test("groups a method's saved sign-ins into one entry with its label, the active mark and no count", async () => {
+  const external = {
+    type: "credential" as const,
+    method: "external" as const,
+    methodID: "subscription",
+    id: "cred_ext",
+    label: "External source",
+  }
+  const fixture = await renderConnect(pool({ connections: [...pool().connections, external] }))
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    const lines = screenLines(fixture.frame())
+    expect(lines.slice(0, 7)).toEqual([
+      "Add account",
+      "Manage accounts",
+      "Refresh usage",
+      "Connected accounts",
+      "● Acme subscription",
+      "External source",
+      "Work key",
+    ])
+    expect(fixture.frame()).not.toContain("Claude one@example.com")
+    expect(fixture.frame()).not.toMatch(/\b2 accounts\b|\(2\)/)
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("the grouped entry offers no rename or remove; the key row beneath keeps them", async () => {
+  const fixture = await renderConnect(pool())
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    for (const _ of [1, 2, 3]) fixture.app.mockInput.pressArrow("down")
+    await Bun.sleep(100)
+    fixture.app.mockInput.pressKey("r", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    await Bun.sleep(100)
+    expect(fixture.frame()).not.toContain("rename")
+    expect(fixture.frame()).not.toContain("Rename account")
+    expect(fixture.frame()).not.toContain("again to confirm")
+    expect(fixture.credentialRequests).toEqual([])
+    fixture.app.mockInput.pressArrow("down")
+    await fixture.app.waitForFrame((frame) => frame.includes("rename"))
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    await fixture.app.waitFor(() => fixture.credentialRequests.length > 0)
+    expect(fixture.credentialRequests).toEqual(["DELETE /api/credential/cred_key"])
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("selecting the grouped entry activates its newest row only when none of its rows is active", async () => {
+  // A key is active; the grouped rows follow newest first.
+  const fixture = await renderConnect(
+    pool({
+      connections: [keyRow, saved("cred_new", "Claude two@example.com"), saved("cred_old", "Claude one@example.com")],
+    }),
+  )
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    expect(screenLines(fixture.frame()).slice(3, 6)).toEqual(["Connected accounts", "Acme subscription", "● Work key"])
+    for (const _ of [1, 2, 3]) fixture.app.mockInput.pressArrow("down")
+    await Bun.sleep(100)
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitFor(() => fixture.credentialRequests.length > 0)
+    expect(fixture.credentialRequests).toEqual(["POST /api/credential/cred_new/activate"])
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+
+  const active = await renderConnect(pool())
+  try {
+    await active.app.waitForFrame(accountScreen)
+    await active.focus()
+    for (const _ of [1, 2, 3]) active.app.mockInput.pressArrow("down")
+    await Bun.sleep(100)
+    active.app.mockInput.pressEnter()
+    await Bun.sleep(200)
+    expect(active.credentialRequests).toEqual([])
+    expect(accountScreen(active.frame())).toBe(true)
+  } finally {
+    active.app.renderer.destroy()
+  }
+})
+
+test("a grouped entry whose row needs sign-in says so and opens the sign-in methods", async () => {
+  const fixture = await renderConnect(
+    pool({
+      connections: [
+        saved("cred_one", "Claude one@example.com", { status: { status: "needs_auth", message: "expired" } }),
+      ],
+    }),
+  )
+  try {
+    await fixture.app.waitForFrame((frame) => accountScreen(frame) && frame.includes("Sign in required"))
+    await fixture.focus()
+    for (const _ of [1, 2, 3]) fixture.app.mockInput.pressArrow("down")
+    await Bun.sleep(100)
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitForFrame((frame) => frame.includes("Connect Acme") && frame.includes("Sign in with Acme"))
+    expect(fixture.credentialRequests).toEqual([])
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("without an action, a grouped method's rows are listed one by one with rename and remove", async () => {
+  // A plugin that stopped offering its action still leaves a cleanup route in Connect (confirmation review MUST-2).
+  const fixture = await renderConnect(pool({ actions: undefined }))
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    expect(
+      screenLines(fixture.frame())
+        .slice(0, 5)
+        .map((line) => line.replace(/^●\s*/, "")),
+    ).toEqual(["Add account", "Connected accounts", "Claude one@example.com", "Claude one@example.com", "Work key"])
+    expect(fixture.frame()).not.toContain("Acme subscription")
+    fixture.app.mockInput.pressArrow("down")
+    await fixture.app.waitForFrame((frame) => frame.includes("rename"))
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    await fixture.app.waitFor(() => fixture.credentialRequests.length > 0)
+    expect(fixture.credentialRequests[0]).toMatch(/^DELETE \/api\/credential\/cred_(one|again)$/)
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("an open screen ungroups the rows when the integration stops offering its action", async () => {
+  const fixture = await renderConnect(pool())
+  try {
+    await fixture.app.waitForFrame((frame) => accountScreen(frame) && frame.includes("Acme subscription"))
+    await fixture.update(pool({ actions: undefined }))
+    await fixture.app.waitForFrame(
+      (frame) => !frame.includes("Acme subscription") && frame.includes("Claude one@example.com"),
+    )
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("a focused row folded into a group by an update can no longer be renamed or removed", async () => {
+  const fixture = await renderConnect(pool({ actions: undefined }))
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    fixture.app.mockInput.pressArrow("down")
+    await fixture.app.waitForFrame((frame) => frame.includes("rename"))
+    await fixture.update(pool())
+    await fixture.app.waitForFrame((frame) => frame.includes("Acme subscription"))
+    await Bun.sleep(100)
+    expect(fixture.frame()).not.toContain("rename")
+    fixture.app.mockInput.pressKey("r", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    fixture.app.mockInput.pressKey("d", { ctrl: true })
+    await Bun.sleep(150)
+    expect(fixture.frame()).not.toContain("Rename account")
+    expect(fixture.credentialRequests.filter((request) => !request.endsWith("cred_key"))).toEqual([])
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})

@@ -97,6 +97,34 @@ export function credentialConnections(integration: IntegrationInfo) {
   )
 }
 
+type CredentialConnection = ReturnType<typeof credentialConnections>[number]
+
+/**
+ * Saved sign-in rows shown as one entry, for OAuth methods that ask for a group (such as "Claude subscription").
+ * Rows keep Core's order: the active row first, then newest first. Grouping applies only while the integration offers
+ * an action, since the entry has no rename or remove and the plugin's action is what manages the rows; without one,
+ * every row is listed with its own controls. The entry carries no count: one account can have several saved rows.
+ */
+export function connectionGroups(integration: IntegrationInfo) {
+  if (integrationActions(integration).length === 0) return []
+  const labels = new Map(
+    integration.methods.flatMap((method) =>
+      method.type === "oauth" && method.group ? [[method.id, method.group.label] as const] : [],
+    ),
+  )
+  const groups = new Map<string, { value: string; label: string; rows: CredentialConnection[] }>()
+  for (const connection of credentialConnections(integration)) {
+    const label = connection.method === "oauth" && connection.methodID ? labels.get(connection.methodID) : undefined
+    if (label === undefined) continue
+    const group = groups.get(label) ?? { value: groupValue(label), label, rows: [] }
+    group.rows.push(connection)
+    groups.set(label, group)
+  }
+  return [...groups.values()]
+}
+
+const groupValue = (label: string) => `group:${label}`
+
 // A count keeps several long labels from squeezing the integration name off the row.
 export function connectionSummary(integration: IntegrationInfo) {
   const connections = integration.connections
@@ -203,13 +231,24 @@ function manageConnections(
     )
     // Rows come from the live store, which integration updates refresh while this screen is open.
     const live = () => current() ?? integration
+    const groups = () => connectionGroups(live())
+    const grouped = () => new Set(groups().flatMap((group) => group.rows.map((row) => row.id)))
+    // Rename and remove act on saved sign-ins listed on their own. "Add account", an action and a grouped entry carry
+    // values that are not credential IDs; a row that an update has just folded into a group no longer qualifies either.
     const credentialRow = (value: string | undefined) =>
-      credentialConnections(live()).some((connection) => connection.id === value)
+      credentialConnections(live()).some((connection) => connection.id === value) && !grouped().has(value ?? "")
+    const active = () => credentialConnections(live())[0]?.id
+    const select = (connection: CredentialConnection) => {
+      if (connection.status?.url) return void openUrl(connection.status.url).catch(toast.error)
+      if (connection.status) return selectMethod(live(), location, dialog, onConnected, "add")
+      if (active() === connection.id) return
+      void client.api.credential.activate({ credentialID: connection.id }).catch(toast.error)
+    }
 
     return (
       <DialogSelect
         title={integration.name}
-        current={credentialConnections(live())[0]?.id}
+        current={groups().find((group) => group.rows.some((row) => row.id === active()))?.value ?? active()}
         focusCurrent={false}
         preserveSelection
         onMove={(option) => {
@@ -240,7 +279,24 @@ function manageConnections(
                 onConnected,
               }),
           })),
+          // A grouped entry stands for "use this sign-in method", not one account: selecting it activates the method's
+          // active row, else its newest; which account serves stays the plugin's choice, made in its action.
+          ...groups().map((group) => {
+            const row = group.rows[0]
+            return {
+              title: group.label,
+              value: group.value,
+              footer: row?.status ? "Sign in required →" : undefined,
+              footerColor: row?.status ? theme.text.feedback.warning.base : undefined,
+              category: "Connected accounts",
+              onSelect: () => {
+                const now = connectionGroups(live()).find((item) => item.value === group.value)?.rows[0]
+                if (now) select(now)
+              },
+            }
+          }),
           ...credentialConnections(live())
+            .filter((connection) => !grouped().has(connection.id))
             .toSorted((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
             .map((connection) => {
               const confirming = deleting() === connection.id
@@ -254,12 +310,7 @@ function manageConnections(
                 category: "Connected accounts",
                 bg: confirming ? theme.background.action.destructive.focused : undefined,
                 fg: confirming ? theme.text.action.destructive.focused : undefined,
-                onSelect: () => {
-                  if (connection.status?.url) return void openUrl(connection.status.url).catch(toast.error)
-                  if (connection.status) return selectMethod(live(), location, dialog, onConnected, "add")
-                  if (credentialConnections(live())[0]?.id === connection.id) return
-                  void client.api.credential.activate({ credentialID: connection.id }).catch(toast.error)
-                },
+                onSelect: () => select(connection),
               }
             }),
         ]}
