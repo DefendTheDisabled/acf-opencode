@@ -514,7 +514,11 @@ const subscription = {
   label: "Sign in with Acme",
   group: { label: "Acme subscription" },
 }
-const saved = (id: string, label: string, extra: { status?: { status: "needs_auth"; message: string } } = {}) => ({
+const saved = (
+  id: string,
+  label: string,
+  extra: { status?: { status: "needs_auth"; message: string }; methodID?: string } = {},
+) => ({
   type: "credential" as const,
   method: "oauth" as const,
   methodID: "subscription",
@@ -704,5 +708,85 @@ test("a focused row folded into a group by an update can no longer be renamed or
     expect(fixture.credentialRequests.filter((request) => !request.endsWith("cred_key"))).toEqual([])
   } finally {
     fixture.app.renderer.destroy()
+  }
+})
+
+test("each grouped method is its own entry, even when two share a label", async () => {
+  const personal = { ...subscription, id: "personal", group: { label: "Subscription" } }
+  const work = { ...subscription, id: "work", label: "Sign in for work", group: { label: "Subscription" } }
+  const plain = { id: "plain", type: "oauth" as const, label: "Other sign-in" }
+  const fixture = await renderConnect(
+    pool({
+      methods: [personal, work, plain, key],
+      connections: [
+        saved("cred_personal", "Claude personal@example.com", { methodID: "personal" }),
+        saved("cred_work_new", "Claude work@example.com", { methodID: "work" }),
+        saved("cred_work_old", "Claude work@example.com", { methodID: "work" }),
+        saved("cred_plain", "Plain row", { methodID: "plain" }),
+        keyRow,
+      ],
+    }),
+  )
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    expect(screenLines(fixture.frame()).slice(3, 8)).toEqual([
+      "Connected accounts",
+      "● Subscription",
+      "Subscription",
+      "Plain row",
+      "Work key",
+    ])
+    // The second entry is the work method's: selecting it activates that method's newest row, though the personal
+    // method's row is active.
+    for (const _ of [1, 2, 3, 4]) fixture.app.mockInput.pressArrow("down")
+    await Bun.sleep(100)
+    fixture.app.mockInput.pressEnter()
+    await fixture.app.waitFor(() => fixture.credentialRequests.length > 0)
+    expect(fixture.credentialRequests).toEqual(["POST /api/credential/cred_work_new/activate"])
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
+test("removing the action while the grouped entry is focused gives the newly focused row its rename and remove", async () => {
+  // With a key: the focus lands on the key row.
+  const keyed = await renderConnect(pool())
+  try {
+    await keyed.app.waitForFrame((frame) => accountScreen(frame) && frame.includes("Acme subscription"))
+    await keyed.focus()
+    for (const _ of [1, 2, 3]) keyed.app.mockInput.pressArrow("down")
+    await Bun.sleep(100)
+    expect(keyed.frame()).not.toContain("rename")
+    await keyed.update(pool({ actions: undefined }))
+    await keyed.app.waitForFrame((frame) => !frame.includes("Acme subscription") && frame.includes("rename"))
+    keyed.app.mockInput.pressKey("r", { ctrl: true })
+    await keyed.app.waitForFrame((frame) => frame.includes("Rename account"))
+  } finally {
+    keyed.app.renderer.destroy()
+  }
+
+  // Without a key: the focus lands on one of the method's own rows, which can be removed at once.
+  const rows = await renderConnect(
+    pool({ connections: [saved("cred_one", "Claude one@example.com"), saved("cred_again", "Claude one@example.com")] }),
+  )
+  try {
+    await rows.app.waitForFrame((frame) => accountScreen(frame) && frame.includes("Acme subscription"))
+    await rows.focus()
+    for (const _ of [1, 2, 3]) rows.app.mockInput.pressArrow("down")
+    await Bun.sleep(100)
+    await rows.update(
+      pool({
+        actions: undefined,
+        connections: [saved("cred_one", "Claude one@example.com"), saved("cred_again", "Claude one@example.com")],
+      }),
+    )
+    await rows.app.waitForFrame((frame) => !frame.includes("Acme subscription") && frame.includes("rename"))
+    rows.app.mockInput.pressKey("d", { ctrl: true })
+    rows.app.mockInput.pressKey("d", { ctrl: true })
+    await rows.app.waitFor(() => rows.credentialRequests.length > 0)
+    expect(rows.credentialRequests[0]).toMatch(/^DELETE \/api\/credential\/cred_(one|again)$/)
+  } finally {
+    rows.app.renderer.destroy()
   }
 })

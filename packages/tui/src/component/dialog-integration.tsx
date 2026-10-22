@@ -34,7 +34,7 @@ import {
 } from "../ui/dialog"
 import { DialogAlert } from "../ui/dialog-alert"
 import { DialogPrompt } from "../ui/dialog-prompt"
-import { DialogSelect } from "../ui/dialog-select"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { Link } from "../ui/link"
 import { useToast } from "../ui/toast"
 import { errorMessage } from "../util/error"
@@ -112,18 +112,20 @@ export function connectionGroups(integration: IntegrationInfo) {
       method.type === "oauth" && method.group ? [[method.id, method.group.label] as const] : [],
     ),
   )
+  // One entry per method: two methods sharing a label stay separate choices.
   const groups = new Map<string, { value: string; label: string; rows: CredentialConnection[] }>()
   for (const connection of credentialConnections(integration)) {
-    const label = connection.method === "oauth" && connection.methodID ? labels.get(connection.methodID) : undefined
-    if (label === undefined) continue
-    const group = groups.get(label) ?? { value: groupValue(label), label, rows: [] }
+    const method = connection.method === "oauth" ? connection.methodID : undefined
+    const label = method === undefined ? undefined : labels.get(method)
+    if (method === undefined || label === undefined) continue
+    const group = groups.get(method) ?? { value: groupValue(method), label, rows: [] }
     group.rows.push(connection)
-    groups.set(label, group)
+    groups.set(method, group)
   }
   return [...groups.values()]
 }
 
-const groupValue = (label: string) => `group:${label}`
+const groupValue = (methodID: string) => `group:${methodID}`
 
 // A count keeps several long labels from squeezing the integration name off the row.
 export function connectionSummary(integration: IntegrationInfo) {
@@ -237,6 +239,13 @@ function manageConnections(
     // values that are not credential IDs; a row that an update has just folded into a group no longer qualifies either.
     const credentialRow = (value: string | undefined) =>
       credentialConnections(live()).some((connection) => connection.id === value) && !grouped().has(value ?? "")
+    // Follow the selector's own focus. An update that removes the focused entry moves the focus without onMove, so
+    // `selected` could otherwise keep a grouped entry's or an action's value while a row is focused, hiding its controls.
+    const [menu, setMenu] = createSignal<DialogSelectRef<string>>()
+    createEffect(() => {
+      const value = menu()?.selected?.value
+      if (value !== undefined) setSelected(value)
+    })
     const active = () => credentialConnections(live())[0]?.id
     const select = (connection: CredentialConnection) => {
       if (connection.status?.url) return void openUrl(connection.status.url).catch(toast.error)
@@ -251,6 +260,7 @@ function manageConnections(
         current={groups().find((group) => group.rows.some((row) => row.id === active()))?.value ?? active()}
         focusCurrent={false}
         preserveSelection
+        ref={setMenu}
         onMove={(option) => {
           setSelected(option.value)
           setDeleting(undefined)
