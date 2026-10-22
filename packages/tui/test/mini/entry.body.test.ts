@@ -532,6 +532,27 @@ describe("run entry body", () => {
     })
   })
 
+  // CP-ocp-053 G-15: a call whose response was not accepted renders as an ordinary failure with its own message.
+  for (const tool of ["shell", "glob", "mcp_custom"])
+    test(`renders a not-run ${tool} call as its error`, () => {
+      const message = "Tool not run: the response that requested it was not accepted (reason: content-filter)."
+      const input: Record<string, string> = tool === "shell" ? { command: "rm -rf build" } : { pattern: "**/*" }
+      const body = entryBody(
+        toolCommit({
+          tool,
+          phase: "final",
+          toolState: "error",
+          state: {
+            status: "error",
+            input,
+            error: { type: "tool.not-run", message },
+            metadata: { not_run: { reason: "content-filter" }, received_input: input },
+          },
+        }),
+      )
+      expect(body).toMatchObject({ type: "text", content: expect.stringContaining(message) })
+    })
+
   test("renders glob failures as the raw error under the existing header", () => {
     expect(
       entryBody(

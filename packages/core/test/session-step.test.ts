@@ -49,10 +49,16 @@ for (const fixture of [
       const files = [RelativePath.make("changed.ts")]
       let captures = 0
       let executions = 0
+      // G-11: each snapshot records how many tool bodies had finished when it was taken.
+      const order: string[] = []
       const steps = yield* SessionStep.make.pipe(
         Effect.provide(
           Layer.mock(Snapshot.Service)({
-            capture: () => Effect.sync(() => (captures++ === 0 ? start : end)),
+            capture: () =>
+              Effect.sync(() => {
+                order.push(`capture:${executions}`)
+                return captures++ === 0 ? start : end
+              }),
             files: (input) => {
               expect(input).toEqual({ from: start, to: end })
               return Effect.succeed(files)
@@ -109,10 +115,12 @@ for (const fixture of [
             retry: () => Effect.void,
             request: LLM.request({ model: model.model, prompt: "Run one tool", toolChoice: fixture.toolChoice }),
             options: {},
+            // Yields before finishing, so a snapshot taken without waiting for the tool would see it unfinished.
             executeTool: () =>
-              Effect.sync(() => {
+              Effect.gen(function* () {
+                for (let index = 0; index < 20; index++) yield* Effect.yieldNow
                 executions++
-                return { content: [{ type: "text", text: "Completed tool" }] }
+                return { content: [{ type: "text" as const, text: "Completed tool" }] }
               }),
           },
           retry: (_cause, _error, retry) =>
@@ -124,6 +132,8 @@ for (const fixture of [
       expect(Exit.isSuccess(result)).toBe(fixture.finish === "stop")
       // CP-ocp-053 gate: a call runs only from an accepted response, so a content-filter finish runs nothing.
       const ran = fixture.finish === "stop" && fixture.toolChoice !== "none"
+      // G-11: the start snapshot precedes every admission; the end snapshot follows settlement.
+      expect(order).toEqual(["capture:0", `capture:${ran ? 1 : 0}`])
       expect(executions).toBe(ran ? 1 : 0)
       if (Exit.isSuccess(result))
         expect(result.value).toEqual(
@@ -136,6 +146,16 @@ for (const fixture of [
         .from(SessionMessageTable)
         .where(eq(SessionMessageTable.id, assistantMessageID))
         .get()
+      // G-10: on the last allowed step an admitted call still returns upstream's disabled-tools error.
+      if (fixture.toolChoice === "none")
+        expect(message?.data).toMatchObject({
+          content: [
+            {
+              type: "tool",
+              state: { status: "error", error: { message: "Tools are disabled after the maximum agent steps" } },
+            },
+          ],
+        })
       expect(message?.data).toMatchObject({
         finish: fixture.finish,
         tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } },
