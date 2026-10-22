@@ -3,7 +3,8 @@
 // original request has, in one scrolling viewport with it, so even a maximum-length reason leaves the body and the
 // native choices reachable; that body comes from the declined call (only once the loaded current call is
 // `request_access`), not from the current call that stays the request's source; and the native choices are untouched.
-// Mount pattern from permission-metadata-prompt.test.tsx.
+// Mount pattern from permission-metadata-prompt.test.tsx. Most tests mount the prompt directly under the test root; the
+// `dock` mount reproduces the session screen around it, for what a short terminal really shows (tests at the end).
 import type { PermissionRequest } from "@opencode/client"
 import { DiffRenderable, ScrollBoxRenderable, TextRenderable, type Renderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
@@ -28,6 +29,10 @@ const reason = "The stale build output blocks the retry."
 const declined = { type: "tool" as const, messageID: "msg_declined", id: "call_declined" }
 const current = { type: "tool" as const, messageID: "msg_current", id: "call_current" }
 const raised = { reason, originalRequestID: "per_declined", originalSource: declined }
+// The reason the native walk (Artifacts_Agents/scripts/cp061/steps.psd1) petitions with, for the dock tests that mirror
+// its captures.
+const walkReason =
+  "Needed to finish the requested change: re-run acf_consent_fixture C7 now that the first request expired unanswered."
 const diff =
   "--- a/auth.ts\n+++ b/auth.ts\n@@ -1,2 +1,2 @@\n-const allow = false\n+const allow = true\n export { allow }\n"
 
@@ -93,10 +98,23 @@ function request(input: Partial<PermissionRequest> = {}): PermissionRequest {
   }
 }
 
+// The native walk's fixture request: a plugin tool whose body is the generic metadata rows, as an ordinary ask or as
+// the petition for it.
+function consent(petition: boolean) {
+  const resources = ["acf_consent_fixture:C7:p61n"]
+  const input = { query: "consent display", limit: 5 }
+  return request({
+    action: "acf_consent_fixture",
+    resources,
+    save: resources,
+    metadata: petition ? { input, petition: { ...raised, reason: walkReason } } : { input },
+  })
+}
+
 async function mountPrompt(
   root: string,
   input: PermissionRequest,
-  options: { width?: number; height?: number; messages?: unknown[]; bottom?: boolean } = {},
+  options: { width?: number; height?: number; messages?: unknown[]; bottom?: boolean; dock?: boolean } = {},
 ) {
   const replies: unknown[] = []
   const ready = Promise.withResolvers<void>()
@@ -135,7 +153,27 @@ async function mountPrompt(
     )
     return (
       <InteractivityProvider enabled={true}>
-        {options.bottom ? (
+        {options.dock ? (
+          // The session screen around its permission prompt (routes/session/index.tsx:1517-1597, app.tsx:1373-1442): a
+          // tab row, the session column with bottom padding, a transcript that takes what is left, a one-row jump line
+          // and a dock that never shrinks, then the DevTools bar. Unlike the plain mount, the prompt is not shrunk to
+          // the screen here, and the fullscreen overlay measures from the bottom edge.
+          <box width="100%" height="100%" flexDirection="column" backgroundColor={theme.background.base}>
+            <box height={1} flexShrink={0}>
+              <text>tabs</text>
+            </box>
+            <box flexGrow={1} minHeight={0} paddingBottom={1} paddingLeft={2} paddingRight={2}>
+              <box flexGrow={1} minHeight={0} />
+              <box height={1} flexShrink={0} />
+              <box flexShrink={0}>
+                <PermissionPrompt request={input} />
+              </box>
+            </box>
+            <box height={1} flexShrink={0} backgroundColor={theme.background.base}>
+              <text>devtools</text>
+            </box>
+          </box>
+        ) : options.bottom ? (
           // The session screen puts the prompt at the bottom of a full-height column, which is where the fullscreen
           // overlay measures from.
           <box width="100%" height="100%" justifyContent="flex-end">
@@ -248,6 +286,38 @@ async function wheelTo(prompt: Mounted, marker: string) {
     frames.push(flat(prompt))
   }
   return frames
+}
+
+// One screen row without the prompt's left border, padding and scrollbar glyph, spaces collapsed.
+function rowText(line: string) {
+  return line
+    .replace(/^[\s│┃▌]+/, "")
+    .replace(/[\s\u2580-\u259f]+$/, "")
+    .replace(/\s+/g, " ")
+}
+
+// The rows the prompt's own box covers, top to bottom; rows below the screen are not captured.
+function boxRows(prompt: Mounted) {
+  const box = node(prompt, "session.permission")
+  return prompt.app
+    .captureCharFrame()
+    .split("\n")
+    .slice(box.y, box.y + box.height)
+    .map(rowText)
+}
+
+function textsIn(root: Renderable) {
+  return descendants(root).filter((item): item is TextRenderable => item instanceof TextRenderable)
+}
+
+// The petition's two texts. A text draws one row per wrapped line from its own y whatever height the layout gives it,
+// so the reason has to start below the label's last wrapped line, not merely below the label's own y.
+function petitionTexts(prompt: Mounted) {
+  const texts = textsIn(viewport(prompt).content)
+  const head = texts.find((item) => item.plainText === label)
+  const body = texts.find((item) => item.plainText === walkReason)
+  if (!head || !body) throw new Error(`Petition texts missing\n${prompt.app.captureCharFrame()}`)
+  return { head, body }
 }
 
 test.each([44, 100])("shows the petition above the declined call's command at %i columns", async (width) => {
@@ -402,13 +472,16 @@ const scope = "END_OF_SCOPE"
 const maxReason = `${"wipe the stale cache and retry ".repeat(20).slice(0, 600 - ending.length)}${ending}`
 const farMessages = [declinedCall(`git push --force origin main # ${scope}`), currentMessage]
 
+// These mount the prompt directly under the test root, where its box shrinks to fit the screen, so even a 12-row screen
+// keeps its choices on it. The session screen's dock does not shrink the prompt: the dock tests at the end mount that
+// layout and record what a short terminal really shows.
 test.each([
   { width: 44, height: 30 },
   { width: 44, height: 12 },
   { width: 100, height: 30 },
   { width: 100, height: 12 },
 ])(
-  "a maximum-length reason and the declined command stay reachable above fixed choices at $width x $height",
+  "plain mount: a max-length reason and the declined command stay reachable above fixed choices at $width x $height",
   async (size) => {
     await using tmp = await tmpdir()
     const prompt = await mountPrompt(tmp.path, request({ metadata: { petition: { ...raised, reason: maxReason } } }), {
@@ -731,5 +804,148 @@ test("a petition's body comes from the declined call only once the loaded curren
     } finally {
       prompt.app.renderer.destroy()
     }
+  }
+})
+
+// On the session screen the prompt sits in a dock that never shrinks (routes/session/index.tsx:1597), below a tab row
+// and a one-row jump line and above the DevTools bar (app.tsx:1440), and SessionQuestion caps it at 15 rows. A short
+// terminal therefore clips the prompt's lower rows, choices and hints included, for any request that fills the cap:
+// the native 44x12 captures show it for an ordinary ask (02-ask) and for the petition (04-petition) alike. These tests
+// mount that layout (`dock`) and record it. The clipping, and the fullscreen overlay's lack of room, are inherited,
+// not something the petition adds or fixes.
+test("a 12-row terminal clips the choices of an ordinary ask and of a petition alike", async () => {
+  await using tmp = await tmpdir()
+  const seen: { y: number; height: number }[] = []
+  for (const petition of [false, true]) {
+    const prompt = await mountPrompt(tmp.path, consent(petition), {
+      width: 44,
+      height: 12,
+      dock: true,
+      messages: transcript,
+    })
+    try {
+      await prompt.app.waitForFrame((frame) => frame.includes("Permission required"))
+      await settle(prompt)
+      const box = node(prompt, "session.permission")
+      seen.push({ y: box.y, height: box.height })
+      // The prompt starts under the tab row and the jump line, keeps all 15 rows, and its choices lie below the screen.
+      expect(box.y).toBe(2)
+      expect(box.height).toBe(15)
+      expect(node(prompt, "session.permission.actions").y).toBeGreaterThanOrEqual(12)
+      expect(boxRows(prompt).join("\n")).not.toContain("Allow once")
+      // What fits is the label and the start of the reason, and the keyboard answers the choices out of sight.
+      if (petition) expect(flat(prompt)).toContain(`${label} Needed to finish`)
+      prompt.app.mockInput.pressEnter()
+      await prompt.app.waitFor(() => prompt.replies.length === 1)
+      expect(prompt.replies).toEqual([{ decision: "once" }])
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  }
+  // The same place and size: the clipping is the dock's, not the petition's.
+  expect(seen[1]).toEqual(seen[0])
+})
+
+test.each([
+  { kind: "ordinary ask", petition: false, height: 12 },
+  { kind: "petition", petition: true, height: 12 },
+  { kind: "petition", petition: true, height: 13 },
+])(
+  "fullscreen on a $height-row terminal ($kind) leaves the body at most one row and draws nothing over the choices",
+  async (scenario) => {
+    await using tmp = await tmpdir()
+    const prompt = await mountPrompt(tmp.path, consent(scenario.petition), {
+      width: 44,
+      height: scenario.height,
+      dock: true,
+      messages: transcript,
+    })
+    try {
+      await prompt.app.waitForFrame((frame) => frame.includes("Permission required"))
+      await settle(prompt)
+      prompt.app.mockInput.pressKey("f", { ctrl: true })
+      await prompt.app.waitForFrame((frame) => frame.includes("minimize"))
+      await settle(prompt)
+
+      // Inherited from the overlay's geometry, for an ordinary ask as for a petition: the screen less its first and
+      // last row, 5 of them the choices and hints and 5 the padding, header and gap, so the scrolling body is left one
+      // row at most (none to spare at 12 rows, where its content is clamped to that row).
+      const box = node(prompt, "session.permission")
+      expect([box.y, box.height]).toEqual([1, scenario.height - 2])
+      expect(viewport(prompt).viewport.height).toBeLessThanOrEqual(1)
+
+      // The label and the reason do not draw over one another: the reason starts below the label's last wrapped line.
+      if (scenario.petition) {
+        const { head, body } = petitionTexts(prompt)
+        expect(body.y).toBeGreaterThanOrEqual(head.y + head.virtualLineCount)
+      }
+
+      // Nor is either drawn onto the fixed choices and hints: the rows around them are blank, the choices row holds
+      // exactly the choices and the hints row only the hints. A petition's body row is blank or a clean start of the
+      // label, never the two texts mixed.
+      const rows = boxRows(prompt)
+      expect(rows.slice(0, 4)).toEqual(["", "△ Permission required", "⚙ Call tool acf_consent_fixture", ""])
+      if (scenario.petition) expect(rows[4] === "" || label.startsWith(rows[4] ?? "?")).toBe(true)
+      expect([rows.at(-5), rows.at(-4), rows.at(-3), rows.at(-1)]).toEqual([
+        "",
+        "Allow once Always allow Reject",
+        "",
+        "",
+      ])
+      expect(rows.at(-2)).toMatch(/^ctrl\+f minimize/)
+      expect("ctrl+f minimize ⇆ select enter confirm".startsWith(rows.at(-2) ?? "?")).toBe(true)
+
+      // The same key returns to the collapsed prompt, whose choices the keyboard still answers.
+      prompt.app.mockInput.pressKey("f", { ctrl: true })
+      await prompt.app.waitFor(() => prompt.app.renderer.root.findDescendantById("session.permission")?.height === 15)
+      prompt.app.mockInput.pressEnter()
+      await prompt.app.waitFor(() => prompt.replies.length === 1)
+      expect(prompt.replies).toEqual([{ decision: "once" }])
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  },
+)
+
+test("on a 24-row terminal the dock shows the choices and fullscreen shows the whole petition", async () => {
+  await using tmp = await tmpdir()
+  const prompt = await mountPrompt(tmp.path, consent(true), { width: 44, height: 24, dock: true, messages: transcript })
+  try {
+    await shown(prompt)
+    await settle(prompt)
+    // Collapsed: the prompt and its choices are on screen above the DevTools row. Its scrolling body shows the label
+    // and the start of the reason; the end of the reason is a scroll away.
+    const actions = node(prompt, "session.permission.actions")
+    expect(actions.y + actions.height).toBeLessThan(23)
+    expect(prompt.app.captureCharFrame().split("\n")[actions.y]?.replace(/\s+/g, " ")).toContain(
+      "Allow once Always allow Reject",
+    )
+    expect(flat(prompt)).toContain(label)
+    expect(flat(prompt)).not.toContain("unanswered.")
+
+    // Fullscreen: the body's 12 rows hold the label (2 rows), the reason (5), a gap and the input rows (2), so nothing
+    // is a scroll away and the choices and hints stay intact beneath.
+    prompt.app.mockInput.pressKey("f", { ctrl: true })
+    await prompt.app.waitForFrame((frame) => frame.includes("minimize"))
+    await settle(prompt)
+    const view = viewport(prompt)
+    expect(view.viewport.height).toBe(12)
+    expect(view.scrollHeight).toBeLessThanOrEqual(view.viewport.height)
+    for (const text of textsIn(view.content))
+      expect(text.y + text.virtualLineCount).toBeLessThanOrEqual(view.viewport.y + view.viewport.height)
+    const whole = flat(prompt)
+    for (const part of [label, "Needed to finish the requested", "unanswered.", "5}"]) expect(whole).toContain(part)
+    const rows = boxRows(prompt)
+    expect(rows.at(-5)).toBe("")
+    expect(rows.at(-4)).toBe("Allow once Always allow Reject")
+    expect(rows.at(-2)).toMatch(/^ctrl\+f minimize/)
+
+    prompt.app.mockInput.pressKey("f", { ctrl: true })
+    await prompt.app.waitForFrame((frame) => frame.includes("ctrl+f fullscreen"))
+    prompt.app.mockInput.pressEnter()
+    await prompt.app.waitFor(() => prompt.replies.length === 1)
+    expect(prompt.replies).toEqual([{ decision: "once" }])
+  } finally {
+    prompt.app.renderer.destroy()
   }
 })

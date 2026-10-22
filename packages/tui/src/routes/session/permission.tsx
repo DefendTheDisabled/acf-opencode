@@ -169,10 +169,12 @@ function MetadataBody(props: { display: MetadataDisplay; flat?: boolean }) {
 // outside it. In one viewport the choices stay fixed and the reason and the body both stay reachable, by the wheel or
 // in fullscreen. Only a petition uses it, so an ordinary request lays out exactly as before. The right padding keeps
 // the last column of every wrapped row clear of the scrollbar: measured at 44 columns, text came out one column wider
-// than the space left beside the bar, so the bar covered the last column ("... the agent will wai").
+// than the space left beside the bar, so the bar covered the last column ("... the agent will wai"). The wrapper keeps
+// one row: given none (fullscreen on a 12-row terminal), the scrolling content is clamped to one row and the label and
+// the reason are drawn over each other.
 function PetitionBody(props: { children: JSX.Element }) {
   return (
-    <box flexDirection="column" gap={1}>
+    <box flexDirection="column" gap={1} minHeight={1}>
       <Scroll>
         <box flexDirection="column" gap={1} paddingRight={1}>
           {props.children}
