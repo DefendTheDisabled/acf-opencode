@@ -19,6 +19,7 @@ import { ConfigAgentPlugin } from "../config/plugin/agent.js"
 import { ConfigCommandPlugin } from "../config/plugin/command.js"
 import { ConfigCompactionPlugin } from "../config/plugin/compaction.js"
 import { ConfigRetryPlugin } from "../config/plugin/retry.js"
+import { ConfigContentFilterPlugin } from "../config/plugin/content-filter.js"
 import { ConfigFormatterPlugin } from "../config/plugin/formatter.js"
 import { ConfigImagePlugin } from "../config/plugin/image.js"
 import { ConfigInstructionPlugin } from "../config/plugin/instruction.js"
@@ -63,6 +64,7 @@ import { Ripgrep } from "../ripgrep.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
 import { SessionRetrySettings } from "../session/retry-settings.js"
+import { SessionContentFilter } from "../session/content-filter.js"
 import { SessionInstructions } from "../session/instructions.js"
 import { SubagentJob } from "../session/subagent-job.js"
 import { Shell } from "../shell.js"
@@ -147,6 +149,7 @@ const services = [
   Session.Service,
   SessionCompaction.Service,
   SessionRetrySettings.Service,
+  SessionContentFilter.Service,
   SessionInstructions.Service,
   SubagentJob.Service,
   Shell.Service,
@@ -202,6 +205,7 @@ export const requirements = LayerNode.group([
   Session.node,
   SessionCompaction.node,
   SessionRetrySettings.node,
+  SessionContentFilter.node,
   SessionInstructions.node,
   SubagentJob.node,
   Shell.node,
@@ -268,6 +272,7 @@ const post = [
   ConfigCommandPlugin.Plugin,
   ConfigCompactionPlugin.Plugin,
   ConfigRetryPlugin.Plugin,
+  ConfigContentFilterPlugin.Plugin,
   ConfigFormatterPlugin.Plugin,
   ConfigImagePlugin.Plugin,
   ConfigLocationWatcherPlugin.Plugin,

@@ -525,18 +525,21 @@ export async function runNonInteractivePrompt(input: Input) {
         }
         if (interrupted || permissionRejected || formCancelled) continue
         flushStep()
+        // A failed step is a diagnostic; the run's outcome sets the exit status, since a later step can recover it
+        // (CP-ocp-053 C-13).
         emittedError = true
-        process.exitCode = 1
         if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
         continue
       }
       if (event.type === "session.execution.failed") {
         if (input.compatibility === "v1" && (v1InvalidOutput || permissionRejected || formCancelled)) return
         flushStep()
-        if (!emittedError && !formCancelled) {
-          emittedError = true
+        if (!formCancelled) {
           process.exitCode = 1
-          if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
+          if (!emittedError) {
+            emittedError = true
+            if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
+          }
         }
         return
       }
@@ -544,11 +547,13 @@ export async function runNonInteractivePrompt(input: Input) {
         if (input.compatibility === "v1" && (permissionRejected || formCancelled)) return
         if (event.data.reason === "user" && interrupted) process.exitCode = 130
         // A declined tool call ends the step with an interruption; it was already reported above.
-        if (event.data.reason !== "user" && !emittedError && !permissionRejected && !formCancelled) {
-          emittedError = true
+        if (event.data.reason !== "user" && !permissionRejected && !formCancelled) {
           process.exitCode = 1
-          const error = { type: "aborted" as const, message: `Session interrupted: ${event.data.reason}` }
-          if (!emit("error", time, { error })) UI.error(error.message)
+          if (!emittedError) {
+            emittedError = true
+            const error = { type: "aborted" as const, message: `Session interrupted: ${event.data.reason}` }
+            if (!emit("error", time, { error })) UI.error(error.message)
+          }
         }
         return
       }
@@ -675,9 +680,23 @@ export async function runNonInteractivePrompt(input: Input) {
       // only a consequence of our own rejection; it was already reported above.
       if (message.error && !emittedError && !permissionRejected && !formCancelled) {
         emittedError = true
-        process.exitCode = 1
         if (!emit("error", timestamp, { error: message.error })) UI.error(message.error.message)
       }
+    }
+    // The status follows the run's final outcome, not each step: an earlier failed step a later one recovered does
+    // not fail the run (CP-ocp-053 C-13).
+    if (!permissionRejected && !formCancelled && process.exitCode !== 130) {
+      const last = projected.messages.findLastIndex((message) => message.type === "assistant")
+      const idle = projected.messages.findLast(
+        (message, index): message is Extract<SessionMessageInfo, { type: "idle" }> =>
+          message.type === "idle" && index > last,
+      )
+      const assistant = last === -1 ? undefined : projected.messages[last]
+      const failed =
+        idle !== undefined
+          ? idle.outcome !== "succeeded"
+          : assistant?.type === "assistant" && assistant.error !== undefined
+      if (failed) process.exitCode = 1
     }
     return {
       found: projected.found,

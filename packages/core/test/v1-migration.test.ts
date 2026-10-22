@@ -715,6 +715,42 @@ describe("V1Migration.transformSession", () => {
     expect(result.session.model).toEqual(existing.model)
   })
 
+  // CP-ocp-053 C-15 (R-26): a refused v1 response is never sent to a model again, including through the kept text.
+  test("leaves refused assistants out of the retained compaction tail", () => {
+    const tailUser = user("msg_000000000035aaaaaaaaaaaaaa", {}, 1)
+    const refusedByFinish = assistant("msg_000000000036aaaaaaaaaaaaaa", tailUser.id, { finish: "content-filter" }, 2)
+    const refusedByError = assistant(
+      "msg_000000000037aaaaaaaaaaaaaa",
+      tailUser.id,
+      { finish: "stop", error: { name: "ContentFilterError", data: { message: "blocked" } } },
+      3,
+    )
+    const failed = assistant(
+      "msg_000000000038aaaaaaaaaaaaaa",
+      tailUser.id,
+      { finish: "stop", error: { name: "UnknownError", data: { message: "other" } } },
+      4,
+    )
+    const compact = user("msg_000000000039aaaaaaaaaaaaaa", {}, 5)
+    const summary = assistant("msg_000000000040aaaaaaaaaaaaaa", compact.id, { summary: true }, 6)
+    const result = transform(
+      [summary, compact, failed, refusedByError, refusedByFinish, tailUser],
+      [
+        part("prt_1", tailUser.id, { type: "text", text: "question" }),
+        part("prt_2", refusedByFinish.id, { type: "text", text: "refused text" }),
+        part("prt_3", refusedByFinish.id, { type: "reasoning", text: "refused reasoning", time: { start: 2 } }),
+        part("prt_4", refusedByError.id, { type: "text", text: "refused by error" }),
+        part("prt_5", failed.id, { type: "text", text: "kept after another failure" }),
+        part("prt_6", compact.id, { type: "compaction", auto: true, tail_start_id: tailUser.id }),
+        part("prt_7", summary.id, { type: "text", text: "summary" }),
+      ],
+    )
+    const compaction = result.messages.find((message) => message.type === "compaction")
+    expect(compaction?.data).toMatchObject({
+      metadata: { recent: "[User]: question\n\n[Assistant]: kept after another failure" },
+    })
+  })
+
   test("skips malformed rows, reports exact identifiers, and still backfills session aggregates", () => {
     const good = user(
       "msg_000000000030aaaaaaaaaaaaaa",

@@ -3,7 +3,7 @@ export * as AcfDelegation from "./plugin.js"
 import { ToolFailure } from "@opencode/ai"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Effect, Predicate, Schema } from "effect"
+import { Context as EffectContext, Effect, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
@@ -23,6 +23,22 @@ import { DelegationText } from "./text.js"
 //   own execution still checks depth, permission and ownership, then creates or resumes the child.
 
 const name = SubagentTool.name
+
+/** Metadata key on a child's admitted resume prompt marking the caller's explicit model choice (CP-ocp-053 C-9). */
+export const SELECTION_KEY = "task_model_selection"
+
+/**
+ * One subagent call's explicit model choice, carried down that call's fiber to the child's prompt hook (CP-ocp-053
+ * C-9, P-22). It belongs to the call: no other caller's prompt can see it, it ends with the call, and it crosses
+ * Locations because providing a Location's services leaves it in place.
+ */
+interface Carrier {
+  child: string | undefined
+  used: boolean
+}
+const Selection = EffectContext.Reference<Carrier | undefined>("@opencode/AcfDelegation/Selection", {
+  defaultValue: () => undefined,
+})
 
 export const Input = Schema.Struct({
   agent: Schema.String.annotate({ description: DelegationText.field.agent }),
@@ -200,9 +216,17 @@ export const Plugin = {
               if (slot !== undefined && governed.cap !== undefined && !budget.reserve(slot, governed.cap))
                 return yield* fail(DelegationText.refusal.budgetExhausted(budget.used(slot), governed.cap))
               const state = { committed: false }
+              // The caller chose the child's model: a named profile, or its own raw `model` for a target with no
+              // listed profiles. Never the governed default, which no caller chose (CP-ocp-053 §3.5.4).
+              const carrier: Carrier | undefined =
+                governed.record?.explicit === true || input.model !== undefined
+                  ? { child: undefined, used: false }
+                  : undefined
               // Upstream reports the child once, after creating or switching it and before prompting it.
               const progress = (update: Tool.Metadata) =>
                 Effect.gen(function* () {
+                  if (carrier !== undefined && carrier.child === undefined && typeof update.sessionID === "string")
+                    carrier.child = update.sessionID
                   if (!state.committed && typeof update.sessionID === "string") {
                     yield* Effect.sync(() => {
                       state.committed = true
@@ -225,7 +249,8 @@ export const Plugin = {
                   }
                   yield* context.progress(update)
                 })
-              return yield* restore(original(governed.upstream, { ...context, progress })).pipe(
+              const run = original(governed.upstream, { ...context, progress })
+              return yield* restore(carrier === undefined ? run : Effect.provideService(run, Selection, carrier)).pipe(
                 Effect.onExit(() =>
                   Effect.sync(() => {
                     if (!state.committed && slot !== undefined) budget.release(slot)
@@ -261,6 +286,15 @@ export const Plugin = {
         tool.description = DelegationText.withCatalog(entries)
       })
     yield* ctx.session.hook("context", hook)
+    // Marks the admitted resume prompt of the call that chose the child's model explicitly, once, for that child only.
+    yield* ctx.session.hook("prompt", (event) =>
+      Effect.gen(function* () {
+        const carrier = yield* Selection
+        if (carrier === undefined || carrier.used || carrier.child !== event.sessionID) return
+        carrier.used = true
+        event.metadata = { ...event.metadata, [SELECTION_KEY]: true }
+      }),
+    )
     yield* ctx.session.hook("compaction", hook)
     yield* ctx.session.hook("generate", hook)
   }),

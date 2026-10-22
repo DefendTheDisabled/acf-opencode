@@ -1,6 +1,7 @@
 export * as SessionContext from "./context.js"
 
 import { Model } from "../model.js"
+import { Provider } from "@opencode/schema/provider"
 import { Permission } from "../permission.js"
 import { Context, Effect, Layer } from "effect"
 import { Agent } from "../agent.js"
@@ -17,6 +18,7 @@ import { ReferenceInstructions } from "../reference/instructions.js"
 import { SkillInstructions } from "../skill/instructions.js"
 import { Tool } from "../tool.js"
 import { AgentNotFoundError } from "./error.js"
+import { SessionContentFilter } from "./content-filter.js"
 import { SessionHistory } from "./history.js"
 import { InstructionEntry } from "./instruction-entry.js"
 import { SessionMessage } from "./message.js"
@@ -32,10 +34,22 @@ export interface Selection {
   readonly tools: Tool.Snapshot
 }
 
+/** A configured content-filter plan whose fallback, if any, has resolved (CP-ocp-053 §3.3). */
+export interface FilterPlan extends SessionContentFilter.Configured {
+  readonly resolved?: SessionRunnerModel.Resolved
+}
+
 export interface Loaded {
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
+  /** The serving model: the user's selection, or its content-filter fallback while one serves (CP-ocp-053 §3.2). */
   readonly model: SessionRunnerModel.Resolved
+  /** The user's resolved selection; equal to `model` unless a fallback serves. */
+  readonly selected?: SessionRunnerModel.Resolved
+  /** The selected model's content-filter plan, when configured. */
+  readonly plan?: FilterPlan
+  /** The highest `seq` among the history entries this request consumes. */
+  readonly watermark?: number
   readonly initial: string
   readonly messages: ReadonlyArray<SessionMessage.Info>
   readonly tools: Tool.Snapshot
@@ -53,6 +67,10 @@ export interface Interface {
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
   readonly resolveModel: (
+    session: SessionSchema.Info,
+  ) => Effect.Effect<SessionRunnerModel.Resolved, SessionRunnerModel.Error>
+  /** The model that serves the session's next request: its selection, or a content-filter fallback (CP-ocp-053). */
+  readonly resolveServing: (
     session: SessionSchema.Info,
   ) => Effect.Effect<SessionRunnerModel.Resolved, SessionRunnerModel.Error>
   /** Selects auxiliary title capabilities without instruction or tool preflight. */
@@ -88,8 +106,65 @@ const layer = Layer.effect(
     const skillInstructions = yield* SkillInstructions.Service
     const store = yield* SessionStore.Service
     const registry = yield* Tool.Service
+    const filter = yield* SessionContentFilter.Service
 
     const resolveModel = (session: SessionSchema.Info) => models.resolve(session, model.available)
+
+    // CP-ocp-053 §3.3: an unresolvable fallback is logged once per process and its pair ignored.
+    const ignored = new Set<string>()
+    const plan = Effect.fn("SessionContext.contentFilterPlan")(function* (
+      session: SessionSchema.Info,
+      selected: SessionRunnerModel.Resolved,
+    ): Effect.fn.Return<FilterPlan | undefined> {
+      const configured = SessionContentFilter.configured(filter.get().setting, selected.ref)
+      if (!configured?.fallback) return configured
+      const target = configured.fallback
+      const info = (yield* model.available()).find(
+        (item) => item.providerID === target.providerID && item.id === target.id,
+      )
+      // P-6: the fallback keeps the selection's variant when it lists it, else its own default.
+      const variant =
+        selected.ref.variant !== undefined && info?.variants?.some((item) => item.id === selected.ref.variant)
+          ? selected.ref.variant
+          : undefined
+      // Resolved exactly as a session selecting the fallback would be; an unavailable fallback does not resolve.
+      const resolved = yield* models
+        .resolve(
+          {
+            ...session,
+            model: Model.Ref.make({
+              providerID: Provider.ID.make(target.providerID),
+              id: Model.ID.make(target.id),
+              ...(variant === undefined ? {} : { variant }),
+            }),
+          },
+          model.available,
+        )
+        .pipe(Effect.orElseSucceed(() => undefined))
+      if (resolved) return { ...configured, resolved }
+      const key = `${selected.ref.providerID}/${selected.ref.id}=${target.providerID}/${target.id}`
+      if (!ignored.has(key)) {
+        ignored.add(key)
+        yield* Effect.logWarning("content-filter fallback does not resolve; the pair is ignored", { pair: key })
+      }
+      return undefined
+    })
+
+    // CP-ocp-053 §3.2: which model serves is known before history is read, so history is selected for it.
+    const serving = Effect.fn("SessionContext.serving")(function* (session: SessionSchema.Info) {
+      const selected = yield* resolveModel(session)
+      const filterPlan = yield* plan(session, selected)
+      if (!filterPlan?.resolved) return { selected, served: selected, plan: filterPlan }
+      const state = SessionContentFilter.episode({
+        rows: yield* SessionContentFilter.rows(db, session.id),
+        child: session.parentID !== undefined,
+        selected: selected.ref,
+        apiID: selected.model.id,
+      })
+      return { selected, served: state.serving ? filterPlan.resolved : selected, plan: filterPlan }
+    })
+
+    const resolveServing = (session: SessionSchema.Info) => serving(session).pipe(Effect.map((result) => result.served))
 
     const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (session: SessionSchema.Info) {
       const agent = yield* agents.get(Agent.ID.make("title"))
@@ -160,24 +235,27 @@ const layer = Layer.effect(
     })
 
     const load = Effect.fn("SessionContext.load")(function* (selection: Selection) {
-      const model = yield* resolveModel(selection.session)
+      const resolved = yield* serving(selection.session)
       const history = yield* SessionHistory.entriesForRunner(
         db,
         selection.session.id,
         selection.instructions,
-        model.ref,
+        resolved.served.ref,
       )
       return {
         session: selection.session,
         agent: selection.agent,
-        model,
+        model: resolved.served,
+        selected: resolved.selected,
+        plan: resolved.plan,
+        watermark: history.entries.reduce((high, entry) => Math.max(high, entry.seq), 0),
         initial: history.initial,
         messages: history.entries.map((entry) => entry.message),
         tools: selection.tools,
       }
     })
 
-    return Service.of({ select, load, resolveModel, selectTitle, request })
+    return Service.of({ select, load, resolveModel, resolveServing, selectTitle, request })
   }),
 )
 
@@ -199,6 +277,7 @@ export const node = makeLocationNode({
     McpTool.node,
     ReferenceInstructions.node,
     SessionRunnerModel.node,
+    SessionContentFilter.node,
     SessionModelRequest.node,
     SessionStore.node,
     SkillInstructions.node,

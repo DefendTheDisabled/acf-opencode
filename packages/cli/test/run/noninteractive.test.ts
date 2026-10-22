@@ -554,6 +554,40 @@ describe("runNonInteractivePrompt", () => {
     ])
   })
 
+  // CP-ocp-053 C-13 (R-23): the exit status follows the run's outcome; a failed step is a diagnostic.
+  test("exits 0 when a later step recovers a failed step, reporting the step once", async () => {
+    const output = await capture({
+      format: "json",
+      turn: (inboxID) => [prompted(inboxID), stepStarted(), stepFailed("The response was blocked"), settled()],
+    })
+    const errors = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "error")
+    expect(errors).toHaveLength(1)
+    expect(output.exitCode).toBe(0)
+  })
+
+  test("exits 1 when the run fails after a failed step, without a duplicate message", async () => {
+    const output = await capture({
+      format: "json",
+      turn: (inboxID) => [
+        prompted(inboxID),
+        stepStarted(),
+        stepFailed("The response was blocked"),
+        executionFailed("The response was blocked"),
+      ],
+    })
+    const errors = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "error")
+    expect(errors).toHaveLength(1)
+    expect(output.exitCode).toBe(1)
+  })
+
   // CP-ocp-053 §3.1 (G-20): a call from a rejected response was never called, so it shows the input it arrived with
   // and no run time.
   test("renders a not-run tool with its received input and no run time", async () => {

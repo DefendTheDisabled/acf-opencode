@@ -39,6 +39,8 @@ export type Outcome = Data.TaggedEnum<{
   RecoverFull: {}
   Compacted: {}
   OutputLimit: { readonly needsContinuation: boolean }
+  /** A content-filter refusal the recovery policy answers (CP-ocp-053 §3.2); `Step.Failed` is already published. */
+  Refused: { readonly action: "newer" | "retry" | "switch" }
 }>
 export const Outcome = Data.taggedEnum<Outcome>()
 
@@ -56,6 +58,15 @@ interface Input {
     started: boolean,
   ) => Effect.Effect<{ readonly retry: false } | SessionRunnerRetry.Decision>
   readonly recoverContinuation: boolean
+  /**
+   * Content-filter recovery (CP-ocp-053 §3.2), called only for a content-filter finish with nothing interrupted or
+   * declined. Returns the amended step error and the action; `end` keeps the terminal failure.
+   */
+  readonly refusal?: (finish: {
+    readonly error: SessionError.Error
+    readonly category?: string
+    readonly explanation?: string
+  }) => Effect.Effect<{ readonly error: SessionError.Error; readonly action: "end" | "newer" | "retry" | "switch" }>
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
   readonly recoverOverflow: Effect.Effect<boolean>
 }
@@ -262,6 +273,20 @@ export const make = Effect.gen(function* () {
         if (toolFailure) yield* publisher.failUnsettledTools(toolFailure)
         if (interrupted) yield* publisher.failAssistant(STEP_INTERRUPTED)
 
+        // Content-filter recovery decides before the failure is stored, so `Step.Failed` carries the amended text.
+        const blocked = publisher.record()
+        const refusal =
+          input.refusal && blocked.finish?.finish === "content-filter" && blocked.failure && !interrupted
+            ? yield* restore(
+                input.refusal({
+                  error: blocked.failure,
+                  category: blocked.finish.category,
+                  explanation: blocked.finish.explanation,
+                }),
+              )
+            : undefined
+        if (refusal) publisher.replaceFailure(refusal.error)
+
         // Parsers may leave unfinished calls without an execution event.
         if (llmError || (Exit.isSuccess(stream) && !recorded.providerFailed)) {
           const missing = yield* publisher.failUnsettledTools(RESULT_MISSING, "hosted")
@@ -316,6 +341,7 @@ export const make = Effect.gen(function* () {
         }
         if (tools.interrupted && tools.failure) return yield* Effect.failCause(tools.failure)
         if (tools.interrupted && Exit.isFailure(joined)) return yield* Effect.failCause(joined.cause)
+        if (refusal && refusal.action !== "end") return Outcome.Refused({ action: refusal.action })
         if (record.failure) return yield* new StepFailedError({ error: record.failure })
         const needsContinuation = input.prepared.request.toolChoice?.type !== "none" && record.needsContinuation
         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })

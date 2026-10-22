@@ -68,6 +68,9 @@ export interface StepRecord {
     readonly rawFinish?: string
     readonly native?: SessionMessage.Native
     readonly tokens: ReturnType<typeof SessionUsage.tokens>
+    /** A content-filter finish's policy area and explanation, kept for the refusal decision (CP-ocp-053 C-1). */
+    readonly category?: string
+    readonly explanation?: string
   }
   readonly needsContinuation: boolean
 }
@@ -447,6 +450,11 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     if (stepFailure === undefined) stepFailure = error
   })
 
+  /** Replaces the step's recorded failure, as the content-filter decision amends its text (CP-ocp-053 §3.2). */
+  const replaceFailure = (error: SessionError.Error) => {
+    stepFailure = error
+  }
+
   const publishStepFailure = Effect.fnUntraced(function* (details?: {
     readonly cost?: Money.USD
     readonly tokens?: ReturnType<typeof SessionUsage.tokens>
@@ -622,6 +630,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
           rawFinish: event.reason.raw,
           native: native(event.providerMetadata),
           tokens: SessionUsage.tokens(event.usage),
+          category: event.reason.category,
+          explanation: event.reason.explanation,
         }
         if (event.reason.normalized === "content-filter") {
           providerFailed = true
@@ -744,6 +754,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     failIncompleteTools,
     admit,
     notRun,
+    replaceFailure,
     received,
     settleMalformed,
     hasProviderError: () => providerFailed,

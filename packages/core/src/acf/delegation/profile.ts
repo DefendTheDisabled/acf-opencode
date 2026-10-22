@@ -21,7 +21,10 @@ export const Record = Schema.Struct({
   agent: Schema.String,
   parentID: Schema.String,
   selectedAt: Schema.Number,
-  /** Set only when a caller named the profile; Track D (content-filter recovery) keys its count restart on it. */
+  /**
+   * Set only when a caller named the profile. Content-filter recovery does not read it: a timestamp is no stable
+   * transcript position, so the explicit choice is marked on the admitted resume prompt instead (CP-ocp-053 C-9).
+   */
   lastExplicitAt: Schema.Number.pipe(optional),
 })
 const decode = Schema.decodeUnknownOption(Record)

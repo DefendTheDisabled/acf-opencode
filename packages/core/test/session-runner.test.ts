@@ -42,6 +42,8 @@ import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionNotice } from "@opencode/core/session/notice"
+import { SessionContentFilter } from "@opencode/core/session/content-filter"
+import { TuiEvent } from "@opencode/schema/tui-event"
 import { SessionRevert } from "@opencode/core/session/revert"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -488,6 +490,7 @@ const layer = Layer.unwrap(
         Snapshot.node,
         SessionCompaction.node,
         SessionRetrySettings.node,
+        SessionContentFilter.node,
         LayerNodePlatform.llmClient,
         SessionRunnerLLM.node,
         SessionExecution.node,
@@ -7725,5 +7728,197 @@ describe("accepted-response tool gate (CP-ocp-053)", () => {
         ),
       ]),
     )
+  })
+})
+describe("content-filter recovery (CP-ocp-053)", () => {
+  const PAIR = { models: { "fake/fake-model": "fake/replacement" } }
+  const configure = (setting: SessionContentFilter.Setting) =>
+    Effect.gen(function* () {
+      const filter = yield* SessionContentFilter.Service
+      yield* filter.transform((editor) => editor.configure(setting))
+    })
+  let refusals = 0
+  const refusal = (text = "Refused text") => {
+    const id = `text-refused-${++refusals}`
+    return TestLLM.complete(
+      { reason: { normalized: "content-filter", category: "cyber" } },
+      LLMEvent.textStart({ id }),
+      LLMEvent.textDelta({ id, text }),
+      LLMEvent.textEnd({ id }),
+    )
+  }
+  const blocked = (action: string) =>
+    `The response was blocked by the provider's content filter. ${action} Category: cyber.`
+  const NOTICE =
+    "Anthropic's content filter blocked your last response (category: cyber), so it was discarded. Continue working, using your discretion to stay productive while avoiding further blocks."
+  const records = (s: Scenario) =>
+    s.context.pipe(
+      Effect.map((messages) =>
+        messages.flatMap((message) =>
+          message.type === "synthetic" && message.metadata?.content_filter !== undefined ? [message] : [],
+        ),
+      ),
+    )
+  const assistantErrors = (s: Scenario) =>
+    s.context.pipe(
+      Effect.map((messages) =>
+        messages.flatMap((message) => (message.type === "assistant" ? [message.error?.message] : [])),
+      ),
+    )
+  const requestedModels = (s: Scenario) => s.requests.map((request) => String(request.model.id))
+  const requestTexts = (request: LLMRequest | undefined) => JSON.stringify(request?.messages ?? [])
+
+  scenario("R-1: three retries, then the fourth refusal switches to the fallback, which answers", function* (s) {
+    yield* configure(PAIR)
+    const toasts = yield* s.bus
+      .subscribe(TuiEvent.ToastShow)
+      .pipe(Stream.take(4), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
+    yield* s.llm.push(refusal(), refusal(), refusal(), refusal(), TestLLM.text("Fallback answer", "text-fallback"))
+    yield* s.runPrompt("Do the work")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "fake-model", "fake-model", "fake-model", "replacement"])
+    expect(yield* assistantErrors(s)).toEqual([
+      blocked("Retrying automatically (1 of 3)."),
+      blocked("Retrying automatically (2 of 3)."),
+      blocked("Retrying automatically (3 of 3)."),
+      blocked("Continuing this turn on replacement."),
+      undefined,
+    ])
+    const stored = yield* records(s)
+    expect(stored.map((row) => (row.metadata?.content_filter as { action: string }).action)).toEqual([
+      "retry",
+      "retry",
+      "retry",
+      "switch",
+    ])
+    expect(stored.every((row) => row.text === NOTICE)).toBe(true)
+    expect(stored.every((row) => SessionNotice.is(row))).toBe(true)
+    // Refused content is never sent again; the notice is.
+    for (const request of s.requests.slice(1)) expect(requestTexts(request)).not.toContain("Refused text")
+    expect(requestTexts(s.requests[1])).toContain("Anthropic's content filter blocked your last response")
+    expect(Array.from(yield* Fiber.join(toasts)).map((event) => event.data.message)).toEqual([
+      "build: Anthropic's content filter blocked fake-model. Retrying (1 of 3).",
+      "build: Anthropic's content filter blocked fake-model. Retrying (2 of 3).",
+      "build: Anthropic's content filter blocked fake-model. Retrying (3 of 3).",
+      "build: Anthropic's content filter blocked fake-model. Continuing on replacement.",
+    ])
+    // The user's selection is unchanged: the fallback serves by a load-time override (P-5).
+    expect((yield* s.context).some((message) => message.type === "model-switched")).toBe(false)
+  })
+
+  scenario("R-1 negative: three refusals then a success stay on the selected model", function* (s) {
+    yield* configure(PAIR)
+    yield* s.llm.push(refusal(), refusal(), refusal(), TestLLM.text("Recovered", "text-recovered"))
+    yield* s.runPrompt("Do the work")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "fake-model", "fake-model", "fake-model"])
+    expect((yield* records(s)).map((row) => (row.metadata?.content_filter as { action: string }).action)).toEqual([
+      "retry",
+      "retry",
+      "retry",
+    ])
+  })
+
+  scenario("R-2: the next real prompt returns a first fallback to the selected model", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(
+      refusal(),
+      TestLLM.text("Fallback answer", "text-fallback"),
+      TestLLM.text("Primary", "text-primary"),
+    )
+    yield* s.runPrompt("First")
+    yield* s.runPrompt("Second")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "fake-model"])
+  })
+
+  scenario("R-5: a retry-only model ends the turn at the fourth refusal", function* (s) {
+    yield* configure({ models: {}, retry_only: ["fake/fake-model"] })
+    yield* s.llm.push(refusal(), refusal(), refusal(), refusal())
+    const error = yield* s.runPrompt("Do the work").pipe(Effect.flip)
+
+    expect(error.message).toBe(
+      "The response was blocked by the provider's content filter. fake-model has no fallback model, so the turn ends: it was blocked 4 times and its automatic retries are used up. Assess how to proceed. Category: cyber.",
+    )
+    expect(requestedModels(s)).toEqual(["fake-model", "fake-model", "fake-model", "fake-model"])
+    expect((yield* records(s)).length).toBe(3)
+  })
+
+  scenario("R-6: a refusal of the serving fallback ends the turn", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(refusal(), refusal())
+    const error = yield* s.runPrompt("Do the work").pipe(Effect.flip)
+
+    expect(error.message).toBe(
+      "The response was blocked by the provider's content filter. replacement was already the fallback for fake-model, so the turn ends. Category: cyber.",
+    )
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement"])
+  })
+
+  scenario(
+    "R-9 and R-13: with no plan, upstream's text ends the turn and the refused text is not replayed",
+    function* (s) {
+      yield* s.llm.push(refusal())
+      expect((yield* s.runPrompt("Blocked").pipe(Effect.flip)).message).toBe("Provider blocked the response (cyber)")
+      yield* s.llm.push(TestLLM.text("Next", "text-next"))
+      yield* s.runPrompt("Again")
+
+      expect((yield* records(s)).length).toBe(0)
+      expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+      expect(requestTexts(s.requests[1])).toContain("Again")
+    },
+  )
+
+  scenario("R-15: a steered prompt that arrives during a refused attempt is answered instead", function* (s) {
+    yield* configure(PAIR)
+    yield* s.admit("First")
+    const late = Stream.fromEffect(
+      s.session.prompt({ sessionID, text: "Newer", resume: false }).pipe(Effect.orDie),
+    ).pipe(Stream.drain)
+    yield* s.llm.push(Stream.concat(late, Stream.fromIterable(refusal())), TestLLM.text("Answered", "text-answered"))
+    yield* s.resume
+
+    expect(yield* assistantErrors(s)).toEqual([blocked("Continuing with the newer message."), undefined])
+    expect((yield* records(s)).length).toBe(0)
+    expect(requestedModels(s)).toEqual(["fake-model", "fake-model"])
+    expect(userTexts(s.requests[1]!)).toEqual(["First", "Newer"])
+  })
+
+  scenario("R-15 negative: a stored notice waiting during a refused attempt is not newer input", function* (s) {
+    yield* configure(PAIR)
+    yield* s.admit("First")
+    const late = Stream.fromEffect(
+      s.session
+        .synthetic({
+          sessionID,
+          text: "A plugin notice",
+          metadata: { stored_notice: { producer: "sams", key: "changes:1", kind: "event" } },
+        })
+        .pipe(Effect.orDie),
+    ).pipe(Stream.drain)
+    yield* s.llm.push(Stream.concat(late, Stream.fromIterable(refusal())), TestLLM.text("Retried", "text-retried"))
+    yield* s.resume
+
+    expect(yield* assistantErrors(s)).toEqual([blocked("Retrying automatically (1 of 3)."), undefined])
+    expect((yield* records(s)).length).toBe(1)
+    // The waiting notice reaches the retry request (CP-ocp-060 in-step delivery).
+    expect(requestTexts(s.requests[1])).toContain("A plugin notice")
+  })
+
+  scenario("R-22: the retry hook names the serving fallback while the selection stays", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    const hooks = yield* PluginHooks.Service
+    const models: string[] = []
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        models.push(String(event.model.id))
+        event.decision = { retry: true, delay: 0 }
+      }),
+    )
+    yield* s.llm.push(refusal(), Stream.fail(providerUnavailable()), TestLLM.text("Fallback", "text-fallback"))
+    yield* s.runPrompt("Do the work")
+
+    expect(models).toEqual(["replacement"])
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "replacement"])
   })
 })
