@@ -200,23 +200,6 @@ export const Plugin = {
               const background = input.background === true
               yield* context.progress({ sessionID: child.id, status: "running" })
 
-              // Standard prompt admission outside the job: Job.start joining a running child skips
-              // its run effect, and the default wake starts an idle child or steers a running one.
-              yield* sessions
-                .prompt({
-                  sessionID: child.id,
-                  text:
-                    existing === undefined
-                      ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
-                      : input.prompt,
-                  ...(background && existing === undefined ? { resume: false } : {}),
-                })
-                .pipe(
-                  Effect.mapError(
-                    (error) => new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
-                  ),
-                )
-
               const recovery = {
                 kind: "subagent" as const,
                 parentSessionID: context.sessionID,
@@ -224,7 +207,32 @@ export const Plugin = {
                 agent: agent.name,
                 description: input.description,
               }
-              yield* subagents.start(recovery)
+              // CP-ocp-065 C-2: the child's Job is registered or joined before its prompt is admitted, and the
+              // prompt never wakes it directly: a new run starts on it, and a joined run is woken after admission.
+              yield* subagents
+                .launch({
+                  recovery,
+                  admit: sessions
+                    .prompt({
+                      sessionID: child.id,
+                      text:
+                        existing === undefined
+                          ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
+                          : input.prompt,
+                      resume: false,
+                    })
+                    .pipe(
+                      Effect.mapError(
+                        (error) => new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
+                      ),
+                    ),
+                })
+                .pipe(
+                  Effect.catchTag(
+                    "SubagentJob.CallerStoppingError",
+                    () => new ToolFailure({ message: "Caller is stopping; subagent not started" }),
+                  ),
+                )
 
               if (background) {
                 yield* subagents.background(recovery)
@@ -248,7 +256,9 @@ export const Plugin = {
                   message: `Subagent failed (sessionID: ${child.id}): ${result.info.error ?? "unknown error"}`,
                 })
               if (result?.info.status === "cancelled")
-                return yield* new ToolFailure({ message: `Subagent cancelled (sessionID: ${child.id})` })
+                return yield* new ToolFailure({
+                  message: `Subagent cancelled (sessionID: ${child.id})${result.info.cause === undefined ? "" : `: ${result.info.cause}`}`,
+                })
               return {
                 sessionID: child.id,
                 status: "completed" as const,

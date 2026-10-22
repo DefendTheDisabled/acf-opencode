@@ -45,6 +45,8 @@ export type MessagesInput = {
   limit?: number
   order?: "asc" | "desc"
   type?: SessionMessage.Type
+  /** Only messages stored after this position (CP-ocp-065 C-2). */
+  afterSeq?: number
   cursor?: {
     id: SessionMessage.ID
     direction: "previous" | "next"
@@ -56,6 +58,8 @@ export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   readonly context: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
+  /** The Session's latest stored message position, or -1 when it has none (CP-ocp-065 C-2). */
+  readonly lastSeq: (sessionID: Session.ID) => Effect.Effect<number>
   readonly message: (
     messageID: SessionMessage.ID,
   ) => Effect.Effect<{ readonly sessionID: Session.ID; readonly message: SessionMessage.Info } | undefined>
@@ -167,6 +171,7 @@ const layer = Layer.effect(
             and(
               eq(SessionMessageTable.session_id, input.sessionID),
               boundary,
+              input.afterSeq === undefined ? undefined : gt(SessionMessageTable.seq, input.afterSeq),
               input.type === undefined ? undefined : eq(SessionMessageTable.type, input.type),
             ),
           )
@@ -180,6 +185,15 @@ const layer = Layer.effect(
         )
       }),
       context: Effect.fn("SessionStore.context")((sessionID) => SessionHistory.load(db, sessionID, "latest")),
+      lastSeq: Effect.fn("SessionStore.lastSeq")(function* (sessionID) {
+        const row = yield* db
+          .select({ seq: sql<number | null>`max(${SessionMessageTable.seq})` })
+          .from(SessionMessageTable)
+          .where(eq(SessionMessageTable.session_id, sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        return row?.seq ?? -1
+      }),
       message: Effect.fn("SessionStore.message")(function* (messageID) {
         const row = yield* db
           .select()

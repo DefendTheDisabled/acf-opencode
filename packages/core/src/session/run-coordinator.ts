@@ -9,6 +9,8 @@ export interface Coordinator<Key, E, Reason = never> {
   readonly active: Effect.Effect<ReadonlySet<Key>>
   /** Checks ownership for one key, including cleanup and terminal settlement. */
   readonly isActive: (key: Key) => Effect.Effect<boolean>
+  /** Whether the key's execution has been interrupted and is cleaning up. */
+  readonly isStopping: (key: Key) => Effect.Effect<boolean>
   /** Starts an execution while idle, or joins the active execution and returns its exit. */
   readonly run: (key: Key) => Effect.Effect<void, E>
   /** Rings the doorbell: an idle key starts an execution; an active one drains again before settling. */
@@ -39,6 +41,21 @@ type Execution<E, Reason> = {
   pendingWake?: Promotable
   stopping: boolean
   interruptionReason?: Reason
+  /** Armed while a hold decision is pending or waiting; `wake` completes it. */
+  bell?: Deferred.Deferred<void>
+}
+
+/** What a busy period does where it would otherwise end (CP-ocp-065 C-1). */
+export type Hold = "end" | "drain" | "wait"
+
+/**
+ * Optional policy that may keep a busy period open. `version` is read synchronously so the final check and
+ * the decision to end are one non-yielding step; `changed` resolves once the version passes its argument.
+ */
+export interface HoldPolicy<Key> {
+  readonly version: () => number
+  readonly changed: (since: number) => Effect.Effect<void>
+  readonly decide: (key: Key, scope: Promotable) => Effect.Effect<Hold>
 }
 
 /**
@@ -61,23 +78,62 @@ export const make = <Key, E, Reason = never>(options: {
    * drain and before the execution settles (waiters resolve after it completes).
    */
   readonly settled?: (key: Key, exit: Exit.Exit<void, E>, reason?: Reason) => Effect.Effect<void>
+  /** Consulted where the busy period would end; absent, the period ends as before. */
+  readonly hold?: HoldPolicy<Key>
 }): Effect.Effect<Coordinator<Key, E, Reason>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const executions = new Map<Key, Execution<E, Reason>>()
     const fork = yield* FiberSet.makeRuntime<never, void, never>()
+    const hold = options.hold
 
     const loop = (key: Key, execution: Execution<E, Reason>, force: boolean): Effect.Effect<void, E> =>
       Effect.suspend(() => options.drain(key, force, execution.scope)).pipe(
-        Effect.andThen(
-          Effect.suspend(() => {
-            if (execution.stopping || execution.pendingWake === undefined) return Effect.void
-            execution.scope = execution.pendingWake
-            execution.pendingWake = undefined
-            // Trampoline so drains that complete synchronously cannot grow the stack.
-            return Effect.yieldNow.pipe(Effect.andThen(loop(key, execution, false)))
-          }),
-        ),
+        Effect.andThen(Effect.suspend(() => next(key, execution))),
       )
+
+    // Runs synchronously from the end of a drain or a hold decision: a rung doorbell drains again,
+    // otherwise the hold policy (if any) is asked, otherwise the period ends.
+    const next = (key: Key, execution: Execution<E, Reason>): Effect.Effect<void, E> => {
+      execution.bell = undefined
+      if (execution.stopping) return Effect.void
+      if (execution.pendingWake !== undefined) {
+        execution.scope = execution.pendingWake
+        execution.pendingWake = undefined
+        // Trampoline so drains that complete synchronously cannot grow the stack.
+        return Effect.yieldNow.pipe(Effect.andThen(loop(key, execution, false)))
+      }
+      if (hold === undefined) return Effect.void
+      return held(key, execution)
+    }
+
+    // Armed decision: the doorbell and version are captured before the policy reads state, so a delivery
+    // during the read is never missed; the final recheck and `end` happen in `next` without yielding.
+    const held = (key: Key, execution: Execution<E, Reason>): Effect.Effect<void, E> =>
+      Effect.suspend(() => {
+        const policy = hold!
+        const bell = Deferred.makeUnsafe<void>()
+        execution.bell = bell
+        const since = policy.version()
+        return policy.decide(key, execution.scope).pipe(
+          Effect.flatMap((decision) =>
+            Effect.suspend(() => {
+              if (execution.stopping || execution.pendingWake !== undefined) return next(key, execution)
+              if (policy.version() !== since) return held(key, execution)
+              if (decision === "end") {
+                execution.bell = undefined
+                return Effect.void
+              }
+              if (decision === "drain") {
+                execution.bell = undefined
+                return Effect.yieldNow.pipe(Effect.andThen(loop(key, execution, false)))
+              }
+              return Effect.raceFirst(Deferred.await(bell), policy.changed(since)).pipe(
+                Effect.andThen(Effect.suspend(() => next(key, execution))),
+              )
+            }),
+          ),
+        )
+      })
 
     const start = (key: Key, force: boolean, scope: Promotable) => {
       const execution: Execution<E, Reason> = {
@@ -134,6 +190,7 @@ export const make = <Key, E, Reason = never>(options: {
         if (execution !== undefined) {
           // Coalesced wakes keep the widest scope: "input" subsumes "steer".
           execution.pendingWake = execution.pendingWake === "input" ? "input" : scope
+          if (execution.bell) Deferred.doneUnsafe(execution.bell, Exit.void)
           return
         }
         start(key, false, scope)
@@ -170,5 +227,15 @@ export const make = <Key, E, Reason = never>(options: {
         return Deferred.await(execution.done).pipe(Effect.ignoreCause, Effect.andThen(awaitIdle(key)))
       })
 
-    return { active: Effect.sync(() => new Set(executions.keys())), isActive, run, wake, interrupt, awaitIdle }
+    const isStopping = (key: Key) => Effect.sync(() => executions.get(key)?.stopping === true)
+
+    return {
+      active: Effect.sync(() => new Set(executions.keys())),
+      isActive,
+      isStopping,
+      run,
+      wake,
+      interrupt,
+      awaitIdle,
+    }
   })

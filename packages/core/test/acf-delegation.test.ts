@@ -89,6 +89,7 @@ const executionNode = makeGlobalNode({
       return SessionExecution.Service.of({
         active: Effect.sync(() => new Set([...running].map((id) => Session.ID.make(id)))),
         isActive: (sessionID) => Effect.succeed(running.has(sessionID)),
+        isStopping: () => Effect.succeed(false),
         resume: (sessionID) => Effect.sync(() => completed.delete(sessionID)).pipe(Effect.andThen(complete(sessionID))),
         wake: () => Effect.void,
         interrupt: () => Effect.succeed(false),
