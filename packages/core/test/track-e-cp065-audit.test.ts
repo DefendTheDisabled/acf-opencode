@@ -49,6 +49,7 @@ for (const mode of ["evidence control", "ordinary crossing", "after intent"] as 
       const info = (yield* w.rt.jobs.background(child.id))!
       if (mode === "evidence control") yield* w.rt.jobs.mark({ id: child.id, generation: info.generation }, { evidence: true })
       const before = w.rt.script.count("R")
+      const started = starts(t, "R")
       const original = w.rt.sessions.synthetic
       const interrupt = w.rt.execution.interrupt
       yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.sessions as any).synthetic = original; (w.rt.execution as any).interrupt = interrupt }).pipe(Effect.andThen(controls.release("admission")), Effect.andThen(controls.release("stopping"))))
@@ -83,6 +84,8 @@ for (const mode of ["evidence control", "ordinary crossing", "after intent"] as 
       console.log("AUDIT stop-crossing", { mode, before, after: w.rt.script.count("R"), stored: marker !== undefined })
       expect(row).toBeDefined()
       expect(w.rt.script.count("R")).toBe(before)
+      // Not even a turn that the stop then interrupts: R is never started.
+      expect(starts(t, "R")).toBe(started)
       if (mode === "ordinary crossing") expect(marker).toBeUndefined()
       else expect(marker).toMatchObject({ producer: "subagent" })
     })), 20_000)
@@ -371,3 +374,33 @@ for (const admitted of [true, false])
       console.log("AUDIT initial-crash", { admitted, initialRows: before.length, childExecutionsAfterRecovery: executions, requests: fresh.script.requests.map((request: any) => ({ key: request.key, rendered: request.rendered })) })
       expect(executions > 0).toBe(admitted)
     })), 20_000)
+
+// Fix (F1): an interrupt's settled hook cancels only the generation running when the interrupt was accepted. A
+// replacement registered while the interrupted execution is still cleaning up keeps running and completes.
+it.live("audit a replacement registered during interrupt cleanup survives the settled hook", () =>
+  probe("audit-settled-hook", (t) => Effect.gen(function* () {
+    const controls = new Controls()
+    const w = yield* newWorld({ trace: t, controls, config: ON, wake: true, rootPrompt: "[[R]] launch C", steps: {
+      R: [() => callTool("subagent", { agent: "reviewer", description: "old C", prompt: "[[C]] old", background: true }), () => say("R-idle")],
+      C: [() => callTool("probe_wait", { label: "c!" }), () => say("C-new")],
+    } })
+    yield* Effect.addFinalizer(() => controls.release("c!-cleanup"))
+    yield* controls.reached("c!")
+    const child = t.idOf("C")!
+    const old = (yield* w.rt.jobs.get(child))!
+    yield* w.rt.execution.interrupt(child as never)
+    yield* controls.reached("c!-cleanup")
+    yield* w.rt.jobs.cancel(child, { generation: old.generation })
+    yield* w.call({ agent: "reviewer", description: "new C", sessionID: child, prompt: "[[C]] new", background: true }, "audit-replacement")
+    const newer = (yield* w.rt.jobs.get(child))!
+    expect(newer.generation!).toBeGreaterThan(old.generation!)
+    yield* controls.release("c!-cleanup")
+    // The replacement completes (C writes its new reply) and its notice reaches R as completed.
+    const notice: any = yield* until("replacement notice in R", () => Effect.gen(function* () {
+      const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]
+      return rows.find((row) => row.type === "synthetic" && String(row.text ?? row.payload?.text).includes("C-new"))
+    }).pipe(Effect.orDie))
+    const text = String(notice.text ?? notice.payload?.text)
+    console.log("AUDIT settled-hook", { old: old.generation, newer: newer.generation, text: text.slice(0, 120) })
+    expect(text).toContain(`state="completed"`)
+  })), 20_000)
