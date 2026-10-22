@@ -38,6 +38,9 @@ function prompted(inboxID: string): V2Event {
   }
 }
 
+const EOF = "test.stream.end"
+const streamEnd = { id: "evt_eof", type: EOF, data: {} } as unknown as V2Event
+
 function settled(outcome: "success" | "interrupted" = "success"): V2Event {
   if (outcome === "interrupted")
     return {
@@ -232,6 +235,8 @@ async function run(input: {
         })
         continue
       }
+      // A test marker: the server's event stream ends here (CP-ocp-053 audit I3).
+      if ((value.type as string) === EOF) return
       if (value.type.startsWith("session.execution.")) {
         if (input.terminalDelay) await Bun.sleep(input.terminalDelay)
         setTimeout(wait.resolve, 0)
@@ -241,6 +246,8 @@ async function run(input: {
   })()
   spyOn(sdk.event, "subscribe").mockImplementation(() => stream)
   spyOn(sdk.permission, "list").mockImplementation(() => ok([]) as never)
+  spyOn(sdk.permission, "reply").mockImplementation(() => ok(undefined) as never)
+  spyOn(sdk.session, "interrupt").mockImplementation(() => ok(undefined) as never)
   spyOn(sdk.session.form, "list").mockImplementation(
     (request) => ok(input.pendingForms?.filter((item) => item.sessionID === request.sessionID) ?? []) as never,
   )
@@ -430,7 +437,10 @@ describe("runNonInteractivePrompt", () => {
     }
     expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "global", formID: "frm_live" }, globalOptions)
     expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "ses_1", formID: "frm_pending" })
-    expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "global", formID: "frm_pending_global" }, globalOptions)
+    expect(sdk.session.form.cancel).toHaveBeenCalledWith(
+      { sessionID: "global", formID: "frm_pending_global" },
+      globalOptions,
+    )
     expect(sdk.form.list).toHaveBeenCalledWith({
       location: { directory: "/work tree" },
     })
@@ -445,7 +455,10 @@ describe("runNonInteractivePrompt", () => {
     })
     expect(sdk.session.form.cancel).toHaveBeenCalledWith({ sessionID: "ses_1", formID: "frm_pending" })
     expect(sdk.form.list).not.toHaveBeenCalled()
-    expect(sdk.session.form.cancel).not.toHaveBeenCalledWith({ sessionID: "global", formID: "frm_live" }, expect.anything())
+    expect(sdk.session.form.cancel).not.toHaveBeenCalledWith(
+      { sessionID: "global", formID: "frm_live" },
+      expect.anything(),
+    )
     expect(sdk.session.form.cancel).not.toHaveBeenCalledWith(
       { sessionID: "global", formID: "frm_pending_global" },
       expect.anything(),
@@ -546,6 +559,201 @@ describe("runNonInteractivePrompt", () => {
         },
       },
     ])
+  })
+
+  // CP-ocp-053 C-13 (R-23): the exit status follows the run's outcome; a failed step is a diagnostic.
+  test("exits 0 when a later step recovers a failed step, reporting the step once", async () => {
+    const output = await capture({
+      format: "json",
+      turn: (inboxID) => [prompted(inboxID), stepStarted(), stepFailed("The response was blocked"), settled()],
+    })
+    const errors = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "error")
+    expect(errors).toHaveLength(1)
+    expect(output.exitCode).toBe(0)
+  })
+
+  test("exits 1 when the run fails after a failed step, without a duplicate message", async () => {
+    const output = await capture({
+      format: "json",
+      turn: (inboxID) => [
+        prompted(inboxID),
+        stepStarted(),
+        stepFailed("The response was blocked"),
+        executionFailed("The response was blocked"),
+      ],
+    })
+    const errors = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "error")
+    expect(errors).toHaveLength(1)
+    expect(output.exitCode).toBe(1)
+  })
+
+  // Audit I3: a failed step's diagnostic does not let a disconnected event stream pass for success.
+  test.each([
+    { name: "V1 bridge, stream ends after the diagnostic", compatibility: "v1" as const, end: true, exit: 1 },
+    { name: "V1 bridge, the run then succeeds", compatibility: "v1" as const, end: false, exit: 0 },
+    { name: "native, stream ends; the stored assistant failed", compatibility: undefined, end: true, exit: 1 },
+  ])("exit status after a failed step: $name", async (input) => {
+    const output = await capture({
+      format: "json",
+      compatibility: input.compatibility,
+      turn: (inboxID) => [
+        prompted(inboxID),
+        stepStarted(),
+        stepFailed("The response was blocked"),
+        input.end ? streamEnd : settled(),
+      ],
+      // Newest first, as the server lists them.
+      messages: (promptID) => [
+        {
+          id: "msg_assistant",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "test", id: "test-model" },
+          content: [],
+          error: { type: "provider.transport", message: "The response was blocked" },
+          time: { created: 2, completed: 3 },
+        } as unknown as SessionMessageInfo,
+        { id: promptID, type: "user", text: "hello", time: { created: 1 } },
+      ],
+      // The server reports the session idle after the stream has ended.
+      wait: () => Bun.sleep(100),
+    })
+    const errors = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.type === "error")
+    expect(errors).toHaveLength(1)
+    expect(output.exitCode).toBe(input.exit)
+  })
+
+  // Audit J1: after a failed step's diagnostic, the V1 bridge keeps its permission and form exceptions when the run then
+  // ends in the interruption they caused; only a missing outcome sets 1.
+  test.each([
+    {
+      name: "permission rejection",
+      ask: (): V2Event =>
+        ({
+          id: "evt_permission_asked",
+          created: 3,
+          type: "permission.asked",
+          data: { id: "per_1", sessionID: "ses_1", action: "bash", resources: ["rm -rf build"] },
+        }) as unknown as V2Event,
+    },
+    { name: "form cancellation", ask: (): V2Event => formCreated(form("frm_after_failure", "ses_1")) },
+  ])("V1 bridge keeps the $name exception after a failed step", async (input) => {
+    const output = await capture({
+      format: "json",
+      compatibility: "v1",
+      turn: (inboxID) => [
+        prompted(inboxID),
+        stepStarted(),
+        stepFailed("The response was blocked"),
+        input.ask(),
+        settled("interrupted"),
+      ],
+    })
+    expect(output.exitCode ?? 0).toBe(0)
+  })
+  // Audit I6: live JSON for a not-run call carries its full received text and diagnostic metadata, as projection does.
+  test("live JSON for a not-run tool carries its received text and not-run metadata", async () => {
+    const text = `{"command":"${"x".repeat(3_000)}"`
+    const output = await capture({
+      format: "json",
+      turn: (inboxID) => [
+        prompted(inboxID),
+        {
+          id: "evt_not_run_started",
+          created: 1,
+          type: "session.tool.input.started",
+          durable: { aggregateID: "ses_1", seq: 1, version: 1 },
+          data: { sessionID: "ses_1", assistantMessageID: "msg_not_run", id: "call_not_run", name: "shell" },
+        },
+        {
+          id: "evt_not_run_delta",
+          created: 2,
+          type: "session.tool.input.delta",
+          data: { sessionID: "ses_1", assistantMessageID: "msg_not_run", id: "call_not_run", delta: '{"comm' },
+        } as unknown as V2Event,
+        {
+          id: "evt_not_run_failed",
+          created: 3,
+          type: "session.tool.failed",
+          durable: { aggregateID: "ses_1", seq: 2, version: 2 },
+          data: {
+            sessionID: "ses_1",
+            assistantMessageID: "msg_not_run",
+            id: "call_not_run",
+            error: {
+              type: "tool.not-run",
+              message: "Tool not run: the response that requested it was not accepted (reason: content-filter).",
+            },
+            metadata: { not_run: { reason: "content-filter" }, received_text: text },
+            executed: false,
+          },
+        },
+        settled(),
+      ],
+    })
+    const tool = output.stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .find((event) => event.type === "tool_use")
+    expect(tool.part.state.metadata.rawInput).toBe(text)
+    expect(tool.part.state.metadata.metadata).toEqual({ not_run: { reason: "content-filter" }, received_text: text })
+  })
+  // CP-ocp-053 §3.1 (G-20): a call from a rejected response was never called, so it shows the input it arrived with
+  // and no run time.
+  test("renders a not-run tool with its received input and no run time", async () => {
+    const failed: SessionMessageAssistantTool[] = []
+    await capture({
+      turn: (inboxID) => [
+        prompted(inboxID),
+        {
+          id: "evt_not_run_input",
+          created: 1,
+          type: "session.tool.input.started",
+          durable: { aggregateID: "ses_1", seq: 1, version: 1 },
+          data: { sessionID: "ses_1", assistantMessageID: "msg_not_run", id: "call_not_run", name: "shell" },
+        },
+        {
+          id: "evt_not_run_failed",
+          created: 2,
+          type: "session.tool.failed",
+          durable: { aggregateID: "ses_1", seq: 2, version: 2 },
+          data: {
+            sessionID: "ses_1",
+            assistantMessageID: "msg_not_run",
+            id: "call_not_run",
+            error: {
+              type: "tool.not-run",
+              message: "Tool not run: the response that requested it was not accepted (reason: content-filter).",
+            },
+            metadata: { not_run: { reason: "content-filter" }, received_input: { command: "rm -rf build" } },
+            executed: false,
+          },
+        },
+        settled(),
+      ],
+      renderToolError: (part) => {
+        failed.push(part)
+        return Promise.resolve()
+      },
+    })
+
+    expect(failed).toMatchObject([
+      { id: "call_not_run", state: { status: "error", input: { command: "rm -rf build" } } },
+    ])
+    expect(failed[0]?.time.ran).toBeUndefined()
   })
 
   test("keeps failed tool partial output out of the explicit V1 JSON bridge shape", async () => {

@@ -26,7 +26,7 @@ import { SessionSchema } from "../schema.js"
 import { toSessionError } from "../to-session-error.js"
 import { SessionUsage } from "../usage.js"
 import { SessionRunnerModel } from "./model.js"
-import { createLLMEventPublisher } from "./publish-llm-event.js"
+import { createLLMEventPublisher, type NotRunReason } from "./publish-llm-event.js"
 import { SessionRunnerRetry } from "./retry.js"
 
 export type Outcome = Data.TaggedEnum<{
@@ -39,6 +39,8 @@ export type Outcome = Data.TaggedEnum<{
   RecoverFull: {}
   Compacted: {}
   OutputLimit: { readonly needsContinuation: boolean }
+  /** A content-filter refusal the recovery policy answers (CP-ocp-053 §3.2); `Step.Failed` is already published. */
+  Refused: { readonly action: "newer" | "retry" | "switch" }
 }>
 export const Outcome = Data.taggedEnum<Outcome>()
 
@@ -56,6 +58,15 @@ interface Input {
     started: boolean,
   ) => Effect.Effect<{ readonly retry: false } | SessionRunnerRetry.Decision>
   readonly recoverContinuation: boolean
+  /**
+   * Content-filter recovery (CP-ocp-053 §3.2), called only for a content-filter finish with nothing interrupted or
+   * declined. Returns the amended step error and the action; `end` keeps the terminal failure.
+   */
+  readonly refusal?: (finish: {
+    readonly error: SessionError.Error
+    readonly category?: string
+    readonly explanation?: string
+  }) => Effect.Effect<{ readonly error: SessionError.Error; readonly action: "end" | "newer" | "retry" | "switch" }>
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
   readonly recoverOverflow: Effect.Effect<boolean>
 }
@@ -104,6 +115,7 @@ export const make = Effect.gen(function* () {
     // Provider and tool fibers retain per-source order without a shared writer queue.
     // A local execution starts only after its Tool.Called publication completes.
     let overflowFailure: ProviderErrorEvent | undefined
+    const held: ToolCall[] = []
     // Read to the end, not just the finish event, so the next request can reuse this response.
     const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe(
       Stream.runForEach((event) =>
@@ -120,23 +132,22 @@ export const make = Effect.gen(function* () {
             return
           }
           yield* publisher.publish(event)
-          if (event.type !== "tool-call" || event.providerExecuted) return
-          toolRuns.push({
-            call: event,
-            fiber: yield* Effect.uninterruptibleMask((restore) =>
-              restore(executeTool(event)).pipe(
-                Effect.flatMap(toolOutput.truncate),
-                Effect.flatMap((outcome) => publisher.toolExecution(event.id, event.name, outcome)),
-                Effect.catchTag("Tool.Error", (error) =>
-                  publisher.failTool(event.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
-                ),
-              ),
-            ).pipe(Effect.forkScoped),
-          })
+          // Local calls are held, not started: they run only once their response is accepted (CP-ocp-053 §3.1).
+          if (event.type === "tool-call" && !event.providerExecuted) held.push(event)
         }),
       ),
       Effect.ensuring(publisher.flush()),
     )
+    const startTool = (call: ToolCall) =>
+      Effect.uninterruptibleMask((restore) =>
+        restore(executeTool(call)).pipe(
+          Effect.flatMap(toolOutput.truncate),
+          Effect.flatMap((outcome) => publisher.toolExecution(call.id, call.name, outcome)),
+          Effect.catchTag("Tool.Error", (error) =>
+            publisher.failTool(call.id, toSessionError(error), error.metadata).pipe(Effect.asVoid),
+          ),
+        ),
+      ).pipe(Effect.forkScoped)
 
     // Keep the final tool and Step events uninterruptible, even when the work itself is cancelled.
     return yield* Effect.uninterruptibleMask((restore) =>
@@ -148,7 +159,37 @@ export const make = Effect.gen(function* () {
         if (streamInterrupted && !publisher.hasStarted() && !pendingStartSnapshot.pollUnsafe())
           return yield* Effect.failCause(stream.cause)
         if (!overflowFailure && publisher.hasStarted()) yield* publisher.streamed()
-        if (streamInterrupted) yield* interruptTools
+
+        // The accepted-response gate (CP-ocp-053 §3.1, opencode-pr:1710): a local call runs only after the response
+        // that issued it finished normally and was accepted. Settle before any other branch of this block.
+        const reached = publisher.record()
+        // A refusal the provider finished before a later read failure is still a refusal (I4).
+        const rejected: NotRunReason | undefined = streamInterrupted
+          ? "abort"
+          : reached.finish?.finish === "content-filter"
+            ? "content-filter"
+            : Exit.isFailure(stream)
+              ? "error"
+              : reached.providerFailed || reached.finish?.finish === "error"
+                ? "error"
+                : reached.finish?.finish === "unknown"
+                  ? "unknown-finish"
+                  : reached.finish === undefined
+                    ? "missing-finish"
+                    : undefined
+        const notRun = rejected === undefined ? 0 : yield* publisher.notRun(rejected)
+        const admission =
+          rejected === undefined ? yield* restore(Effect.void).pipe(Effect.exit) : Exit.succeed(undefined)
+        if (Exit.isFailure(admission)) yield* publisher.notRun("abort")
+        if (rejected === undefined && Exit.isSuccess(admission)) {
+          yield* publisher.settleMalformed()
+          // Forked from this masked block, each tool body still starts interruptible.
+          for (const call of held)
+            if (yield* publisher.admit(call.id)) toolRuns.push({ call, fiber: yield* startTool(call) })
+        }
+        const interruptedStream = streamInterrupted || Exit.isFailure(admission)
+
+        if (interruptedStream) yield* interruptTools
         const joined = yield* restore(Fiber.awaitAll(toolRuns.map((run) => run.fiber))).pipe(Effect.exit)
         if (Exit.isFailure(joined)) yield* interruptTools
         const tools = classifyToolExits(joined, toolRuns)
@@ -169,11 +210,18 @@ export const make = Effect.gen(function* () {
 
         if (overflowFailure) yield* publisher.publish(overflowFailure)
         const recorded = publisher.record()
+        // An unknown finish, and a missing or `error` finish that left local calls not run, take the bounded
+        // incomplete-stream path; otherwise each continuation would be a fresh step with a fresh budget.
         const unknownFinish =
-          Exit.isSuccess(stream) && recorded.finish?.finish === "unknown"
+          Exit.isSuccess(stream) &&
+          (recorded.finish?.finish === "unknown" ||
+            (notRun > 0 && (recorded.finish === undefined || recorded.finish.finish === "error")))
             ? new AIError({
                 reason: new InvalidProviderOutputError({
-                  message: "The provider response ended with an unknown finish reason.",
+                  message:
+                    recorded.finish === undefined
+                      ? "The provider response ended without a finish reason."
+                      : `The provider response ended with ${recorded.finish.finish === "error" ? "an error" : "an unknown"} finish reason.`,
                   classification: "incomplete-stream",
                 }),
               })
@@ -215,7 +263,7 @@ export const make = Effect.gen(function* () {
                 ? decline.reason.message
                 : "The user declined this tool call",
           })
-        const interrupted = tools.declines.length > 0 || streamInterrupted || tools.interrupted
+        const interrupted = tools.declines.length > 0 || interruptedStream || tools.interrupted
         const toolFailure = interrupted
           ? TOOLS_INTERRUPTED
           : tools.failure !== undefined
@@ -225,6 +273,23 @@ export const make = Effect.gen(function* () {
               : undefined
         if (toolFailure) yield* publisher.failUnsettledTools(toolFailure)
         if (interrupted) yield* publisher.failAssistant(STEP_INTERRUPTED)
+
+        // Content-filter recovery decides before the failure is stored, so `Step.Failed` carries the amended text. Its
+        // exit is captured: an interrupted or failed decision still stores the refusal below, so the refused content is
+        // never replayed, and then propagates (I1).
+        const blocked = publisher.record()
+        const decided =
+          input.refusal && blocked.finish?.finish === "content-filter" && blocked.failure && !interrupted
+            ? yield* restore(
+                input.refusal({
+                  error: blocked.failure,
+                  category: blocked.finish.category,
+                  explanation: blocked.finish.explanation,
+                }),
+              ).pipe(Effect.exit)
+            : undefined
+        const refusal = decided !== undefined && Exit.isSuccess(decided) ? decided.value : undefined
+        if (refusal) publisher.replaceFailure(refusal.error)
 
         // Parsers may leave unfinished calls without an execution event.
         if (llmError || (Exit.isSuccess(stream) && !recorded.providerFailed)) {
@@ -272,7 +337,12 @@ export const make = Effect.gen(function* () {
         )
           return Outcome.Continue({ error: llmError, decision: retry })
 
+        if (decided !== undefined && Exit.isFailure(decided)) return yield* Effect.failCause(decided.cause)
+        // The provider's content-filter finish decides the outcome even if reading the stream failed afterwards (I4);
+        // nothing was interrupted or declined here, or there would be no decision.
+        if (refusal && refusal.action !== "end") return Outcome.Refused({ action: refusal.action })
         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)
+        if (Exit.isFailure(admission)) return yield* Effect.failCause(admission.cause)
         if (tools.declines.length > 0) {
           if (input.isLocationClosed()) return Outcome.Completed({ needsContinuation: true })
           return yield* Effect.interrupt

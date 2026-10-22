@@ -2,13 +2,15 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
+import { Cause, Clock, Effect, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
 import { InstructionState } from "../instruction-state.js"
 import { SessionCompaction } from "../compaction.js"
 import { SessionContext } from "../context.js"
+import { SessionContentFilter } from "../content-filter.js"
+import { TuiEvent } from "@opencode/schema/tui-event"
 import { SessionEvent } from "../event.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionHistory } from "../history.js"
@@ -117,7 +119,8 @@ const layer = Layer.effect(
                 const compacted = yield* restore(
                   Effect.gen(function* () {
                     const selected = yield* context.select(sessionID)
-                    const model = yield* context.resolveModel(selected.session)
+                    // While a content-filter fallback serves, the compaction sizes and writes on it (CP-ocp-053 DD-1).
+                    const model = yield* context.resolveServing(selected.session)
                     // Preview updates without admitting them after the already-delivered compaction marker.
                     const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model.ref)
                     return yield* compaction.compact({
@@ -162,14 +165,18 @@ const layer = Layer.effect(
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const selected = yield* prepareContext(sessionID)
-                  const promoted = yield* SessionInbox.promote(
+                  const promotion = yield* SessionInbox.promotion(
                     db,
                     bus,
                     sessionID,
                     entering && !continuing ? promotable : "steer",
                   )
                   // A control admitted during context preparation owns this boundary.
-                  if (promoted === undefined) return undefined
+                  if (promotion === undefined) return undefined
+                  // Stored notices are never a turn (CP-ocp-060): a boundary that delivered only notices earns no
+                  // request unless a forced resume or a continuing turn already has one. Recheck it for real input.
+                  if (promotion.counted === 0 && promotion.notices > 0 && !force && !continuing) return undefined
+                  const promoted = promotion.counted
                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
                       onlyIfMissing: true,
@@ -212,8 +219,14 @@ const layer = Layer.effect(
       let recoverOverflow = true
       let recoverContinuation = true
       while (true) {
-        // Reuse boundary preparation once; retries refresh context without delivering more input.
-        const loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
+        // Reuse boundary preparation once; retries refresh context without delivering more input, except stored
+        // notices waiting ahead of any control, which reach the step's next request (CP-ocp-060 §3.4).
+        const loaded =
+          initial ??
+          (yield* SessionInbox.promoteNotices(db, bus, sessionID).pipe(
+            Effect.andThen(prepareContext(sessionID)),
+            Effect.flatMap(context.load),
+          ))
         initial = undefined
         const compacted = yield* compaction.compact({ reason: "auto", context: loaded })
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
@@ -243,6 +256,7 @@ const layer = Layer.effect(
           webSocket: "session",
           inputTokens: SessionCompaction.estimatePrompt(loaded),
         })
+        let refused: SessionContentFilter.Decision | undefined
         const outcome = yield* steps.attempt({
           isLocationClosed: lifecycle.isClosed,
           sessionID,
@@ -261,6 +275,34 @@ const layer = Layer.effect(
               started,
             }),
           recoverContinuation,
+          // CP-ocp-053 §3.2: the recovery decision for a content-filter refusal, from the session's stored history.
+          refusal: (finish) =>
+            Effect.gen(function* () {
+              const selected = loaded.selected ?? loaded.model
+              const decision = yield* SessionContentFilter.refusal({
+                db,
+                sessionID,
+                child: loaded.session.parentID !== undefined,
+                agent: loaded.agent.id,
+                selected: { ref: plainRef(selected.ref), apiID: selected.model.id },
+                served: { ref: plainRef(loaded.model.ref), apiID: loaded.model.model.id },
+                plan: loaded.plan && {
+                  ...loaded.plan,
+                  resolved: loaded.plan.resolved && {
+                    ref: plainRef(loaded.plan.resolved.ref),
+                    apiID: loaded.plan.resolved.model.id,
+                  },
+                },
+                watermark: loaded.watermark ?? 0,
+                refused: assistantMessageID,
+                upstream: finish.error,
+                category: finish.category,
+                explanation: finish.explanation,
+                now: yield* Clock.currentTimeMillis,
+              })
+              refused = decision
+              return { error: decision.error, action: decision.action }
+            }),
           recoverOverflow: Effect.suspend(() =>
             recoverOverflow
               ? compaction
@@ -323,10 +365,28 @@ const layer = Layer.effect(
           RecoverFull: Effect.fnUntraced(function* () {
             recoverContinuation = false
           }),
+          Refused: Effect.fnUntraced(function* () {
+            const decision = refused
+            if (decision === undefined || decision.action === "end") return
+            if (decision.action === "newer") {
+              yield* toast(decision.toast, 8_000)
+              // The drain's next continuing boundary promotes the waiting input.
+              return true
+            }
+            // The record is a stored notice the next attempt reads in place of the refused response (CP-ocp-060).
+            yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: decision.text, metadata: decision.metadata })
+            yield* toast(decision.toast, decision.duration)
+            assistantMessageID = SessionMessage.ID.create()
+          }),
         })
         if (completed !== undefined) return completed
       }
     })
+
+    const toast = (message: string, duration: number) =>
+      bus
+        .publish(TuiEvent.ToastShow, { title: "Content filter", message, variant: "warning", duration })
+        .pipe(Effect.ignore)
 
     const settleStaleCompactions = Effect.fn("SessionRunner.settleStaleCompactions")(function* (
       sessionID: SessionSchema.ID,
@@ -365,7 +425,9 @@ const layer = Layer.effect(
         if (message.type !== "assistant") continue
         for (const tool of message.content) {
           if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
-          const metadata = tool.state.status === "running" ? tool.state.metadata : undefined
+          // A row left streaming may be a held local call or a hosted call whose input began; the row cannot say which,
+          // so restart makes no not-run claim, but keeps the input it stored (CP-ocp-053 §3.1, P-19).
+          const metadata = tool.state.status === "running" ? tool.state.metadata : receivedInput(tool.state.input)
           const childID =
             tool.name === "subagent" && typeof metadata?.sessionID === "string" ? metadata.sessionID : undefined
           yield* bus.publish(SessionEvent.Tool.Failed, {
@@ -386,6 +448,27 @@ const layer = Layer.effect(
     return Service.of({ drain })
   }),
 )
+
+const plainRef = (ref: { readonly providerID: string; readonly id: string }) => ({
+  providerID: ref.providerID,
+  id: ref.id,
+})
+
+/** A stored streaming row's input as not-run metadata: parsed when it is a JSON object, else its raw text. */
+const receivedInput = (input: unknown): Readonly<Record<string, any>> | undefined => {
+  if (typeof input !== "string") return undefined
+  if (input === "") return undefined
+  const parsed: unknown = (() => {
+    try {
+      return JSON.parse(input)
+    } catch {
+      return undefined
+    }
+  })()
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? { received_input: parsed }
+    : { received_text: input }
+}
 
 export const node = makeLocationNode({
   service: Service,

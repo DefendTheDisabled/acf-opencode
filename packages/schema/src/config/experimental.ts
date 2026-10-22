@@ -1,8 +1,28 @@
 export * as ConfigExperimental from "./experimental.js"
 
 import { Schema } from "effect"
-import { NonNegativeInt, optional } from "../schema.js"
+import { NonNegativeInt, PositiveInt, optional } from "../schema.js"
 import { ConfigPolicy } from "./policy.js"
+
+/** ACF content-filter recovery (CP-ocp-053; v1 CP-ocp-045/047/049). Descriptions are CP-049 C-7's. */
+export const ContentFilterFallback = Schema.Struct({
+  models: Schema.Record(Schema.String, Schema.String).annotate({
+    description:
+      "Selected model to fallback model, both as provider/model. OpenCode retries blocks, then switches to the fallback. A root session returns once; after that it switches at min(repeat, 3) counted blocks and stays on the fallback until an explicit model selection. A subagent stays after its first switch until a profile selection. Built and tested for Anthropic models.",
+  }),
+  retry_only: Schema.Array(Schema.String).pipe(optional).annotate({
+    description:
+      "Models, as provider/model, retried as a paired model is but with no fallback: the turn ends at the block that would switch a paired model, and its error says so. A model also in `models` keeps its pair.",
+  }),
+  repeat: PositiveInt.pipe(optional).annotate({
+    description:
+      "Initial counted blocks of the selected model before fallback, or before ending a `retry_only` turn. Default 4, that is three retries; 1 switches or ends at the first block. After a root session's first fallback, its return budget is min(repeat, 3) until an explicit model selection.",
+  }),
+  window_seconds: PositiveInt.pipe(optional).annotate({
+    description: "Seconds a block still counts after the selected model has since got a response through. Default 600.",
+  }),
+}).annotate({ identifier: "ConfigExperimental.ContentFilterFallback" })
+export type ContentFilterFallback = typeof ContentFilterFallback.Type
 
 export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   portable_shell_scanner: Schema.Boolean.pipe(optional).annotate({
@@ -20,6 +40,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
       description:
         'How long a location can go without session activity before its services are unloaded. Running sessions and background jobs keep a location loaded. Set to false to never unload (default: "60 minutes")',
     }),
+  content_filter_fallback: ContentFilterFallback.pipe(optional).annotate({
+    description:
+      "Retry a response blocked by the provider's content filter, then continue on a paired fallback model. Off unless configured.",
+  }),
   policies: ConfigPolicy.Info.pipe(Schema.Array, optional).annotate({
     description: "Deprecated: use top-level policies. Ordered policies controlling access to configured resources",
   }),

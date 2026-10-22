@@ -2823,6 +2823,49 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
+  // An explicitly incomplete response with a function call is not a tool-call finish (CP-ocp-053 C-12, G-21).
+  it.effect("does not report a tool-call finish for an incomplete response with a function call", () =>
+    Effect.gen(function* () {
+      const call = [
+        {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: "" },
+        },
+        { type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta: "{}" },
+        {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: "{}" },
+        },
+      ]
+      const generate = (terminal: object) =>
+        LLMClient.generate(request).pipe(Effect.provide(fixedResponse(sseEvents(...call, terminal))))
+
+      const noReason = yield* generate({
+        type: "response.incomplete",
+        response: { id: "resp_1", incomplete_details: {} },
+      })
+      const custom = yield* generate({
+        type: "response.incomplete",
+        response: { id: "resp_1", incomplete_details: { reason: "provider_limit" } },
+      })
+      const length = yield* generate({
+        type: "response.incomplete",
+        response: { id: "resp_1", incomplete_details: { reason: "max_output_tokens" } },
+      })
+      const completed = yield* generate({ type: "response.completed", response: { id: "resp_1" } })
+
+      expect(noReason.toolCalls).toHaveLength(1)
+      expect([noReason.finishReason, custom.finishReason, length.finishReason, completed.finishReason]).toEqual([
+        { normalized: "unknown", raw: undefined },
+        { normalized: "unknown", raw: "provider_limit" },
+        { normalized: "length", raw: "max_output_tokens" },
+        { normalized: "tool-calls", raw: undefined },
+      ])
+    }),
+  )
+
   // OpenAI's documented stream orders output text within one message item; no
   // provider-valid same-kind overlap is evidenced, so done boundaries close it.
   it.effect("closes sequential output messages before starting the next", () =>

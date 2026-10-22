@@ -5,6 +5,13 @@ import type { SessionMessage } from "./message.js"
 const TOOL_OUTPUT_MAX_CHARS = 1_250
 
 /**
+ * An assistant whose response the provider's content filter refused. Its content is never sent to a model again:
+ * request conversion, this kept text and title regeneration all leave it out (CP-ocp-053 §3.7, opencode-pr:1710).
+ */
+export const refused = (message: { readonly type: string; readonly finish?: string }) =>
+  message.type === "assistant" && message.finish === "content-filter"
+
+/**
  * The text of the messages a summary compaction kept verbatim. History rebuilds it from `metadata.keepID`;
  * compactions written before that reference carry the text they stored.
  */
@@ -36,6 +43,7 @@ export const messageToText = (message: SessionMessage.Info): string => {
       return `[User]: The working directory has been changed to ${message.location.directory}.`
 
     case "assistant":
+      if (refused(message)) return ""
       return message.content
         .flatMap((part) => {
           if (part.type === "text") return [`[Assistant]: ${part.text}`]

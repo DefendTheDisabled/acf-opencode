@@ -19,6 +19,9 @@ export interface Adapter {
 
 type DraftAssistant = WritableDraft<SessionMessage.Assistant>
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
 const projectTerminalSnapshot = (draft: DraftAssistant, event: SessionEvent.Step.Ended | SessionEvent.Step.Failed) => {
   if (event.data.snapshot || event.data.files)
     draft.snapshot = {
@@ -371,7 +374,13 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
               SessionMessage.ToolStateError.make({
                 status: "error",
                 error: event.data.error,
-                input: typeof match.state.input === "string" ? {} : match.state.input,
+                // A call that was never run keeps the input it arrived with (CP-ocp-053 §3.1).
+                input:
+                  typeof match.state.input !== "string"
+                    ? match.state.input
+                    : isPlainObject(event.data.metadata?.received_input)
+                      ? event.data.metadata.received_input
+                      : {},
                 ...(event.data.content === undefined ? {} : { content: event.data.content }),
                 ...(event.data.metadata === undefined ? {} : { metadata: event.data.metadata }),
               }),

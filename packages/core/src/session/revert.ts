@@ -12,6 +12,7 @@ import { MessageNotFoundError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
+import { SessionInbox } from "./inbox.js"
 import { SessionMessageTable } from "./sql.js"
 
 interface BoundaryInput {
@@ -76,10 +77,16 @@ export const clear = Effect.fn("SessionRevert.clear")(function* (session: Sessio
 
 export const commit = Effect.fn("SessionRevert.commit")(function* (bus: Bus.Interface, session: SessionSchema.Info) {
   if (!session.revert) return
-  yield* bus.publish(SessionEvent.RevertEvent.Committed, {
-    sessionID: session.id,
-    to: session.revert.messageID,
-  })
+  const to = session.revert.messageID
+  // Under the inbox lock, so a commit never falls between a delivery's stored-notice check and its publication
+  // (CP-ocp-060 §3.3): either order then leaves exactly the notice copies the revert target implies.
+  yield* SessionInbox.serialized(
+    session.id,
+    bus.publish(SessionEvent.RevertEvent.Committed, {
+      sessionID: session.id,
+      to,
+    }),
+  )
 })
 
 const plan = Effect.fn("SessionRevert.plan")(function* (db: Database.Interface["db"], input: BoundaryInput) {

@@ -21,7 +21,7 @@ export function DialogModel(props: { providerID?: string }) {
   const connected = useConnected()
 
   function select(providerID: string, modelID: string) {
-    local.model.set({ providerID, modelID }, { recent: true })
+    local.model.select({ providerID, modelID })
     const list = local.model.variant.list()
     const cur = local.model.variant.current()
     if (cur && list.includes(cur)) {

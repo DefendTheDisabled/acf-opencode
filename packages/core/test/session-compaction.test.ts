@@ -819,3 +819,44 @@ it.effect("forked session compaction reuses the fork root prompt cache key", () 
     expect(requests[0]?.promptCacheKey).toBe(rootID)
   }),
 )
+
+// CP-ocp-060 T-9: leading stored notices do not change which messages are kept verbatim.
+const compactionNotice = (key: string, created: number) =>
+  SessionMessage.Synthetic.make({
+    id: SessionMessage.ID.create(),
+    type: "synthetic",
+    text: `Session state ${key}`,
+    metadata: { stored_notice: { producer: "sams", key, kind: "context" } },
+    time: { created: DateTime.makeUnsafe(created) },
+  })
+const compactionUser = (text: string, created: number) =>
+  SessionMessage.User.make({
+    id: SessionMessage.ID.create(),
+    type: "user",
+    text,
+    time: { created: DateTime.makeUnsafe(created) },
+  })
+
+it.effect("a leading stored notice does not turn the only exchange into kept text", () =>
+  Effect.gen(function* () {
+    requests = []
+    const session = yield* insertSession(Session.ID.make("ses_compaction_leading_notice"))
+    const messages = [compactionNotice("start:1", 0), compactionUser("Only request", 1)]
+    expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+    const store = yield* SessionStore.Service
+    const compaction = (yield* store.context(session.id)).find((message) => message.type === "compaction")
+    expect(compaction?.metadata?.keepID).toBeUndefined()
+  }),
+)
+
+it.effect("a stored notice between exchanges leaves the kept range at the latest user message", () =>
+  Effect.gen(function* () {
+    requests = []
+    const session = yield* insertSession(Session.ID.make("ses_compaction_middle_notice"))
+    const latest = compactionUser("Latest request", 2)
+    const messages = [compactionUser("Earlier request", 0), compactionNotice("change:1", 1), latest]
+    expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
+    const store = yield* SessionStore.Service
+    expect(yield* store.context(session.id)).toMatchObject([{ type: "compaction", metadata: { keepID: latest.id } }])
+  }),
+)

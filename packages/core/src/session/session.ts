@@ -23,6 +23,7 @@ import { SessionEvent } from "./event.js"
 import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
+import { SessionNotice } from "./notice.js"
 import { SessionPrompt } from "./prompt.js"
 import { SessionRevert } from "./revert.js"
 import { SessionShell } from "./shell.js"
@@ -296,16 +297,21 @@ export const make = Effect.fn("Session.make")(function* () {
         Effect.gen(function* () {
           yield* get(sessionID)
           const inputID = input.id ?? SessionMessage.ID.create()
+          // A stored notice (CP-ocp-060) is model input but never a turn: validated, always steered, never wakes the
+          // Session, and one copy per producer and key. A malformed marker is refused, not stored as plain input.
+          const marked = input.metadata?.[SessionNotice.KEY] !== undefined
+          const notice = marked ? SessionNotice.input(input.metadata?.[SessionNotice.KEY]) : undefined
+          if (marked && notice === undefined) return yield* new SyntheticConflictError({ sessionID, inputID })
           const admittedInput = {
             type: "synthetic",
             payload: SessionInbox.SyntheticPayload.make({
               text: input.text,
               description: input.description,
-              metadata: input.metadata,
+              metadata: notice === undefined ? input.metadata : { ...input.metadata, [SessionNotice.KEY]: notice },
             }),
-            delivery: SessionInbox.Delivery.make(input.delivery ?? "steer"),
+            delivery: SessionInbox.Delivery.make(notice === undefined ? (input.delivery ?? "steer") : "steer"),
           } satisfies SessionInbox.Item
-          const admitted = yield* admission
+          const admit = admission
             .admit({
               id: inputID,
               sessionID,
@@ -317,8 +323,24 @@ export const make = Effect.fn("Session.make")(function* () {
                 () => new SyntheticConflictError({ sessionID, inputID }),
               ),
             )
-          if (input.resume !== false && !(yield* get(sessionID)).revert) yield* execution.wake(sessionID)
-          return admitted
+          if (notice === undefined) {
+            const admitted = yield* admit
+            if (input.resume !== false && !(yield* get(sessionID)).revert) yield* execution.wake(sessionID)
+            return admitted
+          }
+          return yield* SessionInbox.serialized(
+            sessionID,
+            Effect.gen(function* () {
+              const existing = yield* SessionNotice.find(database.db, sessionID, notice)
+              if (existing !== undefined) return existing
+              const admitted = yield* admit
+              // An ID that already names other input is not this notice.
+              const held = SessionNotice.marker(admitted.payload.metadata)
+              if (held?.producer !== notice.producer || held.key !== notice.key)
+                return yield* new SyntheticConflictError({ sessionID, inputID })
+              return admitted
+            }),
+          )
         }),
       ),
   )

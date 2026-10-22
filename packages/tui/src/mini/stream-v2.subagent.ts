@@ -856,7 +856,13 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
           state: failed
             ? {
                 status: "error",
-                input: part && part.state.status !== "streaming" ? part.state.input : {},
+                // A call that was never run keeps the input it arrived with (CP-ocp-053 §3.1).
+                input:
+                  part && part.state.status !== "streaming"
+                    ? part.state.input
+                    : isRecord(event.data.metadata?.received_input)
+                      ? event.data.metadata.received_input
+                      : {},
                 metadata: event.data.metadata,
                 content: event.data.content,
                 error: event.data.error,

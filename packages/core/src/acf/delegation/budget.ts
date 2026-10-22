@@ -4,6 +4,7 @@ import { Effect } from "effect"
 import type { Session } from "../../session.js"
 import type { SessionMessage } from "../../session/message.js"
 import type { SessionSchema } from "../../session/schema.js"
+import { SessionNotice } from "../../session/notice.js"
 
 // ACF delegation governance (CP-ocp-055 §3.4, D-12): a subagent caller with `task_budget: N` may start at most N fresh
 // subagents per turn. A turn begins at the caller's latest user prompt or subagent-result delivery, the two messages
@@ -12,8 +13,10 @@ import type { SessionSchema } from "../../session/schema.js"
 
 const page = 50
 
+// A stored notice is never a turn (CP-ocp-060), whatever source it claims.
 const begins = (message: SessionMessage.Info) =>
-  message.type === "user" || (message.type === "synthetic" && message.metadata?.source === "subagent")
+  message.type === "user" ||
+  (message.type === "synthetic" && message.metadata?.source === "subagent" && !SessionNotice.is(message))
 
 /** The message that began the caller's turn, walking back from the tool's assistant message; undefined if none. */
 export const turn = (

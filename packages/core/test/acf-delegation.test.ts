@@ -1010,3 +1010,88 @@ describe("ACF delegation governance", () => {
     ),
   )
 })
+
+describe("ACF delegation: explicit child selection marker (CP-ocp-053 C-9, R-27)", () => {
+  it.live("marks a child's admitted resume prompt only when its caller chose the model", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_r27") }
+        // The fake runner never promotes, so each admitted prompt stays in the child's inbox, in admission order.
+        const marks = (sessionID: Session.ID) =>
+          sessions
+            .inbox(sessionID)
+            .pipe(
+              Effect.map((items) =>
+                items.flatMap((item) =>
+                  item.type === "user" ? [item.payload.metadata?.task_model_selection ?? false] : [],
+                ),
+              ),
+            )
+        // A governed default is no caller's choice.
+        const first = yield* call(setup.registry, caller, { agent: "profiled" }, "call-1")
+        const childID = outputSessionID(first.metadata)
+        // Naming the profile the child already runs: upstream receives no `model`, the marker still records the choice.
+        yield* call(setup.registry, caller, { agent: "profiled", sessionID: childID, model_profile: "one" }, "call-2")
+        // Omitting the profile selects nothing.
+        yield* call(setup.registry, caller, { agent: "profiled", sessionID: childID }, "call-3")
+        yield* call(setup.registry, caller, { agent: "profiled", sessionID: childID, model_profile: "two" }, "call-4")
+        expect(yield* marks(childID)).toEqual([false, true, false, true])
+
+        // An ungoverned target: the caller's own raw `model` is an explicit choice.
+        const plain = yield* call(setup.registry, caller, { agent: "plain" }, "call-5")
+        const plainID = outputSessionID(plain.metadata)
+        yield* call(setup.registry, caller, { agent: "plain", sessionID: plainID, model: "test/child" }, "call-6")
+        yield* call(setup.registry, caller, { agent: "plain", sessionID: plainID }, "call-7")
+        expect(yield* marks(plainID)).toEqual([false, true, false])
+        // The parent's own prompts are never marked.
+        expect((yield* marks(setup.root.id)).every((mark) => mark === false)).toBe(true)
+      }),
+    ),
+  )
+  // Carrier guards: the record marks only the prompt of the child its call chose for, and only once.
+  it.live("marks no other session's prompt and no second prompt under the same call (R-27 carrier guards)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const sessions = yield* Session.Service
+        const caller = { sessionID: setup.root.id, agent: "build", messageID: SessionMessage.ID.make("msg_r27g") }
+        const marks = (sessionID: Session.ID) =>
+          sessions
+            .inbox(sessionID)
+            .pipe(
+              Effect.map((items) =>
+                items.flatMap((item) =>
+                  item.type === "user" ? [item.payload.metadata?.task_model_selection ?? false] : [],
+                ),
+              ),
+            )
+        const childID = outputSessionID((yield* call(setup.registry, caller, { agent: "profiled" }, "g-1")).metadata)
+        const other = yield* sessions.create({ parentID: setup.root.id, agent: Agent.ID.make("plain"), title: "other" })
+        let injected = false
+        // Runs inside the call, after the wrapper recorded the child and before upstream admits its prompt.
+        const progress = (update: Tool.Metadata) =>
+          Effect.gen(function* () {
+            if (injected || update.sessionID !== childID) return
+            injected = true
+            yield* sessions.prompt({ sessionID: other.id, text: "another session", resume: false }).pipe(Effect.orDie)
+            yield* sessions
+              .prompt({ sessionID: childID, text: "first under the record", resume: false })
+              .pipe(Effect.orDie)
+          })
+        yield* call(
+          setup.registry,
+          caller,
+          { agent: "profiled", sessionID: childID, model_profile: "one" },
+          "g-2",
+          progress,
+        )
+        expect(injected).toBe(true)
+        expect(yield* marks(other.id)).toEqual([false])
+        // The first prompt for the child under the record is marked; upstream's own prompt after it is not.
+        expect(yield* marks(childID)).toEqual([false, true, false])
+      }),
+    ),
+  )
+})

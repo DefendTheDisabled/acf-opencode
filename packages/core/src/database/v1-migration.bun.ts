@@ -5,6 +5,7 @@ import { Database } from "./database.js"
 import { SessionMessageTable, SessionTable } from "../session/sql.js"
 import { SessionV1 } from "@opencode/schema/session-v1"
 import { SessionMessage } from "../session/message.js"
+import { SessionNotice } from "../session/notice.js"
 import { SessionSchema } from "../session/schema.js"
 import { KVTable } from "../kv/sql.js"
 import { EventSequenceTable } from "../event/sql.js"
@@ -228,7 +229,13 @@ export function transformSession(input: TransformInput): TransformResult {
         value && typeof value === "object"
           ? Option.getOrUndefined(decodeMessage({ ...value, id: row.id, sessionID: row.session_id }))
           : undefined
-      if (decoded) return { row, value: decoded }
+      // v1's stored-notice marker (CP-ocp-048) is not in upstream's v1 schema; keep it from the raw JSON (CP-ocp-060).
+      if (decoded)
+        return {
+          row,
+          value: decoded,
+          notice: SessionNotice.input((value as Record<string, unknown>).notice),
+        }
       warnings.push({ reason: "invalid-message", sessionID: input.session.id, messageID: row.id })
       return undefined
     })
@@ -348,6 +355,7 @@ export function transformSession(input: TransformInput): TransformResult {
               id: item.row.id,
               type: "synthetic",
               text: synthetic.map((part) => part.text).join("\n\n"),
+              ...(item.notice ? { metadata: { [SessionNotice.KEY]: item.notice } } : {}),
               time: { created: item.row.time_created },
             }),
           ]
@@ -1100,6 +1108,12 @@ function serializeRecent(
             .map((part) => (part.type === "text" ? part.text : ""))
             .join("\n\n")}`,
         ]
+      // A response the content filter refused is never sent to a model again (CP-ocp-053 C-15, opencode-pr:1710).
+      if (
+        normalizeFinish(message.value.finish) === "content-filter" ||
+        message.value.error?.name === "ContentFilterError"
+      )
+        return []
       return owned.flatMap((part) =>
         part.type === "text"
           ? [`[Assistant]: ${part.text}`]

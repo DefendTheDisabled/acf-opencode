@@ -495,6 +495,16 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.location_idle_timeout = value
       }
+      // CP-ocp-053 C-6: ACF content-filter recovery, kept beside the other supported experimental keys.
+      if (own(experimental, "content_filter_fallback")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.content_filter_fallback,
+          experimental.content_filter_fallback,
+          ["experimental", "content_filter_fallback"],
+          diagnostics,
+        )
+        if (value !== undefined) result.content_filter_fallback = value
+      }
     }
   }
   if (Object.keys(result).length || (isRecord(input.experimental) && !Object.keys(input.experimental).length))

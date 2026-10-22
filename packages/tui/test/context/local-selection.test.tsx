@@ -202,3 +202,133 @@ function selectionMessage(url: URL) {
     },
   })
 }
+
+// CP-ocp-053 C-10: a deliberate same-model selection is recorded as an intent for the next ordinary prompt.
+test("T-1: the picker records an intent for the displayed model; --model, set and new sessions do not", async () => {
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    agents: [agent("build")],
+    sessions: [session("ses_first", { providerID: "provider", id: "first" })],
+  })
+  await setup.data.session.sync("ses_first")
+  // Outside a session nothing is recorded: a submission that creates its session discards the intent.
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.set({ providerID: "provider", modelID: "first" }, { recent: true })
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  expect(setup.local.model.intent.get()).toEqual({
+    sessionID: "ses_first",
+    agent: "build",
+    providerID: "provider",
+    modelID: "first",
+  })
+})
+
+test("T-2: a cycle that changes the model records; one that leaves it unchanged does not", async () => {
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    agents: [agent("build")],
+    sessions: [session("ses_first", { providerID: "provider", id: "first" })],
+    preferences: { recent: [{ providerID: "provider", modelID: "first" }] },
+  })
+  await setup.data.session.sync("ses_first")
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.cycle(1)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  setup.local.model.select({ providerID: "provider", modelID: "second" })
+  setup.local.model.cycle(1)
+  expect(setup.local.model.current()?.modelID).toBe("first")
+  expect(setup.local.model.intent.get()?.modelID).toBe("first")
+})
+
+test("T-3: a session or agent change discards the intent; consuming a replaced intent keeps the newer one", async () => {
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    agents: [agent("build"), agent("plan")],
+    sessions: [
+      session("ses_first", { providerID: "provider", id: "first" }),
+      session("ses_second", { providerID: "provider", id: "first" }),
+    ],
+  })
+  await Promise.all([setup.data.session.sync("ses_first"), setup.data.session.sync("ses_second")])
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const first = setup.local.model.intent.get()
+  expect(first).toBeDefined()
+  setup.route.navigate({ type: "session", sessionID: "ses_second" })
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  expect(setup.local.model.intent.get()?.sessionID).toBe("ses_second")
+  setup.local.agent.set("plan")
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  setup.local.agent.set("build")
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const newer = setup.local.model.intent.get()
+  // T-4: consuming an older intent leaves a selection made meanwhile.
+  if (first) setup.local.model.intent.consume(first)
+  expect(setup.local.model.intent.get()).toBe(newer)
+  if (newer) setup.local.model.intent.consume(newer)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+})
+
+test("T-4: a prompt claims the intent once; a failed admission returns it unless a newer selection exists", async () => {
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    agents: [agent("build")],
+    sessions: [
+      session("ses_first", { providerID: "provider", id: "first" }),
+      session("ses_second", { providerID: "provider", id: "first" }),
+    ],
+  })
+  await Promise.all([setup.data.session.sync("ses_first"), setup.data.session.sync("ses_second")])
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const claimed = setup.local.model.intent.get()
+  expect(claimed).toBeDefined()
+  if (!claimed) return
+  // The first submission claims it at send: a second submission during that admission finds none to copy.
+  setup.local.model.intent.consume(claimed)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  // Its admission fails: the intent returns for the next prompt.
+  setup.local.model.intent.restore(claimed)
+  expect(setup.local.model.intent.get()).toBe(claimed)
+  // A selection made while a claimed prompt was pending survives that prompt's failure.
+  setup.local.model.intent.consume(claimed)
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const newer = setup.local.model.intent.get()
+  expect(newer).toBeDefined()
+  setup.local.model.intent.restore(claimed)
+  expect(setup.local.model.intent.get()).toBe(newer)
+  // A returned intent for a session the user has left is discarded, not carried there.
+  if (newer) setup.local.model.intent.consume(newer)
+  setup.route.navigate({ type: "session", sessionID: "ses_second" })
+  setup.local.model.intent.restore(claimed)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+})
+
+test("T-4: a failed older prompt does not restore an intent a newer, already-claimed selection superseded", async () => {
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    agents: [agent("build")],
+    sessions: [session("ses_first", { providerID: "provider", id: "first" })],
+  })
+  await setup.data.session.sync("ses_first")
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const older = setup.local.model.intent.get()
+  if (!older) throw new Error("no intent")
+  setup.local.model.intent.consume(older)
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const newer = setup.local.model.intent.get()
+  if (!newer) throw new Error("no newer intent")
+  expect(newer).not.toBe(older)
+  setup.local.model.intent.consume(newer)
+  // The older prompt fails after the newer one claimed its selection: nothing returns.
+  setup.local.model.intent.restore(older)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  // The newer prompt fails too: its own selection returns.
+  setup.local.model.intent.restore(newer)
+  expect(setup.local.model.intent.get()).toBe(newer)
+})

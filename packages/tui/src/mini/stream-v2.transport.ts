@@ -1,3 +1,4 @@
+import { isRecord } from "../util/record"
 import type {
   EventSubscribeOutput,
   FormInfo,
@@ -1026,8 +1027,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (!current(attempt)) return
     const client = attempt.client
     if (catalogEvents.has(event.type)) {
-      if (input.location && event.location && event.location.directory !== input.location.directory)
-        return
+      if (input.location && event.location && event.location.directory !== input.location.directory) return
       void refreshCatalog(attempt)
       return
     }
@@ -1338,7 +1338,13 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         state: failed
           ? {
               status: "error",
-              input: part && part.state.status !== "streaming" ? part.state.input : {},
+              // A call that was never run keeps the input it arrived with (CP-ocp-053 §3.1).
+              input:
+                part && part.state.status !== "streaming"
+                  ? part.state.input
+                  : isRecord(event.data.metadata?.received_input)
+                    ? event.data.metadata.received_input
+                    : {},
               metadata: event.data.metadata,
               content: event.data.content,
               error: event.data.error,

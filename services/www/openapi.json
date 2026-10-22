@@ -2534,7 +2534,7 @@
             }
           }
         },
-        "description": "Durably admit synthetic session input and schedule execution unless resume is false.",
+        "description": "Durably admit synthetic session input and schedule execution unless resume is false. A synthetic carrying a stored-notice marker is never scheduled and never queued.",
         "summary": "Add synthetic message",
         "requestBody": {
           "content": {
@@ -14571,6 +14571,9 @@
                   }
                 ]
               },
+              "content_filter_fallback": {
+                "$ref": "#/components/schemas/ConfigExperimental.ContentFilterFallback"
+              },
               "policies": {
                 "type": "array",
                 "items": {
@@ -15080,6 +15083,34 @@
           }
         },
         "required": ["directory"],
+        "additionalProperties": false
+      },
+      "ConfigExperimental.ContentFilterFallback": {
+        "type": "object",
+        "properties": {
+          "models": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Selected model to fallback model, both as provider/model. OpenCode retries blocks, then switches to the fallback. A root session returns once; after that it switches at min(repeat, 3) counted blocks and stays on the fallback until an explicit model selection. A subagent stays after its first switch until a profile selection. Built and tested for Anthropic models."
+          },
+          "retry_only": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "repeat": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          },
+          "window_seconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0
+          }
+        },
+        "required": ["models"],
         "additionalProperties": false
       },
       "ConfigShell.Option": {

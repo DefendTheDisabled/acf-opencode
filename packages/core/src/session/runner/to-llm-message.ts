@@ -288,6 +288,8 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
         }),
       ]
     case "assistant":
+      // Refused content is never replayed (CP-ocp-053 §3.7); the row stays stored as diagnostic data.
+      if (SessionRecentText.refused(message)) return []
       return assistant(message, model, providerMetadataKey)
     case "compaction": {
       if (message.status !== "completed") return []

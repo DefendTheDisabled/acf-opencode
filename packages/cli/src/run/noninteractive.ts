@@ -53,6 +53,8 @@ type ToolState = StartedPart & {
   tool: string
   input: Record<string, JsonValue>
   raw?: string
+  /** Whether `session.tool.called` was seen; a call that never ran was not (CP-ocp-053 §3.1). */
+  called?: boolean
   provider?: unknown
   native?: SessionMessageAssistantTool["native"]
   metadata: Record<string, JsonValue>
@@ -60,6 +62,9 @@ type ToolState = StartedPart & {
 }
 
 type V2Event = EventSubscribeOutput
+
+const isJsonRecord = (value: unknown): value is Record<string, JsonValue> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
 type FormRequest = Extract<V2Event, { type: "form.created" }>["data"]["form"]
 
 // MCP elicitations are temporarily owned by the "global" sentinel instead of a real
@@ -88,6 +93,9 @@ export async function runNonInteractivePrompt(input: Input) {
   let submitted = false
   let promoted = false
   let emittedError = false
+  // A failed step printed a diagnostic; 	erminal records that the run's own outcome was then seen (CP-ocp-053 C-13).
+  let stepFailed = false
+  let terminal = false
   let permissionRejected = false
   let formCancelled = false
   let interrupted = false
@@ -248,6 +256,8 @@ export async function runNonInteractivePrompt(input: Input) {
         event.data.reason === "user" &&
         (interrupted || permissionRejected || formCancelled)
       ) {
+        // The run's outcome was seen; its handling here keeps the permission/form/SIGINT exceptions (audit J1).
+        terminal = true
         return
       }
       if (!promoted && event.type === "session.execution.failed") {
@@ -373,6 +383,7 @@ export async function runNonInteractivePrompt(input: Input) {
           tool: current?.tool ?? "tool",
           input: event.data.input,
           raw: current?.raw,
+          called: true,
           provider: { executed: event.data.executed, state: event.data.native },
           native: event.data.native,
           metadata: {},
@@ -437,6 +448,10 @@ export async function runNonInteractivePrompt(input: Input) {
         const error = event.data.error.message
         const metadata = event.data.metadata ?? current.metadata
         const content = event.data.content ?? nonEmptyToolContent(current.content)
+        // A call that was never run keeps the input it arrived with (CP-ocp-053 §3.1).
+        const received = isJsonRecord(event.data.metadata?.received_input)
+          ? event.data.metadata.received_input
+          : current.input
         const tool: SessionMessageAssistantTool = {
           type: "tool",
           id: event.data.id,
@@ -445,12 +460,13 @@ export async function runNonInteractivePrompt(input: Input) {
           native: event.data.native ? { ...current.native, ...event.data.native } : current.native,
           state: {
             status: "error",
-            input: current.input,
+            input: received,
             metadata,
             content,
             error: event.data.error,
           },
-          time: { created: current.timestamp, ran: current.timestamp, completed: time },
+          // Upstream's run time for a called tool; none for a call that never ran.
+          time: { created: current.timestamp, ran: current.called ? current.timestamp : undefined, completed: time },
         }
         const part: MiniToolPart = {
           partID: current.id,
@@ -461,12 +477,18 @@ export async function runNonInteractivePrompt(input: Input) {
           tool: current.tool,
           state: {
             status: "error",
-            input: current.input,
+            input: received,
             error,
             metadata: {
               providerCall: current.provider,
               providerResult: { executed: event.data.executed, state: event.data.native },
-              rawInput: current.raw,
+              // A not-run record carries its own full received text, which supersedes the streamed fragment cache,
+              // and its diagnostic metadata, as the projected path shows (CP-ocp-053 §3.1).
+              rawInput:
+                typeof event.data.metadata?.received_text === "string"
+                  ? event.data.metadata.received_text
+                  : current.raw,
+              ...(event.data.metadata?.not_run === undefined ? {} : { metadata: event.data.metadata }),
             },
             time: { start: current.timestamp, end: time },
           },
@@ -514,34 +536,45 @@ export async function runNonInteractivePrompt(input: Input) {
         }
         if (interrupted || permissionRejected || formCancelled) continue
         flushStep()
+        // A failed step is a diagnostic; the run's outcome sets the exit status, since a later step can recover it
+        // (CP-ocp-053 C-13).
         emittedError = true
-        process.exitCode = 1
+        stepFailed = true
         if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
         continue
       }
       if (event.type === "session.execution.failed") {
+        terminal = true
         if (input.compatibility === "v1" && (v1InvalidOutput || permissionRejected || formCancelled)) return
         flushStep()
-        if (!emittedError && !formCancelled) {
-          emittedError = true
+        if (!formCancelled) {
           process.exitCode = 1
-          if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
+          if (!emittedError) {
+            emittedError = true
+            if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
+          }
         }
         return
       }
       if (event.type === "session.execution.interrupted") {
+        terminal = true
         if (input.compatibility === "v1" && (permissionRejected || formCancelled)) return
         if (event.data.reason === "user" && interrupted) process.exitCode = 130
         // A declined tool call ends the step with an interruption; it was already reported above.
-        if (event.data.reason !== "user" && !emittedError && !permissionRejected && !formCancelled) {
-          emittedError = true
+        if (event.data.reason !== "user" && !permissionRejected && !formCancelled) {
           process.exitCode = 1
-          const error = { type: "aborted" as const, message: `Session interrupted: ${event.data.reason}` }
-          if (!emit("error", time, { error })) UI.error(error.message)
+          if (!emittedError) {
+            emittedError = true
+            const error = { type: "aborted" as const, message: `Session interrupted: ${event.data.reason}` }
+            if (!emit("error", time, { error })) UI.error(error.message)
+          }
         }
         return
       }
-      if (event.type === "session.execution.succeeded") return
+      if (event.type === "session.execution.succeeded") {
+        terminal = true
+        return
+      }
     }
   }
 
@@ -664,9 +697,23 @@ export async function runNonInteractivePrompt(input: Input) {
       // only a consequence of our own rejection; it was already reported above.
       if (message.error && !emittedError && !permissionRejected && !formCancelled) {
         emittedError = true
-        process.exitCode = 1
         if (!emit("error", timestamp, { error: message.error })) UI.error(message.error.message)
       }
+    }
+    // The status follows the run's final outcome, not each step: an earlier failed step a later one recovered does
+    // not fail the run (CP-ocp-053 C-13).
+    if (!permissionRejected && !formCancelled && process.exitCode !== 130) {
+      const last = projected.messages.findLastIndex((message) => message.type === "assistant")
+      const idle = projected.messages.findLast(
+        (message, index): message is Extract<SessionMessageInfo, { type: "idle" }> =>
+          message.type === "idle" && index > last,
+      )
+      const assistant = last === -1 ? undefined : projected.messages[last]
+      const failed =
+        idle !== undefined
+          ? idle.outcome !== "succeeded"
+          : assistant?.type === "assistant" && assistant.error !== undefined
+      if (failed) process.exitCode = 1
     }
     return {
       found: projected.found,
@@ -755,6 +802,9 @@ export async function runNonInteractivePrompt(input: Input) {
     ])
     if (input.compatibility === "v1") {
       await completed
+      // This path skips reconciliation: a failed step whose run never reported an outcome (the event stream ended or
+      // failed first) did not succeed (CP-ocp-053 C-13).
+      if (stepFailed && !terminal && process.exitCode !== 130) process.exitCode = 1
       return
     }
 

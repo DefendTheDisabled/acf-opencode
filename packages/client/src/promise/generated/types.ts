@@ -325,6 +325,13 @@ export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
 
+export type ConfigExperimentalContentFilterFallback = {
+  models: { [x: string]: string }
+  retry_only?: Array<string>
+  repeat?: number
+  window_seconds?: number
+}
+
 export type ConfigShellOption = { path: string; name: string; acceptable: boolean }
 
 export type LocationPublicRef = { directory: AbsolutePath }
@@ -2366,6 +2373,7 @@ export type ConfigEntry =
           todo?: boolean
           subagent_depth?: number
           location_idle_timeout?: string | false
+          content_filter_fallback?: ConfigExperimentalContentFilterFallback
           policies?: Array<{
             action: "provider.use" | "tool.use" | "integration.use"
             resource: string

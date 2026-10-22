@@ -296,6 +296,37 @@ describe("V1Migration.transformSession", () => {
     expect(collided.messages[2].id.slice(0, 16)).toBe(mixed.id.slice(0, 16))
   })
 
+  test("keeps a v1 stored-notice marker on the imported synthetic row (CP-ocp-060)", () => {
+    const start = user(
+      "msg_000000000040aaaaaaaaaaaaaa",
+      { notice: { producer: "sams", key: "start:1:x", kind: "context" } },
+      1,
+    )
+    const legacy = user("msg_000000000041aaaaaaaaaaaaaa", { notice: { producer: "icm", key: "status:1" } }, 2)
+    const invalid = user("msg_000000000042aaaaaaaaaaaaaa", { notice: { producer: "", key: "bad" } }, 3)
+    const plain = user("msg_000000000043aaaaaaaaaaaaaa", {}, 4)
+    const result = transform(
+      [start, legacy, invalid, plain],
+      [
+        part("prt_40", start.id, { type: "text", text: '<notice producer="sams">state</notice>', synthetic: true }),
+        part("prt_41", legacy.id, { type: "text", text: "status", synthetic: true }),
+        part("prt_42", invalid.id, { type: "text", text: "invalid", synthetic: true }),
+        part("prt_43", plain.id, { type: "text", text: "date marker", synthetic: true }),
+      ],
+    )
+    expect(result.messages.map((row) => row.type)).toEqual(["synthetic", "synthetic", "synthetic", "synthetic"])
+    expect(result.messages[0].data).toEqual({
+      text: '<notice producer="sams">state</notice>',
+      metadata: { stored_notice: { producer: "sams", key: "start:1:x", kind: "context" } },
+      time: { created: 1 },
+    })
+    expect(result.messages[1].data).toMatchObject({
+      metadata: { stored_notice: { producer: "icm", key: "status:1", kind: "event" } },
+    })
+    expect(result.messages[2].data).toEqual({ text: "invalid", time: { created: 3 } })
+    expect(result.messages[3].data).toEqual({ text: "date marker", time: { created: 4 } })
+  })
+
   test("preserves assistant content, model, usage, finish, snapshots, and marker filtering", () => {
     const parent = user("msg_000000000006aaaaaaaaaaaaaa")
     const message = assistant("msg_000000000007aaaaaaaaaaaaaa", parent.id, {
@@ -682,6 +713,42 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages[2].data).not.toHaveProperty("recent")
     expect(result.session.agent).toBe("existing")
     expect(result.session.model).toEqual(existing.model)
+  })
+
+  // CP-ocp-053 C-15 (R-26): a refused v1 response is never sent to a model again, including through the kept text.
+  test("leaves refused assistants out of the retained compaction tail", () => {
+    const tailUser = user("msg_000000000035aaaaaaaaaaaaaa", {}, 1)
+    const refusedByFinish = assistant("msg_000000000036aaaaaaaaaaaaaa", tailUser.id, { finish: "content-filter" }, 2)
+    const refusedByError = assistant(
+      "msg_000000000037aaaaaaaaaaaaaa",
+      tailUser.id,
+      { finish: "stop", error: { name: "ContentFilterError", data: { message: "blocked" } } },
+      3,
+    )
+    const failed = assistant(
+      "msg_000000000038aaaaaaaaaaaaaa",
+      tailUser.id,
+      { finish: "stop", error: { name: "UnknownError", data: { message: "other" } } },
+      4,
+    )
+    const compact = user("msg_000000000039aaaaaaaaaaaaaa", {}, 5)
+    const summary = assistant("msg_000000000040aaaaaaaaaaaaaa", compact.id, { summary: true }, 6)
+    const result = transform(
+      [summary, compact, failed, refusedByError, refusedByFinish, tailUser],
+      [
+        part("prt_1", tailUser.id, { type: "text", text: "question" }),
+        part("prt_2", refusedByFinish.id, { type: "text", text: "refused text" }),
+        part("prt_3", refusedByFinish.id, { type: "reasoning", text: "refused reasoning", time: { start: 2 } }),
+        part("prt_4", refusedByError.id, { type: "text", text: "refused by error" }),
+        part("prt_5", failed.id, { type: "text", text: "kept after another failure" }),
+        part("prt_6", compact.id, { type: "compaction", auto: true, tail_start_id: tailUser.id }),
+        part("prt_7", summary.id, { type: "text", text: "summary" }),
+      ],
+    )
+    const compaction = result.messages.find((message) => message.type === "compaction")
+    expect(compaction?.data).toMatchObject({
+      metadata: { recent: "[User]: question\n\n[Assistant]: kept after another failure" },
+    })
   })
 
   test("skips malformed rows, reports exact identifiers, and still backfills session aggregates", () => {

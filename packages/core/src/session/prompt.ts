@@ -16,6 +16,7 @@ import { Plugin } from "../plugin/service.js"
 import { PluginHooks } from "../plugin/hooks.js"
 import { Skill } from "../skill.js"
 import { AttachmentError, SkillNotFoundError } from "./error.js"
+import { SessionNotice } from "./notice.js"
 
 export type Input = {
   text: string
@@ -46,9 +47,20 @@ export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
         agents: request.input.agents?.slice(),
         skills: request.input.skills?.slice(),
       }),
-      metadata: structuredClone(request.input.metadata),
+      // The admission-notice key is host-reserved: only the hooks' `notices` field may fill it.
+      metadata: structuredClone(SessionNotice.withoutAdmissions(request.input.metadata)),
       delivery: request.input.delivery ?? "steer",
+      notices: [],
     })
+    // Admission notices travel inside this prompt's inbox item and are stored immediately before it (CP-ocp-060 §3.3).
+    const admissions = SessionNotice.admissions(event.notices)
+    if (admissions.dropped > 0)
+      yield* Effect.logWarning("prompt hook supplied malformed stored notices", {
+        sessionID: request.session.id,
+        dropped: admissions.dropped,
+      })
+    const rest = SessionNotice.withoutAdmissions(event.metadata)
+    const metadata = admissions.valid.length === 0 ? rest : { ...rest, [SessionNotice.ADMISSION_KEY]: admissions.valid }
     const input = event.prompt
     const files = input.files
       ? yield* Effect.forEach(input.files, materializeAttachment, { concurrency: 8 })
@@ -83,7 +95,7 @@ export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
           files,
           skills: selected?.length ? selected : undefined,
         }),
-        metadata: event.metadata,
+        metadata,
       }),
       delivery: SessionInbox.Delivery.make(event.delivery),
     } satisfies SessionInbox.Item

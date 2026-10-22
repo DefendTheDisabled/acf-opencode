@@ -86,7 +86,7 @@ const hostedResult = LLMEvent.toolResult({
 
 test("local tool success serializes media base64 once through canonical content", async () => {
   const { published, publisher } = capture()
-  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(publisher.publish(call).pipe(Effect.andThen(publisher.admit(call.id)))) // admitted: the response was accepted
   await Effect.runPromise(
     publisher.toolExecution(call.id, call.name, {
       output: { type: "media", mime: "image/png" },
@@ -221,7 +221,7 @@ testEffect(
 
 test("interrupted progress metadata remains in the terminal failure snapshot", async () => {
   const { published, publisher } = capture("anthropic", { interruptProgress: true })
-  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(publisher.publish(call).pipe(Effect.andThen(publisher.admit(call.id)))) // admitted: the response was accepted
   const exit = await Effect.runPromiseExit(publisher.progress(call.id, { phase: "visible" }))
   expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
   await Effect.runPromise(publisher.failUnsettledTools({ type: "aborted", message: "interrupted" }))
@@ -238,7 +238,7 @@ test("interrupted subagent failures expose their existing child session to the m
     name: "subagent",
     input: { agent: "general", description: "Recover child", prompt: "Continue working" },
   })
-  await Effect.runPromise(publisher.publish(subagent))
+  await Effect.runPromise(publisher.publish(subagent).pipe(Effect.andThen(publisher.admit(subagent.id))))
   await Effect.runPromiseExit(publisher.progress(subagent.id, { sessionID: "ses_existing_child", status: "running" }))
   await Effect.runPromise(publisher.failUnsettledTools({ type: "aborted", message: "Tool execution interrupted" }))
 
@@ -250,7 +250,7 @@ test("interrupted subagent failures expose their existing child session to the m
 
 test("interrupted non-subagent failures do not expose their progress session IDs", async () => {
   const { published, publisher } = capture()
-  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(publisher.publish(call).pipe(Effect.andThen(publisher.admit(call.id)))) // admitted: the response was accepted
   await Effect.runPromise(publisher.progress(call.id, { sessionID: "ses_private", status: "running" }))
   await Effect.runPromise(publisher.failUnsettledTools({ type: "aborted", message: "Tool execution interrupted" }))
 
@@ -262,7 +262,7 @@ test("interrupted non-subagent failures do not expose their progress session IDs
 
 test("local failure metadata completes the progress snapshot", async () => {
   const { published, publisher } = capture()
-  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(publisher.publish(call).pipe(Effect.andThen(publisher.admit(call.id)))) // admitted: the response was accepted
   await Effect.runPromise(publisher.progress(call.id, { phase: "running", provider: "old" }))
   await Effect.runPromise(
     publisher.failTool(call.id, { type: "tool.execution", message: "failed" }, { provider: "exa" }),
@@ -275,7 +275,7 @@ test("local failure metadata completes the progress snapshot", async () => {
 
 test("failure snapshot retains canonical progress above the default byte limit", async () => {
   const { published, publisher } = capture("anthropic", { interruptProgress: true })
-  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(publisher.publish(call).pipe(Effect.andThen(publisher.admit(call.id)))) // admitted: the response was accepted
   const detail = "x".repeat(60 * 1024)
   await Effect.runPromiseExit(publisher.progress(call.id, { detail }))
   await Effect.runPromise(publisher.failUnsettledTools({ type: "aborted", message: "interrupted" }))
@@ -287,7 +287,7 @@ test("failure snapshot retains canonical progress above the default byte limit",
 
 test("failure before progress omits partial output fields", async () => {
   const { published, publisher } = capture()
-  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(publisher.publish(call).pipe(Effect.andThen(publisher.admit(call.id)))) // admitted: the response was accepted
   await Effect.runPromise(publisher.failUnsettledTools({ type: "aborted", message: "interrupted" }))
 
   const failed = published.find((event) => event.type === "session.tool.failed.2")?.data
@@ -562,7 +562,7 @@ test("provider-executed tool metadata is flattened using the route key", async (
 
 test("binary failure emits no success event", async () => {
   const { published, publisher } = capture()
-  await Effect.runPromise(publisher.publish(call))
+  await Effect.runPromise(publisher.publish(call).pipe(Effect.andThen(publisher.admit(call.id)))) // admitted: the response was accepted
   await Effect.runPromise(publisher.failTool(call.id, { type: "tool.execution", message: "Cannot read binary file" }))
   expect(published.some((event) => event.type === "session.tool.success.2")).toBe(false)
   expect(published.some((event) => event.type === "session.tool.failed.2")).toBe(true)
@@ -711,4 +711,76 @@ test("content-filter failure explains the refusal when the provider gives a reas
       message: "Provider blocked the response (cyber): This request was declined because it could enable cyber harm.",
     },
   })
+})
+
+// CP-ocp-053 §3.1: a local call is held at receipt and published as called only when admitted.
+test("holds a local tool call until admission, storing a bare call's input", async () => {
+  const { published, publisher } = capture()
+  await Effect.runPromise(publisher.publish(LLMEvent.toolCall({ id: "call-bare", name: "read", input: { path: "a" } })))
+
+  expect(published.map((event) => event.type)).not.toContain("session.tool.called.1")
+  expect(published.find((event) => event.type === "session.tool.input.ended.1")?.data).toMatchObject({
+    id: "call-bare",
+    text: '{"path":"a"}',
+  })
+  expect(publisher.received()).toEqual([{ id: "call-bare", name: "read" }])
+  expect(await Effect.runPromise(publisher.admit("call-bare"))).toBe(true)
+  expect(await Effect.runPromise(publisher.admit("call-bare"))).toBe(false)
+  expect(published.filter((event) => event.type === "session.tool.called.1")).toHaveLength(1)
+  expect(await Effect.runPromise(publisher.notRun("error"))).toBe(0)
+})
+
+test("settles held and streaming local calls not run, but leaves hosted calls alone", async () => {
+  const { published, publisher } = capture()
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      yield* publisher.publish(LLMEvent.toolCall({ id: "call-held", name: "read", input: { path: "a" } }))
+      yield* publisher.publish(LLMEvent.toolInputStart({ id: "call-partial", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputDelta({ id: "call-partial", name: "read", text: '{"pa' }))
+      yield* publisher.publish(LLMEvent.toolCall({ ...call, id: "call-hosted", providerExecuted: true }))
+      yield* publisher.flush()
+    }),
+  )
+  expect(await Effect.runPromise(publisher.notRun("content-filter"))).toBe(2)
+
+  const failed = published.filter((event) => event.type === "session.tool.failed.2").map((event) => event.data)
+  expect(failed).toMatchObject([
+    {
+      id: "call-held",
+      error: { type: "tool.not-run" },
+      metadata: { not_run: { reason: "content-filter" }, received_input: { path: "a" } },
+      executed: false,
+    },
+    { id: "call-partial", metadata: { not_run: { reason: "content-filter" }, received_text: '{"pa' } },
+  ])
+  expect(await Effect.runPromise(publisher.admit("call-held"))).toBe(false)
+})
+
+// CP-ocp-053 audit I2: a parser's final raw input is authoritative even when it arrives after the fragment ended (the
+// Responses order: input-end, then input-error), so a not-run record carries it in full, not stale deltas.
+test("a not-run record carries the parser's final raw input, longer than the excerpt", async () => {
+  const { published, publisher } = capture()
+  const final = `{"path":"${"x".repeat(3_000)}"`
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      // Streamed deltas, then the parser's authoritative final text.
+      yield* publisher.publish(LLMEvent.toolInputStart({ id: "call-stale", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputDelta({ id: "call-stale", name: "read", text: '{"path":"old"}' }))
+      yield* publisher.publish(LLMEvent.toolInputEnd({ id: "call-stale", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputError({ id: "call-stale", name: "read", raw: final }))
+      // A done-only call: its input lifecycle opens and ends without deltas before the error.
+      yield* publisher.publish(LLMEvent.toolInputStart({ id: "call-done", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputEnd({ id: "call-done", name: "read" }))
+      yield* publisher.publish(LLMEvent.toolInputError({ id: "call-done", name: "read", raw: final }))
+      yield* publisher.flush()
+    }),
+  )
+  expect(await Effect.runPromise(publisher.notRun("content-filter"))).toBe(2)
+
+  const failed = published.filter((event) => event.type === "session.tool.failed.2").map((event) => event.data)
+  expect(failed).toMatchObject([
+    { id: "call-stale", metadata: { not_run: { reason: "content-filter" }, received_text: final } },
+    { id: "call-done", metadata: { not_run: { reason: "content-filter" }, received_text: final } },
+  ])
+  expect(failed.every((data) => !JSON.stringify(data).includes("received_input"))).toBe(true)
 })

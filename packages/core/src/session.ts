@@ -490,6 +490,8 @@ const layer = Layer.effect(
               "",
               "The backgrounded work is still unfinished. Move on to other work if you can. If there is nothing else useful to do, finish your response. Do not wait, sleep, poll, or report the backgrounded work as complete until a later completion notification is added to the conversation.",
             ].join("\n"),
+            // The user's own directive: content-filter recovery treats it as newer, user-originated input (CP-ocp-053 C-14).
+            metadata: { source: "background" },
           })
           .pipe(Effect.catchTag("Session.SyntheticConflictError", Effect.die))
       }),

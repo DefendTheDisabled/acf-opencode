@@ -12,6 +12,7 @@ import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
 import { SessionInbox } from "./inbox.js"
+import { SessionNotice } from "./notice.js"
 import { Workspace } from "@opencode/schema/workspace"
 import { InstructionState } from "./instruction-state.js"
 import { SessionInboxTable, SessionMessageTable, SessionTable } from "./sql.js"
@@ -662,7 +663,8 @@ const layer = Layer.effectDiscard(
             ? {
                 id: input.id,
                 type: "user",
-                metadata: input.payload.metadata,
+                // Attached notices were stored as their own rows in the same delivery (CP-ocp-060 §3.3).
+                metadata: SessionNotice.withoutAdmissions(input.payload.metadata),
                 text: input.payload.text,
                 files: input.payload.files,
                 agents: input.payload.agents,
