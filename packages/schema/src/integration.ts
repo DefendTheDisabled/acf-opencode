@@ -15,12 +15,23 @@ export type ID = typeof ID.Type
 export const MethodID = IntegrationMethodID
 export type MethodID = typeof MethodID.Type
 
+/**
+ * Asks Connect to show a method's saved sign-in rows as one entry with this label, such as "Claude subscription".
+ * Connect groups them only while the integration offers an action that manages them; the entry shows no count,
+ * because one account can have several saved sign-ins.
+ */
+export interface MethodGroup extends Schema.Schema.Type<typeof MethodGroup> {}
+export const MethodGroup = Schema.Struct({
+  label: Schema.String,
+}).annotate({ identifier: "Integration.MethodGroup" })
+
 export interface OAuthMethod extends Schema.Schema.Type<typeof OAuthMethod> {}
 export const OAuthMethod = Schema.Struct({
   id: MethodID,
   type: Schema.Literal("oauth"),
   label: Schema.String,
   form: optional(Form.Fields),
+  group: optional(MethodGroup),
 }).annotate({ identifier: "Integration.OAuthMethod" })
 
 export interface CommandMethod extends Schema.Schema.Type<typeof CommandMethod> {}

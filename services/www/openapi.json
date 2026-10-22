@@ -15158,6 +15158,9 @@
             "type": "string",
             "enum": ["key", "oauth", "external"]
           },
+          "methodID": {
+            "$ref": "#/components/schemas/Integration.MethodID"
+          },
           "status": {
             "$ref": "#/components/schemas/Connection.Status"
           }
@@ -16727,6 +16730,16 @@
           }
         ]
       },
+      "Integration.MethodGroup": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": ["label"],
+        "additionalProperties": false
+      },
       "Integration.MethodID": {
         "type": "string"
       },
@@ -16745,6 +16758,9 @@
           },
           "form": {
             "$ref": "#/components/schemas/Form.Fields_1"
+          },
+          "group": {
+            "$ref": "#/components/schemas/Integration.MethodGroup"
           }
         },
         "required": ["id", "type", "label"],

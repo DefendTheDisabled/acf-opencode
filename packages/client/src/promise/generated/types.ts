@@ -188,6 +188,8 @@ export type IntegrationID = string
 
 export type IntegrationMethodID = string
 
+export type IntegrationMethodGroup = { label: string }
+
 export type IntegrationEnvMethod = { type: "env"; names: Array<string> }
 
 export type IntegrationActionID = string
@@ -690,6 +692,7 @@ export type ConnectionCredentialInfo = {
   id: CredentialID
   label: string
   method: "key" | "oauth" | "external"
+  methodID?: IntegrationMethodID
   status?: ConnectionStatus
 }
 
@@ -2484,7 +2487,13 @@ export type FormDetail = {
   state: FormState
 }
 
-export type IntegrationOAuthMethod = { id: IntegrationMethodID; type: "oauth"; label: string; form?: FormFields }
+export type IntegrationOAuthMethod = {
+  id: IntegrationMethodID
+  type: "oauth"
+  label: string
+  form?: FormFields
+  group?: IntegrationMethodGroup
+}
 
 export type IntegrationKeyMethod = { type: "key"; label?: string; form?: FormFields }
 
