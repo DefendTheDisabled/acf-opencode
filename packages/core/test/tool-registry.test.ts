@@ -774,7 +774,12 @@ describe("Tool", () => {
 
       const blocked = yield* denied.execute(input)
       expect(counter.value).toBe(0)
-      expect(blocked.output).toEqual({ output: expect.any(String), toolCalls: [], error: true, files: [] })
+      expect(blocked.output).toEqual({
+        output: expect.stringContaining("sealed"),
+        toolCalls: [],
+        error: true,
+        files: [],
+      })
 
       const allowed = yield* service.snapshot([...rules, { action: "sealed", resource: "*", effect: "allow" }])
       expect(allowed.definitions.map((tool) => tool.name)).toEqual(["execute"])
@@ -786,6 +791,17 @@ describe("Tool", () => {
         toolCalls: [{ tool: "sealed", status: "completed", input: { text: "sealed" } }],
         files: [],
       })
+
+      // A shared registry also serves the wider snapshot before the narrower one.
+      const revoked = yield* service.snapshot(rules)
+      expect(codeModeListings(revoked.codeModeCatalog!)).toEqual([])
+      expect((yield* revoked.execute(input)).output).toEqual({
+        output: expect.stringContaining("sealed"),
+        toolCalls: [],
+        error: true,
+        files: [],
+      })
+      expect(counter.value).toBe(1)
     }),
   )
 
