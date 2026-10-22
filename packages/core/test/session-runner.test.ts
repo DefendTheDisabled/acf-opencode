@@ -218,6 +218,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     currentModel: model,
     compaction,
     replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
+    // A second resolvable model with its own route, for fallbacks that `replacement` (OpenAI Chat) cannot stand for.
+    fallbackModel: undefined as typeof model | undefined,
     modelResolveHook: resolvesModel,
     systemBaseline: "Initial context",
     systemRemoved: false,
@@ -331,14 +333,22 @@ const layer = Layer.unwrap(
       resolve: (session) =>
         state.modelResolveHook.pipe(
           Effect.map(() => {
-            const selected = session.model?.id === "replacement" ? replacementModel : state.currentModel
+            const fallback =
+              state.fallbackModel !== undefined &&
+              String(session.model?.providerID) === String(state.fallbackModel.provider) &&
+              String(session.model?.id) === String(state.fallbackModel.id)
+                ? state.fallbackModel
+                : undefined
+            const selected = session.model?.id === "replacement" ? replacementModel : (fallback ?? state.currentModel)
             return SessionRunnerModel.resolved(selected, {
               capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
               cost: [],
               limit: modelLimits.get(String(selected.id)) ?? defaultModelLimit,
               variant: session.model?.variant,
               compaction:
-                selected === replacementModel ? (state.replacementCompaction ?? state.compaction) : state.compaction,
+                selected === replacementModel || selected === fallback
+                  ? (state.replacementCompaction ?? state.compaction)
+                  : state.compaction,
             })
           }),
         ),
@@ -7317,6 +7327,38 @@ describe("stored notices (CP-ocp-060)", () => {
     expect(yield* s.inbox).toEqual([])
   })
 
+  // CP-ocp-060 T-2 (review A15): concurrent writers of one key get one receipt; distinct keys or producers do not.
+  scenario("concurrent writers of one key share one notice; other keys and producers stay distinct", function* (s) {
+    const write = (text: string, key: string, producer = "test") =>
+      s.session.synthetic({
+        sessionID,
+        text,
+        metadata: { stored_notice: { producer, key, kind: "event" } },
+      })
+    const receipts = yield* Effect.all(
+      [
+        write("Same A", "same"),
+        write("Same B", "same"),
+        write("Other key", "other"),
+        write("Same key", "same", "peer"),
+      ],
+      { concurrency: "unbounded" },
+    )
+    expect(receipts[0]!.id).toBe(receipts[1]!.id)
+    expect(new Set(receipts.map((receipt) => receipt.id)).size).toBe(3)
+    expect(yield* s.inbox).toHaveLength(3)
+
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.runPrompt("Deliver")
+    const stored = (yield* syntheticRows(s)).filter((message) => SessionNotice.is(message))
+    expect(stored.map((message) => SessionNotice.marker(message.metadata)?.key).toSorted()).toEqual([
+      "other",
+      "same",
+      "same",
+    ])
+    expect(stored.filter((message) => SessionNotice.marker(message.metadata)?.producer === "test")).toHaveLength(2)
+  })
+
   scenario("a revert commit waits for the inbox lock and frees the key it removes", function* (s) {
     yield* s.session.synthetic({ sessionID, text: "Revertable", metadata: notice("rev") })
     yield* s.llm.push(TestLLM.stop())
@@ -8020,9 +8062,16 @@ describe("accepted-response tool gate (CP-ocp-053)", () => {
         ])
         if (!accepted) {
           expect(states).toHaveLength(3)
-          expect(states[2]?.[0]).toBe("call-hosted-partial")
-          expect(states[2]?.[2]).not.toBe("tool.not-run")
+          // Settled by upstream's refusal path as an ordinary error, not left streaming and not "not run".
+          expect(states[2]).toEqual(["call-hosted-partial", "error", "provider.content-filter"])
         }
+        // The hosted call's record is today's in both cases: executed by the provider, with its input and result.
+        const hosted =
+          assistant?.type === "assistant"
+            ? assistant.content.find((part) => part.type === "tool" && part.id === "call-hosted")
+            : undefined
+        expect(hosted).toMatchObject({ executed: true, state: { status: "completed", input: { query: "query" } } })
+        expect(JSON.stringify(hosted)).toContain("found")
         expect(s.executions).toEqual(accepted ? ["local"] : [])
         if (!assistant) throw new Error("Expected assistant")
         // The hosted call is called at receipt, mid-stream; the local call only after the stream ends.
@@ -8098,7 +8147,17 @@ describe("accepted-response tool gate (CP-ocp-053)", () => {
         ]),
       )
       expect(assistants[2]).toMatchObject(Expected.assistant({ finish: "stop" }, [Expected.text("Continued")]))
-      expect((yield* s.context).some((message) => message.type === "synthetic")).toBe(true)
+      // Upstream's incomplete-stream continuation sits between the failed attempt and the new assistant.
+      const context = yield* s.context
+      const continuation = context.findIndex(
+        (message) =>
+          message.type === "synthetic" &&
+          message.text ===
+            "The previous response was interrupted. Continue from where you left off without repeating completed content.",
+      )
+      const position = (id: string) => context.findIndex((message) => message.id === id)
+      expect(continuation).toBeGreaterThan(position(assistants[1]!.id))
+      expect(continuation).toBeLessThan(position(assistants[2]!.id))
     },
   )
 })
@@ -8355,6 +8414,101 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     expect(requestTexts(s.requests[1])).not.toContain("Refused text")
   })
 
+  const nativeModel = (id: string) => LanguageModel.make({ id, provider: "openai", route: OpenAIResponses.route })
+  const compactionRows = (s: Scenario) =>
+    s.messages.pipe(Effect.map((messages) => messages.filter((message) => message.type === "compaction")))
+
+  // Review A2: a native window is bound to its model ID as well as its provider.
+  scenario(
+    "R-21: a same-provider fallback with another model ID reads the transcript, not the primary's window",
+    function* (s) {
+      s.currentModel = nativeModel("native-primary")
+      s.fallbackModel = nativeModel("native-fallback")
+      modelLimits.set("native-primary", { context: 11_000, output: 1_000 })
+      s.compaction = { type: "native" }
+      s.replacementCompaction = { type: "native" }
+      yield* configure({ models: { "openai/native-primary": "openai/native-fallback" }, repeat: 1 })
+      yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "before-native", 10_000))
+      yield* s.runPrompt("First real request")
+      yield* s.llm.push(
+        CompactionCheckpointResponse.make({
+          responseID: "resp_primary_window",
+          checkpoint: { type: "compaction", provider: s.currentModel.provider, encrypted: "primary-window" },
+        }),
+        TestLLM.text("After native", "after-native"),
+      )
+      yield* s.runPrompt("Second real request")
+      expect((yield* s.messages).filter(SessionHistory.isNativeCompaction)).toHaveLength(1)
+      s.requests.length = 0
+
+      yield* s.llm.push(refusal(), TestLLM.text("Fallback answer", "text-fallback"))
+      yield* s.runPrompt("Third real request")
+
+      expect(requestedModels(s)).toEqual(["native-primary", "native-fallback"])
+      expect(requestTexts(s.requests[0])).toContain('"encrypted":"primary-window"')
+      expect(requestTexts(s.requests[0])).not.toContain("Earlier answer")
+      // Same provider, both native-capable: only the model ID keeps the window from replaying.
+      expect(requestTexts(s.requests[1])).not.toContain("primary-window")
+      expect(requestTexts(s.requests[1])).toContain("Earlier answer")
+      expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+    },
+  )
+
+  // Review A2: a native-capable fallback compacts natively under its own name, replays that window itself,
+  // and a primary returned by the next real prompt reads the transcript the window stood for.
+  scenario(
+    "R-21/R-12: a native fallback writes its own window, replays it, and a returned primary expands it",
+    function* (s) {
+      s.fallbackModel = nativeModel("native-fallback")
+      s.replacementCompaction = { type: "native" }
+      // Upstream ignores a compaction agent's model in native mode; the serving model writes the window.
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make("compaction"), (agent) => {
+          agent.model = Model.Ref.make({ providerID: Provider.ID.make("fake"), id: Model.ID.make("fake-model") })
+        }),
+      )
+      yield* configure({ models: { "fake/fake-model": "openai/native-fallback" }, repeat: 1 })
+      yield* s.llm.push(refusal(), TestLLM.text("Fallback one", "fallback-one"))
+      yield* s.runPrompt("First real request")
+
+      // Manual compaction while the first episode's fallback still serves (a control item does not return a root).
+      yield* s.session.compact({ sessionID })
+      yield* s.llm.push(
+        CompactionCheckpointResponse.make({
+          responseID: "resp_fallback_window",
+          checkpoint: { type: "compaction", provider: s.fallbackModel!.provider, encrypted: "fallback-window" },
+        }),
+      )
+      yield* s.resume
+      const rows = yield* compactionRows(s)
+      expect(rows).toMatchObject([
+        { status: "completed", reason: "manual", model: { providerID: "openai", id: "native-fallback" } },
+      ])
+      expect(rows.filter(SessionHistory.isNativeCompaction)).toHaveLength(1)
+
+      // A continuation that is not a real prompt keeps the fallback, which replays its own window.
+      s.requests.length = 0
+      yield* s.llm.push(TestLLM.text("Fallback two", "fallback-two"))
+      yield* s.session.synthetic({ sessionID, text: "Continue the task.", resume: false })
+      yield* s.resume
+      yield* s.llm.push(TestLLM.text("Primary three", "primary-three"))
+      yield* s.runPrompt("Second real request")
+
+      expect(requestedModels(s)).toEqual(["native-fallback", "fake-model"])
+      expect(requestTexts(s.requests[0])).toContain('"encrypted":"fallback-window"')
+      expect(requestTexts(s.requests[0])).not.toContain("Fallback one")
+      // The returned primary cannot replay the fallback's window; it reads the original conversation instead.
+      expect(requestTexts(s.requests[1])).not.toContain("fallback-window")
+      expect(userTexts(s.requests[1]!)).toEqual(
+        expect.arrayContaining(["First real request", "Continue the task.", "Second real request"]),
+      )
+      expect(requestTexts(s.requests[1])).toContain("Fallback one")
+      expect(requestTexts(s.requests[1])).toContain("Fallback two")
+      expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+    },
+  )
+
   // R-12: compaction while the fallback serves follows the fallback's window and is written by it (DD-1 B),
   // unless a compaction agent names its own model.
   const bigPrimary = testModel("big-primary", { context: 1_000_000, output: 32_000 })
@@ -8381,6 +8535,18 @@ describe("content-filter recovery (CP-ocp-053)", () => {
       expect(yield* compactions(s)).toMatchObject([{ status: "completed", reason: "auto" }])
       // A completed compaction is not a return: the first fallback still serves the rest of the turn.
       expect(requestTexts(s.requests[2])).toContain("Retained summary")
+
+      // Review A4: the next real prompt returns this first-episode root, and the primary reads the fallback's summary.
+      yield* s.llm.push(TestLLM.text("Primary again", "primary-again"))
+      yield* s.runPrompt("Back to work")
+      expect(requestedModels(s)).toEqual(["big-primary", "replacement", "replacement", "big-primary"])
+      expect(yield* compactions(s)).toMatchObject([
+        { status: "completed", reason: "auto", model: { providerID: "fake", id: "replacement" } },
+      ])
+      expect(requestTexts(s.requests[3])).toContain("Retained summary")
+      expect(requestTexts(s.requests[3])).toContain("After compaction")
+      expect(userTexts(s.requests[3]!).at(-1)).toBe("Back to work")
+      expect(requestTexts(s.requests[3])).not.toContain("Refused text")
     },
   )
 
@@ -8483,6 +8649,42 @@ describe("content-filter recovery (CP-ocp-053)", () => {
 
     // The same sequence on a root returns at the second prompt (R-12 negative above).
     expect(requestedModels(s)).toEqual(["fake-model", "replacement", "replacement", "replacement", "replacement"])
+    // Review A6: the compaction completed, the fallback wrote it, and its summary reached the next request.
+    expect(yield* compactions(s)).toMatchObject([
+      { status: "completed", reason: "manual", model: { providerID: "fake", id: "replacement" } },
+    ])
+    expect(userTexts(s.requests[3]!).at(-1)).toBe(SessionCompaction.buildPrompt(false))
+    expect(requestTexts(s.requests[4])).toContain("Retained summary")
+  })
+
+  // Review A5: a provider overflow while the fallback serves goes through the attempt's overflow recovery on the
+  // fallback: the fallback writes the summary and answers, and the selection never changes.
+  scenario("R-12: a context overflow on the serving fallback is compacted and retried there", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    yield* s.llm.push(TestLLM.text("Earlier answer", "text-earlier"))
+    yield* s.runPrompt("Earlier question ".repeat(700))
+    s.requests.length = 0
+
+    yield* s.llm.push(
+      refusal(),
+      [
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.providerError({ message: "prompt too long", classification: "context-overflow" }),
+      ],
+      TestLLM.text(SUMMARY, "summary"),
+      TestLLM.text("Recovered on fallback", "recovered"),
+    )
+    yield* s.runPrompt("Next")
+
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement", "replacement", "replacement"])
+    expect(userTexts(s.requests[2]!).at(-1)).toBe(SessionCompaction.buildPrompt(false))
+    // Overflow compactions are stored with reason "auto" (compaction.ts publishes no separate overflow reason).
+    expect(yield* compactions(s)).toMatchObject([
+      { status: "completed", reason: "auto", model: { providerID: "fake", id: "replacement" } },
+    ])
+    expect(requestTexts(s.requests[3])).toContain("Retained summary")
+    expect(requestTexts(s.requests[3])).not.toContain("Refused text")
+    expect((yield* s.context).some((message) => message.type === "model-switched")).toBe(false)
   })
 
   // R-8 (runner part): a child's plan, phase and count come from its own history, not its parent's.

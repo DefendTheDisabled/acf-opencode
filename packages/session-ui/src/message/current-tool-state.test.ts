@@ -93,9 +93,10 @@ describe("current tool state", () => {
     expect(currentToolOutput(tool)).toBeUndefined()
   })
 
-  // CP-ocp-053 G-15: a call whose response was not accepted is an ordinary error row with its received input,
-  // not-run metadata and no run time; the existing error card shows it.
-  test("shows a not-run call through the error card with its received input", () => {
+  // CP-ocp-053 G-15 (selector level): a call whose response was not accepted is an ordinary error row with its
+  // received input, not-run metadata and no run time, so the state handed to the existing error card carries the
+  // message and input. The card itself is not mounted here.
+  test("selects a not-run call's message and received input as an ordinary failed tool state", () => {
     const message = "Tool not run: the response that requested it was not accepted (reason: content-filter)."
     const input = { command: "rm -rf build" }
     const tool = {
