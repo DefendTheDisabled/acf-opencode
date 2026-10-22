@@ -251,7 +251,8 @@ function temporaryRuntime() {
 
 function temporaryDirectory() {
   return Effect.acquireRelease(
-    Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "opencode-pty-test-"))),
+    // CP-ocp-062: compensate the 14-character test container without shrinking Unix-socket headroom.
+    Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "pty-"))),
     (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
   )
 }
