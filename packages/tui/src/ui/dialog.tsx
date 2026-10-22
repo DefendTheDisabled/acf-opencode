@@ -153,11 +153,15 @@ export function DialogLayout(
 ) {
   const inset = () => props.inset ?? DIALOG_INSET
   const newDesigns = useNewDesigns()
+  // Every read of a JSX prop builds its elements again. Testing `props.legacyFooter` in `when` therefore mounted
+  // a second, never-shown footer beside the one in `fallback`, with its own renderer resize listener. Resolve
+  // the legacy footer once, and not at all under the new designs, which do not show it.
+  const legacyFooter = children(() => (newDesigns() ? undefined : props.legacyFooter))
   return (
     <box id={props.id} paddingLeft={inset()} paddingRight={inset()} paddingBottom={1} gap={1}>
       {props.header}
       <box paddingBottom={newDesigns() && props.footer ? (props.footerGap ?? 1) - 1 : 0}>{props.children}</box>
-      <Show when={newDesigns() || props.legacyFooter === undefined} fallback={props.legacyFooter}>
+      <Show when={legacyFooter() === undefined} fallback={legacyFooter()}>
         <Show when={props.footer}>
           {(footer) => (
             <DialogFooter actions={footer().actions} inset={footer().inset}>

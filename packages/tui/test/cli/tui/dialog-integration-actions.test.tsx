@@ -347,6 +347,44 @@ test("a refused action shows its message and returns to the screen", async () =>
   }
 })
 
+// The v2 real-account check saw a MaxListenersExceededWarning (budget 15) painted over the TUI after a failed
+// action. Each mounted dialog part holds one renderer resize listener; a failed action must add only its toast,
+// and the account screen's rename/remove footer only its own one, however often the action fails.
+test("a failed action leaves the account screen holding only its own resize listeners, each time", async () => {
+  const fixture = await renderConnect(acme())
+  const resize = () =>
+    (fixture.app.renderer as unknown as { listenerCount(event: string): number }).listenerCount("resize")
+  try {
+    await fixture.app.waitForFrame(accountScreen)
+    await fixture.focus()
+    const screen = resize()
+    const counts: number[] = []
+    for (const attempt of [1, 2, 3]) {
+      fixture.replies.push({ status: 400, message: `Refused attempt ${attempt}` })
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressEnter()
+      await fixture.app.waitForFrame((frame) => frame.includes(`Refused attempt ${attempt}`) && accountScreen(frame))
+      await fixture.focus()
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressArrow("down")
+      fixture.app.mockInput.pressArrow("down")
+      await fixture.app.waitForFrame(
+        (frame) => frame.includes("rename") && frame.includes(`Refused attempt ${attempt}`),
+      )
+      counts.push(resize())
+      fixture.app.mockInput.pressArrow("up")
+      fixture.app.mockInput.pressArrow("up")
+      fixture.app.mockInput.pressArrow("up")
+      await fixture.app.waitForFrame((frame) => !frame.includes("rename"))
+    }
+    // The toast and the rename/remove footer, nothing else, and no growth from one failure to the next.
+    expect(counts).toEqual([screen + 2, screen + 2, screen + 2])
+  } finally {
+    fixture.app.renderer.destroy()
+  }
+})
+
 test("one dispatch per choice, and leaving the pending view leaves only the notification", async () => {
   const fixture = await renderConnect(acme())
   try {
