@@ -156,8 +156,9 @@ export function DialogLayout(
   const newDesigns = useNewDesigns()
   // Every read of a JSX prop builds its elements again. Testing `props.legacyFooter` in `when` therefore mounted
   // a second, never-shown footer beside the one in `fallback`, with its own renderer resize listener. Build the
-  // legacy footer once, and not at all under the new designs, which do not show it. A plain memo, not children():
-  // resolving the element would track its content and rebuild the footer whenever that content changes.
+  // legacy footer once, and not at all under the new designs, which do not show it. A memo of the raw prop, not
+  // children(): resolving it turns a supplied footer that renders nothing (the update dialog while installing)
+  // into undefined, which would select the new-designs footer.
   const legacyFooter = createMemo(() => (newDesigns() ? undefined : props.legacyFooter))
   return (
     <box id={props.id} paddingLeft={inset()} paddingRight={inset()} paddingBottom={1} gap={1}>
