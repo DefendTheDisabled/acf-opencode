@@ -309,3 +309,69 @@ it.live("confirmation a recovered run whose launch receipt was lost keeps its wa
   // The launch step the crash cut off (completed by restart, with no finish) is not a reply, so nothing is bundled.
   expect(texts.some((text) => text.includes(SubagentCompletion.EARLIER_HEADING))).toBe(false)
 })), 30_000)
+
+// Third confirmation: after the first recovery, G's result arrives (G is no longer owed) and the server dies again
+// while C is still answering the follow-up. The second recovery must still know G was launched without a receipt, so
+// C's earlier waiting reply is never bundled as an answer; C's real answer reaches R.
+it.live("confirmation a second recovery still knows a receiptless launch whose result arrived in between", () => probe("cf-receiptless-2", (t) => Effect.gen(function* () {
+  const controls = new Controls()
+  const w = yield* newWorld({ trace: t, controls, config: ON, rootPrompt: "[[R]] parent", steps: {
+    C: [() => callTool("subagent", { agent: "reviewer", description: "G", prompt: "[[G]] work", background: true })],
+  } })
+  const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
+  t.label(child.id, "C")
+  const jobReady = w.rt.jobs.ready
+  ;(w.rt.jobs as any).ready = (...args: any[]) => (jobReady as any)(...args).pipe(Effect.tap(() => Effect.gen(function* () {
+    if ((yield* w.rt.store.get(args[0]))?.parentID !== child.id) return
+    yield* controls.signal("g-ready")
+    yield* controls.hold("g-ready")
+  })))
+  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.jobs as any).ready = jobReady }).pipe(Effect.andThen(controls.release("g-ready"))))
+  yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
+    admit: w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] launch G", resume: false }),
+  })
+  yield* controls.reached("g-ready")
+  const first = yield* newDir("cf-receiptless2a-")
+  yield* vacuumInto(w.rt, `${first.path}/image.db`)
+  // First recovery: C waits for G; the follow-up's answer is held while G's result arrives and is acknowledged.
+  const mid = new Controls()
+  const rt2 = yield* buildRuntime({ name: "rt2", trace: t, controls: mid, global: globalAt(`${first.path}/rt2-home`), db: `${first.path}/image.db`, steps: {
+    C: [() => say("Y-WAITING-FOR-G"), () => gatedSay(mid, "c-p2", "Z-NEVER-WRITTEN")],
+    G: [() => gatedSay(mid, "g-run", "G-RESULT")],
+  } })
+  yield* Effect.addFinalizer(() => mid.release("g-run").pipe(Effect.andThen(mid.release("c-p2"))))
+  yield* ready(rt2, w.location)
+  yield* rt2.restart.resumeSuspendedSessions
+  yield* mid.reached("g-run")
+  yield* until("C waiting", () => Effect.sync(() => textsOf(t, "C", "rt2").includes("Y-WAITING-FOR-G")))
+  yield* rt2.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
+    admit: rt2.sessions.prompt({ sessionID: child.id, text: "[[C]] follow-up", resume: false }),
+  })
+  yield* mid.reached("c-p2")
+  yield* mid.release("g-run")
+  yield* until("G's result admitted into C and acknowledged", () => Effect.gen(function* () {
+    const records = (yield* rt2.jobs.pendingBackground).filter((record: any) => record.recovery.kind === "subagent" && record.recovery.parentSessionID === child.id)
+    const rows: any[] = [...(yield* rt2.sessions.inbox(child.id)), ...(yield* rt2.store.messages({ sessionID: child.id, order: "asc" }))]
+    return records.length === 0 && rows.some((row) => row.type === "synthetic" && String(row.text ?? row.payload?.text).includes("G-RESULT"))
+  }).pipe(Effect.orDie))
+  const record = (yield* rt2.jobs.pendingBackground).find((background: any) => background.recovery.childSessionID === child.id)
+  const second = yield* newDir("cf-receiptless2b-")
+  yield* vacuumInto(rt2, `${second.path}/image.db`)
+  // Second recovery: G is no longer owed, but the run's record still names it.
+  const rt3 = yield* buildRuntime({ name: "rt3", trace: t, controls: new Controls(), global: globalAt(`${second.path}/rt3-home`), db: `${second.path}/image.db`, steps: {
+    C: [() => say("A1-REAL"), () => say("A1-REAL-2")],
+    R: [() => say("R-after"), () => say("R-after-2")],
+  } })
+  yield* ready(rt3, w.location)
+  yield* rt3.restart.resumeSuspendedSessions
+  yield* until("C's real answer reached R", () => Effect.gen(function* () {
+    const rows: any[] = [...(yield* rt3.sessions.inbox(w.root.id)), ...(yield* rt3.store.messages({ sessionID: w.root.id, order: "asc" }))]
+    return rows.some((row) => row.type === "synthetic" && String(row.text ?? row.payload?.text).includes("A1-REAL"))
+  }).pipe(Effect.orDie))
+  const rows: any[] = [...(yield* rt3.sessions.inbox(w.root.id)), ...(yield* rt3.store.messages({ sessionID: w.root.id, order: "asc" }))]
+  const texts = rows.filter((row) => row.type === "synthetic").map((row) => String(row.text ?? row.payload?.text))
+  console.log("CONFIRM receiptless-2", { recorded: (record?.recovery as any)?.recovered, texts })
+  expect(((record?.recovery as any)?.recovered ?? []).length).toBe(1)
+  expect(texts.some((text) => text.includes("Y-WAITING-FOR-G"))).toBe(false)
+  expect(texts.some((text) => text.includes("A1-REAL"))).toBe(true)
+})), 40_000)

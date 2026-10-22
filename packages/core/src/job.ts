@@ -26,6 +26,11 @@ const Background = Schema.Struct({
       since: Schema.optionalKey(Schema.Number),
       /** Notice ids of the async launches the child still owed when this run began (CP-ocp-065 C-2). */
       debt: Schema.optionalKey(Schema.Array(Schema.String)),
+      /**
+       * Notice ids of launches a recovery of this run found owed with no receipt (a crash lost it), kept so a later
+       * recovery still knows them after their results arrive (CP-ocp-065 C-2, third confirmation).
+       */
+      recovered: Schema.optionalKey(Schema.Array(Schema.String)),
     }),
   ]),
   status: Schema.Literals(["running", "completed", "error", "cancelled"]),

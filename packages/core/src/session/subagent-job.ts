@@ -597,11 +597,15 @@ const make = (options?: Options) =>
     const recover: Interface["recover"] = Effect.fn("SubagentJob.recover")(function* (background, recovery) {
       // The run's own launch debt, as recorded when it began (confirmation N2). Launches the child still owes that
       // the record does not hold (all of them, for an older record) lost their receipt in the crash: they count from
-      // the restart notice (second confirmation R1).
+      // the first restart notice (second confirmation R1). They are kept in the record, so a later recovery of the
+      // same run still knows them once their results have arrived and they are no longer owed (third confirmation).
       const debt = (recovery.debt ?? []).map((notificationID) => ({ notificationID }))
-      const recovered = (yield* debtOf(recovery.childSessionID)).filter(
-        (launch) => !debt.some((owed) => owed.notificationID === launch.notificationID),
+      const known = new Set([...(recovery.debt ?? []), ...(recovery.recovered ?? [])])
+      const found = (yield* debtOf(recovery.childSessionID)).flatMap((launch) =>
+        known.has(launch.notificationID) ? [] : [launch.notificationID],
       )
+      const ids = [...(recovery.recovered ?? []), ...found]
+      const recovered = ids.map((notificationID) => ({ notificationID }))
       const run: Run = { since: recovery.since, blocked: false, debt, recovered }
       const generation = { value: 0 }
       const attached = yield* jobs
@@ -610,7 +614,7 @@ const make = (options?: Options) =>
           type: "subagent",
           title: recovery.description,
           notificationID: background.notificationID,
-          recovery,
+          recovery: found.length === 0 ? recovery : { ...recovery, recovered: ids },
           background: true,
           marks: { evidence: background.evidence, exhausted: background.exhausted, cause: background.cause },
           run: runOf(recovery, run, generation, Effect.void),
