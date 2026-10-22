@@ -43,13 +43,7 @@ export type Result =
 
 const options = { errors: "all", onExcessProperty: "ignore" } as const
 const unsupportedTopLevel = ["logLevel", "server", "subagent_depth", "layout"] as const
-const unsupportedExperimental = [
-  "disable_paste_summary",
-  "batch_tool",
-  "openTelemetry",
-  "primary_tools",
-  "continue_loop_on_deny",
-] as const
+const unsupportedExperimental = ["disable_paste_summary", "batch_tool", "openTelemetry", "primary_tools"] as const
 const unsupportedProvider = ["id", "whitelist", "blacklist"] as const
 const unsupportedModel = ["release_date", "attachment", "reasoning", "temperature", "experimental"] as const
 const LegacyAutoupdate = Schema.Literals([true, false, "notify"])
@@ -504,6 +498,26 @@ function normalizeExperimental(
           diagnostics,
         )
         if (value !== undefined) result.content_filter_fallback = value
+      }
+      // CP-ocp-061 C-6: unanswered-permission timeout (PositiveInt minutes) and deliberate petition.
+      if (own(experimental, "permission_timeout")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.permission_timeout,
+          experimental.permission_timeout,
+          ["experimental", "permission_timeout"],
+          diagnostics,
+        )
+        if (value !== undefined) result.permission_timeout = value
+      }
+      // CP-ocp-061 C-6: continue loop on human decline (optional boolean, independent of timeout).
+      if (own(experimental, "continue_loop_on_deny")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.continue_loop_on_deny,
+          experimental.continue_loop_on_deny,
+          ["experimental", "continue_loop_on_deny"],
+          diagnostics,
+        )
+        if (value !== undefined) result.continue_loop_on_deny = value
       }
     }
   }

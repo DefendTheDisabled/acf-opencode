@@ -2374,6 +2374,8 @@ export type ConfigEntry =
           subagent_depth?: number
           location_idle_timeout?: string | false
           content_filter_fallback?: ConfigExperimentalContentFilterFallback
+          permission_timeout?: number
+          continue_loop_on_deny?: boolean
           policies?: Array<{
             action: "provider.use" | "tool.use" | "integration.use"
             resource: string

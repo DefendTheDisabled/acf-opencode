@@ -1043,6 +1043,13 @@ describe("Config", () => {
     ).toEqual({ models: {} })
   })
 
+  // CP-ocp-061 C-6: permission timeout and continue_loop_on_deny
+  test("normalizes experimental permission timeout and continue_loop_on_deny", () => {
+    expect(
+      migrateV1({ experimental: { permission_timeout: 10, continue_loop_on_deny: true } }).experimental,
+    ).toMatchObject({ permission_timeout: 10, continue_loop_on_deny: true })
+  })
+
   test("migrates the v1 update policy", () => {
     expect(migrateV1({ autoupdate: false }).update).toBe("disable")
     expect(migrateV1({ autoupdate: "notify" }).update).toBe("notify")

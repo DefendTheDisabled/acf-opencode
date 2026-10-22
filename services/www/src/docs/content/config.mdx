@@ -1,5 +1,5 @@
 ---
-# Edited by: Partner-GPT 2026-10-21T17:27-05:00 — CP-ocp-054 retry reference
+# Edited by: Partner-GPT 2026-10-22T06:00-05:00 — CP-ocp-061 integration: precise blocking-assertion, continuation and Code Mode wording.
 title: "Config"
 ---
 
@@ -674,6 +674,48 @@ value.
 {
   "experimental": {
     "location_idle_timeout": false,
+  },
+}
+```
+
+### Permission timeout
+
+`permission_timeout` sets the number of minutes an ordinary blocking tool permission request waits for an answer before
+it is declined as unanswered. It takes a positive integer in minutes (for example, `10`). Fractions, zero, and negative values are rejected.
+Defaults to unset, meaning requests wait indefinitely until answered.
+
+When a request times out, that access is not granted, the agent receives a clear no-reply error and continues its work.
+If the exact access is required, the agent may deliberately petition using the `request_access` tool with
+a stated reason. A petition waits indefinitely without a time limit. Ordinary questions/forms and nonblocking API
+permission creation do not acquire a timeout.
+
+When a petition is approved with Always, approval is saved per project across restarts until removed.
+
+```jsonc
+{
+  "experimental": {
+    "permission_timeout": 10,
+  },
+}
+```
+
+### Continue loop on deny
+
+`continue_loop_on_deny` controls whether an agent continues its workflow when a human user rejects a permission request
+or dismisses a question. Defaults to `false` (unset), retaining native direct-call behavior: a plain decline stops the
+current step. Rejection with feedback already lets the agent continue.
+
+When set to `true`, a human rejection or question dismissal ends that specific tool call with a normal error rather than
+interrupting the step, allowing the agent to continue and adapt to what it could not do. Location shutdown still cancels
+the interaction. Code Mode keeps its native behavior of presenting inner tool declines as program errors.
+
+This setting is independent of `permission_timeout`: when a request times out from no reply, the agent continues
+unconditionally regardless of whether `continue_loop_on_deny` is enabled.
+
+```jsonc
+{
+  "experimental": {
+    "continue_loop_on_deny": true,
   },
 }
 ```

@@ -7,7 +7,12 @@ import type { PermissionReply, PermissionRequest } from "@opencode/client"
 import { SplitBorder } from "../../ui/border"
 import { useData } from "../../context/data"
 import { filetype } from "../../util/filetype"
-import { permissionAlwaysLines, permissionOptionLabel, permissionPresentation } from "../../util/permission"
+import {
+  permissionAlwaysLines,
+  permissionOptionLabel,
+  permissionPetition,
+  permissionPresentation,
+} from "../../util/permission"
 import type { MetadataDisplay } from "../../util/permission-metadata"
 import { getScrollAcceleration } from "../../util/scroll"
 import { useConfig } from "../../config"
@@ -20,7 +25,31 @@ import { useToast } from "../../ui/toast"
 
 type PermissionStage = "permission" | "reject"
 
-function EditBody(props: { file?: string; diff?: string; patch?: string }) {
+// The viewport a body scrolls in when it is taller than the prompt. `flat` leaves the content unscrolled, for a body
+// that sits inside a petition's own viewport (PetitionBody) rather than in a second one nested in it.
+function Scroll(props: { flat?: boolean; children: JSX.Element }) {
+  const theme = useTheme()
+  const config = useConfig().data
+  const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
+  return (
+    <Show when={!props.flat} fallback={props.children}>
+      <scrollbox
+        height="100%"
+        scrollAcceleration={scrollAcceleration()}
+        verticalScrollbarOptions={{
+          trackOptions: {
+            backgroundColor: theme.background.base,
+            foregroundColor: theme.scrollbar.base,
+          },
+        }}
+      >
+        {props.children}
+      </scrollbox>
+    </Show>
+  )
+}
+
+function EditBody(props: { file?: string; diff?: string; patch?: string; flat?: boolean }) {
   const theme = useTheme()
   const themes = useThemes()
   const syntax = themes.currentSyntax
@@ -38,21 +67,11 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
   })
 
   const ft = createMemo(() => filetype(filepath()))
-  const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
 
   return (
     <box flexDirection="column" gap={1}>
       <Show when={diff()}>
-        <scrollbox
-          height="100%"
-          scrollAcceleration={scrollAcceleration()}
-          verticalScrollbarOptions={{
-            trackOptions: {
-              backgroundColor: theme.background.base,
-              foregroundColor: theme.scrollbar.base,
-            },
-          }}
-        >
+        <Scroll flat={props.flat}>
           <PatchDiff
             diff={diff()}
             hunkFg={theme.diff.text.hunkHeader}
@@ -73,7 +92,7 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
             addedLineNumberBg={theme.diff.lineNumber.background.added}
             removedLineNumberBg={theme.diff.lineNumber.background.removed}
           />
-        </scrollbox>
+        </Scroll>
       </Show>
       <Show when={!diff()}>
         <Show
@@ -85,16 +104,7 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
           }
         >
           {(patch) => (
-            <scrollbox
-              height="100%"
-              scrollAcceleration={scrollAcceleration()}
-              verticalScrollbarOptions={{
-                trackOptions: {
-                  backgroundColor: theme.background.base,
-                  foregroundColor: theme.scrollbar.base,
-                },
-              }}
-            >
+            <Scroll flat={props.flat}>
               <code
                 filetype="diff"
                 drawUnstyledText={false}
@@ -103,7 +113,7 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
                 content={patch()}
                 fg={theme.text.muted}
               />
-            </scrollbox>
+            </Scroll>
           )}
         </Show>
       </Show>
@@ -119,22 +129,11 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
 // is taller than the collapsed prompt (maxHeight 15), and unscrolled rows were squeezed onto each other,
 // overwriting the operation and expected_rows rows (v1 CP-004 shows the same overlap; it deferred a scrollbox).
 // Safety slots come first, so the collapsed view shows them; fullscreen and scrolling reach the rest.
-function MetadataBody(props: { display: MetadataDisplay }) {
+function MetadataBody(props: { display: MetadataDisplay; flat?: boolean }) {
   const theme = useTheme()
-  const config = useConfig().data
-  const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   return (
     <box flexDirection="column" gap={1}>
-      <scrollbox
-        height="100%"
-        scrollAcceleration={scrollAcceleration()}
-        verticalScrollbarOptions={{
-          trackOptions: {
-            backgroundColor: theme.background.base,
-            foregroundColor: theme.scrollbar.base,
-          },
-        }}
-      >
+      <Scroll flat={props.flat}>
         <box flexDirection="column" gap={1} paddingLeft={1}>
           <Show when={props.display.reason}>
             <text fg={theme.text.base}>{props.display.reason}</text>
@@ -160,7 +159,25 @@ function MetadataBody(props: { display: MetadataDisplay }) {
             </box>
           </Show>
         </box>
-      </scrollbox>
+      </Scroll>
+    </box>
+  )
+}
+
+// An access petition (ACF CP-ocp-061) scrolls with the body under it. A reason is up to 600 characters, taller than
+// the collapsed prompt (maxHeight 15) at narrow widths; unscrolled, the rows below the prompt's last were drawn
+// outside it. In one viewport the choices stay fixed and the reason and the body both stay reachable, by the wheel or
+// in fullscreen. Only a petition uses it, so an ordinary request lays out exactly as before. The right padding keeps
+// the last column of every wrapped row clear of the scrollbar: measured at 44 columns, text came out one column wider
+// than the space left beside the bar, so the bar covered the last column ("... the agent will wai").
+function PetitionBody(props: { children: JSX.Element }) {
+  return (
+    <box flexDirection="column" gap={1}>
+      <Scroll>
+        <box flexDirection="column" gap={1} paddingRight={1}>
+          {props.children}
+        </box>
+      </Scroll>
     </box>
   )
 }
@@ -174,15 +191,25 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   const pathFormatter = usePathFormatter()
   const session = createMemo(() => data.session.get(props.request.sessionID))
 
-  const source = createMemo(() => {
-    const tool = props.request.source
-    if (!tool) return { input: undefined, metadata: undefined }
+  const petition = createMemo(() => permissionPetition(props.request.metadata))
+
+  const toolPart = (tool?: { messageID: string; id: string }) => {
+    if (!tool) return undefined
     const message = data.session.message.get(props.request.sessionID, tool.messageID)
-    if (message?.type !== "assistant") return { input: undefined, metadata: undefined }
+    if (message?.type !== "assistant") return undefined
     const part = message.content.find((part) => part.type === "tool" && part.id === tool.id)
-    if (part?.type === "tool" && part.state.status !== "streaming") {
-      return { input: part.state.input, metadata: part.state.metadata }
-    }
+    return part?.type === "tool" ? part : undefined
+  }
+
+  // The body shows the call the request is for. A petition's own source is the current `request_access` call, which
+  // stays the request's source for the transcript highlight; its body shows the declined call the petition names, and
+  // only once the loaded current call is `request_access`. Otherwise it falls back to the request's resources rather
+  // than show input that was not checked against the call.
+  const source = createMemo(() => {
+    const current = toolPart(props.request.source)
+    const verified = current?.name === "request_access" ? toolPart(petition()?.originalSource) : undefined
+    const part = petition() ? verified : current
+    if (part && part.state.status !== "streaming") return { input: part.state.input, metadata: part.state.metadata }
     return { input: undefined, metadata: undefined }
   })
 
@@ -217,12 +244,13 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               metadata: props.request.metadata,
               input: source().input,
               toolMetadata: source().metadata,
+              petition: petition(),
             },
             pathFormatter.format,
           )
-          const presentationBody = () =>
+          const presentationBody = (flat?: boolean) =>
             props.request.action === "edit" ? (
-              <EditBody file={current.file} diff={current.diff} patch={current.patch} />
+              <EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />
             ) : props.request.action === "external_directory" ? (
               <Show when={current.lines.length > 0}>
                 <box paddingLeft={1} gap={1}>
@@ -233,7 +261,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                 </box>
               </Show>
             ) : current.metadata ? (
-              <MetadataBody display={current.metadata} />
+              <MetadataBody display={current.metadata} flat={flat} />
             ) : (
               <box paddingLeft={1}>
                 <For each={current.lines}>
@@ -271,6 +299,25 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
             </box>
           )
 
+          // An access petition (ACF CP-ocp-061), above whichever body the original request has, in one viewport with
+          // it (so that body does not scroll in a second one). The Always preview below is the native confirmation of a
+          // persistent grant and keeps all of its room, so the petition steps aside for it.
+          const requestBody = () => (
+            <Show when={current.petition} fallback={presentationBody()}>
+              {(item) => (
+                <PetitionBody>
+                  <box flexDirection="column" paddingLeft={3} flexShrink={0}>
+                    <text fg={theme.text.feedback.warning.base}>{item().label}</text>
+                    <Show when={item().reason}>
+                      <text fg={theme.text.base}>{item().reason}</text>
+                    </Show>
+                  </box>
+                  {presentationBody(true)}
+                </PetitionBody>
+              )}
+            </Show>
+          )
+
           const body = (
             <SessionQuestion
               title="Permission required"
@@ -278,7 +325,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               instance={props.request.id}
               header={header()}
               body={(option) => (
-                <Show when={option === "always"} fallback={presentationBody()}>
+                <Show when={option === "always"} fallback={requestBody()}>
                   <box paddingLeft={1} gap={1}>
                     <For each={permissionAlwaysLines(props.request)}>
                       {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}

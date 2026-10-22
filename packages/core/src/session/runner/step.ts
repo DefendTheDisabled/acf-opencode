@@ -14,6 +14,7 @@ import { Cause, Clock, Data, Effect, Exit, Fiber, Option, Stream } from "effect"
 import { SessionError } from "@opencode/schema/session-error"
 import { Bus } from "../../bus.js"
 import { Permission } from "../../permission.js"
+import { PluginHooks } from "../../plugin/hooks.js"
 import { Snapshot } from "../../snapshot.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -81,6 +82,7 @@ export const make = Effect.gen(function* () {
   const llm = yield* LLMClient.Service
   const snapshots = yield* Snapshot.Service
   const toolOutput = yield* ToolOutput.Service
+  const hooks = yield* PluginHooks.Service
 
   const attempt = Effect.fn("SessionStep.attempt")(function* (input: Input) {
     // The start snapshot only has to exist before local tools run, which cannot happen before Step.Started,
@@ -254,7 +256,25 @@ export const make = Effect.gen(function* () {
         }
         if (llmError) yield* publisher.failAssistant(llmError)
 
-        for (const decline of tools.declines)
+        const declines: typeof tools.declines = []
+        for (const decline of tools.declines) {
+          const decision = input.isLocationClosed()
+            ? undefined
+            : yield* hooks.trigger("permission", "declined", {
+                sessionID: input.sessionID,
+                agent: input.agent,
+                reason: decline.reason._tag === "QuestionTool.CancelledError" ? "question" : "permission",
+                message:
+                  decline.reason._tag === "QuestionTool.CancelledError"
+                    ? decline.reason.message
+                    : "The user declined this tool call",
+                continue: false,
+              })
+          if (decision?.continue && !input.isLocationClosed()) {
+            yield* publisher.failTool(decline.call.id, toSessionError(new Tool.Error({ message: decision.message })))
+            continue
+          }
+          declines.push(decline)
           yield* publisher.failTool(decline.call.id, {
             type: "aborted",
             message: input.isLocationClosed()
@@ -263,7 +283,8 @@ export const make = Effect.gen(function* () {
                 ? decline.reason.message
                 : "The user declined this tool call",
           })
-        const interrupted = tools.declines.length > 0 || interruptedStream || tools.interrupted
+        }
+        const interrupted = declines.length > 0 || interruptedStream || tools.interrupted
         const toolFailure = interrupted
           ? TOOLS_INTERRUPTED
           : tools.failure !== undefined
@@ -332,7 +353,7 @@ export const make = Effect.gen(function* () {
           llmError &&
           retry?.retry &&
           record.outputStarted &&
-          tools.declines.length === 0 &&
+          declines.length === 0 &&
           !tools.interrupted
         )
           return Outcome.Continue({ error: llmError, decision: retry })
@@ -343,7 +364,7 @@ export const make = Effect.gen(function* () {
         if (refusal && refusal.action !== "end") return Outcome.Refused({ action: refusal.action })
         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)
         if (Exit.isFailure(admission)) return yield* Effect.failCause(admission.cause)
-        if (tools.declines.length > 0) {
+        if (declines.length > 0) {
           if (input.isLocationClosed()) return Outcome.Completed({ needsContinuation: true })
           return yield* Effect.interrupt
         }

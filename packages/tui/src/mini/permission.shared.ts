@@ -1,5 +1,10 @@
 import type { MiniPermissionRequest, PermissionReply } from "./types"
-import { permissionAlwaysLines, permissionOptionLabel, permissionPresentation } from "../util/permission"
+import {
+  permissionAlwaysLines,
+  permissionOptionLabel,
+  permissionPetition,
+  permissionPresentation,
+} from "../util/permission"
 import { toolPath } from "./tool"
 import { monoPrefix } from "./mono"
 
@@ -46,7 +51,11 @@ export function permissionOptions(stage: PermissionStage): PermissionOption[] {
 }
 
 export function permissionInfo(request: MiniPermissionRequest, directory?: string, mono = false) {
-  const state = request.tool?.state
+  // A petition's tool is the current `request_access` call, not the declined call it asks for, and the footer prunes
+  // that finished call. Its body falls back to the request's own resources rather than show this call's input as the
+  // original command.
+  const petition = permissionPetition(request.metadata)
+  const state = petition ? undefined : request.tool?.state
   const info = permissionPresentation(
     {
       action: request.action,
@@ -54,6 +63,7 @@ export function permissionInfo(request: MiniPermissionRequest, directory?: strin
       metadata: request.metadata,
       input: state?.status === "streaming" ? undefined : state?.input,
       toolMetadata: state?.status === "streaming" ? undefined : state?.metadata,
+      petition,
     },
     (value) => toolPath(value, { home: true, directory }),
   )
@@ -61,6 +71,10 @@ export function permissionInfo(request: MiniPermissionRequest, directory?: strin
   return {
     ...info,
     icon: monoPrefix(info.icon, true),
+    petition: info.petition && {
+      ...info.petition,
+      reason: info.petition.reason ? monoPrefix(info.petition.reason, true) : undefined,
+    },
     lines: [
       ...(info.diff || info.patch ? [info.diff ?? info.patch!] : []),
       ...info.lines.map((line) => monoPrefix(line, true)),

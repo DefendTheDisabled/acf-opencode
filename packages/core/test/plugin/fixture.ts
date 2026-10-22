@@ -28,6 +28,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Permission } from "@opencode/core/permission"
+import { PermissionSaved } from "@opencode/core/permission/saved"
 import { Reference } from "@opencode/core/reference"
 import { Rpc } from "@opencode/core/rpc"
 import { Skill } from "@opencode/core/skill"
@@ -38,6 +39,10 @@ import { Vcs } from "@opencode/core/vcs"
 import { WebSearch } from "@opencode/core/websearch"
 import { Worktree } from "@opencode/core/worktree"
 import { WorktreeStrategies } from "@opencode/core/worktree/strategies"
+import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { LocationLifecycle } from "@opencode/core/location-lifecycle"
+import { SessionProjector } from "@opencode/core/session/projector"
 import { Effect, Layer } from "effect"
 import { tempLocationLayer } from "../fixture/location"
 import { emptyMcpLayer } from "../fixture/mcp"
@@ -70,56 +75,77 @@ const permissionLayer = Layer.succeed(
   }),
 )
 
-export const makePluginTestLayer = (permission = permissionLayer) =>
+const nodes = [
+  AppProcess.node,
+  FileSystem.node,
+  FSUtil.node,
+  Location.node,
+  Npm.node,
+  Credential.node,
+  Config.node,
+  Database.node,
+  FileAccess.node,
+  Bus.node,
+  Form.node,
+  Generate.node,
+  LayerNodePlatform.httpClient,
+  Plugin.node,
+  Agent.node,
+  AISDK.node,
+  Provider.node,
+  Model.node,
+  Command.node,
+  Integration.node,
+  KV.node,
+  ManagedPolicy.node,
+  Mcp.node,
+  Session.node,
+  PersistentPty.node,
+  LocationServiceMap.node,
+  Permission.node,
+  PermissionSaved.node,
+  PluginHooks.node,
+  Reference.node,
+  Rpc.node,
+  Skill.node,
+  SkillDiscovery.node,
+  Tool.node,
+  Vcs.node,
+  Watcher.node,
+  WebSearch.node,
+  Worktree.node,
+  WorktreeStrategies.node,
+] as const
+
+const replacements = [
+  Location.node.replace(tempLocationLayer),
+  Npm.node.replace(npmLayer),
+  Config.node.replace(configLayer),
+  Mcp.node.replace(emptyMcpLayer),
+  Generate.node.replace(generateLayer),
+] as const
+
+export const makePluginTestLayer = (
+  permission: Layer.Layer<Permission.Service> | null = permissionLayer,
+  changes: LayerNode.Replacements = [],
+) =>
+  AppNodeBuilder.build(LayerNode.group(nodes), [
+    ...replacements,
+    ...(permission === null ? [] : [Permission.node.replace(permission)]),
+    ...changes,
+  ]).pipe(Layer.provideMerge(configLayer))
+
+// Keep the extra native runner tags explicit: an optional spread loses their output types.
+export const makePluginRunnerTestLayer = (changes: LayerNode.Replacements = []) =>
   AppNodeBuilder.build(
     LayerNode.group([
-      AppProcess.node,
-      FileSystem.node,
-      FSUtil.node,
-      Location.node,
-      Npm.node,
-      Credential.node,
-      Config.node,
-      Database.node,
-      FileAccess.node,
-      Bus.node,
-      Form.node,
-      Generate.node,
-      LayerNodePlatform.httpClient,
-      Plugin.node,
-      Agent.node,
-      AISDK.node,
-      Provider.node,
-      Model.node,
-      Command.node,
-      Integration.node,
-      KV.node,
-      ManagedPolicy.node,
-      Mcp.node,
-      Session.node,
-      PersistentPty.node,
-      LocationServiceMap.node,
-      Permission.node,
-      PluginHooks.node,
-      Reference.node,
-      Rpc.node,
-      Skill.node,
-      SkillDiscovery.node,
-      Tool.node,
-      Vcs.node,
-      Watcher.node,
-      WebSearch.node,
-      Worktree.node,
-      WorktreeStrategies.node,
+      ...nodes,
+      SessionRunnerLLM.node,
+      SessionModelRequest.node,
+      LocationLifecycle.node,
+      SessionProjector.node,
     ]),
-    [
-      Location.node.replace(tempLocationLayer),
-      Npm.node.replace(npmLayer),
-      Config.node.replace(configLayer),
-      Mcp.node.replace(emptyMcpLayer),
-      Generate.node.replace(generateLayer),
-      Permission.node.replace(permission),
-    ],
+    [...replacements, ...changes],
   ).pipe(Layer.provideMerge(configLayer))
 
 export const PluginTestLayer = makePluginTestLayer()

@@ -44,6 +44,14 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
     description:
       "Retry a response blocked by the provider's content filter, then continue on a paired fallback model. Off unless configured.",
   }),
+  permission_timeout: PositiveInt.pipe(optional).annotate({
+    description:
+      "Minutes a permission request waits for an answer before it is declined as unanswered. The agent continues and may re-raise it with request_access, which waits without a limit. Unset: requests wait until answered.",
+  }),
+  continue_loop_on_deny: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Continue the agent loop when a permission request or question is rejected or dismissed. Defaults to false.",
+  }),
   policies: ConfigPolicy.Info.pipe(Schema.Array, optional).annotate({
     description: "Deprecated: use top-level policies. Ordered policies controlling access to configured resources",
   }),

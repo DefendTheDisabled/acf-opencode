@@ -9,11 +9,12 @@ import type { PermissionHooks } from "@opencode/plugin/effect/permission"
 import { Context, Effect, Layer, Scope } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { State } from "../state.js"
+import type { Permission } from "../permission.js"
 
 export interface Domains {
   readonly aisdk: AISDKHooks
   readonly session: SessionHooks
-  readonly permission: PermissionHooks
+  readonly permission: PermissionHooks & Permission.PrivateHooks
   readonly shell: ShellHooks
   readonly tool: ToolHooks
 }
@@ -24,7 +25,7 @@ type NoFailures<Spec> = { readonly [Name in keyof Spec]: never }
 interface Failures extends Record<keyof Domains, unknown> {
   readonly aisdk: NoFailures<AISDKHooks>
   readonly session: NoFailures<SessionHooks>
-  readonly permission: NoFailures<PermissionHooks>
+  readonly permission: NoFailures<Domains["permission"]>
   readonly shell: NoFailures<ShellHooks>
   readonly tool: ToolFailures
 }

@@ -10,6 +10,10 @@ import { AssertInput } from "../permission.js"
 import type { Plugin } from "./plugin.js"
 import type { Info } from "./tool.js"
 import type { RpcDomain, RpcHandlers } from "./rpc.js"
+import { AsyncLocalStorage } from "node:async_hooks"
+
+// A permission assertion belongs to the Promise tool/hook that called it, not the plugin's setup scope.
+const invocation = new AsyncLocalStorage<AbortSignal>()
 
 type HostRegistration = { readonly dispose: Effect.Effect<void> }
 type Registration = { readonly dispose: () => Promise<void> }
@@ -466,8 +470,13 @@ export function fromPromise(plugin: Plugin) {
             list: adaptApiMethod(PermissionEndpoints["session.permission.list"], host.permission.list),
             get: adaptApiMethod(PermissionEndpoints["session.permission.get"], host.permission.get),
             reply: adaptApiMethod(PermissionEndpoints["session.permission.reply"], host.permission.reply),
-            assert: (input) =>
-              run(Schema.decodeUnknownEffect(AssertInput)(input).pipe(Effect.flatMap(host.permission.assert))),
+            assert: (input) => {
+              const signal = invocation.getStore()
+              return Effect.runPromiseWith(runtime)(
+                Schema.decodeUnknownEffect(AssertInput)(input).pipe(Effect.flatMap(host.permission.assert)),
+                { signal },
+              )
+            },
           },
           plugin: {
             list: adaptApiMethod(PluginEndpoints["plugin.list"], host.plugin.list),
@@ -654,17 +663,19 @@ const toolError = (error: unknown) =>
 const toolHook: {
   readonly [Name in keyof ToolHooks]: (run: () => Promise<void>) => Effect.Effect<void, ToolFailures[Name]>
 } = {
-  "execute.before": (run) => Effect.tryPromise({ try: run, catch: toolError }),
-  "execute.after": (run) => Effect.promise(run),
+  "execute.before": (run) => Effect.tryPromise({ try: (signal) => invocation.run(signal, run), catch: toolError }),
+  "execute.after": (run) => Effect.promise((signal) => invocation.run(signal, run)),
 }
 
 const executePromiseTool = (tool: Info, input: any, context: Tool.Context) =>
   Effect.tryPromise({
     try: (signal) =>
-      tool.execute(input, {
-        ...context,
-        signal,
-        progress: (update) => Effect.runPromise(context.progress(update), { signal }),
-      }),
+      invocation.run(signal, () =>
+        tool.execute(input, {
+          ...context,
+          signal,
+          progress: (update) => Effect.runPromise(context.progress(update), { signal }),
+        }),
+      ),
     catch: toolError,
   })

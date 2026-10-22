@@ -4,6 +4,16 @@ import { canonicalToolName, finiteNumber, webSearchProviderLabel } from "./tool-
 
 type Dict = Record<string, unknown>
 
+// An access petition (ACF CP-ocp-061): `request_access` re-raises a request that was declined for no reply. The raised
+// request keeps the original action, resources, save and metadata; its `source` is the current `request_access` call.
+export type PermissionPetition = {
+  label: string
+  // The agent's reason, sanitized and capped like any other consent text; absent when it gave none.
+  reason?: string
+  // The declined tool call, for the body's command or input. Never the request's own (current) source.
+  originalSource?: { messageID: string; id: string }
+}
+
 export type PermissionPresentation = {
   icon: string
   title: string
@@ -14,6 +24,8 @@ export type PermissionPresentation = {
   // Set only by the fallback (plugin and MCP tools) when the request carries metadata, so the full
   // TUI can style it; `lines` holds the same content as plain text for the mini footer.
   metadata?: MetadataDisplay
+  // Set only for a petition, to show above whichever body the original request has.
+  petition?: PermissionPetition
 }
 
 export type PermissionPresentationInput = {
@@ -22,12 +34,50 @@ export type PermissionPresentationInput = {
   metadata?: unknown
   input?: unknown
   toolMetadata?: unknown
+  // Parsed from `metadata` by `permissionPetition`. Its internal key is then left out of every metadata read.
+  petition?: PermissionPetition
+}
+
+// The one place that reads `metadata.petition`. Request metadata crosses the SDK JSON boundary, so any shape can
+// arrive here and none may throw. Only the shape `request_access` raises is a petition (packages/core/src/acf/
+// permission/plugin.ts): a non-empty `originalRequestID`, a string `reason` (empty is valid and shows the label
+// alone) and, optionally, the declined call as a tool source. Any other value is a plugin's own metadata and stays
+// visible as an ordinary row.
+export function permissionPetition(metadata: unknown): PermissionPetition | undefined {
+  const petition = dict(dict(metadata).petition)
+  if (!text(petition.originalRequestID) || typeof petition.reason !== "string") return undefined
+  const source = dict(petition.originalSource)
+  if (
+    petition.originalSource !== undefined &&
+    !(source.type === "tool" && typeof source.messageID === "string" && typeof source.id === "string")
+  )
+    return undefined
+  const reason = buildMetadataDisplay({ reason: petition.reason }).reason
+  const messageID = text(source.messageID)
+  const id = text(source.id)
+  return {
+    label: "Access petition: the agent will wait for your answer",
+    ...(reason ? { reason } : {}),
+    ...(messageID && id ? { originalSource: { messageID, id } } : {}),
+  }
 }
 
 export function permissionPresentation(
   source: PermissionPresentationInput,
   formatPath: (value: string) => string = (value) => value,
 ): PermissionPresentation {
+  if (!source.petition) return present(source, formatPath)
+  return {
+    ...present({ ...source, metadata: withoutPetition(source.metadata) }, formatPath),
+    petition: source.petition,
+  }
+}
+
+function withoutPetition(metadata: unknown) {
+  return Object.fromEntries(Object.entries(dict(metadata)).filter(([key]) => key !== "petition"))
+}
+
+function present(source: PermissionPresentationInput, formatPath: (value: string) => string): PermissionPresentation {
   const action = canonicalToolName(source.action)
   const input = normalizeInput(action, source.input)
   const metadata = { ...dict(source.toolMetadata), ...dict(source.metadata) }
@@ -142,14 +192,16 @@ export function permissionPresentation(
 
   // Plugin and MCP tools: show what the request says it is for (ACF CP-ocp-057). Only the request's
   // own metadata is consent text; the running tool's progress metadata merged above is not.
-  const display = buildMetadataDisplay(source.metadata)
-  if (display.empty) {
+  const parsed = buildMetadataDisplay(source.metadata)
+  if (parsed.empty) {
     return {
       icon: "⚙",
       title: `Call tool ${source.action}`,
       lines: [`Tool: ${source.action}`],
     }
   }
+  // A petition shows the agent's own reason above this body, so a missing original reason is not announced here.
+  const display = source.petition ? { ...parsed, reasonMissing: false } : parsed
   return {
     icon: "⚙",
     title: `Call tool ${source.action}`,

@@ -67,6 +67,16 @@ export class CorrectedError extends Schema.TaggedError<CorrectedError>()("Permis
   feedback: Schema.String,
 }) {}
 
+export class NoReplyError extends Schema.TaggedError<NoReplyError>()("Permission.NoReplyError", {
+  message: Schema.String,
+}) {}
+
+export class ResponseError extends Schema.TaggedError<ResponseError>()("Permission.ResponseError", {}) {
+  override get message() {
+    return "The permission response could not be completed. Retry the original operation; permissions will be checked again."
+  }
+}
+
 export class BlockedError extends Schema.TaggedError<BlockedError>()("Permission.BlockedError", {
   rules: Permission.Ruleset,
   permission: Schema.String,
@@ -112,10 +122,47 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
 
+type WaitError = DeclinedError | CorrectedError | NoReplyError | ResponseError
+
+/** Core-only ownership at the actual assertion wait; this is not a plugin SDK or HTTP waiter API. */
+export type Settlement =
+  | { readonly type: "reply"; readonly reply: Reply }
+  | { readonly type: "allowed" | "expired" | "withdrawn" | "closed" | "failed" }
+
+export interface Wait {
+  readonly request: Request
+  readonly rules: Permission.Ruleset
+  wait: Effect.Effect<void, WaitError>
+  interrupt: Effect.Effect<void>
+  readonly expire: (message: () => string) => Effect.Effect<boolean>
+  readonly withdraw: Effect.Effect<boolean>
+  readonly claimed: () => boolean
+  readonly observe: (callback: (settlement: Settlement) => void) => void
+}
+
+export interface PrivateHooks {
+  readonly wait: Wait
+  readonly grant: {
+    readonly input: AssertInput
+    readonly rules: Permission.Ruleset
+    effect: "ask" | "allow"
+  }
+  readonly declined: {
+    readonly sessionID: SessionSchema.ID
+    readonly agent: Agent.ID
+    readonly reason: "permission" | "question"
+    message: string
+    continue: boolean
+  }
+}
+
 interface Pending {
   readonly request: Request
   readonly agent?: Agent.ID
-  readonly deferred: Deferred.Deferred<void, DeclinedError | CorrectedError>
+  readonly deferred: Deferred.Deferred<void, WaitError>
+  claimed: boolean
+  outcome?: Settlement
+  observer?: (settlement: Settlement) => void
 }
 
 const layer = Layer.effect(
@@ -130,20 +177,118 @@ const layer = Layer.effect(
     const pending = new Map<ID, Pending>()
     let closed = false
 
+    function claim(item: Pending) {
+      if (pending.get(item.request.id) !== item || item.claimed) return false
+      item.claimed = true
+      return true
+    }
+
+    const finish = Effect.fnUntraced(function* (item: Pending, outcome: Settlement, error?: WaitError) {
+      if (item.outcome !== undefined) return
+      item.outcome = outcome
+      if (pending.get(item.request.id) === item) pending.delete(item.request.id)
+      // The decision records a petition grant before its waiting fiber can be cancelled.
+      item.observer?.(outcome)
+      if (error !== undefined) return yield* Deferred.fail(item.deferred, error)
+      yield* Deferred.succeed(item.deferred, undefined)
+    })
+
     const close = Effect.gen(function* () {
       closed = true
-      yield* Effect.forEach(Array.from(pending.values()), (item) =>
-        bus
-          .publish(Permission.Event.Replied, {
-            sessionID: item.request.sessionID,
-            requestID: item.request.id,
-            reply: "reject",
-          })
-          .pipe(Effect.ensuring(Deferred.fail(item.deferred, new DeclinedError()))),
+      // Claim all close-owned entries before publication yields. Previously claimed replies still own their outcome.
+      const items = Array.from(pending.values()).filter(claim)
+      yield* Effect.forEach(items, (item) =>
+        bus.publish(Permission.Event.Replied, {
+          sessionID: item.request.sessionID,
+          requestID: item.request.id,
+          reply: "reject",
+        }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.forEach(items, (item) => finish(item, { type: "closed" }, new DeclinedError())).pipe(
+            Effect.andThen(() => Effect.sync(() => pending.clear())),
+          ),
+        ),
       )
-      pending.clear()
     }).pipe(Effect.uninterruptible)
     yield* Effect.addFinalizer(() => close)
+
+    const wait = (item: Pending, rules: Permission.Ruleset): Wait => ({
+      request: item.request,
+      rules,
+      wait: Deferred.await(item.deferred),
+      interrupt: Effect.void,
+      claimed: () => item.claimed,
+      observe: (callback) => {
+        item.observer = callback
+        if (item.outcome !== undefined) callback(item.outcome)
+      },
+      expire: (message) =>
+        Effect.uninterruptible(
+          Effect.suspend(() => {
+            if (closed || !claim(item)) return Effect.succeed(false)
+            pending.delete(item.request.id)
+            const error = new NoReplyError({ message: message() })
+            return bus
+              .publish(Permission.Event.Replied, {
+                sessionID: item.request.sessionID,
+                requestID: item.request.id,
+                reply: "reject",
+              })
+              .pipe(Effect.ensuring(finish(item, { type: "expired" }, error)), Effect.as(true))
+          }),
+        ),
+      withdraw: Effect.uninterruptible(
+        Effect.suspend(() => {
+          if (closed || !claim(item)) return Effect.succeed(false)
+          pending.delete(item.request.id)
+          return bus
+            .publish(Permission.Event.Replied, {
+              sessionID: item.request.sessionID,
+              requestID: item.request.id,
+              reply: "reject",
+            })
+            .pipe(Effect.ensuring(finish(item, { type: "withdrawn" }, new DeclinedError())), Effect.as(true))
+        }),
+      ),
+    })
+
+    // The caller has already claimed the entry. Cause-level cleanup also catches native publish/save defects.
+    const respond = (item: Pending, input: ReplyInput) =>
+      Effect.gen(function* () {
+        yield* bus.publish(Permission.Event.Replied, {
+          sessionID: item.request.sessionID,
+          requestID: item.request.id,
+          reply: input.reply,
+        })
+        if (input.reply === "always" && item.request.save?.length)
+          yield* saved.add({
+            projectID: location.project.id,
+            action: item.request.action,
+            resources: item.request.save,
+          })
+        yield* finish(
+          item,
+          { type: "reply", reply: input.reply },
+          input.reply === "reject"
+            ? input.message
+              ? new CorrectedError({ feedback: input.message })
+              : new DeclinedError()
+            : undefined,
+        )
+      }).pipe(Effect.onError(() => finish(item, { type: "failed" }, new ResponseError())))
+
+    const allow = (item: Pending) =>
+      bus
+        .publish(Permission.Event.Replied, {
+          sessionID: item.request.sessionID,
+          requestID: item.request.id,
+          reply: "always",
+        })
+        .pipe(
+          Effect.andThen(finish(item, { type: "allowed" })),
+          Effect.onError(() => finish(item, { type: "failed" }, new ResponseError())),
+        )
 
     const savedRules = Effect.fnUntraced(function* () {
       return (yield* saved.list({ projectID: location.project.id })).map(
@@ -208,18 +353,23 @@ const layer = Layer.effect(
     const create = (request: Request, agent?: Agent.ID) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
-          const deferred = yield* Deferred.make<void, DeclinedError | CorrectedError>()
-          const item = { request, agent, deferred }
+          const deferred = yield* Deferred.make<void, WaitError>()
+          const item: Pending = { request, agent, deferred, claimed: false }
           if (closed) {
-            yield* Deferred.fail(deferred, new DeclinedError())
+            item.claimed = true
+            yield* finish(item, { type: "closed" }, new DeclinedError())
             return item
           }
           if (pending.has(request.id))
             return yield* Effect.die(new Error(`Duplicate pending permission ID: ${request.id}`))
           pending.set(request.id, item)
-          yield* bus
-            .publish(Permission.Event.Asked, request)
-            .pipe(Effect.onError(() => Effect.sync(() => pending.delete(request.id))))
+          yield* bus.publish(Permission.Event.Asked, request).pipe(
+            Effect.onError(() =>
+              Effect.sync(() => {
+                if (pending.get(request.id) === item) pending.delete(request.id)
+              }),
+            ),
+          )
           return item
         }),
       )
@@ -236,9 +386,14 @@ const layer = Layer.effect(
       Effect.gen(function* () {
         if (closed) return yield* Effect.die(new DeclinedError())
         const result = yield* evaluateInput(input)
+        const grant =
+          result.effect === "ask"
+            ? yield* hooks.trigger("permission", "grant", { input, rules: result.rules, effect: "ask" })
+            : undefined
+        const effect = grant?.effect ?? result.effect
         return yield* Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
-            if (result.effect === "deny") {
+            if (effect === "deny") {
               return yield* new BlockedError({
                 rules: relevant(input, result.rules),
                 permission: input.action,
@@ -246,18 +401,29 @@ const layer = Layer.effect(
                 reason: result.message,
               })
             }
-            if (result.effect === "allow") return
+            if (effect === "allow") return
             const item = yield* create(request(input, result.message), input.agent)
-            return yield* restore(Deferred.await(item.deferred)).pipe(
+            const event = wait(item, result.rules)
+            return yield* Effect.gen(function* () {
+              // Install settlement observation even if cancellation arrived while Asked was being published.
+              yield* hooks.trigger("permission", "wait", event)
+              yield* restore(event.wait)
+            }).pipe(
               // Deliberate defect tunnel: leaves wrap execution in blanket `mapError`, which
               // must not convert a user's decline into model-facing tool output. The decline
               // resurfaces as a typed failure at SessionModelRequest.executeTool. A decline
               // WITH feedback (CorrectedError) intentionally stays typed so the leaf can turn
               // it into ToolFailure and the model continues.
-              Effect.catchTag("Permission.DeclinedError", (error) => Effect.die(error)),
+              Effect.catchTags({
+                "Permission.DeclinedError": (error) => Effect.die(error),
+                "Permission.NoReplyError": (error) => Effect.die(error),
+                "Permission.ResponseError": (error) => Effect.die(error),
+              }),
+              // A queued interruption can skip event.wait entirely, so its cleanup belongs outside restore.
+              Effect.onInterrupt(() => event.interrupt),
               Effect.ensuring(
                 Effect.sync(() => {
-                  pending.delete(item.request.id)
+                  if (!item.claimed && pending.get(item.request.id) === item) pending.delete(item.request.id)
                 }),
               ),
             )
@@ -270,59 +436,28 @@ const layer = Layer.effect(
       Effect.uninterruptible(
         Effect.gen(function* () {
           const existing = pending.get(input.requestID)
-          if (!existing) return yield* new NotFoundError({ requestID: input.requestID })
-          yield* bus.publish(Permission.Event.Replied, {
-            sessionID: existing.request.sessionID,
-            requestID: existing.request.id,
-            reply: input.reply,
-          })
+          if (!existing || !claim(existing)) return yield* new NotFoundError({ requestID: input.requestID })
+          yield* respond(existing, input)
 
           if (input.reply === "reject") {
-            yield* Deferred.fail(
-              existing.deferred,
-              input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
-            )
-            pending.delete(input.requestID)
-            for (const [id, item] of pending) {
+            for (const item of pending.values()) {
               if (item.request.sessionID !== existing.request.sessionID) continue
-              yield* bus.publish(Permission.Event.Replied, {
-                sessionID: item.request.sessionID,
-                requestID: item.request.id,
-                reply: "reject",
-              })
+              if (!claim(item)) continue
               // Feedback applies to the whole batch, so parallel asks don't end the step.
-              yield* Deferred.fail(
-                item.deferred,
-                input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
-              )
-              pending.delete(id)
+              yield* respond(item, { ...input, requestID: item.request.id })
             }
             return
           }
 
-          if (input.reply === "always" && existing.request.save?.length) {
-            yield* saved.add({
-              projectID: location.project.id,
-              action: existing.request.action,
-              resources: existing.request.save,
-            })
-          }
-          yield* Deferred.succeed(existing.deferred, undefined)
-          pending.delete(input.requestID)
           if (input.reply !== "always" || !existing.request.save?.length) return
 
-          for (const [id, item] of pending) {
+          for (const item of pending.values()) {
             const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
             if (result?.effect !== "allow") continue
-            yield* bus.publish(Permission.Event.Replied, {
-              sessionID: item.request.sessionID,
-              requestID: item.request.id,
-              reply: "always",
-            })
-            yield* Deferred.succeed(item.deferred, undefined)
-            pending.delete(id)
+            if (!claim(item)) continue
+            yield* allow(item)
           }
         }),
       ),
