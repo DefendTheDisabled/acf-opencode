@@ -236,9 +236,10 @@ function manageConnections(
     const groups = () => connectionGroups(live())
     const grouped = () => new Set(groups().flatMap((group) => group.rows.map((row) => row.id)))
     // Rename and remove act on saved sign-ins listed on their own. "Add account", an action and a grouped entry carry
-    // values that are not credential IDs; a row that an update has just folded into a group no longer qualifies either.
+    // values that are not credential IDs. (A row an update folds into a group leaves the list, and the focus sync below
+    // moves `selected` to the entry that takes its place.)
     const credentialRow = (value: string | undefined) =>
-      credentialConnections(live()).some((connection) => connection.id === value) && !grouped().has(value ?? "")
+      credentialConnections(live()).some((connection) => connection.id === value)
     // Follow the selector's own focus. An update that removes the focused entry moves the focus without onMove, so
     // `selected` could otherwise keep a grouped entry's or an action's value while a row is focused, hiding its controls.
     const [menu, setMenu] = createSignal<DialogSelectRef<string>>()
