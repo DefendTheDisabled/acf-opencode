@@ -31,6 +31,7 @@ import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
 import type { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
+import { SessionNotice } from "./notice.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
 import { SessionRetrySettings } from "./retry-settings.js"
@@ -793,13 +794,19 @@ const recentStart = (
     entries.length - 1,
   )
 
+  // Leading stored notices are not part of the first exchange (CP-ocp-060): position tests start after them.
+  const floor = Math.max(
+    0,
+    entries.findIndex((entry) => !SessionNotice.is(entry.message)),
+  )
+
   // Start at a user message so an assistant's tool calls and results stay together.
   const userBoundary = entries.findLastIndex((entry, index) => index <= dropped && entry.message.type === "user")
-  if (userBoundary > 0) return userBoundary
+  if (userBoundary > floor) return userBoundary
 
   // Everything fits. Keep only the latest exchange rather than duplicating the whole conversation beside the summary.
   const latestUser = entries.findLastIndex((entry) => entry.message.type === "user")
-  if (latestUser > 0) return latestUser
+  if (latestUser > floor) return latestUser
 
   // One exchange, nothing older. Summarize it all and keep nothing, unless a previous summary already
   // kept recent text, in which case keep everything and summarize only the summary before it.

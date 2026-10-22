@@ -24,6 +24,7 @@ import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import { SessionHistory } from "./history.js"
+import { SessionNotice } from "./notice.js"
 
 type DatabaseService = Database.Interface["db"]
 
@@ -251,10 +252,16 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
   const queue = Effect.fn("SessionInbox.queue")((input: PendingRef) =>
     publishMutation(
       input,
-      bus.publish(SessionEvent.InboxDeliveryChanged, {
-        sessionID: input.sessionID,
-        inboxID: input.id,
-        delivery: "queue",
+      Effect.gen(function* () {
+        // A stored notice is never a turn, so it may never take the queued slot a prompt is owed (CP-ocp-060).
+        const pending = yield* find(db, input.id)
+        if (pending !== undefined && pending.sessionID === input.sessionID && SessionNotice.pending(pending))
+          return yield* new LifecycleConflict({ id: input.id })
+        return yield* bus.publish(SessionEvent.InboxDeliveryChanged, {
+          sessionID: input.sessionID,
+          inboxID: input.id,
+          delivery: "queue",
+        })
       }),
     ),
   )
@@ -409,18 +416,18 @@ export const nextPromotable = Effect.fn("SessionInbox.nextPromotable")(function*
   sessionID: SessionSchema.ID,
   promotable: Promotable,
 ) {
-  const steer = (yield* pendingSteers(db, sessionID))[0]
-  if (steer) return fromRow(steer)
+  // A waiting stored notice is never work by itself (CP-ocp-060): it is delivered with the next real input.
+  const steer = (yield* pendingSteers(db, sessionID)).map(fromRow).find((item) => !SessionNotice.pending(item))
+  if (steer) return steer
   if (promotable !== "input") return undefined
   const queued = yield* db
     .select()
     .from(SessionInboxTable)
     .where(and(eq(SessionInboxTable.session_id, sessionID), eq(SessionInboxTable.delivery, "queue")))
     .orderBy(asc(SessionInboxTable.enqueued_seq))
-    .limit(1)
-    .get()
+    .all()
     .pipe(Effect.orDie)
-  return queued ? fromRow(queued) : undefined
+  return queued.map(fromRow).find((item) => !SessionNotice.pending(item))
 })
 
 /** Which pending rows count: "input" means any item in either delivery mode. */
@@ -455,23 +462,45 @@ const publishMutation = <A, E, R>(input: PendingRef, effect: Effect.Effect<A, E,
     Effect.catchDefect((defect) => (defect instanceof LifecycleConflict ? Effect.fail(defect) : Effect.die(defect))),
   )
 
+/**
+ * Delivers waiting rows in order. Returns how many delivered rows count as new input and how many stored notices it
+ * handled (delivered or cancelled as a duplicate); notices never count as new input (CP-ocp-060). This is the one place a plugin notice becomes a stored row, always under the inbox lock, so it keeps
+ * one stored copy per notice key: a waiting notice whose key is already stored is cancelled, and a prompt's attached
+ * admission notices whose key is stored (or repeated in the same prompt) are left out. A prompt and its attached
+ * notices are stored in one transaction, notices first.
+ */
 const publish = Effect.fn("SessionInbox.publish")(function* (
   db: DatabaseService,
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
   rows: ReadonlyArray<typeof SessionInboxTable.$inferSelect>,
 ) {
-  yield* Effect.forEach(
-    rows,
-    (row) => {
+  const results = yield* Effect.forEach(rows, (row) =>
+    Effect.gen(function* () {
       const entry = fromRow(row)
-      if (entry.type === "compaction") return Effect.die(new LifecycleConflict({ id: entry.id }))
-      return bus
-        .publish(SessionEvent.InboxDelivered, {
-          sessionID,
-          inboxID: entry.id,
-        })
+      if (entry.type === "compaction") return yield* Effect.die(new LifecycleConflict({ id: entry.id }))
+      const notice = entry.type === "synthetic" ? SessionNotice.marker(entry.payload.metadata) : undefined
+      if (notice !== undefined && (yield* SessionNotice.stored(db, sessionID, notice))) {
+        yield* bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: entry.id }).pipe(
+          // Already gone (a revert can delete waiting rows): nothing to cancel.
+          Effect.catchDefect((defect) => (defect instanceof LifecycleConflict ? Effect.void : Effect.die(defect))),
+        )
+        return { counted: 0, notices: 1 }
+      }
+      const attached = entry.type === "user" ? yield* admissionNotices(db, sessionID, entry.payload.metadata) : []
+      const delivered: Bus.PublishInput = [SessionEvent.InboxDelivered, { sessionID, inboxID: entry.id }]
+      yield* bus
+        .publishAll([
+          ...attached.map(
+            (item): Bus.PublishInput => [
+              SessionEvent.Synthetic,
+              { sessionID, text: item.text, metadata: { [SessionNotice.KEY]: item.stored_notice } },
+            ],
+          ),
+          delivered,
+        ] as unknown as readonly [Bus.PublishInput, ...Bus.PublishInput[]])
         .pipe(
+          // Already promoted: the whole unit was committed together, so its notices are stored too.
           Effect.catchDefect((defect) =>
             defect instanceof LifecycleConflict
               ? promotedFromMessage(db, sessionID, entry.id, entry.delivery).pipe(
@@ -481,19 +510,70 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
               : Effect.die(defect),
           ),
         )
-    },
-    { discard: true },
+      return notice === undefined ? { counted: 1, notices: 0 } : { counted: 0, notices: 1 }
+    }),
   )
-  return rows.length
+  return sum(results)
+})
+
+/** What one promotion delivered: rows that count as new input, and stored notices handled. */
+export interface Promotion {
+  readonly counted: number
+  readonly notices: number
+}
+
+const sum = (results: ReadonlyArray<Promotion>): Promotion => ({
+  counted: results.reduce((total, item) => total + item.counted, 0),
+  notices: results.reduce((total, item) => total + item.notices, 0),
+})
+
+/** A prompt's attached notices still to store: valid, not already stored, first copy of a key within the prompt. */
+const admissionNotices = Effect.fn("SessionInbox.admissionNotices")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  metadata: Readonly<Record<string, unknown>> | undefined,
+) {
+  const seen = new Set<string>()
+  const kept = new Array<SessionNotice.Admission>()
+  for (const item of SessionNotice.admissions(metadata?.[SessionNotice.ADMISSION_KEY]).valid) {
+    const identity = SessionNotice.identity(item.stored_notice)
+    if (seen.has(identity)) continue
+    seen.add(identity)
+    if (yield* SessionNotice.stored(db, sessionID, item.stored_notice)) continue
+    kept.push(item)
+  }
+  return kept
 })
 
 /**
- * Promotes pending input into visible messages and returns the promoted count,
- * or undefined when the runner must first handle a pending control.
+ * Delivers, between attempts of one running step, every waiting steered notice that comes before the first waiting
+ * control (CP-ocp-060 §3.4). Waiting real input is not delivered: it stays for the step boundary.
+ */
+export const promoteNotices = Effect.fn("SessionInbox.promoteNotices")(function* (
+  db: DatabaseService,
+  bus: Bus.Interface,
+  sessionID: SessionSchema.ID,
+) {
+  yield* serialized(
+    sessionID,
+    Effect.gen(function* () {
+      const steers = yield* pendingSteers(db, sessionID)
+      const control = steers.findIndex((row) => row.type === "compaction" || row.type === "move")
+      const notices = (control === -1 ? steers : steers.slice(0, control)).filter((row) =>
+        SessionNotice.pending(fromRow(row)),
+      )
+      if (notices.length > 0) yield* publish(db, bus, sessionID, notices)
+    }),
+  )
+})
+
+/**
+ * Promotes pending input into visible messages and returns what it delivered (stored notices never count as new
+ * input, CP-ocp-060), or undefined when the runner must first handle a pending control.
  * Steered compaction takes priority over pending prompts, without crossing a move.
  * Only the "input" scope may fall through to one queued input.
  */
-export const promote = Effect.fn("SessionInbox.promote")(function* (
+export const promotion = Effect.fn("SessionInbox.promotion")(function* (
   db: DatabaseService,
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
@@ -517,18 +597,22 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
         .limit(1)
         .get()
         .pipe(Effect.orDie)
-      if (!queued) return 0
+      if (!queued) return { counted: 0, notices: 0 }
       if (queued.type === "compaction" || queued.type === "move") return undefined
       const promoted = yield* publish(db, bus, sessionID, [queued])
       const arrivedSteers = yield* pendingSteers(db, sessionID)
       const control = arrivedSteers.findIndex((row) => row.type === "compaction" || row.type === "move")
-      return (
-        promoted +
-        (yield* publish(db, bus, sessionID, control === -1 ? arrivedSteers : arrivedSteers.slice(0, control)))
-      )
+      return sum([
+        promoted,
+        yield* publish(db, bus, sessionID, control === -1 ? arrivedSteers : arrivedSteers.slice(0, control)),
+      ])
     }),
   )
 })
+
+/** The promoted count of `promotion`: delivered rows that count as new input. */
+export const promote = (db: DatabaseService, bus: Bus.Interface, sessionID: SessionSchema.ID, scope: Promotable) =>
+  promotion(db, bus, sessionID, scope).pipe(Effect.map((result) => result?.counted))
 
 const pendingSteers = (db: DatabaseService, sessionID: SessionSchema.ID) =>
   db

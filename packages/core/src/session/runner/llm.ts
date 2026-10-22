@@ -162,14 +162,18 @@ const layer = Layer.effect(
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const selected = yield* prepareContext(sessionID)
-                  const promoted = yield* SessionInbox.promote(
+                  const promotion = yield* SessionInbox.promotion(
                     db,
                     bus,
                     sessionID,
                     entering && !continuing ? promotable : "steer",
                   )
                   // A control admitted during context preparation owns this boundary.
-                  if (promoted === undefined) return undefined
+                  if (promotion === undefined) return undefined
+                  // Stored notices are never a turn (CP-ocp-060): a boundary that delivered only notices earns no
+                  // request unless a forced resume or a continuing turn already has one. Recheck it for real input.
+                  if (promotion.counted === 0 && promotion.notices > 0 && !force && !continuing) return undefined
+                  const promoted = promotion.counted
                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
                       onlyIfMissing: true,
@@ -212,8 +216,14 @@ const layer = Layer.effect(
       let recoverOverflow = true
       let recoverContinuation = true
       while (true) {
-        // Reuse boundary preparation once; retries refresh context without delivering more input.
-        const loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
+        // Reuse boundary preparation once; retries refresh context without delivering more input, except stored
+        // notices waiting ahead of any control, which reach the step's next request (CP-ocp-060 §3.4).
+        const loaded =
+          initial ??
+          (yield* SessionInbox.promoteNotices(db, bus, sessionID).pipe(
+            Effect.andThen(prepareContext(sessionID)),
+            Effect.flatMap(context.load),
+          ))
         initial = undefined
         const compacted = yield* compaction.compact({ reason: "auto", context: loaded })
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })

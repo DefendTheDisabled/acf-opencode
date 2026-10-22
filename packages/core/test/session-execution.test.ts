@@ -1176,6 +1176,39 @@ describe("SessionExecution interrupt continuation", () => {
     }),
   )
 
+  it.effect("an idle interrupt with continue does not wake for a waiting stored notice (CP-ocp-060)", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.make("ses_continue_notice")
+      yield* seedSessions(database, [sessionID])
+      yield* database.db
+        .insert(SessionInboxTable)
+        .values({
+          id: SessionMessage.ID.create(),
+          session_id: sessionID,
+          type: "synthetic",
+          payload: { text: "notice", metadata: { stored_notice: { producer: "test", key: "k", kind: "event" } } },
+          delivery: "steer",
+          enqueued_seq: 1,
+        })
+        .run()
+        .pipe(Effect.orDie)
+
+      const drains: Array<{ force: boolean; promotable?: SessionInbox.Promotable }> = []
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, (input) =>
+        Effect.sync(() => void drains.push({ force: input.force, promotable: input.promotable })),
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+
+      yield* execution.interrupt(sessionID, { resume: true })
+      yield* execution.awaitIdle(sessionID)
+
+      expect(drains).toEqual([])
+    }),
+  )
+
   it.effect("an interrupt with continue resumes a queued compaction next in line", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

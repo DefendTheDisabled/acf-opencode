@@ -11,12 +11,36 @@ import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { JsonSchema, Types } from "effect"
 import type { ModelHooks } from "./registration.js"
 
+/**
+ * Metadata key of an ACF stored notice (CP-ocp-060): text the model reads that is never a turn. Write one with
+ * `session.synthetic({ sessionID, text, metadata: { stored_notice: { producer, key, kind } } })`. The host validates
+ * the marker (a malformed one is refused), never wakes the session for it, always steers it and never queues it,
+ * and keeps one stored copy per producer and key in a session: a second write returns the waiting or stored copy.
+ * It is delivered before the running step's next request, at the next step boundary, or with the next real input,
+ * never on its own. Omit `description` to keep it hidden in the transcript.
+ */
+export const storedNoticeKey = "stored_notice"
+
+export interface StoredNotice {
+  readonly producer: string
+  readonly key: string
+  /** "context" for session context such as session-start state; defaults to "event". The host stores it as given. */
+  readonly kind?: "event" | "context"
+}
+
 export interface SessionPrompt {
   readonly sessionID: Session.ID
   readonly messageID: SessionMessage.ID
   prompt: Types.DeepMutable<PromptInput.Prompt>
   metadata?: Record<string, unknown>
   delivery: SessionInbox.Delivery
+  /**
+   * Admission notices (CP-ocp-060): stored notices that belong to this prompt. Append to attach one; it travels
+   * inside the prompt's inbox item (queued, cancelled and undone with it) and is stored immediately before the
+   * prompt, in the request that first sends it. A key already stored in the session is left out. Malformed entries
+   * are dropped and logged.
+   */
+  notices: Array<{ text: string; stored_notice: StoredNotice }>
 }
 
 /** Request overrides. Typed keys are generation settings; any other key is a provider option. */

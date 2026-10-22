@@ -41,6 +41,9 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionNotice } from "@opencode/core/session/notice"
+import { SessionRevert } from "@opencode/core/session/revert"
+import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { Money } from "@opencode/schema/money"
@@ -7072,3 +7075,322 @@ for (const type of ["text", "reasoning", "nudge"] as const)
     expect(hooked).toBe(type === "nudge" ? 12 : 3)
     expect((yield* s.messages).find((message) => message.type === "compaction")).toMatchObject({ status: "failed" })
   })
+
+describe("stored notices (CP-ocp-060)", () => {
+  const notice = (key: string, producer = "test", kind?: "event" | "context") => ({
+    stored_notice: kind === undefined ? { producer, key } : { producer, key, kind },
+  })
+  const drainIdle = Effect.gen(function* () {
+    const runner = yield* SessionRunner.Service
+    yield* runner.drain({ sessionID, force: false })
+  })
+  const syntheticRows = (s: Scenario) =>
+    s.messages.pipe(Effect.map((messages) => messages.filter((message) => message.type === "synthetic")))
+
+  scenario("a waiting notice starts no request; it is delivered with the next prompt", function* (s) {
+    const admitted = yield* s.session.synthetic({
+      sessionID,
+      text: "Notice A",
+      metadata: notice("a"),
+      delivery: "queue",
+      resume: true,
+    })
+    expect(admitted).toMatchObject({ type: "synthetic", delivery: "steer" })
+    expect(admitted.payload.metadata).toEqual({ stored_notice: { producer: "test", key: "a", kind: "event" } })
+    yield* drainIdle
+    expect(s.requests).toHaveLength(0)
+    expect((yield* s.inbox).map((item) => item.id)).toEqual([admitted.id])
+
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.runPrompt("Real input")
+    expect(s.requests).toHaveLength(1)
+    expect(userTexts(s.requests[0])).toEqual(["Notice A", "Real input"])
+    expect(yield* syntheticRows(s)).toMatchObject([
+      { type: "synthetic", metadata: { stored_notice: { producer: "test", key: "a", kind: "event" } } },
+    ])
+  })
+
+  scenario("a notice and a queued prompt yield one request, notice first", function* (s) {
+    yield* s.session.synthetic({ sessionID, text: "Notice B", metadata: notice("b") })
+    yield* s.session.prompt({ sessionID, text: "Queued prompt", delivery: "queue", resume: false })
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
+    yield* drainIdle
+    expect(s.requests).toHaveLength(1)
+    expect(userTexts(s.requests[0])).toEqual(["Notice B", "Queued prompt"])
+  })
+
+  scenario("an unmarked synthetic and a queued prompt keep today's two requests", function* (s) {
+    yield* s.session.synthetic({ sessionID, text: "Plain synthetic", resume: false })
+    yield* s.session.prompt({ sessionID, text: "Queued prompt", delivery: "queue", resume: false })
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
+    yield* drainIdle
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[0])).toEqual(["Plain synthetic"])
+    expect(userTexts(s.requests[1])).toEqual(["Plain synthetic", "Queued prompt"])
+  })
+
+  scenario("a notice written while the final response streams makes no further request", function* (s) {
+    yield* s.admit("Start")
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
+    const gate = yield* s.llm.gate
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* gate.started
+    yield* s.session.synthetic({ sessionID, text: "Late notice", metadata: notice("late") })
+    yield* gate.release
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(1)
+    expect((yield* s.inbox).map((item) => item.type)).toEqual(["synthetic"])
+  })
+
+  scenario("an unmarked synthetic written while the final response streams runs the next step", function* (s) {
+    yield* s.admit("Start")
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
+    const gate = yield* s.llm.gate
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* gate.started
+    yield* s.session.synthetic({ sessionID, text: "Subagent finished", metadata: { source: "subagent" } })
+    yield* gate.release
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(2)
+  })
+
+  scenario("a notice saved by the context hook reaches the step's retry request", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    let calls = 0
+    yield* hooks.register("session", "context", () =>
+      Effect.gen(function* () {
+        calls++
+        if (calls === 1) yield* s.session.synthetic({ sessionID, text: "Context notice", metadata: notice("ctx") })
+      }).pipe(Effect.orDie),
+    )
+    yield* s.admit("Retry with a notice")
+    yield* s.llm.push(Stream.fail(incompleteStream()))
+    yield* s.llm.push(TestLLM.text("Recovered", "notice-retry"))
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("2400 millis")
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[0])).toEqual(["Retry with a notice"])
+    expect(userTexts(s.requests[1])).toEqual(["Retry with a notice", "Context notice"])
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("between attempts a notice overtakes waiting real input without delivering it", function* (s) {
+    yield* s.admit("First")
+    yield* s.llm.push(Stream.fail(incompleteStream()), TestLLM.stop(), TestLLM.stop())
+    const gate = yield* s.llm.gate
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* gate.started
+    yield* s.session.prompt({ sessionID, text: "Steered later" })
+    yield* s.session.synthetic({ sessionID, text: "Notice between", metadata: notice("between") })
+    yield* gate.release
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("2400 millis")
+    yield* Fiber.join(run)
+    expect(s.requests).toHaveLength(3)
+    expect(userTexts(s.requests[1])).toEqual(["First", "Notice between"])
+    expect(userTexts(s.requests[2])).toEqual(["First", "Notice between", "Steered later"])
+  })
+
+  scenario("a notice behind a waiting compaction waits for the boundary", function* (s) {
+    yield* s.session.synthetic({ sessionID, text: "Held notice", metadata: notice("held") })
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+    expect(s.requests).toHaveLength(0)
+    expect((yield* s.inbox).map((item) => item.type)).toEqual(["synthetic"])
+  })
+
+  scenario("a forced resume with only a notice makes its request", function* (s) {
+    yield* s.session.synthetic({ sessionID, text: "Forced notice", metadata: notice("forced") })
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.resume
+    expect(s.requests).toHaveLength(1)
+    expect(userTexts(s.requests[0])).toEqual(["Forced notice"])
+  })
+
+  scenario("event writes return the existing copy of a key and refuse malformed markers", function* (s) {
+    const first = yield* s.session.synthetic({ sessionID, text: "Key one", metadata: notice("one") })
+    const again = yield* s.session.synthetic({
+      sessionID,
+      id: SessionMessage.ID.create(),
+      text: "Key one again",
+      metadata: notice("one"),
+    })
+    expect(again.id).toBe(first.id)
+    const other = yield* s.session.synthetic({ sessionID, text: "Other producer", metadata: notice("one", "other") })
+    expect(other.id).not.toBe(first.id)
+    const malformed = yield* s.session
+      .synthetic({ sessionID, text: "Bad", metadata: { stored_notice: { producer: "test", key: "x", kind: "bogus" } } })
+      .pipe(Effect.flip)
+    expect(malformed._tag).toBe("Session.SyntheticConflictError")
+    const plain = yield* s.session.synthetic({ sessionID, text: "Plain", resume: false })
+    const taken = yield* s.session
+      .synthetic({ sessionID, id: plain.id, text: "Notice on a taken ID", metadata: notice("taken") })
+      .pipe(Effect.flip)
+    expect(taken._tag).toBe("Session.SyntheticConflictError")
+    expect((yield* s.inbox).map((item) => item.id)).toEqual([first.id, other.id, plain.id])
+
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.runPrompt("Deliver")
+    expect((yield* syntheticRows(s)).map((message) => message.id)).toContain(first.id)
+    const later = yield* s.session.synthetic({ sessionID, text: "Key one later", metadata: notice("one") })
+    expect(later.id).toBe(first.id)
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("a revert commit waits for the inbox lock and frees the key it removes", function* (s) {
+    yield* s.session.synthetic({ sessionID, text: "Revertable", metadata: notice("rev") })
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.runPrompt("Deliver")
+    const stored = (yield* syntheticRows(s)).find((message) => SessionNotice.is(message))!
+    const hold = yield* Deferred.make<void>()
+    const holding = yield* SessionInbox.serialized(sessionID, Deferred.await(hold)).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    )
+    const session = (yield* s.session.get(sessionID)) as SessionSchema.Info
+    const committing = yield* SessionRevert.commit(s.bus, { ...session, revert: { messageID: stored.id } }).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    )
+    yield* Effect.yieldNow
+    expect(committing.pollUnsafe()).toBeUndefined()
+    expect((yield* s.messages).some((message) => message.id === stored.id)).toBe(true)
+    yield* Deferred.succeed(hold, undefined)
+    yield* Fiber.join(holding)
+    yield* Fiber.join(committing)
+    expect((yield* s.messages).some((message) => message.id === stored.id)).toBe(false)
+    const again = yield* s.session.synthetic({ sessionID, text: "Revertable again", metadata: notice("rev") })
+    expect(again.id).not.toBe(stored.id)
+    expect((yield* s.inbox).map((item) => item.id)).toEqual([again.id])
+  })
+
+  scenario("a notice cannot be moved to the queued slot", function* (s) {
+    const marked = yield* s.session.synthetic({ sessionID, text: "Steered notice", metadata: notice("q") })
+    const refused = yield* s.session.queueInbox({ sessionID, inboxID: marked.id }).pipe(Effect.flip)
+    expect(refused._tag).toBe("Session.InboxConflictError")
+    const plain = yield* s.session.synthetic({ sessionID, text: "Plain", resume: false })
+    yield* s.session.queueInbox({ sessionID, inboxID: plain.id })
+    expect((yield* s.inbox).map((item) => [item.id, item.delivery])).toEqual([
+      [marked.id, "steer"],
+      [plain.id, "queue"],
+    ])
+  })
+
+  scenario("admission notices are stored immediately before their prompt, once per key", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "prompt", (event) =>
+      Effect.sync(() => {
+        if (event.prompt.text !== "With start") return
+        event.notices.push({
+          text: "Start state",
+          stored_notice: { producer: "sams", key: "start:1", kind: "context" },
+        })
+        event.notices.push({ text: "Duplicate", stored_notice: { producer: "sams", key: "start:1", kind: "context" } })
+        event.notices.push({ text: "Malformed", stored_notice: { producer: "", key: "x" } })
+      }),
+    )
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
+    yield* s.session.prompt({
+      sessionID,
+      text: "With start",
+      metadata: { admission_notices: [{ text: "Smuggled", stored_notice: { producer: "x", key: "y" } }], other: 1 },
+      resume: false,
+    })
+    yield* s.resume
+    expect(userTexts(s.requests[0])).toEqual(["Start state", "With start"])
+    const context = (yield* s.context).slice(0, 2)
+    expect(context).toMatchObject([
+      {
+        type: "synthetic",
+        text: "Start state",
+        metadata: { stored_notice: { producer: "sams", key: "start:1", kind: "context" } },
+      },
+      { type: "user", text: "With start", metadata: { other: 1 } },
+    ])
+    expect(context[1]?.metadata).not.toHaveProperty("admission_notices")
+
+    // A later prompt attaching an already stored key leaves it out.
+    yield* hooks.register("session", "prompt", (event) =>
+      Effect.sync(() => {
+        if (event.prompt.text === "Again")
+          event.notices.push({ text: "Start state 2", stored_notice: { producer: "sams", key: "start:1" } })
+      }),
+    )
+    yield* s.runPrompt("Again")
+    expect(userTexts(s.requests[1])).toEqual(["Start state", "With start", "Again"])
+  })
+
+  scenario("a queued prompt's admission notice waits with the prompt", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "prompt", (event) =>
+      Effect.sync(() => {
+        if (event.prompt.text === "Queued with notice")
+          event.notices.push({ text: "Queued notice", stored_notice: { producer: "sams", key: "q:1" } })
+      }),
+    )
+    yield* s.admit("Start working")
+    yield* s.llm.push(TestLLM.stop(), TestLLM.stop())
+    const first = yield* s.resumePaused
+    yield* s.session.prompt({ sessionID, text: "Queued with notice", delivery: "queue" })
+    yield* first.finish
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[0])).toEqual(["Start working"])
+    expect(userTexts(s.requests[1])).toEqual(["Start working", "Queued notice", "Queued with notice"])
+  })
+
+  scenario("a prompt that fails preparation after the hook leaves no notice", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "prompt", (event) =>
+      Effect.sync(() => {
+        event.notices.push({ text: "Orphan", stored_notice: { producer: "sams", key: "orphan" } })
+      }),
+    )
+    const failed = yield* s.session
+      .prompt({ sessionID, text: "Bad skill", skills: [{ id: "missing-skill" as never }], resume: false })
+      .pipe(Effect.exit)
+    expect(Exit.isFailure(failed)).toBe(true)
+    expect(yield* s.inbox).toEqual([])
+    expect(yield* s.messages).toEqual([])
+  })
+
+  scenario("one stored copy per key across an event notice and an attached notice", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "prompt", (event) =>
+      Effect.sync(() => {
+        event.notices.push({ text: "Attached copy", stored_notice: { producer: "sams", key: "same" } })
+      }),
+    )
+    // Prompt first, event second: the prompt's copy is delivered first; the waiting event copy is cancelled.
+    yield* s.session.prompt({ sessionID, text: "Prompt first", resume: false })
+    yield* s.session.synthetic({
+      sessionID,
+      text: "Event copy",
+      metadata: { stored_notice: { producer: "sams", key: "same" } },
+    })
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.resume
+    expect(userTexts(s.requests[0])).toEqual(["Attached copy", "Prompt first"])
+    expect(yield* s.inbox).toEqual([])
+    expect((yield* syntheticRows(s)).filter((message) => SessionNotice.is(message))).toHaveLength(1)
+  })
+
+  scenario("an event copy delivered first keeps the key; the attached copy is left out", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    yield* s.session.synthetic({
+      sessionID,
+      text: "Event first",
+      metadata: { stored_notice: { producer: "sams", key: "same" } },
+    })
+    yield* hooks.register("session", "prompt", (event) =>
+      Effect.sync(() => {
+        event.notices.push({ text: "Attached later", stored_notice: { producer: "sams", key: "same" } })
+      }),
+    )
+    yield* s.llm.push(TestLLM.stop())
+    yield* s.runPrompt("Prompt second")
+    expect(userTexts(s.requests[0])).toEqual(["Event first", "Prompt second"])
+    expect((yield* syntheticRows(s)).filter((message) => SessionNotice.is(message))).toHaveLength(1)
+  })
+})

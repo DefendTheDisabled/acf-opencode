@@ -296,6 +296,37 @@ describe("V1Migration.transformSession", () => {
     expect(collided.messages[2].id.slice(0, 16)).toBe(mixed.id.slice(0, 16))
   })
 
+  test("keeps a v1 stored-notice marker on the imported synthetic row (CP-ocp-060)", () => {
+    const start = user(
+      "msg_000000000040aaaaaaaaaaaaaa",
+      { notice: { producer: "sams", key: "start:1:x", kind: "context" } },
+      1,
+    )
+    const legacy = user("msg_000000000041aaaaaaaaaaaaaa", { notice: { producer: "icm", key: "status:1" } }, 2)
+    const invalid = user("msg_000000000042aaaaaaaaaaaaaa", { notice: { producer: "", key: "bad" } }, 3)
+    const plain = user("msg_000000000043aaaaaaaaaaaaaa", {}, 4)
+    const result = transform(
+      [start, legacy, invalid, plain],
+      [
+        part("prt_40", start.id, { type: "text", text: '<notice producer="sams">state</notice>', synthetic: true }),
+        part("prt_41", legacy.id, { type: "text", text: "status", synthetic: true }),
+        part("prt_42", invalid.id, { type: "text", text: "invalid", synthetic: true }),
+        part("prt_43", plain.id, { type: "text", text: "date marker", synthetic: true }),
+      ],
+    )
+    expect(result.messages.map((row) => row.type)).toEqual(["synthetic", "synthetic", "synthetic", "synthetic"])
+    expect(result.messages[0].data).toEqual({
+      text: '<notice producer="sams">state</notice>',
+      metadata: { stored_notice: { producer: "sams", key: "start:1:x", kind: "context" } },
+      time: { created: 1 },
+    })
+    expect(result.messages[1].data).toMatchObject({
+      metadata: { stored_notice: { producer: "icm", key: "status:1", kind: "event" } },
+    })
+    expect(result.messages[2].data).toEqual({ text: "invalid", time: { created: 3 } })
+    expect(result.messages[3].data).toEqual({ text: "date marker", time: { created: 4 } })
+  })
+
   test("preserves assistant content, model, usage, finish, snapshots, and marker filtering", () => {
     const parent = user("msg_000000000006aaaaaaaaaaaaaa")
     const message = assistant("msg_000000000007aaaaaaaaaaaaaa", parent.id, {
