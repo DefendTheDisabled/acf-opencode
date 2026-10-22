@@ -88,22 +88,54 @@ describe("cache policy: request-only messages", () => {
     }),
   )
 
-  it.effect("T-5 { tail: 2 } slides over request-only messages and effort updates", () =>
+  it.effect("T-5 { tail: 2 } slides over effort updates to the durable messages before the request-only ones", () =>
     Effect.sync(() => {
       const applied = applyCachePolicy(
         request(
           [
             Message.user("d1"),
-            only("user", "ro1"),
             Message.effort({ effort: "low", previous: "high" }),
             Message.assistant("d2"),
+            only("user", "ro1"),
             only("user", "ro2"),
           ],
           { messages: { tail: 2 } },
         ),
       )
-      expect(marked(applied)).toEqual([true, false, false, true, false])
+      expect(marked(applied)).toEqual([true, false, true, false, false])
     }),
+  )
+
+  it.effect(
+    "T-13 a durable message after a request-only one is not chosen: its prefix holds the request-only text",
+    () =>
+      Effect.sync(() => {
+        const interior = [
+          Message.user("durable user"),
+          Message.assistant("durable reply"),
+          only("assistant", "step limit reached"),
+          Message.user("durable reminder"),
+        ]
+        expect(marked(applyCachePolicy(request(interior)))).toEqual([false, true, false, false])
+        expect(marked(applyCachePolicy(request(interior, { messages: { tail: 2 } })))).toEqual([
+          true,
+          true,
+          false,
+          false,
+        ])
+        expect(marked(applyCachePolicy(request(interior, { messages: "latest-user-message" })))).toEqual([
+          true,
+          false,
+          false,
+          false,
+        ])
+        // Control: without the flag the last message takes the boundary, as before.
+        expect(
+          marked(
+            applyCachePolicy(request(interior.map((message) => new Message({ ...message, requestOnly: undefined })))),
+          ),
+        ).toEqual([false, false, false, true])
+      }),
   )
 
   it.effect("T-6 a manual hint on a request-only message is kept and counts against the budget", () =>

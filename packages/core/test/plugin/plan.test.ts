@@ -1,5 +1,8 @@
 import { describe, expect } from "bun:test"
-import { Message, ToolFailure } from "@opencode/ai"
+import { LLM, Message, ToolFailure } from "@opencode/ai"
+import { AnthropicMessages } from "@opencode/ai/protocols"
+import { Auth } from "@opencode/ai/route"
+import { compileRequest } from "@opencode/ai/route/client"
 import { DateTime, Effect, Option, Stream, Types } from "effect"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { ToolHooks } from "@opencode/plugin/effect/tool"
@@ -296,6 +299,33 @@ describe("plan plugin mutations", () => {
       const event = toolError("edit", error)
       yield* toolHook(event)
       expect(event.error).toBe(error)
+    }),
+  )
+})
+
+describe("plan reminder cache placement (ACF CP-ocp-063)", () => {
+  // The step-limit warning is request-only and comes before the context hooks, so Plan appends its
+  // reminder after it. The cache breakpoint must stay before the warning, which the next request will not repeat.
+  it.effect("a reminder appended after a request-only step-limit warning leaves the cache breakpoint before it", () =>
+    Effect.gen(function* () {
+      const { persisted, contextHook } = yield* run()
+      const warning = Message.make({ role: "assistant", content: "MAXIMUM STEPS REACHED", requestOnly: true })
+      const messages = [Message.user("durable question"), Message.assistant("durable reply"), warning]
+      yield* contextHook(request(plan, messages))
+      expect(persisted).toHaveLength(1)
+      expect(messages.map((message) => message.requestOnly === true)).toEqual([false, false, true, false])
+      const model = AnthropicMessages.route
+        .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
+        .model({ id: "claude-opus-5-5" })
+      const compiled = yield* compileRequest(LLM.request({ model, system: "Base agent", messages }))
+      const blocks = (
+        compiled.body as { messages: Array<{ content: Array<{ text?: string; cache_control?: unknown }> }> }
+      ).messages.flatMap((message) => message.content)
+      const marked = blocks.flatMap((block, index) => (block.cache_control === undefined ? [] : [index]))
+      const warned = blocks.findIndex((block) => block.text === "MAXIMUM STEPS REACHED")
+      expect(marked).toHaveLength(1)
+      expect(blocks[marked[0]!]?.text).toBe("durable reply")
+      expect(marked[0]!).toBeLessThan(warned)
     }),
   )
 })

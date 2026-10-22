@@ -242,9 +242,9 @@ export class Message extends Schema.Class<Message>("LLM.Message")({
   providerMetadata: Schema.optional(ProviderMetadata),
   native: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   /**
-   * Present in this request only: the next request will not repeat it. Automatic cache placement never chooses it,
-   * because a breakpoint there caches a prefix no later request can read. This is not a `CacheHint` (manual hints on
-   * it are kept) and is never sent to a provider (ACF CP-ocp-063).
+   * Present in this request only: the next ordinary request will not repeat it. Automatic cache placement chooses
+   * neither it nor anything after it, because a breakpoint there caches a prefix that request cannot read. This is not
+   * a `CacheHint` (manual hints on it are kept) and is not part of any provider wire payload (ACF CP-ocp-063).
    */
   requestOnly: Schema.optional(Schema.Boolean),
 }) {}

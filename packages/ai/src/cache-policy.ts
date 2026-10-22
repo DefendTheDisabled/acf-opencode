@@ -11,10 +11,11 @@
 // Manual `cache: CacheHint` placements on individual parts are preserved and
 // count against the four-breakpoint budget; auto only fills remaining slots.
 //
-// Message placement never chooses a `requestOnly` message: the next request
-// will not repeat it, so a breakpoint there caches a prefix nothing can read
-// (ACF CP-ocp-063). The tail boundary lands on the last durable message instead,
-// skipping a system update that a protocol could move past the request-only content.
+// Request-only messages (ACF CP-ocp-063) are not repeated by the next ordinary
+// request, so a breakpoint on or after one caches a prefix that request cannot
+// read. When a request has any, automatic message placement chooses only among
+// the durable messages before the first of them, and skips system updates there
+// because a protocol may move them later on the wire.
 import { CacheHint, type CachePolicy, type CachePolicyObject } from "./schema/options.js"
 import { LLMRequest, Message, ToolDefinition, type ContentPart, type ToolEntry } from "./schema/messages.js"
 import { effortUpdate } from "./effort-updates.js"
@@ -109,17 +110,22 @@ const markSystemBoundaries = (system: LLMRequest["system"], hint: CacheHint, bud
   return changed ? next : system
 }
 
-// Messages automatic placement may choose: durable ones, excluding effort updates (they lower to provider settings).
-// A system update followed by a request-only message is excluded too: protocols may move system updates later on
-// the wire (Anthropic's native system messages wait for the next assistant turn or the end), which would carry its
-// breakpoint past the request-only content.
-const eligible = (message: Message, index: number, lastRequestOnly: number) =>
-  message.requestOnly !== true &&
-  effortUpdate(message) === undefined &&
-  !(message.role === "system" && index < lastRequestOnly)
+// The index of the first request-only message, or the length when there is none. A breakpoint is only reusable by
+// the next ordinary request if everything before it is durable, so automatic placement stays before this index.
+const firstRequestOnly = (messages: ReadonlyArray<Message>) => {
+  const index = messages.findIndex((message) => message.requestOnly === true)
+  return index < 0 ? messages.length : index
+}
+
+// Messages automatic placement may choose: those before the first request-only message, excluding effort updates
+// (they lower to provider settings). With request-only content present, system updates are excluded too: protocols may
+// move them later on the wire (Anthropic's native system messages wait for the next assistant turn or the end), which
+// would carry their breakpoint past the request-only content.
+const eligible = (message: Message, index: number, first: number, count: number) =>
+  index < first && effortUpdate(message) === undefined && !(message.role === "system" && first < count)
 
 const lastIndexOfRole = (messages: ReadonlyArray<Message>, role: Message["role"]): number =>
-  messages.findLastIndex((m) => m.role === role && m.requestOnly !== true)
+  messages.findLastIndex((m, index) => index < firstRequestOnly(messages) && m.role === role)
 
 // Mark the last text part of `messages[index]`. If no text part exists, mark
 // the last content part regardless of type — that's the breakpoint position
@@ -159,16 +165,16 @@ const markMessages = (
     return markMessageAt(messages, lastIndexOfRole(messages, "user"), hint, budget)
   if (strategy === "latest-assistant")
     return markMessageAt(messages, lastIndexOfRole(messages, "assistant"), hint, budget)
-  const lastRequestOnly = messages.findLastIndex((message) => message.requestOnly === true)
+  const first = firstRequestOnly(messages)
   let start = messages.length
   let remaining = strategy.tail
   while (remaining > 0 && start > 0) {
     start -= 1
-    if (eligible(messages[start]!, start, lastRequestOnly)) remaining -= 1
+    if (eligible(messages[start]!, start, first, messages.length)) remaining -= 1
   }
   let next = messages
   for (let i = start; i < messages.length; i++)
-    if (eligible(messages[i]!, i, lastRequestOnly)) next = markMessageAt(next, i, hint, budget)
+    if (eligible(messages[i]!, i, first, messages.length)) next = markMessageAt(next, i, hint, budget)
   return next
 }
 

@@ -1224,7 +1224,7 @@ Prompt caching is **on by default**. Every `LLMRequest` resolves to `cache: "aut
 
 Tools precede every system and conversation block in the provider prefix, so tool definitions must remain byte-stable and deterministically ordered for downstream breakpoints to remain reusable.
 
-A message with `requestOnly: true` exists for one request only, so the next request will not repeat it. Automatic message placement never chooses one: `{ tail: N }` counts only other messages, and `latest-user-message` / `latest-assistant` take the latest other message of that role. Request-only messages still reach the model unchanged and keep any manual `CacheHint`; the field is never sent to a provider. (ACF addition, CP-ocp-063.)
+A message with `requestOnly: true` exists for one request only; the next ordinary request will not repeat it, so a breakpoint on it or after it caches a prefix that request cannot read. When a request contains any, automatic message placement chooses only among the messages before the first of them, skipping effort updates and system updates (a protocol may move a system update later on the wire): `{ tail: N }` counts those eligible messages, and `latest-user-message` / `latest-assistant` take the latest eligible message of that role. Request-only messages still reach the model unchanged and keep any manual `CacheHint`; the field is not part of any provider wire payload. (ACF addition, CP-ocp-063.)
 
 Requests below a provider's minimum cacheable size simply do not produce a reusable cache entry.
 
