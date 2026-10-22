@@ -246,6 +246,8 @@ async function run(input: {
   })()
   spyOn(sdk.event, "subscribe").mockImplementation(() => stream)
   spyOn(sdk.permission, "list").mockImplementation(() => ok([]) as never)
+  spyOn(sdk.permission, "reply").mockImplementation(() => ok(undefined) as never)
+  spyOn(sdk.session, "interrupt").mockImplementation(() => ok(undefined) as never)
   spyOn(sdk.session.form, "list").mockImplementation(
     (request) => ok(input.pendingForms?.filter((item) => item.sessionID === request.sessionID) ?? []) as never,
   )
@@ -633,6 +635,34 @@ describe("runNonInteractivePrompt", () => {
     expect(output.exitCode).toBe(input.exit)
   })
 
+  // Audit J1: after a failed step's diagnostic, the V1 bridge keeps its permission and form exceptions when the run then
+  // ends in the interruption they caused; only a missing outcome sets 1.
+  test.each([
+    {
+      name: "permission rejection",
+      ask: (): V2Event =>
+        ({
+          id: "evt_permission_asked",
+          created: 3,
+          type: "permission.asked",
+          data: { id: "per_1", sessionID: "ses_1", action: "bash", resources: ["rm -rf build"] },
+        }) as unknown as V2Event,
+    },
+    { name: "form cancellation", ask: (): V2Event => formCreated(form("frm_after_failure", "ses_1")) },
+  ])("V1 bridge keeps the $name exception after a failed step", async (input) => {
+    const output = await capture({
+      format: "json",
+      compatibility: "v1",
+      turn: (inboxID) => [
+        prompted(inboxID),
+        stepStarted(),
+        stepFailed("The response was blocked"),
+        input.ask(),
+        settled("interrupted"),
+      ],
+    })
+    expect(output.exitCode ?? 0).toBe(0)
+  })
   // Audit I6: live JSON for a not-run call carries its full received text and diagnostic metadata, as projection does.
   test("live JSON for a not-run tool carries its received text and not-run metadata", async () => {
     const text = `{"command":"${"x".repeat(3_000)}"`

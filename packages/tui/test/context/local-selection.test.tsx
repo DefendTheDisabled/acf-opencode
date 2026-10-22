@@ -307,3 +307,28 @@ test("T-4: a prompt claims the intent once; a failed admission returns it unless
   setup.local.model.intent.restore(claimed)
   expect(setup.local.model.intent.get()).toBeUndefined()
 })
+
+test("T-4: a failed older prompt does not restore an intent a newer, already-claimed selection superseded", async () => {
+  await using setup = await renderLocal({
+    models: [model("first"), model("second")],
+    agents: [agent("build")],
+    sessions: [session("ses_first", { providerID: "provider", id: "first" })],
+  })
+  await setup.data.session.sync("ses_first")
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const older = setup.local.model.intent.get()
+  if (!older) throw new Error("no intent")
+  setup.local.model.intent.consume(older)
+  setup.local.model.select({ providerID: "provider", modelID: "first" })
+  const newer = setup.local.model.intent.get()
+  if (!newer) throw new Error("no newer intent")
+  expect(newer).not.toBe(older)
+  setup.local.model.intent.consume(newer)
+  // The older prompt fails after the newer one claimed its selection: nothing returns.
+  setup.local.model.intent.restore(older)
+  expect(setup.local.model.intent.get()).toBeUndefined()
+  // The newer prompt fails too: its own selection returns.
+  setup.local.model.intent.restore(newer)
+  expect(setup.local.model.intent.get()).toBe(newer)
+})

@@ -344,17 +344,21 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       // CP-ocp-053 C-10: a deliberate picker or cycle selection, attached to the next ordinary prompt; not persisted.
       const [intent, setIntent] = createSignal<ModelSelection.Intent | undefined>()
+      // The most recently recorded intent, kept after a prompt claims it, so a failed older prompt cannot restore an
+      // intent a newer selection superseded (audit J2).
+      let latest: ModelSelection.Intent | undefined
       const recordIntent = (model: { providerID: string; modelID: string }) => {
         const current = currentSelection()
         const selected = agent.current()
         if (route.data.type !== "session" || !current || !selected) return
         if (current.providerID !== model.providerID || current.modelID !== model.modelID) return
-        setIntent({
+        latest = {
           sessionID: route.data.sessionID,
           agent: selected.id,
           providerID: model.providerID,
           modelID: model.modelID,
-        })
+        }
+        setIntent(latest)
       }
       // Discarded on a session or agent change.
       createEffect(() => {
@@ -506,9 +510,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           consume(value: ModelSelection.Intent) {
             if (intent() === value) setIntent(undefined)
           },
-          /** Returns a claimed intent after its prompt failed, unless a newer selection exists; a stale one is discarded. */
+          /**
+           * Returns a claimed intent after its prompt failed, only if no newer selection was recorded since (pending or
+           * already claimed by another prompt); a stale one is then discarded by the session/agent check.
+           */
           restore(value: ModelSelection.Intent) {
-            if (intent() === undefined) setIntent(value)
+            if (intent() === undefined && latest === value) setIntent(value)
           },
         },
         toggleFavorite(model: { providerID: string; modelID: string }) {

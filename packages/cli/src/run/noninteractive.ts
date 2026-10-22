@@ -256,6 +256,8 @@ export async function runNonInteractivePrompt(input: Input) {
         event.data.reason === "user" &&
         (interrupted || permissionRejected || formCancelled)
       ) {
+        // The run's outcome was seen; its handling here keeps the permission/form/SIGINT exceptions (audit J1).
+        terminal = true
         return
       }
       if (!promoted && event.type === "session.execution.failed") {
