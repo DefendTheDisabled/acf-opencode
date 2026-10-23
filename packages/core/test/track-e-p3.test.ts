@@ -360,7 +360,9 @@ describe("Track E P3 (U-11) and P4 (U-15)", () => {
               // ephemeral), and the child's assistant message is left incomplete forever.
               expect(plain.cold.claims.C?.claimed).toBe(true)
               expect(plain.rRequest0ToolResult).toContain("Tool execution interrupted: subagent")
-              expect(plain.rRequest0ToolResult).not.toContain("sessionID")
+              // CP-ocp-065 C-6 (slice 3): the child is now named from its creating call. Before that repair this probe
+              // recorded the U-11 gap here: no sessionID in the interrupted result.
+              expect(plain.rRequest0ToolResult).toContain("(sessionID: ses_")
               expect(plain.cLastAssistantAfter).toMatchObject({ completed: false })
             } else {
               // Graceful shutdown: the child was cancelled as a user stop (claim released), its partial text and the
@@ -529,9 +531,12 @@ describe("Track E P3 (U-11) and P4 (U-15)", () => {
           expect(after.pendingPermissions).toEqual([])
           expect(after.claims).toMatchObject({ R: { claimed: false }, C: { claimed: false }, G: { claimed: false } })
           expect(facts.rRequest0ToolResult).toContain("Tool execution interrupted: subagent")
-          expect(facts.rRequest0ToolResult).not.toContain("sessionID")
-          expect(facts.lastAssistantOfG).toMatchObject({ completed: false, content: [{ tool: "subagent", state: "running" }] })
-          expect(facts.lastAssistantOfC).toMatchObject({ completed: false, content: [{ tool: "subagent", state: "running" }] })
+          // CP-ocp-065 C-6 (slice 3): named from the creating call; the pre-repair probe recorded no sessionID (U-11).
+          expect(facts.rRequest0ToolResult).toContain("(sessionID: ses_")
+          // CP-ocp-065 C-6 (slice 3): restart settles the released children's stale calls (before the repair this probe
+          // recorded them as running forever, U-15); the enclosing assistant message stays incomplete, as specified.
+          expect(facts.lastAssistantOfG).toMatchObject({ completed: false, content: [{ tool: "subagent", state: "error" }] })
+          expect(facts.lastAssistantOfC).toMatchObject({ completed: false, content: [{ tool: "subagent", state: "error" }] })
           expect(afterInterrupts).toEqual({ interruptG: false, interruptC: false, interruptR: false })
         }),
       ),
