@@ -3,6 +3,7 @@ import {
   AIError,
   CompactionPart,
   CompactionCheckpointResponse,
+  ContentPolicyError,
   HttpContext,
   LLMEvent,
   LLMRequest,
@@ -90,6 +91,7 @@ import { testEffect } from "./lib/effect"
 import { promptLocationNode } from "./fixture/prompt-location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Expected } from "./lib/session-message"
+import { SessionRecentText } from "@opencode/core/session/recent-text"
 import { permissionLayer } from "./lib/permission"
 import { agentHost, modelHost, host, noProviders } from "./plugin/host"
 import { CodeModeInstructions } from "@opencode/core/codemode/instructions"
@@ -8310,6 +8312,104 @@ describe("content-filter recovery (CP-ocp-053)", () => {
       expect(requestTexts(s.requests[1])).toContain("Again")
     },
   )
+
+  // A provider can refuse by failing the stream with its typed content-policy error after text has streamed (for
+  // example the OpenAI-compatible error event, `ai/src/protocols/openai-chat.ts:1015-1025`). The step then stores
+  // finish `error` with error `provider.content-filter`; that text is refused content too and is never sent again
+  // (CP-053 §3.7, opencode-pr:1710; CP-065 slice-3 audit M1). Paired with an ordinary error and an accepted answer.
+  const failedAfterText = (reason: AIError["reason"], text: string) =>
+    TestLLM.failAfter(
+      new AIError({ reason }),
+      LLMEvent.stepStart({ index: 0 }),
+      LLMEvent.textStart({ id: `text-${text}` }),
+      LLMEvent.textDelta({ id: `text-${text}`, text }),
+    )
+  for (const variant of ["typed refusal", "ordinary failure"] as const) {
+    const refusedForm = variant === "typed refusal"
+    scenario(
+      `a stream that fails with ${refusedForm ? "the typed content-filter error" : "an ordinary provider error"} after text ${refusedForm ? "is not" : "is still"} replayed`,
+      function* (s) {
+        yield* s.llm.push(
+          failedAfterText(
+            refusedForm
+              ? new ContentPolicyError({ message: "Request declined by the content policy" })
+              : new InvalidProviderOutputError({ message: "Malformed provider output" }),
+            "Streamed before the failure",
+          ),
+        )
+        yield* s.runPrompt("Blocked").pipe(Effect.flip)
+        const failed = (yield* s.context).find((message) => message.type === "assistant")
+        expect(failed).toMatchObject({
+          type: "assistant",
+          finish: "error",
+          error: { type: refusedForm ? "provider.content-filter" : "provider.invalid-output" },
+          content: [Expected.text("Streamed before the failure")],
+        })
+        expect(SessionRecentText.refused(failed!)).toBe(refusedForm)
+        yield* s.llm.push(TestLLM.text("Next", "text-next"))
+        yield* s.runPrompt("Again")
+
+        if (refusedForm) expect(requestTexts(s.requests[1])).not.toContain("Streamed before the failure")
+        else expect(requestTexts(s.requests[1])).toContain("Streamed before the failure")
+        expect(requestTexts(s.requests[1])).toContain("Again")
+        // The kept text a summary compaction stores, and title context, read the same predicate.
+        expect(SessionRecentText.messageToText(failed!)).toBe(
+          refusedForm ? "" : "[Assistant]: Streamed before the failure",
+        )
+      },
+    )
+  }
+
+  // The recorded boundary (CP-053 §3.7, revision row 0.11): recovery answers only the content-filter finish. A typed
+  // content-policy failure ends the turn as upstream does, even on a model with a configured fallback and even after
+  // output, because the error does not tell a rejected request from a blocked reply. Its content is still not replayed.
+  for (const output of [false, true]) {
+    scenario(
+      `a typed content-filter failure ${output ? "after" : "before"} output on a configured model ends the turn without recovery`,
+      function* (s) {
+        yield* configure(PAIR)
+        const failure = new AIError({
+          reason: new ContentPolicyError({ message: "Request declined by the content policy" }),
+        })
+        yield* s.llm.push(
+          output
+            ? failedAfterText(failure.reason, "Streamed before the block")
+            : TestLLM.failAfter(failure, LLMEvent.stepStart({ index: 0 })),
+        )
+        expect((yield* s.runPrompt("Blocked").pipe(Effect.flip)).message).toContain(
+          "Request declined by the content policy",
+        )
+
+        // No retry (ContentPolicy is not retryable by default), no recovery record, no switch to the fallback.
+        expect(requestedModels(s)).toEqual(["fake-model"])
+        expect((yield* records(s)).length).toBe(0)
+        expect((yield* s.context).some((message) => message.type === "model-switched")).toBe(false)
+
+        // The next prompt is served by the selection with its content left out.
+        yield* s.llm.push(TestLLM.text("Next", "text-next"))
+        yield* s.runPrompt("Again")
+        expect(requestedModels(s)).toEqual(["fake-model", "fake-model"])
+        expect(requestTexts(s.requests[1])).not.toContain("Streamed before the block")
+        expect(userTexts(s.requests[1]!)).toEqual(["Blocked", "Again"])
+      },
+    )
+  }
+
+  scenario("an accepted answer's text is replayed beside an excluded typed refusal", function* (s) {
+    yield* s.llm.push(TestLLM.text("Accepted answer", "text-accepted"))
+    yield* s.runPrompt("First")
+    yield* s.llm.push(
+      failedAfterText(new ContentPolicyError({ message: "Request declined by the content policy" }), "Refused part"),
+    )
+    yield* s.runPrompt("Blocked").pipe(Effect.flip)
+    yield* s.llm.push(TestLLM.text("Next", "text-next"))
+    yield* s.runPrompt("Again")
+
+    expect(requestTexts(s.requests[2])).toContain("Accepted answer")
+    expect(requestTexts(s.requests[2])).not.toContain("Refused part")
+    const accepted = (yield* s.context).find((message) => message.type === "assistant")
+    expect(SessionRecentText.refused(accepted!)).toBe(false)
+  })
 
   scenario("R-15: a steered prompt that arrives during a refused attempt is answered instead", function* (s) {
     yield* configure(PAIR)
