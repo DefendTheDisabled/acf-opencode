@@ -165,12 +165,14 @@ export const make = Effect.fn("Session.make")(function* () {
             type: "user",
             delivery: input.delivery ?? "steer",
           })
-          const item = existing ? undefined : yield* restore(
-            SessionPrompt.prepare({ session, messageID, input }).pipe(
-              Effect.provideService(Instance.Service, instances),
-              Effect.provideService(FSUtil.Service, fs),
-            ),
-          )
+          const item = existing
+            ? undefined
+            : yield* restore(
+                SessionPrompt.prepare({ session, messageID, input }).pipe(
+                  Effect.provideService(Instance.Service, instances),
+                  Effect.provideService(FSUtil.Service, fs),
+                ),
+              )
           return yield* SessionInbox.serialized(
             sessionID,
             Effect.gen(function* () {
@@ -268,13 +270,18 @@ export const make = Effect.fn("Session.make")(function* () {
       Effect.gen(function* () {
         const fresh = yield* get(sessionID)
         yield* SessionRevert.commitUnlocked(bus, fresh).pipe(Effect.provideService(Database.Service, database))
-        const admitted = yield* admission.admitCompactionUnlocked({
-          id: inputID,
-          sessionID,
-          delivery: input.delivery ?? "steer",
-        }).pipe(
-          Effect.catchTag("SessionInbox.LifecycleConflict", () => new CompactionConflictError({ sessionID, inputID })),
-        )
+        const admitted = yield* admission
+          .admitCompactionUnlocked({
+            id: inputID,
+            sessionID,
+            delivery: input.delivery ?? "steer",
+          })
+          .pipe(
+            Effect.catchTag(
+              "SessionInbox.LifecycleConflict",
+              () => new CompactionConflictError({ sessionID, inputID }),
+            ),
+          )
         yield* execution.wake(sessionID)
         return admitted
       }),

@@ -196,7 +196,9 @@ function sanitize(data: Data): Data {
         ? {
             ...data.info.revert,
             snapshot: data.info.revert.restoreFiles?.length ? undefined : data.info.revert.snapshot,
-            restoreFiles: data.info.revert.restoreFiles?.map((file, index) => RelativePath.make(redact("restore-file", String(index), file))),
+            restoreFiles: data.info.revert.restoreFiles?.map((file, index) =>
+              RelativePath.make(redact("restore-file", String(index), file)),
+            ),
             files: data.info.revert.files?.map((file, index) => ({
               ...file,
               file: redact("revert-file", String(index), file.file),
@@ -269,15 +271,28 @@ function sanitizeMessage(message: SessionMessage.Info): SessionMessage.Info {
       ...message,
       metadata: meta,
       // Sanitized paths are diagnostic, never certificates for restoring real files.
-      snapshotCoverage: message.snapshotCoverage?.status === "covered" ? { status: "uncovered" } : message.snapshotCoverage,
-      snapshot: message.snapshot ? { ...message.snapshot, files: message.snapshot.files?.map((file, index) => RelativePath.make(redact("snapshot-file", String(index), file))) } : undefined,
-      snapshotNotice: message.snapshotNotice ? {
-        ...message.snapshotNotice,
-        scope: redact("snapshot-scope", message.id, message.snapshotNotice.scope),
-        fingerprint: redact("snapshot-fingerprint", message.id, message.snapshotNotice.fingerprint),
-        condition: redact("snapshot-condition", message.id, message.snapshotNotice.condition),
-        text: message.snapshotNotice.text === undefined ? undefined : redact("snapshot-text", message.id, message.snapshotNotice.text),
-      } : undefined,
+      snapshotCoverage:
+        message.snapshotCoverage?.status === "covered" ? { status: "uncovered" } : message.snapshotCoverage,
+      snapshot: message.snapshot
+        ? {
+            ...message.snapshot,
+            files: message.snapshot.files?.map((file, index) =>
+              RelativePath.make(redact("snapshot-file", String(index), file)),
+            ),
+          }
+        : undefined,
+      snapshotNotice: message.snapshotNotice
+        ? {
+            ...message.snapshotNotice,
+            scope: redact("snapshot-scope", message.id, message.snapshotNotice.scope),
+            fingerprint: redact("snapshot-fingerprint", message.id, message.snapshotNotice.fingerprint),
+            condition: redact("snapshot-condition", message.id, message.snapshotNotice.condition),
+            text:
+              message.snapshotNotice.text === undefined
+                ? undefined
+                : redact("snapshot-text", message.id, message.snapshotNotice.text),
+          }
+        : undefined,
       content: message.content.map((content) => {
         if (content.type === "text")
           return {

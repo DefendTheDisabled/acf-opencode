@@ -36,26 +36,34 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
     const old = input.session.revert
     if (old) yield* saved(old)
     const paths = input.files === false ? [] : Array.from(next.files.keys())
-    const original = old?.snapshot ?? (paths.length
-      ? yield* snapshot.capture().pipe(Effect.catchTag("Snapshot.Error", () => refused("baseline_unavailable")))
-      : undefined)
+    const original =
+      old?.snapshot ??
+      (paths.length
+        ? yield* snapshot.capture().pipe(Effect.catchTag("Snapshot.Error", () => refused("baseline_unavailable")))
+        : undefined)
     if (paths.length && !original) return yield* refused("baseline_unavailable")
     // Reset the OLD exact selection before applying the NEW one, never a union or preview-derived list.
     const reset = old?.snapshot
     if (old?.restoreFiles?.length && reset)
       yield* snapshot.restore({ files: new Map(old.restoreFiles.map((file) => [file, reset])) })
     if (paths.length)
-      yield* snapshot.restore({ files: next.files }).pipe(
-        Effect.catchTag("Snapshot.Error", (error) => old?.restoreFiles?.length
-          ? Effect.fail(new Snapshot.Error({ operation: "restore", message: error.message, cause: error }))
-          : Effect.fail(error)),
-      )
-    const files = paths.length === 0 ? []
-      : yield* Effect.gen(function* () {
-          const to = yield* snapshot.capture()
-          if (!to || !original) return undefined
-          return yield* snapshot.diff({ from: original, to, paths })
-        }).pipe(Effect.catchTag("Snapshot.Error", () => Effect.undefined))
+      yield* snapshot
+        .restore({ files: next.files })
+        .pipe(
+          Effect.catchTag("Snapshot.Error", (error) =>
+            old?.restoreFiles?.length
+              ? Effect.fail(new Snapshot.Error({ operation: "restore", message: error.message, cause: error }))
+              : Effect.fail(error),
+          ),
+        )
+    const files =
+      paths.length === 0
+        ? []
+        : yield* Effect.gen(function* () {
+            const to = yield* snapshot.capture()
+            if (!to || !original) return undefined
+            return yield* snapshot.diff({ from: original, to, paths })
+          }).pipe(Effect.catchTag("Snapshot.Error", () => Effect.undefined))
     const revert = {
       messageID: input.messageID,
       snapshot: original,
@@ -153,33 +161,48 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
   )
   const messages = decoded.filter((message) => message.type === "assistant")
   const unavailable = messages.some((message) => message.snapshotCoverage?.status === "unavailable")
-  if (messages.some((message) =>
-    message.time.completed === undefined ||
-    (message.snapshotCoverage?.status !== "unavailable" && (
-      message.snapshotCoverage?.status !== "covered" || !message.snapshot?.start ||
-      !message.snapshot.end || message.snapshot.files === undefined
-    )),
-  )) return yield* refused(reason)
+  if (
+    messages.some(
+      (message) =>
+        message.time.completed === undefined ||
+        (message.snapshotCoverage?.status !== "unavailable" &&
+          (message.snapshotCoverage?.status !== "covered" ||
+            !message.snapshot?.start ||
+            !message.snapshot.end ||
+            message.snapshot.files === undefined)),
+    )
+  )
+    return yield* refused(reason)
   if (unavailable) {
     if (messages.some((message) => message.snapshotCoverage?.status !== "unavailable")) return yield* refused(reason)
     // DD-3: do not erase an unavailable tail after surviving file-authority (or unknown) history.
-    const prefix = yield* db.select().from(SessionMessageTable)
-      .where(and(
-        eq(SessionMessageTable.session_id, input.sessionID), eq(SessionMessageTable.type, "assistant"),
-        lt(SessionMessageTable.seq, boundary.seq),
-      )).all().pipe(Effect.orDie)
+    const prefix = yield* db
+      .select()
+      .from(SessionMessageTable)
+      .where(
+        and(
+          eq(SessionMessageTable.session_id, input.sessionID),
+          eq(SessionMessageTable.type, "assistant"),
+          lt(SessionMessageTable.seq, boundary.seq),
+        ),
+      )
+      .all()
+      .pipe(Effect.orDie)
     const preceding = yield* Effect.forEach(prefix, (row) =>
       SessionHistory.decodeMessageRow(row).pipe(Effect.catchTag("Session.MessageDecodeError", () => refused(reason))),
     )
-    if (preceding.some((message) => message.type === "assistant" && (
-      message.snapshotCoverage?.status !== "unavailable" || message.time.completed === undefined
-    )))
+    if (
+      preceding.some(
+        (message) =>
+          message.type === "assistant" &&
+          (message.snapshotCoverage?.status !== "unavailable" || message.time.completed === undefined),
+      )
+    )
       return yield* refused(reason)
   }
   for (const message of messages) {
     if (message.type !== "assistant" || !message.snapshot?.start) continue
-    for (const file of message.snapshot.files ?? [])
-      if (!files.has(file)) files.set(file, message.snapshot.start)
+    for (const file of message.snapshot.files ?? []) if (!files.has(file)) files.set(file, message.snapshot.start)
   }
   return { files, messagesOnly: unavailable }
 })

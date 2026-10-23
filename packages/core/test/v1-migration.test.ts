@@ -130,22 +130,39 @@ const transform = (messages: V1Migration.SourceMessage[], parts: V1Migration.Sou
 describe("V1Migration.transformSession", () => {
   test("checks every legacy step, keeps strict unknown triples and retains failure/recovery evidence", () => {
     const parent = user("msg_legacy_parent")
-    const finish = (id: string, owner: string, snapshot?: string) => part(id, owner, {
-      type: "step-finish", reason: "stop", snapshot, cost: 0,
-      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-    })
+    const finish = (id: string, owner: string, snapshot?: string) =>
+      part(id, owner, {
+        type: "step-finish",
+        reason: "stop",
+        snapshot,
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
     const complete = assistant("msg_legacy_complete", parent.id)
     const hole = assistant("msg_legacy_hole", parent.id)
     const pending = assistant("msg_legacy_pending", parent.id, { snapshotCoverage: { status: "pending" } })
-    const restored = assistant("msg_legacy_restored", parent.id, { snapshotCoverage: { status: "restored", episodeID: "episode" } })
-    const failed = assistant("msg_legacy_failed", parent.id, { error: { name: "SnapshotAuthorityError",
-      data: { operation: "capture_authority_barrier", barrier: true, message: "not covered" } } })
-    const result = transform([parent, complete, hole, pending, restored, failed], [
-      part("prt_01", complete.id, { type: "step-start", snapshot: "first" }), finish("prt_02", complete.id, "last"),
-      part("prt_01", hole.id, { type: "step-start", snapshot: "first" }), finish("prt_02", hole.id, "middle"),
-      part("prt_03", hole.id, { type: "step-start" }), finish("prt_04", hole.id),
-      part("prt_05", hole.id, { type: "step-start", snapshot: "later" }), finish("prt_06", hole.id, "last"),
-    ])
+    const restored = assistant("msg_legacy_restored", parent.id, {
+      snapshotCoverage: { status: "restored", episodeID: "episode" },
+    })
+    const failed = assistant("msg_legacy_failed", parent.id, {
+      error: {
+        name: "SnapshotAuthorityError",
+        data: { operation: "capture_authority_barrier", barrier: true, message: "not covered" },
+      },
+    })
+    const result = transform(
+      [parent, complete, hole, pending, restored, failed],
+      [
+        part("prt_01", complete.id, { type: "step-start", snapshot: "first" }),
+        finish("prt_02", complete.id, "last"),
+        part("prt_01", hole.id, { type: "step-start", snapshot: "first" }),
+        finish("prt_02", hole.id, "middle"),
+        part("prt_03", hole.id, { type: "step-start" }),
+        finish("prt_04", hole.id),
+        part("prt_05", hole.id, { type: "step-start", snapshot: "later" }),
+        finish("prt_06", hole.id, "last"),
+      ],
+    )
     const data = (id: string) => result.messages.find((message) => message.id === id)?.data
     expect(data(complete.id)).not.toHaveProperty("snapshotCoverage")
     expect(data(hole.id)).toHaveProperty("snapshotCoverage.status", "uncovered")
@@ -156,10 +173,13 @@ describe("V1Migration.transformSession", () => {
     expect(data(failed.id)).toHaveProperty("snapshotCoverage.status", "uncovered")
     for (const restoreFiles of [undefined, [], ["a.ts"]]) {
       // The migration reads JSON column values: omitted is unknown, never an explicit undefined wire value.
-      const marker = { messageID: parent.id, snapshot: "original", ...(restoreFiles === undefined ? {} : { restoreFiles }) }
+      const marker = {
+        messageID: parent.id,
+        snapshot: "original",
+        ...(restoreFiles === undefined ? {} : { restoreFiles }),
+      }
       const migrated = transform([parent], [], Object.assign(session(), { revert: marker }))
-      expect(migrated.session.revert)
-        .toMatchObject({ messageID: parent.id, snapshot: "original" })
+      expect(migrated.session.revert).toMatchObject({ messageID: parent.id, snapshot: "original" })
       expect(migrated.session.revert?.restoreFiles?.map((file) => String(file))).toEqual(restoreFiles)
     }
     expect(() => transform([parent], [], Object.assign(session(), { revert: {} }))).toThrow("cannot discard")
@@ -371,8 +391,18 @@ describe("V1Migration.transformSession", () => {
     const result = transform(
       [closure, marked],
       [
-        part("prt_44", closure.id, { type: "text", text: "Branch closed.", synthetic: true, metadata: { "acf.branch_closure": payload } }),
-        part("prt_45", marked.id, { type: "text", text: "Closed too.", synthetic: true, metadata: { "acf.branch_closure": payload } }),
+        part("prt_44", closure.id, {
+          type: "text",
+          text: "Branch closed.",
+          synthetic: true,
+          metadata: { "acf.branch_closure": payload },
+        }),
+        part("prt_45", marked.id, {
+          type: "text",
+          text: "Closed too.",
+          synthetic: true,
+          metadata: { "acf.branch_closure": payload },
+        }),
       ],
     )
     expect(result.messages[0].data).toEqual({

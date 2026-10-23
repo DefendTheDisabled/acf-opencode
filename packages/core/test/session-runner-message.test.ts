@@ -22,10 +22,21 @@ const build = Agent.defaultID
 describe("toLLMMessages", () => {
   test("Snapshot recovery is chronological ordinary user history, even when its own interval is uncovered", () => {
     const recovered = SessionMessage.Assistant.make({
-      id: id("snapshot-recovered"), type: "assistant", agent: build, model, content: [],
-      time: { created, completed: created }, snapshotCoverage: { status: "uncovered" },
-      snapshotNotice: { scope: "scope", episode: "episode", ordinal: 1, fingerprint: "capture:prepare",
-        condition: "capture (prepare)", resumed: true },
+      id: id("snapshot-recovered"),
+      type: "assistant",
+      agent: build,
+      model,
+      content: [],
+      time: { created, completed: created },
+      snapshotCoverage: { status: "uncovered" },
+      snapshotNotice: {
+        scope: "scope",
+        episode: "episode",
+        ordinal: 1,
+        fingerprint: "capture:prepare",
+        condition: "capture (prepare)",
+        resumed: true,
+      },
     })
     const later = SessionMessage.User.make({ id: id("later"), type: "user", text: "Continue", time: { created } })
     const first = toLLMMessages([recovered], model)

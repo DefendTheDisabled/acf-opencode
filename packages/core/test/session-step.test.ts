@@ -35,190 +35,211 @@ const it = testEffect(
   ),
 )
 
-for (const snapshotFailure of ["none", "start", "end", "files"] as const) for (const fixture of [
-  { finish: "stop", toolChoice: undefined },
-  { finish: "content-filter", toolChoice: undefined },
-  { finish: "stop", toolChoice: "none" },
-] as const) {
-  it.effect(`settles ${fixture.finish} with tool choice ${fixture.toolChoice ?? "default"}, snapshot ${snapshotFailure}`, () =>
-    Effect.gen(function* () {
-      const db = (yield* Database.Service).db
-      const llm = yield* TestLLM.Test
-      const sessionID = Session.ID.create()
-      const assistantMessageID = SessionMessage.ID.create()
-      const start = Snapshot.ID.make("before")
-      const end = Snapshot.ID.make("after")
-      const files = [RelativePath.make("changed.ts")]
-      let captures = 0
-      let entered = 0
-      let executions = 0
-      // G-11: each snapshot records how many tool bodies had started and finished, and which tool events were
-      // already stored, when it was taken. The start snapshot first yields, so anything running concurrently
-      // with it (an admission, a body) would be visible.
-      const order: string[] = []
-      const toolEvents = db
-        .select({ type: EventTable.type })
-        .from(EventTable)
-        .where(eq(EventTable.aggregate_id, sessionID))
-        .orderBy(asc(EventTable.seq))
-        .all()
-        .pipe(
-          Effect.orDie,
-          Effect.map((rows) => rows.flatMap((row) => (row.type.startsWith("session.tool.") ? [row.type] : []))),
-        )
-      const steps = yield* SessionStep.make.pipe(
-        Effect.provide(
-          Layer.mock(Snapshot.Service)({
-            scopeKey: sessionID,
-            isEnabled: () => true,
-            capture: () =>
-              Effect.gen(function* () {
-                if (captures === 0) for (let index = 0; index < 20; index++) yield* Effect.yieldNow
-                const stored = yield* toolEvents
-                order.push(`capture:${entered}/${executions}:${stored.join(",")}`)
-                const index = captures++
-                if ((snapshotFailure === "start" && index === 0) || (snapshotFailure === "end" && index === 1))
-                  return yield* new Snapshot.Error({ operation: "capture", code: "refresh", message: "fixture capture failure" })
-                return index === 0 ? start : end
+for (const snapshotFailure of ["none", "start", "end", "files"] as const)
+  for (const fixture of [
+    { finish: "stop", toolChoice: undefined },
+    { finish: "content-filter", toolChoice: undefined },
+    { finish: "stop", toolChoice: "none" },
+  ] as const) {
+    it.effect(
+      `settles ${fixture.finish} with tool choice ${fixture.toolChoice ?? "default"}, snapshot ${snapshotFailure}`,
+      () =>
+        Effect.gen(function* () {
+          const db = (yield* Database.Service).db
+          const llm = yield* TestLLM.Test
+          const sessionID = Session.ID.create()
+          const assistantMessageID = SessionMessage.ID.create()
+          const start = Snapshot.ID.make("before")
+          const end = Snapshot.ID.make("after")
+          const files = [RelativePath.make("changed.ts")]
+          let captures = 0
+          let entered = 0
+          let executions = 0
+          // G-11: each snapshot records how many tool bodies had started and finished, and which tool events were
+          // already stored, when it was taken. The start snapshot first yields, so anything running concurrently
+          // with it (an admission, a body) would be visible.
+          const order: string[] = []
+          const toolEvents = db
+            .select({ type: EventTable.type })
+            .from(EventTable)
+            .where(eq(EventTable.aggregate_id, sessionID))
+            .orderBy(asc(EventTable.seq))
+            .all()
+            .pipe(
+              Effect.orDie,
+              Effect.map((rows) => rows.flatMap((row) => (row.type.startsWith("session.tool.") ? [row.type] : []))),
+            )
+          const steps = yield* SessionStep.make.pipe(
+            Effect.provide(
+              Layer.mock(Snapshot.Service)({
+                scopeKey: sessionID,
+                isEnabled: () => true,
+                capture: () =>
+                  Effect.gen(function* () {
+                    if (captures === 0) for (let index = 0; index < 20; index++) yield* Effect.yieldNow
+                    const stored = yield* toolEvents
+                    order.push(`capture:${entered}/${executions}:${stored.join(",")}`)
+                    const index = captures++
+                    if ((snapshotFailure === "start" && index === 0) || (snapshotFailure === "end" && index === 1))
+                      return yield* new Snapshot.Error({
+                        operation: "capture",
+                        code: "refresh",
+                        message: "fixture capture failure",
+                      })
+                    return index === 0 ? start : end
+                  }),
+                files: (input) => {
+                  expect(input).toEqual({ from: start, to: end })
+                  return snapshotFailure === "files"
+                    ? Effect.fail(new Snapshot.Error({ operation: "files", message: "fixture comparison failure" }))
+                    : Effect.succeed(files)
+                },
               }),
-            files: (input) => {
-              expect(input).toEqual({ from: start, to: end })
-              return snapshotFailure === "files"
-                ? Effect.fail(new Snapshot.Error({ operation: "files", message: "fixture comparison failure" }))
-                : Effect.succeed(files)
-            },
-          }),
-        ),
-      )
-      yield* db
-        .insert(ProjectTable)
-        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
-        .run()
-      yield* db
-        .insert(SessionTable)
-        .values({ id: sessionID, project_id: Project.ID.global, slug: "step", directory: "/project", version: "test" })
-        .run()
-      const model = SessionRunnerModel.resolved(
-        LanguageModel.make({ id: "test-model", provider: "test", route: OpenAIChat.route }),
-        {
-          capabilities: { tools: true, input: ["text"], output: ["text"] },
-          limit: { context: 100_000, output: 1_000 },
-          cost: [
+            ),
+          )
+          yield* db
+            .insert(ProjectTable)
+            .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+            .run()
+          yield* db
+            .insert(SessionTable)
+            .values({
+              id: sessionID,
+              project_id: Project.ID.global,
+              slug: "step",
+              directory: "/project",
+              version: "test",
+            })
+            .run()
+          const model = SessionRunnerModel.resolved(
+            LanguageModel.make({ id: "test-model", provider: "test", route: OpenAIChat.route }),
             {
-              input: Money.USDPerMillionTokens.make(1),
-              output: Money.USDPerMillionTokens.make(2),
-              cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0.5) },
+              capabilities: { tools: true, input: ["text"], output: ["text"] },
+              limit: { context: 100_000, output: 1_000 },
+              cost: [
+                {
+                  input: Money.USDPerMillionTokens.make(1),
+                  output: Money.USDPerMillionTokens.make(2),
+                  cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0.5) },
+                },
+              ],
             },
-          ],
-        },
-      )
-      yield* llm.push(
-        TestLLM.complete(
-          {
-            reason: { normalized: fixture.finish },
-            usage: {
-              inputTokens: 15,
-              outputTokens: 6,
-              nonCachedInputTokens: 10,
-              cacheReadInputTokens: 3,
-              cacheWriteInputTokens: 2,
-              reasoningTokens: 2,
+          )
+          yield* llm.push(
+            TestLLM.complete(
+              {
+                reason: { normalized: fixture.finish },
+                usage: {
+                  inputTokens: 15,
+                  outputTokens: 6,
+                  nonCachedInputTokens: 10,
+                  cacheReadInputTokens: 3,
+                  cacheWriteInputTokens: 2,
+                  reasoningTokens: 2,
+                },
+              },
+              LLMEvent.toolCall({ id: "call-test", name: "test", input: {} }),
+            ),
+          )
+          const result = yield* steps
+            .attempt({
+              isLocationClosed: () => false,
+              sessionID,
+              assistantMessageID,
+              agent: Agent.defaultID,
+              model,
+              prepared: {
+                retry: () => Effect.void,
+                request: LLM.request({ model: model.model, prompt: "Run one tool", toolChoice: fixture.toolChoice }),
+                options: {},
+                // Yields before finishing, so a snapshot taken without waiting for the tool would see it unfinished.
+                executeTool: () =>
+                  Effect.gen(function* () {
+                    entered++
+                    const admitted = yield* db
+                      .select()
+                      .from(SessionMessageTable)
+                      .where(eq(SessionMessageTable.id, assistantMessageID))
+                      .get()
+                      .pipe(Effect.orDie)
+                    if (snapshotFailure === "start")
+                      expect(admitted?.data).toHaveProperty("snapshotCoverage", { status: "uncovered" })
+                    if (snapshotFailure !== "start") expect(admitted?.data).not.toHaveProperty("snapshotCoverage")
+                    for (let index = 0; index < 20; index++) yield* Effect.yieldNow
+                    executions++
+                    return { content: [{ type: "text" as const, text: "Completed tool" }] }
+                  }),
+              },
+              retry: (_cause, _error, retry) =>
+                Effect.succeed(retry ? { retry: true, attempt: 2, delay: 0 } : { retry: false }),
+              recoverContinuation: true,
+              recoverOverflow: Effect.succeed(false),
+            })
+            .pipe(Effect.exit)
+          expect(Exit.isSuccess(result)).toBe(fixture.finish === "stop")
+          // CP-ocp-053 gate: a call runs only from an accepted response, so a content-filter finish runs nothing.
+          const ran = fixture.finish === "stop" && fixture.toolChoice !== "none"
+          // G-11: the start snapshot precedes every admission; the end snapshot follows the call's terminal record.
+          expect(order[0]).toBe("capture:0/0:")
+          expect(order).toHaveLength(2)
+          const received = "session.tool.input.started.1,session.tool.input.ended.1"
+          expect(order[1]).toBe(
+            fixture.finish === "content-filter"
+              ? `capture:0/0:${received},session.tool.failed.2`
+              : `capture:${ran ? "1/1" : "0/0"}:${received},session.tool.called.1,session.tool.${ran ? "success" : "failed"}.2`,
+          )
+          expect(executions).toBe(ran ? 1 : 0)
+          if (Exit.isSuccess(result))
+            expect(result.value).toEqual(
+              SessionStep.Outcome.Completed({ needsContinuation: fixture.toolChoice !== "none" }),
+            )
+          expect(yield* llm.requests()).toHaveLength(1)
+          expect(captures).toBe(2)
+          const message = yield* db
+            .select()
+            .from(SessionMessageTable)
+            .where(eq(SessionMessageTable.id, assistantMessageID))
+            .get()
+          // G-10: on the last allowed step an admitted call still returns upstream's disabled-tools error.
+          if (fixture.toolChoice === "none")
+            expect(message?.data).toMatchObject({
+              content: [
+                {
+                  type: "tool",
+                  state: { status: "error", error: { message: "Tools are disabled after the maximum agent steps" } },
+                },
+              ],
+            })
+          expect(message?.data).toMatchObject({
+            finish: fixture.finish,
+            tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } },
+            snapshot: {
+              ...(snapshotFailure === "start" ? {} : { start }),
+              ...(snapshotFailure === "end" ? {} : { end }),
             },
-          },
-          LLMEvent.toolCall({ id: "call-test", name: "test", input: {} }),
-        ),
-      )
-      const result = yield* steps
-        .attempt({
-          isLocationClosed: () => false,
-          sessionID,
-          assistantMessageID,
-          agent: Agent.defaultID,
-          model,
-          prepared: {
-            retry: () => Effect.void,
-            request: LLM.request({ model: model.model, prompt: "Run one tool", toolChoice: fixture.toolChoice }),
-            options: {},
-            // Yields before finishing, so a snapshot taken without waiting for the tool would see it unfinished.
-            executeTool: () =>
-              Effect.gen(function* () {
-                entered++
-                 const admitted = yield* db.select().from(SessionMessageTable)
-                  .where(eq(SessionMessageTable.id, assistantMessageID)).get().pipe(Effect.orDie)
-                if (snapshotFailure === "start") expect(admitted?.data).toHaveProperty("snapshotCoverage", { status: "uncovered" })
-                if (snapshotFailure !== "start") expect(admitted?.data).not.toHaveProperty("snapshotCoverage")
-                for (let index = 0; index < 20; index++) yield* Effect.yieldNow
-                executions++
-                return { content: [{ type: "text" as const, text: "Completed tool" }] }
-              }),
-          },
-          retry: (_cause, _error, retry) =>
-            Effect.succeed(retry ? { retry: true, attempt: 2, delay: 0 } : { retry: false }),
-          recoverContinuation: true,
-          recoverOverflow: Effect.succeed(false),
-        })
-        .pipe(Effect.exit)
-      expect(Exit.isSuccess(result)).toBe(fixture.finish === "stop")
-      // CP-ocp-053 gate: a call runs only from an accepted response, so a content-filter finish runs nothing.
-      const ran = fixture.finish === "stop" && fixture.toolChoice !== "none"
-      // G-11: the start snapshot precedes every admission; the end snapshot follows the call's terminal record.
-      expect(order[0]).toBe("capture:0/0:")
-      expect(order).toHaveLength(2)
-      const received = "session.tool.input.started.1,session.tool.input.ended.1"
-      expect(order[1]).toBe(
-        fixture.finish === "content-filter"
-          ? `capture:0/0:${received},session.tool.failed.2`
-          : `capture:${ran ? "1/1" : "0/0"}:${received},session.tool.called.1,session.tool.${ran ? "success" : "failed"}.2`,
-      )
-      expect(executions).toBe(ran ? 1 : 0)
-      if (Exit.isSuccess(result))
-        expect(result.value).toEqual(
-          SessionStep.Outcome.Completed({ needsContinuation: fixture.toolChoice !== "none" }),
-        )
-      expect(yield* llm.requests()).toHaveLength(1)
-      expect(captures).toBe(2)
-      const message = yield* db
-        .select()
-        .from(SessionMessageTable)
-        .where(eq(SessionMessageTable.id, assistantMessageID))
-        .get()
-      // G-10: on the last allowed step an admitted call still returns upstream's disabled-tools error.
-      if (fixture.toolChoice === "none")
-        expect(message?.data).toMatchObject({
-          content: [
-            {
-              type: "tool",
-              state: { status: "error", error: { message: "Tools are disabled after the maximum agent steps" } },
-            },
-          ],
-        })
-      expect(message?.data).toMatchObject({
-        finish: fixture.finish,
-        tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } },
-        snapshot: { ...(snapshotFailure === "start" ? {} : { start }), ...(snapshotFailure === "end" ? {} : { end }) },
-        snapshotCoverage: { status: snapshotFailure === "none" ? "covered" : "uncovered" },
-        content: [{ type: "tool", state: { status: ran ? "completed" : "error" } }],
-      })
-      if (snapshotFailure === "none") expect(message?.data).toHaveProperty("snapshot.files", files)
-      if (snapshotFailure !== "none") expect(message?.data).not.toHaveProperty("snapshot.files")
-      expect(message?.data).toHaveProperty("cost", expect.closeTo(0.0000233, 10))
-      const events = yield* db
-        .select({ type: EventTable.type })
-        .from(EventTable)
-        .where(eq(EventTable.aggregate_id, sessionID))
-        .orderBy(asc(EventTable.seq))
-        .all()
-      const types = events.map((event) => event.type)
-      const terminal = fixture.finish === "stop" ? "session.step.ended.1" : "session.step.failed.1"
-      expect(types.filter((type) => type === "session.step.streamed.1")).toHaveLength(1)
-      expect(types.filter((type) => type === terminal)).toHaveLength(1)
-      expect(types.indexOf("session.step.streamed.1")).toBeLessThan(types.indexOf(terminal))
-      expect(types.indexOf(ran ? "session.tool.success.2" : "session.tool.failed.2")).toBeLessThan(
-        types.indexOf(terminal),
-      )
-    }),
-  )
-}
+            snapshotCoverage: { status: snapshotFailure === "none" ? "covered" : "uncovered" },
+            content: [{ type: "tool", state: { status: ran ? "completed" : "error" } }],
+          })
+          if (snapshotFailure === "none") expect(message?.data).toHaveProperty("snapshot.files", files)
+          if (snapshotFailure !== "none") expect(message?.data).not.toHaveProperty("snapshot.files")
+          expect(message?.data).toHaveProperty("cost", expect.closeTo(0.0000233, 10))
+          const events = yield* db
+            .select({ type: EventTable.type })
+            .from(EventTable)
+            .where(eq(EventTable.aggregate_id, sessionID))
+            .orderBy(asc(EventTable.seq))
+            .all()
+          const types = events.map((event) => event.type)
+          const terminal = fixture.finish === "stop" ? "session.step.ended.1" : "session.step.failed.1"
+          expect(types.filter((type) => type === "session.step.streamed.1")).toHaveLength(1)
+          expect(types.filter((type) => type === terminal)).toHaveLength(1)
+          expect(types.indexOf("session.step.streamed.1")).toBeLessThan(types.indexOf(terminal))
+          expect(types.indexOf(ran ? "session.tool.success.2" : "session.tool.failed.2")).toBeLessThan(
+            types.indexOf(terminal),
+          )
+        }),
+    )
+  }
 
 // CP-ocp-053 audit I1: the refusal decision runs interruptibly, but an interrupted decision must still store the
 // content-filter failure, or the refused content would stay in the conversation and be sent again. Paired with a

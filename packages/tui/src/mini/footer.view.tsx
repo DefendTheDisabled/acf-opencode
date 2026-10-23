@@ -762,7 +762,10 @@ export function RunFooterView(props: RunFooterViewProps) {
                     <box width="100%" flexGrow={1} flexShrink={1} flexDirection="column">
                       <Switch>
                         <Match when={active().type === "snapshot"}>
-                          <RunSnapshotBody view={active() as Extract<FooterView, { type: "snapshot" }>} theme={theme()} />
+                          <RunSnapshotBody
+                            view={active() as Extract<FooterView, { type: "snapshot" }>}
+                            theme={theme()}
+                          />
                         </Match>
                         <Match when={active().type === "prompt" && route().type === "composer"}>
                           <RunPromptBody

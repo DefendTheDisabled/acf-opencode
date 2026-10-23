@@ -227,8 +227,10 @@ const decodePart = Schema.decodeUnknownOption(SessionV1.Part)
 let runtimeState: RuntimeState = { status: "idle" }
 
 export function transformSession(input: TransformInput): TransformResult {
-  const revert = input.session.revert === null ? null
-    : Option.getOrUndefined(Schema.decodeUnknownOption(PersistedRevert)(input.session.revert))
+  const revert =
+    input.session.revert === null
+      ? null
+      : Option.getOrUndefined(Schema.decodeUnknownOption(PersistedRevert)(input.session.revert))
   if (revert === undefined) throw new Error("Invalid legacy Snapshot revert; migration cannot discard its saved state")
   const warnings: Warning[] = []
   const messages = input.messages
@@ -438,8 +440,12 @@ export function transformSession(input: TransformInput): TransformResult {
         if (!open || !part.snapshot) complete = false
         open = false
       }
-      const barrier = !complete || open || assistant.time.completed === undefined ||
-        assistant.snapshotCoverage?.status === "pending" || assistant.snapshotCoverage?.status === "uncovered" ||
+      const barrier =
+        !complete ||
+        open ||
+        assistant.time.completed === undefined ||
+        assistant.snapshotCoverage?.status === "pending" ||
+        assistant.snapshotCoverage?.status === "uncovered" ||
         (assistant.error?.name === "SnapshotAuthorityError" && assistant.error.data.barrier)
       const finish = normalizeFinish(assistant.finish)
       return [
@@ -1077,18 +1083,18 @@ function migrateError(error: NonNullable<(typeof SessionV1.Assistant.Type)["erro
     error.name === "SnapshotAuthorityError"
       ? "snapshot.authority"
       : error.name === "ProviderAuthError"
-      ? "provider.auth"
-      : error.name === "ContentFilterError"
-        ? "provider.content-filter"
-        : error.name === "ContextOverflowError"
-          ? "provider.invalid-request"
-          : error.name === "StructuredOutputError" || error.name === "MessageOutputLengthError"
-            ? "provider.invalid-output"
-            : error.name === "MessageAbortedError"
-              ? "aborted"
-              : error.name === "APIError"
-                ? "provider.error"
-                : "unknown"
+        ? "provider.auth"
+        : error.name === "ContentFilterError"
+          ? "provider.content-filter"
+          : error.name === "ContextOverflowError"
+            ? "provider.invalid-request"
+            : error.name === "StructuredOutputError" || error.name === "MessageOutputLengthError"
+              ? "provider.invalid-output"
+              : error.name === "MessageAbortedError"
+                ? "aborted"
+                : error.name === "APIError"
+                  ? "provider.error"
+                  : "unknown"
   return { type, message, ...(error.name === "SnapshotAuthorityError" ? { barrier: error.data.barrier } : {}) }
 }
 

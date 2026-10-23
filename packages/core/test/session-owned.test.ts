@@ -827,143 +827,204 @@ const snapshotStep = Effect.fnUntraced(function* (
   yield* SessionInbox.promote(fixture.db, fixture.bus, id, "steer")
   const assistantMessageID = SessionMessage.ID.create()
   yield* fixture.bus.publish(SessionEvent.Step.Started, {
-    sessionID: id, assistantMessageID, started: 0, agent: Agent.ID.make("build"),
+    sessionID: id,
+    assistantMessageID,
+    started: 0,
+    agent: Agent.ID.make("build"),
     model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
     snapshot: status === "unavailable" ? undefined : Snapshot.ID.make("before"),
   })
   yield* fixture.bus.publish(SessionEvent.Step.Ended, {
-    sessionID: id, assistantMessageID, finish: "stop", cost: Money.USD.zero,
+    sessionID: id,
+    assistantMessageID,
+    finish: "stop",
+    cost: Money.USD.zero,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     snapshot: status === "unavailable" ? undefined : Snapshot.ID.make("after"),
-    files: files.map((file) => RelativePath.make(file)), snapshotCoverage: status === "unknown" ? undefined : { status },
+    files: files.map((file) => RelativePath.make(file)),
+    snapshotCoverage: status === "unknown" ? undefined : { status },
   })
   return { prompt, assistantMessageID }
 })
 
 describe("Snapshot authority", () => {
-  it.live("uses an inclusive assistant boundary, session-only scope and exact redo despite unavailable preview", () => Effect.gen(function* () {
-    const restored: Array<Array<[RelativePath, Snapshot.ID]>> = []
-    const fixture = yield* setup({ snapshot: () => mockSnapshot({
-      capture: () => Effect.succeed(Snapshot.ID.make("original")),
-      diff: () => Effect.fail(new Snapshot.Error({ operation: "diff", message: "preview unavailable" })),
-      restore: (input) => Effect.sync(() => { restored.push([...input.files]) }),
-    }) })
-    const target = yield* snapshotStep(fixture, "covered", ["a.ts"])
-    yield* snapshotStep(fixture, "uncovered", ["other.ts"], otherID)
-    const handle = fixture.sessions.forSession(sessionID)
-    const staged = yield* handle.revert.stage({ messageID: target.assistantMessageID })
-    expect(staged.restoreFiles).toEqual([RelativePath.make("a.ts")])
-    expect(staged.files).toBeUndefined()
-    expect(restored).toEqual([[[RelativePath.make("a.ts"), Snapshot.ID.make("before")]]])
-    yield* handle.revert.clear()
-    expect(restored[1]).toEqual([[RelativePath.make("a.ts"), Snapshot.ID.make("original")]])
-    expect((yield* handle.get()).revert).toBeUndefined()
-  }))
+  it.live("uses an inclusive assistant boundary, session-only scope and exact redo despite unavailable preview", () =>
+    Effect.gen(function* () {
+      const restored: Array<Array<[RelativePath, Snapshot.ID]>> = []
+      const fixture = yield* setup({
+        snapshot: () =>
+          mockSnapshot({
+            capture: () => Effect.succeed(Snapshot.ID.make("original")),
+            diff: () => Effect.fail(new Snapshot.Error({ operation: "diff", message: "preview unavailable" })),
+            restore: (input) =>
+              Effect.sync(() => {
+                restored.push([...input.files])
+              }),
+          }),
+      })
+      const target = yield* snapshotStep(fixture, "covered", ["a.ts"])
+      yield* snapshotStep(fixture, "uncovered", ["other.ts"], otherID)
+      const handle = fixture.sessions.forSession(sessionID)
+      const staged = yield* handle.revert.stage({ messageID: target.assistantMessageID })
+      expect(staged.restoreFiles).toEqual([RelativePath.make("a.ts")])
+      expect(staged.files).toBeUndefined()
+      expect(restored).toEqual([[[RelativePath.make("a.ts"), Snapshot.ID.make("before")]]])
+      yield* handle.revert.clear()
+      expect(restored[1]).toEqual([[RelativePath.make("a.ts"), Snapshot.ID.make("original")]])
+      expect((yield* handle.get()).revert).toBeUndefined()
+    }),
+  )
 
-  it.live("unknown or failed history is not healed by a healthy suffix or bypassed by files:false", () => Effect.gen(function* () {
-    const fixture = yield* setup()
-    const old = yield* snapshotStep(fixture, "unknown")
-    yield* snapshotStep(fixture, "covered")
-    const handle = fixture.sessions.forSession(sessionID)
-    const error = yield* handle.revert.stage({ messageID: old.prompt.id, files: false }).pipe(Effect.flip)
-    expect(error).toMatchObject({ _tag: "Snapshot.Error", refusal: { reason: "incomplete_coverage" } })
-    expect((yield* handle.get()).revert).toBeUndefined()
-    expect(yield* fixture.store.context(sessionID)).toHaveLength(4)
-    yield* handle.prompt({ text: "Still usable after refusal", resume: false })
-    expect(fixture.wakes).toEqual([])
-  }))
+  it.live("unknown or failed history is not healed by a healthy suffix or bypassed by files:false", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup()
+      const old = yield* snapshotStep(fixture, "unknown")
+      yield* snapshotStep(fixture, "covered")
+      const handle = fixture.sessions.forSession(sessionID)
+      const error = yield* handle.revert.stage({ messageID: old.prompt.id, files: false }).pipe(Effect.flip)
+      expect(error).toMatchObject({ _tag: "Snapshot.Error", refusal: { reason: "incomplete_coverage" } })
+      expect((yield* handle.get()).revert).toBeUndefined()
+      expect(yield* fixture.store.context(sessionID)).toHaveLength(4)
+      yield* handle.prompt({ text: "Still usable after refusal", resume: false })
+      expect(fixture.wakes).toEqual([])
+    }),
+  )
 
-  it.live("first needed baseline failure refuses before restoring or creating a marker", () => Effect.gen(function* () {
-    const restores: unknown[] = []
-    const fixture = yield* setup({ snapshot: () => mockSnapshot({
-      capture: () => Effect.fail(new Snapshot.Error({ operation: "capture", code: "prepare", message: "capture failed" })),
-      restore: (input) => Effect.sync(() => { restores.push(input) }),
-    }) })
-    const target = yield* snapshotStep(fixture, "covered", ["a.ts"])
-    const handle = fixture.sessions.forSession(sessionID)
-    expect(yield* handle.revert.stage({ messageID: target.prompt.id }).pipe(Effect.flip))
-      .toMatchObject({ refusal: { reason: "baseline_unavailable" } })
-    expect(restores).toEqual([])
-    expect((yield* handle.get()).revert).toBeUndefined()
-    yield* handle.prompt({ text: "Continue without a stuck marker", resume: false })
-  }))
+  it.live("first needed baseline failure refuses before restoring or creating a marker", () =>
+    Effect.gen(function* () {
+      const restores: unknown[] = []
+      const fixture = yield* setup({
+        snapshot: () =>
+          mockSnapshot({
+            capture: () =>
+              Effect.fail(new Snapshot.Error({ operation: "capture", code: "prepare", message: "capture failed" })),
+            restore: (input) =>
+              Effect.sync(() => {
+                restores.push(input)
+              }),
+          }),
+      })
+      const target = yield* snapshotStep(fixture, "covered", ["a.ts"])
+      const handle = fixture.sessions.forSession(sessionID)
+      expect(yield* handle.revert.stage({ messageID: target.prompt.id }).pipe(Effect.flip)).toMatchObject({
+        refusal: { reason: "baseline_unavailable" },
+      })
+      expect(restores).toEqual([])
+      expect((yield* handle.get()).revert).toBeUndefined()
+      yield* handle.prompt({ text: "Continue without a stuck marker", resume: false })
+    }),
+  )
 
-  it.live("keeps an existing unknown marker intact across commit, prompt, compact, redo and resume refusals", () => Effect.gen(function* () {
-    const fixture = yield* setup()
-    const target = yield* snapshotStep(fixture, "covered")
-    const marker = { messageID: target.prompt.id, snapshot: Snapshot.ID.make("old-original") }
-    // Synthetic pre-B2 stored marker, not an attempted first stage that manufactured broken new authority.
-    yield* fixture.db.update(SessionTable).set({ revert: marker }).where(eq(SessionTable.id, sessionID)).run()
-    const handle = fixture.sessions.forSession(sessionID)
-    const operations: readonly Effect.Effect<unknown, unknown>[] = [handle.revert.commit(), handle.prompt({ text: "Refused" }), handle.compact({}),
-      handle.revert.clear(), handle.revert.stage({ messageID: target.prompt.id }), handle.resume(),
-    ]
-    for (const operation of operations) expect(yield* operation.pipe(Effect.flip)).toHaveProperty("_tag", "Snapshot.Error")
-    // Prompt preparation may activate plugins outside the gate; the skill entry refusal must add no activation.
-    const activations = fixture.activationWaits.length
-    expect(yield* handle.skill({ skill: skillInfo.id }).pipe(Effect.flip)).toHaveProperty("_tag", "Snapshot.Error")
-    expect(fixture.activationWaits).toHaveLength(activations)
-    expect((yield* handle.get()).revert).toEqual(marker)
-    expect(yield* handle.inbox()).toEqual([])
-    expect(fixture.resumes).toEqual([])
-    expect(fixture.wakes).toEqual([])
-  }))
+  it.live("keeps an existing unknown marker intact across commit, prompt, compact, redo and resume refusals", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup()
+      const target = yield* snapshotStep(fixture, "covered")
+      const marker = { messageID: target.prompt.id, snapshot: Snapshot.ID.make("old-original") }
+      // Synthetic pre-B2 stored marker, not an attempted first stage that manufactured broken new authority.
+      yield* fixture.db.update(SessionTable).set({ revert: marker }).where(eq(SessionTable.id, sessionID)).run()
+      const handle = fixture.sessions.forSession(sessionID)
+      const operations: readonly Effect.Effect<unknown, unknown>[] = [
+        handle.revert.commit(),
+        handle.prompt({ text: "Refused" }),
+        handle.compact({}),
+        handle.revert.clear(),
+        handle.revert.stage({ messageID: target.prompt.id }),
+        handle.resume(),
+      ]
+      for (const operation of operations)
+        expect(yield* operation.pipe(Effect.flip)).toHaveProperty("_tag", "Snapshot.Error")
+      // Prompt preparation may activate plugins outside the gate; the skill entry refusal must add no activation.
+      const activations = fixture.activationWaits.length
+      expect(yield* handle.skill({ skill: skillInfo.id }).pipe(Effect.flip)).toHaveProperty("_tag", "Snapshot.Error")
+      expect(fixture.activationWaits).toHaveLength(activations)
+      expect((yield* handle.get()).revert).toEqual(marker)
+      expect(yield* handle.inbox()).toEqual([])
+      expect(fixture.resumes).toEqual([])
+      expect(fixture.wakes).toEqual([])
+    }),
+  )
 
-  it.live("labels wholly unavailable history and refuses an unavailable tail after surviving file authority", () => Effect.gen(function* () {
-    const fixture = yield* setup()
-    const target = yield* snapshotStep(fixture, "unavailable")
-    const handle = fixture.sessions.forSession(sessionID)
-    const staged = yield* handle.revert.stage({ messageID: target.prompt.id })
-    expect(staged).toMatchObject({ messagesOnly: true, restoreFiles: [], files: [] })
-    expect(staged.snapshot).toBeUndefined()
-    yield* handle.revert.commit()
-    const covered = yield* snapshotStep(fixture, "covered")
-    const unavailable = yield* snapshotStep(fixture, "unavailable")
-    expect(yield* handle.revert.stage({ messageID: unavailable.prompt.id }).pipe(Effect.flip))
-      .toMatchObject({ refusal: { reason: "incomplete_coverage" } })
-    expect((yield* handle.get()).revert).toBeUndefined()
-    expect(yield* fixture.store.message(covered.assistantMessageID)).toBeDefined()
-  }))
+  it.live("labels wholly unavailable history and refuses an unavailable tail after surviving file authority", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup()
+      const target = yield* snapshotStep(fixture, "unavailable")
+      const handle = fixture.sessions.forSession(sessionID)
+      const staged = yield* handle.revert.stage({ messageID: target.prompt.id })
+      expect(staged).toMatchObject({ messagesOnly: true, restoreFiles: [], files: [] })
+      expect(staged.snapshot).toBeUndefined()
+      yield* handle.revert.commit()
+      const covered = yield* snapshotStep(fixture, "covered")
+      const unavailable = yield* snapshotStep(fixture, "unavailable")
+      expect(yield* handle.revert.stage({ messageID: unavailable.prompt.id }).pipe(Effect.flip)).toMatchObject({
+        refusal: { reason: "incomplete_coverage" },
+      })
+      expect((yield* handle.get()).revert).toBeUndefined()
+      expect(yield* fixture.store.message(covered.assistantMessageID)).toBeDefined()
+    }),
+  )
 
-  it.live("moves by resetting the old exact selection, never by unioning old redo paths into the new selection", () => Effect.gen(function* () {
-    const restored: Array<string[]> = []
-    const fixture = yield* setup({ snapshot: () => mockSnapshot({
-      capture: () => Effect.succeed(Snapshot.ID.make("original")), diff: () => Effect.succeed([]),
-      restore: (input) => Effect.sync(() => { restored.push([...input.files].map(([file, tree]) => `${file}:${tree}`)) }),
-    }) })
-    const a = yield* snapshotStep(fixture, "covered", ["a.ts"])
-    const b = yield* snapshotStep(fixture, "covered", ["b.ts"])
-    const handle = fixture.sessions.forSession(sessionID)
-    yield* handle.revert.stage({ messageID: b.prompt.id })
-    yield* handle.revert.stage({ messageID: a.prompt.id })
-    const last = yield* handle.revert.stage({ messageID: b.prompt.id })
-    expect(last.restoreFiles).toEqual([RelativePath.make("b.ts")])
-    expect(restored).toEqual([["b.ts:before"], ["b.ts:original"], ["a.ts:before", "b.ts:before"],
-      ["a.ts:original", "b.ts:original"], ["b.ts:before"]])
-  }))
+  it.live("moves by resetting the old exact selection, never by unioning old redo paths into the new selection", () =>
+    Effect.gen(function* () {
+      const restored: Array<string[]> = []
+      const fixture = yield* setup({
+        snapshot: () =>
+          mockSnapshot({
+            capture: () => Effect.succeed(Snapshot.ID.make("original")),
+            diff: () => Effect.succeed([]),
+            restore: (input) =>
+              Effect.sync(() => {
+                restored.push([...input.files].map(([file, tree]) => `${file}:${tree}`))
+              }),
+          }),
+      })
+      const a = yield* snapshotStep(fixture, "covered", ["a.ts"])
+      const b = yield* snapshotStep(fixture, "covered", ["b.ts"])
+      const handle = fixture.sessions.forSession(sessionID)
+      yield* handle.revert.stage({ messageID: b.prompt.id })
+      yield* handle.revert.stage({ messageID: a.prompt.id })
+      const last = yield* handle.revert.stage({ messageID: b.prompt.id })
+      expect(last.restoreFiles).toEqual([RelativePath.make("b.ts")])
+      expect(restored).toEqual([
+        ["b.ts:before"],
+        ["b.ts:original"],
+        ["a.ts:before", "b.ts:before"],
+        ["a.ts:original", "b.ts:original"],
+        ["b.ts:before"],
+      ])
+    }),
+  )
 
-  for (const operation of ["prompt", "compact"] as const) it.live(`${operation} admission waits for stage's restore/publication gate`, () => Effect.gen(function* () {
-    const entered = yield* Deferred.make<void>()
-    const release = yield* Deferred.make<void>()
-    const fixture = yield* setup({ snapshot: () => mockSnapshot({
-      capture: () => Effect.succeed(Snapshot.ID.make("original")), diff: () => Effect.succeed([]),
-      restore: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
-    }) })
-    const target = yield* snapshotStep(fixture, "covered", ["a.ts"])
-    const handle = fixture.sessions.forSession(sessionID)
-    const staged = yield* handle.revert.stage({ messageID: target.prompt.id }).pipe(Effect.forkScoped)
-    yield* Deferred.await(entered)
-    const admitted = yield* (operation === "prompt" ? handle.prompt({ text: "After undo" }) : handle.compact({})).pipe(Effect.forkScoped)
-    yield* Effect.yieldNow
-    expect(fixture.wakes).toEqual([])
-    expect(yield* handle.inbox()).toEqual([])
-    yield* Deferred.succeed(release, undefined)
-    yield* Fiber.join(staged)
-    yield* Fiber.join(admitted)
-    expect((yield* handle.get()).revert).toBeUndefined()
-    expect(fixture.wakes).toHaveLength(1)
-    expect(yield* handle.inbox()).toHaveLength(1)
-  }))
+  for (const operation of ["prompt", "compact"] as const)
+    it.live(`${operation} admission waits for stage's restore/publication gate`, () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const fixture = yield* setup({
+          snapshot: () =>
+            mockSnapshot({
+              capture: () => Effect.succeed(Snapshot.ID.make("original")),
+              diff: () => Effect.succeed([]),
+              restore: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            }),
+        })
+        const target = yield* snapshotStep(fixture, "covered", ["a.ts"])
+        const handle = fixture.sessions.forSession(sessionID)
+        const staged = yield* handle.revert.stage({ messageID: target.prompt.id }).pipe(Effect.forkScoped)
+        yield* Deferred.await(entered)
+        const admitted = yield* (
+          operation === "prompt" ? handle.prompt({ text: "After undo" }) : handle.compact({})
+        ).pipe(Effect.forkScoped)
+        yield* Effect.yieldNow
+        expect(fixture.wakes).toEqual([])
+        expect(yield* handle.inbox()).toEqual([])
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.join(staged)
+        yield* Fiber.join(admitted)
+        expect((yield* handle.get()).revert).toBeUndefined()
+        expect(fixture.wakes).toHaveLength(1)
+        expect(yield* handle.inbox()).toHaveLength(1)
+      }),
+    )
 })
 
 describe("SessionInbox command contracts", () => {

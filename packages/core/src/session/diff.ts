@@ -109,11 +109,19 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
   const final = steps[steps.length - 1]
   if (!first || !final) return []
   const running = input.active && final.completed === null
-  if (steps.some((step) => !step.start || (running && step === final
-    ? step.coverage === "uncovered" || step.coverage === "unavailable"
-    : step.coverage !== "covered" || !step.end || step.files === null || step.completed === null)))
+  if (
+    steps.some(
+      (step) =>
+        !step.start ||
+        (running && step === final
+          ? step.coverage === "uncovered" || step.coverage === "unavailable"
+          : step.coverage !== "covered" || !step.end || step.files === null || step.completed === null),
+    )
+  )
     return yield* new Snapshot.Error({
-      operation: "diff", message: "Incomplete Snapshot coverage", refusal: { reason: "incomplete_coverage" },
+      operation: "diff",
+      message: "Incomplete Snapshot coverage",
+      refusal: { reason: "incomplete_coverage" },
     })
   const from = first.start
   const switches = yield* db
@@ -135,9 +143,12 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
   return yield* Effect.gen(function* () {
     const snapshot = yield* Snapshot.Service
     const to = running ? yield* snapshot.capture() : final.end
-    if (!from || !to) return yield* new Snapshot.Error({
-      operation: "diff", message: "Snapshot preview baseline unavailable", refusal: { reason: "baseline_unavailable" },
-    })
+    if (!from || !to)
+      return yield* new Snapshot.Error({
+        operation: "diff",
+        message: "Snapshot preview baseline unavailable",
+        refusal: { reason: "baseline_unavailable" },
+      })
     return yield* snapshot.diff({
       from: Snapshot.ID.make(from),
       to: Snapshot.ID.make(to),

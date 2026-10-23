@@ -114,6 +114,21 @@ export type SessionStructuredError = {
   status?: number
   response?: { body: string }
   retryAfterMs?: number
+  barrier?: boolean
+}
+
+export type SnapshotCoverage = { status: "covered" | "uncovered" | "unavailable" }
+
+export type SnapshotPresentation = {
+  scope: string
+  episode: string
+  ordinal?: number
+  fingerprint: string
+  condition: string
+  notice?: "first" | "changed" | "cadence"
+  text?: string
+  acknowledge?: boolean
+  resumed?: boolean
 }
 
 export type SessionActive = { type: "running" }
@@ -419,6 +434,8 @@ export type SessionRevert = {
   partID?: string
   snapshot?: SnapshotID
   files?: Array<FileDiffInfo>
+  restoreFiles?: Array<RelativePath>
+  messagesOnly?: boolean
 }
 
 export type SessionStatsTools =
@@ -1256,6 +1273,8 @@ export type SessionStepStarted = {
     agent: AgentID
     model: ModelRef
     snapshot?: SnapshotID
+    snapshotCoverage?: SnapshotCoverage
+    snapshotNotice?: SnapshotPresentation
     started: number
   }
 }
@@ -1287,6 +1306,8 @@ export type SessionStepEnded = {
     tokens: TokenUsageInfo
     snapshot?: SnapshotID
     files?: Array<RelativePath>
+    snapshotCoverage?: SnapshotCoverage
+    snapshotNotice?: SnapshotPresentation
   }
 }
 
@@ -1308,6 +1329,8 @@ export type SessionStepFailed = {
     tokens?: TokenUsageInfo
     snapshot?: SnapshotID
     files?: Array<RelativePath>
+    snapshotCoverage?: SnapshotCoverage
+    snapshotNotice?: SnapshotPresentation
   }
 }
 
@@ -2476,6 +2499,8 @@ export type SessionMessageAssistant = {
   model: ModelRef
   content: Array<SessionMessageAssistantText | SessionMessageAssistantReasoning | SessionMessageAssistantTool>
   snapshot?: { start?: SnapshotID; end?: SnapshotID; files?: Array<RelativePath> }
+  snapshotCoverage?: SnapshotCoverage
+  snapshotNotice?: SnapshotPresentation
   finish?: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
   rawFinish?: string
   native?: SessionMessageNative
@@ -2807,6 +2832,24 @@ export type MessageNotFoundError = {
 export const isMessageNotFoundError = (value: unknown): value is MessageNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "MessageNotFoundError"
 
+export type SnapshotRefusalError = {
+  readonly _tag: "SnapshotRefusalError"
+  readonly reason:
+    | "invalid_restore_target"
+    | "nested_repository_boundary"
+    | "gitlink_pointer"
+    | "incomplete_coverage"
+    | "baseline_unavailable"
+    | "saved_authority_unavailable"
+    | "unresolved_marker"
+    | "staged_resume"
+  readonly path?: string | undefined
+  readonly sessionID: string
+  readonly message: string
+}
+export const isSnapshotRefusalError = (value: unknown): value is SnapshotRefusalError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SnapshotRefusalError"
+
 export type CommandNotFoundError = {
   readonly _tag: "CommandNotFoundError"
   readonly command: string
@@ -2838,16 +2881,6 @@ export type SessionBusyError = {
 }
 export const isSessionBusyError = (value: unknown): value is SessionBusyError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionBusyError"
-
-export type SnapshotRefusalError = {
-  readonly _tag: "SnapshotRefusalError"
-  readonly reason: "invalid_restore_target" | "nested_repository_boundary" | "gitlink_pointer"
-  readonly path?: string | undefined
-  readonly sessionID: string
-  readonly message: string
-}
-export const isSnapshotRefusalError = (value: unknown): value is SnapshotRefusalError =>
-  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SnapshotRefusalError"
 
 export type InstructionEntryValueTooLargeError = {
   readonly _tag: "InstructionEntryValueTooLargeError"
@@ -3355,6 +3388,8 @@ export type SessionImportInput = {
           readonly deletions: number
           readonly status: "added" | "deleted" | "modified"
         }>
+        readonly restoreFiles?: ReadonlyArray<string>
+        readonly messagesOnly?: boolean
       }
       readonly location: { readonly directory: string }
     }
@@ -3408,6 +3443,8 @@ export type SessionImportInput = {
           readonly deletions: number
           readonly status: "added" | "deleted" | "modified"
         }>
+        readonly restoreFiles?: ReadonlyArray<string>
+        readonly messagesOnly?: boolean
       }
       readonly location: { readonly directory: string }
     }
@@ -3461,6 +3498,8 @@ export type SessionImportInput = {
           readonly deletions: number
           readonly status: "added" | "deleted" | "modified"
         }>
+        readonly restoreFiles?: ReadonlyArray<string>
+        readonly messagesOnly?: boolean
       }
       readonly location: { readonly directory: string }
     }

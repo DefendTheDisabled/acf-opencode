@@ -599,40 +599,52 @@ test("step start waits for the pending start snapshot", async () => {
   ])
 })
 
-it.effect("a concurrent start awaits the first Started publication, not its in-memory mark", () => Effect.gen(function* () {
-  const entered = yield* Deferred.make<void>()
-  const release = yield* Deferred.make<void>()
-  const committed: string[] = []
-  const bus: Pick<Bus.Interface, "publish"> = {
-    publish: (definition, data) => Effect.gen(function* () {
-      yield* Deferred.succeed(entered, undefined)
-      yield* Deferred.await(release)
-      committed.push(definition.type)
-      return { id: Event.ID.create(), type: definition.type, data } as Event.Payload<typeof definition>
-    }),
-  }
-  const publisher = createLLMEventPublisher(bus, {
-    sessionID, assistantMessageID: SessionMessage.ID.create(), agent: Agent.ID.make("build"),
-    model: { id: Model.ID.make("model"), providerID: Provider.ID.opencode }, providerMetadataKey: "test", started: 0,
-    snapshotScope: crypto.randomUUID(), pendingSnapshot: Effect.succeed({ error: new Snapshot.Error({
-      operation: "capture", code: "prepare", message: "failed capture",
-    }) }),
-  })
-  const first = yield* publisher.startAssistant().pipe(Effect.forkScoped)
-  yield* Deferred.await(entered)
-  const local: string[] = []
-  const second = yield* publisher.startAssistant().pipe(
-    Effect.andThen(Effect.sync(() => local.push("admitted"))), Effect.forkScoped,
-  )
-  yield* Effect.yieldNow
-  expect(local).toEqual([])
-  expect(committed).toEqual([])
-  yield* Deferred.succeed(release, undefined)
-  yield* Fiber.join(first)
-  yield* Fiber.join(second)
-  expect(committed).toEqual([SessionEvent.Step.Started.type])
-  expect(local).toEqual(["admitted"])
-}))
+it.effect("a concurrent start awaits the first Started publication, not its in-memory mark", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const committed: string[] = []
+    const bus: Pick<Bus.Interface, "publish"> = {
+      publish: (definition, data) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(entered, undefined)
+          yield* Deferred.await(release)
+          committed.push(definition.type)
+          return { id: Event.ID.create(), type: definition.type, data } as Event.Payload<typeof definition>
+        }),
+    }
+    const publisher = createLLMEventPublisher(bus, {
+      sessionID,
+      assistantMessageID: SessionMessage.ID.create(),
+      agent: Agent.ID.make("build"),
+      model: { id: Model.ID.make("model"), providerID: Provider.ID.opencode },
+      providerMetadataKey: "test",
+      started: 0,
+      snapshotScope: crypto.randomUUID(),
+      pendingSnapshot: Effect.succeed({
+        error: new Snapshot.Error({
+          operation: "capture",
+          code: "prepare",
+          message: "failed capture",
+        }),
+      }),
+    })
+    const first = yield* publisher.startAssistant().pipe(Effect.forkScoped)
+    yield* Deferred.await(entered)
+    const local: string[] = []
+    const second = yield* publisher
+      .startAssistant()
+      .pipe(Effect.andThen(Effect.sync(() => local.push("admitted"))), Effect.forkScoped)
+    yield* Effect.yieldNow
+    expect(local).toEqual([])
+    expect(committed).toEqual([])
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(first)
+    yield* Fiber.join(second)
+    expect(committed).toEqual([SessionEvent.Step.Started.type])
+    expect(local).toEqual(["admitted"])
+  }),
+)
 
 test("step finish records settlement without publishing step ended", async () => {
   const { published, publisher } = capture()

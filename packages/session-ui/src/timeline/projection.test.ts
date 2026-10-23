@@ -55,16 +55,26 @@ const keys = (rows: TimelineRow.TimelineRow[]) => rows.map(TimelineRow.key)
 
 test("snapshot notices retain empty steps and split content chronologically, without grouping them away", () => {
   const message: SessionMessageAssistant = {
-    id: "snapshot", type: "assistant", agent: "build", model: { id: "model", providerID: "provider" },
-    content: [], time: { created: 1 }, snapshotCoverage: { status: "uncovered" },
+    id: "snapshot",
+    type: "assistant",
+    agent: "build",
+    model: { id: "model", providerID: "provider" },
+    content: [],
+    time: { created: 1 },
+    snapshotCoverage: { status: "uncovered" },
   }
-  const project = (detail?: TimelineDetail) => Timeline.constructSessionMessageRows(
-    [message], false, { type: "idle" }, undefined, false, false, undefined, detail,
-  ).rows
+  const project = (detail?: TimelineDetail) =>
+    Timeline.constructSessionMessageRows([message], false, { type: "idle" }, undefined, false, false, undefined, detail)
+      .rows
   expect(project()).toEqual([])
   message.snapshotNotice = {
-    scope: "scope", episode: "episode", fingerprint: "capture:prepare", condition: "capture (prepare)",
-    notice: "first", text: "Snapshot capture failed — capture (prepare).", acknowledge: true,
+    scope: "scope",
+    episode: "episode",
+    fingerprint: "capture:prepare",
+    condition: "capture (prepare)",
+    notice: "first",
+    text: "Snapshot capture failed — capture (prepare).",
+    acknowledge: true,
   }
   expect(keys(project())).toEqual(["notice:snapshot"])
   for (const preset of timelinePresets.filter((preset) => ["detailed", "text-only"].includes(preset.id)))

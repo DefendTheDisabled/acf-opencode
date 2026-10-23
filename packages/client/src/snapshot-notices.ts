@@ -25,8 +25,9 @@ export function due(message: Message) {
 
 export function lines(message: Message, recovery: string = recovered) {
   const notice = message.snapshotNotice
-  return [notice?.notice ? notice.text : undefined, notice?.resumed ? recovery : undefined]
-    .filter((text): text is string => !!text)
+  return [notice?.notice ? notice.text : undefined, notice?.resumed ? recovery : undefined].filter(
+    (text): text is string => !!text,
+  )
 }
 
 /** One session's chronological presentation, not authority. Ordinary acknowledge:false is not suppression. */

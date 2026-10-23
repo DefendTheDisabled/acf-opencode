@@ -20,13 +20,14 @@ type MiniHost = MiniFrontendInput["host"]
 function preferences(statePath: string): MiniHost["preferences"] {
   const repository = createModelPreferenceRepository(path.join(statePath, "model.json"))
   const file = path.join(statePath, "mini-snapshot-acknowledgements.json")
-  const load = (): Promise<Record<string, boolean>> => readJson<unknown>(file)
-    .then(Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Boolean)))
-    .catch(() => ({}))
+  const load = (): Promise<Record<string, boolean>> =>
+    readJson<unknown>(file)
+      .then(Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Boolean)))
+      .catch(() => ({}))
   return {
     snapshots: {
       load,
-      confirm: async (key) => writeJsonAtomic(file, { ...await load(), [key]: true }),
+      confirm: async (key) => writeJsonAtomic(file, { ...(await load()), [key]: true }),
     },
     async resolveVariant(model) {
       if (!model) return

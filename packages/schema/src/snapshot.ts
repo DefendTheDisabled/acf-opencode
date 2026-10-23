@@ -36,8 +36,20 @@ export const Coverage = Schema.Struct({
 export interface Coverage extends Schema.Schema.Type<typeof Coverage> {}
 
 export const CauseCode = Schema.Literals([
-  "prepare", "scope", "capture", "clone", "fetch", "checkout", "reset", "create", "refresh",
-  "write_tree", "list_files", "diff", "restore", "pack",
+  "prepare",
+  "scope",
+  "capture",
+  "clone",
+  "fetch",
+  "checkout",
+  "reset",
+  "create",
+  "refresh",
+  "write_tree",
+  "list_files",
+  "diff",
+  "restore",
+  "pack",
 ]).annotate({ identifier: "Snapshot.CauseCode" })
 
 /** Presentation survives attempt replacement; it is not file-restore authority. */

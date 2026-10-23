@@ -645,17 +645,19 @@ export function Session(props: {
   const dialog = useDialog()
   const storage = useStorage()
   const [snapshotAcknowledged, acknowledgeSnapshot] = storage.store<Record<string, boolean>>(
-    "snapshot-acknowledgements", { initial: {} },
+    "snapshot-acknowledgements",
+    { initial: {} },
   )
   const confirmedSnapshots = new Set<string>()
   const snapshotDialog = { key: "" }
   onCleanup(() => {
     if (dialog.key === snapshotDialog) dialog.clear()
   })
-  const snapshotPending = () => SnapshotNotices.pending(
-    messages().flatMap((message) => message.type === "assistant" ? [message] : []),
-    (key) => snapshotAcknowledged[key] === true || confirmedSnapshots.has(key),
-  )
+  const snapshotPending = () =>
+    SnapshotNotices.pending(
+      messages().flatMap((message) => (message.type === "assistant" ? [message] : [])),
+      (key) => snapshotAcknowledged[key] === true || confirmedSnapshots.has(key),
+    )
   createEffect(() => {
     const pending = snapshotPending()
     const blocked = permissions().length > 0 || forms().length > 0
@@ -665,16 +667,24 @@ export function Session(props: {
     }
     if (!pending || blocked || dialog.stack.length > 0) return
     snapshotDialog.key = pending.key
-    untrack(() => dialog.replace(() => (
-      <DialogAlert
-        title="Snapshot"
-        message={SnapshotNotices.acknowledge(snapshotPending()?.recovered ?? pending.recovered)}
-        onConfirm={() => {
-          confirmedSnapshots.add(pending.key)
-          void acknowledgeSnapshot((draft) => { draft[pending.key] = true }).catch(() => undefined)
-        }}
-      />
-    ), undefined, { key: snapshotDialog }))
+    untrack(() =>
+      dialog.replace(
+        () => (
+          <DialogAlert
+            title="Snapshot"
+            message={SnapshotNotices.acknowledge(snapshotPending()?.recovered ?? pending.recovered)}
+            onConfirm={() => {
+              confirmedSnapshots.add(pending.key)
+              void acknowledgeSnapshot((draft) => {
+                draft[pending.key] = true
+              }).catch(() => undefined)
+            }}
+          />
+        ),
+        undefined,
+        { key: snapshotDialog },
+      ),
+    )
   })
   const [goUpsell, updateGoUpsell] = storage.store<{ lastSeenAt?: number; dontShow?: boolean }>("go-upsell", {
     initial: {},
@@ -1316,7 +1326,9 @@ export function Session(props: {
       },
       run: () => {
         const lastAssistantMessage = messagesBeforeRevert().findLast(
-          (msg) => msg.type === "assistant" || (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
+          (msg) =>
+            msg.type === "assistant" ||
+            (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
         )
         if (!lastAssistantMessage) {
           toast.show({ message: "No assistant messages found", variant: "error" })
@@ -1640,9 +1652,7 @@ export function Session(props: {
                   onMouseOut={() => setLatestHovered(false)}
                   onMouseUp={toBottom}
                 >
-                  <text
-                    fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}
-                  >
+                  <text fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}>
                     Jump to latest ↓
                   </text>
                 </box>
@@ -1688,12 +1698,7 @@ export function Session(props: {
                     }}
                   </Show>
                 </Match>
-                <Match
-                  when={
-                    session() &&
-                    currentLocation.error?.location.directory === session()!.location.directory
-                  }
-                >
+                <Match when={session() && currentLocation.error?.location.directory === session()!.location.directory}>
                   <SessionLocationMissing
                     directory={session()!.location.directory}
                     projectID={session()!.projectID}
@@ -2093,7 +2098,11 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
   return (
     <>
       <For each={SnapshotNotices.lines(props.message)}>
-        {(text) => <box paddingLeft={3}><text fg={theme.text.feedback.warning.base}>{text}</text></box>}
+        {(text) => (
+          <box paddingLeft={3}>
+            <text fg={theme.text.feedback.warning.base}>{text}</text>
+          </box>
+        )}
       </For>
       <Show when={props.message.error && !interrupted() && !props.message.retry}>
         <Show
@@ -2370,9 +2379,16 @@ function RevertMessage(props: {
         <text fg={theme.text.muted}>
           {props.count} message{props.count === 1 ? "" : "s"} reverted
         </text>
-        <Show when={props.messagesOnly}><text fg={theme.text.muted}>{SnapshotNotices.messagesOnly}</text></Show>
+        <Show when={props.messagesOnly}>
+          <text fg={theme.text.muted}>{SnapshotNotices.messagesOnly}</text>
+        </Show>
         <Show when={props.files === undefined}>
-          <text fg={theme.text.muted}>{SnapshotNotices.previewUnavailable}{props.restoreFiles === undefined ? "" : ` ${props.restoreFiles.length} selected file${props.restoreFiles.length === 1 ? "" : "s"}.`}</text>
+          <text fg={theme.text.muted}>
+            {SnapshotNotices.previewUnavailable}
+            {props.restoreFiles === undefined
+              ? ""
+              : ` ${props.restoreFiles.length} selected file${props.restoreFiles.length === 1 ? "" : "s"}.`}
+          </text>
         </Show>
         <Show when={(props.files?.length ?? 0) > 0}>
           <box paddingTop={1} paddingBottom={1} flexDirection="column">
@@ -3018,9 +3034,7 @@ function BlockTool(props: BlockToolProps) {
               <Show
                 when={props.spinner}
                 fallback={
-                  <text
-                    fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}
-                  >
+                  <text fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}>
                     {title()}
                   </text>
                 }
@@ -3208,11 +3222,7 @@ function ShellDisplay(props: {
           <Show
             when={isRunning()}
             fallback={
-              <text
-                fg={theme.text.base}
-                wrapMode={expanded() ? "word" : "char"}
-                maxHeight={expanded() ? undefined : 2}
-              >
+              <text fg={theme.text.base} wrapMode={expanded() ? "word" : "char"} maxHeight={expanded() ? undefined : 2}>
                 {limitedInput()}
               </text>
             }
@@ -3313,7 +3323,9 @@ function Read(props: ToolProps) {
         Read {pathFormatter.format(stringValue(props.input.path))}
         <Show when={props.input.offset !== undefined || props.input.limit !== undefined}>
           :{finiteNumber(props.input.offset) || 1}-
-          {props.input.limit ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1 : ""}
+          {props.input.limit
+            ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1
+            : ""}
         </Show>
       </InlineTool>
       <For each={loaded()}>

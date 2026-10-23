@@ -272,7 +272,10 @@ const layer = Layer.effect(
           isLocationClosed: lifecycle.isClosed,
           sessionID,
           assistantMessageID,
-          previous: loaded.messages.find((message): message is SessionMessage.Assistant => message.type === "assistant" && message.id === assistantMessageID),
+          previous: loaded.messages.find(
+            (message): message is SessionMessage.Assistant =>
+              message.type === "assistant" && message.id === assistantMessageID,
+          ),
           agent: loaded.agent.id,
           model: loaded.model,
           prepared,

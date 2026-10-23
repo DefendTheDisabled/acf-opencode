@@ -228,9 +228,18 @@ const layer = Layer.effect(
         .pipe(Effect.mapError((cause) => failure("restore", cause)))
     })
 
-    return Service.of({ transform: state.transform, reload: state.reload, capture, isEnabled: enabled,
-      scopeKey: Hash.fast(path.join(global.data, "snapshot", location.project.id, Hash.fast(location.project.directory))),
-      files, diff, restore })
+    return Service.of({
+      transform: state.transform,
+      reload: state.reload,
+      capture,
+      isEnabled: enabled,
+      scopeKey: Hash.fast(
+        path.join(global.data, "snapshot", location.project.id, Hash.fast(location.project.directory)),
+      ),
+      files,
+      diff,
+      restore,
+    })
   }).pipe(Effect.withSpan("Snapshot.boot")),
 )
 
@@ -268,7 +277,7 @@ function failure(operation: Error["operation"], cause: unknown) {
     code:
       operation === "capture"
         ? cause instanceof Error
-          ? cause.code ?? "capture"
+          ? (cause.code ?? "capture")
           : cause instanceof Git.OperationError
             ? cause.operation
             : "prepare"

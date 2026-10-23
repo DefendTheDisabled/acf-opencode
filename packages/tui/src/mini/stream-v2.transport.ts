@@ -482,7 +482,7 @@ async function resolveSelectedModel(
 }
 
 export async function createSessionTransport(input: StreamInput): Promise<SessionTransport> {
-  const acknowledged: Record<string, boolean> = await input.snapshots?.load().catch(() => ({})) ?? {}
+  const acknowledged: Record<string, boolean> = (await input.snapshots?.load().catch(() => ({}))) ?? {}
   const snapshots = new Map<string, SnapshotNotices.Message>()
   const snapshotRendered = new Set<string>()
   const controller = new AbortController()
@@ -655,7 +655,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       permission: state.permissions[0] ?? descendant.permissions[0],
       form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
       snapshot: notice && {
-        type: "snapshot", ...notice,
+        type: "snapshot",
+        ...notice,
         confirm: () => {
           acknowledged[notice.key] = true
           void input.snapshots?.confirm(notice.key).catch(() => undefined)
@@ -664,10 +665,20 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       },
     })
     if (next.type === "prompt" && state.view.type === "prompt") return
-    if (next.type === "snapshot" && state.view.type === "snapshot" &&
-      next.key === state.view.key && next.recovered === state.view.recovered) return
-    if ("request" in next && "request" in state.view &&
-      state.view.type === next.type && next.request.id === state.view.request.id) return
+    if (
+      next.type === "snapshot" &&
+      state.view.type === "snapshot" &&
+      next.key === state.view.key &&
+      next.recovered === state.view.recovered
+    )
+      return
+    if (
+      "request" in next &&
+      "request" in state.view &&
+      state.view.type === next.type &&
+      next.request.id === state.view.request.id
+    )
+      return
     state.view = next
     writeSessionOutput(
       { footer: input.footer, trace: input.trace },
@@ -929,10 +940,17 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       const key = JSON.stringify([id, notice.snapshotNotice?.scope, notice.snapshotNotice?.episode, text])
       if (snapshotRendered.has(key)) continue
       snapshotRendered.add(key)
-      if (render) write([{
-        kind: "system", source: "system", messageID: id,
-        partID: `snapshot:${notice.snapshotNotice?.episode}:${text}`, phase: "start", text,
-      }])
+      if (render)
+        write([
+          {
+            kind: "system",
+            source: "system",
+            messageID: id,
+            partID: `snapshot:${notice.snapshotNotice?.episode}:${text}`,
+            phase: "start",
+            text,
+          },
+        ])
     }
   }
 

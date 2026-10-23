@@ -59,13 +59,20 @@ export function failedRestore(operation: "stage" | "clear" | "commit" | "resume"
         ? refusal.path
         : undefined
     const action = operation === "stage" ? "Undo" : "Redo"
-    const message = operation === "diff" ? "File preview unavailable."
-      : refusal.reason === "incomplete_coverage" ? "Undo refused: Snapshot coverage is incomplete or cannot be verified in the selected range. No files or messages were changed."
-      : refusal.reason === "baseline_unavailable" ? "Undo refused: the Snapshot baseline could not be captured. No files or messages were changed."
-      : refusal.reason === "saved_authority_unavailable" ? `${action} refused: the saved Snapshot baseline or exact file list is unavailable. No files or messages were changed. Start a new session from current files to continue; this session and its saved state remain.`
-      : refusal.reason === "unresolved_marker" ? "Cannot continue from this undo point: Snapshot coverage is incomplete or cannot be verified in the reverted history. No messages were removed. Redo if its saved authority is available, or start a new session from current files; this session remains."
-      : refusal.reason === "staged_resume" ? "Resolve the staged undo with a new prompt or redo before resuming agent work. No files or messages were changed."
-      : `${action} refused: ${refusalText[refusal.reason]?.(path ?? "a selected path")} No files were changed.`
+    const message =
+      operation === "diff"
+        ? "File preview unavailable."
+        : refusal.reason === "incomplete_coverage"
+          ? "Undo refused: Snapshot coverage is incomplete or cannot be verified in the selected range. No files or messages were changed."
+          : refusal.reason === "baseline_unavailable"
+            ? "Undo refused: the Snapshot baseline could not be captured. No files or messages were changed."
+            : refusal.reason === "saved_authority_unavailable"
+              ? `${action} refused: the saved Snapshot baseline or exact file list is unavailable. No files or messages were changed. Start a new session from current files to continue; this session and its saved state remain.`
+              : refusal.reason === "unresolved_marker"
+                ? "Cannot continue from this undo point: Snapshot coverage is incomplete or cannot be verified in the reverted history. No messages were removed. Redo if its saved authority is available, or start a new session from current files; this session remains."
+                : refusal.reason === "staged_resume"
+                  ? "Resolve the staged undo with a new prompt or redo before resuming agent work. No files or messages were changed."
+                  : `${action} refused: ${refusalText[refusal.reason]?.(path ?? "a selected path")} No files were changed.`
     return Effect.logInfo(`refused ${operation} session revert`, { reason: refusal.reason, path }).pipe(
       Effect.annotateLogs({ sessionID }),
       Effect.andThen(

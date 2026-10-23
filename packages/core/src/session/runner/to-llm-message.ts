@@ -293,7 +293,9 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
       // Refused content is never replayed (CP-ocp-053 §3.7); the row stays stored as diagnostic data.
       return [
         ...(SessionRecentText.refused(message) ? [] : assistant(message, model, providerMetadataKey)),
-        ...(message.snapshotNotice?.resumed ? [Message.make({ role: "user", content: SessionSnapshot.RECOVERED })] : []),
+        ...(message.snapshotNotice?.resumed
+          ? [Message.make({ role: "user", content: SessionSnapshot.RECOVERED })]
+          : []),
       ]
     case "compaction": {
       if (message.status !== "completed") return []

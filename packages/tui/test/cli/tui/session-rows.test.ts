@@ -685,8 +685,13 @@ test("retains an empty live snapshot-notice assistant without narrating uncovere
   message.snapshotCoverage = { status: "uncovered" }
   expect(reduceSessionRows([message])).toEqual([])
   message.snapshotNotice = {
-    scope: "scope", episode: "episode", fingerprint: "capture:prepare", condition: "capture (prepare)",
-    notice: "first", text: "Snapshot capture failed — capture (prepare).", acknowledge: true,
+    scope: "scope",
+    episode: "episode",
+    fingerprint: "capture:prepare",
+    condition: "capture (prepare)",
+    notice: "first",
+    text: "Snapshot capture failed — capture (prepare).",
+    acknowledge: true,
   }
   expect(reduceSessionRows([message])).toEqual([{ type: "assistant-footer", messageID: "notice" }])
   message.snapshotNotice = { ...message.snapshotNotice, notice: undefined, text: undefined, resumed: true }

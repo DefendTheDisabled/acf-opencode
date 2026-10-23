@@ -24,7 +24,6 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 
 const decodeAssistantContent = Schema.decodeUnknownSync(Schema.Array(SessionMessage.AssistantContent))
 
-
 const projectTerminalSnapshot = (draft: DraftAssistant, event: SessionEvent.Step.Ended | SessionEvent.Step.Failed) => {
   draft.snapshot = {
     start: draft.snapshot?.start,
@@ -262,9 +261,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
               metadata: event.metadata,
               time: { created: DateTime.makeUnsafe(event.data.started) },
               content: [],
-               snapshot: event.data.snapshot ? { start: event.data.snapshot } : undefined,
-               snapshotCoverage: event.data.snapshotCoverage,
-               snapshotNotice: event.data.snapshotNotice,
+              snapshot: event.data.snapshot ? { start: event.data.snapshot } : undefined,
+              snapshotCoverage: event.data.snapshotCoverage,
+              snapshotNotice: event.data.snapshotNotice,
             }),
           )
         }),

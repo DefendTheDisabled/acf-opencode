@@ -56,28 +56,43 @@ import { diffImageFixture } from "../fixture/diff-image"
 
 const tuiConfig = createTuiResolvedConfig()
 
-test.each([40, 100])("local snapshot footer confirms without submitting or creating a backend form at width %s", async (width) => {
-  const confirmed: string[] = []
-  const submitted: RunPrompt[] = []
-  const app = await renderFooter({
-    width, height: 12,
-    view: { type: "snapshot", key: "scope/episode", recovered: true, confirm: () => { confirmed.push("confirmed") } },
-    onSubmit: (prompt) => { submitted.push(prompt); return true },
-  })
-  try {
-    await app.renderOnce()
-    expect(app.captureCharFrame().replace(/\s+/g, " ")).toContain("Snapshot capture failed and is working again.")
-    expect(app.captureCharFrame()).toContain("enter confirm")
-    expect(confirmed).toEqual([])
-    app.mockInput.pressEnter()
-    await app.renderOnce()
-    expect(confirmed).toEqual(["confirmed"])
-    expect(submitted).toEqual([])
-  } finally {
-    app.cleanup()
-    await app.renderer.closed
-  }
-})
+test.each([40, 100])(
+  "local snapshot footer confirms without submitting or creating a backend form at width %s",
+  async (width) => {
+    const confirmed: string[] = []
+    const submitted: RunPrompt[] = []
+    const app = await renderFooter({
+      width,
+      height: 12,
+      view: {
+        type: "snapshot",
+        key: "scope/episode",
+        recovered: true,
+        confirm: () => {
+          confirmed.push("confirmed")
+          app.setView({ type: "prompt" })
+        },
+      },
+      onSubmit: (prompt) => {
+        submitted.push(prompt)
+        return true
+      },
+    })
+    try {
+      await app.renderOnce()
+      expect(app.captureCharFrame().replace(/\s+/g, " ")).toContain("Snapshot capture failed and is working again.")
+      expect(app.captureCharFrame()).toContain("enter confirm")
+      expect(confirmed).toEqual([])
+      app.mockInput.pressEnter()
+      await app.renderOnce()
+      expect(confirmed).toEqual(["confirmed"])
+      expect(submitted).toEqual([])
+    } finally {
+      app.cleanup()
+      await app.renderer.closed
+    }
+  },
+)
 const themeRenderer = await createTestRenderer({})
 afterAll(async () => {
   themeRenderer.renderer.destroy()

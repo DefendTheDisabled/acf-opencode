@@ -404,7 +404,8 @@ export function createSessionTimelineRowRenderer(input: {
   }
 
   const notice = (message: SessionMessageInfo) => {
-    if (message.type === "assistant") return { label: SnapshotNotices.lines(message, i18n.t("ui.snapshot.recovered")).join("\n") }
+    if (message.type === "assistant")
+      return { label: SnapshotNotices.lines(message, i18n.t("ui.snapshot.recovered")).join("\n") }
     if (message.type === "agent-switched")
       return {
         label: i18n.t("ui.sessionTimeline.notice.agentChanged"),
@@ -606,7 +607,7 @@ export function createSessionTimelineRowRenderer(input: {
                         <Dynamic
                           component={href() ? "a" : "div"}
                           data-slot="session-timeline-notice"
-                           class={`block w-full ${message()?.type === "assistant" ? "whitespace-pre-wrap" : "truncate"} ${props.grouped ? "py-1" : "pt-3 pb-1"} text-13-regular leading-text-compact text-text-weak ${inset()}`}
+                          class={`block w-full ${message()?.type === "assistant" ? "whitespace-pre-wrap" : "truncate"} ${props.grouped ? "py-1" : "pt-3 pb-1"} text-13-regular leading-text-compact text-text-weak ${inset()}`}
                           classList={{ "cursor-pointer": clickable() }}
                           href={href()}
                           role={clickable() && !href() ? "link" : undefined}

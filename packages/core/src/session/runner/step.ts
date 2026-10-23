@@ -104,7 +104,7 @@ export const make = Effect.gen(function* () {
     })
     // DD-1 keeps dispatch overlap, but a silent provider must not postpone a known capture failure notice.
     const failureNotice = yield* Fiber.join(pendingStartSnapshot).pipe(
-      Effect.flatMap((outcome) => outcome.error ? publisher.startAssistant().pipe(Effect.asVoid) : Effect.void),
+      Effect.flatMap((outcome) => (outcome.error ? publisher.startAssistant().pipe(Effect.asVoid) : Effect.void)),
       Effect.forkScoped,
     )
     const toolRuns: Array<{
@@ -346,8 +346,12 @@ export const make = Effect.gen(function* () {
                   )
               : { files: undefined }
           const coverage: Snapshot.Coverage = {
-            status: start.unavailable && end.unavailable ? "unavailable"
-              : start.snapshot && end.snapshot && compared.files !== undefined ? "covered" : "uncovered",
+            status:
+              start.unavailable && end.unavailable
+                ? "unavailable"
+                : start.snapshot && end.snapshot && compared.files !== undefined
+                  ? "covered"
+                  : "uncovered",
           }
           const usage = record.finish
             ? { cost: SessionUsage.calculateCost(input.model.cost, record.finish.tokens), tokens: record.finish.tokens }
@@ -358,21 +362,24 @@ export const make = Effect.gen(function* () {
             { ...end, error: compared.error ?? end.error },
             coverage,
             publisher.snapshotNotice(),
-            (fields) => record.failure
-              ? publisher.publishStepFailure({ ...usage, snapshot: end.snapshot, files: compared.files, ...fields })
-              : record.finish && usage
-                ? bus.publish(SessionEvent.Step.Ended, {
-                    sessionID: input.sessionID,
-                    assistantMessageID,
-                    finish: record.finish.finish,
-                    rawFinish: record.finish.rawFinish,
-                    native: record.finish.native,
-                    ...usage,
-                    snapshot: end.snapshot,
-                    files: compared.files,
-                    ...fields,
-                  }).pipe(Effect.asVoid)
-                : Effect.void,
+            (fields) =>
+              record.failure
+                ? publisher.publishStepFailure({ ...usage, snapshot: end.snapshot, files: compared.files, ...fields })
+                : record.finish && usage
+                  ? bus
+                      .publish(SessionEvent.Step.Ended, {
+                        sessionID: input.sessionID,
+                        assistantMessageID,
+                        finish: record.finish.finish,
+                        rawFinish: record.finish.rawFinish,
+                        native: record.finish.native,
+                        ...usage,
+                        snapshot: end.snapshot,
+                        files: compared.files,
+                        ...fields,
+                      })
+                      .pipe(Effect.asVoid)
+                  : Effect.void,
           )
         }
 

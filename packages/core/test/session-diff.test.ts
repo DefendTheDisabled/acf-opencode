@@ -190,7 +190,6 @@ describe("Session.diff", () => {
           const session = yield* sessions.get(created.id)
           const live = yield* SessionDiff.turn(database.db, locations, { session, active: true, context: 0 })
           expect(live.map(summarize)).toEqual([["manual.txt", "deleted", 0, 1]])
-
         }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
       }),
     // Real Location/plugin startup and Git snapshots can exceed five seconds under CI load.

@@ -535,7 +535,14 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           }),
         }),
         success: Schema.Struct({ data: Schema.Array(FileDiff.Info) }),
-        error: [InvalidRequestError, MessageNotFoundError, SessionNotFoundError, UnknownError, LocationNotFoundError, SnapshotRefusalError],
+        error: [
+          InvalidRequestError,
+          MessageNotFoundError,
+          SessionNotFoundError,
+          UnknownError,
+          LocationNotFoundError,
+          SnapshotRefusalError,
+        ],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "session.diff",

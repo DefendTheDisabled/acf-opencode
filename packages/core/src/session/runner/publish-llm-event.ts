@@ -143,22 +143,27 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     // not just its mark, so no local call can outrun durable uncovered admission.
     return yield* Effect.gen(function* () {
       const published = yield* SessionSnapshot.publish(
-        input.snapshotScope ?? "", capture,
+        input.snapshotScope ?? "",
+        capture,
         capture.error ? { status: "uncovered" } : capture.unavailable ? { status: "unavailable" } : undefined,
         snapshotNotice,
-        (fields) => bus.publish(SessionEvent.Step.Started, {
-          sessionID: input.sessionID,
-          agent: input.agent,
-          model: input.model,
-          assistantMessageID,
-          snapshot: capture.snapshot,
-          ...fields,
-          started: input.started,
-        }),
+        (fields) =>
+          bus.publish(SessionEvent.Step.Started, {
+            sessionID: input.sessionID,
+            agent: input.agent,
+            model: input.model,
+            assistantMessageID,
+            snapshot: capture.snapshot,
+            ...fields,
+            started: input.started,
+          }),
       )
       snapshotNotice = published.notice
       return assistantMessageID
-    }).pipe(Effect.onExit((exit) => Deferred.done(started, exit)), Effect.uninterruptible)
+    }).pipe(
+      Effect.onExit((exit) => Deferred.done(started, exit)),
+      Effect.uninterruptible,
+    )
   })
   const currentAssistantMessageID = () =>
     stepStarted ? Effect.succeed(assistantMessageID) : Effect.die(new Error("Tool event before assistant step start"))

@@ -446,20 +446,30 @@ function MessageTimelineView(
   return (
     <VirtualizedTimeline
       workspaceSession={workspaceSession}
-      bottomSpacer={<>
-        <Show when={!activityRow()}>{activity()}</Show>
-        <Show when={revert()?.messagesOnly || revert()?.files === undefined ? revert() : undefined}>
-          {(value) => <div class={`whitespace-pre-wrap text-13-regular leading-text-compact text-text-weak ${turnPadding()}`} role="status">
-            <Show when={value().messagesOnly}>{language.t("ui.snapshot.messagesOnly")}</Show>
-            <Show when={value().files === undefined}>
-              {language.t("ui.snapshot.previewUnavailable")}
-              <Show when={value().restoreFiles !== undefined}>
-                {" "}{language.plural("ui.snapshot.selectedFiles", value().restoreFiles?.length ?? 0, { count: value().restoreFiles?.length ?? 0 })}
-              </Show>
-            </Show>
-          </div>}
-        </Show>
-      </>}
+      bottomSpacer={
+        <>
+          <Show when={!activityRow()}>{activity()}</Show>
+          <Show when={revert()?.messagesOnly || revert()?.files === undefined ? revert() : undefined}>
+            {(value) => (
+              <div
+                class={`whitespace-pre-wrap text-13-regular leading-text-compact text-text-weak ${turnPadding()}`}
+                role="status"
+              >
+                <Show when={value().messagesOnly}>{language.t("ui.snapshot.messagesOnly")}</Show>
+                <Show when={value().files === undefined}>
+                  {language.t("ui.snapshot.previewUnavailable")}
+                  <Show when={value().restoreFiles !== undefined}>
+                    {" "}
+                    {language.plural("ui.snapshot.selectedFiles", value().restoreFiles?.length ?? 0, {
+                      count: value().restoreFiles?.length ?? 0,
+                    })}
+                  </Show>
+                </Show>
+              </div>
+            )}
+          </Show>
+        </>
+      }
       deferred={(row) => {
         if (!Predicate.isTagged(row, "AssistantPart") || row.group.type !== "part") return false
         const content = Timeline.resolveContent(messageByID().get(row.group.ref.messageID), row.group.ref.partID)

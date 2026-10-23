@@ -283,7 +283,11 @@ export async function runNonInteractivePrompt(input: Input) {
         return
       if (!promoted) continue
       if (finalizing && !event.type.startsWith("session.execution.")) continue
-      if (event.type === "session.step.started" || event.type === "session.step.ended" || event.type === "session.step.failed")
+      if (
+        event.type === "session.step.started" ||
+        event.type === "session.step.ended" ||
+        event.type === "session.step.failed"
+      )
         snapshot(event.data.assistantMessageID, event.data)
 
       if (event.type === "session.step.started") {
@@ -556,7 +560,14 @@ export async function runNonInteractivePrompt(input: Input) {
         // (CP-ocp-053 C-13).
         emittedError = true
         stepFailed = true
-        if (!emit("error", time, { error: event.data.error, snapshotCoverage: event.data.snapshotCoverage, snapshotNotice: event.data.snapshotNotice })) UI.error(event.data.error.message)
+        if (
+          !emit("error", time, {
+            error: event.data.error,
+            snapshotCoverage: event.data.snapshotCoverage,
+            snapshotNotice: event.data.snapshotNotice,
+          })
+        )
+          UI.error(event.data.error.message)
         continue
       }
       if (event.type === "session.execution.failed") {

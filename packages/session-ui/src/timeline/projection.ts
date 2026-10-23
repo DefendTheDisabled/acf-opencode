@@ -372,8 +372,8 @@ export namespace Timeline {
               : entry.type === "idle" ||
                 entry.type === "diff" ||
                 !!entry.message.error ||
-                 !!entry.message.retry ||
-                 SnapshotNotices.due(entry.message) ||
+                !!entry.message.retry ||
+                SnapshotNotices.due(entry.message) ||
                 entry.message.content.some((content) => isRenderable(content, showReasoning, detail)),
           )
         })

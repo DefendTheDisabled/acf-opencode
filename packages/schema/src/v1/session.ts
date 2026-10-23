@@ -15,18 +15,35 @@ import { FileDiff } from "../file-diff.js"
 const Timestamp = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
 
 const SnapshotOperation = Schema.Literals([
-  "capture_prepare", "capture_enumerate", "capture_classify", "capture_stage", "capture_write",
-  "capture_validate", "capture_authority_barrier",
+  "capture_prepare",
+  "capture_enumerate",
+  "capture_classify",
+  "capture_stage",
+  "capture_write",
+  "capture_validate",
+  "capture_authority_barrier",
 ])
 export const SnapshotCoverage = Schema.Union([
   Schema.Struct({ status: Schema.Literal("pending") }),
-  Schema.Struct({ status: Schema.Literal("uncovered"), episodeID: Schema.String, ordinal: PositiveInt,
-    fingerprint: Schema.Struct({ operation: SnapshotOperation,
-      reason: Schema.Literals(["nested_repository_boundary", "git_exit", "git_transport", "filesystem", "invalid_tree", "scope_mismatch"]),
+  Schema.Struct({
+    status: Schema.Literal("uncovered"),
+    episodeID: Schema.String,
+    ordinal: PositiveInt,
+    fingerprint: Schema.Struct({
+      operation: SnapshotOperation,
+      reason: Schema.Literals([
+        "nested_repository_boundary",
+        "git_exit",
+        "git_transport",
+        "filesystem",
+        "invalid_tree",
+        "scope_mismatch",
+      ]),
       path: Schema.String.pipe(optional),
     }),
     notice: Schema.Literals(["first", "changed"]).pipe(optional),
-    failuresSinceNotice: PositiveInt.pipe(optional), effectsMayExist: Schema.Literal(true).pipe(optional),
+    failuresSinceNotice: PositiveInt.pipe(optional),
+    effectsMayExist: Schema.Literal(true).pipe(optional),
   }),
   Schema.Struct({ status: Schema.Literal("restored"), episodeID: Schema.String }),
 ]).annotate({ identifier: "SessionV1.SnapshotCoverage" })
@@ -79,7 +96,9 @@ export const ContentFilterError = namedError("ContentFilterError", {
   message: Schema.String,
 })
 export const SnapshotAuthorityError = namedError("SnapshotAuthorityError", {
-  operation: SnapshotOperation, barrier: Schema.Boolean, message: Schema.String,
+  operation: SnapshotOperation,
+  barrier: Schema.Boolean,
+  message: Schema.String,
 })
 
 export class OutputFormatText extends Schema.Class<OutputFormatText>("OutputFormatText")({

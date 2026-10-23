@@ -4,8 +4,13 @@ import { SnapshotNotices } from "../src/snapshot-notices"
 const first: SnapshotNotices.Message = {
   snapshotCoverage: { status: "uncovered" },
   snapshotNotice: {
-    scope: "scope", episode: "episode", ordinal: 1, fingerprint: "capture:prepare", condition: "capture (prepare)",
-    notice: "first", text: "Snapshot capture failed — capture (prepare).\nCapture failure prevents /undo from reverting file changes made during this turn.",
+    scope: "scope",
+    episode: "episode",
+    ordinal: 1,
+    fingerprint: "capture:prepare",
+    condition: "capture (prepare)",
+    notice: "first",
+    text: "Snapshot capture failed — capture (prepare).\nCapture failure prevents /undo from reverting file changes made during this turn.",
     acknowledge: true,
   },
 }
@@ -24,15 +29,18 @@ test("renders only explicitly due first/change/cadence and recovery, independent
     expect(SnapshotNotices.lines(message)).toEqual([first.snapshotNotice!.text!])
   }
   const recovery = { ...first, snapshotNotice: { ...first.snapshotNotice!, resumed: true } }
-  expect(SnapshotNotices.lines(recovery)).toEqual([
-    first.snapshotNotice!.text!, "Snapshot capture is working again.",
-  ])
+  expect(SnapshotNotices.lines(recovery)).toEqual([first.snapshotNotice!.text!, "Snapshot capture is working again."])
   expect(recovery.snapshotCoverage).toEqual({ status: "uncovered" })
-  expect(SnapshotNotices.lines({ ...first, snapshotNotice: { ...first.snapshotNotice!, notice: undefined } })).toEqual([])
+  expect(SnapshotNotices.lines({ ...first, snapshotNotice: { ...first.snapshotNotice!, notice: undefined } })).toEqual(
+    [],
+  )
 })
 
 test("ordinary later acknowledge:false never cancels the unconfirmed first acknowledgement", () => {
-  const later = { ...first, snapshotNotice: { ...first.snapshotNotice!, ordinal: 2, notice: undefined, acknowledge: false } }
+  const later = {
+    ...first,
+    snapshotNotice: { ...first.snapshotNotice!, ordinal: 2, notice: undefined, acknowledge: false },
+  }
   expect(pending([first, later])).toMatchObject({ key, recovered: false })
   expect(SnapshotNotices.pending([first, later], (value) => value === key)).toBeUndefined()
 })
@@ -44,15 +52,22 @@ test("intentional unavailability suppresses current acknowledgement, never the r
   }
   const recovery: SnapshotNotices.Message = {
     snapshotCoverage: { status: "uncovered" },
-    snapshotNotice: { ...first.snapshotNotice!, ordinal: undefined, notice: undefined, acknowledge: false, resumed: true },
+    snapshotNotice: {
+      ...first.snapshotNotice!,
+      ordinal: undefined,
+      notice: undefined,
+      acknowledge: false,
+      resumed: true,
+    },
   }
   expect(pending([first, unavailable])).toBeUndefined()
   expect(pending([first, { snapshotCoverage: { status: "unavailable" } }])).toBeUndefined()
   expect(pending([first, unavailable, recovery])).toMatchObject({ key, recovered: true })
   expect(pending([first, recovery, unavailable])).toMatchObject({ key, recovered: true })
   expect(pending([first, recovery, { snapshotCoverage: { status: "unavailable" } }])).toMatchObject({ recovered: true })
-  expect(pending([{ ...first, snapshotNotice: { ...first.snapshotNotice!, acknowledge: false, resumed: true } }]))
-    .toMatchObject({ key, recovered: true })
+  expect(
+    pending([{ ...first, snapshotNotice: { ...first.snapshotNotice!, acknowledge: false, resumed: true } }]),
+  ).toMatchObject({ key, recovered: true })
 })
 
 test("unstamped or merely covered later history is not a recovery certificate", () => {
@@ -63,10 +78,12 @@ test("unstamped or merely covered later history is not a recovery certificate", 
 test("acknowledgement keys distinguish scopes and episodes; confirmation consumes only its own key", () => {
   const other = { ...first, snapshotNotice: { ...first.snapshotNotice!, scope: "another scope" } }
   const restarted = { ...first, snapshotNotice: { ...first.snapshotNotice!, episode: "new episode" } }
-  expect(SnapshotNotices.pending([first, other], (value) => value === key)?.key)
-    .toBe(JSON.stringify(["another scope", "episode"]))
-  expect(SnapshotNotices.pending([first, restarted], (value) => value === key)?.key)
-    .toBe(JSON.stringify(["scope", "new episode"]))
+  expect(SnapshotNotices.pending([first, other], (value) => value === key)?.key).toBe(
+    JSON.stringify(["another scope", "episode"]),
+  )
+  expect(SnapshotNotices.pending([first, restarted], (value) => value === key)?.key).toBe(
+    JSON.stringify(["scope", "new episode"]),
+  )
 })
 
 test("recovery-before-display replaces exactly the C4 first sentence", () => {
