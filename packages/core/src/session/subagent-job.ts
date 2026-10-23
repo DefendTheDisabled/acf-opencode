@@ -468,13 +468,15 @@ const make = (options?: Options) =>
 
     // After its run's resume returns: drain whatever joiners admitted before the seal, without a forced request.
     // An item the drain leaves in place ends the loop rather than spinning on it.
-    const quiesce = (child: SessionSchema.ID, last?: SessionMessage.ID): Effect.Effect<void, unknown> =>
+    // A passive drain only awaits work already running and never wakes the child itself.
+    const quiesce = (child: SessionSchema.ID, last?: SessionMessage.ID, passive = false): Effect.Effect<void, unknown> =>
       Effect.gen(function* () {
         // A stopping child is cancelled by its settled hook; wait it out rather than start a fresh drain.
         if (yield* execution.isStopping(child))
-          return yield* execution.awaitIdle(child).pipe(Effect.andThen(quiesce(child, last)))
+          return yield* execution.awaitIdle(child).pipe(Effect.andThen(quiesce(child, last, passive)))
         if (yield* execution.isActive(child))
-          return yield* execution.resume(child).pipe(Effect.andThen(quiesce(child, last)))
+          return yield* execution.resume(child).pipe(Effect.andThen(quiesce(child, last, passive)))
+        if (passive) return
         const next = yield* SessionInbox.nextPromotable(db, child, "input")
         if (next === undefined) return
         if (next.id === last)
@@ -506,14 +508,18 @@ const make = (options?: Options) =>
                 // being reported, and a follow-up that joined first is drained into it rather than left running with
                 // no route for its answer. The input the failed drain left in place is not retried by this drain (a
                 // follow-up's own wake may still run it, as natively). A failed read of that input does not skip the
-                // seal (confirmation M2): the drain then has no item to leave. A failure of the drain is logged; the
-                // first cause is the one reported.
+                // seal (confirmation M2), and with the leftover unknown the drain is passive: it awaits work already
+                // running (a follow-up's own wake) and wakes nothing itself (third confirmation). A failure of the
+                // drain is logged; the first cause is the one reported.
                 SessionInbox.nextPromotable(db, child, "input").pipe(
+                  Effect.map((left) => ({ known: true as const, left })),
                   Effect.catchCause((read) =>
-                    Cause.hasInterruptsOnly(read) ? Effect.interrupt : Effect.succeed(undefined),
+                    Cause.hasInterruptsOnly(read) ? Effect.interrupt : Effect.succeed({ known: false as const }),
                   ),
-                  Effect.flatMap((left) =>
-                    jobs.seal(child, generation.value).pipe(Effect.andThen(quiesce(child, left?.id))),
+                  Effect.flatMap((read) =>
+                    jobs
+                      .seal(child, generation.value)
+                      .pipe(Effect.andThen(read.known ? quiesce(child, read.left?.id) : quiesce(child, undefined, true))),
                   ),
                   Effect.catchCause((again) =>
                     Cause.hasInterruptsOnly(again)
