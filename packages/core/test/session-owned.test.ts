@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
+import path from "node:path"
 import { and, eq } from "drizzle-orm"
-import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
+import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope } from "effect"
 import { Agent } from "@opencode/schema/agent"
 import { Event } from "@opencode/schema/event"
 import { Model } from "@opencode/schema/model"
@@ -32,13 +33,14 @@ import { SessionRevert } from "../src/session/revert.js"
 import { SessionRunCoordinator } from "../src/session/run-coordinator.js"
 import { SessionSchema } from "../src/session/schema.js"
 import { Session } from "../src/session/session.js"
-import { SessionTable } from "../src/session/sql.js"
+import { SessionMessageTable, SessionTable } from "../src/session/sql.js"
 import { SessionStore } from "../src/session/store.js"
 import { Shell } from "../src/shell.js"
 import { Skill } from "../src/skill.js"
 import { Snapshot } from "../src/snapshot.js"
 import { tempGlobalLayer } from "./fixture/global"
 import { location } from "./fixture/location"
+import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(
@@ -943,6 +945,104 @@ describe("Snapshot authority", () => {
       expect(fixture.wakes).toEqual([])
     }),
   )
+
+  it.live("known empty redo scope cannot commit unknown history, admit a prompt or compact", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup()
+      const target = yield* snapshotStep(fixture, "unknown")
+      const marker = { messageID: target.prompt.id, restoreFiles: [], files: [] }
+      yield* fixture.db.update(SessionTable).set({ revert: marker }).where(eq(SessionTable.id, sessionID)).run()
+      const handle = fixture.sessions.forSession(sessionID)
+      const before = yield* fixture.store.messages({ sessionID, order: "asc" })
+      expect(before).toHaveLength(2)
+      const operations: readonly Effect.Effect<unknown, unknown>[] = [
+        handle.revert.commit(),
+        handle.prompt({ text: "Must not be admitted" }),
+        handle.compact({}),
+      ]
+      for (const operation of operations) {
+        expect(yield* operation.pipe(Effect.flip)).toMatchObject({
+          _tag: "Snapshot.Error",
+          refusal: { reason: "unresolved_marker" },
+        })
+        expect((yield* handle.get()).revert).toEqual(marker)
+        expect(yield* fixture.store.messages({ sessionID, order: "asc" })).toEqual(before)
+        expect(yield* handle.inbox()).toEqual([])
+        expect(fixture.wakes).toEqual([])
+      }
+      expect(fixture.resumes).toEqual([])
+    }),
+  )
+
+  it.live("redo with a nonempty exact scope but omitted baseline refuses without changing files or history", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const file = path.join(tmp.path, "a.ts")
+      const fs = yield* FSUtil.Service
+      yield* fs.writeFileString(file, "current bytes\n")
+      const restores: unknown[] = []
+      const fixture = yield* setup({
+        snapshot: () =>
+          mockSnapshot({
+            restore: (input) =>
+              Effect.sync(() => restores.push(input)).pipe(
+                Effect.andThen(fs.writeFileString(file, "unexpected restore\n").pipe(Effect.orDie)),
+              ),
+          }),
+      })
+      const target = yield* snapshotStep(fixture, "covered", ["a.ts"])
+      // An existing legacy marker, not a newly staged operation with invented authority.
+      const marker = { messageID: target.prompt.id, restoreFiles: [RelativePath.make("a.ts")], files: [] }
+      yield* fixture.db.update(SessionTable).set({ revert: marker }).where(eq(SessionTable.id, sessionID)).run()
+      const handle = fixture.sessions.forSession(sessionID)
+      const before = yield* fixture.store.messages({ sessionID, order: "asc" })
+      expect(yield* handle.revert.clear().pipe(Effect.flip)).toMatchObject({
+        _tag: "Snapshot.Error",
+        refusal: { reason: "saved_authority_unavailable" },
+      })
+      expect(restores).toEqual([])
+      expect(yield* fs.readFileString(file)).toBe("current bytes\n")
+      expect((yield* handle.get()).revert).toEqual(marker)
+      expect(yield* fixture.store.messages({ sessionID, order: "asc" })).toEqual(before)
+      expect(fixture.wakes).toEqual([])
+    }),
+  )
+
+  for (const missing of ["completed", "start", "end", "files"] as const)
+    it.live(`a covered row missing ${missing} is still a barrier with files:false and an empty file plan`, () =>
+      Effect.gen(function* () {
+        const fixture = yield* setup()
+        const target = yield* snapshotStep(fixture, "covered")
+        const stored = yield* fixture.store.message(target.assistantMessageID)
+        if (stored?.message.type !== "assistant" || !stored.message.snapshot) throw new Error("Missing fixture step")
+        const message = stored.message
+        const encoded = Schema.encodeSync(SessionMessage.Assistant)({
+          ...message,
+          time: missing === "completed" ? { created: message.time.created } : message.time,
+          snapshot: {
+            start: missing === "start" ? undefined : message.snapshot?.start,
+            end: missing === "end" ? undefined : message.snapshot?.end,
+            files: missing === "files" ? undefined : message.snapshot?.files,
+          },
+        })
+        const { id: _, type: __, ...data } = encoded
+        yield* fixture.db
+          .update(SessionMessageTable)
+          .set({ data })
+          .where(eq(SessionMessageTable.id, target.assistantMessageID))
+          .run()
+        const handle = fixture.sessions.forSession(sessionID)
+        const before = yield* fixture.store.messages({ sessionID, order: "asc" })
+        expect(yield* handle.revert.stage({ messageID: target.prompt.id, files: false }).pipe(Effect.flip)).toMatchObject({
+          _tag: "Snapshot.Error",
+          refusal: { reason: "incomplete_coverage" },
+        })
+        expect((yield* handle.get()).revert).toBeUndefined()
+        expect(yield* fixture.store.messages({ sessionID, order: "asc" })).toEqual(before)
+        expect(yield* handle.inbox()).toEqual([])
+        expect(fixture.wakes).toEqual([])
+      }),
+    )
 
   it.live("labels wholly unavailable history and refuses an unavailable tail after surviving file authority", () =>
     Effect.gen(function* () {

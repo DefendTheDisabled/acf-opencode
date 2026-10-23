@@ -85,6 +85,17 @@ test("live step retries replace the complete Snapshot tuple while retaining due 
     dispatch({
       ...base,
       type: "session.step.started",
+      data: { ...data, agent: "build", model: { providerID: "test", id: "test" }, snapshot: "new", started: 1 },
+    })
+    const replaced = setup.data.session.message.get("ses_refresh", "msg_snapshot")
+    expect(replaced).toHaveProperty("snapshot", { start: "new" })
+    expect(replaced).toHaveProperty("snapshotCoverage", undefined)
+    expect(replaced).toHaveProperty("cost", undefined)
+    expect(replaced).toHaveProperty("tokens", undefined)
+    expect(replaced).toHaveProperty("snapshotNotice", notice)
+    dispatch({
+      ...base,
+      type: "session.step.started",
       data: { ...data, agent: "build", model: { providerID: "test", id: "test" }, started: 2 },
     })
     const retry = setup.data.session.message.get("ses_refresh", "msg_snapshot")

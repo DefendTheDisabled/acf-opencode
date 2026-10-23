@@ -4761,6 +4761,40 @@ describe("SessionRunnerLLM", () => {
     expect(userTexts(s.requests[0])).toEqual(["Wait in queue"])
   })
 
+  scenario("the locked step boundary leaves queued input unpromoted when an undo marker appears", function* (s) {
+    const runner = yield* SessionRunner.Service
+    const boundary = yield* s.admit("Undo boundary")
+    yield* SessionInbox.promote(s.db, s.bus, sessionID, "steer")
+    const queued = yield* s.session.prompt({ sessionID, text: "Remain queued", delivery: "queue", resume: false })
+    const marker = { messageID: boundary.id, restoreFiles: [], files: [] }
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    // Model a stage owner publishing its known no-file selection before it releases the existing gate.
+    const staging = yield* SessionInbox.serialized(
+      sessionID,
+      Effect.gen(function* () {
+        yield* Deferred.succeed(entered, undefined)
+        yield* Deferred.await(release)
+        yield* s.bus.publish(SessionEvent.RevertEvent.Staged, { sessionID, revert: marker })
+      }),
+    ).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(entered)
+    const before = yield* s.messages
+    const pending = yield* s.inbox
+    expect(pending.map((item) => item.id)).toEqual([queued.id])
+    yield* s.llm.push(TestLLM.stop())
+    const drain = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Effect.yieldNow
+    expect(drain.pollUnsafe()).toBeUndefined()
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(staging)
+    expect(yield* Fiber.join(drain)).toEqual(SessionRunner.DrainResult.Complete())
+    expect(s.requests).toEqual([])
+    expect(yield* s.messages).toEqual(before)
+    expect(yield* s.inbox).toEqual(pending)
+    expect((yield* s.session.get(sessionID)).revert).toEqual(marker)
+  })
+
   scenario("retries inbox input after prompt projection rolls back", function* (s) {
     const execution = yield* SessionExecution.Service
     const defect = new Error("fail after prompt promotion")
@@ -7377,14 +7411,18 @@ describe("stored notices (CP-ocp-060)", () => {
     yield* s.llm.push(TestLLM.stop())
     yield* s.runPrompt("Deliver")
     const stored = (yield* syntheticRows(s)).find((message) => SessionNotice.is(message))!
+    const marker = { messageID: stored.id, restoreFiles: [], files: [] }
+    yield* s.bus.publish(SessionEvent.RevertEvent.Staged, { sessionID, revert: marker })
+    expect((yield* s.session.get(sessionID)).revert).toEqual(marker)
     const hold = yield* Deferred.make<void>()
-    const holding = yield* SessionInbox.serialized(sessionID, Deferred.await(hold)).pipe(
-      Effect.forkChild({ startImmediately: true }),
-    )
+    const entered = yield* Deferred.make<void>()
+    const holding = yield* SessionInbox.serialized(
+      sessionID,
+      Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(hold))),
+    ).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(entered)
     const session = (yield* s.session.get(sessionID)) as SessionSchema.Info
-    const committing = yield* SessionRevert.commit(s.bus, { ...session, revert: { messageID: stored.id } }).pipe(
-      Effect.forkChild({ startImmediately: true }),
-    )
+    const committing = yield* SessionRevert.commit(s.bus, session).pipe(Effect.forkChild({ startImmediately: true }))
     yield* Effect.yieldNow
     expect(committing.pollUnsafe()).toBeUndefined()
     expect((yield* s.messages).some((message) => message.id === stored.id)).toBe(true)

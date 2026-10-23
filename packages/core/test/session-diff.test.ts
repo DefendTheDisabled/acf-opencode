@@ -2,7 +2,7 @@ import { $ } from "bun"
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Effect } from "effect"
+import { Effect, Layer, LayerMap } from "effect"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -190,6 +190,21 @@ describe("Session.diff", () => {
           const session = yield* sessions.get(created.id)
           const live = yield* SessionDiff.turn(database.db, locations, { session, active: true, context: 0 })
           expect(live.map(summarize)).toEqual([["manual.txt", "deleted", 0, 1]])
+          const failure = new Snapshot.Error({ operation: "capture", code: "prepare", message: "Live capture failed" })
+          const calls: string[] = []
+          // Keep the actual Location services; replace only Snapshot's two observed operations.
+          const failing = yield* LayerMap.make((ref: typeof session.location) =>
+            Layer.mergeAll(
+              locations.get(ref),
+              Layer.succeed(Snapshot.Service, {
+                ...snapshot,
+                capture: () => Effect.sync(() => calls.push("capture")).pipe(Effect.andThen(Effect.fail(failure))),
+                diff: (input) => Effect.sync(() => calls.push("diff")).pipe(Effect.andThen(snapshot.diff(input))),
+              }),
+            ),
+          )
+          expect(yield* SessionDiff.turn(database.db, failing, { session, active: true }).pipe(Effect.flip)).toBe(failure)
+          expect(calls).toEqual(["capture"])
         }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
       }),
     // Real Location/plugin startup and Git snapshots can exceed five seconds under CI load.

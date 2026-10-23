@@ -854,6 +854,17 @@ describe("SessionProjector", () => {
         cost: Money.USD.make(1),
         tokens: { input: 2, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
       })
+      yield* bus.publish(SessionEvent.Step.Started, { ...started, snapshot: Snapshot.ID.make("new") })
+      const replaced = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.id, assistantMessageID))
+        .get()
+      expect(replaced?.data).toHaveProperty("snapshot", { start: "new" })
+      expect(replaced?.data).not.toHaveProperty("snapshotCoverage")
+      expect(replaced?.data).not.toHaveProperty("cost")
+      expect(replaced?.data).not.toHaveProperty("tokens")
+      expect(replaced?.data).toHaveProperty("snapshotNotice", notice)
       yield* bus.publish(SessionEvent.Step.Started, { ...started, snapshotCoverage: { status: "uncovered" } })
       const row = yield* db
         .select()

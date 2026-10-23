@@ -148,7 +148,7 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
           expect(command.options.env?.GIT_INDEX_FILE).toBeUndefined()
           expect(result.exitCode).toBe(0)
           if (control.fault === "query-error")
-            return { ...result, exitCode: 128, stderr: Buffer.from("fixture query failure") }
+            return { ...result, exitCode: 128, stderr: Buffer.from("fixture query failure ".padEnd(2200, "x")) }
           return control.fault === "query-truncated" ? { ...result, stdoutTruncated: true } : result
         }),
       ),
@@ -237,6 +237,7 @@ function captureError(error: Snapshot.Error, warning: unknown) {
   const diagnostic =
     typeof warning === "object" && warning !== null && "diagnostic" in warning ? warning.diagnostic : undefined
   expect(String(diagnostic).length).toBeLessThanOrEqual(1024)
+  return String(diagnostic)
 }
 
 const failed = (capture: Effect.Effect<Snapshot.ID | undefined, Snapshot.Error>, warnings: unknown[]) =>
@@ -322,8 +323,18 @@ for (const fault of ["rebuild", "install", "remove", "utimes", "ENOTDIR", "EACCE
         if (fault === "remove") yield* Effect.promise(() => fs.rename(fx.index, saved))
         yield* Effect.promise(() => fs.writeFile(path.join(fx.project, "tracked.txt"), "after\n"))
         fx.control.fault = fault
-        yield* failed(fault === "remove" ? snapshot.capture() : fx.checked(snapshot), fx.warnings)
+        const error = yield* failed(fault === "remove" ? snapshot.capture() : fx.checked(snapshot), fx.warnings)
         expect(fx.control.hits).toBe(fault === "install" ? 4 : 1)
+        if (fault === "remove")
+          expect(error).toMatchObject({
+            code: "refresh",
+            cause: {
+              _tag: "Git.OperationError",
+              operation: "refresh",
+              message: "Failed to rebuild the snapshot index",
+              cause: { reason: { _tag: "PermissionDenied", method: "remove", cause: { code: "EACCES" } } },
+            },
+          })
         if (installed) expect(yield* stamp(path.join(fx.store, "index"))).toEqual(installed)
         if (fault === "remove") expect(yield* stamp(saved)).toEqual(source)
         fx.control.fault = ""
@@ -409,7 +420,12 @@ it.live(
         expect(fx.control.queries).toHaveLength(2)
         for (const fault of ["query-error", "query-truncated"]) {
           fx.control.fault = fault
-          expect((yield* failed(fx.checked(snapshot), fx.warnings)).code).toBe("list_files")
+          const error = yield* failed(fx.checked(snapshot), fx.warnings)
+          expect(error.code).toBe("list_files")
+          if (fault === "query-error") {
+            expect(error.message.length).toBeGreaterThan(2000)
+            expect(captureError(error, fx.warnings.at(-1))).toHaveLength(1024)
+          }
         }
         fx.control.fault = ""
         const before = yield* stamp(path.join(fx.project, original))
