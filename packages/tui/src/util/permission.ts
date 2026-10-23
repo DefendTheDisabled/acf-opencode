@@ -1,3 +1,4 @@
+import type { ConfigEntry } from "@opencode/client"
 import { Locale } from "./locale"
 import { buildMetadataDisplay, type MetadataDisplay } from "./permission-metadata"
 import { canonicalToolName, finiteNumber, webSearchProviderLabel } from "./tool-display"
@@ -235,6 +236,19 @@ export function permissionOptionLabel(option: "once" | "always" | "reject" | "co
   if (option === "reject") return "Reject"
   if (option === "confirm") return "Confirm"
   return "Cancel"
+}
+
+// The server's effective `experimental.continue_loop_on_deny` for a location's config entries (ACF CP-ocp-059 v0.6,
+// ported to v2). Folded as the server folds it (core/src/acf/permission/plugin.ts `settings`): config documents in
+// order, the last one that sets the key wins, and unset is off.
+export function continueLoopOnDeny(entries: ReadonlyArray<ConfigEntry> | undefined) {
+  return (entries ?? []).reduce(
+    (continued, entry) =>
+      entry.type === "document" && entry.info.experimental?.continue_loop_on_deny !== undefined
+        ? entry.info.experimental.continue_loop_on_deny
+        : continued,
+    false,
+  )
 }
 
 function normalizeInput(action: string, value: unknown): Dict {

@@ -1,5 +1,5 @@
 import { createStore } from "solid-js/store"
-import { createMemo, For, Match, Show, Switch } from "solid-js"
+import { createEffect, createMemo, For, Match, Show, Switch } from "solid-js"
 import { Portal, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import type { TextareaRenderable } from "@opentui/core"
 import { useTheme, useThemes } from "../../context/theme"
@@ -8,6 +8,7 @@ import { SplitBorder } from "../../ui/border"
 import { useData } from "../../context/data"
 import { filetype } from "../../util/filetype"
 import {
+  continueLoopOnDeny,
   permissionAlwaysLines,
   permissionOptionLabel,
   permissionPetition,
@@ -192,6 +193,17 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   })
   const pathFormatter = usePathFormatter()
   const session = createMemo(() => data.session.get(props.request.sessionID))
+  // The server config of the session's location, where `continue_loop_on_deny` is set (the TUI's own config is
+  // cli.json). The current location's config is synced with it; another location's is read here when first needed.
+  const location = createMemo(() => {
+    const directory = session()?.location.directory ?? props.directory
+    return directory === undefined ? undefined : { directory }
+  })
+  const continued = createMemo(() => continueLoopOnDeny(data.location.config.list(location())))
+  createEffect(() => {
+    const ref = location()
+    if (ref && data.location.config.list(ref) === undefined) void data.location.config.sync(ref).catch(() => undefined)
+  })
 
   const petition = createMemo(() => permissionPetition(props.request.metadata))
 
@@ -352,7 +364,11 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                   return
                 }
                 if (option === "reject") {
-                  if (session()?.parentID) {
+                  // A subagent's Reject always asks for a reason. A top-level Reject used to end the turn, so the user
+                  // simply typed the next message; with continue_loop_on_deny the agent keeps working, so the reason has
+                  // to travel with the reject (ACF CP-ocp-059 v0.6, ported to v2). Enter with an empty box is a plain
+                  // reject, and Esc in the box returns here.
+                  if (session()?.parentID || continued()) {
                     setStore("stage", "reject")
                     return
                   }
