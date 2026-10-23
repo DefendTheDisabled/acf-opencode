@@ -143,6 +143,24 @@ describe("ACF permission bounded state", () => {
     expect(state.consume(data, [])).toBe(true)
   })
 
+  // ISC 5344: the ordinary folder request carries no hint; a narrow `?` rule must not drop it from the Ask remainder.
+  test("a narrow question rule cannot hide an ordinary folder request behind an unrelated Once grant", () => {
+    const state = AcfPermissionState.make()
+    const log = request({
+      action: "external_directory",
+      resources: ["C:/out/log*"],
+      metadata: { [Permission.PATTERNS]: ["C:/out/log*"] },
+    })
+    once(state, log)
+    const mixed = request({
+      action: "external_directory",
+      resources: ["C:/data/*", "C:/out/log*"],
+      metadata: { [Permission.PATTERNS]: ["C:/out/log*"] },
+    })
+    expect(state.consume(mixed, [{ action: "external_directory", resource: "C:/data/?", effect: "allow" }])).toBe(false)
+    expect(state.consume(log, [])).toBe(true)
+  })
+
   test("the same raw pattern with a different literal prefix cannot consume an earlier Once", () => {
     const state = AcfPermissionState.make()
     const resource = "C:/p[1]/a*"

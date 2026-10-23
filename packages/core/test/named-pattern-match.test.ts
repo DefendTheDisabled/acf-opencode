@@ -82,5 +82,10 @@ describe("named directory query matching", () => {
     const read = Permission.scoped({ action: "read", metadata: undefined })
     expect(read("C:/x/*", [{ action: "read", resource: "C:/x/?", effect: "allow" }]).effect).toBe("allow")
     expect(ordinary("C:/x*", allow("C:/x?")).effect).toBe("allow")
+
+    // Known fail-safe edge, shared with v1: a rule `?` no longer matches a literal `*` in the folder's own name
+    // (possible on POSIX), so that folder asks; a literal `?` in the name is still matched.
+    expect(ordinary("/outside/lit*dir/*", allow("/outside/lit?dir/*")).effect).toBe("ask")
+    expect(ordinary("/outside/lit?dir/*", allow("/outside/lit?dir/*")).effect).toBe("allow")
   })
 })
