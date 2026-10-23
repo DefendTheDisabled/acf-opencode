@@ -7,9 +7,16 @@ const TOOL_OUTPUT_MAX_CHARS = 1_250
 /**
  * An assistant whose response the provider's content filter refused. Its content is never sent to a model again:
  * request conversion, this kept text and title regeneration all leave it out (CP-ocp-053 §3.7, opencode-pr:1710).
+ * A refusal has two stored forms: the `content-filter` finish, and the typed `provider.content-filter` error a stream
+ * can fail with after streaming text, which is stored with finish `error`.
  */
-export const refused = (message: { readonly type: string; readonly finish?: string }) =>
-  message.type === "assistant" && message.finish === "content-filter"
+export const refused = (message: {
+  readonly type: string
+  readonly finish?: string
+  readonly error?: { readonly type: string }
+}) =>
+  message.type === "assistant" &&
+  (message.finish === "content-filter" || message.error?.type === "provider.content-filter")
 
 /**
  * The text of the messages a summary compaction kept verbatim. History rebuilds it from `metadata.keepID`;

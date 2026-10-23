@@ -220,7 +220,7 @@ describe("content-filter texts (byte-identical to v1)", () => {
 })
 
 describe("refused content is never serialized again (R-14)", () => {
-  const assistant = (finish: string | undefined, text: string) =>
+  const assistant = (finish: string | undefined, text: string, error?: string) =>
     ({
       type: "assistant",
       id: "msg_a",
@@ -231,8 +231,25 @@ describe("refused content is never serialized again (R-14)", () => {
         { type: "reasoning", text: `${text} reasoning` },
       ],
       ...(finish === undefined ? {} : { finish }),
+      ...(error === undefined ? {} : { error: { type: error, message: "failed" } }),
       time: { created: 0 },
     }) as unknown as SessionMessage.Info
+
+  // Both stored forms of a refusal: the finish, and the typed error a stream fails with after text (finish `error`).
+  test("a refusal is either the content-filter finish or the typed content-filter error", () => {
+    expect(CF.refused(assistant("content-filter", "refused"))).toBe(true)
+    expect(CF.refused(assistant("error", "refused", "provider.content-filter"))).toBe(true)
+    expect(CF.refused(assistant(undefined, "refused", "provider.content-filter"))).toBe(true)
+    // The typed error decides with any finish (review F3): the contract is not tied to finish `error`.
+    expect(CF.refused(assistant("stop", "refused", "provider.content-filter"))).toBe(true)
+    expect(SessionRecentText.messageToText(assistant("error", "refused", "provider.content-filter"))).toBe("")
+    expect(CF.refused(assistant("error", "kept", "provider.internal"))).toBe(false)
+    expect(CF.refused(assistant("error", "kept", "provider.transport"))).toBe(false)
+    expect(CF.refused(assistant("stop", "kept"))).toBe(false)
+    expect(
+      CF.refused({ type: "user", error: { type: "provider.content-filter" } } as unknown as SessionMessage.Info),
+    ).toBe(false)
+  })
 
   test("the kept-text serializer leaves a refused assistant out", () => {
     expect(SessionRecentText.messageToText(assistant("content-filter", "refused"))).toBe("")
