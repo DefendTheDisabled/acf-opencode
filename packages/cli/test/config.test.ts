@@ -35,6 +35,22 @@ test("generates reusable keybind schemas and preserves descriptions and numeric 
   )
 })
 
+// ACF CP-ocp-070: two opt-in display settings, absent (upstream behaviour) unless configured.
+test("accepts session.timestamps and prompt.project and documents them in the schema", () => {
+  const document = Schema.toJsonSchemaDocument(Config.Info)
+  const field = ["anyOf", 0, "properties"]
+  const setting = (group: string, key: string) => ["schema", "properties", group, ...field, key, "anyOf", 0]
+  expect(document).toHaveProperty(setting("session", "timestamps"), { type: "string", enum: ["hide", "show"] })
+  expect(document).toHaveProperty(setting("prompt", "project"), { type: "boolean" })
+  const decode = Schema.decodeUnknownSync(Config.Info)
+  expect(decode({ session: { timestamps: "show" }, prompt: { project: true } })).toMatchObject({
+    session: { timestamps: "show" },
+    prompt: { project: true },
+  })
+  expect(() => decode({ session: { timestamps: "on" } })).toThrow()
+  expect(decode({}).session).toBeUndefined()
+})
+
 test("includes the published schema when creating cli.json", async () => {
   await using directory = await tmpdir()
 
