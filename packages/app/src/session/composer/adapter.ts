@@ -47,12 +47,12 @@ export function createActiveComposerAdapter(input: {
         .interrupt({ sessionID: id, resume: true })
         .then(() => undefined)
         // A failed stop, a branch stop included, is shown rather than left looking successful (CP-ocp-066 C-2).
-        .catch((error) =>
+        .catch((error) => {
           showToast({
             title: language.t("common.requestFailed"),
             description: error instanceof Error ? error.message : String(error),
-          }),
-        ),
+          })
+        }),
   }
 
   return adapter

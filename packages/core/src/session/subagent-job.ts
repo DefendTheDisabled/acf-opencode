@@ -90,6 +90,8 @@ export interface Interface {
   readonly stop: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   /** Whether the session's status line reports no attached async subagents left (CP-ocp-066 C-1). */
   readonly zero: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /** The failure report of a recorded run that will not be resumed (C-5; restart exhaustion). */
+  readonly exhausted: (recovery: Recovery, cause: string) => Effect.Effect<string>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SubagentJob") {}
@@ -449,6 +451,21 @@ const make = (options?: Options) =>
       })
     })
 
+    // A failed run's report (C-5). The known cause outlives a report that cannot read the run, whether the read fails
+    // with a typed error or a database defect (slice-3 audit S1); an interruption still propagates.
+    const reported = (recovery: Recovery, run: Run, cause: string): Effect.Effect<string> =>
+      result(recovery, run, cause).pipe(
+        Effect.catchCause((failure) => {
+          if (Cause.hasInterruptsOnly(failure)) return Effect.interrupt
+          const error = Cause.squash(failure)
+          if (error instanceof RunFailedError) return Effect.succeed(error.body)
+          return Effect.logWarning("Subagent failure report could not read its run").pipe(
+            Effect.annotateLogs({ child: recovery.childSessionID, cause: Cause.pretty(failure) }),
+            Effect.as(SubagentCompletion.failure({ sessionID: recovery.childSessionID, cause, messages: [] })),
+          )
+        }),
+      )
+
     // After its run's resume returns: drain whatever joiners admitted before the seal, without a forced request.
     // An item the drain leaves in place ends the loop rather than spinning on it.
     const quiesce = (child: SessionSchema.ID, last?: SessionMessage.ID): Effect.Effect<void, unknown> =>
@@ -476,33 +493,37 @@ const make = (options?: Options) =>
       Effect.gen(function* () {
         const child = recovery.childSessionID
         yield* admitted
+        // A run is sealed before its result is chosen, and joiners admitted before the seal are drained into it.
+        const settle = jobs.seal(child, generation.value).pipe(Effect.andThen(quiesce(child)))
         // C-5: a failed drain is reported with its cause and the run's evidence; an interrupt stays a cancellation.
         const cause = yield* execution.resume(child).pipe(
-          Effect.andThen(jobs.seal(child, generation.value)),
-          Effect.andThen(quiesce(child)),
+          Effect.andThen(settle),
           Effect.as(undefined),
           Effect.catchCause((failure) =>
             Cause.hasInterruptsOnly(failure)
               ? Effect.failCause(failure)
-              : Effect.succeed(
-                  Cause.prettyErrors(failure)
-                    .map((error) => error.message || error.name)
-                    .join("\n") || "unknown",
+              : // Slice-3 audit M2: a failed run is sealed too before it is reported, so no follow-up joins the run
+                // being reported, and a follow-up that joined first is drained into it rather than left running with
+                // no route for its answer. A failure of that drain is logged; the first cause is the one reported.
+                settle.pipe(
+                  Effect.catchCause((again) =>
+                    Cause.hasInterruptsOnly(again)
+                      ? Effect.failCause(again)
+                      : Effect.logWarning("Subagent run could not drain after its failure").pipe(
+                          Effect.annotateLogs({ child, cause: Cause.pretty(again) }),
+                        ),
+                  ),
+                  Effect.as(
+                    Cause.prettyErrors(failure)
+                      .map((error) => error.message || error.name)
+                      .join("\n") || "unknown",
+                  ),
                 ),
           ),
         )
         yield* unwatch(child, generation.value)
         if (cause === undefined) return yield* result(recovery, run)
-        // The cause outlives a failed transcript read.
-        return yield* result(recovery, run, cause).pipe(
-          Effect.catchIf(
-            (error) => !(error instanceof RunFailedError),
-            () =>
-              new RunFailedError({
-                body: SubagentCompletion.failure({ sessionID: child, cause, messages: [] }),
-              }),
-          ),
-        )
+        return yield* new RunFailedError({ body: yield* reported(recovery, run, cause) })
       }).pipe(
         // Audit S1: a failed or cancelled run stops its watcher too. The generation is read at exit, not when the
         // run is built (it is assigned after registration; confirmation S1).
@@ -651,19 +672,30 @@ const make = (options?: Options) =>
       )
     })
 
-    const recover: Interface["recover"] = Effect.fn("SubagentJob.recover")(function* (background, recovery) {
-      // The run's own launch debt, as recorded when it began (confirmation N2). Launches the child still owes that
-      // the record does not hold (all of them, for an older record) lost their receipt in the crash: they count from
-      // the first restart notice (second confirmation R1). They are kept in the record, so a later recovery of the
-      // same run still knows them once their results have arrived and they are no longer owed (third confirmation).
+    // A recorded run as recovery resumes or reports it. Its own launch debt is as recorded when it began
+    // (confirmation N2). Launches the child still owes that the record does not hold (all of them, for an older
+    // record) lost their receipt in the crash: they count from the first restart notice (second confirmation R1).
+    // `found` is kept in the record, so a later recovery of the same run still knows them once their results have
+    // arrived and they are no longer owed (third confirmation).
+    const recorded = Effect.fnUntraced(function* (recovery: Recovery) {
       const debt = (recovery.debt ?? []).map((notificationID) => ({ notificationID }))
       const known = new Set([...(recovery.debt ?? []), ...(recovery.recovered ?? [])])
       const found = (yield* debtOf(recovery.childSessionID)).flatMap((launch) =>
         known.has(launch.notificationID) ? [] : [launch.notificationID],
       )
       const ids = [...(recovery.recovered ?? []), ...found]
-      const recovered = ids.map((notificationID) => ({ notificationID }))
-      const run: Run = { since: recovery.since, blocked: false, debt, recovered }
+      const run: Run = {
+        since: recovery.since,
+        blocked: false,
+        debt,
+        recovered: ids.map((notificationID) => ({ notificationID })),
+      }
+      return { run, found, ids }
+    })
+
+    const recover: Interface["recover"] = Effect.fn("SubagentJob.recover")(function* (background, recovery) {
+      const prepared = yield* recorded(recovery)
+      const run = prepared.run
       const generation = { value: 0 }
       const attached = yield* jobs
         .attach({
@@ -671,7 +703,7 @@ const make = (options?: Options) =>
           type: "subagent",
           title: recovery.description,
           notificationID: background.notificationID,
-          recovery: found.length === 0 ? recovery : { ...recovery, recovered: ids },
+          recovery: prepared.found.length === 0 ? recovery : { ...recovery, recovered: prepared.ids },
           background: true,
           marks: Job.recordMarks(background),
           run: runOf(recovery, run, generation, Effect.void),
@@ -890,9 +922,34 @@ const make = (options?: Options) =>
       )
     })
 
-    const zero: Interface["zero"] = (sessionID) => AttachedReturn.zero({ jobs, db, store }, sessionID).pipe(Effect.orElseSucceed(() => false))
+    // A recovered run that will not resume is reported as failed through the same selection as any failed run:
+    // owed answers in full and in order, already-sent early answers left out, undelivered headers (slice-3 audit M3).
+    const exhausted: Interface["exhausted"] = Effect.fn("SubagentJob.exhausted")(function* (recovery, cause) {
+      const run = yield* recorded(recovery).pipe(
+        Effect.map((prepared) => prepared.run),
+        Effect.catchCause((failure) =>
+          Cause.hasInterruptsOnly(failure)
+            ? Effect.interrupt
+            : Effect.succeed<Run>({
+                since: recovery.since,
+                blocked: false,
+                debt: (recovery.debt ?? []).map((notificationID) => ({ notificationID })),
+                recovered: (recovery.recovered ?? []).map((notificationID) => ({ notificationID })),
+              }),
+        ),
+      )
+      return yield* reported(recovery, run, cause)
+    })
 
-    return Service.of({ launch, observe, recover, deliver, stop, zero })
+    // Advisory: a failed read, typed or a database defect, reports nothing rather than failing the request (audit S1).
+    const zero: Interface["zero"] = (sessionID) =>
+      AttachedReturn.zero({ jobs, db, store }, sessionID).pipe(
+        Effect.catchCause((failure) =>
+          Cause.hasInterruptsOnly(failure) ? Effect.interrupt : Effect.succeed(false),
+        ),
+      )
+
+    return Service.of({ launch, observe, recover, deliver, stop, zero, exhausted })
   })
 
 export const layer = (options?: Options) => Layer.effect(Service, make(options))

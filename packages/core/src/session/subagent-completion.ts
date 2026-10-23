@@ -26,7 +26,8 @@ export function text(message: SessionMessage.Info | undefined) {
     message.content
       .filter((part) => part.type === "text")
       .map((part) => part.text)
-      .filter((text) => text.length > 0)
+      // Whitespace is no visible text (v1 `task-return.ts`; CP-ocp-065 slice-3 audit S2); visible text is kept as is.
+      .filter((text) => text.trim().length > 0)
       .join("\n\n") || NO_TEXT
   )
 }
@@ -202,6 +203,13 @@ export function controlling(messages: ReadonlyArray<SessionMessage.Info>) {
   return last !== undefined && unclean(last) ? last : undefined
 }
 
+/**
+ * A step the provider refused: by its normalized finish, or by the typed content-policy error a stream fails with
+ * (finish `error`, error `provider.content-filter`; slice-3 audit M1). Its content is never put in a report.
+ */
+export const refused = (message: SessionMessage.Assistant) =>
+  message.finish === "content-filter" || message.error?.type === "provider.content-filter"
+
 /** The cause a step's own record states. */
 export function stepCause(message: SessionMessage.Assistant) {
   if (message.error !== undefined) return message.error.message
@@ -217,7 +225,7 @@ export function stepCause(message: SessionMessage.Assistant) {
  */
 export function evidence(message: SessionMessage.Assistant) {
   // A refused step's content is never replayed (CP-ocp-053): its record keeps only facts, no excerpts.
-  const excerpts = message.finish !== "content-filter"
+  const excerpts = !refused(message)
   const texts = message.content.flatMap((part) =>
     excerpts && part.type === "text" && part.text.length > 0 ? [part.text] : [],
   )
@@ -272,7 +280,9 @@ export function failure(input: {
   readonly undelivered?: ReadonlyArray<Recovery>
 }) {
   const last = input.messages.findLast((message) => message.type === "assistant")
-  const failing = last !== undefined && !final(last) ? last : undefined
+  // The last attempt when it did not finish cleanly; else the newest unclean step (a follow-up drained after the
+  // failure can have answered; slice-3 audit M2).
+  const failing = last !== undefined && !final(last) ? last : input.messages.findLast(unclean)
   const answers = input.answers ?? []
   return [
     failedHeader(input.sessionID),

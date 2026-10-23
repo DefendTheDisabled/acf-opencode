@@ -361,6 +361,7 @@ export function Prompt(props: PromptProps) {
     mode: "normal" | "shell"
     extmarkToPart: Map<number, PromptPartRef>
     interrupt: number
+    interruptAt: number
     placeholder: number
   }>({
     placeholder: randomIndex(list().length),
@@ -368,6 +369,7 @@ export function Prompt(props: PromptProps) {
     mode: "normal",
     extmarkToPart: new Map(),
     interrupt: 0,
+    interruptAt: 0,
   })
   let disposed = false
   let pasteQueue = Promise.resolve()
@@ -518,8 +520,13 @@ export function Prompt(props: PromptProps) {
           if (!props.sessionID) return
 
           setStore("interrupt", store.interrupt + 1)
+          // Only the latest press's timer resets the count, so an older timer cannot clear a newly armed press
+          // (v1 `session-interrupt.ts`; CP-ocp-066 audit N1).
+          const armedAt = Date.now()
+          setStore("interruptAt", armedAt)
 
           setTimeout(() => {
+            if (store.interruptAt !== armedAt) return
             setStore("interrupt", 0)
           }, 5000)
 

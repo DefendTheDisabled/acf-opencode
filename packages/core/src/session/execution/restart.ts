@@ -1,6 +1,6 @@
 export * as SessionRestart from "./restart.js"
 
-import { Context, Effect, Layer } from "effect"
+import { Cause, Context, Effect, Layer } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Bus } from "../../bus.js"
 import { Job } from "../../job.js"
@@ -11,7 +11,6 @@ import { SessionRunnerLLM } from "../runner/llm.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
 import { ShellResult } from "../../shell/result.js"
-import { SubagentCompletion } from "../subagent-completion.js"
 import { SubagentJob } from "../subagent-job.js"
 
 const CONTINUE_AFTER_SERVER_RESTART =
@@ -178,27 +177,8 @@ export const layer = (options?: Options) =>
         })
         if (yield* execution.isActive(recovery.childSessionID)) return yield* superseded
         if (!(yield* prepareResume(recovery.childSessionID))) {
-          // CP-ocp-065 C-5: the shared failure format, with the run's evidence and its last finished reply.
-          const messages = yield* store
-            .messages({
-              sessionID: recovery.childSessionID,
-              order: "asc",
-              ...(recovery.since === undefined ? {} : { afterSeq: recovery.since }),
-            })
-            .pipe(
-              Effect.map((all) => (recovery.since === undefined ? SubagentCompletion.legacyRun(all) : all)),
-              Effect.orElseSucceed(() => []),
-            )
-          const debt = (recovery.debt ?? []).map((notificationID) => ({ notificationID }))
-          yield* notify({
-            status: "error",
-            error: SubagentCompletion.failure({
-              sessionID: recovery.childSessionID,
-              cause: EXHAUSTED_CAUSE,
-              messages,
-              partial: SubagentCompletion.select(messages, debt).result,
-            }),
-          })
+          // CP-ocp-065 C-5: the shared failure report of a failed run (slice-3 audit M3).
+          yield* notify({ status: "error", error: yield* subagents.exhausted(recovery, EXHAUSTED_CAUSE) })
           return
         }
 
@@ -228,9 +208,21 @@ export const layer = (options?: Options) =>
           // stale tool calls are settled now, since nothing resumes it, and results owed to it are marked
           // `abandoned`: they are delivered as evidence unless its caller continues it first.
           const released = new Set(yield* store.releaseChildClaims(children))
-          yield* Effect.forEach(released, (child) => SessionRunnerLLM.settleStaleTools(store, bus, child).pipe(Effect.ignore), {
-            discard: true,
-          })
+          // A child that cannot be settled, by a typed error or a database defect, does not stop the others' recovery.
+          yield* Effect.forEach(
+            released,
+            (child) =>
+              SessionRunnerLLM.settleStaleTools(store, bus, child).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.logWarning("Released subagent's tool calls could not be settled").pipe(
+                        Effect.annotateLogs({ child, cause: Cause.pretty(cause) }),
+                      ),
+                ),
+              ),
+            { discard: true },
+          )
           yield* Effect.forEach(
             pending.filter(
               (background) =>
