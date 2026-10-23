@@ -544,7 +544,7 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Background blocking tools",
+        title: "Make blocking tools async",
         name: "session.background",
         category: "Session",
         palette: undefined,

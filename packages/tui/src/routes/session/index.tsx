@@ -1385,7 +1385,7 @@ export function Session(props: {
       },
     },
     {
-      title: "Background blocking tools",
+      title: "Make blocking tools async",
       id: "session.background",
       group: "Session",
       palette: undefined,
@@ -1924,7 +1924,7 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
       {(value) => (
         <box marginTop={1} paddingLeft={3} flexShrink={0}>
           <text fg={theme.text.muted}>
-            Press <span style={{ fg: theme.text.base }}>{value()}</span> to move running work to the background
+            Press <span style={{ fg: theme.text.base }}>{value()}</span> to let running work continue asynchronously
           </text>
         </box>
       )}
@@ -3322,9 +3322,9 @@ function Subagent(props: ToolProps) {
         if (id) navigate({ type: "session", sessionID: id })
       }}
       status={
-        isBackgroundSubagent(props.metadata, props.part.state.status) ? (
-          <StatusBadge>Background</StatusBadge>
-        ) : undefined
+        // ACF's sync/async vocabulary on screen (CP-ocp-066; v1 showed "Task (async)"); the Job underneath stays a
+        // native background job.
+        isBackgroundSubagent(props.metadata, props.part.state.status) ? <StatusBadge>Async</StatusBadge> : undefined
       }
     >
       {`${continuation() ? "Continue subagent" : `${Locale.titlecase(stringValue(props.input.agent) ?? stringValue(props.input.subagent_type) ?? "General")} Subagent`} — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
