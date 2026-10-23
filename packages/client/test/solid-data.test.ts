@@ -90,8 +90,8 @@ test("live step retries replace the complete Snapshot tuple while retaining due 
     const replaced = setup.data.session.message.get("ses_refresh", "msg_snapshot")
     expect(replaced).toHaveProperty("snapshot", { start: "new" })
     expect(replaced).toHaveProperty("snapshotCoverage", undefined)
-    expect(replaced).toHaveProperty("cost", undefined)
-    expect(replaced).toHaveProperty("tokens", undefined)
+    expect(replaced).toHaveProperty("cost", 1)
+    expect(replaced).toHaveProperty("tokens", { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } })
     expect(replaced).toHaveProperty("snapshotNotice", notice)
     dispatch({
       ...base,
@@ -101,6 +101,8 @@ test("live step retries replace the complete Snapshot tuple while retaining due 
     const retry = setup.data.session.message.get("ses_refresh", "msg_snapshot")
     expect(retry).toHaveProperty("snapshot", undefined)
     expect(retry).toHaveProperty("snapshotCoverage", undefined)
+    expect(retry).toHaveProperty("cost", 1)
+    expect(retry).toHaveProperty("tokens", { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } })
     expect(retry).toHaveProperty("snapshotNotice", notice)
     dispatch({
       ...base,

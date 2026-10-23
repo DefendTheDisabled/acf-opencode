@@ -693,20 +693,13 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 // Fingerprint before the rename, so a concurrent writer's index can never be paired with this tree.
                 const fingerprint = yield* indexFingerprint(index)
-                yield* fs.rename(index, indexFile(repository)).pipe(
+                const renamed = yield* fs.rename(index, indexFile(repository)).pipe(
                   // Windows reports a transient sharing violation while another process reads the index.
                   Effect.retry({ times: 3, schedule: Schedule.spaced("20 millis") }),
-                  Effect.mapError(
-                    (cause) =>
-                      new OperationError({
-                        operation: "refresh",
-                        directory: repository.gitDirectory,
-                        message: "Failed to install the snapshot index",
-                        cause,
-                      }),
-                  ),
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
                 )
-                return fingerprint
+                return renamed ? fingerprint : undefined
               }),
             )
             return { value, installed }

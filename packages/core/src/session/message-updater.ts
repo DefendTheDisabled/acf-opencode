@@ -237,8 +237,6 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
                 draft.snapshot = event.data.snapshot === undefined ? undefined : { start: event.data.snapshot }
                 draft.snapshotCoverage = castDraft(event.data.snapshotCoverage)
                 if (event.data.snapshotNotice !== undefined) draft.snapshotNotice = castDraft(event.data.snapshotNotice)
-                draft.cost = undefined
-                draft.tokens = undefined
               }),
             )
             return

@@ -1075,7 +1075,7 @@ describe("Snapshot authority", () => {
             diff: () => Effect.succeed([]),
             restore: (input) =>
               Effect.sync(() => {
-                restored.push([...input.files].map(([file, tree]) => `${file}:${tree}`))
+                restored.push([...input.files].map(([file, tree]) => `${file}:${tree}`).sort())
               }),
           }),
       })
@@ -1086,13 +1086,7 @@ describe("Snapshot authority", () => {
       yield* handle.revert.stage({ messageID: a.prompt.id })
       const last = yield* handle.revert.stage({ messageID: b.prompt.id })
       expect(last.restoreFiles).toEqual([RelativePath.make("b.ts")])
-      expect(restored).toEqual([
-        ["b.ts:before"],
-        ["b.ts:original"],
-        ["a.ts:before", "b.ts:before"],
-        ["a.ts:original", "b.ts:original"],
-        ["b.ts:before"],
-      ])
+      expect(restored).toEqual([["b.ts:before"], ["a.ts:before", "b.ts:before"], ["a.ts:original", "b.ts:before"]])
     }),
   )
 

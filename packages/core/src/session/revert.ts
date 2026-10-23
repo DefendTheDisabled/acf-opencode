@@ -42,20 +42,13 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
         ? yield* snapshot.capture().pipe(Effect.catchTag("Snapshot.Error", () => refused("baseline_unavailable")))
         : undefined)
     if (paths.length && !original) return yield* refused("baseline_unavailable")
-    // Reset the OLD exact selection before applying the NEW one, never a union or preview-derived list.
+    // Reset the OLD exact selection and apply the NEW plan in one validated restore; new trees win on overlap.
     const reset = old?.snapshot
-    if (old?.restoreFiles?.length && reset)
-      yield* snapshot.restore({ files: new Map(old.restoreFiles.map((file) => [file, reset])) })
-    if (paths.length)
-      yield* snapshot
-        .restore({ files: next.files })
-        .pipe(
-          Effect.catchTag("Snapshot.Error", (error) =>
-            old?.restoreFiles?.length
-              ? Effect.fail(new Snapshot.Error({ operation: "restore", message: error.message, cause: error }))
-              : Effect.fail(error),
-          ),
-        )
+    const restore = new Map<RelativePath, Snapshot.ID>(
+      reset ? (old?.restoreFiles ?? []).map((file) => [file, reset]) : [],
+    )
+    if (paths.length) for (const [file, tree] of next.files) restore.set(file, tree)
+    if (restore.size) yield* snapshot.restore({ files: restore })
     const files =
       paths.length === 0
         ? []

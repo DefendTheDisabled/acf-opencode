@@ -907,8 +907,6 @@ export function createData(config: CreateDataInput) {
             existing.snapshot = event.data.snapshot === undefined ? undefined : { start: event.data.snapshot }
             existing.snapshotCoverage = event.data.snapshotCoverage
             if (event.data.snapshotNotice !== undefined) existing.snapshotNotice = event.data.snapshotNotice
-            existing.cost = undefined
-            existing.tokens = undefined
             return
           }
           const currentAssistant = message.activeAssistant(draft)

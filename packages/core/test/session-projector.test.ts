@@ -862,8 +862,13 @@ describe("SessionProjector", () => {
         .get()
       expect(replaced?.data).toHaveProperty("snapshot", { start: "new" })
       expect(replaced?.data).not.toHaveProperty("snapshotCoverage")
-      expect(replaced?.data).not.toHaveProperty("cost")
-      expect(replaced?.data).not.toHaveProperty("tokens")
+      expect(replaced?.data).toHaveProperty("cost", 1)
+      expect(replaced?.data).toHaveProperty("tokens", {
+        input: 2,
+        output: 3,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      })
       expect(replaced?.data).toHaveProperty("snapshotNotice", notice)
       yield* bus.publish(SessionEvent.Step.Started, { ...started, snapshotCoverage: { status: "uncovered" } })
       const row = yield* db
@@ -872,8 +877,8 @@ describe("SessionProjector", () => {
         .where(eq(SessionMessageTable.id, assistantMessageID))
         .get()
       expect(row?.data).not.toHaveProperty("snapshot")
-      expect(row?.data).not.toHaveProperty("cost")
-      expect(row?.data).not.toHaveProperty("tokens")
+      expect(row?.data).toHaveProperty("cost", 1)
+      expect(row?.data).toHaveProperty("tokens", { input: 2, output: 3, reasoning: 0, cache: { read: 0, write: 0 } })
       expect(row?.data).toHaveProperty("snapshotCoverage.status", "uncovered")
       expect(row?.data).toHaveProperty("snapshotNotice", notice)
       // An old terminal event without the new field cannot inherit a covered stamp or the old file list.

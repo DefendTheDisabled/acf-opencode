@@ -66,6 +66,7 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
     hits: number
     creates: number
     discoveries: number
+    writes: number
     queries: ChildProcess.Command[]
     gate?: Gate
   } = {
@@ -73,6 +74,7 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
     hits: 0,
     creates: 0,
     discoveries: 0,
+    writes: 0,
     queries: [],
   }
   const real = yield* FSUtil.Service.pipe(Effect.provide(AppNodeBuilder.build(FSUtil.node)))
@@ -124,6 +126,7 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
     run: (command, options) =>
       processes.run(command, options).pipe(
         Effect.map((result) => {
+          if (ChildProcess.isStandardCommand(command) && command.args.includes("write-tree")) control.writes++
           if (
             control.fault === "object-exit" &&
             ChildProcess.isStandardCommand(command) &&
@@ -309,7 +312,7 @@ it.live("failed real seed initialization is shared, survives cancellation and is
   }),
 )
 
-for (const fault of ["rebuild", "install", "remove", "utimes", "ENOTDIR", "EACCES"]) {
+for (const fault of ["rebuild", "remove", "utimes", "ENOTDIR", "EACCES"]) {
   it.live(`${fault} preparation failure cannot return a captured tree; repair restores real capture`, () =>
     Effect.gen(function* () {
       const fx = yield* fixture()
@@ -318,7 +321,6 @@ for (const fault of ["rebuild", "install", "remove", "utimes", "ENOTDIR", "EACCE
         const initial = ["ENOTDIR", "EACCES"].includes(fault) ? undefined : yield* fx.checked(snapshot)
         if (initial) expect((yield* fx.blob(initial, "tracked.txt")).toString()).toBe("before\n")
         const saved = path.join(fx.root, "saved-index")
-        const installed = fault === "install" ? yield* stamp(path.join(fx.store, "index")) : undefined
         const source = yield* stamp(fx.index)
         if (fault === "rebuild" || fault === "remove")
           yield* Effect.promise(() => fs.writeFile(path.join(fx.store, "index"), new Uint8Array(512)))
@@ -326,7 +328,7 @@ for (const fault of ["rebuild", "install", "remove", "utimes", "ENOTDIR", "EACCE
         yield* Effect.promise(() => fs.writeFile(path.join(fx.project, "tracked.txt"), "after\n"))
         fx.control.fault = fault
         const error = yield* failed(fault === "remove" ? snapshot.capture() : fx.checked(snapshot), fx.warnings)
-        expect(fx.control.hits).toBe(fault === "install" ? 4 : 1)
+        expect(fx.control.hits).toBe(1)
         if (fault === "remove")
           expect(error).toMatchObject({
             code: "refresh",
@@ -337,21 +339,52 @@ for (const fault of ["rebuild", "install", "remove", "utimes", "ENOTDIR", "EACCE
               cause: { reason: { _tag: "PermissionDenied", method: "remove", cause: { code: "EACCES" } } },
             },
           })
-        if (installed) expect(yield* stamp(path.join(fx.store, "index"))).toEqual(installed)
         if (fault === "remove") expect(yield* stamp(saved)).toEqual(source)
         fx.control.fault = ""
         if (fault === "remove") yield* Effect.promise(() => fs.rename(saved, fx.index))
         const recovered = yield* fx.checked(snapshot)
         expect((yield* fx.blob(recovered, "tracked.txt")).toString()).toBe("after\n")
-        // The use/release finalizer owns an acquired operation index; no stronger acquisition-cleanup claim.
-        if (fault === "install")
-          expect(
-            (yield* Effect.promise(() => fs.readdir(fx.store))).filter((name) => name.startsWith("index.opencode-")),
-          ).toEqual([])
       }).pipe(fx.provide)
     }),
   )
 }
+
+it.live("optional index install failure returns the correct tree and invalidates capture reuse", () =>
+  Effect.gen(function* () {
+    const fx = yield* fixture()
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      yield* fx.checked(snapshot)
+      const installed = yield* stamp(path.join(fx.store, "index"))
+      yield* Effect.promise(() => fs.writeFile(path.join(fx.project, "tracked.txt"), "after\n"))
+      fx.control.fault = "install"
+      const captured = yield* fx.checked(snapshot)
+      expect((yield* fx.blob(captured, "tracked.txt")).toString()).toBe("after\n")
+      expect(fx.control.hits).toBe(4)
+      expect(yield* stamp(path.join(fx.store, "index"))).toEqual(installed)
+      expect(
+        (yield* Effect.promise(() => fs.readdir(fx.store))).filter((name) => name.startsWith("index.opencode-")),
+      ).toEqual([])
+      expect(fx.warnings).toEqual([])
+      const writes = fx.control.writes
+      fx.control.fault = ""
+      const recovered = yield* fx.checked(snapshot)
+      expect(recovered).toBe(captured)
+      expect((yield* fx.blob(recovered, "tracked.txt")).toString()).toBe("after\n")
+      expect(fx.control.writes).toBe(writes + 1)
+      // A clean cache-hit capture must also invalidate reuse when installing its private index fails.
+      // Otherwise the next ordinary call can return lastCaptures without a fresh write-tree.
+      fx.control.fault = "install"
+      expect(yield* fx.checked(snapshot)).toBe(recovered)
+      expect(fx.control.hits).toBe(8)
+      const clean = fx.control.writes
+      fx.control.fault = ""
+      expect(yield* fx.checked(snapshot)).toBe(recovered)
+      expect(fx.control.writes).toBe(clean + 1)
+      expect(fx.warnings).toEqual([])
+    }).pipe(fx.provide)
+  }),
+)
 
 for (const kind of ["indexless", "nonGit"] as const)
   it.live(`${kind} is not a disguised preparation failure`, () =>

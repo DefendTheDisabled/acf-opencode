@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { LanguageModel, LLM, LLMEvent } from "@opencode/ai"
+import { AIError, LanguageModel, LLM, LLMEvent, TransportError } from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -13,6 +13,7 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStep } from "@opencode/core/session/runner/step"
@@ -22,7 +23,8 @@ import { ToolOutput } from "@opencode/core/tool-output"
 import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { asc, eq } from "drizzle-orm"
-import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer, Option, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(
@@ -34,6 +36,147 @@ const it = testEffect(
     TestLLM.testLayer(),
   ),
 )
+
+for (const failed of [false, true])
+  it.effect(
+    failed
+      ? "known snapshot failure is durable while the provider is silent"
+      : "RecoverFull does not wait for a healthy pending capture or publish Started",
+    () =>
+      Effect.gen(function* () {
+        const db = (yield* Database.Service).db
+        const bus = yield* Bus.Service
+        const llm = yield* TestLLM.Test
+        const sessionID = Session.ID.create()
+        const assistantMessageID = SessionMessage.ID.create()
+        const capturing = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const published = yield* Deferred.make<void>()
+        const provider = yield* Deferred.make<void>()
+        yield* db
+          .insert(ProjectTable)
+          .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+          .run()
+        yield* db
+          .insert(SessionTable)
+          .values({
+            id: sessionID,
+            project_id: Project.ID.global,
+            slug: "step",
+            directory: "/project",
+            version: "test",
+          })
+          .run()
+        yield* bus.subscribe([SessionEvent.Step.Started]).pipe(
+          Stream.filter((event) => event.data.sessionID === sessionID),
+          Stream.take(1),
+          Stream.runForEach(() => Deferred.succeed(published, undefined)),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+        const steps = yield* SessionStep.make.pipe(
+          Effect.provide(
+            Layer.mock(Snapshot.Service)({
+              scopeKey: sessionID,
+              isEnabled: () => true,
+              capture: () =>
+                Deferred.succeed(capturing, undefined).pipe(
+                  Effect.andThen(
+                    failed
+                      ? Effect.fail(
+                          new Snapshot.Error({
+                            operation: "capture",
+                            code: "refresh",
+                            message: "fixture capture failure",
+                          }),
+                        )
+                      : Deferred.await(release).pipe(Effect.as(Snapshot.ID.make("before"))),
+                  ),
+                ),
+              files: () => Effect.succeed([]),
+            }),
+          ),
+        )
+        const model = SessionRunnerModel.resolved(
+          LanguageModel.make({ id: "test-model", provider: "test", route: OpenAIChat.route }),
+          {
+            capabilities: { tools: true, input: ["text"], output: ["text"] },
+            limit: { context: 100_000, output: 1_000 },
+            cost: [],
+          },
+        )
+        yield* llm.push(
+          failed
+            ? TestLLM.hangAfter()
+            : Stream.unwrap(
+                Deferred.await(capturing).pipe(
+                  Effect.as(
+                    TestLLM.failAfter(
+                      new AIError({
+                        reason: new TransportError({
+                          message: "Continuation rejected",
+                          transport: "websocket",
+                          operation: "read",
+                          phase: "receive",
+                          delivery: "rejected",
+                          recovery: "retry-full",
+                        }),
+                      }),
+                    ),
+                  ),
+                ),
+              ).pipe(Stream.ensuring(Deferred.succeed(provider, undefined))),
+        )
+        const running = yield* steps
+          .attempt({
+            isLocationClosed: () => false,
+            sessionID,
+            assistantMessageID,
+            agent: Agent.defaultID,
+            model,
+            prepared: {
+              retry: () => Effect.void,
+              request: LLM.request({ model: model.model, prompt: "Fixture" }),
+              options: {},
+              executeTool: () => Effect.die("No tool expected"),
+            },
+            retry: () => Effect.succeed({ retry: false }),
+            recoverContinuation: true,
+            recoverOverflow: Effect.succeed(false),
+          })
+          .pipe(Effect.forkScoped({ startImmediately: true }))
+        if (failed) {
+          yield* Deferred.await(published)
+          const row = yield* db
+            .select()
+            .from(SessionMessageTable)
+            .where(eq(SessionMessageTable.id, assistantMessageID))
+            .get()
+          expect(row?.data).toMatchObject({
+            snapshotCoverage: { status: "uncovered" },
+            snapshotNotice: { notice: "first", acknowledge: true },
+          })
+          expect(running.pollUnsafe()).toBeUndefined()
+          yield* Fiber.interrupt(running)
+          return
+        }
+        // Time out only the observer, not the attempt: old code waits in its masked region. Release it
+        // before asserting, so a natural RED cannot strand that fiber during fixture disposal.
+        const observed = yield* Fiber.await(running).pipe(
+          Effect.timeoutOption("1 second"),
+          Effect.forkChild({ startImmediately: true }),
+        )
+        yield* Deferred.await(provider)
+        yield* TestClock.adjust("1 second")
+        const completed = yield* Fiber.join(observed)
+        yield* Deferred.succeed(release, undefined)
+        yield* Fiber.await(running)
+        expect(completed).toEqual(Option.some(Exit.succeed(SessionStep.Outcome.RecoverFull())))
+        expect(
+          yield* db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, assistantMessageID)).get(),
+        ).toBeUndefined()
+        expect(yield* llm.requests()).toHaveLength(1)
+      }),
+  )
 
 for (const snapshotFailure of ["none", "start", "end", "files"] as const)
   for (const fixture of [
