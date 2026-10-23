@@ -27,7 +27,7 @@ export interface ExternalDirectoryAuthorization {
   /** Lexical directory used as the external approval boundary. */
   readonly directory: AbsolutePath
   readonly resource: string
-  readonly save: string
+  readonly save?: string
 }
 
 export interface Target {
@@ -127,7 +127,10 @@ const layer = Layer.effect(
           action: "external_directory",
           directory,
           resource: slash(path.join(directory, "*")),
-          save: slash(path.join((yield* Project.root(fs, directory)) ?? directory, "*")),
+          // There is no native escape syntax for literal * or ? in a directory name (possible on POSIX).
+          save: /[?*]/.test(directory)
+            ? undefined
+            : slash(path.join((yield* Project.root(fs, directory)) ?? directory, "*")),
         },
       } satisfies Target
     })
@@ -191,7 +194,10 @@ const layer = Layer.effect(
       yield* permission.assert({
         action: "external_directory",
         resources: external.map((item) => item.resource),
-        save: external.map((item) => item.save),
+        // An Always must cover the complete batch, not silently persist only its representable subset.
+        save: reviewed.every((target) => target.externalDirectory?.save !== undefined)
+          ? external.flatMap((item) => (item.save === undefined ? [] : [item.save]))
+          : [],
         ...(metadata === undefined ? {} : { metadata }),
         ...invocation(context),
       })

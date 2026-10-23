@@ -10,7 +10,8 @@ import { ShellSelect } from "./select.js"
 import { lazy } from "../util/lazy.js"
 import { Wildcard } from "../util/wildcard.js"
 
-type Part = { type: string; text: string }
+type Part = { type: string; text: string; raw?: string }
+type Argument = { text: string; literal: boolean; unsavable?: true }
 const CWD = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"])
 const FILES = new Set([
   "rm",
@@ -51,7 +52,7 @@ const POWERSHELL_PATH_FLAG_RE =
 export type Result = {
   commands: Array<{ resource: string; save: string }>
   directories: string[]
-  paths?: Array<{ path: string; kind?: "directory" }>
+  paths?: Array<{ path: string; kind?: "directory" | "pattern"; literal?: true; unsavable?: true }>
 }
 
 type Options = { portable?: boolean; wasm?: typeof shellParserWasm; env?: NodeJS.ProcessEnv }
@@ -222,11 +223,25 @@ const scanLegacy = Effect.fnUntraced(function* (command: string, shell: string, 
             if (tokens.length === 0) return result
             const name = powershell || cmd ? tokens[0].toLowerCase() : tokens[0]
             if (CWD.has(name)) {
-              result.directories.push(...directoryArgs(command, powershell, cwd, shell, options?.env))
+              const args = directoryArgs(command, powershell, cwd, shell, options?.env)
+              for (const arg of args) {
+                const selected = operand(arg, cmd)
+                if (selected.some((item) => item.kind === "pattern" || item.literal)) {
+                  ;(result.paths ??= []).push(
+                    ...selected.map((item) =>
+                      item.kind === "pattern" ? item : { ...item, kind: "directory" as const },
+                    ),
+                  )
+                  continue
+                }
+                result.directories.push(arg.text)
+              }
               return result
             }
             if (FILES.has(name) || (cmd && CMD_FILES.has(name)) || (powershell && PS_LIST.has(name))) {
-              const paths = directoryArgs(command, powershell, cwd, shell, options?.env).flatMap(operand)
+              const paths = directoryArgs(command, powershell, cwd, shell, options?.env).flatMap((arg) =>
+                operand(arg, cmd),
+              )
               if (paths.length) (result.paths ??= []).push(...paths)
             }
             result.commands.push({
@@ -295,6 +310,7 @@ export const scanPortable = Effect.fnUntraced(function* (
             })
           : (CWD.has(head) ? item.rawWords : words).map((text, index) => ({
               type: "word",
+              raw: text,
               // Only literal quoting resolves to a static directory.
               text: text.startsWith("$'") || (!/[$`~\\]/.test(text) && /['"]/.test(text)) ? item.words[index] : text,
             })),
@@ -304,10 +320,19 @@ export const scanPortable = Effect.fnUntraced(function* (
         options?.env,
       )
       if (CWD.has(head)) {
-        output.directories.push(...args)
+        for (const arg of args) {
+          const selected = operand(arg, cmd)
+          if (selected.some((item) => item.kind === "pattern" || item.literal)) {
+            ;(output.paths ??= []).push(
+              ...selected.map((item) => (item.kind === "pattern" ? item : { ...item, kind: "directory" as const })),
+            )
+            continue
+          }
+          output.directories.push(arg.text)
+        }
         continue
       }
-      const paths = args.flatMap(operand)
+      const paths = args.flatMap((arg) => operand(arg, cmd))
       if (paths.length) (output.paths ??= []).push(...paths)
     }
     const selected = prefix(words.slice(0, PREFIX_LENGTH))
@@ -361,11 +386,17 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
           !(ShellSelect.name(shell) === "cmd" && part.text.startsWith("/")) &&
           !(command[0]?.text === "chmod" && part.text.startsWith("+")),
       )
-      .map((part) => directoryArgument(part.text, powershell, cwd, shell, env))
-      .filter((part) => part !== undefined)
+      .flatMap((part): Argument[] => {
+        const text = directoryArgument(part.text, powershell, cwd, shell, env)
+        if (text === undefined) return []
+        const raw = part.raw ?? part.text
+        // Mixed quoting/escaping is not a static glob proof. Keep its name, but do not persist inferred breadth.
+        const unsavable = ShellSelect.name(shell) !== "cmd" && /['"\\]/.test(raw) && /[?*[]/.test(raw)
+        return [{ text, literal: false, ...(unsavable ? { unsavable: true } : {}) }]
+      })
 
-  const directories: string[] = []
-  let path = false
+  const directories: Argument[] = []
+  let path: { literal: boolean } | undefined
   let endOfParameters = false
   for (const part of command.slice(1)) {
     if (!endOfParameters && part.text === "--") {
@@ -374,16 +405,19 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
     }
     if (path) {
       const value = directoryArgument(part.text, powershell, cwd, shell, env)
-      if (value) directories.push(value)
-      path = false
+      if (value) directories.push({ text: value, literal: path.literal })
+      path = undefined
       continue
     }
     if (!endOfParameters && part.type === "command_parameter") {
-      path = POWERSHELL_PATH_FLAG_RE.test(part.text) || /^-destination:?$/i.test(part.text)
+      path =
+        POWERSHELL_PATH_FLAG_RE.test(part.text) || /^-destination:?$/i.test(part.text)
+          ? { literal: /^-(?:l|psp|destination)/i.test(part.text) }
+          : undefined
       continue
     }
     const value = directoryArgument(part.text, powershell, cwd, shell, env)
-    if (value) directories.push(value)
+    if (value) directories.push({ text: value, literal: false })
   }
   return directories
 }
@@ -426,17 +460,15 @@ function environment(key: string, env = process.env) {
 }
 
 /** Only static filesystem operands: this deliberately does not interpret arbitrary shell programs. */
-function operand(value: string): NonNullable<Result["paths"]> {
-  const provider = /^([A-Za-z]+)::(.*)$/.exec(value)
-  const text = provider ? (provider[1].toLowerCase() === "filesystem" ? provider[2] : undefined) : value
+function operand(value: Argument, cmd: boolean): NonNullable<Result["paths"]> {
+  const provider = /^([A-Za-z]+)::(.*)$/.exec(value.text)
+  const text = provider ? (provider[1].toLowerCase() === "filesystem" ? provider[2] : undefined) : value.text
   if (!text || /^[A-Za-z]{2,}:(?![\\/])/.test(text)) return []
-  const wildcard = /[?*[]/.exec(text)
+  const wildcard = (cmd ? /[?*]/ : /[?*[]/).test(text)
   if (!wildcard) return [{ path: text }]
-  if (wildcard.index === 0) return []
-  const prefix = text.slice(0, wildcard.index)
-  const separator = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"))
-  if (separator < 0) return [{ path: ".", kind: "directory" }]
-  return [{ path: prefix.slice(0, separator + 1), kind: "directory" }]
+  return value.literal
+    ? [{ path: text, literal: true }]
+    : [{ path: text, kind: "pattern", ...(value.unsavable ? { unsavable: true } : {}) }]
 }
 
 function prefix(tokens: string[]) {
