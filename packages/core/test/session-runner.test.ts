@@ -8360,6 +8360,41 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     )
   }
 
+  // The recorded boundary (CP-053 §3.7, revision row 0.11): recovery answers only the content-filter finish. A typed
+  // content-policy failure ends the turn as upstream does, even on a model with a configured fallback and even after
+  // output, because the error does not tell a rejected request from a blocked reply. Its content is still not replayed.
+  for (const output of [false, true]) {
+    scenario(
+      `a typed content-filter failure ${output ? "after" : "before"} output on a configured model ends the turn without recovery`,
+      function* (s) {
+        yield* configure(PAIR)
+        const failure = new AIError({
+          reason: new ContentPolicyError({ message: "Request declined by the content policy" }),
+        })
+        yield* s.llm.push(
+          output
+            ? failedAfterText(failure.reason, "Streamed before the block")
+            : TestLLM.failAfter(failure, LLMEvent.stepStart({ index: 0 })),
+        )
+        expect((yield* s.runPrompt("Blocked").pipe(Effect.flip)).message).toContain(
+          "Request declined by the content policy",
+        )
+
+        // No retry (ContentPolicy is not retryable by default), no recovery record, no switch to the fallback.
+        expect(requestedModels(s)).toEqual(["fake-model"])
+        expect((yield* records(s)).length).toBe(0)
+        expect((yield* s.context).some((message) => message.type === "model-switched")).toBe(false)
+
+        // The next prompt is served by the selection with its content left out.
+        yield* s.llm.push(TestLLM.text("Next", "text-next"))
+        yield* s.runPrompt("Again")
+        expect(requestedModels(s)).toEqual(["fake-model", "fake-model"])
+        expect(requestTexts(s.requests[1])).not.toContain("Streamed before the block")
+        expect(userTexts(s.requests[1]!)).toEqual(["Blocked", "Again"])
+      },
+    )
+  }
+
   scenario("an accepted answer's text is replayed beside an excluded typed refusal", function* (s) {
     yield* s.llm.push(TestLLM.text("Accepted answer", "text-accepted"))
     yield* s.runPrompt("First")
