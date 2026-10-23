@@ -504,8 +504,13 @@ const make = (options?: Options) =>
               ? Effect.failCause(failure)
               : // Slice-3 audit M2: a failed run is sealed too before it is reported, so no follow-up joins the run
                 // being reported, and a follow-up that joined first is drained into it rather than left running with
-                // no route for its answer. A failure of that drain is logged; the first cause is the one reported.
-                settle.pipe(
+                // no route for its answer. The input the failed drain left in place is not retried by this drain (a
+                // follow-up's own wake may still run it, as natively). A failure of the drain is logged; the first
+                // cause is the one reported.
+                SessionInbox.nextPromotable(db, child, "input").pipe(
+                  Effect.flatMap((left) =>
+                    jobs.seal(child, generation.value).pipe(Effect.andThen(quiesce(child, left?.id))),
+                  ),
                   Effect.catchCause((again) =>
                     Cause.hasInterruptsOnly(again)
                       ? Effect.failCause(again)
