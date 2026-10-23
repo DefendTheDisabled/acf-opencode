@@ -1,4 +1,4 @@
-import { createMemo, onMount } from "solid-js"
+import { createMemo, createSignal, onMount, Show } from "solid-js"
 import type { RGBA } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import type { SessionInfo } from "@opencode/client"
@@ -67,27 +67,55 @@ export function sessionTreeTitle(session: SessionInfo, depth: number) {
   return agent ? `${Locale.titlecase(agent)}: ${clean}` : clean
 }
 
-// Sessions arrive in the store as they are created or visited; after a restart a deep family may be only partly
-// loaded. Opening the tree loads it level by level (one child-list read per session, at most FAMILY_LIMIT sessions);
-// rows appear as they arrive. Failures leave what is already shown.
-const FAMILY_LIMIT = 200
+// Sessions arrive in the store as they are created or visited, so after a restart, or when a subagent is opened
+// directly, the family may be only partly loaded. Opening the tree first loads missing ancestors, then the family one
+// level at a time (one child-list read per session, the reads of a level in parallel, at most FAMILY_LIMIT sessions).
+// Rows appear as they arrive; the dialog says while it is loading and when something could not be loaded.
+export const FAMILY_LIMIT = 200
 
-export async function loadFamily(data: ReturnType<typeof useData>, rootID: string) {
-  const seen = new Set<string>()
-  const queue = [rootID]
-  while (queue.length > 0 && seen.size < FAMILY_LIMIT) {
-    const id = queue.shift()!
-    if (seen.has(id)) continue
-    seen.add(id)
-    const loaded = await data.session.sync(id, { children: true }).then(
-      () => true,
-      () => false,
-    )
-    if (!loaded) continue
-    for (const session of data.session.list()) if (session.parentID === id) queue.push(session.id)
+export type FamilyLoad = { state: "loading" } | { state: "done"; failed: number; truncated: boolean }
+
+export async function loadFamily(data: ReturnType<typeof useData>, sessionID: string): Promise<FamilyLoad> {
+  let failed = 0
+  const climbed = new Set<string>()
+  let top = data.session.get(sessionID)
+  while (top?.parentID && !climbed.has(top.parentID)) {
+    climbed.add(top.parentID)
+    const parentID = top.parentID
+    if (!data.session.get(parentID)) {
+      const ok = await data.session.sync(parentID).then(
+        () => true,
+        () => false,
+      )
+      if (!ok) {
+        failed++
+        break
+      }
+    }
+    top = data.session.get(parentID)
   }
+  const seen = new Set<string>()
+  let level = [data.session.root(sessionID) ?? sessionID]
+  while (level.length > 0 && seen.size < FAMILY_LIMIT) {
+    const batch = level.filter((id) => !seen.has(id)).slice(0, FAMILY_LIMIT - seen.size)
+    for (const id of batch) seen.add(id)
+    const results = await Promise.all(
+      batch.map((id) =>
+        data.session.sync(id, { children: true }).then(
+          () => true,
+          () => false,
+        ),
+      ),
+    )
+    failed += results.filter((ok) => !ok).length
+    const parents = new Set(batch.filter((_, index) => results[index]))
+    level = data.session
+      .list()
+      .filter((session) => session.parentID !== undefined && parents.has(session.parentID))
+      .map((session) => session.id)
+  }
+  return { state: "done", failed, truncated: level.some((id) => !seen.has(id)) }
 }
-
 export function DialogSessionTree() {
   const dialog = useDialog()
   const route = useRoute()
@@ -121,21 +149,21 @@ export function DialogSessionTree() {
         value: id,
         // Dialog width less the list insets, gutter, time and short ID.
         titleWidth: Math.max(16, Math.min(88, dimensions().width) - 34),
-        footerView: (color: RGBA) => (
+        footerView: (color: () => RGBA) => (
           <box flexDirection="row">
-            <text fg={color} wrapMode="none">
+            <text fg={color()} wrapMode="none">
               {Locale.time(row.session.time.updated)}{" "}
             </text>
-            <box
+            <text
+              fg={color()}
+              wrapMode="none"
               onMouseUp={(event: { stopPropagation(): void }) => {
                 event.stopPropagation()
                 copy(id)
               }}
             >
-              <text fg={color} wrapMode="none">
-                {formatSessionIdShort(id)}
-              </text>
-            </box>
+              {formatSessionIdShort(id)}
+            </text>
           </box>
         ),
         gutter: sessionStatusGutter(
@@ -148,9 +176,23 @@ export function DialogSessionTree() {
     }),
   )
 
+  const [load, setLoad] = createSignal<FamilyLoad>({ state: "loading" })
   onMount(() => {
     dialog.setSize("large")
-    void loadFamily(data, rootID())
+    void loadFamily(data, current.sessionID).then(setLoad)
+  })
+  // At the root, start on the newest subagent (v1's first child), so Enter goes straight there; inside a subagent,
+  // on the session on screen.
+  const focus = createMemo(() => {
+    if (data.session.get(current.sessionID)?.parentID) return current.sessionID
+    return options()[1]?.value ?? current.sessionID
+  })
+  const note = createMemo(() => {
+    const value = load()
+    if (value.state === "loading") return "Loading the family…"
+    if (value.failed > 0) return `${value.failed} session${value.failed === 1 ? "" : "s"} could not be loaded`
+    if (value.truncated) return `Showing the first ${FAMILY_LIMIT} sessions`
+    return undefined
   })
 
   return (
@@ -159,6 +201,8 @@ export function DialogSessionTree() {
       options={options()}
       renderFilter={false}
       current={current.sessionID}
+      focusTarget={focus()}
+      footer={<Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>}
       onSelect={(option) => {
         route.navigate({ type: "session", sessionID: option.value })
         dialog.clear()

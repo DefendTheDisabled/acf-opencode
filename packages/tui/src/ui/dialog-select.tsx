@@ -104,9 +104,10 @@ export interface DialogSelectOption<T = any> {
   footer?: JSX.Element | string
   /**
    * ACF CP-ocp-070: a footer drawn as given rather than inside a text node, so it can hold its own click targets
-   * (which stop propagation to keep the row's click from also selecting). Called with the row's secondary colour.
+   * (which stop propagation to keep the row's click from also selecting). Called once with an accessor for the row's
+   * secondary colour, so selecting the row (which changes the colour) does not rebuild it mid-click.
    */
-  footerView?: (color: RGBA) => JSX.Element
+  footerView?: (color: () => RGBA) => JSX.Element
   footerColor?: RGBA
   /** Cells the footer extends into the row's right padding, e.g. 2 for a `DialogSelectChoice` so its value lines up with plain footers. */
   footerOverhang?: number
@@ -893,7 +894,7 @@ function DialogSelectRow(props: {
   active: boolean
   current: boolean
   footer?: JSX.Element | string
-  footerView?: (color: RGBA) => JSX.Element
+  footerView?: (color: () => RGBA) => JSX.Element
   footerColor?: RGBA
   footerOverhang?: number
   titleWidth?: number
@@ -966,7 +967,7 @@ function DialogSelectRow(props: {
         </box>
       </Show>
       <Show when={props.footerView}>
-        <box flexShrink={0}>{props.footerView?.(secondary())}</box>
+        <box flexShrink={0}>{props.footerView?.(secondary)}</box>
       </Show>
     </box>
   )

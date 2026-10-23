@@ -1436,8 +1436,11 @@ export function Session(props: {
       id: "session.child.first",
       group: "Session",
       run: () => {
-        // Tree mode keeps the key's meaning, "see the subagents", on the session tree.
+        // Tree mode keeps the key's meaning, "see the subagents", on the session tree. At the root it only opens
+        // from an empty prompt, so Down in a draft never covers it with a dialog; clicks and the palette use
+        // session.tree, which always opens.
         if (treeMode()) {
+          if (!session()?.parentID && (promptRef.current?.current.text ?? "") !== "") return
           setComposer("open", false)
           openTree()
           return
@@ -1636,7 +1639,7 @@ export function Session(props: {
         >
           <Show when={session()}>
             <Show when={treeMode() && session()?.parentID}>
-              <SubagentHeader sessionID={route.sessionID} />
+              <SubagentHeader sessionID={route.sessionID} width={contentWidth()} />
             </Show>
             <box flexGrow={1} minHeight={0} position="relative">
               <scrollbox

@@ -68,7 +68,7 @@ test("tree mode: subagent count opens the tree, shell count opens the shells, ac
     expect(frame).not.toContain("↓ 1 subagent")
     await app.mockMouse.click(frame.indexOf("1 subagent") + 1, 0)
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
-    expect(dispatched).toEqual(["session.child.first", "session.shells"])
+    expect(dispatched).toEqual(["session.tree", "session.shells"])
   } finally {
     app.renderer.destroy()
   }

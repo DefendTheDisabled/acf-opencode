@@ -102,7 +102,7 @@ export function PromptFooter(props: {
                       <box
                         flexShrink={0}
                         flexDirection="row"
-                        onMouseUp={() => props.context.keymap.dispatch("session.child.first")}
+                        onMouseUp={() => props.context.keymap.dispatch("session.tree")}
                       >
                         <Spinner color={props.context.theme.hue.accent[500]}>{value()}</Spinner>
                       </box>

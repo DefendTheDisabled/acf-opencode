@@ -97,7 +97,7 @@ function HeaderButton(props: { onClick: () => void; children: JSX.Element }) {
   )
 }
 
-export function SubagentHeader(props: { sessionID: string }) {
+export function SubagentHeader(props: { sessionID: string; width?: number }) {
   const data = useData()
   const route = useRoute()
   const theme = useTheme()
@@ -106,8 +106,9 @@ export function SubagentHeader(props: { sessionID: string }) {
   const keymap = Keymap.use()
   const shortcuts = Keymap.useShortcuts()
   const dimensions = useTerminalDimensions()
-  // Border, padding and the session column's own padding.
-  const width = createMemo(() => Math.max(20, dimensions().width - (dimensions().width < 44 ? 6 : 8)))
+  // The session column's own width (a terminal pane or a vertical tab rail narrows it), less the border and padding;
+  // the terminal width only when the column's is not given.
+  const width = createMemo(() => Math.max(20, (props.width ?? dimensions().width - 4) - 4))
 
   const session = createMemo(() => data.session.get(props.sessionID))
   const path = createMemo(() => sessionPath((id) => data.session.get(id), props.sessionID))
