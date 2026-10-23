@@ -474,6 +474,7 @@ it.live(
         })
         expect(yield* stamp(path.join(fx.project, name))).toEqual(before)
         const included = yield* fx.checked(snapshot)
+        expect(yield* fx.tree(included)).toContain(name)
         expect((yield* fx.blob(included, name)).equals(bytes)).toBe(true)
         expect(fx.control.queries).toHaveLength(5)
         yield* Effect.promise(async () => {

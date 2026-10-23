@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   AIError,
+  CacheHint,
   CompactionPart,
   CompactionCheckpointResponse,
   ContentPolicyError,
@@ -19,6 +20,7 @@ import {
 } from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { AnthropicMessages, OpenAIResponses } from "@opencode/ai/protocols"
+import { AnthropicMessagesBody } from "@opencode/ai/protocols/anthropic-messages"
 import { compileRequest } from "@opencode/ai/route/client"
 import { TestLLM } from "@opencode/ai/testing"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
@@ -47,6 +49,7 @@ import { SessionNotice } from "@opencode/core/session/notice"
 import { SessionContentFilter } from "@opencode/core/session/content-filter"
 import { TuiEvent } from "@opencode/schema/tui-event"
 import { SessionRevert } from "@opencode/core/session/revert"
+import { SessionSnapshot } from "@opencode/core/session/snapshot-coverage"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
@@ -218,6 +221,9 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     }).pipe(Effect.andThen(Deferred.succeed(barrier.release, undefined)), Effect.asVoid)
   return {
     currentModel: model,
+    snapshotEnabled: false,
+    snapshotError: false,
+    snapshotScope: crypto.randomUUID(),
     compaction,
     replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
     // A second resolvable model with its own route, for fallbacks that `replacement` (OpenAI Chat) cannot stand for.
@@ -432,7 +438,31 @@ const layer = Layer.unwrap(
       small: () => Effect.undefined,
     })
     const replacements: LayerNode.Replacements = [
-      Snapshot.node.replace(Snapshot.noopLayer),
+      Snapshot.node.replace(
+        Layer.effect(
+          Snapshot.Service,
+          Effect.gen(function* () {
+            const noop = yield* Snapshot.Service.pipe(Effect.provide(Snapshot.noopLayer))
+            return Snapshot.Service.of({
+              ...noop,
+              scopeKey: state.snapshotScope,
+              isEnabled: () => state.snapshotEnabled,
+              capture: () =>
+                !state.snapshotEnabled
+                  ? noop.capture()
+                  : state.snapshotError
+                    ? Effect.fail(
+                        new Snapshot.Error({
+                          operation: "capture",
+                          code: "prepare",
+                          message: "fixture snapshot failure",
+                        }),
+                      )
+                    : Effect.succeed(Snapshot.ID.make("healthy")),
+            })
+          }),
+        ),
+      ),
       LayerNodePlatform.llmClient.replace(TestLLM.clientLayer.pipe(Layer.provide(testLLM))),
       SessionRunnerModel.node.replace(models),
       InstructionBuiltIns.node.replace(systemContext),
@@ -5359,6 +5389,124 @@ describe("SessionRunnerLLM", () => {
     expect(eventTypes).not.toContain("session.retry.scheduled.1")
     expect(s.requests).toHaveLength(1)
   })
+
+  for (const child of [false, true])
+    for (const cache of ["auto", "manual"] as const)
+      scenario(
+        `B2 assembled ${child ? "child" : "root"} primary request preserves ${cache} cache with step limit and two tails`,
+        function* (s) {
+          const agents = yield* Agent.Service
+          const hooks = yield* PluginHooks.Service
+          yield* agents.transform((editor) =>
+            editor.update(Agent.ID.make("build"), (agent) => {
+              agent.steps = 1
+            }),
+          )
+          s.currentModel = AnthropicMessages.route.model({ id: "claude-sonnet-4-5", provider: "fake" })
+          if (child)
+            yield* s.db
+              .update(SessionTable)
+              .set({ parent_id: otherSessionID })
+              .where(eq(SessionTable.id, sessionID))
+              .run()
+          yield* hooks.register("session", "context", (event) =>
+            Effect.sync(() => {
+              // Remove the fixture's earlier hints: exercise automatic placement, or exactly one explicit manual hint.
+              const index = event.messages.findLastIndex((message) => !message.requestOnly)
+              event.messages = event.messages.map((input, ordinal) => {
+                const message = Message.make(input)
+                return new Message({
+                  ...message,
+                  content: message.content.map((part, position) => ({
+                    ...part,
+                    cache:
+                      cache === "manual" && ordinal === index && position === message.content.length - 1
+                        ? new CacheHint({ type: "ephemeral" })
+                        : undefined,
+                  })),
+                })
+              })
+              event.tail?.push(Message.user("Plugin request-only tail"))
+            }),
+          )
+          yield* s.llm.push(TestLLM.text("Healthy answer", "healthy"))
+          yield* s.runPrompt("Healthy request")
+          s.snapshotEnabled = true
+          s.snapshotError = true
+          yield* s.llm.push(TestLLM.text("First affected answer", "affected"))
+          yield* s.runPrompt("First affected request")
+          const started = yield* s.bus.subscribe(SessionEvent.Step.Started).pipe(
+            Stream.filter((event) => event.data.sessionID === sessionID),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          yield* s.llm.push(
+            Stream.unwrap(
+              Fiber.join(started).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    s.snapshotError = false
+                  }),
+                ),
+                Effect.as(Stream.fromIterable(TestLLM.text("Recovered answer", "recovered"))),
+              ),
+            ),
+          )
+          yield* s.runPrompt("Current affected request")
+          yield* s.llm.push(TestLLM.text("Later answer", "later"))
+          yield* s.runPrompt("Later request")
+          expect(s.requests).toHaveLength(4)
+          for (const [index, request] of s.requests.entries()) {
+            // Native "none" disables automatic placement but retains explicit manual CacheHints.
+            const encoded = yield* compileRequest(
+              LLMRequest.update(request, { cache: cache === "manual" ? "none" : "auto" }),
+            )
+            const body = yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(encoded.body)
+            const blocks = body.messages.flatMap((message) =>
+              message.content
+                .filter((part) => part.type === "text")
+                .map((part) => ({ role: message.role, text: part.text, cached: part.cache_control !== undefined })),
+            )
+            const warning = blocks.filter((block) => block.text?.startsWith("[Snapshot]"))
+            expect(warning).toHaveLength(index === 2 ? 1 : 0)
+            const question = ["Healthy request", "First affected request", "Current affected request", "Later request"][
+              index
+            ]
+            expect(blocks.find((block) => block.text === question)?.cached).toBe(true)
+            expect(
+              blocks
+                .filter(
+                  (block) =>
+                    block.text?.includes("MAXIMUM STEPS REACHED") ||
+                    block.text?.startsWith("[Snapshot]") ||
+                    block.text === "Plugin request-only tail",
+                )
+                .every((block) => !block.cached),
+            ).toBe(true)
+            expect(blocks.at(-1)).toEqual({ role: "user", text: "Plugin request-only tail", cached: false })
+            if (index === 2) {
+              expect(request.messages.slice(-3).map((message) => message.role)).toEqual(["assistant", "user", "user"])
+              expect(request.messages.slice(-3).map((message) => message.requestOnly)).toEqual([true, true, true])
+              expect(blocks.slice(-3).map((block) => block.role)).toEqual(["assistant", "user", "user"])
+            }
+            if (index === 3) {
+              const recovery = request.messages.findIndex((message) =>
+                message.content.some((part) => part.type === "text" && part.text === SessionSnapshot.RECOVERED),
+              )
+              const later = request.messages.findIndex((message) =>
+                message.content.some((part) => part.type === "text" && part.text === "Later request"),
+              )
+              expect(recovery).toBeGreaterThanOrEqual(0)
+              expect(recovery).toBeLessThan(later)
+              expect(request.messages[recovery]).toMatchObject({ role: "user" })
+              expect(request.messages[recovery].requestOnly).not.toBe(true)
+            }
+          }
+          expect(
+            (yield* s.context).filter((message) => message.type === "assistant" && message.snapshotNotice?.resumed),
+          ).toMatchObject([{ snapshotCoverage: { status: "uncovered" } }])
+        },
+      )
 
   scenario("forces a text response on an agent's configured final step", function* (s) {
     const agents = yield* Agent.Service
