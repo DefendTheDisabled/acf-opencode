@@ -40,4 +40,52 @@ describe("named directory query matching", () => {
     expect(Permission.pattern({ [Permission.PATTERNS]: ["a"], [Permission.PREFIXES]: { a: -1 } }, "a")).toBe(0)
     expect(Permission.pattern({ [Permission.PATTERNS]: ["a"], [Permission.PREFIXES]: { a: 1 } }, "a")).toBe(1)
   })
+
+  // An ordinary read, edit, cwd or literal shell approval carries no pattern hint and asks for its folder as `dir/*`.
+  // That final star stands for the folder; a narrow `?` Allow (a saved named grant, or a configured rule) must not
+  // read it as one filename character and approve the whole folder.
+  test("an ordinary folder request's final separator-star is the folder, not one filename character", () => {
+    const allow = (resource: string): Permission.Ruleset => [
+      { action: "external_directory", resource, effect: "allow" },
+    ]
+    const ordinary = Permission.scoped({ action: "external_directory", metadata: undefined })
+
+    // Control: the native public evaluation is unchanged and still matches the request's raw text.
+    expect(Permission.evaluate("external_directory", "C:/x/*", allow("C:/x/?")).effect).toBe("allow")
+
+    // Either separator: the narrow Allow does not approve the folder, so the request asks.
+    expect(ordinary("C:/x/*", allow("C:/x/?")).effect).toBe("ask")
+    expect(ordinary("C:\\x\\*", allow("C:\\x\\?")).effect).toBe("ask")
+    // The narrow Allow no longer hides an earlier folder deny.
+    const shadowed: Permission.Ruleset = [
+      { action: "external_directory", resource: "C:/x/*", effect: "deny" },
+      ...allow("C:/x/?"),
+    ]
+    expect(ordinary("C:/x/*", shadowed).effect).toBe("deny")
+
+    // The scope it was saved for still matches: the same named query, and a concrete one-character name.
+    const named = Permission.scoped({
+      action: "external_directory",
+      metadata: { [Permission.PATTERNS]: ["C:/x/?"], [Permission.PREFIXES]: { "C:/x/?": 5 } },
+    })
+    expect(named("C:/x/?", allow("C:/x/?")).effect).toBe("allow")
+    expect(ordinary("C:/x/a", allow("C:/x/?")).effect).toBe("allow")
+
+    // Controls: a folder, a root or a real-character `?` Allow still answers the folder request.
+    expect(ordinary("C:/x/*", allow("C:/x/*")).effect).toBe("allow")
+    expect(ordinary("C:/x/*", allow("C:/**")).effect).toBe("allow")
+    expect(ordinary("C:/x/*", allow("C:/?/*")).effect).toBe("allow")
+    // Deny keeps native matching, other actions keep raw matching, and a star without a separator is no folder.
+    expect(ordinary("C:/x/*", [{ action: "external_directory", resource: "C:/x/?", effect: "deny" }]).effect).toBe(
+      "deny",
+    )
+    const read = Permission.scoped({ action: "read", metadata: undefined })
+    expect(read("C:/x/*", [{ action: "read", resource: "C:/x/?", effect: "allow" }]).effect).toBe("allow")
+    expect(ordinary("C:/x*", allow("C:/x?")).effect).toBe("allow")
+
+    // Known fail-safe edge, shared with v1: a rule `?` no longer matches a literal `*` in the folder's own name
+    // (possible on POSIX), so that folder asks; a literal `?` in the name is still matched.
+    expect(ordinary("/outside/lit*dir/*", allow("/outside/lit?dir/*")).effect).toBe("ask")
+    expect(ordinary("/outside/lit?dir/*", allow("/outside/lit?dir/*")).effect).toBe("allow")
+  })
 })
