@@ -44,6 +44,17 @@ const truncated = (text: string): TestLLM.Response => {
   )
 }
 
+// A response the provider refused (finish: content-filter).
+const refused = (text: string): TestLLM.Response => {
+  const id = `refused-${k++}`
+  return TestLLM.complete(
+    { reason: { normalized: "content-filter" } },
+    LLMEvent.textStart({ id }),
+    LLMEvent.textDelta({ id, text }),
+    LLMEvent.textEnd({ id }),
+  )
+}
+
 // The subagent tool part of a session's transcript, by position: status, error message and result text.
 const subagentPart = (w: { rt: WorldType["rt"] }, id: string, index = 0) =>
   w.rt.store.messages({ sessionID: id as never, order: "asc" }).pipe(
@@ -125,6 +136,13 @@ describe("CP-ocp-065 C-5 formatter", () => {
       expect(evidence.tool_output).toBe("input cut off")
       // Excerpts cannot open or close a notice envelope.
       expect(lines[2]).not.toContain("<subagent>")
+      // A refused step keeps its facts but none of its content (CP-ocp-053).
+      const refusal = step("refused words", { finish: "content-filter" }, [
+        { type: "reasoning", text: "refused thought" },
+        { type: "text", text: "refused words" },
+      ])
+      expect(SubagentCompletion.evidenceLine(refusal)).not.toMatch(/refused (words|thought)/)
+      expect(SubagentCompletion.evidence(refusal).finish).toBe("content-filter")
       expect(body).toContain(`${SubagentCompletion.EARLIER_HEADING}\n1. Message ${answer.id}:\nA0: an answer the caller never received`)
       const partial = body.slice(body.indexOf(SubagentCompletion.EARLIER_WORK) + SubagentCompletion.EARLIER_WORK.length + 1)
       expect(partial).toContain("code points omitted")
@@ -220,6 +238,42 @@ describe("CP-ocp-065 C-5 failure reports", () => {
           expect(part.error).not.toContain(other)
         }),
       ), 60_000)
+
+  // T-5b: a run whose drain completes on a refused step is a failure: a newer unclean step controls over the older
+  // clean reply, which stays partial work (switch off), and the refused content is evidence only.
+  it.live("T-5b: a completed run that ends refused reports the refusal, not the older reply", () =>
+    probe("T-5b-refused", (t) =>
+      Effect.gen(function* () {
+        const w: WorldType = yield* newWorld({
+          trace: t,
+          config: OFF,
+          wake: true,
+          rootPrompt: "[[R]] delegate",
+          steps: {
+            R: [() => callTool("subagent", { agent: "reviewer", description: "child C", prompt: "[[C]] task" }), () => say("R-final")],
+            C: [
+              () =>
+                sayWithHook(
+                  "A0: older clean reply",
+                  Effect.gen(function* () {
+                    yield* w.rt.sessions.prompt({ sessionID: t.idOf("C") as never, text: "[[C]] a follow-up" }).pipe(Effect.orDie, Effect.asVoid)
+                  }),
+                ),
+              () => refused("REFUSED-CONTENT"),
+            ],
+          },
+        })
+        yield* until("R final", () => Effect.sync(() => textsOf(t, "R").includes("R-final")))
+        yield* quiesce(w.rt)
+        const part = yield* subagentPart(w, w.root.id)
+        expect(part.status).toBe("error")
+        expect(part.error).toContain(`"finish":"content-filter"`)
+        expect(part.error.indexOf(SubagentCompletion.EARLIER_WORK)).toBeGreaterThan(part.error.indexOf("Failure evidence"))
+        expect(part.error).toContain("A0: older clean reply")
+        // Refused content is never replayed (CP-ocp-053).
+        expect(part.error).not.toContain("REFUSED-CONTENT")
+      }),
+    ), 60_000)
 
   // T-5b: a clean no-text reply after an earlier failure keeps the failure evidence (completed).
   it.live("T-5b: a clean no-text reply keeps the earlier failure's evidence", () =>

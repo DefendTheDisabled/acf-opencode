@@ -216,7 +216,11 @@ export function stepCause(message: SessionMessage.Assistant) {
  * tail excerpts of its text, reasoning and last tool output.
  */
 export function evidence(message: SessionMessage.Assistant) {
-  const texts = message.content.flatMap((part) => (part.type === "text" && part.text.length > 0 ? [part.text] : []))
+  // A refused step's content is never replayed (CP-ocp-053): its record keeps only facts, no excerpts.
+  const excerpts = message.finish !== "content-filter"
+  const texts = message.content.flatMap((part) =>
+    excerpts && part.type === "text" && part.text.length > 0 ? [part.text] : [],
+  )
   const reasoning = message.content.findLast((part) => part.type === "reasoning" && part.text.length > 0)
   const tool = message.content.findLast((part) => part.type === "tool")
   const output =
@@ -244,8 +248,8 @@ export function evidence(message: SessionMessage.Assistant) {
       part.type === "tool" ? [{ id: part.id, tool: part.name, status: part.state.status }] : [],
     ),
     ...(texts.length === 0 ? {} : { text: clip(texts.join("\n\n"), 512, 256) }),
-    ...(reasoning?.type === "reasoning" ? { reasoning: clip(reasoning.text, 512, 256) } : {}),
-    ...(output === undefined || output.length === 0 ? {} : { tool_output: clip(output, 512, 256) }),
+    ...(excerpts && reasoning?.type === "reasoning" ? { reasoning: clip(reasoning.text, 512, 256) } : {}),
+    ...(!excerpts || output === undefined || output.length === 0 ? {} : { tool_output: clip(output, 512, 256) }),
   }
 }
 
