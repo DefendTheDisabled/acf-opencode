@@ -108,7 +108,7 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
   const first = steps[0]
   const final = steps[steps.length - 1]
   if (!first || !final) return []
-  const running = input.active && final.completed === null
+  const running = input.active && end === undefined && final.completed === null
   if (!first.start || (!running && !final.end))
     return yield* new Snapshot.Error({
       operation: "diff",

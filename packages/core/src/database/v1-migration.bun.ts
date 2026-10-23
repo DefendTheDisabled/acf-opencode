@@ -421,11 +421,16 @@ export function transformSession(input: TransformInput): TransformResult {
         if (part.type !== "tool") return []
         return [migrateTool(part, item.row.time_created)]
       })
-      const start =
-        owned.flatMap((part) => (part.type === "step-start" && part.snapshot ? [part.snapshot] : []))[0] ??
-        owned.flatMap((part) => (part.type === "snapshot" ? [part.snapshot] : []))[0] ??
-        owned.flatMap((part) => (part.type === "patch" ? [part.hash] : []))[0]
-      const end = owned.flatMap((part) => (part.type === "step-finish" && part.snapshot ? [part.snapshot] : [])).at(-1)
+      const steps = owned.filter((part) => part.type === "step-start" || part.type === "step-finish")
+      const first = steps[0]
+      const start = steps.length
+        ? first?.type === "step-start"
+          ? first.snapshot
+          : undefined
+        : (owned.flatMap((part) => (part.type === "snapshot" ? [part.snapshot] : []))[0] ??
+          owned.flatMap((part) => (part.type === "patch" ? [part.hash] : []))[0])
+      const last = steps.at(-1)
+      const end = last?.type === "step-finish" ? last.snapshot : undefined
       const snapshotFiles = Array.from(new Set(owned.flatMap((part) => (part.type === "patch" ? part.files : []))))
       const finish = normalizeFinish(assistant.finish)
       return [

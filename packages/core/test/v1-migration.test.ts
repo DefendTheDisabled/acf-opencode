@@ -128,6 +128,77 @@ const transform = (messages: V1Migration.SourceMessage[], parts: V1Migration.Sou
 }
 
 describe("V1Migration.transformSession", () => {
+  const start = (snapshot?: string) => ({ type: "step-start", snapshot })
+  const finish = (snapshot?: string) => ({
+    type: "step-finish",
+    snapshot,
+    reason: "stop",
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  })
+  test.each([
+    {
+      name: "missing first start",
+      parts: [start(), finish("middle"), start("later"), finish("last")],
+      start: undefined,
+      end: "last",
+    },
+    {
+      name: "aborted trailing start",
+      parts: [start("first"), finish("middle"), start("later")],
+      start: "first",
+      end: undefined,
+    },
+    {
+      name: "missing last finish snapshot",
+      parts: [start("first"), finish("middle"), start("later"), finish()],
+      start: "first",
+      end: undefined,
+    },
+    {
+      name: "first part is a finish",
+      parts: [finish("middle"), start("later"), finish("last")],
+      start: undefined,
+      end: "last",
+    },
+    {
+      name: "step parts prevent snapshot fallback",
+      parts: [{ type: "snapshot", snapshot: "fallback" }, start(), finish("last")],
+      start: undefined,
+      end: "last",
+    },
+    {
+      name: "normal multi-step",
+      parts: [start("first"), finish("middle"), start("later"), finish("last")],
+      start: "first",
+      end: "last",
+    },
+    { name: "retry start", parts: [start("first"), start("first"), finish("last")], start: "first", end: "last" },
+    {
+      name: "no-step snapshot fallback",
+      parts: [{ type: "snapshot", snapshot: "fallback" }],
+      start: "fallback",
+      end: undefined,
+    },
+    { name: "no-step patch fallback", parts: [], start: "patch", end: undefined },
+  ])("keeps exact step boundary snapshots: $name", (input) => {
+    const parent = user("msg_boundary_parent")
+    const message = assistant("msg_boundary_assistant", parent.id)
+    const result = transform(
+      [parent, message],
+      [
+        ...input.parts.map((value, index) => part(`prt_${String(index).padStart(2, "0")}`, message.id, value)),
+        part("prt_99", message.id, { type: "patch", hash: "patch", files: ["a.ts", "b.ts"] }),
+      ],
+    )
+    const data = result.messages[1].data
+    if (input.start === undefined) expect(data).not.toHaveProperty("snapshot.start")
+    if (input.start !== undefined) expect(data).toHaveProperty("snapshot.start", input.start)
+    if (input.end === undefined) expect(data).not.toHaveProperty("snapshot.end")
+    if (input.end !== undefined) expect(data).toHaveProperty("snapshot.end", input.end)
+    expect(data).toHaveProperty("snapshot.files", ["a.ts", "b.ts"])
+    expect(data).not.toHaveProperty("snapshotCoverage")
+  })
   test("keeps all legacy authority unknown and retains failure/recovery evidence without per-step inference", () => {
     const parent = user("msg_legacy_parent")
     const finish = (id: string, owner: string, snapshot?: string) =>
