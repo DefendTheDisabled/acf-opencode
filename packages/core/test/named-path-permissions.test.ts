@@ -629,8 +629,9 @@ describe("CP062 DD-1 named paths through the shell authorization", () => {
       ),
     )
 
-    // The star in an ordinary directory request is plain text, so a native question-mark rule still covers it.
-    powershell(`${scanner}: an ordinary directory request still satisfies a configured question-mark rule`, () =>
+    // The final star of an ordinary directory request stands for the folder, not one filename character (ISC 5344).
+    // A narrow configured question-mark rule therefore no longer approves it; native public evaluation is unchanged.
+    powershell(`${scanner}: an ordinary directory request is not approved by a configured question-mark rule`, () =>
       withFixture(portable, (registry, fixture) =>
         Effect.gen(function* () {
           const folder = at(fixture.outside, "Artifacts_1")
@@ -639,11 +640,73 @@ describe("CP062 DD-1 named paths through the shell authorization", () => {
             registry,
             fixture,
             script(fixture, `Get-ChildItem -LiteralPath '${folder}' -Name`),
-            [],
+            ["reject"],
           )
-          expect(result.requests).toEqual([])
-          expect(result.exit).toMatchObject(completed)
-          expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
+          expect(result.requests.map(shape)).toEqual([
+            { resources: [`${folder}/*`], save: [`${folder}/*`], patterns: undefined },
+          ])
+          expect(declined(result.exit)).toBe(true)
+          expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(false)
+        }),
+      ),
+    )
+
+    // ISC 5344: an Always for the narrow `?` expression is not the folder approval that an ordinary literal path
+    // or the ordinary read seam asks for. Both carry no pattern hint and ask for the folder as `dir/*`.
+    powershell(`${scanner}: a saved narrow question mark does not approve an ordinary folder request`, () =>
+      withFixture(portable, (registry, fixture) =>
+        Effect.gen(function* () {
+          const saved = yield* PermissionSaved.Service
+          const persisted = saved.list().pipe(Effect.map((items) => items.map((item) => [item.action, item.resource])))
+          const folder = at(fixture.outside, "Artifacts_1")
+          const question = `${folder}/?`
+
+          const first = yield* drive(registry, fixture, script(fixture, listing(question)), ["always"])
+          expect(first.requests.map(shape)).toEqual([{ resources: [question], save: [question], patterns: [question] }])
+          expect(first.exit).toMatchObject(completed)
+          expect(yield* persisted).toEqual([["external_directory", question]])
+
+          // The scope it was saved for is still answered without asking.
+          const repeat = yield* drive(registry, fixture, script(fixture, listing(question)), [])
+          expect(repeat.requests).toEqual([])
+          expect(repeat.exit).toMatchObject(completed)
+
+          const literal = yield* drive(
+            registry,
+            fixture,
+            script(fixture, `Get-ChildItem -LiteralPath '${folder}' -Name`),
+            ["reject"],
+          )
+          expect(literal.requests.map(shape)).toEqual([
+            { resources: [`${folder}/*`], save: [`${folder}/*`], patterns: undefined },
+          ])
+          expect(declined(literal.exit)).toBe(true)
+
+          // The read seam asks for the same folder before the file's own read rule is consulted.
+          const reading = yield* Effect.gen(function* () {
+            const access = yield* FileAccess.Service
+            const permission = yield* Permission.Service
+            const bus = yield* Bus.Service
+            const file = path.join(fixture.outside, "Artifacts_1", "note.txt")
+            yield* Effect.promise(() => Bun.write(file, "note"))
+            const asked = yield* Queue.unbounded<Permission.Request>()
+            yield* bus.subscribe(Permission.Event.Asked).pipe(
+              Stream.runForEach((event) => Queue.offer(asked, event.data)),
+              Effect.forkScoped({ startImmediately: true }),
+            )
+            const read = yield* access
+              .authorizeRead(file, { ...toolIdentity, sessionID, id: Tool.CallID.make("call-read-folder") })
+              .pipe(Effect.forkScoped)
+            const request = yield* Effect.raceFirst(Queue.take(asked), Fiber.await(read).pipe(Effect.as(undefined)))
+            if (request !== undefined) yield* permission.reply({ requestID: request.id, reply: "reject" })
+            return { request, exit: yield* Fiber.await(read) }
+          }).pipe(Effect.scoped, Effect.timeout(Duration.seconds(15)))
+          expect(reading.request && { action: reading.request.action, resources: reading.request.resources }).toEqual({
+            action: "external_directory",
+            resources: [`${folder}/*`],
+          })
+          expect(declined(reading.exit)).toBe(true)
+          expect(yield* persisted).toEqual([["external_directory", question]])
         }),
       ),
     )

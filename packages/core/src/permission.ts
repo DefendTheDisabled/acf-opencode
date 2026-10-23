@@ -106,15 +106,18 @@ export function pattern(metadata: Request["metadata"], resource: string) {
 }
 
 export function scoped(input: Pick<AssertInput, "action" | "metadata">) {
-  const selected = input.action === "external_directory" ? patterns(input.metadata) : []
+  const external = input.action === "external_directory"
+  const selected = external ? patterns(input.metadata) : []
   const literal = prefixes(input.metadata)
-  return (resource: string, rules: Permission.Ruleset) =>
-    evaluateRule(
-      input.action,
-      resource,
-      rules,
-      selected.includes(resource) ? offset(resource, literal[resource]) : undefined,
-    )
+  // An ordinary read, edit, cwd or literal shell approval carries no hint and asks for its folder as `dir/*`.
+  // That final star is the folder, not one filename character: a narrow `?` Allow must not approve it.
+  const query = (resource: string) =>
+    selected.includes(resource)
+      ? offset(resource, literal[resource])
+      : external && /[\\/]\*$/.test(resource)
+        ? resource.length - 1
+        : undefined
+  return (resource: string, rules: Permission.Ruleset) => evaluateRule(input.action, resource, rules, query(resource))
 }
 
 export function evaluate(action: string, resource: string, ...rulesets: Permission.Ruleset[]): Permission.Rule {
