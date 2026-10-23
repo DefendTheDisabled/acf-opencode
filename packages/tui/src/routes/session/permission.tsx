@@ -196,10 +196,15 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   // The server config of the session's location, where `continue_loop_on_deny` is set (the TUI's own config is
   // cli.json). The current location's config is synced with it; another location's is read here when first needed.
   const location = createMemo(() => {
-    const directory = session()?.location.directory ?? props.directory
+    const directory = session()?.location.directory
     return directory === undefined ? undefined : { directory }
   })
-  const continued = createMemo(() => continueLoopOnDeny(data.location.config.list(location())))
+  // Undefined until the session and its location's config have loaded (or while that load fails).
+  const continued = createMemo(() => {
+    const ref = location()
+    const entries = ref ? data.location.config.list(ref) : undefined
+    return entries === undefined ? undefined : continueLoopOnDeny(entries)
+  })
   createEffect(() => {
     const ref = location()
     if (ref && data.location.config.list(ref) === undefined) void data.location.config.sync(ref).catch(() => undefined)
@@ -367,8 +372,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                   // A subagent's Reject always asks for a reason. A top-level Reject used to end the turn, so the user
                   // simply typed the next message; with continue_loop_on_deny the agent keeps working, so the reason has
                   // to travel with the reject (ACF CP-ocp-059 v0.6, ported to v2). Enter with an empty box is a plain
-                  // reject, and Esc in the box returns here.
-                  if (session()?.parentID || continued()) {
+                  // reject, and Esc in the box returns here. While the setting is not known yet the box opens too, so a
+                  // reason is never lost; only a known "off" sends the reject at once (upstream).
+                  if (session()?.parentID || continued() !== false) {
                     setStore("stage", "reject")
                     return
                   }

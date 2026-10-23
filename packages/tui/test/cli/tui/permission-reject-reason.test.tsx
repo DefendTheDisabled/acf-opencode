@@ -1,8 +1,9 @@
 /** @jsxImportSource @opentui/solid */
 // ACF CP-ocp-059 v0.6, ported to v2: with the server's experimental.continue_loop_on_deny on, a top-level Reject opens
 // the "Tell OpenCode what to do differently" box, as a subagent's Reject always does. A typed reason travels with the
-// reject, Enter with an empty box is a plain reject, and Esc in the box returns to the prompt. Without the setting a
-// top-level Reject is sent at once (upstream). Mount pattern from permission-petition.test.tsx.
+// reject, Enter with an empty box is a plain reject, and Esc in the box returns to the prompt. While the setting is not
+// known (config loading or unreadable) the box opens too. With the setting known to be off a top-level Reject is sent
+// at once (upstream). Mount pattern from permission-petition.test.tsx.
 import type { ConfigEntry, PermissionRequest } from "@opencode/client"
 import { testRender } from "@opentui/solid"
 import { describe, expect, test } from "bun:test"
@@ -37,11 +38,18 @@ const request: PermissionRequest = {
   metadata: {},
 }
 
-async function mountPrompt(root: string, config: ConfigEntry[], parentID?: string) {
+// The location's server config: its entries, a load that never finishes, or a load that fails.
+type Served = ConfigEntry[] | "pending" | "error"
+
+async function mountPrompt(root: string, config: Served, parentID?: string) {
   const replies: unknown[] = []
   const ready = Promise.withResolvers<void>()
   const transport = createFetch((url, init) => {
-    if (url.pathname === "/api/config") return json(config)
+    if (url.pathname === "/api/config") {
+      if (config === "pending") return new Promise<Response>(() => {})
+      if (config === "error") return new Response("config unavailable", { status: 500 })
+      return json(config)
+    }
     if (url.pathname === "/api/session/ses_reject")
       return json({
         data: {
@@ -98,8 +106,8 @@ async function mountPrompt(root: string, config: ConfigEntry[], parentID?: strin
   )
   app.renderer.start()
   await ready.promise
-  // The prompt reads its session location's server config; wait until it has arrived.
-  await app.waitFor(() => data.location.config.list({ directory: root }) !== undefined)
+  // The prompt reads its session location's server config; wait until it has arrived when it is served.
+  if (Array.isArray(config)) await app.waitFor(() => data.location.config.list({ directory: root }) !== undefined)
   await app.waitForFrame((frame) => flat(frame).includes(choices))
   return { app, replies }
 }
@@ -190,6 +198,52 @@ describe("top-level Reject with continue_loop_on_deny", () => {
       await prompt.app.waitFor(() => prompt.replies.length === 1)
       expect(prompt.replies).toEqual([{ decision: "reject" }])
       expect(prompt.app.captureCharFrame()).not.toContain(box)
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  })
+
+  test("Esc at the prompt is its Reject and opens the box", async () => {
+    await using tmp = await tmpdir()
+    const prompt = await mountPrompt(tmp.path, [configured({ continue_loop_on_deny: true })])
+    try {
+      prompt.app.mockInput.pressEscape()
+      await prompt.app.waitForFrame((frame) => frame.includes(box))
+      expect(prompt.replies).toEqual([])
+      await prompt.app.mockInput.typeText(reason)
+      prompt.app.mockInput.pressEnter()
+      await prompt.app.waitFor(() => prompt.replies.length === 1)
+      expect(prompt.replies).toEqual([{ decision: "reject", message: reason }])
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  })
+
+  // Until the setting is known the box opens: an empty box is still a plain reject, and a typed reason is never lost.
+  test("while the location's config is still loading, Reject asks", async () => {
+    await using tmp = await tmpdir()
+    const prompt = await mountPrompt(tmp.path, "pending")
+    try {
+      chooseReject(prompt.app)
+      await prompt.app.waitForFrame((frame) => frame.includes(box))
+      prompt.app.mockInput.pressEnter()
+      await prompt.app.waitFor(() => prompt.replies.length === 1)
+      expect(prompt.replies).toEqual([{ decision: "reject" }])
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  })
+
+  test("when the location's config cannot be read, Reject asks", async () => {
+    await using tmp = await tmpdir()
+    const prompt = await mountPrompt(tmp.path, "error")
+    try {
+      chooseReject(prompt.app)
+      await prompt.app.waitForFrame((frame) => frame.includes(box))
+      await prompt.app.mockInput.typeText(reason)
+      prompt.app.mockInput.pressEnter()
+      await prompt.app.waitFor(() => prompt.replies.length === 1)
+      expect(prompt.replies).toEqual([{ decision: "reject", message: reason }])
     } finally {
       prompt.app.renderer.destroy()
     }
