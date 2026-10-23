@@ -5,6 +5,8 @@ import { useTerminalDimensions } from "@opentui/solid"
 import { TextAttributes } from "@opentui/core"
 import { useInteractivity } from "../../context/interactivity"
 import { stringWidth } from "../../util/string-width"
+import { useConfig } from "../../config"
+import { Spinner } from "../../component/spinner"
 
 const money = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -16,7 +18,10 @@ export function PromptFooter(props: {
   sessionID?: string
   mode: "normal" | "shell"
   showDetails: boolean
+  /** ACF CP-ocp-070 C16: session.subagents: "tree" styling and click targets. */
+  tree?: boolean
 }) {
+  const tree = () => props.tree === true
   const dimensions = useTerminalDimensions()
   const [liveHovered, setLiveHovered] = createSignal(false)
   const subagents = createMemo(() => {
@@ -68,7 +73,7 @@ export function PromptFooter(props: {
         <Switch>
           <Match when={live() || status().length > 0}>
             <box flexDirection="row" flexShrink={props.showDetails && layout().usage ? 0 : 1} minWidth={0}>
-              <Show when={live()}>
+              <Show when={live() && !tree()}>
                 <box
                   flexShrink={0}
                   onMouseOver={() => setLiveHovered(true)}
@@ -86,6 +91,45 @@ export function PromptFooter(props: {
                     <Show when={subagents() && shells()}> · </Show>
                     <Show when={shells()}>{(value) => <>{value()}</>}</Show>
                   </text>
+                </box>
+              </Show>
+              <Show when={live() && tree()}>
+                {/* ACF CP-ocp-070 C16 (session.subagents: "tree"): running subagents in the accent colour with a
+                    spinner, as v1's active-task indicator; it opens the session tree. Shells are their own target. */}
+                <box flexDirection="row" flexShrink={0}>
+                  <Show when={subagents()}>
+                    {(value) => (
+                      <box
+                        flexShrink={0}
+                        flexDirection="row"
+                        onMouseUp={() => props.context.keymap.dispatch("session.child.first")}
+                      >
+                        <Spinner color={props.context.theme.hue.accent[500]}>{value()}</Spinner>
+                      </box>
+                    )}
+                  </Show>
+                  <Show when={subagents() && shells()}>
+                    <text fg={props.context.theme.text.muted} wrapMode="none">
+                      {" · "}
+                    </text>
+                  </Show>
+                  <Show when={shells()}>
+                    {(value) => (
+                      <box
+                        flexShrink={0}
+                        onMouseOver={() => setLiveHovered(true)}
+                        onMouseOut={() => setLiveHovered(false)}
+                        onMouseUp={() => props.context.keymap.dispatch("session.shells")}
+                      >
+                        <text
+                          fg={liveHovered() ? props.context.theme.text.base : props.context.theme.text.muted}
+                          wrapMode="none"
+                        >
+                          {value()}
+                        </text>
+                      </box>
+                    )}
+                  </Show>
                 </box>
               </Show>
               <Show when={props.showDetails && layout().usage && status().length > 0}>
@@ -136,9 +180,18 @@ export default Plugin.define({
   setup(context) {
     context.ui.slot({
       append: "prompt.footer",
-      render: (props) => (
-        <PromptFooter context={context} sessionID={props.sessionID} mode={props.mode} showDetails={props.showDetails} />
-      ),
+      render: (props) => {
+        const config = useConfig().data
+        return (
+          <PromptFooter
+            context={context}
+            sessionID={props.sessionID}
+            mode={props.mode}
+            showDetails={props.showDetails}
+            tree={config.session?.subagents === "tree"}
+          />
+        )
+      },
     })
   },
 })

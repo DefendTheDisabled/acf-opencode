@@ -74,6 +74,8 @@ import { DialogTimeline } from "./dialog-timeline"
 import { DialogGoUpsell } from "../../component/dialog-go-upsell"
 import { useStorage } from "../../context/storage"
 import { Composer } from "./composer"
+import { DialogSessionTree } from "./dialog-session-tree"
+import { SubagentHeader } from "./header"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
@@ -258,6 +260,24 @@ export function Session(props: {
   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
   const groupExploration = createMemo(() => config.session?.grouping !== "none")
   const verbosity = createMemo(() => config.session?.verbosity ?? defaultVerbosity)
+  // ACF CP-ocp-070 F2: "tree" swaps upstream's subagent panel for a session tree dialog, a navigation header inside a
+  // subagent and a panel for shells and terminals only.
+  const treeMode = createMemo(() => config.session?.subagents === "tree")
+  // Upstream keeps the panel open inside a subagent; tree mode leaves that place empty for a future subagent composer.
+  const forcedPanel = createMemo(() => !treeMode() && !!session()?.parentID && forms().length === 0)
+  const openTree = () => dialog.replace(() => <DialogSessionTree />)
+  const goSibling = (direction: 1 | -1) => {
+    const current = session()
+    if (!current?.parentID) return
+    const siblings = data.session
+      .list()
+      .filter((item) => item.parentID === current.parentID)
+      .toSorted((a, b) => a.time.created - b.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    if (siblings.length < 2) return
+    const index = siblings.findIndex((item) => item.id === current.id)
+    const next = siblings[(index + direction + siblings.length) % siblings.length]
+    if (next) navigate({ type: "session", sessionID: next.id })
+  }
   // High opens exploration and instruction summaries by default; everything else starts collapsed.
   const groupExpanded = (groupID: string, kind: GroupKind) =>
     sessionTabs.groupExpanded(sessionID, groupID) ??
@@ -1416,11 +1436,61 @@ export function Session(props: {
       id: "session.child.first",
       group: "Session",
       run: () => {
+        // Tree mode keeps the key's meaning, "see the subagents", on the session tree.
+        if (treeMode()) {
+          setComposer("open", false)
+          openTree()
+          return
+        }
         if (composer.open || session()?.parentID) setComposer("open", false)
         else setComposer({ open: true, tab: "subagents" })
         dialog.clear()
       },
     },
+    ...(treeMode()
+      ? [
+          {
+            title: "Session tree",
+            id: "session.tree",
+            group: "Session",
+            run: () => {
+              setComposer("open", false)
+              openTree()
+            },
+          },
+          {
+            title: "Shell commands",
+            id: "session.shells",
+            group: "Session",
+            run: () => {
+              setComposer({ open: true, tab: "shell" })
+              dialog.clear()
+            },
+          },
+          {
+            title: "Go to next sibling session",
+            id: "session.child.next",
+            group: "Session",
+            palette: undefined,
+            enabled: !!session()?.parentID,
+            run: () => {
+              goSibling(1)
+              dialog.clear()
+            },
+          },
+          {
+            title: "Go to previous sibling session",
+            id: "session.child.previous",
+            group: "Session",
+            palette: undefined,
+            enabled: !!session()?.parentID,
+            run: () => {
+              goSibling(-1)
+              dialog.clear()
+            },
+          },
+        ]
+      : []),
     {
       title: "View queued prompts",
       id: "session.queued_prompts",
@@ -1471,6 +1541,31 @@ export function Session(props: {
 
   Keymap.createLayer(() => ({
     bindings: [...baseAndUnfocusedCommands, ...baseCommands()].map((command) => command.id),
+  }))
+
+  // ACF CP-ocp-070 C14/C15: while the panel holds the keyboard (its own `composer` mode), the configured copy key
+  // still copies the session on screen, and inside a subagent — where upstream's panel cannot be closed — Ctrl+P still
+  // opens the command palette. At the root Esc closes the panel first, as upstream does.
+  Keymap.createLayer(() => ({
+    mode: "composer",
+    bindings: ["session.copy.id", ...(session()?.parentID ? ["command.palette.show"] : [])],
+  }))
+
+  // ACF CP-ocp-070 C7: in tree mode nothing holds the keyboard inside a subagent, so Esc goes to the parent there, as
+  // the forced panel's Esc does upstream.
+  Keymap.createLayer(() => ({
+    enabled: () => treeMode() && !!session()?.parentID && !composer.open && dialog.stack.length === 0,
+    commands: [
+      {
+        bind: "escape",
+        title: "Go to parent session",
+        group: "Session",
+        run: () => {
+          const parentID = session()?.parentID
+          if (parentID) navigate({ type: "session", sessionID: parentID })
+        },
+      },
+    ],
   }))
 
   createEffect(
@@ -1540,6 +1635,9 @@ export function Session(props: {
           paddingRight={dimensions().width < 44 ? 1 : 2}
         >
           <Show when={session()}>
+            <Show when={treeMode() && session()?.parentID}>
+              <SubagentHeader sessionID={route.sessionID} />
+            </Show>
             <box flexGrow={1} minHeight={0} position="relative">
               <scrollbox
                 ref={(r) => {
@@ -1618,11 +1716,14 @@ export function Session(props: {
               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
               <Composer
                 sessionID={route.sessionID}
-                open={composer.open || (!!session()?.parentID && forms().length === 0)}
-                defaultTab={composer.tab ?? (session()?.parentID ? "subagents" : undefined)}
+                open={composer.open || forcedPanel()}
+                defaultTab={composer.tab ?? (forcedPanel() ? "subagents" : undefined)}
+                subagents={!treeMode()}
+                compact={treeMode()}
                 onClose={() => {
                   const parent = session()?.parentID
-                  if (parent) {
+                  // In tree mode the panel is only ever opened on purpose, so Esc closes it, also inside a subagent.
+                  if (parent && !treeMode()) {
                     navigate({ type: "session", sessionID: parent })
                     return
                   }
@@ -1632,7 +1733,7 @@ export function Session(props: {
                 visibleTerminalID={props.visibleTerminalID}
               />
               <Switch>
-                <Match when={composer.open || (!!session()?.parentID && forms().length === 0)}>{null}</Match>
+                <Match when={composer.open || forcedPanel()}>{null}</Match>
                 <Match when={promptedPermissions().length > 0}>
                   <Show when={promptedPermissions()[0]?.id} keyed>
                     {(_) => {
@@ -1651,6 +1752,9 @@ export function Session(props: {
                     }}
                   </Show>
                 </Match>
+                {/* ACF CP-ocp-070 C7: a subagent gets no typing box in tree mode. This is the place a multi-caller
+                    composer for subagents will occupy; nothing else is drawn here. */}
+                <Match when={treeMode() && !!session()?.parentID}>{null}</Match>
                 <Match
                   when={
                     session() &&

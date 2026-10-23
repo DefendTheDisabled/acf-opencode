@@ -391,6 +391,9 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
         return newTab()
       },
       current,
+      // ACF CP-ocp-070 C17: the session on screen, which may be a subagent inside the current tab.
+      viewed: () =>
+        route.data.type === "session" && route.data.sessionID !== "dummy" ? route.data.sessionID : undefined,
       status,
       scrollAnchor(sessionID: string) {
         const target = root(sessionID)

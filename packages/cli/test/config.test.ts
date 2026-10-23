@@ -52,6 +52,18 @@ test("accepts session.timestamps and prompt.project and documents them in the sc
   expect(decode({}).prompt).toBeUndefined()
 })
 
+// ACF CP-ocp-070 F2: one switch for the subagent interface, absent (upstream's panel) unless configured.
+test("accepts session.subagents panel or tree and documents it in the schema", () => {
+  const document = Schema.toJsonSchemaDocument(Config.Info)
+  expect(document).toHaveProperty(
+    ["schema", "properties", "session", "anyOf", 0, "properties", "subagents", "anyOf", 0],
+    { type: "string", enum: ["panel", "tree"] },
+  )
+  const decode = Schema.decodeUnknownSync(Config.Info)
+  expect(decode({ session: { subagents: "tree" } })).toMatchObject({ session: { subagents: "tree" } })
+  expect(() => decode({ session: { subagents: "family" } })).toThrow()
+})
+
 test("includes the published schema when creating cli.json", async () => {
   await using directory = await tmpdir()
 

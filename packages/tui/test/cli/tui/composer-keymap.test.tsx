@@ -326,3 +326,25 @@ async function wait(fn: () => boolean, timeout = 2000) {
     await Bun.sleep(10)
   }
 }
+
+// ACF CP-ocp-070 C18: a tab name selects its tab on click, as the left and right keys do.
+test("clicking a tab name selects that tab", async () => {
+  const composer = await renderComposer("subagents", {})
+  try {
+    const frame = composer.app.captureCharFrame()
+    expect(frame).toContain("First")
+    const lines = frame.split("\n")
+    const row = lines.findIndex((line) => line.includes("Subagents") && line.includes("Shell"))
+    expect(row).toBeGreaterThanOrEqual(0)
+    await composer.app.mockMouse.click(lines[row]!.indexOf("Shell") + 1, row)
+    await composer.app.renderOnce()
+    expect(composer.app.captureCharFrame()).toContain("bun test")
+    expect(composer.app.captureCharFrame()).not.toContain("First")
+    const back = composer.app.captureCharFrame().split("\n")
+    await composer.app.mockMouse.click(back[row]!.indexOf("Subagents") + 1, row)
+    await composer.app.renderOnce()
+    expect(composer.app.captureCharFrame()).toContain("First")
+  } finally {
+    composer.app.renderer.destroy()
+  }
+})

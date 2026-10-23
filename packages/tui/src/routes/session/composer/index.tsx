@@ -16,6 +16,10 @@ export type ComposerProps = {
   onClose?: () => void
   terminals?: boolean
   visibleTerminalID?: string
+  /** ACF CP-ocp-070: false leaves out the Subagents tab (session.subagents: "tree" shows subagents in a tree dialog). */
+  subagents?: boolean
+  /** ACF CP-ocp-070: no padding above and below, no gap between rows (tree mode). */
+  compact?: boolean
 }
 
 export function Composer(props: ComposerProps) {
@@ -91,10 +95,10 @@ export function Composer(props: ComposerProps) {
           backgroundColor={theme.background.raised.base}
           paddingLeft={1}
           paddingRight={2}
-          paddingTop={1}
-          paddingBottom={1}
+          paddingTop={props.compact ? 0 : 1}
+          paddingBottom={props.compact ? 0 : 1}
         >
-          <box gap={1}>
+          <box gap={props.compact ? 0 : 1}>
             <box flexDirection="row" justifyContent="space-between" paddingLeft={1}>
               <Show
                 when={tabList().length > 1}
@@ -109,9 +113,11 @@ export function Composer(props: ComposerProps) {
                     {(t) => {
                       const isActive = createMemo(() => store.active === t.id)
                       return (
+                        // ACF CP-ocp-070 C18: a tab name selects its tab on click, as the left and right keys do.
                         <text
                           fg={isActive() ? theme.text.base : theme.text.muted}
                           attributes={isActive() ? TextAttributes.BOLD : undefined}
+                          onMouseUp={() => setStore("active", t.id)}
                         >
                           {t.label}
                         </text>
@@ -124,7 +130,9 @@ export function Composer(props: ComposerProps) {
                 esc
               </text>
             </box>
-            <SubagentsTab sessionID={props.sessionID} />
+            <Show when={props.subagents !== false}>
+              <SubagentsTab sessionID={props.sessionID} />
+            </Show>
             <ShellTab sessionID={props.sessionID} />
             <Show when={props.terminals}>
               <TerminalsTab sessionID={props.sessionID} visibleTerminalID={props.visibleTerminalID} />

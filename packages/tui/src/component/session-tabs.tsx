@@ -117,6 +117,8 @@ export type SessionTabsController = Pick<ContextController, "tabs" | "current" |
   rename?: (sessionID: string) => void
   search?: () => void
   status(sessionID: string): SessionTabsStatus
+  /** ACF CP-ocp-070 C17: the session on screen, when it may be a subagent of the current tab. */
+  viewed?: () => string | undefined
 }
 const NEW_SESSION_TAB: SessionTab = { sessionID: "new", title: NEW_SESSION_TAB_TITLE }
 const glowTextColor = (base: RGBA, glow: RGBA, index: number, width: number, level = 1) =>
@@ -380,6 +382,13 @@ function TabContextMenu(props: { state: TabContextMenuState; tabs: SessionTabsCo
     mode: "menu",
     commands: [{ bind: "escape,ctrl+c", title: "Close tab menu", group: "Tabs", run: props.onClose }],
   }))
+  // The session on screen when it is a subagent inside this (current) tab, else nothing.
+  const viewed = () => {
+    const shown = props.tabs.viewed?.()
+    const tab = props.state.sessionID
+    if (!shown || !tab || shown === tab || props.tabs.current() !== tab) return undefined
+    return shown
+  }
   const actions = createMemo<Array<{ title: string; run?: () => void }>>(() => {
     const sessionID = props.state.sessionID
     const title = props.state.title
@@ -393,14 +402,19 @@ function TabContextMenu(props: { state: TabContextMenuState; tabs: SessionTabsCo
               run: () =>
                 props.tabs.rename ? props.tabs.rename(sessionID) : DialogSessionRename.show(dialog, sessionID, title),
             },
-            {
-              title: "Copy session ID",
+            // ACF CP-ocp-070 C17: on the tab being viewed, "Copy session ID" copies the session on screen — a subagent
+            // when one is open — and the root's ID is offered beside it.
+            ...[
+              ...(viewed() ? [{ title: "Copy session ID", id: viewed()! }] : []),
+              { title: viewed() ? "Copy root session ID" : "Copy session ID", id: sessionID },
+            ].map((item) => ({
+              title: item.title,
               run: () =>
                 void clipboard
-                  .write(sessionID)
+                  .write(item.id)
                   .then(() => toast.show({ message: "Session ID copied to clipboard", variant: "info" }))
                   .catch(toast.error),
-            },
+            })),
             { title: "Close", run: () => props.tabs.close(sessionID) },
           ]
         : []),
