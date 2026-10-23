@@ -1660,9 +1660,11 @@ export function Prompt(props: PromptProps) {
   const projectLabel = createMemo(() => {
     if (!config.prompt?.project) return
     const session = props.sessionID ? data.session.get(props.sessionID) : undefined
-    const directory = session?.location.directory ?? (currentLocation.ref ?? data.location.default())?.directory
-    // Before the first prompt there is no session yet: name the project of the location it will be created in.
-    const projectID = session?.projectID ?? data.location.info()?.project.id
+    const location = currentLocation.ref ?? data.location.default()
+    const directory = session?.location.directory ?? location?.directory
+    // Before the first prompt there is no session yet: name the project of the location it will be created in
+    // (the current one, which /cd can change, not only the launch default).
+    const projectID = session?.projectID ?? data.location.info(location)?.project.id
     return projectName(projectID ? data.project.get(projectID) : undefined, directory) || undefined
   })
   const [locationWidth, setLocationWidth] = createSignal(dimensions().width)
