@@ -7,6 +7,7 @@ import { LLMEvent } from "@opencode/ai"
 import { TestLLM } from "@opencode/ai/testing"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
+import { SessionRecentText } from "@opencode/core/session/recent-text"
 import { testEffect } from "./lib/effect"
 import {
   Controls,
@@ -163,6 +164,33 @@ describe("CP-ocp-065 C-5 formatter", () => {
       expect(SubagentCompletion.failed("ses_c", formatted)).toBe(formatted)
       expect(SubagentCompletion.failed("ses_c", "plain error")).toBe("Subagent failed (sessionID: ses_c).\nCause: plain error")
       expect(SubagentCompletion.failed("ses_d", formatted)).toStartWith("Subagent failed (sessionID: ses_d).\nCause: Subagent failed")
+    }),
+  )
+
+  it.effect("a refusal in either stored form keeps no content in a report; CP-ocp-053's one check decides", () =>
+    Effect.sync(() => {
+      // The report path uses the same check as request conversion, kept text and titles, not a copy of it.
+      expect(SubagentCompletion.refused).toBe(SessionRecentText.refused)
+      const content = (words: string) => [
+        { type: "reasoning", text: `${words} thought` },
+        { type: "text", text: `${words} words` },
+      ]
+      const finished = step("finish", { finish: "content-filter" }, content("finish-refused"))
+      // A stream that fails with the typed content-policy error after text is stored with finish `error`.
+      const typed = step("typed", { finish: "error", error: { type: "provider.content-filter", message: "blocked" } }, content("typed-refused"))
+      for (const [refusal, words] of [[finished, "finish-refused"], [typed, "typed-refused"]] as const) {
+        expect(SubagentCompletion.refused(refusal)).toBe(true)
+        expect(SubagentCompletion.controlling([user(), step("an older reply"), refusal])?.id).toBe(refusal.id)
+        const line = SubagentCompletion.evidenceLine(refusal)
+        expect(line).toContain(refusal.id)
+        expect(line).not.toContain(words)
+        expect(SessionRecentText.messageToText(refusal)).toBe("")
+      }
+      // Control: an ordinary provider error is a failure whose content stays in the report.
+      const plain = step("plain", { finish: "error", error: { type: "provider", message: "boom" } }, content("plain-error"))
+      expect(SubagentCompletion.refused(plain)).toBe(false)
+      expect(SubagentCompletion.evidenceLine(plain)).toContain("plain-error words")
+      expect(SubagentCompletion.evidenceLine(plain)).toContain("plain-error thought")
     }),
   )
 })

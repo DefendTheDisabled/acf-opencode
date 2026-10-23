@@ -3,6 +3,7 @@ export * as SubagentCompletion from "./subagent-completion.js"
 import { DateTime } from "effect"
 import type { Job } from "../job.js"
 import { SessionMessage } from "./message.js"
+import { SessionRecentText } from "./recent-text.js"
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 
@@ -205,10 +206,11 @@ export function controlling(messages: ReadonlyArray<SessionMessage.Info>) {
 
 /**
  * A step the provider refused: by its normalized finish, or by the typed content-policy error a stream fails with
- * (finish `error`, error `provider.content-filter`; slice-3 audit M1). Its content is never put in a report.
+ * (finish `error`, error `provider.content-filter`; slice-3 audit M1). Its content is never put in a report. This is
+ * CP-ocp-053's one check, which request conversion, kept text and titles also use, so a report can never count as
+ * refused a different set of steps than the model's own history leaves out.
  */
-export const refused = (message: SessionMessage.Assistant) =>
-  message.finish === "content-filter" || message.error?.type === "provider.content-filter"
+export const refused: (message: SessionMessage.Assistant) => boolean = SessionRecentText.refused
 
 /** The cause a step's own record states. */
 export function stepCause(message: SessionMessage.Assistant) {
