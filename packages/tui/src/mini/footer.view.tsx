@@ -466,7 +466,8 @@ export function RunFooterView(props: RunFooterViewProps) {
       })
     }
     if (foregroundSubagents() && backgroundShortcut()) {
-      items.push({ id: "background", key: backgroundShortcut(), label: "bg", expanded: "background" })
+      // ACF CP-ocp-070 (UI-12): subagents sent on are "async" in ACF's vocabulary, as in the full TUI (CP-ocp-066).
+      items.push({ id: "background", key: backgroundShortcut(), label: "async", expanded: "async" })
     }
     return items
   })
@@ -581,7 +582,7 @@ export function RunFooterView(props: RunFooterViewProps) {
     commands: [
       {
         id: "session.background",
-        title: "Background subagents",
+        title: "Make blocking tools async",
         group: "Session",
         run: () => props.onBackground?.(),
       },

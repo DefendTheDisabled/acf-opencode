@@ -15,7 +15,7 @@ import { lastAssistantWithUsage } from "@opencode/client/solid"
 import { createKeyed, useExtension, type MountedSession } from "../sdk"
 import { catalogModel, syncCatalog } from "./catalog"
 import { fetchSessionExport, sessionExportFilename } from "./export"
-import { createSessionContextFormatter } from "./format"
+import { createSessionContextFormatter, usagePercent } from "./format"
 
 function Stat(props: { label: string; value: JSX.Element }) {
   return (
@@ -129,9 +129,10 @@ export default function SessionContextTab(props: { session: MountedSession }) {
       providerLabel: entry?.provider.name ?? message.model.providerID,
       modelLabel: entry?.model?.name ?? message.model.id,
       limit: entry?.model?.limit.context,
+      inputLimit: entry?.model?.limit.input,
       input: message.tokens.input,
       total,
-      usage: entry?.model?.limit.context ? Math.round((total / entry.model.limit.context) * 100) : null,
+      usage: usagePercent(total, entry?.model?.limit),
     }
   })
 
@@ -185,6 +186,12 @@ export default function SessionContextTab(props: { session: MountedSession }) {
     { label: "stats.provider", value: providerLabel },
     { label: "stats.model", value: modelLabel },
     { label: "stats.limit", value: () => formatter().number(context()?.limit) },
+    // Usage is a share of this limit when the model has one (CP-ocp-070), so it is shown beside the window.
+    {
+      label: "stats.inputLimit",
+      value: () => formatter().number(context()?.inputLimit),
+      when: () => context()?.inputLimit !== undefined,
+    },
     { label: "stats.totalTokens", value: () => formatter().number(context()?.total) },
     { label: "stats.usage", value: () => formatter().percent(context()?.usage) },
     { label: "stats.inputTokens", value: () => formatter().number(context()?.input) },
@@ -200,7 +207,7 @@ export default function SessionContextTab(props: { session: MountedSession }) {
     { label: "stats.totalCost", value: cost },
     { label: "stats.sessionCreated", value: () => formatter().time(info()?.time.created) },
     { label: "stats.lastActivity", value: () => formatter().time(context()?.message.time.created) },
-  ] satisfies { label: string; value: () => JSX.Element }[]
+  ] satisfies { label: string; value: () => JSX.Element; when?: () => boolean }[]
 
   const exportSession = async () => {
     const sessionID = props.session.id
@@ -292,7 +299,13 @@ export default function SessionContextTab(props: { session: MountedSession }) {
     >
       <div data-slot="session-usage-content" class="px-4 pt-4 pb-6 flex flex-col gap-6 md:px-6 md:pb-10 md:gap-10">
         <div class="grid grid-cols-1 @[32rem]:grid-cols-2 gap-4">
-          <For each={stats}>{(stat) => <Stat label={ctx.t(stat.label)} value={stat.value()} />}</For>
+          <For each={stats}>
+            {(stat) => (
+              <Show when={!("when" in stat) || (stat.when?.() ?? true)}>
+                <Stat label={ctx.t(stat.label)} value={stat.value()} />
+              </Show>
+            )}
+          </For>
         </div>
 
         <Show when={systemPrompt()}>

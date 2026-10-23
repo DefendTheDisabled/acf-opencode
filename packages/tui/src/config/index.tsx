@@ -147,6 +147,9 @@ export const Info = Schema.Struct({
       image_preview: Schema.optional(Schema.Boolean).annotate({
         description: "Show image attachment previews above the prompt input",
       }),
+      project: Schema.optional(Schema.Boolean).annotate({
+        description: "Show the project name beside the agent below the prompt, as agent@project (default false)",
+      }),
     }),
   ).annotate({ description: "Prompt input behavior" }),
   session: Schema.optional(
@@ -170,6 +173,10 @@ export const Info = Schema.Struct({
       }),
       tps: Schema.optional(Schema.Boolean).annotate({
         description: "Show average tokens per second",
+      }),
+      timestamps: Schema.optional(Schema.Literals(["hide", "show"])).annotate({
+        description:
+          "Show the date and time under each user message, at the end of each finished answer and in copied or exported transcripts (default hide)",
       }),
       markdown: Schema.optional(Schema.Literals(["source", "rendered"])).annotate({
         description: "Show Markdown syntax markers or conceal them in rendered transcript content",

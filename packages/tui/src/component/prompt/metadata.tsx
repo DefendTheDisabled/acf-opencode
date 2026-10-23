@@ -8,6 +8,7 @@ import { stringWidth } from "../../util/string-width"
 export function PromptMetadataRow(props: {
   mode: "normal" | "shell"
   agent?: string
+  project?: string
   auto: boolean
   model: string
   provider: string
@@ -26,6 +27,7 @@ export function PromptMetadataRow(props: {
       width: Math.max(0, dimensions().width - (dimensions().width < 44 ? 9 : 13)),
       terminalWidth: dimensions().width,
       agent: props.agent ?? "",
+      project: props.project,
       auto: props.auto,
       model: props.model,
       provider: props.provider,
@@ -98,10 +100,11 @@ type Layout = {
   variant?: string
 }
 
-function promptMetadataLayout(input: {
+export function promptMetadataLayout(input: {
   width: number
   terminalWidth: number
   agent: string
+  project?: string
   auto?: boolean
   model: string
   provider: string
@@ -109,19 +112,28 @@ function promptMetadataLayout(input: {
 }) {
   const agent = input.terminalWidth < 44 ? undefined : input.agent
   const provider = input.terminalWidth < 44 ? "" : input.provider
-  const candidates: Layout[] = [
-    { agent, auto: input.auto, model: input.model, provider, variant: input.variant },
-    { agent, model: input.model, provider, variant: input.variant },
-    {
+  const shapes: Array<(agent: string | undefined) => Layout> = [
+    (agent) => ({ agent, auto: input.auto, model: input.model, provider, variant: input.variant }),
+    (agent) => ({ agent, model: input.model, provider, variant: input.variant }),
+    (agent) => ({
       agent,
       model: input.model,
       provider: provider.split(" / ").at(-1) ?? provider,
       variant: input.variant,
-    },
-    { agent, model: input.model, variant: input.variant },
+    }),
+    (agent) => ({ agent, model: input.model, variant: input.variant }),
   ]
-  const fit = candidates.find((candidate) => stringWidth(text(candidate)) <= input.width)
-  if (fit) return fit
+  const shape = shapes.find((shape) => stringWidth(text(shape(agent))) <= input.width)
+  if (shape) {
+    // ACF CP-ocp-070 (UI-07): agent@project. The project name gives way first: it is shortened (to no fewer
+    // than 8 columns plus the ellipsis), then dropped, before the model, provider or variant is crowded.
+    const project = agent ? input.project : undefined
+    if (!project) return shape(agent)
+    const room = input.width - stringWidth(text(shape(agent))) - 1
+    if (room >= stringWidth(project)) return shape(`${agent}@${project}`)
+    if (room >= 9) return shape(`${agent}@${Locale.truncateWidth(project, room)}`)
+    return shape(agent)
+  }
 
   const prefix = agent ? `${agent} · ` : ""
   const suffix = input.variant ? ` · ${input.variant}` : ""

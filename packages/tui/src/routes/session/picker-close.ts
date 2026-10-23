@@ -12,10 +12,31 @@ export function closePickerOnPermission(input: {
   child: Accessor<boolean>
   close: () => void
 }) {
+  closeOnFirst(input.first, input.open, input.close, input.child)
+}
+
+// ACF CP-ocp-070 (UI-20). Questions and other forms are hidden by an open picker the same way. Unlike
+// permissions, a child-session view does render forms (the global ones), and its forced picker already
+// yields to them; only a picker the user opened explicitly there (the terminal picker) still hides one,
+// so this applies in child views too.
+export function closePickerOnForm(input: {
+  first: Accessor<string | undefined>
+  open: Accessor<boolean>
+  close: () => void
+}) {
+  closeOnFirst(input.first, input.open, input.close)
+}
+
+function closeOnFirst(
+  first: Accessor<string | undefined>,
+  open: Accessor<boolean>,
+  close: () => void,
+  skip?: Accessor<boolean>,
+) {
   createEffect(
-    on(input.first, (id, previous) => {
-      if (!id || id === previous || input.child() || !input.open()) return
-      input.close()
+    on(first, (id, previous) => {
+      if (!id || id === previous || skip?.() || !open()) return
+      close()
     }),
   )
 }

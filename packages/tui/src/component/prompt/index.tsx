@@ -58,6 +58,7 @@ import { useArgs } from "../../context/args"
 import { Keymap, type KeymapCommand } from "../../context/keymap"
 import { useInteractivity } from "../../context/interactivity"
 import { abbreviateHome } from "../../runtime"
+import { projectName } from "../../util/project"
 import { Slot } from "../../plugin/render"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
 import {
@@ -1655,6 +1656,13 @@ export function Prompt(props: PromptProps) {
     const branch = data.location.vcs.info(location)?.branch.current
     return branch ? `${directory}:${branch}` : directory
   })
+  // ACF CP-ocp-070 (UI-07): with prompt.project the agent reads agent@project, visible while work runs too.
+  const projectLabel = createMemo(() => {
+    if (!config.prompt?.project) return
+    const session = props.sessionID ? data.session.get(props.sessionID) : undefined
+    const directory = session?.location.directory ?? (currentLocation.ref ?? data.location.default())?.directory
+    return projectName(session ? data.project.get(session.projectID) : undefined, directory) || undefined
+  })
   const [locationWidth, setLocationWidth] = createSignal(dimensions().width)
   const locationLabelDisplay = createMemo(() => {
     const label = locationLabel()
@@ -1870,6 +1878,7 @@ export function Prompt(props: PromptProps) {
               <PromptMetadataRow
                 mode={store.mode}
                 agent={agentLabel()}
+                project={projectLabel()}
                 auto={local.permission.mode === "autoaccept"}
                 model={promptDisplay().modelLabel}
                 provider={promptDisplay().providerLabel}
