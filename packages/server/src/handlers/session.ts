@@ -24,7 +24,7 @@ import {
 } from "@opencode/protocol/errors"
 import { AbsolutePath } from "@opencode/core/schema"
 import { locationErrors } from "../location"
-import { failedMessageDecode, failedRestore, failedSnapshot, missingMessage, missingSession } from "./session-error"
+import { failedMessageDecode, failedRestore, missingMessage, missingSession } from "./session-error"
 
 function missingForm(id: Form.ID) {
   return new FormNotFoundError({ id, message: `Form not found: ${id}` })
@@ -303,6 +303,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                     }),
                   ),
                 ),
+                Effect.catchTag("Snapshot.Error", failedRestore("commit", ctx.params.sessionID)),
                 Effect.catchTag("Session.AttachmentError", (error) =>
                   Effect.fail(new InvalidRequestError({ message: error.message, field: "files" })),
                 ),
@@ -364,6 +365,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               Effect.catchTag("Session.SkillNotFoundError", (error) =>
                 Effect.fail(new SkillNotFoundError({ skill: error.skill, message: `Skill not found: ${error.skill}` })),
               ),
+              Effect.catchTag("Snapshot.Error", failedRestore("resume", ctx.params.sessionID)),
               locationErrors,
             )
           return HttpApiSchema.NoContent.make()
@@ -421,6 +423,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                     }),
                   ),
                 ),
+                Effect.catchTag("Snapshot.Error", failedRestore("commit", ctx.params.sessionID)),
               ),
           }
         }),
@@ -477,6 +480,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
             .pipe(
               Effect.catchTag("Session.NotFoundError", missingSession),
               Effect.catchTag("Session.BusyError", busySession),
+              Effect.catchTag("Snapshot.Error", failedRestore("commit", ctx.params.sessionID)),
             )
           return HttpApiSchema.NoContent.make()
         }),
@@ -505,7 +509,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 "Session.TurnRangeError",
                 (error) => new InvalidRequestError({ message: error.message, field: error.field }),
               ),
-              Effect.catchTag("Snapshot.Error", failedSnapshot("diff session turn", ctx.params.sessionID)),
+              Effect.catchTag("Snapshot.Error", failedRestore("diff", ctx.params.sessionID)),
               locationErrors,
             ),
           }

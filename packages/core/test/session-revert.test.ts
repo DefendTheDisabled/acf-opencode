@@ -120,6 +120,7 @@ describe("Session.revert files", () => {
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
             snapshot: after,
             files: yield* snapshot.files({ from: before, to: after }),
+            snapshotCoverage: { status: "covered" },
           })
 
           yield* Effect.promise(() => Bun.write(path.join(directory, "unrelated.txt"), "Keep this later edit.\n"))
@@ -215,6 +216,7 @@ describe("Session.revert files", () => {
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
             snapshot: after,
             files: changed,
+            snapshotCoverage: { status: "covered" },
           })
           const head = () => Effect.promise(() => $`git rev-parse HEAD`.cwd(nested).text())
           const history = yield* head()

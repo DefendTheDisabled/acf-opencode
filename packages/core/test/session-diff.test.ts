@@ -104,6 +104,7 @@ describe("Session.diff", () => {
               ...usage,
               snapshot: after,
               files: after && before ? yield* snapshot.files({ from: before, to: after }) : undefined,
+              snapshotCoverage: { status: after ? "covered" : "uncovered" },
             })
             return assistantMessageID
           })
@@ -165,32 +166,31 @@ describe("Session.diff", () => {
             _tag: "Session.MessageNotFoundError",
           })
 
-          // A completed step without an end snapshot falls back to the last recorded end.
-          yield* prompt("Edit both files again")
-          yield* step(write("first.txt", "first edited twice\n"), "recorded")
-          yield* step(write("second.txt", "second edited twice\n"), "unrecorded")
-          yield* idle("succeeded")
-          expect(yield* diff()).toEqual([["first.txt", "modified", 1, 1]])
-
-          // Only a step still running in the active session compares against the working copy.
-          yield* prompt("Delete the manual file")
-          yield* step(() => fs.rm(path.join(directory, "manual.txt")), "running")
-          expect(yield* diff()).toEqual([])
-          const session = yield* sessions.get(created.id)
-          const live = yield* SessionDiff.turn(database.db, locations, { session, active: true, context: 0 })
-          expect(live.map(summarize)).toEqual([["manual.txt", "deleted", 0, 1]])
-
-          // Reverting removes later history, markers included; a fork keeps the copied turns.
+          // Reverting removes later covered history, markers included; a fork keeps the copied authority.
           yield* sessions.revert.stage({ sessionID: created.id, messageID: steer, files: false })
           yield* sessions.revert.commit(created.id)
           expect(yield* diff()).toEqual([["third.txt", "added", 1, 0]])
-          expect(yield* diff({ from: steer }).pipe(Effect.flip)).toMatchObject({
-            _tag: "Session.MessageNotFoundError",
-          })
+          expect(yield* diff({ from: steer }).pipe(Effect.flip)).toMatchObject({ _tag: "Session.MessageNotFoundError" })
           const forked = yield* sessions.fork({ sessionID: created.id })
           expect((yield* sessions.diff({ sessionID: forked.id, context: 0 })).map(summarize)).toEqual([
             ["third.txt", "added", 1, 0],
           ])
+
+          // A missing completed end is not a partial successful preview of an earlier recorded end.
+          yield* prompt("Edit both files again")
+          yield* step(write("first.txt", "first edited twice\n"), "recorded")
+          yield* step(write("second.txt", "second edited twice\n"), "unrecorded")
+          yield* idle("succeeded")
+          expect(yield* diff().pipe(Effect.flip)).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
+
+          // Only a step still running in the active session compares against the working copy.
+          yield* prompt("Delete the manual file")
+          yield* step(() => fs.rm(path.join(directory, "manual.txt")), "running")
+          expect(yield* diff().pipe(Effect.flip)).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
+          const session = yield* sessions.get(created.id)
+          const live = yield* SessionDiff.turn(database.db, locations, { session, active: true, context: 0 })
+          expect(live.map(summarize)).toEqual([["manual.txt", "deleted", 0, 1]])
+
         }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
       }),
     // Real Location/plugin startup and Git snapshots can exceed five seconds under CI load.

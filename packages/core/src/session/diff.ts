@@ -90,6 +90,8 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
       start: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshot.start')`,
       end: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshot.end')`,
       completed: sql<number | null>`json_extract(${SessionMessageTable.data}, '$.time.completed')`,
+      coverage: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshotCoverage.status')`,
+      files: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshot.files')`,
     })
     .from(SessionMessageTable)
     .where(
@@ -105,8 +107,15 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
     .pipe(Effect.orDie)
   const first = steps[0]
   const final = steps[steps.length - 1]
-  const from = steps.find((step) => step.start)?.start
-  if (!first || !final || !from) return []
+  if (!first || !final) return []
+  const running = input.active && final.completed === null
+  if (steps.some((step) => !step.start || (running && step === final
+    ? step.coverage === "uncovered" || step.coverage === "unavailable"
+    : step.coverage !== "covered" || !step.end || step.files === null || step.completed === null)))
+    return yield* new Snapshot.Error({
+      operation: "diff", message: "Incomplete Snapshot coverage", refusal: { reason: "incomplete_coverage" },
+    })
+  const from = first.start
   const switches = yield* db
     .select({
       seq: SessionMessageTable.seq,
@@ -123,12 +132,12 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
   const before = switches.findLast((row) => row.seq < first.seq)?.location
   const after = switches.find((row) => row.seq > first.seq)?.previous
   const location = before ? decodeLocation(before) : after ? decodeLocation(after) : input.session.location
-  const recorded = steps.findLast((step) => step.end)?.end
   return yield* Effect.gen(function* () {
     const snapshot = yield* Snapshot.Service
-    const running = input.active && final.completed === null
-    const to = running ? ((yield* snapshot.capture()) ?? recorded) : recorded
-    if (!to) return []
+    const to = running ? yield* snapshot.capture() : final.end
+    if (!from || !to) return yield* new Snapshot.Error({
+      operation: "diff", message: "Snapshot preview baseline unavailable", refusal: { reason: "baseline_unavailable" },
+    })
     return yield* snapshot.diff({
       from: Snapshot.ID.make(from),
       to: Snapshot.ID.make(to),

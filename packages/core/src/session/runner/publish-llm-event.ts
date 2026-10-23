@@ -5,7 +5,7 @@ import type { Model } from "@opencode/schema/model"
 import type { RelativePath } from "@opencode/schema/schema"
 import type { Snapshot } from "@opencode/schema/snapshot"
 import type { TokenUsage } from "@opencode/schema/token-usage"
-import { Effect, Fiber, Iterable } from "effect"
+import { Deferred, Effect, Fiber, Iterable } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { Bus } from "../../bus.js"
 import { SessionEvent } from "../event.js"
@@ -17,6 +17,7 @@ import { SessionUsage } from "../usage.js"
 import { contentFilterError } from "../to-session-error.js"
 import type { Tool } from "../../tool.js"
 import { stringify } from "../../tool/runtime.js"
+import { SessionSnapshot } from "../snapshot-coverage.js"
 
 type Input = {
   readonly sessionID: SessionSchema.ID
@@ -24,7 +25,9 @@ type Input = {
   readonly model: Model.Ref
   readonly providerMetadataKey: string
   /** The start snapshot, awaited before `Step.Started` so its capture can overlap the provider request. */
-  readonly pendingSnapshot?: Effect.Effect<Snapshot.ID | undefined>
+  readonly pendingSnapshot?: Effect.Effect<SessionSnapshot.Capture>
+  readonly snapshotScope?: string
+  readonly snapshotNotice?: Snapshot.Presentation
   readonly started: number
   readonly assistantMessageID: SessionMessage.ID
 }
@@ -127,22 +130,35 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
   let outputStarted = false
   let stepFailure: SessionError.Error | undefined
   let stepSettlement: StepRecord["finish"]
+  let snapshotNotice = input.snapshotNotice
+  const started = Deferred.makeUnsafe<SessionMessage.ID>()
 
   const startAssistant = Effect.fnUntraced(function* () {
-    if (stepStarted) return assistantMessageID
-    const snapshot = input.pendingSnapshot ? yield* input.pendingSnapshot : undefined
+    if (stepStarted) return yield* Deferred.await(started)
+    const capture: SessionSnapshot.Capture = input.pendingSnapshot ? yield* input.pendingSnapshot : {}
     // Check again after the await, so the check and the mark below never straddle a yield.
-    if (stepStarted) return assistantMessageID
+    if (stepStarted) return yield* Deferred.await(started)
     stepStarted = true
-    yield* bus.publish(SessionEvent.Step.Started, {
-      sessionID: input.sessionID,
-      agent: input.agent,
-      model: input.model,
-      assistantMessageID,
-      snapshot,
-      started: input.started,
-    })
-    return assistantMessageID
+    // A failing capture can start this publication ahead of provider output. Concurrent callers await its COMMIT,
+    // not just its mark, so no local call can outrun durable uncovered admission.
+    return yield* Effect.gen(function* () {
+      const published = yield* SessionSnapshot.publish(
+        input.snapshotScope ?? "", capture,
+        capture.error ? { status: "uncovered" } : capture.unavailable ? { status: "unavailable" } : undefined,
+        snapshotNotice,
+        (fields) => bus.publish(SessionEvent.Step.Started, {
+          sessionID: input.sessionID,
+          agent: input.agent,
+          model: input.model,
+          assistantMessageID,
+          snapshot: capture.snapshot,
+          ...fields,
+          started: input.started,
+        }),
+      )
+      snapshotNotice = published.notice
+      return assistantMessageID
+    }).pipe(Effect.onExit((exit) => Deferred.done(started, exit)), Effect.uninterruptible)
   })
   const currentAssistantMessageID = () =>
     stepStarted ? Effect.succeed(assistantMessageID) : Effect.die(new Error("Tool event before assistant step start"))
@@ -455,6 +471,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     readonly tokens?: TokenUsage.Info
     readonly snapshot?: Snapshot.ID
     readonly files?: readonly RelativePath[]
+    readonly snapshotCoverage?: Snapshot.Coverage
+    readonly snapshotNotice?: Snapshot.Presentation
   }) {
     if (stepFailure === undefined) return
     const assistantMessageID = yield* startAssistant()
@@ -766,6 +784,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       ),
     }),
     startAssistant,
+    snapshotNotice: () => snapshotNotice,
     streamed,
   }
 }

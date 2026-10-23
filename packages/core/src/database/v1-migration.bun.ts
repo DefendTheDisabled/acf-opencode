@@ -17,6 +17,7 @@ import path from "node:path"
 import type { Database as SQLiteDatabase } from "bun:sqlite"
 import { Project } from "@opencode/schema/project"
 import { Agent } from "@opencode/schema/agent"
+import { PersistedRevert } from "@opencode/schema/session-revert"
 
 /** v1's branch-closure record marker (CP-ocp-023), kept on import (CP-ocp-066 C-2). */
 const CLOSURE_KEY = "acf.branch_closure"
@@ -226,6 +227,9 @@ const decodePart = Schema.decodeUnknownOption(SessionV1.Part)
 let runtimeState: RuntimeState = { status: "idle" }
 
 export function transformSession(input: TransformInput): TransformResult {
+  const revert = input.session.revert === null ? null
+    : Option.getOrUndefined(Schema.decodeUnknownOption(PersistedRevert)(input.session.revert))
+  if (revert === undefined) throw new Error("Invalid legacy Snapshot revert; migration cannot discard its saved state")
   const warnings: Warning[] = []
   const messages = input.messages
     .map((row) => {
@@ -421,6 +425,22 @@ export function transformSession(input: TransformInput): TransformResult {
         owned.flatMap((part) => (part.type === "patch" ? [part.hash] : []))[0]
       const end = owned.flatMap((part) => (part.type === "step-finish" && part.snapshot ? [part.snapshot] : [])).at(-1)
       const snapshotFiles = Array.from(new Set(owned.flatMap((part) => (part.type === "patch" ? part.files : []))))
+      // Inspect EVERY step before aggregating. Even a complete-looking old interval remains unstamped (DD-2).
+      const steps = owned.filter((part) => part.type === "step-start" || part.type === "step-finish")
+      let open = false
+      let complete = steps.length > 0
+      for (const part of steps) {
+        if (part.type === "step-start") {
+          if (open || !part.snapshot) complete = false
+          open = true
+          continue
+        }
+        if (!open || !part.snapshot) complete = false
+        open = false
+      }
+      const barrier = !complete || open || assistant.time.completed === undefined ||
+        assistant.snapshotCoverage?.status === "pending" || assistant.snapshotCoverage?.status === "uncovered" ||
+        (assistant.error?.name === "SnapshotAuthorityError" && assistant.error.data.barrier)
       const finish = normalizeFinish(assistant.finish)
       return [
         row(item.row, {
@@ -433,6 +453,9 @@ export function transformSession(input: TransformInput): TransformResult {
             variant: assistant.variant ?? "default",
           },
           content,
+          ...(barrier ? { snapshotCoverage: { status: "uncovered" } } : {}),
+          // Keep old pending/failure/recovery evidence without claiming that imported history is certified.
+          ...(assistant.snapshotCoverage ? { metadata: { snapshotLegacy: assistant.snapshotCoverage } } : {}),
           ...(start || end || snapshotFiles.length
             ? {
                 snapshot: {
@@ -505,7 +528,7 @@ export function transformSession(input: TransformInput): TransformResult {
       tokens_reasoning: assistants.reduce((total, item) => total + item.tokens.reasoning, 0),
       tokens_cache_read: assistants.reduce((total, item) => total + item.tokens.cache.read, 0),
       tokens_cache_write: assistants.reduce((total, item) => total + item.tokens.cache.write, 0),
-      revert: null,
+      revert,
       time_compacting: null,
     },
     watermark: migrated.length - 1,
@@ -1051,7 +1074,9 @@ function migrateError(error: NonNullable<(typeof SessionV1.Assistant.Type)["erro
         ? "The model exceeded its output limit"
         : error.name
   const type =
-    error.name === "ProviderAuthError"
+    error.name === "SnapshotAuthorityError"
+      ? "snapshot.authority"
+      : error.name === "ProviderAuthError"
       ? "provider.auth"
       : error.name === "ContentFilterError"
         ? "provider.content-filter"
@@ -1064,7 +1089,7 @@ function migrateError(error: NonNullable<(typeof SessionV1.Assistant.Type)["erro
               : error.name === "APIError"
                 ? "provider.error"
                 : "unknown"
-  return { type, message }
+  return { type, message, ...(error.name === "SnapshotAuthorityError" ? { barrier: error.data.barrier } : {}) }
 }
 
 function normalizeFinish(finish: string | undefined) {

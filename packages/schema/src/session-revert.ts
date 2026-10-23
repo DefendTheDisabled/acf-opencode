@@ -1,6 +1,6 @@
 import { Schema, SchemaTransformation } from "effect"
 import { FileDiff } from "./file-diff.js"
-import { optional } from "./schema.js"
+import { optional, RelativePath } from "./schema.js"
 import { SessionMessage } from "./session-message.js"
 import { Snapshot } from "./snapshot.js"
 
@@ -11,6 +11,9 @@ export const Revert = Schema.Struct({
   partID: Schema.String.pipe(optional),
   snapshot: Snapshot.ID.pipe(optional),
   files: Schema.Array(FileDiff.Info).pipe(optional),
+  /** Exact redo selection. Empty means no files; absence means unknown. */
+  restoreFiles: Schema.Array(RelativePath).pipe(optional),
+  messagesOnly: Schema.Boolean.pipe(optional),
 }).annotate({ identifier: "Session.Revert" })
 
 const FileDiffV1 = Schema.Struct({
@@ -28,6 +31,8 @@ export const RevertV1 = Schema.Struct({
   snapshot: Schema.String.pipe(optional),
   diff: Schema.String.pipe(optional),
   files: Schema.Array(FileDiffV1).pipe(optional),
+  restoreFiles: Schema.Array(RelativePath).pipe(optional),
+  messagesOnly: Schema.Boolean.pipe(optional),
 }).annotate({ identifier: "Session.RevertV1" })
 
 const PersistedCurrent = Revert.pipe(
@@ -67,6 +72,8 @@ export const PersistedRevert = Schema.Union([PersistedCurrent, PersistedLegacy])
           messageID: persisted.revert.messageID,
           partID: persisted.revert.partID,
           snapshot: persisted.revert.snapshot ? Snapshot.ID.make(persisted.revert.snapshot) : undefined,
+          restoreFiles: persisted.revert.restoreFiles,
+          messagesOnly: persisted.revert.messagesOnly,
           files: persisted.revert.files?.map((file) => ({
             file: file.path,
             status: file.status,

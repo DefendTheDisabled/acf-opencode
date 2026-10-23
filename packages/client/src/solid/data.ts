@@ -904,7 +904,11 @@ export function createData(config: CreateDataInput) {
             existing.time.created = event.data.started
             existing.time.streamed = undefined
             existing.time.completed = undefined
-            if (event.data.snapshot) existing.snapshot = { ...existing.snapshot, start: event.data.snapshot }
+            existing.snapshot = event.data.snapshot === undefined ? undefined : { start: event.data.snapshot }
+            existing.snapshotCoverage = event.data.snapshotCoverage
+            if (event.data.snapshotNotice !== undefined) existing.snapshotNotice = event.data.snapshotNotice
+            existing.cost = undefined
+            existing.tokens = undefined
             return
           }
           const currentAssistant = message.activeAssistant(draft)
@@ -920,6 +924,8 @@ export function createData(config: CreateDataInput) {
             metadata: event.metadata,
             content: [],
             snapshot: event.data.snapshot ? { start: event.data.snapshot } : undefined,
+            snapshotCoverage: event.data.snapshotCoverage,
+            snapshotNotice: event.data.snapshotNotice,
             time: { created: event.data.started },
           })
         })
@@ -937,7 +943,9 @@ export function createData(config: CreateDataInput) {
           assistant.native = event.data.native
           assistant.cost = event.data.cost
           assistant.tokens = event.data.tokens
-          if (event.data.snapshot) assistant.snapshot = { ...assistant.snapshot, end: event.data.snapshot }
+          assistant.snapshot = { start: assistant.snapshot?.start, end: event.data.snapshot, files: event.data.files }
+          assistant.snapshotCoverage = event.data.snapshotCoverage
+          if (event.data.snapshotNotice !== undefined) assistant.snapshotNotice = event.data.snapshotNotice
         })
         return
       }
@@ -949,6 +957,9 @@ export function createData(config: CreateDataInput) {
           assistant.native = event.data.native
           assistant.error = event.data.error
           assistant.retry = undefined
+          assistant.snapshot = { start: assistant.snapshot?.start, end: event.data.snapshot, files: event.data.files }
+          assistant.snapshotCoverage = event.data.snapshotCoverage
+          if (event.data.snapshotNotice !== undefined) assistant.snapshotNotice = event.data.snapshotNotice
           if (event.data.cost !== undefined && event.data.tokens !== undefined) {
             assistant.cost = event.data.cost
             assistant.tokens = event.data.tokens

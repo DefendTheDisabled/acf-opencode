@@ -16,6 +16,7 @@ import { Bus } from "../../bus.js"
 import { Permission } from "../../permission.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { Snapshot } from "../../snapshot.js"
+import type { RelativePath } from "../../schema.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
 import { QuestionTool } from "../../tool/plugin/question.js"
@@ -29,6 +30,7 @@ import { SessionUsage } from "../usage.js"
 import { SessionRunnerModel } from "./model.js"
 import { createLLMEventPublisher, type NotRunReason } from "./publish-llm-event.js"
 import { SessionRunnerRetry } from "./retry.js"
+import { SessionSnapshot } from "../snapshot-coverage.js"
 
 export type Outcome = Data.TaggedEnum<{
   Completed: { readonly needsContinuation: boolean }
@@ -49,6 +51,7 @@ interface Input {
   readonly isLocationClosed: () => boolean
   readonly sessionID: SessionSchema.ID
   readonly assistantMessageID: SessionMessage.ID
+  readonly previous?: SessionMessage.Assistant
   readonly agent: Agent.ID
   readonly model: SessionRunnerModel.Resolved
   readonly prepared: Omit<SessionModelRequest.Prepared, "event">
@@ -87,7 +90,7 @@ export const make = Effect.gen(function* () {
   const attempt = Effect.fn("SessionStep.attempt")(function* (input: Input) {
     // The start snapshot only has to exist before local tools run, which cannot happen before Step.Started,
     // so it is captured while the provider request is in flight instead of delaying it.
-    const pendingStartSnapshot = yield* snapshots.capture().pipe(Effect.forkScoped)
+    const pendingStartSnapshot = yield* SessionSnapshot.capture(snapshots).pipe(Effect.forkScoped)
     const publisher = createLLMEventPublisher(bus, {
       sessionID: input.sessionID,
       assistantMessageID: input.assistantMessageID,
@@ -95,8 +98,15 @@ export const make = Effect.gen(function* () {
       model: input.model.ref,
       providerMetadataKey: input.model.model.route.providerMetadataKey ?? input.model.model.provider,
       pendingSnapshot: Fiber.join(pendingStartSnapshot),
+      snapshotScope: snapshots.scopeKey,
+      snapshotNotice: input.previous?.snapshotNotice,
       started: yield* Clock.currentTimeMillis,
     })
+    // DD-1 keeps dispatch overlap, but a silent provider must not postpone a known capture failure notice.
+    const failureNotice = yield* Fiber.join(pendingStartSnapshot).pipe(
+      Effect.flatMap((outcome) => outcome.error ? publisher.startAssistant().pipe(Effect.asVoid) : Effect.void),
+      Effect.forkScoped,
+    )
     const toolRuns: Array<{
       readonly call: ToolCall
       readonly fiber: Fiber.Fiber<void, Permission.DeclinedError | QuestionTool.CancelledError>
@@ -235,8 +245,10 @@ export const make = Effect.gen(function* () {
           llmFailure?.reason._tag === "Transport" &&
           (llmFailure.reason.recovery === "retry-full" || llmFailure.reason.recovery === "rotate-and-retry-full") &&
           !recorded.outputStarted
-        )
+        ) {
+          yield* publisher.startAssistant()
           return Outcome.RecoverFull()
+        }
         const retry =
           llmFailure && llmError && !isContextOverflowFailure(llmFailure)
             ? yield* restore(
@@ -320,32 +332,48 @@ export const make = Effect.gen(function* () {
         }
 
         const record = publisher.record()
+        yield* Fiber.join(failureNotice)
         if (record.finish || record.failure) {
-          const startSnapshot = yield* Fiber.join(pendingStartSnapshot)
-          const snapshot = yield* snapshots.capture()
-          const files =
-            startSnapshot && snapshot
-              ? startSnapshot === snapshot
-                ? []
-                : yield* snapshots
-                    .files({ from: startSnapshot, to: snapshot })
-                    .pipe(Effect.orElseSucceed(() => undefined))
-              : undefined
+          const start = yield* Fiber.join(pendingStartSnapshot)
+          const end = yield* SessionSnapshot.capture(snapshots)
+          const compared: { readonly files?: readonly RelativePath[]; readonly error?: Snapshot.Error } =
+            start.snapshot && end.snapshot
+              ? start.snapshot === end.snapshot
+                ? { files: [] }
+                : yield* snapshots.files({ from: start.snapshot, to: end.snapshot }).pipe(
+                    Effect.map((files) => ({ files, error: undefined })),
+                    Effect.catchTag("Snapshot.Error", (error) => Effect.succeed({ files: undefined, error })),
+                  )
+              : { files: undefined }
+          const coverage: Snapshot.Coverage = {
+            status: start.unavailable && end.unavailable ? "unavailable"
+              : start.snapshot && end.snapshot && compared.files !== undefined ? "covered" : "uncovered",
+          }
           const usage = record.finish
             ? { cost: SessionUsage.calculateCost(input.model.cost, record.finish.tokens), tokens: record.finish.tokens }
             : undefined
-          if (record.failure) yield* publisher.publishStepFailure({ ...usage, snapshot, files })
-          if (record.finish && usage && !record.failure)
-            yield* bus.publish(SessionEvent.Step.Ended, {
-              sessionID: input.sessionID,
-              assistantMessageID: yield* publisher.startAssistant(),
-              finish: record.finish.finish,
-              rawFinish: record.finish.rawFinish,
-              native: record.finish.native,
-              ...usage,
-              snapshot,
-              files,
-            })
+          const assistantMessageID = yield* publisher.startAssistant()
+          yield* SessionSnapshot.publish(
+            snapshots.scopeKey,
+            { ...end, error: compared.error ?? end.error },
+            coverage,
+            publisher.snapshotNotice(),
+            (fields) => record.failure
+              ? publisher.publishStepFailure({ ...usage, snapshot: end.snapshot, files: compared.files, ...fields })
+              : record.finish && usage
+                ? bus.publish(SessionEvent.Step.Ended, {
+                    sessionID: input.sessionID,
+                    assistantMessageID,
+                    finish: record.finish.finish,
+                    rawFinish: record.finish.rawFinish,
+                    native: record.finish.native,
+                    ...usage,
+                    snapshot: end.snapshot,
+                    files: compared.files,
+                    ...fields,
+                  }).pipe(Effect.asVoid)
+                : Effect.void,
+          )
         }
 
         if (

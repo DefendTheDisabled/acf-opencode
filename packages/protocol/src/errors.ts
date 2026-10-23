@@ -54,7 +54,7 @@ export class ConflictError extends Schema.TaggedError<ConflictError>()(
   { httpApiStatus: 409 },
 ) {}
 
-/** Undo or redo was refused before it changed any file; `message` says why and is safe to show. */
+/** Undo, redo or staged admission was refused before mutation; `message` is safe to show. */
 export class SnapshotRefusalError extends Schema.TaggedError<SnapshotRefusalError>()(
   "SnapshotRefusalError",
   {

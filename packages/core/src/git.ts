@@ -460,7 +460,10 @@ const layer = Layer.effect(
         .pipe(Effect.mapError(operationError("Failed to configure shared Git objects")))
       yield* fs
         .copyFile(path.join(input.seed.gitDirectory, "index"), path.join(input.directory, "index"))
-        .pipe(Effect.ignore)
+        .pipe(
+          Effect.catchIf(missingIndex, () => Effect.void),
+          Effect.mapError(operationError("Failed to seed the snapshot index")),
+        )
     })
 
     /**
@@ -497,7 +500,7 @@ const layer = Layer.effect(
         input.excluded ??
         (input.ignores ? yield* ignored({ repository: input.ignores, paths: candidates }) : new Set<RelativePath>())
       const maximum = input.maximumUntrackedFileBytes
-      const skipped = maximum
+      const oversized = maximum
         ? (yield* Effect.forEach(
             input.changes.untracked.filter((item) => !excluded.has(item)),
             (item) =>
@@ -508,6 +511,31 @@ const layer = Layer.effect(
             { concurrency: 8 },
           )).filter((item): item is RelativePath => item !== undefined)
         : []
+      const skipped = input.ignores && oversized.length
+        ? yield* Effect.gen(function* () {
+            const source = input.ignores!
+            const args = ["--literal-pathspecs", "ls-files", "--others", "--full-name", "-z", "--"]
+            const budget = argumentBudget - [gitExecutable, ...repositoryArgs(source, args)]
+              .reduce((length, arg) => length + arg.length + 3, 0)
+            if (oversized.some((file) => file.length + 3 > budget))
+              return yield* new OperationError({
+                operation: "list_files", directory: source.worktree,
+                message: "Source-index path exceeds the Git argument budget",
+              })
+            const untracked = new Set<RelativePath>()
+            for (const group of pathGroups(oversized, budget)) {
+              // Use the SOURCE index, not this operation's GIT_INDEX_FILE. --others respects core.ignorecase.
+              const result = yield* repositoryOperation("list_files", source, [...args, ...group])
+              if (result.truncated)
+                return yield* new OperationError({
+                  operation: "list_files", directory: source.worktree,
+                  message: "Source-index membership output was truncated",
+                })
+              for (const file of nuls(result.text)) untracked.add(RelativePath.make(file))
+            }
+            return oversized.filter((file) => untracked.has(file))
+          })
+        : oversized
       const skip = new Set(skipped)
       const added = candidates.filter((item) => !excluded.has(item) && !skip.has(item))
       // Untracked paths are not in the index, so only tracked paths that are now ignored need removing.
@@ -621,7 +649,6 @@ const layer = Layer.effect(
             Option.getOrElse(info.atime, () => mtime),
             mtime,
           )
-          .pipe(Effect.ignore)
     })
 
     /**
@@ -665,13 +692,15 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 // Fingerprint before the rename, so a concurrent writer's index can never be paired with this tree.
                 const fingerprint = yield* indexFingerprint(index)
-                const renamed = yield* fs.rename(index, indexFile(repository)).pipe(
+                yield* fs.rename(index, indexFile(repository)).pipe(
                   // Windows reports a transient sharing violation while another process reads the index.
                   Effect.retry({ times: 3, schedule: Schedule.spaced("20 millis") }),
-                  Effect.as(true),
-                  Effect.orElseSucceed(() => false),
+                  Effect.mapError((cause) => new OperationError({
+                    operation: "refresh", directory: repository.gitDirectory,
+                    message: "Failed to install the snapshot index", cause,
+                  })),
                 )
-                return renamed ? fingerprint : undefined
+                return fingerprint
               }),
             )
             return { value, installed }
@@ -761,16 +790,24 @@ const layer = Layer.effect(
     const rebuildIndex = Effect.fnUntraced(function* (repository: Repository, source?: Repository) {
       lastCaptures.delete(repository.gitDirectory)
       const temporary = temporaryIndex(repository)
+      const failed = (cause: PlatformError) => new OperationError({
+        operation: "refresh", directory: repository.gitDirectory,
+        message: "Failed to rebuild the snapshot index", cause,
+      })
       // The source's stat cache and cache-tree spare recovery from rehashing every tracked file.
       const copied = source
         ? yield* copyIndex(path.join(source.gitDirectory, "index"), temporary).pipe(
             Effect.as(true),
-            Effect.orElseSucceed(() => false),
+            Effect.catchIf(missingIndex, () => Effect.succeed(false)),
+            Effect.mapError(failed),
           )
         : false
       yield* (
         copied ? fs.rename(temporary, indexFile(repository)) : fs.remove(indexFile(repository), { force: true })
-      ).pipe(Effect.ignore, Effect.ensuring(fs.remove(temporary, { force: true }).pipe(Effect.ignore)))
+      ).pipe(
+        Effect.mapError(failed),
+        Effect.ensuring(fs.remove(temporary, { force: true }).pipe(Effect.ignore)),
+      )
     })
 
     // Stores created by earlier releases would otherwise keep their original settings; only OpenCode's include file is rewritten, never `config`.
@@ -1598,14 +1635,14 @@ function packIndexObjectIDs(bytes: Uint8Array) {
  * order one call prints them. Each path is counted with room for the quotes Windows
  * adds around spaces.
  */
-function pathGroups(paths: readonly RelativePath[]) {
+function pathGroups(paths: readonly RelativePath[], budget = argumentBudget) {
   return paths
     .toSorted((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
     .reduce<{ groups: RelativePath[][]; length: number }>(
       (state, file) => {
         const cost = file.length + 3
         const current = state.groups.at(-1)
-        if (current && state.length + cost <= argumentBudget) {
+        if (current && state.length + cost <= budget) {
           current.push(file)
           return { groups: state.groups, length: state.length + cost }
         }
@@ -1613,6 +1650,13 @@ function pathGroups(paths: readonly RelativePath[]) {
       },
       { groups: [], length: 0 },
     ).groups
+}
+
+/** Only a genuinely missing source index is normal; ENOTDIR/access failures are not an empty repository. */
+function missingIndex(error: PlatformError) {
+  const cause = error.reason.cause
+  return error.reason._tag === "NotFound" && typeof cause === "object" && cause !== null &&
+    "code" in cause && cause.code === "ENOENT"
 }
 
 function uniqueSuffix() {

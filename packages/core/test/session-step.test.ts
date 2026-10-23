@@ -35,12 +35,12 @@ const it = testEffect(
   ),
 )
 
-for (const fixture of [
+for (const snapshotFailure of ["none", "start", "end", "files"] as const) for (const fixture of [
   { finish: "stop", toolChoice: undefined },
   { finish: "content-filter", toolChoice: undefined },
   { finish: "stop", toolChoice: "none" },
 ] as const) {
-  it.effect(`settles ${fixture.finish} with tool choice ${fixture.toolChoice ?? "default"}`, () =>
+  it.effect(`settles ${fixture.finish} with tool choice ${fixture.toolChoice ?? "default"}, snapshot ${snapshotFailure}`, () =>
     Effect.gen(function* () {
       const db = (yield* Database.Service).db
       const llm = yield* TestLLM.Test
@@ -69,16 +69,23 @@ for (const fixture of [
       const steps = yield* SessionStep.make.pipe(
         Effect.provide(
           Layer.mock(Snapshot.Service)({
+            scopeKey: sessionID,
+            isEnabled: () => true,
             capture: () =>
               Effect.gen(function* () {
                 if (captures === 0) for (let index = 0; index < 20; index++) yield* Effect.yieldNow
                 const stored = yield* toolEvents
                 order.push(`capture:${entered}/${executions}:${stored.join(",")}`)
-                return captures++ === 0 ? start : end
+                const index = captures++
+                if ((snapshotFailure === "start" && index === 0) || (snapshotFailure === "end" && index === 1))
+                  return yield* new Snapshot.Error({ operation: "capture", code: "refresh", message: "fixture capture failure" })
+                return index === 0 ? start : end
               }),
             files: (input) => {
               expect(input).toEqual({ from: start, to: end })
-              return Effect.succeed(files)
+              return snapshotFailure === "files"
+                ? Effect.fail(new Snapshot.Error({ operation: "files", message: "fixture comparison failure" }))
+                : Effect.succeed(files)
             },
           }),
         ),
@@ -136,6 +143,10 @@ for (const fixture of [
             executeTool: () =>
               Effect.gen(function* () {
                 entered++
+                 const admitted = yield* db.select().from(SessionMessageTable)
+                  .where(eq(SessionMessageTable.id, assistantMessageID)).get().pipe(Effect.orDie)
+                if (snapshotFailure === "start") expect(admitted?.data).toHaveProperty("snapshotCoverage", { status: "uncovered" })
+                if (snapshotFailure !== "start") expect(admitted?.data).not.toHaveProperty("snapshotCoverage")
                 for (let index = 0; index < 20; index++) yield* Effect.yieldNow
                 executions++
                 return { content: [{ type: "text" as const, text: "Completed tool" }] }
@@ -184,9 +195,12 @@ for (const fixture of [
       expect(message?.data).toMatchObject({
         finish: fixture.finish,
         tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } },
-        snapshot: { start, end, files },
+        snapshot: { ...(snapshotFailure === "start" ? {} : { start }), ...(snapshotFailure === "end" ? {} : { end }) },
+        snapshotCoverage: { status: snapshotFailure === "none" ? "covered" : "uncovered" },
         content: [{ type: "tool", state: { status: ran ? "completed" : "error" } }],
       })
+      if (snapshotFailure === "none") expect(message?.data).toHaveProperty("snapshot.files", files)
+      if (snapshotFailure !== "none") expect(message?.data).not.toHaveProperty("snapshot.files")
       expect(message?.data).toHaveProperty("cost", expect.closeTo(0.0000233, 10))
       const events = yield* db
         .select({ type: EventTable.type })
@@ -224,6 +238,8 @@ for (const fixture of [{ interrupt: true }, { interrupt: false }] as const) {
         Effect.provide(
           Layer.mock(Snapshot.Service)({
             capture: () => Effect.sync(() => (captures++ === 0 ? start : end)),
+            scopeKey: sessionID,
+            isEnabled: () => true,
             files: () => Effect.succeed([]),
           }),
         ),

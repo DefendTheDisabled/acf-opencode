@@ -26,12 +26,13 @@ const decodeAssistantContent = Schema.decodeUnknownSync(Schema.Array(SessionMess
 
 
 const projectTerminalSnapshot = (draft: DraftAssistant, event: SessionEvent.Step.Ended | SessionEvent.Step.Failed) => {
-  if (event.data.snapshot || event.data.files)
-    draft.snapshot = {
-      ...draft.snapshot,
-      end: event.data.snapshot,
-      files: event.data.files ? Array.from(event.data.files) : undefined,
-    }
+  draft.snapshot = {
+    start: draft.snapshot?.start,
+    end: event.data.snapshot,
+    files: event.data.files === undefined ? undefined : Array.from(event.data.files),
+  }
+  draft.snapshotCoverage = castDraft(event.data.snapshotCoverage)
+  if (event.data.snapshotNotice !== undefined) draft.snapshotNotice = castDraft(event.data.snapshotNotice)
 }
 
 export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
@@ -234,7 +235,11 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
                 draft.time.created = DateTime.makeUnsafe(event.data.started)
                 draft.time.streamed = undefined
                 draft.time.completed = undefined
-                if (event.data.snapshot) draft.snapshot = { ...draft.snapshot, start: event.data.snapshot }
+                draft.snapshot = event.data.snapshot === undefined ? undefined : { start: event.data.snapshot }
+                draft.snapshotCoverage = castDraft(event.data.snapshotCoverage)
+                if (event.data.snapshotNotice !== undefined) draft.snapshotNotice = castDraft(event.data.snapshotNotice)
+                draft.cost = undefined
+                draft.tokens = undefined
               }),
             )
             return
@@ -257,7 +262,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
               metadata: event.metadata,
               time: { created: DateTime.makeUnsafe(event.data.started) },
               content: [],
-              snapshot: event.data.snapshot ? { start: event.data.snapshot } : undefined,
+               snapshot: event.data.snapshot ? { start: event.data.snapshot } : undefined,
+               snapshotCoverage: event.data.snapshotCoverage,
+               snapshotNotice: event.data.snapshotNotice,
             }),
           )
         }),

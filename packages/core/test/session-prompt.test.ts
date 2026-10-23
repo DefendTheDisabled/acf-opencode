@@ -82,6 +82,8 @@ const locations = makeGlobalNode({
                 Effect.succeed(content.content.length > 5 * 1024 * 1024 ? { ...content, content: "AA==" } : content),
             }),
             Layer.mock(Snapshot.Service, {
+              isEnabled: () => false,
+              scopeKey: crypto.randomUUID(),
               capture: () => Effect.undefined,
               restore: () => Effect.void,
             }),

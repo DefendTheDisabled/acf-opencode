@@ -211,31 +211,28 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     return admitted
   })
 
-  const admitCompaction = Effect.fn("SessionInbox.admitCompaction")(function* (input: {
+  const admitCompactionUnlocked = Effect.fn("SessionInbox.admitCompactionUnlocked")(function* (input: {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly delivery: Delivery
   }) {
-    return yield* serialized(
-      input.sessionID,
-      Effect.gen(function* () {
-        const exact = yield* find(db, input.id)
-        if (exact) {
-          if (exact.type === "compaction" && exact.sessionID === input.sessionID) return exact
-          return yield* new LifecycleConflict({ id: input.id })
-        }
-        if (yield* promotedFromMessage(db, input.sessionID, input.id, input.delivery))
-          return yield* new LifecycleConflict({ id: input.id })
-        const pending = (yield* list(db, input.sessionID)).find((item) => item.type === "compaction")
-        if (pending) return pending
-        return yield* admit({
-          id: input.id,
-          sessionID: input.sessionID,
-          item: { type: "compaction", payload: {}, delivery: input.delivery },
-        })
-      }),
-    )
+    const exact = yield* find(db, input.id)
+    if (exact) {
+      if (exact.type === "compaction" && exact.sessionID === input.sessionID) return exact
+      return yield* new LifecycleConflict({ id: input.id })
+    }
+    if (yield* promotedFromMessage(db, input.sessionID, input.id, input.delivery))
+      return yield* new LifecycleConflict({ id: input.id })
+    const pending = (yield* list(db, input.sessionID)).find((item) => item.type === "compaction")
+    if (pending) return pending
+    return yield* admit({
+      id: input.id,
+      sessionID: input.sessionID,
+      item: { type: "compaction", payload: {}, delivery: input.delivery },
+    })
   })
+  const admitCompaction = (input: Parameters<typeof admitCompactionUnlocked>[0]) =>
+    serialized(input.sessionID, admitCompactionUnlocked(input))
 
   const cancel = Effect.fn("SessionInbox.cancel")((input: PendingRef) =>
     publishMutation(
@@ -280,6 +277,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     reconcile,
     admit,
     admitCompaction,
+    admitCompactionUnlocked,
     cancel,
     steer,
     queue,

@@ -349,6 +349,8 @@ export namespace Step {
       agent: Agent.ID,
       model: Model.Ref,
       snapshot: Snapshot.ID.pipe(optional),
+      snapshotCoverage: Snapshot.Coverage.pipe(optional),
+      snapshotNotice: Snapshot.Presentation.pipe(optional),
       /** Request dispatch time, before waiting for provider output. */
       started: NonNegativeInt,
     },
@@ -379,6 +381,8 @@ export namespace Step {
       tokens: TokenUsage.Info,
       snapshot: Snapshot.ID.pipe(optional),
       files: Schema.Array(RelativePath).pipe(optional),
+      snapshotCoverage: Snapshot.Coverage.pipe(optional),
+      snapshotNotice: Snapshot.Presentation.pipe(optional),
     },
   })
   export type Ended = typeof Ended.Type
@@ -397,6 +401,8 @@ export namespace Step {
       tokens: TokenUsage.Info.pipe(optional),
       snapshot: Snapshot.ID.pipe(optional),
       files: Schema.Array(RelativePath).pipe(optional),
+      snapshotCoverage: Snapshot.Coverage.pipe(optional),
+      snapshotNotice: Snapshot.Presentation.pipe(optional),
     },
   })
   export type Failed = typeof Failed.Type

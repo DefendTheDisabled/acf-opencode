@@ -223,6 +223,8 @@ export const Assistant = Schema.Struct({
     end: Snapshot.ID.pipe(optional),
     files: Schema.Array(RelativePath).pipe(optional),
   }).pipe(optional),
+  snapshotCoverage: Snapshot.Coverage.pipe(optional),
+  snapshotNotice: Snapshot.Presentation.pipe(optional),
   finish: FinishReason.pipe(optional),
   rawFinish: Schema.String.pipe(optional),
   /** Step-level native data, such as a provider's reason for blocking a response. */
