@@ -30,6 +30,7 @@ import { RunPromptBody, createPromptState } from "./footer.prompt"
 import { promptAppend } from "./prompt.shared"
 import { RunPermissionBody } from "./footer.permission"
 import { RunFormBody } from "./footer.form"
+import { RunSnapshotBody } from "./footer.snapshot"
 import { createFormBodyState, type FormBodyState } from "./form.shared"
 import { footerStatuslinePolicy } from "./footer.width"
 import { Keymap } from "../context/keymap"
@@ -162,6 +163,7 @@ export function RunFooterView(props: RunFooterViewProps) {
     () =>
       active().type === "permission" ||
       active().type === "form" ||
+      active().type === "snapshot" ||
       selectingQueued() ||
       selectingSubagent() ||
       commanding() ||
@@ -758,6 +760,9 @@ export function RunFooterView(props: RunFooterViewProps) {
                   >
                     <box width="100%" flexGrow={1} flexShrink={1} flexDirection="column">
                       <Switch>
+                        <Match when={active().type === "snapshot"}>
+                          <RunSnapshotBody view={active() as Extract<FooterView, { type: "snapshot" }>} theme={theme()} />
+                        </Match>
                         <Match when={active().type === "prompt" && route().type === "composer"}>
                           <RunPromptBody
                             theme={theme}

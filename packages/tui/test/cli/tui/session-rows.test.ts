@@ -680,6 +680,19 @@ function assistant(id: string, content: SessionMessageAssistant["content"]): Ses
   }
 }
 
+test("retains an empty live snapshot-notice assistant without narrating uncovered-only assistants", () => {
+  const message = assistant("notice", [])
+  message.snapshotCoverage = { status: "uncovered" }
+  expect(reduceSessionRows([message])).toEqual([])
+  message.snapshotNotice = {
+    scope: "scope", episode: "episode", fingerprint: "capture:prepare", condition: "capture (prepare)",
+    notice: "first", text: "Snapshot capture failed — capture (prepare).", acknowledge: true,
+  }
+  expect(reduceSessionRows([message])).toEqual([{ type: "assistant-footer", messageID: "notice" }])
+  message.snapshotNotice = { ...message.snapshotNotice, notice: undefined, text: undefined, resumed: true }
+  expect(reduceSessionRows([message])).toEqual([{ type: "assistant-footer", messageID: "notice" }])
+})
+
 function pending() {
   return { status: "streaming" as const, input: "" }
 }

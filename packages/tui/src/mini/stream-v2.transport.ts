@@ -12,6 +12,7 @@ import type {
 } from "@opencode/client/promise"
 import { ClientError } from "@opencode/client/promise"
 import { Event } from "@opencode/schema/event"
+import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { blockerStatus, pickBlockerView } from "./session-data"
 import { writeSessionOutput } from "./stream"
@@ -28,6 +29,7 @@ import type {
   LocalReplayRow,
   MiniPermissionRequest,
   MiniFormRequest,
+  MiniHost,
   FooterQueuedPrompt,
   RunFilePart,
   RunInput,
@@ -42,6 +44,7 @@ type Trace = {
 }
 
 type StreamInput = {
+  snapshots?: MiniHost["preferences"]["snapshots"]
   sdk: OpenCodeClient
   reconnect?: (signal: AbortSignal) => Promise<OpenCodeClient>
   onClient?: (sdk: OpenCodeClient) => void
@@ -479,6 +482,9 @@ async function resolveSelectedModel(
 }
 
 export async function createSessionTransport(input: StreamInput): Promise<SessionTransport> {
+  const acknowledged: Record<string, boolean> = await input.snapshots?.load().catch(() => ({})) ?? {}
+  const snapshots = new Map<string, SnapshotNotices.Message>()
+  const snapshotRendered = new Set<string>()
   const controller = new AbortController()
   let sdk = input.sdk
   let generation = 0
@@ -644,12 +650,24 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   const syncBlockers = () => {
     if (state.closed || controller.signal.aborted || input.footer.isClosed) return
     const descendant = subagents.snapshot()
+    const notice = SnapshotNotices.pending(snapshots.values(), (key) => acknowledged[key] === true)
     const next = pickBlockerView({
       permission: state.permissions[0] ?? descendant.permissions[0],
       form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
+      snapshot: notice && {
+        type: "snapshot", ...notice,
+        confirm: () => {
+          acknowledged[notice.key] = true
+          void input.snapshots?.confirm(notice.key).catch(() => undefined)
+          syncBlockers()
+        },
+      },
     })
     if (next.type === "prompt" && state.view.type === "prompt") return
-    if (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id) return
+    if (next.type === "snapshot" && state.view.type === "snapshot" &&
+      next.key === state.view.key && next.recovered === state.view.recovered) return
+    if ("request" in next && "request" in state.view &&
+      state.view.type === next.type && next.request.id === state.view.request.id) return
     state.view = next
     writeSessionOutput(
       { footer: input.footer, trace: input.trace },
@@ -884,6 +902,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       }
       renderTool(message.id, item, render)
     }
+    renderSnapshot(message.id, message, render)
     if (message.error && !state.errors.has(message.id)) {
       state.errors.add(message.id)
       if (!render) return
@@ -897,6 +916,23 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           messageID: message.id,
         },
       ])
+    }
+  }
+
+  const renderSnapshot = (id: string, message: SnapshotNotices.Message, render = true) => {
+    const notice = {
+      snapshotCoverage: message.snapshotCoverage,
+      snapshotNotice: message.snapshotNotice ?? snapshots.get(id)?.snapshotNotice,
+    }
+    if (notice.snapshotNotice || notice.snapshotCoverage?.status === "unavailable") snapshots.set(id, notice)
+    for (const text of SnapshotNotices.lines(notice)) {
+      const key = JSON.stringify([id, notice.snapshotNotice?.scope, notice.snapshotNotice?.episode, text])
+      if (snapshotRendered.has(key)) continue
+      snapshotRendered.add(key)
+      if (render) write([{
+        kind: "system", source: "system", messageID: id,
+        partID: `snapshot:${notice.snapshotNotice?.episode}:${text}`, phase: "start", text,
+      }])
     }
   }
 
@@ -929,6 +965,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   const settleSession = async (initial: OpenCodeClient) => {
     const client = await waitForSession(initial)
     for (const message of await projectedMessages(client, controller.signal)) renderMessage(message, true)
+    syncBlockers()
     paintIdle(blockerStatus(state.view))
     await input.footer.idle()
   }
@@ -997,6 +1034,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     syncPending()
     state.permissions = permissions
     pruneToolSources()
+    snapshots.clear()
     for (const message of projected) renderMessage(message, next.render)
     state.permissions = await resolvePermissionSources(client, permissions, attempt)
     if (!current(attempt)) return
@@ -1090,6 +1128,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     if (event.type === "session.step.started") {
+      renderSnapshot(event.data.assistantMessageID, event.data)
+      syncBlockers()
       state.stepModel = { providerID: event.data.model.providerID, modelID: event.data.model.id }
       write([], { phase: "running", status: "assistant responding" })
       return
@@ -1392,6 +1432,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       const limit = state.stepModel ? input.contextLimit?.(state.stepModel) : undefined
       state.stepModel = undefined
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
+      renderSnapshot(event.data.assistantMessageID, event.data)
+      syncBlockers()
       write([], {
         usage:
           total > 0 || event.data.cost
@@ -1407,6 +1449,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (event.type === "session.step.failed") {
       state.stepModel = undefined
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
+      renderSnapshot(event.data.assistantMessageID, event.data)
+      syncBlockers()
       const rendered = state.errors.has(event.data.assistantMessageID)
       state.errors.add(event.data.assistantMessageID)
       if (state.wait) state.wait.failureRendered = true
@@ -1683,6 +1727,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.messageIDs.clear()
       state.imageIDs.clear()
       state.fragments.clear()
+      snapshotRendered.clear()
       state.tools.clear()
       state.toolSources.clear()
       state.finishedTools.clear()

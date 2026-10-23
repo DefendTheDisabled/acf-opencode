@@ -8,6 +8,7 @@ import type {
   ToolContent,
 } from "@opencode/client/promise"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { EOL } from "node:os"
 import { readFile } from "node:fs/promises"
 import { nonEmptyToolContent, toolOutputText, type MiniToolPart } from "@opencode/tui/mini/tool"
@@ -90,6 +91,15 @@ export async function runNonInteractivePrompt(input: Input) {
   const renderedText = new Map<string, string>()
   const renderedReasoning = new Map<string, string>()
   const renderedTools = new Set<string>()
+  const snapshotRendered = new Set<string>()
+  const snapshot = (id: string, message: SnapshotNotices.Message) => {
+    for (const text of SnapshotNotices.lines(message)) {
+      const key = JSON.stringify([id, message.snapshotNotice?.scope, message.snapshotNotice?.episode, text])
+      if (snapshotRendered.has(key)) continue
+      snapshotRendered.add(key)
+      process.stderr.write(text + EOL)
+    }
+  }
   let submitted = false
   let promoted = false
   let emittedError = false
@@ -273,6 +283,8 @@ export async function runNonInteractivePrompt(input: Input) {
         return
       if (!promoted) continue
       if (finalizing && !event.type.startsWith("session.execution.")) continue
+      if (event.type === "session.step.started" || event.type === "session.step.ended" || event.type === "session.step.failed")
+        snapshot(event.data.assistantMessageID, event.data)
 
       if (event.type === "session.step.started") {
         const part = {
@@ -281,6 +293,8 @@ export async function runNonInteractivePrompt(input: Input) {
           messageID: event.data.assistantMessageID,
           type: "step-start",
           snapshot: event.data.snapshot,
+          snapshotCoverage: event.data.snapshotCoverage,
+          snapshotNotice: event.data.snapshotNotice,
         }
         if (input.compatibility === "v1") {
           pendingStep = {
@@ -523,6 +537,8 @@ export async function runNonInteractivePrompt(input: Input) {
           reason: event.data.finish,
           snapshot: event.data.snapshot,
           cost: event.data.cost,
+          snapshotCoverage: event.data.snapshotCoverage,
+          snapshotNotice: event.data.snapshotNotice,
           tokens: event.data.tokens,
         }
         emit("step_finish", time, { part })
@@ -540,7 +556,7 @@ export async function runNonInteractivePrompt(input: Input) {
         // (CP-ocp-053 C-13).
         emittedError = true
         stepFailed = true
-        if (!emit("error", time, { error: event.data.error })) UI.error(event.data.error.message)
+        if (!emit("error", time, { error: event.data.error, snapshotCoverage: event.data.snapshotCoverage, snapshotNotice: event.data.snapshotNotice })) UI.error(event.data.error.message)
         continue
       }
       if (event.type === "session.execution.failed") {
@@ -600,6 +616,7 @@ export async function runNonInteractivePrompt(input: Input) {
     const projected = await projectedMessages()
     for (const message of projected.messages) {
       if (message.type !== "assistant") continue
+      snapshot(message.id, message)
       const timestamp = message.time.completed ?? message.time.created
       let textOrdinal = 0
       let reasoningOrdinal = 0

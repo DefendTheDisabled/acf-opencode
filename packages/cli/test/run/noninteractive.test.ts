@@ -320,6 +320,37 @@ afterEach(() => {
 })
 
 describe("runNonInteractivePrompt", () => {
+  test.each(["default", "json"] as const)("keeps snapshot diagnostics on stderr and coverage in %s step data", async (format) => {
+    const first = stepStarted()
+    if (first.type !== "session.step.started") throw new Error("Expected step start fixture")
+    const notice = {
+      scope: "scope", episode: "episode", ordinal: 1, fingerprint: "capture:prepare", condition: "capture (prepare)",
+      notice: "first" as const, acknowledge: true,
+      text: "Snapshot capture failed — capture (prepare).\nCapture failure prevents /undo from reverting file changes made during this turn.",
+    }
+    first.data.snapshotCoverage = { status: "uncovered" }
+    first.data.snapshotNotice = notice
+    const last: V2Event = {
+      id: "evt_snapshot_ended", created: 2, type: "session.step.ended", durable: { aggregateID: "ses_1", seq: 2, version: 1 },
+      data: {
+        sessionID: "ses_1", assistantMessageID: "msg_assistant", finish: "stop", cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        snapshotCoverage: { status: "uncovered" }, snapshotNotice: { ...notice, resumed: true },
+      },
+    }
+    const output = await capture({ format, turn: (id) => [prompted(id), first, last, settled()] })
+    expect(output.stderr.match(/Snapshot capture failed/g)).toHaveLength(1)
+    expect(output.stderr).toContain("Snapshot capture is working again.")
+    if (format === "default") {
+      expect(output.stdout).not.toContain("Capture failure prevents")
+      return
+    }
+    const events = output.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line))
+    expect(events.map((event) => event.type)).toEqual(["step_start", "step_finish"])
+    expect(events[0].part.snapshotCoverage).toEqual({ status: "uncovered" })
+    expect(events[1].part.snapshotCoverage).toEqual({ status: "uncovered" })
+    expect(events[1].part.snapshotNotice.resumed).toBe(true)
+  })
   test("keeps formatted tool output and compact tool metadata in JSON", async () => {
     const output = await capture({ format: "json", turn: successfulGrep })
     const events = output.stdout

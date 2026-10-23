@@ -8,6 +8,7 @@ import type {
   SessionStatus,
 } from "@opencode/client/promise"
 import { Effect, Option, Predicate, Schema } from "effect"
+import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { createMemo, mapArray, type Accessor } from "solid-js"
 import {
   currentContentDefaultOpen,
@@ -371,7 +372,8 @@ export namespace Timeline {
               : entry.type === "idle" ||
                 entry.type === "diff" ||
                 !!entry.message.error ||
-                !!entry.message.retry ||
+                 !!entry.message.retry ||
+                 SnapshotNotices.due(entry.message) ||
                 entry.message.content.some((content) => isRenderable(content, showReasoning, detail)),
           )
         })
@@ -443,7 +445,8 @@ export namespace Timeline {
               messages.flatMap((message) =>
                 message.type === "compaction" ||
                 message.type === "model-switched" ||
-                message.type === "location-switched"
+                message.type === "location-switched" ||
+                (message.type === "assistant" && SnapshotNotices.due(message))
                   ? [message.id]
                   : [],
               ),
@@ -577,6 +580,11 @@ export namespace Timeline {
       switch (entry.type) {
         case "assistant":
           assistantSegment.push(entry.message)
+          if (SnapshotNotices.due(entry.message)) {
+            appendAssistantSegment(assistantSegment)
+            assistantSegment = []
+            rows.push(new TimelineRow.Notice({ userMessageID: turnID, messageID: entry.message.id }))
+          }
 
           return
         case "idle":

@@ -5,6 +5,7 @@ import type {
   SessionStatus,
 } from "@opencode/client/promise"
 import { useI18n } from "@opencode/ui/context/i18n"
+import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { Option, Predicate, Schema } from "effect"
 import { For, Show, createEffect, createMemo, type Accessor, type JSX } from "solid-js"
 import { DiffChanges } from "@opencode/ui/diff-changes"
@@ -403,6 +404,7 @@ export function createSessionTimelineRowRenderer(input: {
   }
 
   const notice = (message: SessionMessageInfo) => {
+    if (message.type === "assistant") return { label: SnapshotNotices.lines(message, i18n.t("ui.snapshot.recovered")).join("\n") }
     if (message.type === "agent-switched")
       return {
         label: i18n.t("ui.sessionTimeline.notice.agentChanged"),
@@ -604,7 +606,7 @@ export function createSessionTimelineRowRenderer(input: {
                         <Dynamic
                           component={href() ? "a" : "div"}
                           data-slot="session-timeline-notice"
-                          class={`block w-full truncate ${props.grouped ? "py-1" : "pt-3 pb-1"} text-13-regular leading-text-compact text-text-weak ${inset()}`}
+                           class={`block w-full ${message()?.type === "assistant" ? "whitespace-pre-wrap" : "truncate"} ${props.grouped ? "py-1" : "pt-3 pb-1"} text-13-regular leading-text-compact text-text-weak ${inset()}`}
                           classList={{ "cursor-pointer": clickable() }}
                           href={href()}
                           role={clickable() && !href() ? "link" : undefined}

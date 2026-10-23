@@ -792,6 +792,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
 
       const handle = await mod.createSessionTransport({
+        snapshots: input.host.preferences.snapshots,
         sdk: state.sdk,
         reconnect: input.reconnect,
         onClient: updateClient,

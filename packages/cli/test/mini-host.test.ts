@@ -27,6 +27,19 @@ function host(terminal: InteractiveStdin, directory: string) {
 }
 
 describe("Mini CLI host", () => {
+  test("persists only confirmed local snapshot keys without touching model preferences", async () => {
+    await using directory = await tmpdir()
+    const terminal = { stdin: stream(true), cleanup() {} }
+    const input = host(terminal, directory.path)
+    await input.preferences.saveVariant(model, "high")
+    const file = Bun.file(path.join(directory.path, "model.json"))
+    const before = await file.text()
+    const key = JSON.stringify(["scope", "episode"])
+    expect(await input.preferences.snapshots!.load()).toEqual({})
+    await input.preferences.snapshots!.confirm(key)
+    expect(await host(terminal, directory.path).preferences.snapshots!.load()).toEqual({ [key]: true })
+    expect(await file.text()).toBe(before)
+  })
   test("reuses tty stdin without taking ownership", () => {
     const stdin = stream(true)
     const seen: string[] = []
