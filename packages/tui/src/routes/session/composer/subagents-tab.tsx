@@ -210,10 +210,6 @@ export function SubagentsTab(props: { sessionID: string }) {
   return (
     <Show when={composer.active("subagents")}>
       <scrollbox scrollbarOptions={{ visible: false }} maxHeight={5} ref={(r: ScrollBoxRenderable) => (scroll = r)}>
-        {/* Context rows alone (the session on screen and its ancestors) are not matches: still say so. */}
-        <Show when={entries().every((entry) => entry.context)}>
-          <text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>
-        </Show>
         <Show when={entries().length > 0}>
           <For each={entries()}>
             {(entry, index) => {
@@ -267,6 +263,11 @@ export function SubagentsTab(props: { sessionID: string }) {
               )
             }}
           </For>
+        </Show>
+        {/* Context rows alone (the session on screen and its ancestors) are not matches: still say so, after the
+            rows, so a row's index stays its scroll position. */}
+        <Show when={entries().every((entry) => entry.context)}>
+          <text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>
         </Show>
       </scrollbox>
     </Show>

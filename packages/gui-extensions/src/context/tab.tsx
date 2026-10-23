@@ -190,7 +190,8 @@ export default function SessionContextTab(props: { session: MountedSession }) {
     {
       label: "stats.inputLimit",
       value: () => formatter().number(context()?.inputLimit),
-      when: () => context()?.inputLimit !== undefined,
+      // Shown only when it is the denominator: a zero or absent input limit falls back to the context window.
+      when: () => (context()?.inputLimit ?? 0) > 0,
     },
     { label: "stats.totalTokens", value: () => formatter().number(context()?.total) },
     { label: "stats.usage", value: () => formatter().percent(context()?.usage) },

@@ -9,6 +9,8 @@ test("usage is a share of the input limit when the model has one", () => {
 
 test("without an input limit usage is a share of the context window", () => {
   expect(usagePercent(232_005, { context: 400_000 })).toBe(58)
+  // A zero input limit means unknown, not a zero-token model.
+  expect(usagePercent(232_005, { context: 400_000, input: 0 })).toBe(58)
 })
 
 test("an unknown model has no usage percentage", () => {

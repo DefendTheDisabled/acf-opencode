@@ -49,6 +49,7 @@ test("accepts session.timestamps and prompt.project and documents them in the sc
   })
   expect(() => decode({ session: { timestamps: "on" } })).toThrow()
   expect(decode({}).session).toBeUndefined()
+  expect(decode({}).prompt).toBeUndefined()
 })
 
 test("includes the published schema when creating cli.json", async () => {

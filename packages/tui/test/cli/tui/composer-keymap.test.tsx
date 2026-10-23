@@ -25,6 +25,7 @@ const sessions = {
   "child-a": session("child-a", "First", "parent"),
   "child-b": session("child-b", "Second", "parent"),
   "child-c": session("child-c", "Third", "parent"),
+  "child-d": session("child-d", "Fourth", "parent"),
 }
 
 const state = await tmpdir()
@@ -86,6 +87,7 @@ async function renderComposer(
         data.session.sync("child-a"),
         data.session.sync("child-b"),
         data.session.sync("child-c"),
+        data.session.sync("child-d"),
         data.shell.sync(),
       ])
         .then(() => wait(() => data.session.status("child-a") === "running"))
@@ -203,7 +205,10 @@ test("the inactive subagent filter only changes with its toggle", async () => {
     composer.app.mockInput.pressKey("a", { ctrl: true })
     await composer.app.renderOnce()
     expect(composer.app.captureCharFrame()).toContain("First")
-    expect(composer.app.captureCharFrame()).not.toContain("Third")
+    // ACF CP-ocp-070 (CP 4.5a): the finished session on screen stays listed as a context row; other finished
+    // sessions are still filtered out.
+    expect(composer.app.captureCharFrame()).toContain("Third")
+    expect(composer.app.captureCharFrame()).not.toContain("Fourth")
   } finally {
     composer.app.renderer.destroy()
   }

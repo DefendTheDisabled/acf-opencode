@@ -1661,7 +1661,9 @@ export function Prompt(props: PromptProps) {
     if (!config.prompt?.project) return
     const session = props.sessionID ? data.session.get(props.sessionID) : undefined
     const directory = session?.location.directory ?? (currentLocation.ref ?? data.location.default())?.directory
-    return projectName(session ? data.project.get(session.projectID) : undefined, directory) || undefined
+    // Before the first prompt there is no session yet: name the project of the location it will be created in.
+    const projectID = session?.projectID ?? data.location.info()?.project.id
+    return projectName(projectID ? data.project.get(projectID) : undefined, directory) || undefined
   })
   const [locationWidth, setLocationWidth] = createSignal(dimensions().width)
   const locationLabelDisplay = createMemo(() => {

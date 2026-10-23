@@ -28,6 +28,7 @@ describe("util.session", () => {
 describe("util.session family filter", () => {
   // root ─ review (done) ─ audit (done) ─ find (done)
   //      ─ survey (running) ─ notes (running)
+  //                         ─ late (done)
   //      ─ draft (running)
   const sessions = [
     { id: "root" },
@@ -36,6 +37,7 @@ describe("util.session family filter", () => {
     { id: "find", parentID: "audit" },
     { id: "survey", parentID: "root" },
     { id: "notes", parentID: "survey" },
+    { id: "late", parentID: "survey" },
     { id: "draft", parentID: "root" },
     { id: "other-root" },
     { id: "other-child", parentID: "other-root" },
@@ -62,9 +64,12 @@ describe("util.session family filter", () => {
   })
 
   test("connectors are computed over the listed rows only", () => {
-    // Under review, audit is listed; under survey, notes is hidden: survey's row has no child connector.
+    // notes is survey's last listed child although an excluded sibling (late) follows it: └─, not ├─.
+    const notes = sessionFamily(sessions, "root", { keep: (session) => session.id === "notes" })
+    expect(ids(notes)).toEqual(["survey (context)", "└─ notes"])
+    // Finished rows: late is kept under a running (context) parent, after its hidden running sibling.
     const rows = sessionFamily(sessions, "root", { keep: (session) => !running.has(session.id) })
-    expect(ids(rows)).toEqual(["review", "└─ audit", "   └─ find"])
+    expect(ids(rows)).toEqual(["review", "└─ audit", "   └─ find", "survey (context)", "└─ late"])
   })
 
   test("the root is never listed, and a pin outside the family is ignored", () => {
