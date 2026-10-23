@@ -1,6 +1,6 @@
 // CP-ocp-065 slice 3: C-5 failure reports (one formatter, true causes, partial work with provenance) and C-6 crash
 // truthfulness (crash naming, abandoned children). Tests are named after CP-065 8.2 (T-5b, T-3, T-7).
-// Author: Partner-Opus 2026-10-22T19:30-05:00.
+// Author: Partner-Opus 2026-10-22T19:18-05:00.
 import { describe, expect } from "bun:test"
 import { DateTime, Effect, Layer } from "effect"
 import { LLMEvent } from "@opencode/ai"

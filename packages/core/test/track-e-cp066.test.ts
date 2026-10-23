@@ -1,7 +1,7 @@
 // CP-ocp-066 C-1 through the real host (Core's registered plugin set and hook pipeline): the assembled subagent tool
 // description with and without experimental.subagent_attached_return, the running receipts by kind, and the
 // `[attached async subagents: 0]` status line's predicate on primary requests only (T-1).
-// Author: Partner-Opus 2026-10-22T19:40-05:00.
+// Author: Partner-Opus 2026-10-22T19:34-05:00.
 import { describe, expect } from "bun:test"
 import path from "path"
 import { Effect, Layer } from "effect"
