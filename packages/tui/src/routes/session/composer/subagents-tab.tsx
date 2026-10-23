@@ -13,6 +13,8 @@ import { Keymap } from "../../../context/keymap"
 import { useComposerTab } from "./context"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { sessionFamily } from "../../../util/session"
+import { errorMessage } from "../../../util/error"
+import { useToast } from "../../../ui/toast"
 
 interface SubagentEntry {
   sessionID: string
@@ -32,6 +34,7 @@ export function SubagentsTab(props: { sessionID: string }) {
   const navigate = useRoute().navigate
   const composer = useComposerTab()
   const shortcuts = Keymap.useShortcuts()
+  const toast = useToast()
 
   const session = createMemo(() => data.session.get(props.sessionID))
   const [store, setStore] = createStore({ selected: 0 })
@@ -189,7 +192,10 @@ export function SubagentsTab(props: { sessionID: string }) {
         run() {
           const entry = selectedEntry()
           if (!entry || entry.status !== "running") return
-          void client.api.session.interrupt({ sessionID: entry.sessionID })
+          // A failed stop is shown rather than left looking successful (CP-ocp-066 C-2).
+          void client.api.session
+            .interrupt({ sessionID: entry.sessionID })
+            .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
         },
       },
     ],

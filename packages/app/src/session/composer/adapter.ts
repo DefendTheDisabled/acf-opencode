@@ -5,6 +5,8 @@ import { useData } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
 import { createSessionMessageHandoff } from "@/session/handoff"
 import { useWorkspaceLocation } from "@/workspaces/location"
+import { useLanguage } from "@/runtime/i18n/language"
+import { showToast } from "@/shell/notifications/toast"
 
 export function createActiveComposerAdapter(input: {
   sessionID: string
@@ -21,6 +23,7 @@ export function createActiveComposerAdapter(input: {
   const data = useData()
   const server = useServerSDK()
   const location = useWorkspaceLocation()
+  const language = useLanguage()
 
   const adapter: ActiveComposerAdapter = {
     kind: "active-session",
@@ -43,7 +46,13 @@ export function createActiveComposerAdapter(input: {
       server.api.session
         .interrupt({ sessionID: id, resume: true })
         .then(() => undefined)
-        .catch(() => undefined),
+        // A failed stop, a branch stop included, is shown rather than left looking successful (CP-ocp-066 C-2).
+        .catch((error) =>
+          showToast({
+            title: language.t("common.requestFailed"),
+            description: error instanceof Error ? error.message : String(error),
+          }),
+        ),
   }
 
   return adapter

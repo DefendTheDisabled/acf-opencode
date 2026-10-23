@@ -328,6 +328,31 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages[3].data).toEqual({ text: "date marker", time: { created: 4 } })
   })
 
+  test("keeps a v1 branch-closure record visible, with its marker and any stored-notice marker (CP-ocp-066 T-3)", () => {
+    const closure = user("msg_000000000044aaaaaaaaaaaaaa", {}, 1)
+    const marked = user("msg_000000000045aaaaaaaaaaaaaa", { notice: { producer: "icm", key: "status:2" } }, 2)
+    const payload = { version: 1, fact_key: "fact" }
+    const result = transform(
+      [closure, marked],
+      [
+        part("prt_44", closure.id, { type: "text", text: "Branch closed.", synthetic: true, metadata: { "acf.branch_closure": payload } }),
+        part("prt_45", marked.id, { type: "text", text: "Closed too.", synthetic: true, metadata: { "acf.branch_closure": payload } }),
+      ],
+    )
+    expect(result.messages[0].data).toEqual({
+      text: "Branch closed.",
+      description: "Branch closure",
+      metadata: { "acf.branch_closure": payload },
+      time: { created: 1 },
+    })
+    expect(result.messages[1].data).toEqual({
+      text: "Closed too.",
+      description: "Branch closure",
+      metadata: { stored_notice: { producer: "icm", key: "status:2", kind: "event" }, "acf.branch_closure": payload },
+      time: { created: 2 },
+    })
+  })
+
   test("preserves assistant content, model, usage, finish, snapshots, and marker filtering", () => {
     const parent = user("msg_000000000006aaaaaaaaaaaaaa")
     const message = assistant("msg_000000000007aaaaaaaaaaaaaa", parent.id, {

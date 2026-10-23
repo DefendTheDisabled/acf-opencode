@@ -18,6 +18,9 @@ import type { Database as SQLiteDatabase } from "bun:sqlite"
 import { Project } from "@opencode/schema/project"
 import { Agent } from "@opencode/schema/agent"
 
+/** v1's branch-closure record marker (CP-ocp-023), kept on import (CP-ocp-066 C-2). */
+const CLOSURE_KEY = "acf.branch_closure"
+
 export type SourceMessage = {
   readonly id: string
   readonly session_id: string
@@ -351,16 +354,24 @@ export function transformSession(input: TransformInput): TransformResult {
           synthetic.length > 0 &&
           attachments.length === 0 &&
           agentAttachments.length === 0
-        )
+        ) {
+          // CP-ocp-066 C-2: a v1 branch-closure record stays visible as a quiet described row, with its marker.
+          const closure = synthetic.find((part) => part.metadata?.[CLOSURE_KEY] !== undefined)?.metadata?.[CLOSURE_KEY]
+          const metadata = {
+            ...(item.notice ? { [SessionNotice.KEY]: item.notice } : {}),
+            ...(closure === undefined ? {} : { [CLOSURE_KEY]: closure }),
+          }
           return [
             row(item.row, {
               id: item.row.id,
               type: "synthetic",
               text: synthetic.map((part) => part.text).join("\n\n"),
-              ...(item.notice ? { metadata: { [SessionNotice.KEY]: item.notice } } : {}),
+              ...(closure === undefined ? {} : { description: "Branch closure" }),
+              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
               time: { created: item.row.time_created },
             }),
           ]
+        }
         const user = row(item.row, {
           id: item.row.id,
           type: "user",

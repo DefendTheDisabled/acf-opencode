@@ -65,7 +65,7 @@ Set \`model_profile\` only for a target whose entry below includes \`model_profi
       sessionID:
         "Continue a previous subagent session. If sessionID names a session this caller owns, a running subagent takes your prompt as a supplemental prompt in the same conversation, and a finished one resumes in a new turn. A sessionID that is not your own direct child is rejected.",
       async:
-        "Start the agent asynchronously; the subagent tool produces a running result without waiting for the agent's A2A return.",
+        "Start the agent asynchronously; the subagent tool produces a running receipt without waiting for the agent's A2A return.",
       model_profile:
         "Optional target-owned model profile alias. Use an exact alias listed under `model_profile aliases` for the selected `agent`; matching is case-sensitive and aliases are not trimmed or normalized. For a new subagent, omit this field to use that target's first/default alias; omit it for a target with no listed aliases. For a resumed subagent (`sessionID`), omit this field to continue as it is: on its current profile as currently configured. Name an alias, including its current one, to run it on that profile from this turn on; this is refused while it is running, and for an alias on a different provider.",
     })

@@ -37,6 +37,15 @@ export class CallerStoppingError extends Schema.TaggedError<CallerStoppingError>
   { sessionID: SessionSchema.ID },
 ) {}
 
+/** A run that ended in failure; its message is the formatted result its caller receives (CP-ocp-065 C-5). */
+export class RunFailedError extends Schema.TaggedError<RunFailedError>()("SubagentJob.RunFailedError", {
+  body: Schema.String,
+}) {
+  override get message() {
+    return this.body
+  }
+}
+
 /** A launch's accepted generation and the effect awaiting that generation's outcome (fidelity M3). */
 export type Accepted = {
   readonly type: "started" | "joined"
@@ -79,6 +88,8 @@ export interface Interface {
   readonly deliver: (input: DeliverInput) => Effect.Effect<void>
   /** A stop request (server Stop endpoint): interrupt natively and, with the switch on, stop the live branch. */
   readonly stop: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
+  /** Whether the session's status line reports no attached async subagents left (CP-ocp-066 C-1). */
+  readonly zero: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SubagentJob") {}
@@ -149,6 +160,11 @@ const make = (options?: Options) =>
       AttachedReturn.outstanding(jobs, db, child).pipe(
         Effect.map((records) => records.map((record) => ({ notificationID: record.notificationID }))),
       )
+    // One run's messages in stored order: after its start mark, or after the child's last user message (older records).
+    const runMessages = (child: SessionSchema.ID, since: number | undefined) =>
+      since === undefined
+        ? store.messages({ sessionID: child, order: "asc" }).pipe(Effect.map(SubagentCompletion.legacyRun))
+        : store.messages({ sessionID: child, order: "asc", afterSeq: since })
     const fork = <A, E>(effect: Effect.Effect<A, E>) =>
       effect.pipe(Effect.asVoid, Effect.forkIn(scope, { startImmediately: true }), Effect.setContext(context))
 
@@ -265,11 +281,13 @@ const make = (options?: Options) =>
       const marks = (id === undefined ? undefined : yield* jobs.marks({ notificationID: id })) ?? input.marks
       const cause = input.cause ?? marks?.cause
       // The disposition, read at each admission attempt and again at the wake (F6): a stop covering this
-      // generation, or a stop or exhaustion mark on its record.
+      // generation, or a stop or exhaustion mark on its record; or (C-6) a parent a crash left without its caller,
+      // unless that caller has continued it since.
       const passive = Effect.gen(function* () {
         if (yield* stopped(parent, input.generation)) return true
-        const current = id === undefined ? undefined : yield* jobs.marks({ notificationID: id })
-        return (current ?? input.marks)?.evidence === true
+        const current = (id === undefined ? undefined : yield* jobs.marks({ notificationID: id })) ?? input.marks
+        if (current?.evidence === true) return true
+        return current?.abandoned === true && (yield* jobs.get(parent))?.status !== "running"
       })
       const admitted = yield* admit({
         id,
@@ -389,13 +407,11 @@ const make = (options?: Options) =>
       })
 
     // The run's result: undelivered-result headers, unsent earlier answers in order, then its last finished reply.
-    const result = Effect.fnUntraced(function* (recovery: Recovery, run: Run) {
+    // A failed run (`cause`, or a newest unclean step) fails with its formatted failure instead (C-5).
+    const result = Effect.fnUntraced(function* (recovery: Recovery, run: Run, cause?: string) {
       const child = recovery.childSessionID
       const parent = recovery.parentSessionID
-      const messages =
-        run.since === undefined
-          ? SubagentCompletion.legacyRun(yield* store.messages({ sessionID: child, order: "asc" }))
-          : yield* store.messages({ sessionID: child, order: "asc", afterSeq: run.since })
+      const messages = yield* runMessages(child, run.since)
       const selected = SubagentCompletion.select(messages, run.debt, run.recovered)
       const on = yield* enabled(child)
       const sent = (message: SessionMessage.Info) =>
@@ -405,12 +421,31 @@ const make = (options?: Options) =>
       const undelivered = (yield* AttachedReturn.undelivered(jobs, db, child)).flatMap((record) =>
         record.recovery.kind === "subagent" ? [record.recovery] : [],
       )
+      const resultSent = on && selected.result !== undefined && (yield* sent(selected.result))
+      const failing = SubagentCompletion.controlling(messages)
+      const reason = cause ?? (failing === undefined ? undefined : SubagentCompletion.stepCause(failing))
+      if (reason !== undefined) {
+        const last = selected.result
+        // An unsent answer is owed in full; a yield, or any reply with the switch off, is partial work.
+        const answer = on && last !== undefined && selected.answer
+        return yield* new RunFailedError({
+          body: SubagentCompletion.failure({
+            sessionID: child,
+            cause: reason,
+            messages,
+            answers: answer && !resultSent ? [...earlier, last] : earlier,
+            partial: last === undefined || answer || resultSent ? undefined : last,
+            undelivered,
+          }),
+        })
+      }
       return SubagentCompletion.compose({
         result: selected.result,
-        sent: on && selected.result !== undefined && (yield* sent(selected.result)),
+        sent: resultSent,
         earlier,
         undelivered,
         sessionID: child,
+        failure: messages.findLast(SubagentCompletion.unclean),
       })
     })
 
@@ -441,11 +476,33 @@ const make = (options?: Options) =>
       Effect.gen(function* () {
         const child = recovery.childSessionID
         yield* admitted
-        yield* execution.resume(child)
-        yield* jobs.seal(child, generation.value)
-        yield* quiesce(child)
+        // C-5: a failed drain is reported with its cause and the run's evidence; an interrupt stays a cancellation.
+        const cause = yield* execution.resume(child).pipe(
+          Effect.andThen(jobs.seal(child, generation.value)),
+          Effect.andThen(quiesce(child)),
+          Effect.as(undefined),
+          Effect.catchCause((failure) =>
+            Cause.hasInterruptsOnly(failure)
+              ? Effect.failCause(failure)
+              : Effect.succeed(
+                  Cause.prettyErrors(failure)
+                    .map((error) => error.message || error.name)
+                    .join("\n") || "unknown",
+                ),
+          ),
+        )
         yield* unwatch(child, generation.value)
-        return yield* result(recovery, run)
+        if (cause === undefined) return yield* result(recovery, run)
+        // The cause outlives a failed transcript read.
+        return yield* result(recovery, run, cause).pipe(
+          Effect.catchIf(
+            (error) => !(error instanceof RunFailedError),
+            () =>
+              new RunFailedError({
+                body: SubagentCompletion.failure({ sessionID: child, cause, messages: [] }),
+              }),
+          ),
+        )
       }).pipe(
         // Audit S1: a failed or cancelled run stops its watcher too. The generation is read at exit, not when the
         // run is built (it is assigned after registration; confirmation S1).
@@ -616,7 +673,7 @@ const make = (options?: Options) =>
           notificationID: background.notificationID,
           recovery: found.length === 0 ? recovery : { ...recovery, recovered: ids },
           background: true,
-          marks: { evidence: background.evidence, exhausted: background.exhausted, cause: background.cause },
+          marks: Job.recordMarks(background),
           run: runOf(recovery, run, generation, Effect.void),
         })
         .pipe(Effect.setContext(context), Effect.uninterruptible)
@@ -833,7 +890,9 @@ const make = (options?: Options) =>
       )
     })
 
-    return Service.of({ launch, observe, recover, deliver, stop })
+    const zero: Interface["zero"] = (sessionID) => AttachedReturn.zero({ jobs, db, store }, sessionID).pipe(Effect.orElseSucceed(() => false))
+
+    return Service.of({ launch, observe, recover, deliver, stop, zero })
   })
 
 export const layer = (options?: Options) => Layer.effect(Service, make(options))

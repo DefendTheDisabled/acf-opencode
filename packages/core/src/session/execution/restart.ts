@@ -7,9 +7,11 @@ import { Job } from "../../job.js"
 import { Session } from "../../session.js"
 import { SessionEvent } from "../event.js"
 import { SessionExecution } from "../execution.js"
+import { SessionRunnerLLM } from "../runner/llm.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
 import { ShellResult } from "../../shell/result.js"
+import { SubagentCompletion } from "../subagent-completion.js"
 import { SubagentJob } from "../subagent-job.js"
 
 const CONTINUE_AFTER_SERVER_RESTART =
@@ -21,6 +23,8 @@ const RESUME_EXHAUSTED = {
   type: "aborted",
   message: "Execution was interrupted repeatedly and will not be resumed automatically.",
 } as const
+
+const EXHAUSTED_CAUSE = "the server restarted repeatedly during this run; it will not be resumed automatically"
 
 export interface Options {
   /**
@@ -158,7 +162,7 @@ export const layer = (options?: Options) =>
             recovery,
             notificationID: background.notificationID,
             resume: suspended.has(recovery.parentSessionID) ? false : undefined,
-            marks: { evidence: background.evidence, exhausted: background.exhausted, cause: background.cause },
+            marks: Job.recordMarks(background),
           })
         })
 
@@ -174,7 +178,27 @@ export const layer = (options?: Options) =>
         })
         if (yield* execution.isActive(recovery.childSessionID)) return yield* superseded
         if (!(yield* prepareResume(recovery.childSessionID))) {
-          yield* notify({ status: "error", error: RESUME_EXHAUSTED.message })
+          // CP-ocp-065 C-5: the shared failure format, with the run's evidence and its last finished reply.
+          const messages = yield* store
+            .messages({
+              sessionID: recovery.childSessionID,
+              order: "asc",
+              ...(recovery.since === undefined ? {} : { afterSeq: recovery.since }),
+            })
+            .pipe(
+              Effect.map((all) => (recovery.since === undefined ? SubagentCompletion.legacyRun(all) : all)),
+              Effect.orElseSucceed(() => []),
+            )
+          const debt = (recovery.debt ?? []).map((notificationID) => ({ notificationID }))
+          yield* notify({
+            status: "error",
+            error: SubagentCompletion.failure({
+              sessionID: recovery.childSessionID,
+              cause: EXHAUSTED_CAUSE,
+              messages,
+              partial: SubagentCompletion.select(messages, debt).result,
+            }),
+          })
           return
         }
 
@@ -200,10 +224,30 @@ export const layer = (options?: Options) =>
           const suspended = new Set(
             [...(yield* store.listSuspended()), ...children].filter((sessionID) => !active.has(sessionID)),
           )
-          yield* store.releaseChildClaims(children)
+          // CP-ocp-065 C-6: a released child is a foreground subagent whose caller's call ended with the crash. Its
+          // stale tool calls are settled now, since nothing resumes it, and results owed to it are marked
+          // `abandoned`: they are delivered as evidence unless its caller continues it first.
+          const released = new Set(yield* store.releaseChildClaims(children))
+          yield* Effect.forEach(released, (child) => SessionRunnerLLM.settleStaleTools(store, bus, child).pipe(Effect.ignore), {
+            discard: true,
+          })
+          yield* Effect.forEach(
+            pending.filter(
+              (background) =>
+                background.recovery.kind === "subagent" && released.has(background.recovery.parentSessionID),
+            ),
+            (background) => jobs.mark({ notificationID: background.notificationID }, { abandoned: true }),
+            { discard: true },
+          )
           yield* Effect.forEach(
             // Admit shell outcomes before a recovered child can start its first model request.
-            pending.toSorted((a, b) => Number(a.recovery.kind === "subagent") - Number(b.recovery.kind === "subagent")),
+            pending
+              .map((background) =>
+                background.recovery.kind === "subagent" && released.has(background.recovery.parentSessionID)
+                  ? { ...background, abandoned: true }
+                  : background,
+              )
+              .toSorted((a, b) => Number(a.recovery.kind === "subagent") - Number(b.recovery.kind === "subagent")),
             Effect.fnUntraced(function* (background) {
               const recovery = background.recovery
               const current = yield* jobs.get(background.id)

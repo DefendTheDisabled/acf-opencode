@@ -200,6 +200,9 @@ export const Plugin = {
                     title: input.description,
                     agent: agent.id,
                     model,
+                    // CP-ocp-065 C-6: the creating call, durable so a crash can still name this child. Children
+                    // inherit metadata, so this call's own values replace an inherited marker.
+                    metadata: { ...parent.metadata, subagent_call: { messageID: context.messageID, callID: context.id } },
                   })
                   .pipe(
                     Effect.mapError(
@@ -289,15 +292,14 @@ export const Plugin = {
                 )
               if (blocked?.type === "backgrounded") {
                 yield* subagents.observe(recovery, accepted)
-                return receipt(blocked.info)
+                // The person released the call (Ctrl+B): it runs asynchronously from here (CP-ocp-066 receipt kind).
+                return receipt(blocked.info, "released")
               }
               // M3: a slot already holding a later run means this generation has settled; await its own outcome.
               const info = blocked?.info ?? (yield* accepted.outcome)
-              // Failure surfaces keep the sessionID visible so the model can continue the child.
+              // Failure surfaces keep the sessionID visible so the model can continue the child (C-5: one formatter).
               if (info.status === "error")
-                return yield* new ToolFailure({
-                  message: `Subagent failed (sessionID: ${child.id}): ${info.error ?? "unknown error"}`,
-                })
+                return yield* new ToolFailure({ message: SubagentCompletion.failed(child.id, info.error) })
               if (info.status === "cancelled")
                 return yield* new ToolFailure({
                   message: `Subagent cancelled (sessionID: ${child.id})${info.cause === undefined ? "" : `: ${info.cause}`}`,

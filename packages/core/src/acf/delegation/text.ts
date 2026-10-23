@@ -3,6 +3,75 @@ export * as DelegationText from "./text.js"
 // ACF delegation governance (CP-ocp-055 §7): the model-visible text of the adapted `subagent` tool.
 // v1 source: task.txt (CP-agd-018 wording), registry.ts describeTask (CP-ocp-034), task.ts refusals.
 
+// With experimental.subagent_attached_return (CP-ocp-066 C-1): notes 2 and 3 as v1 shipped them, then Sean's Async
+// Task Protocol (v1 tool/task-protocol.ts) reworded in v2's vocabulary only (DD-3), before the catalog.
+const NOTE_2 =
+  "2. Once you have delegated work to an agent, do not duplicate that work yourself unless otherwise warranted. Continue with non-overlapping tasks, or wait for the result. If the subagent tool returns a running receipt, the result will be automatically delivered when ready."
+const NOTE_3 =
+  "3. When the agent is done, it will return a single message back to you for each answer it completes. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result. The output includes a sessionID you can reuse later to continue the same subagent session."
+
+/** The status line the protocol promises (CP-ocp-066 C-1); a request-only message, never stored. */
+export const STATUS = "[attached async subagents: 0]"
+
+export const protocol = [
+  "**Async Subagent Protocol**",
+  "",
+  "Usage:",
+  "",
+  "`async: true` starts the agent asynchronously; the subagent tool produces a running receipt without waiting for the agent's A2A return. When `async` is omitted, the subagent tool waits for the A2A return.",
+  "",
+  "A prompt sent with a running subagent's `sessionID` joins that subagent's conversation as a supplemental prompt. It is registered and queued for admission immediately. Once admitted, the model incorporates it at the next history reload; if the turn has already ended, it starts a new one.",
+  "",
+  "Because async subagent results and errors are delivered automatically, sleeping, polling for progress, or requesting status is unnecessary.",
+  "",
+  "Continue with non-overlapping tasks, or yield/wait for the result.",
+  "",
+  "Returning to Caller:",
+  "",
+  "A called-agent cannot A2A-return to its caller-agent while any async subagent attached to that subagent invocation remains outstanding.",
+  "While attached async subagents remain, a turn-end response is a yield and does not return to caller.",
+  "",
+  `After a subagent invocation has had attached async subagents and none remain attached, the system will report to the subagent invocation's agent \`${STATUS}\`. When no attached subagents remain, a called-agent's next turn-end response is relayed as the A2A-return to its caller-agent.`,
+  "",
+  "The A2A-return must be a complete, self-contained answer to the caller's task, based on the task, relevant results and context, and the agent(s) reasoning.",
+].join("\n")
+
+/** Running receipts by the kind the tool records (CP-ocp-066 C-1; v1 ASYNC_STARTED, ASYNC_UPDATED, TASK_UPDATED). */
+export const receipt = {
+  started: "The subagent is running asynchronously. Follow the Async Subagent Protocol.",
+  released: "The call was released while running and now runs asynchronously. Follow the Async Subagent Protocol.",
+  "joined-async":
+    "Supplemental prompt registered for the running async subagent and queued for admission. Follow the Async Subagent Protocol.",
+  "joined-sync":
+    "Supplemental prompt registered for the running subagent and queued for admission. The subagent session remains addressable by sessionID.",
+} as const
+
+/** A running receipt in the subagent tool's result envelope, which carries the sessionID (v1 `<task id state>`). */
+export const running = (sessionID: string, text: string) =>
+  `<subagent sessionID="${sessionID}" state="running">\n${text}\n</subagent>`
+
+export type ToolResult = { readonly output?: unknown; readonly content?: unknown; readonly metadata?: unknown }
+
+/**
+ * A running result rewritten as ACF's receipt for the kind the tool recorded in its metadata; any other result
+ * unchanged. The structured output keeps its sessionID and running status; the model reads the enveloped receipt.
+ */
+export function withReceipt<A extends ToolResult>(result: A): A {
+  const metadata = isRecord(result.metadata) ? result.metadata : undefined
+  if (metadata?.status !== "running" || typeof metadata.sessionID !== "string") return result
+  const kind = metadata.receipt
+  const text =
+    typeof kind === "string" && Object.hasOwn(receipt, kind) ? receipt[kind as keyof typeof receipt] : receipt.started
+  return {
+    ...result,
+    output: isRecord(result.output) ? { ...result.output, output: text } : result.output,
+    content: running(metadata.sessionID, text),
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
 export const description = [
   "Launch a new agent to handle complex, multistep tasks autonomously.",
   "",
@@ -34,11 +103,18 @@ export interface CatalogEntry {
   readonly modelID?: string
 }
 
+/** The description; with the attached-return switch, v1's notes 2 and 3 and the protocol (CP-ocp-066 C-1). */
+export function describe(attached: boolean) {
+  if (!attached) return description
+  const notes = description.split("\n").map((line) => (line.startsWith("2. ") ? NOTE_2 : line.startsWith("3. ") ? NOTE_3 : line))
+  return [...notes, "", protocol].join("\n")
+}
+
 /** The description followed by the catalog of targets the caller may use, sorted by agent ID. */
-export function withCatalog(entries: ReadonlyArray<CatalogEntry>) {
-  if (entries.length === 0) return description
+export function withCatalog(entries: ReadonlyArray<CatalogEntry>, attached = false) {
+  if (entries.length === 0) return describe(attached)
   return [
-    description,
+    describe(attached),
     "",
     "Available agent types and the tools they have access to:",
     "Set `model_profile` only for a target whose entry below includes `model_profile aliases:`; omit it for all other targets.",
@@ -66,7 +142,7 @@ export const field = {
   sessionID:
     "Continue a previous subagent session. If sessionID names a session this caller owns, a running subagent takes your prompt as a supplemental prompt in the same conversation, and a finished one resumes in a new turn. A sessionID that is not your own direct child is rejected.",
   async:
-    "Start the agent asynchronously; the subagent tool produces a running result without waiting for the agent's A2A return.",
+    "Start the agent asynchronously; the subagent tool produces a running receipt without waiting for the agent's A2A return.",
   model_profile:
     "Optional target-owned model profile alias. Use an exact alias listed under `model_profile aliases` for the selected `agent`; matching is case-sensitive and aliases are not trimmed or normalized. For a new subagent, omit this field to use that target's first/default alias; omit it for a target with no listed aliases. For a resumed subagent (`sessionID`), omit this field to continue as it is: on its current profile as currently configured. Name an alias, including its current one, to run it on that profile from this turn on; this is refused while it is running, and for an alias on a different provider.",
 } as const

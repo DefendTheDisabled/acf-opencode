@@ -424,36 +424,60 @@ const layer = Layer.effect(
       }
     })
 
-    const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
-      sessionID: SessionSchema.ID,
-    ) {
-      for (const message of yield* store.context(sessionID)) {
-        if (message.type !== "assistant") continue
-        for (const tool of message.content) {
-          if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
-          // A row left streaming may be a held local call or a hosted call whose input began; the row cannot say which,
-          // so restart makes no not-run claim, but keeps the input it stored (CP-ocp-053 §3.1, P-19).
-          const metadata = tool.state.status === "running" ? tool.state.metadata : receivedInput(tool.state.input)
-          const childID =
-            tool.name === "subagent" && typeof metadata?.sessionID === "string" ? metadata.sessionID : undefined
-          yield* bus.publish(SessionEvent.Tool.Failed, {
-            sessionID,
-            assistantMessageID: message.id,
-            id: tool.id,
-            error: {
-              type: "aborted",
-              message: `Tool execution interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}`,
-            },
-            ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
-            executed: tool.executed === true,
-          })
-        }
-      }
-    })
+    const settleStaleToolCalls = (sessionID: SessionSchema.ID) => settleStaleTools(store, bus, sessionID)
 
     return Service.of({ drain })
   }),
 )
+
+/**
+ * Settles a Session's tool calls left streaming or running by a process that ended without settling them. Idempotent
+ * and runner-free, so restart also settles abandoned subagent sessions it never resumes (CP-ocp-065 C-6).
+ */
+export const settleStaleTools = Effect.fn("SessionRunner.settleStaleTools")(function* (
+  store: SessionStore.Interface,
+  bus: Bus.Interface,
+  sessionID: SessionSchema.ID,
+) {
+  for (const message of yield* store.context(sessionID)) {
+    if (message.type !== "assistant") continue
+    for (const tool of message.content) {
+      if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
+      // A row left streaming may be a held local call or a hosted call whose input began; the row cannot say which,
+      // so restart makes no not-run claim, but keeps the input it stored (CP-ocp-053 §3.1, P-19).
+      const metadata = tool.state.status === "running" ? tool.state.metadata : receivedInput(tool.state.input)
+      const childID = tool.name === "subagent" ? yield* subagentChild(store, sessionID, message.id, tool) : undefined
+      yield* bus.publish(SessionEvent.Tool.Failed, {
+        sessionID,
+        assistantMessageID: message.id,
+        id: tool.id,
+        error: {
+          type: "aborted",
+          message: `Tool execution interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}`,
+        },
+        ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
+        executed: tool.executed === true,
+      })
+    }
+  }
+})
+
+/**
+ * The child a stale subagent call worked on (C-6): its live progress when stored, else a continuation's input, else
+ * the direct child that call created. An abrupt crash loses live progress, so the durable creating call names it.
+ */
+const subagentChild = Effect.fnUntraced(function* (
+  store: SessionStore.Interface,
+  sessionID: SessionSchema.ID,
+  messageID: SessionMessage.ID,
+  tool: SessionMessage.AssistantTool,
+) {
+  const metadata = tool.state.status === "running" ? tool.state.metadata : undefined
+  if (typeof metadata?.sessionID === "string") return metadata.sessionID
+  const input = tool.state.status === "streaming" ? receivedInput(tool.state.input)?.received_input : tool.state.input
+  if (typeof input?.sessionID === "string" && input.sessionID.length > 0) return input.sessionID
+  return yield* store.childOf(sessionID, { messageID, callID: tool.id })
+})
 
 const plainRef = (ref: { readonly providerID: string; readonly id: string }) => ({
   providerID: ref.providerID,

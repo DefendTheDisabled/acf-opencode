@@ -79,9 +79,14 @@ export interface Interface {
   readonly release: (sessionID: Session.ID) => Effect.Effect<void>
   /**
    * Clears orphaned child claims except children owned by recoverable
-   * background subagent jobs.
+   * background subagent jobs. Returns the released children (CP-ocp-065 C-6).
    */
-  readonly releaseChildClaims: (recoverable: ReadonlyArray<Session.ID>) => Effect.Effect<void>
+  readonly releaseChildClaims: (recoverable: ReadonlyArray<Session.ID>) => Effect.Effect<ReadonlyArray<Session.ID>>
+  /** The direct child that one subagent tool call created, by its durable `subagent_call` marker (CP-ocp-065 C-6). */
+  readonly childOf: (
+    parentID: Session.ID,
+    call: { readonly messageID: SessionMessage.ID; readonly callID: string },
+  ) => Effect.Effect<Session.ID | undefined>
   /**
    * Durably counts one more resume of an orphaned claim, returning the new
    * total — or undefined when the Session no longer exists.
@@ -250,9 +255,29 @@ const layer = Layer.effect(
               recoverable.length > 0 ? notInArray(SessionTable.id, Array.from(recoverable)) : undefined,
             ),
           )
-          .run()
-          .pipe(Effect.orDie, Effect.asVoid),
+          .returning({ id: SessionTable.id })
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((rows) => rows.map((row) => row.id)),
+          ),
       ),
+      childOf: Effect.fn("SessionStore.childOf")(function* (parentID, call) {
+        const rows = yield* db
+          .select({ id: SessionTable.id })
+          .from(SessionTable)
+          .where(
+            and(
+              eq(SessionTable.parent_id, parentID),
+              sql`json_extract(${SessionTable.metadata}, '$.subagent_call.messageID') = ${call.messageID}`,
+              sql`json_extract(${SessionTable.metadata}, '$.subagent_call.callID') = ${call.callID}`,
+            ),
+          )
+          .limit(1)
+          .all()
+          .pipe(Effect.orDie)
+        return rows[0]?.id
+      }),
       countResume: Effect.fn("SessionStore.countResume")(function* (sessionID) {
         const row = yield* db
           .update(SessionTable)

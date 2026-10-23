@@ -1,5 +1,6 @@
 export * as SubagentCompletion from "./subagent-completion.js"
 
+import { DateTime } from "effect"
 import type { Job } from "../job.js"
 import { SessionMessage } from "./message.js"
 
@@ -17,7 +18,7 @@ export const alreadySent = (id: string) =>
   `Subagent completed without a new answer in this run; its last answer (message ${id}) was already delivered.`
 
 /** Tool metadata kinds of the subagent tool's receipts (CP-ocp-065 C-2; reworded by CP-ocp-066). */
-export type Receipt = "started" | "joined-async" | "joined-sync"
+export type Receipt = "started" | "released" | "joined-async" | "joined-sync"
 
 export function text(message: SessionMessage.Info | undefined) {
   if (message?.type !== "assistant") return NO_TEXT
@@ -105,7 +106,7 @@ export function eligibility(
 }
 
 /** The launch an async receipt of the subagent tool records; joins are not launches. */
-function launchOf(part: SessionMessage.Assistant["content"][number]): Launch | undefined {
+export function launchOf(part: SessionMessage.Assistant["content"][number]): Launch | undefined {
   if (part.type !== "tool" || part.name !== "subagent" || part.state.status !== "completed") return undefined
   const metadata = record(part.state.metadata)
   if (metadata?.status !== "running") return undefined
@@ -129,7 +130,9 @@ export function select(
   const finals = messages.filter(final)
   const result = finals.at(-1)
   const earlier = finals.slice(0, -1).filter((message) => answers.get(message.id) === true)
-  return { result, earlier }
+  /** Whether the result is itself an answer (a failed run owes it in full; C-5). */
+  const answer = result !== undefined && answers.get(result.id) === true
+  return { result, earlier, answer }
 }
 
 /** Messages of a run with no stored mark: everything after the child's last user message (older records). */
@@ -151,13 +154,16 @@ export function compose(input: {
   readonly earlier: ReadonlyArray<SessionMessage.Assistant>
   readonly undelivered: ReadonlyArray<Recovery>
   readonly sessionID: string
+  /** An unclean step of this run, kept as evidence when the final reply has no text (C-5). */
+  readonly failure?: SessionMessage.Assistant
 }) {
-  const reply =
+  const plain =
     input.result === undefined ? NO_TEXT_RUN : input.sent === true ? alreadySent(input.result.id) : text(input.result)
-  const head = input.undelivered.map(
-    (recovery) =>
-      `Incomplete: the result of async subagent ${recovery.description} (sessionID ${recovery.childSessionID}) could not be delivered to this agent. To recover it, continue this agent (sessionID ${input.sessionID}) and ask it to continue ${recovery.childSessionID}.`,
-  )
+  const reply =
+    input.failure !== undefined && (plain === NO_TEXT || plain === NO_TEXT_RUN)
+      ? [plain, `${EARLIER_FAILURE} ${evidenceLine(input.failure)}`].join("\n")
+      : plain
+  const head = input.undelivered.map((recovery) => incomplete(recovery, input.sessionID))
   const earlier =
     input.earlier.length === 0
       ? []
@@ -169,6 +175,131 @@ export function compose(input: {
         ]
   const body = [...earlier, reply].join("\n")
   return head.length === 0 ? body : [...head, "", LAST_REPLY, body].join("\n")
+}
+
+export const EARLIER_WORK = "Earlier work in this run (partial, not the failure above):"
+export const EARLIER_FAILURE = "Earlier failure in this run:"
+const failedHeader = (sessionID: string) => `Subagent failed (sessionID: ${sessionID}).`
+
+/**
+ * A step that ended without a clean answer: an error, a refusal, an error stop or truncated output (CP-ocp-065 C-5).
+ * A tool-call step, or one a crash cut off (no finish), is neither an answer nor a failure.
+ */
+export function unclean(message: SessionMessage.Info): message is SessionMessage.Assistant {
+  return (
+    message.type === "assistant" &&
+    message.time.completed !== undefined &&
+    (message.error !== undefined ||
+      message.finish === "content-filter" ||
+      message.finish === "error" ||
+      message.finish === "length")
+  )
+}
+
+/** The run's controlling failure (v1 CP-028 precedence): its newest unclean step, unless a finished reply follows. */
+export function controlling(messages: ReadonlyArray<SessionMessage.Info>) {
+  const last = messages.findLast((message) => final(message) || unclean(message))
+  return last !== undefined && unclean(last) ? last : undefined
+}
+
+/** The cause a step's own record states. */
+export function stepCause(message: SessionMessage.Assistant) {
+  if (message.error !== undefined) return message.error.message
+  if (message.finish === "length") return "the response reached its output limit"
+  if (message.finish === "content-filter") return "the provider refused the response (content filter)"
+  return "the response ended with an error"
+}
+
+/**
+ * Facts of one step for a failure report (C-5; v1 CP-028's evidence line, from v2's records): message ID, finish,
+ * typed error, time, output tokens of a truncated step, each tool part's ID, name and status, and bounded head and
+ * tail excerpts of its text, reasoning and last tool output.
+ */
+export function evidence(message: SessionMessage.Assistant) {
+  const texts = message.content.flatMap((part) => (part.type === "text" && part.text.length > 0 ? [part.text] : []))
+  const reasoning = message.content.findLast((part) => part.type === "reasoning" && part.text.length > 0)
+  const tool = message.content.findLast((part) => part.type === "tool")
+  const output =
+    tool?.type !== "tool"
+      ? undefined
+      : tool.state.status === "error"
+        ? tool.state.error.message
+        : tool.state.status === "completed"
+          ? tool.state.content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n")
+          : undefined
+  return {
+    messageID: message.id,
+    ...(message.finish === undefined ? {} : { finish: message.finish }),
+    ...(message.error === undefined
+      ? {}
+      : { error: { type: message.error.type, message: clip(message.error.message, 1_024, 768) } }),
+    time: {
+      created: DateTime.toEpochMillis(message.time.created),
+      ...(message.time.completed === undefined ? {} : { completed: DateTime.toEpochMillis(message.time.completed) }),
+    },
+    ...(message.finish === "length" && message.tokens !== undefined
+      ? { tokens: { output: message.tokens.output, reasoning: message.tokens.reasoning } }
+      : {}),
+    tools: message.content.flatMap((part) =>
+      part.type === "tool" ? [{ id: part.id, tool: part.name, status: part.state.status }] : [],
+    ),
+    ...(texts.length === 0 ? {} : { text: clip(texts.join("\n\n"), 512, 256) }),
+    ...(reasoning?.type === "reasoning" ? { reasoning: clip(reasoning.text, 512, 256) } : {}),
+    ...(output === undefined || output.length === 0 ? {} : { tool_output: clip(output, 512, 256) }),
+  }
+}
+
+/** One evidence line; `<` is escaped so excerpts cannot open or close a notice envelope (v1 `evidenceLine`). */
+export const evidenceLine = (message: SessionMessage.Assistant) =>
+  JSON.stringify(evidence(message)).replaceAll("<", "\\u003c")
+
+/**
+ * The failed result (C-5): the cause, the failing or last-attempt step's evidence, undelivered-result headers, any
+ * answers of this run not delivered before (oldest first), then the last finished reply when it is not among them,
+ * as partial work. `answers` and `partial` come from run-bounded selection; refused content is never replayed
+ * because selection takes only finished replies (CP-ocp-053).
+ */
+export function failure(input: {
+  readonly sessionID: string
+  readonly cause: string
+  readonly messages: ReadonlyArray<SessionMessage.Info>
+  readonly answers?: ReadonlyArray<SessionMessage.Assistant>
+  readonly partial?: SessionMessage.Assistant
+  readonly undelivered?: ReadonlyArray<Recovery>
+}) {
+  const last = input.messages.findLast((message) => message.type === "assistant")
+  const failing = last !== undefined && !final(last) ? last : undefined
+  const answers = input.answers ?? []
+  return [
+    failedHeader(input.sessionID),
+    `Cause: ${input.cause}`,
+    ...(failing === undefined ? [] : [`Failure evidence: ${evidenceLine(failing)}`]),
+    ...(input.undelivered ?? []).map((recovery) => incomplete(recovery, input.sessionID)),
+    ...(answers.length === 0
+      ? []
+      : [EARLIER_HEADING, ...answers.map((message, index) => `${index + 1}. Message ${message.id}:\n${text(message)}`)]),
+    ...(input.partial === undefined ? [] : [EARLIER_WORK, clip(text(input.partial), 2_000, 1_500)]),
+  ].join("\n")
+}
+
+/** A foreground failure's message: the formatted failure, or one built from a plain error (C-5). */
+export function failed(sessionID: string, error: string | undefined) {
+  if (error?.startsWith(failedHeader(sessionID))) return error
+  return [failedHeader(sessionID), `Cause: ${error ?? "unknown"}`].join("\n")
+}
+
+const incomplete = (recovery: Recovery, sessionID: string) =>
+  `Incomplete: the result of async subagent ${recovery.description} (sessionID ${recovery.childSessionID}) could not be delivered to this agent. To recover it, continue this agent (sessionID ${sessionID}) and ask it to continue ${recovery.childSessionID}.`
+
+/** Head and tail of `value` within `max` code points (v1 `truncate`). */
+function clip(value: string, max: number, head: number) {
+  const points = Array.from(value)
+  if (points.length <= max) return value
+  return [
+    points.slice(0, head).join(""),
+    `…[${points.length - max} code points omitted]…`,
+    points.slice(points.length - (max - head)).join(""),
+  ].join("")
 }
 
 /** The notice wrapper shared by completion, recovery and early answers. */

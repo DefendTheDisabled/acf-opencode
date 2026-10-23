@@ -1,14 +1,17 @@
 export * as AcfDelegation from "./plugin.js"
 
-import { ToolFailure } from "@opencode/ai"
+import { Message, ToolFailure } from "@opencode/ai"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Context as EffectContext, Effect, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
+import { Config } from "../../config.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
+import { AttachedReturn } from "../../session/attached-return.js"
 import { SessionSchema } from "../../session/schema.js"
+import { SubagentJob } from "../../session/subagent-job.js"
 import type { Tool } from "../../tool.js"
 import { SubagentTool } from "../../tool/plugin/subagent.js"
 import { DelegationBudget } from "./budget.js"
@@ -80,6 +83,8 @@ export const Plugin = {
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const models = yield* Model.Service
+    const config = yield* Config.Service
+    const subagents = yield* SubagentJob.Service
     const budget = DelegationBudget.make()
 
     // A Session reads back an unset variant as "default", which the runner treats as no variant
@@ -200,6 +205,13 @@ export const Plugin = {
       }
     })
 
+    // CP-ocp-066 C-1: with the attached-return switch, a running result is ACF's receipt for its kind, in the result
+    // envelope that names the subagent's sessionID. The structured output keeps its sessionID and running status.
+    const receipt = <A extends DelegationText.ToolResult>(result: A) =>
+      config
+        .entries()
+        .pipe(Effect.map((entries) => (AttachedReturn.enabledIn(entries) ? DelegationText.withReceipt(result) : result)))
+
     yield* ctx.tool.transform((editor) =>
       editor.update(name, (tool) => {
         const original = tool.execute
@@ -256,6 +268,7 @@ export const Plugin = {
                     if (!state.committed && slot !== undefined) budget.release(slot)
                   }),
                 ),
+                Effect.flatMap(receipt),
               )
             }),
           )
@@ -283,9 +296,17 @@ export const Plugin = {
             profiles: agent.modelProfiles?.map((profile) => ({ alias: profile.alias, modelID: profile.model.id })),
             modelID: agent.model?.id,
           }))
-        tool.description = DelegationText.withCatalog(entries)
+        tool.description = DelegationText.withCatalog(entries, AttachedReturn.enabledIn(yield* config.entries()))
       })
     yield* ctx.session.hook("context", hook)
+    // CP-ocp-066 C-1: the protocol's status line, on primary requests only, recomputed each request from the stored run.
+    yield* ctx.session.hook("context", (event) =>
+      Effect.gen(function* () {
+        if (!Array.isArray(event.tail)) return
+        if (!AttachedReturn.enabledIn(yield* config.entries())) return
+        if (yield* subagents.zero(event.sessionID)) event.tail.push(Message.user(DelegationText.STATUS))
+      }),
+    )
     // Marks the admitted resume prompt of the call that chose the child's model explicitly, once, for that child only.
     yield* ctx.session.hook("prompt", (event) =>
       Effect.gen(function* () {

@@ -503,7 +503,10 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         palette: undefined,
-        enabled: status() === "running",
+        // CP-ocp-066 C-2 (v1 CP-023): offered for any selected session, idle ones included: an idle session can still
+        // have async subagents running beneath it. Projected status is not stop authority; the server decides whether
+        // anything needs stopping, and a stop with nothing to stop is a no-op.
+        enabled: props.sessionID !== undefined,
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
@@ -521,10 +524,13 @@ export function Prompt(props: PromptProps) {
           }, 5000)
 
           if (store.interrupt >= 2) {
-            void client.api.session.interrupt({
-              sessionID: props.sessionID,
-              resume: true,
-            })
+            // A stop that fails, a branch stop included, is shown rather than left looking successful (CP-ocp-066).
+            void client.api.session
+              .interrupt({
+                sessionID: props.sessionID,
+                resume: true,
+              })
+              .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
             setStore("interrupt", 0)
           }
           dialog.clear()

@@ -40,6 +40,8 @@ const Background = Schema.Struct({
   evidence: Schema.optionalKey(Schema.Boolean),
   /** Delivery retries were exhausted (CP-ocp-065 C-4). */
   exhausted: Schema.optionalKey(Schema.Boolean),
+  /** The parent is a subagent session a crash left without its caller (CP-ocp-065 C-6). */
+  abandoned: Schema.optionalKey(Schema.Boolean),
   /** Known cause of a stop, e.g. "stopped by a stop request to <session>". */
   cause: Schema.optionalKey(Schema.String),
 })
@@ -48,7 +50,15 @@ export type Background = typeof Background.Type
 export type Recovery = Background["recovery"]
 export type Status = Background["status"]
 /** Delivery dispositions carried by an entry and its durable record; every record writer preserves them. */
-export type Marks = Pick<Background, "evidence" | "exhausted" | "cause">
+export type Marks = Pick<Background, "evidence" | "exhausted" | "abandoned" | "cause">
+
+/** A durable record's marks. */
+export const recordMarks = (record: Background): Marks => ({
+  evidence: record.evidence,
+  exhausted: record.exhausted,
+  abandoned: record.abandoned,
+  cause: record.cause,
+})
 
 const decodeBackground = Schema.decodeUnknownResult(Background)
 const backgroundPrefix = "job.background/"
@@ -331,6 +341,7 @@ export const make = Effect.gen(function* () {
       ...(job.info.error !== undefined ? { error: job.info.error } : {}),
       ...(job.marks.evidence !== undefined ? { evidence: job.marks.evidence } : {}),
       ...(job.marks.exhausted !== undefined ? { exhausted: job.marks.exhausted } : {}),
+      ...(job.marks.abandoned !== undefined ? { abandoned: job.marks.abandoned } : {}),
       ...(job.marks.cause !== undefined ? { cause: job.marks.cause } : {}),
     })
     bumpUnsafe()
@@ -566,7 +577,7 @@ export const make = Effect.gen(function* () {
     if (stored === undefined) return undefined
     const decoded = decodeBackground(stored)
     if (!Result.isSuccess(decoded)) return undefined
-    return { evidence: decoded.success.evidence, exhausted: decoded.success.exhausted, cause: decoded.success.cause }
+    return recordMarks(decoded.success)
   })
 
   const live: Interface["live"] = SynchronizedRef.get(state.jobs).pipe(

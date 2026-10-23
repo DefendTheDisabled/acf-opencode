@@ -10,7 +10,9 @@ import type { Job } from "../job.js"
 import type { Hold } from "./run-coordinator.js"
 import { SessionInbox } from "./inbox.js"
 import type { SessionMessage } from "./message.js"
+import { SessionNotice } from "./notice.js"
 import type { SessionSchema } from "./schema.js"
+import { SubagentCompletion } from "./subagent-completion.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import type { SessionStore } from "./store.js"
 
@@ -113,6 +115,49 @@ export const undelivered = Effect.fnUntraced(function* (
   }
   return result
 })
+
+/**
+ * The status line's condition (CP-ocp-066 C-1; v1 `status.ts`): the session's running subagent invocation has had
+ * async subagents attached in its current run, none is owed any longer, and none failed to arrive: no record parented
+ * by the session was exhausted, and no result in the run was stop evidence. A child that reported an error truthfully
+ * does not count as a failure here. The run is read from the stored transcript, not the provider context, so the
+ * line survives compaction and restart.
+ */
+export const zero = Effect.fnUntraced(function* (
+  input: {
+    readonly jobs: Pick<Job.Interface, "get" | "live" | "pendingBackground">
+    readonly db: DatabaseService
+    readonly store: Pick<SessionStore.Interface, "messages">
+  },
+  sessionID: SessionSchema.ID,
+) {
+  const job = yield* input.jobs.get(sessionID)
+  if (job?.type !== "subagent" || job.status !== "running") return false
+  const live = (yield* input.jobs.live).find((entry) => entry.id === sessionID && entry.generation === job.generation)
+  const since = live?.recovery.kind === "subagent" ? live.recovery.since : undefined
+  const messages =
+    since === undefined
+      ? SubagentCompletion.legacyRun(yield* input.store.messages({ sessionID, order: "asc" }))
+      : yield* input.store.messages({ sessionID, order: "asc", afterSeq: since })
+  const attached = messages.some(
+    (message) =>
+      (message.type === "synthetic" && notice(message.metadata) !== undefined) ||
+      (message.type === "assistant" && message.content.some((part) => SubagentCompletion.launchOf(part) !== undefined)),
+  )
+  if (!attached) return false
+  if ((yield* owed(input.jobs, input.db, sessionID)).length > 0) return false
+  for (const record of yield* input.jobs.pendingBackground)
+    if (record.recovery.kind === "subagent" && record.recovery.parentSessionID === sessionID && record.exhausted === true)
+      return false
+  return !messages.some((message) => message.type === "synthetic" && notice(message.metadata)?.stored === true)
+})
+
+/** A subagent result notice's facts: whether it was admitted as a stored notice (stop evidence). */
+const notice = (metadata: Record<string, unknown> | undefined) => {
+  if (metadata?.source !== "subagent") return undefined
+  const stored = metadata[SessionNotice.KEY]
+  return { stored: typeof stored === "object" && stored !== null && (stored as { producer?: unknown }).producer === "subagent" }
+}
 
 /** The coordinator's hold decision for one session (C-1). */
 export const decide = Effect.fnUntraced(function* (
