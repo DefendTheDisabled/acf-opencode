@@ -275,6 +275,49 @@ describe("CP-ocp-065 C-5 failure reports", () => {
       }),
     ), 60_000)
 
+  // T-5b: an `error` finish with no failure attached ends the step without the drain failing; the run's newest
+  // unclean step still controls (the only path where `controlling` alone decides; mutation s3-controlling).
+  it.live("T-5b: a drain that completes on an error finish is reported as failed", () =>
+    probe("T-5b-errorfinish", (t) =>
+      Effect.gen(function* () {
+        const w: WorldType = yield* newWorld({
+          trace: t,
+          config: OFF,
+          wake: true,
+          rootPrompt: "[[R]] delegate",
+          steps: {
+            R: [() => callTool("subagent", { agent: "reviewer", description: "child C", prompt: "[[C]] task" }), () => say("R-final")],
+            C: [
+              () =>
+                sayWithHook(
+                  "A0: older clean reply",
+                  Effect.gen(function* () {
+                    yield* w.rt.sessions.prompt({ sessionID: t.idOf("C") as never, text: "[[C]] a follow-up" }).pipe(Effect.orDie, Effect.asVoid)
+                  }),
+                ),
+              () => {
+                const id = `errfin-${k++}`
+                return TestLLM.complete(
+                  { reason: { normalized: "error" } },
+                  LLMEvent.textStart({ id }),
+                  LLMEvent.textDelta({ id, text: "ERROR-FINISH-TEXT" }),
+                  LLMEvent.textEnd({ id }),
+                )
+              },
+            ],
+          },
+        })
+        yield* until("R final", () => Effect.sync(() => textsOf(t, "R").includes("R-final")))
+        yield* quiesce(w.rt)
+        const part = yield* subagentPart(w, w.root.id)
+        expect(part.status).toBe("error")
+        expect(part.error).toContain("Cause: the response ended with an error")
+        expect(part.error).toContain(`"finish":"error"`)
+        expect(part.error.indexOf(SubagentCompletion.EARLIER_WORK)).toBeGreaterThan(part.error.indexOf("Failure evidence"))
+        expect(part.error).toContain("A0: older clean reply")
+      }),
+    ), 60_000)
+
   // T-5b: a clean no-text reply after an earlier failure keeps the failure evidence (completed).
   it.live("T-5b: a clean no-text reply keeps the earlier failure's evidence", () =>
     probe("T-5b-notext", (t) =>
