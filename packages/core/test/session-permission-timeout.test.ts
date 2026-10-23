@@ -404,6 +404,70 @@ for (const codemode of [false, true]) {
   }
 }
 
+// ACF CP-ocp-059 v0.6 (v2 port): a Reject with a typed reason reaches the model as the MCP tool's result. The MCP leaf
+// used to replace every non-ToolFailure error, the user's CorrectedError included, with "Unable to execute ...".
+for (const codemode of [false, true]) {
+  it.effect(`real MCP ${codemode ? "CodeModeTool" : "direct tool"} sends a reject reason to the next model request`, () =>
+    Effect.gen(function* () {
+      const current = yield* setup(true)
+      let effects = 0
+      const server = Mcp.ServerName.make("fixture")
+      const registered = yield* Layer.build(Layer.fresh(McpTool.layer)).pipe(
+        Effect.provideService(
+          Mcp.Service,
+          Mcp.Service.of({
+            ...emptyMcp,
+            tools: () =>
+              Effect.succeed([
+                {
+                  server,
+                  name: "probe",
+                  description: "MCP permission fixture",
+                  inputSchema: { type: "object" as const, properties: {} },
+                  outputSchema: { type: "string" as const },
+                  codemode,
+                },
+              ]),
+            callTool: () =>
+              Effect.sync(() => {
+                effects++
+                return {
+                  server,
+                  tool: "probe",
+                  isError: false,
+                  content: [{ type: "text" as const, text: "remote ran" }],
+                }
+              }),
+          }),
+        ),
+        Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
+      )
+      yield* Context.get(registered, McpTool.Service).flush
+      const asked = yield* requestFor("mcp_reason")
+      const scripted = yield* TestLLM.Test
+      yield* scripted.push(
+        TestLLM.tool(
+          "mcp_reason",
+          codemode ? "execute" : "fixture_probe",
+          codemode ? { code: "return await tools.fixture.probe({})" } : {},
+        ),
+        TestLLM.text("Continue", "done"),
+      )
+      const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+      const request = yield* asked
+      expect(request.action).toBe("fixture_probe")
+      const reason = "Use the staging bucket instead"
+      yield* current.permission.reply({ requestID: request.id, reply: "reject", message: reason })
+      expect((yield* Fiber.join(running))._tag).toBe("Complete")
+      expect(effects).toBe(0)
+      modelSaw(yield* current.service.messages({ sessionID }), reason)
+      const requests = yield* scripted.requests()
+      expect(requests).toHaveLength(2)
+      modelSaw(requests[1], reason)
+    }),
+  )
+}
+
 for (const mode of ["before", "after"] as const) {
   for (const timeout of [false, true]) {
     it.effect(`actual Promise ${mode} hook cancellation has no orphan with timeout ${timeout}`, () =>

@@ -105,11 +105,14 @@ export const layer = Layer.effect(
                       ...(content.length === 0 ? {} : { content }),
                     }
                   }).pipe(
-                    Effect.mapError((error) =>
-                      error instanceof ToolFailure
-                        ? error
-                        : new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}` }),
-                    ),
+                    Effect.mapError((error) => {
+                      if (error instanceof ToolFailure) return error
+                      // A reject with feedback is the user's answer, and the model continues with it (tool/AGENTS.md):
+                      // keep it rather than the generic failure, as plugin tools do (plugin/host.ts). ACF CP-ocp-059.
+                      if (error instanceof Permission.CorrectedError)
+                        return new ToolFailure({ message: error.feedback, error })
+                      return new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}` })
+                    }),
                   ),
               })
             }
