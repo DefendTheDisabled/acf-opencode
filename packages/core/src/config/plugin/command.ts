@@ -100,12 +100,6 @@ export const Plugin = define({
                     agent: selected.id,
                     model: model ?? selected.info?.model ?? parent.model,
                   })
-                  yield* sessions.prompt({
-                    ...input.prompt,
-                    sessionID: child.id,
-                    text: ["You are a subagent spawned by another session.", text].join("\n"),
-                    resume: false,
-                  })
                   const recovery = {
                     kind: "subagent" as const,
                     parentSessionID: parent.id,
@@ -113,8 +107,26 @@ export const Plugin = define({
                     agent: selected.id,
                     description: command.description ?? name,
                   }
-                  yield* subagents.start(recovery)
-                  yield* subagents.background(recovery)
+                  // CP-ocp-065 C-2: register the child's Job, then admit its prompt.
+                  const accepted = yield* subagents
+                    .launch({
+                      recovery,
+                      background: true,
+                      admit: sessions.prompt({
+                        ...input.prompt,
+                        sessionID: child.id,
+                        text: ["You are a subagent spawned by another session.", text].join("\n"),
+                        resume: false,
+                      }),
+                    })
+                    .pipe(
+                      Effect.catchTag("SubagentJob.CallerStoppingError", () =>
+                        Effect.logWarning("Subagent command not started: its session is stopping", {
+                          sessionID: parent.id,
+                        }).pipe(Effect.as(undefined)),
+                      ),
+                    )
+                  if (accepted !== undefined) yield* subagents.observe(recovery, accepted)
                   return
                 }
                 if (agent !== undefined) {

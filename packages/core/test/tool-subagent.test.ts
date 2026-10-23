@@ -29,6 +29,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -102,6 +103,8 @@ const executionNode = makeGlobalNode({
       return SessionExecution.Service.of({
         active: Effect.succeed(new Set()),
         isActive: () => Effect.succeed(false),
+        isStopping: () => Effect.succeed(false),
+        closing: () => Effect.succeed(Effect.void),
         resume: complete,
         wake: () => Effect.void,
         interrupt: () => Effect.succeed(false),
@@ -514,7 +517,14 @@ describe("SubagentTool", () => {
               message.type === "user" ? [message.payload.text] : [],
             ),
           ).toEqual(["You are a subagent spawned by another session.\nreview this", "continue this"])
-          expect(second.content).toEqual([{ type: "text", text: completedOutput(childID) }])
+          // CP-ocp-065 C-2: the result comes from this run only. The fake runner writes no reply for the
+          // continuation, so the first run's reply is not returned again.
+          expect(second.content).toEqual([
+            {
+              type: "text",
+              text: `<subagent sessionID="${childID}" state="completed">\n${SubagentCompletion.NO_TEXT_RUN}\n</subagent>`,
+            },
+          ])
         }),
       ),
     ),
@@ -798,7 +808,13 @@ describe("SubagentTool", () => {
           expect(settled.metadata).toMatchObject({
             status: "running",
           })
-          expect(settled.metadata).toEqual({ sessionID: childID, status: "running" })
+          // CP-ocp-065: an async receipt names its run's notice (answer-or-yield matching) and its kind.
+          expect(settled.metadata).toEqual({
+            sessionID: childID,
+            status: "running",
+            receipt: "started",
+            notificationID: expect.any(String),
+          })
           expect(settled.content).toEqual([{ type: "text", text: expect.stringContaining(`sessionID: ${childID}`) }])
 
           const admission = Array.from(yield* Fiber.join(admitted))[0]

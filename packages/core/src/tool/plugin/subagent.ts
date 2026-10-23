@@ -10,6 +10,7 @@ import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
+import { AttachedReturn } from "../../session/attached-return.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentCompletion } from "../../session/subagent-completion.js"
 import { SubagentJob } from "../../session/subagent-job.js"
@@ -24,6 +25,15 @@ const backgroundResult = (sessionID: SessionSchema.ID) => ({
     "DO NOT sleep, poll for progress, ask the subagent for status, or duplicate this subagent's work; avoid working with the same files or topics it is using.",
     "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
   ].join("\n"),
+})
+
+// CP-ocp-065 S1 supplemental receipts; CP-ocp-066 rewords them in the ACF protocol's terms.
+const joinedResult = (sessionID: SessionSchema.ID, background: boolean) => ({
+  sessionID,
+  status: "running" as const,
+  output: background
+    ? `Supplemental prompt registered for the running async subagent (sessionID: ${sessionID}) and queued for admission. You will be notified of its answers.`
+    : `Supplemental prompt registered for the running subagent call (sessionID: ${sessionID}) and queued for admission. Its reply arrives with that call's result.`,
 })
 
 export const Input = Schema.Struct({
@@ -200,23 +210,6 @@ export const Plugin = {
               const background = input.background === true
               yield* context.progress({ sessionID: child.id, status: "running" })
 
-              // Standard prompt admission outside the job: Job.start joining a running child skips
-              // its run effect, and the default wake starts an idle child or steers a running one.
-              yield* sessions
-                .prompt({
-                  sessionID: child.id,
-                  text:
-                    existing === undefined
-                      ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
-                      : input.prompt,
-                  ...(background && existing === undefined ? { resume: false } : {}),
-                })
-                .pipe(
-                  Effect.mapError(
-                    (error) => new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
-                  ),
-                )
-
               const recovery = {
                 kind: "subagent" as const,
                 parentSessionID: context.sessionID,
@@ -224,44 +217,107 @@ export const Plugin = {
                 agent: agent.name,
                 description: input.description,
               }
-              yield* subagents.start(recovery)
+              // CP-ocp-065 C-2: the child's Job is registered or joined before its prompt is admitted, and the
+              // prompt never wakes it directly: a new run starts on it, and a joined run is woken after admission.
+              const attachedReturn = AttachedReturn.enabledIn(yield* config.entries())
+              const accepted = yield* subagents
+                .launch({
+                  recovery,
+                  background,
+                  admit: sessions
+                    .prompt({
+                      sessionID: child.id,
+                      text:
+                        existing === undefined
+                          ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
+                          : input.prompt,
+                      resume: false,
+                    })
+                    .pipe(
+                      Effect.mapError(
+                        (error) => new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
+                      ),
+                    ),
+                })
+                .pipe(
+                  Effect.catchTag(
+                    "SubagentJob.CallerStoppingError",
+                    () => new ToolFailure({ message: "Caller is stopping; subagent not started" }),
+                  ),
+                )
+
+              const generation = accepted.generation
+              const receipt = (info: Job.Info, kind: SubagentCompletion.Receipt = "started") =>
+                ({
+                  output: backgroundResult(child.id),
+                  extra: {
+                    receipt: kind,
+                    ...(info.notificationID === undefined ? {} : { notificationID: info.notificationID }),
+                  },
+                }) as const
+
+              // S1 (switch): a prompt joining a running generation keeps that call's mode; it never promotes or
+              // blocks it, and returns a supplemental receipt at once.
+              if (accepted.type === "joined" && attachedReturn)
+                return {
+                  output: joinedResult(child.id, accepted.background),
+                  extra: { receipt: accepted.background ? "joined-async" : "joined-sync" },
+                } as const
 
               if (background) {
-                yield* subagents.background(recovery)
-                return backgroundResult(child.id)
+                const info =
+                  accepted.type === "joined"
+                    ? ((yield* jobs.background(child.id, { generation })) ?? accepted.info)
+                    : accepted.info
+                yield* subagents.observe(recovery, accepted)
+                // A joined call is not a new launch: answer-or-yield matching counts only the started generation's receipt.
+                return receipt(info, accepted.type === "joined" ? "joined-async" : "started")
               }
 
-              const result = yield* jobs.block({ id: child.id, sessionID: context.sessionID }).pipe(
-                Effect.onInterrupt(() =>
-                  Effect.all([sessions.interrupt(child.id), jobs.cancel(child.id)], {
-                    discard: true,
-                  }),
-                ),
-              )
-              if (result?.type === "backgrounded") {
-                yield* subagents.notify(recovery, result.info.started_at)
-                return backgroundResult(child.id)
+              const blocked = yield* jobs
+                .block({ id: child.id, sessionID: context.sessionID, generation })
+                .pipe(
+                  // Bound to this call's generation: a slot already holding newer work is left running (audit F1).
+                  Effect.onInterrupt(() =>
+                    Effect.gen(function* () {
+                      const current = yield* jobs.get(child.id)
+                      if (current?.status === "running" && current.generation === generation)
+                        yield* sessions.interrupt(child.id)
+                      yield* jobs.cancel(child.id, { generation })
+                    }),
+                  ),
+                )
+              if (blocked?.type === "backgrounded") {
+                yield* subagents.observe(recovery, accepted)
+                return receipt(blocked.info)
               }
+              // M3: a slot already holding a later run means this generation has settled; await its own outcome.
+              const info = blocked?.info ?? (yield* accepted.outcome)
               // Failure surfaces keep the sessionID visible so the model can continue the child.
-              if (result?.info.status === "error")
+              if (info.status === "error")
                 return yield* new ToolFailure({
-                  message: `Subagent failed (sessionID: ${child.id}): ${result.info.error ?? "unknown error"}`,
+                  message: `Subagent failed (sessionID: ${child.id}): ${info.error ?? "unknown error"}`,
                 })
-              if (result?.info.status === "cancelled")
-                return yield* new ToolFailure({ message: `Subagent cancelled (sessionID: ${child.id})` })
+              if (info.status === "cancelled")
+                return yield* new ToolFailure({
+                  message: `Subagent cancelled (sessionID: ${child.id})${info.cause === undefined ? "" : `: ${info.cause}`}`,
+                })
               return {
-                sessionID: child.id,
-                status: "completed" as const,
-                output: result?.info.output ?? SubagentCompletion.NO_TEXT,
-              }
+                output: {
+                  sessionID: child.id,
+                  status: "completed" as const,
+                  output: info.output ?? SubagentCompletion.NO_TEXT,
+                },
+                extra: {},
+              } as const
             }).pipe(
-              Effect.map((output) => ({
-                output,
+              Effect.map((result) => ({
+                output: result.output,
                 content:
-                  output.status === "completed"
-                    ? `<subagent sessionID="${output.sessionID}" state="completed">\n${output.output}\n</subagent>`
-                    : output.output,
-                metadata: { sessionID: output.sessionID, status: output.status },
+                  result.output.status === "completed"
+                    ? `<subagent sessionID="${result.output.sessionID}" state="completed">\n${result.output.output}\n</subagent>`
+                    : result.output.output,
+                metadata: { sessionID: result.output.sessionID, status: result.output.status, ...result.extra },
               })),
             ),
         }),

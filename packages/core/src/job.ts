@@ -1,6 +1,6 @@
 export * as Job from "./job.js"
 
-import { Array, Cause, Clock, Context, Deferred, Effect, Exit, Layer, Schema, Scope, SynchronizedRef } from "effect"
+import { Array, Cause, Clock, Context, Deferred, Effect, Exit, Layer, Result, Schema, Scope, SynchronizedRef } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { KV } from "./kv.js"
 import { SessionMessage } from "./session/message.js"
@@ -22,16 +22,33 @@ const Background = Schema.Struct({
       childSessionID: SessionSchema.ID,
       agent: Schema.String,
       description: Schema.String,
+      /** Child's last stored message position when this run began (CP-ocp-065 C-2); absent on older records. */
+      since: Schema.optionalKey(Schema.Number),
+      /** Notice ids of the async launches the child still owed when this run began (CP-ocp-065 C-2). */
+      debt: Schema.optionalKey(Schema.Array(Schema.String)),
+      /**
+       * Notice ids of launches a recovery of this run found owed with no receipt (a crash lost it), kept so a later
+       * recovery still knows them after their results arrive (CP-ocp-065 C-2, third confirmation).
+       */
+      recovered: Schema.optionalKey(Schema.Array(Schema.String)),
     }),
   ]),
   status: Schema.Literals(["running", "completed", "error", "cancelled"]),
   output: Schema.optionalKey(Schema.String),
   error: Schema.optionalKey(Schema.String),
+  /** Deliver as a stored notice, never a turn (CP-ocp-065 C-3/C-4). */
+  evidence: Schema.optionalKey(Schema.Boolean),
+  /** Delivery retries were exhausted (CP-ocp-065 C-4). */
+  exhausted: Schema.optionalKey(Schema.Boolean),
+  /** Known cause of a stop, e.g. "stopped by a stop request to <session>". */
+  cause: Schema.optionalKey(Schema.String),
 })
 
 export type Background = typeof Background.Type
 export type Recovery = Background["recovery"]
 export type Status = Background["status"]
+/** Delivery dispositions carried by an entry and its durable record; every record writer preserves them. */
+export type Marks = Pick<Background, "evidence" | "exhausted" | "cause">
 
 const decodeBackground = Schema.decodeUnknownResult(Background)
 const backgroundPrefix = "job.background/"
@@ -48,6 +65,23 @@ export type Info = {
   error?: string
   metadata?: Record<string, unknown>
   notificationID?: SessionMessage.ID
+  /** Process-local generation number; a later start of the same id has a larger one (CP-ocp-065). */
+  generation?: number
+  /** Known stop cause (CP-ocp-065 C-3). */
+  cause?: string
+}
+
+/**
+ * Launch gate of one generation (CP-ocp-065 C-2). A generation is joinable only once ready (its run mark is
+ * installed) and until sealed; reservations are joiners between joining and their prompt's admission.
+ * Mutated only inside the registry's critical section; shared by every copy of the entry.
+ */
+type Gate = {
+  ready: boolean
+  readied: Deferred.Deferred<void>
+  sealed: boolean
+  reservations: number
+  drained?: Deferred.Deferred<void>
 }
 
 type Active = {
@@ -59,6 +93,9 @@ type Active = {
   isBackgrounded: boolean
   consumed: boolean
   recovery?: Recovery
+  generation: number
+  gate: Gate
+  marks: Marks
 }
 
 type State = {
@@ -99,6 +136,10 @@ export type StartInput = {
   metadata?: Record<string, unknown>
   recovery?: Recovery
   notificationID?: SessionMessage.ID
+  /** Registers a recoverable new generation as background from the outset, with its notice record (CP-ocp-065). */
+  background?: boolean
+  /** Marks a recovered generation carries over from its record. */
+  marks?: Marks
   run: Effect.Effect<string, unknown>
 }
 
@@ -115,6 +156,8 @@ export type WaitResult = {
 export type BlockInput = {
   id: string
   sessionID: SessionSchema.ID
+  /** Blocks on this generation only; returns undefined when the slot holds another (CP-ocp-065 M3). */
+  generation?: number
 }
 
 export type BlockResult = { type: "finished"; info: Info } | { type: "backgrounded"; info: Info }
@@ -124,17 +167,77 @@ export type BackgroundAllInput = {
   type?: string
 }
 
+/**
+ * Outcome of `attach` (CP-ocp-065 C-2): `started` registered a new generation that is not yet ready;
+ * `joined` reserved an admission on a ready, unsealed generation; `wait` means retry after `until`, outside
+ * the registry lock (a generation still installing its run mark, or sealed and settling).
+ */
+export type Attach =
+  | { readonly type: "started"; readonly info: Info; readonly generation: number; readonly outcome: Effect.Effect<Info> }
+  | {
+      readonly type: "joined"
+      readonly info: Info
+      readonly generation: number
+      readonly outcome: Effect.Effect<Info>
+      /** Whether the joined generation runs in the background (its caller is not blocked on it). */
+      readonly background: boolean
+    }
+  | { readonly type: "wait"; readonly until: Effect.Effect<void> }
+
+/** A live generation for Stop's census (CP-ocp-065 C-3): running, or settled with its notice not yet acknowledged. */
+export type Live = {
+  readonly id: string
+  readonly generation: number
+  readonly status: Status
+  readonly recovery: Recovery
+  readonly notificationID?: SessionMessage.ID
+  /** This generation's settled outcome, also once its slot is replaced or its entry acknowledged. */
+  readonly outcome: Effect.Effect<Info>
+}
+
 export interface Interface {
   readonly get: (id: string) => Effect.Effect<Info | undefined>
   readonly start: (input: StartInput) => Effect.Effect<Info>
   readonly wait: (input: WaitInput) => Effect.Effect<WaitResult>
   readonly block: (input: BlockInput) => Effect.Effect<BlockResult | undefined>
-  readonly background: (id: string) => Effect.Effect<Info | undefined>
+  /** With `generation`, backgrounds that generation only (a replaced slot is untouched). */
+  readonly background: (id: string, options?: { readonly generation?: number }) => Effect.Effect<Info | undefined>
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
-  readonly cancel: (id: string) => Effect.Effect<Info | undefined>
+  /** Cancels the running generation; with `generation`, only that generation (a replaced slot is untouched). */
+  readonly cancel: (id: string, options?: { readonly generation?: number }) => Effect.Effect<Info | undefined>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly completeBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
+  /** Starts a gated generation, joins a ready one with a reservation, or asks the caller to wait (CP-ocp-065 C-2). */
+  readonly attach: (input: StartInput) => Effect.Effect<Attach>
+  /**
+   * Installs the run mark (position and launch debt), writes a background generation's record, then opens the
+   * generation to joiners. A failed write leaves it closed. Idempotent.
+   */
+  readonly ready: (
+    id: string,
+    generation: number,
+    since: number | undefined,
+    debt?: ReadonlyArray<string>,
+  ) => Effect.Effect<void>
+  /** Releases one joiner's reservation. Call exactly once per join. */
+  readonly release: (id: string, generation: number) => Effect.Effect<void>
+  /** Stops joins to the generation and waits, outside the lock, until its reservations are released. */
+  readonly seal: (id: string, generation: number) => Effect.Effect<void>
+  /** Merges marks into a generation's entry and durable record, keyed by job id or notificationID. */
+  readonly mark: (key: { readonly id: string; readonly generation?: number } | { readonly notificationID: SessionMessage.ID }, marks: Marks) => Effect.Effect<void>
+  /** Marks of a generation's entry, by job id or notificationID. */
+  readonly marks: (key: { readonly id: string; readonly generation?: number } | { readonly notificationID: SessionMessage.ID }) => Effect.Effect<Marks | undefined>
+  /** Every recoverable generation that is running or awaits notice acknowledgement. */
+  readonly live: Effect.Effect<readonly Live[]>
+  /** Monotonic process-local counter of background-record and delivery changes (CP-ocp-065 C-1). Synchronous. */
+  readonly version: () => number
+  /** Resolves once `version` exceeds `since`. */
+  readonly changed: (since: number) => Effect.Effect<void>
+  /** Records a delivery change that wrote no record (an admitted notice). */
+  readonly bump: Effect.Effect<void>
+  /** Generation number most recently assigned; a Stop's epoch. */
+  readonly generations: Effect.Effect<number>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Job") {}
@@ -182,6 +285,25 @@ export const make = Effect.gen(function* () {
     jobs: yield* SynchronizedRef.make(new Map()),
     scope: yield* Scope.Scope,
   }
+  // CP-ocp-065: a change counter with a one-shot signal per value, and generation numbering.
+  const counter = { version: 0, signal: Deferred.makeUnsafe<void>(), generations: 0 }
+  const bumpUnsafe = () => {
+    counter.version++
+    const signal = counter.signal
+    counter.signal = Deferred.makeUnsafe<void>()
+    Deferred.doneUnsafe(signal, Exit.void)
+  }
+  const bump = Effect.sync(bumpUnsafe)
+  const changed = (since: number): Effect.Effect<void> =>
+    Effect.suspend(() =>
+      counter.version > since ? Effect.void : Deferred.await(counter.signal).pipe(Effect.andThen(changed(since))),
+    )
+  const gate = (ready: boolean): Gate => ({ ready, readied: Deferred.makeUnsafe<void>(), sealed: false, reservations: 0 })
+  const openGate = (gate: Gate) => {
+    if (gate.ready) return
+    gate.ready = true
+    Deferred.doneUnsafe(gate.readied, Exit.void)
+  }
 
   const consume = (id: string, generation: Scope.Closeable) =>
     SynchronizedRef.update(state.jobs, (jobs) => {
@@ -196,8 +318,10 @@ export const make = Effect.gen(function* () {
       return next
     })
 
-  const persistBackground = Effect.fnUntraced(function* (job: Active) {
-    if (!job.recovery || !job.info.notificationID) return
+  // A generation whose initial prompt is not yet admitted (an unready gate) has no recoverable record: restart
+  // must never run a task that was never admitted (CP-ocp-065 audit F11). `ready` writes the record.
+  const persistBackground = Effect.fnUntraced(function* (job: Active, opening = false) {
+    if (!job.recovery || !job.info.notificationID || !(job.gate.ready || opening)) return
     yield* kv.set(`${backgroundPrefix}${job.info.notificationID}`, {
       id: job.info.id,
       notificationID: job.info.notificationID,
@@ -205,7 +329,11 @@ export const make = Effect.gen(function* () {
       status: job.info.status,
       ...(job.info.output !== undefined ? { output: job.info.output } : {}),
       ...(job.info.error !== undefined ? { error: job.info.error } : {}),
+      ...(job.marks.evidence !== undefined ? { evidence: job.marks.evidence } : {}),
+      ...(job.marks.exhausted !== undefined ? { exhausted: job.marks.exhausted } : {}),
+      ...(job.marks.cause !== undefined ? { cause: job.marks.cause } : {}),
     })
+    bumpUnsafe()
   })
 
   const settle = Effect.fnUntraced(function* (id: string, scope: Scope.Closeable, exit: Exit.Exit<string, unknown>) {
@@ -234,6 +362,8 @@ export const make = Effect.gen(function* () {
           },
         }
         if (status !== "cancelled") yield* persistBackground(next)
+        // Waiters on an unready gate retry against the settled slot (CP-ocp-065 C-2).
+        openGate(job.gate)
         return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
       }),
     )
@@ -250,21 +380,29 @@ export const make = Effect.gen(function* () {
     return snapshot(job)
   })
 
-  const start: Interface["start"] = Effect.fnUntraced(function* (input) {
-    return yield* Effect.uninterruptibleMask((restore) =>
+  // One registry step: join a running generation (`join` decides how), or register a new generation.
+  const begin = <J>(
+    input: StartInput,
+    options: { readonly ready: boolean; readonly join: (existing: Active) => J },
+  ): Effect.Effect<
+    { readonly joined: J } | { readonly info: Info; readonly generation: number; readonly outcome: Effect.Effect<Info> }
+  > =>
+    Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const started_at = yield* Clock.currentTimeMillis
         const done = yield* Deferred.make<Info>()
         const backgrounded = yield* Deferred.make<Info>()
         const result = yield* SynchronizedRef.modifyEffect(
           state.jobs,
-          Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [StartResult, Map<string, Active>]> {
+          Effect.fnUntraced(function* (jobs): Effect.fn.Return<
+            readonly [{ joined: J } | (StartResult & { generation: number }), Map<string, Active>]
+          > {
             const existing = jobs.get(input.id)
-            if (existing?.info.status === "running") {
-              return [{ info: snapshot(existing) }, jobs]
-            }
+            if (existing?.info.status === "running") return [{ joined: options.join(existing) }, jobs]
             const scope = yield* Scope.fork(state.scope, "parallel")
-            const job = {
+            const generation = ++counter.generations
+            const background = input.background === true && input.recovery !== undefined
+            const job: Active = {
               info: {
                 id: input.id,
                 type: input.type,
@@ -272,19 +410,28 @@ export const make = Effect.gen(function* () {
                 status: "running" as const,
                 started_at,
                 metadata: input.metadata,
-                ...(input.notificationID ? { notificationID: input.notificationID } : {}),
+                ...(input.notificationID || background
+                  ? { notificationID: input.notificationID ?? SessionMessage.ID.create() }
+                  : {}),
+                ...(input.marks?.cause !== undefined ? { cause: input.marks.cause } : {}),
+                generation,
               },
               done,
               backgrounded,
               scope,
               blockingSessions: new Map<SessionSchema.ID, number>(),
-              isBackgrounded: false,
+              isBackgrounded: background,
               consumed: false,
               recovery: input.recovery,
+              generation,
+              gate: gate(options.ready),
+              marks: input.marks ?? {},
             }
-            return [{ info: snapshot(job), scope }, new Map(jobs).set(input.id, job)]
+            if (background) yield* persistBackground(job)
+            return [{ info: snapshot(job), scope, generation }, new Map(jobs).set(input.id, job)]
           }),
         )
+        if ("joined" in result) return result
         if ("scope" in result)
           yield* restore(input.run).pipe(
             Effect.exit,
@@ -292,10 +439,155 @@ export const make = Effect.gen(function* () {
             Effect.asVoid,
             Effect.forkIn(result.scope, { startImmediately: true }),
           )
-        return result.info
+        return { info: result.info, generation: result.generation, outcome: Deferred.await(done) }
+      }),
+    )
+
+  const start: Interface["start"] = Effect.fnUntraced(function* (input) {
+    const result = yield* begin(input, { ready: true, join: snapshot })
+    return "joined" in result ? result.joined : result.info
+  })
+
+  const attach: Interface["attach"] = Effect.fn("Job.attach")(function* (input) {
+    const result = yield* begin(input, {
+      ready: false,
+      join: (existing): Attach => {
+        // A gate created by plain `start` (restart recovery) is ready from the outset.
+        if (!existing.gate.ready) return { type: "wait", until: Deferred.await(existing.gate.readied) }
+        if (existing.gate.sealed) return { type: "wait", until: Deferred.await(existing.done).pipe(Effect.asVoid) }
+        existing.gate.reservations++
+        return {
+          type: "joined",
+          info: snapshot(existing),
+          generation: existing.generation,
+          outcome: Deferred.await(existing.done),
+          background: existing.isBackgrounded,
+        }
+      },
+    })
+    if ("joined" in result) return result.joined
+    return { type: "started" as const, info: result.info, generation: result.generation, outcome: result.outcome }
+  })
+
+  const find = (jobs: Map<string, Active>, id: string, generation: number) => {
+    const job = jobs.get(id)
+    return job?.generation === generation ? job : undefined
+  }
+
+  const ready: Interface["ready"] = Effect.fn("Job.ready")(function* (id, generation, since, debt) {
+    yield* SynchronizedRef.updateEffect(
+      state.jobs,
+      Effect.fnUntraced(function* (jobs) {
+        const job = find(jobs, id, generation)
+        if (!job) return jobs
+        const opening = !job.gate.ready
+        const next =
+          job.recovery?.kind !== "subagent" || (since === undefined && debt === undefined)
+            ? job
+            : {
+                ...job,
+                recovery: {
+                  ...job.recovery,
+                  ...(since === undefined ? {} : { since }),
+                  ...(debt === undefined ? {} : { debt: [...debt] }),
+                },
+              }
+        // The record a background generation could not write before its initial admission; the gate opens only
+        // once it is written (confirmation N1).
+        if (opening || next !== job) yield* persistBackground(next, opening)
+        openGate(job.gate)
+        return next === job ? jobs : new Map(jobs).set(id, next)
       }),
     )
   })
+
+  const release: Interface["release"] = Effect.fn("Job.release")(function* (id, generation) {
+    yield* SynchronizedRef.update(state.jobs, (jobs) => {
+      const job = find(jobs, id, generation)
+      if (!job || job.gate.reservations === 0) return jobs
+      job.gate.reservations--
+      if (job.gate.reservations === 0 && job.gate.drained) Deferred.doneUnsafe(job.gate.drained, Exit.void)
+      return jobs
+    })
+  })
+
+  const seal: Interface["seal"] = Effect.fn("Job.seal")(function* (id, generation) {
+    const drained = yield* SynchronizedRef.modify(state.jobs, (jobs) => {
+      const job = find(jobs, id, generation)
+      if (!job) return [undefined, jobs] as const
+      job.gate.sealed = true
+      openGate(job.gate)
+      if (job.gate.reservations === 0) return [undefined, jobs] as const
+      job.gate.drained ??= Deferred.makeUnsafe<void>()
+      return [job.gate.drained, jobs] as const
+    })
+    if (drained) yield* Deferred.await(drained)
+  })
+
+  const keyed = (
+    jobs: Map<string, Active>,
+    key: { readonly id: string; readonly generation?: number } | { readonly notificationID: SessionMessage.ID },
+  ) => {
+    if (!("id" in key)) return [...jobs.values()].find((job) => job.info.notificationID === key.notificationID)
+    const job = jobs.get(key.id)
+    return key.generation === undefined || job?.generation === key.generation ? job : undefined
+  }
+
+  const mark: Interface["mark"] = Effect.fn("Job.mark")(function* (key, marks) {
+    const updated = yield* SynchronizedRef.modifyEffect(
+      state.jobs,
+      Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [boolean, Map<string, Active>]> {
+        const job = keyed(jobs, key)
+        if (!job) return [false, jobs]
+        const next = {
+          ...job,
+          marks: { ...job.marks, ...marks },
+          info: { ...job.info, ...(marks.cause !== undefined ? { cause: marks.cause } : {}) },
+        }
+        yield* persistBackground(next)
+        return [true, new Map(jobs).set(job.info.id, next)]
+      }),
+    )
+    if (updated || "id" in key) return
+    // A record recovered from an earlier process may have no entry here: mark the durable record alone.
+    const stored = yield* kv.get(`${backgroundPrefix}${key.notificationID}`)
+    if (stored === undefined) return
+    const decoded = decodeBackground(stored)
+    if (!Result.isSuccess(decoded)) return
+    yield* kv.set(`${backgroundPrefix}${key.notificationID}`, { ...decoded.success, ...marks })
+    bumpUnsafe()
+  })
+
+  const marksOf: Interface["marks"] = Effect.fn("Job.marks")(function* (key) {
+    const entry = keyed(yield* SynchronizedRef.get(state.jobs), key)
+    if (entry !== undefined || "id" in key) return entry?.marks
+    // A record recovered from an earlier process has no entry here: its durable marks.
+    const stored = yield* kv.get(`${backgroundPrefix}${key.notificationID}`)
+    if (stored === undefined) return undefined
+    const decoded = decodeBackground(stored)
+    if (!Result.isSuccess(decoded)) return undefined
+    return { evidence: decoded.success.evidence, exhausted: decoded.success.exhausted, cause: decoded.success.cause }
+  })
+
+  const live: Interface["live"] = SynchronizedRef.get(state.jobs).pipe(
+    Effect.map((jobs) =>
+      [...jobs.values()].flatMap((job): Live[] =>
+        job.recovery && (job.info.status === "running" || job.info.notificationID !== undefined)
+          ? [
+              {
+                id: job.info.id,
+                generation: job.generation,
+                status: job.info.status,
+                recovery: job.recovery,
+                ...(job.info.notificationID ? { notificationID: job.info.notificationID } : {}),
+                outcome: Deferred.await(job.done),
+              },
+            ]
+          : [],
+      ),
+    ),
+    Effect.withSpan("Job.live"),
+  )
 
   const wait: Interface["wait"] = Effect.fn("Job.wait")(function* (input) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(input.id)
@@ -315,10 +607,11 @@ export const make = Effect.gen(function* () {
     )
   })
 
-  const removeBlock = Effect.fnUntraced(function* (input: BlockInput) {
+  // Bound to the blocked generation: a replacement slot keeps its own callers' blocks (CP-ocp-065 audit F1).
+  const removeBlock = Effect.fnUntraced(function* (input: BlockInput, generation: Scope.Closeable) {
     yield* SynchronizedRef.update(state.jobs, (jobs) => {
       const job = jobs.get(input.id)
-      if (!job || job.info.status !== "running" || job.isBackgrounded) return jobs
+      if (!job || job.scope !== generation || job.info.status !== "running" || job.isBackgrounded) return jobs
       return new Map(jobs).set(input.id, {
         ...job,
         blockingSessions: decrementSession(job.blockingSessions, input.sessionID),
@@ -329,7 +622,7 @@ export const make = Effect.gen(function* () {
   const block: Interface["block"] = Effect.fnUntraced(function* (input) {
     const result = yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [BlockStart, Map<string, Active>] => {
       const job = jobs.get(input.id)
-      if (!job) return [{ type: "missing" }, jobs]
+      if (!job || (input.generation !== undefined && job.generation !== input.generation)) return [{ type: "missing" }, jobs]
       if (job.info.status !== "running") return [{ type: "finished", info: snapshot(job), generation: job.scope }, jobs]
       if (job.isBackgrounded) return [{ type: "backgrounded", info: snapshot(job) }, jobs]
       return [
@@ -351,7 +644,7 @@ export const make = Effect.gen(function* () {
       Deferred.await(result.wait.backgrounded).pipe(Effect.map((info) => ({ type: "backgrounded" as const, info }))),
     ).pipe(
       Effect.tap((outcome) => (outcome.type === "finished" ? consume(input.id, result.wait.generation) : Effect.void)),
-      Effect.ensuring(removeBlock(input)),
+      Effect.ensuring(removeBlock(input, result.wait.generation)),
     )
   })
 
@@ -369,11 +662,12 @@ export const make = Effect.gen(function* () {
     return next
   })
 
-  const background: Interface["background"] = Effect.fn("Job.background")(function* (id) {
+  const background: Interface["background"] = Effect.fn("Job.background")(function* (id, options) {
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [BackgroundResult, Map<string, Active>]> {
         const job = jobs.get(id)
+        if (job && options?.generation !== undefined && job.generation !== options.generation) return [{}, jobs]
         // Recoverable work may finish before the caller backgrounds it.
         if (!job || (job.info.status !== "running" && !job.recovery)) return [{}, jobs]
         if (job.isBackgrounded) return [{ info: snapshot(job) }, jobs]
@@ -409,13 +703,14 @@ export const make = Effect.gen(function* () {
     return result.map((item) => item.info)
   })
 
-  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")(function* (id) {
+  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")(function* (id, options) {
     const completed_at = yield* Clock.currentTimeMillis
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
         if (!job) return [{}, jobs]
+        if (options?.generation !== undefined && job.generation !== options.generation) return [{}, jobs]
         if (job.info.status !== "running") return [{ info: snapshot(job), generation: job.scope }, jobs]
         const next = {
           ...job,
@@ -427,6 +722,7 @@ export const make = Effect.gen(function* () {
           },
         }
         yield* persistBackground(next)
+        openGate(job.gate)
         return [
           { info: snapshot(next), done: job.done, scope: job.scope, generation: job.scope },
           new Map(jobs).set(id, next),
@@ -463,6 +759,7 @@ export const make = Effect.gen(function* () {
     SynchronizedRef.updateEffect(state.jobs, (jobs) =>
       Effect.gen(function* () {
         yield* kv.remove(`${backgroundPrefix}${notificationID}`)
+        bumpUnsafe()
         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
         if (!entry || entry[1].info.status === "running") return jobs
         const next = new Map(jobs)
@@ -483,6 +780,17 @@ export const make = Effect.gen(function* () {
     pendingBackground,
     runningBackground,
     completeBackground,
+    attach,
+    ready,
+    release,
+    seal,
+    mark,
+    marks: marksOf,
+    live,
+    version: () => counter.version,
+    changed,
+    bump,
+    generations: Effect.sync(() => counter.generations),
   })
 })
 

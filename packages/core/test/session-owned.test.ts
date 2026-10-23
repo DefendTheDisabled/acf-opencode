@@ -99,6 +99,8 @@ const setup = Effect.fnUntraced(function* (options?: {
   const execution = SessionExecution.Service.of({
     active: Effect.succeed(new Set<SessionSchema.ID>()),
     isActive: () => Effect.succeed(false),
+    isStopping: () => Effect.succeed(false),
+    closing: () => Effect.succeed(Effect.void),
     resume: (id) =>
       Effect.sync(() => {
         resumes.push(id)
@@ -628,6 +630,8 @@ describe("Session-owned handles", () => {
         execution: SessionExecution.Service.of({
           active: coordinator.active,
           isActive: coordinator.isActive,
+          isStopping: coordinator.isStopping,
+          closing: coordinator.closing,
           resume: (id) =>
             Effect.gen(function* () {
               resumes.push(id)

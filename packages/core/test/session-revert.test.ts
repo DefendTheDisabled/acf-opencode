@@ -53,6 +53,8 @@ const counted = testEffect(
           SessionExecution.Service.of({
             active: Effect.succeed(new Set()),
             isActive: () => Effect.succeed(false),
+            isStopping: () => Effect.succeed(false),
+            closing: () => Effect.succeed(Effect.void),
             resume: () => Effect.void,
             wake: () =>
               Effect.sync(() => {

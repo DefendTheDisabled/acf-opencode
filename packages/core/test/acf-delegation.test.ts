@@ -88,7 +88,11 @@ const executionNode = makeGlobalNode({
       })
       return SessionExecution.Service.of({
         active: Effect.sync(() => new Set([...running].map((id) => Session.ID.make(id)))),
-        isActive: (sessionID) => Effect.succeed(running.has(sessionID)),
+        // `running` models the profile check's view (Session.active). As in the real coordinator, a resume that has
+        // returned leaves no active execution behind, so CP-ocp-065's sealed run does not wait on it again.
+        isActive: () => Effect.succeed(false),
+        isStopping: () => Effect.succeed(false),
+        closing: () => Effect.succeed(Effect.void),
         resume: (sessionID) => Effect.sync(() => completed.delete(sessionID)).pipe(Effect.andThen(complete(sessionID))),
         wake: () => Effect.void,
         interrupt: () => Effect.succeed(false),

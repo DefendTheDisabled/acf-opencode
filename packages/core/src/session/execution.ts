@@ -13,12 +13,15 @@ import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { toSessionError } from "./to-session-error.js"
 import { SessionInbox } from "./inbox.js"
+import { AttachedReturn } from "./attached-return.js"
 
 export interface Interface {
   /** Snapshots active execution owned by this process. */
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
   readonly isActive: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /** Whether the Session's active execution has been interrupted and is cleaning up (CP-ocp-065 C-2). */
+  readonly isStopping: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** Starts execution while idle or joins the active execution. */
   readonly resume: (sessionID: SessionSchema.ID) => Effect.Effect<void, SessionRunner.RunError>
   /** Registers newly recorded work. Repeated wakeups may coalesce. */
@@ -37,6 +40,12 @@ export interface Interface {
   ) => Effect.Effect<boolean>
   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
   readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  /**
+   * Captures the Session's current execution, whatever its state, and returns an effect that resolves once that
+   * execution settles (at once when there is none). Bound to the captured execution, it never waits for a successor
+   * (CP-ocp-065 C-3).
+   */
+  readonly closing: (sessionID: SessionSchema.ID) => Effect.Effect<Effect.Effect<void>>
 }
 
 /** Routes execution from a Session ID to its selected instance's runner. */
@@ -81,6 +90,9 @@ export const layer = Layer.effect(
     const releaseOnCommit = (sessionID: SessionSchema.ID) => ({
       commit: () => store.release(sessionID),
     })
+    // CP-ocp-065 audit F1: the Job generation running when a deliberate interrupt was accepted. Its settled hook
+    // cancels only that generation, never a successor registered in the slot during cleanup.
+    const interrupted = new Map<SessionSchema.ID, number | undefined>()
     const drain = Effect.fnUntraced(function* (
       sessionID: SessionSchema.ID,
       force: boolean,
@@ -106,6 +118,12 @@ export const layer = Layer.effect(
       })
     })
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
+      // CP-ocp-065 C-1: with experimental.subagent_attached_return, a subagent run waits for owed results.
+      hold: {
+        version: jobs.version,
+        changed: jobs.changed,
+        decide: (sessionID, scope) => AttachedReturn.decide({ jobs, db, store, instances }, sessionID, scope),
+      },
       started: (sessionID) =>
         reportLifecycle(
           sessionID,
@@ -118,13 +136,15 @@ export const layer = Layer.effect(
           sessionID,
           Effect.gen(function* () {
             const outcome = terminal(exit, reason)
+            const generation = interrupted.get(sessionID)
+            interrupted.delete(sessionID)
             if (outcome.type === "succeeded") {
               yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID }, releaseOnCommit(sessionID))
               return
             }
             if (outcome.type === "interrupted") {
               // Deliberate stops release the claim; shutdown keeps it for restart continuity.
-              if (outcome.reason !== "shutdown") yield* jobs.cancel(sessionID)
+              if (outcome.reason !== "shutdown" && generation !== undefined) yield* jobs.cancel(sessionID, { generation })
               yield* bus.publish(
                 SessionEvent.Execution.Interrupted,
                 { sessionID, reason: outcome.reason },
@@ -147,10 +167,13 @@ export const layer = Layer.effect(
     return Service.of({
       active: coordinator.active,
       isActive: coordinator.isActive,
+      isStopping: coordinator.isStopping,
       interrupt: (sessionID, options) =>
         Effect.gen(function* () {
-          const interrupted = yield* coordinator.interrupt(sessionID, "user")
-          if (!options?.resume) return interrupted
+          const job = yield* jobs.get(sessionID)
+          const accepted = yield* coordinator.interrupt(sessionID, "user")
+          if (accepted) interrupted.set(sessionID, job?.status === "running" ? job.generation : undefined)
+          if (!options?.resume) return accepted
           // Resume steering input and between-turn control work from the interrupted
           // intent. Queued next-turn prompts stay parked: a steer-scoped drain never
           // promotes them, and a control item behind a queued prompt waits its turn.
@@ -160,14 +183,15 @@ export const layer = Layer.effect(
           // rows inside uninterruptible publications, so a steer row is either still
           // promotable here or was fully delivered and needs no resumption.
           const next = yield* SessionInbox.nextPromotable(db, sessionID, "input")
-          if (next === undefined) return interrupted
+          if (next === undefined) return accepted
           if (next.delivery === "steer" || next.type === "compaction" || next.type === "move")
             yield* coordinator.wake(sessionID, "steer")
-          return interrupted
+          return accepted
         }),
       resume: coordinator.run,
       wake: coordinator.wake,
       awaitIdle: coordinator.awaitIdle,
+      closing: coordinator.closing,
     })
   }),
 )
@@ -184,9 +208,11 @@ export const noopLayer = Layer.succeed(
   Service.of({
     active: Effect.succeed(new Set()),
     isActive: () => Effect.succeed(false),
+    isStopping: () => Effect.succeed(false),
     resume: () => Effect.void,
     wake: () => Effect.void,
     interrupt: () => Effect.succeed(false),
     awaitIdle: () => Effect.void,
+    closing: () => Effect.succeed(Effect.void),
   }),
 )

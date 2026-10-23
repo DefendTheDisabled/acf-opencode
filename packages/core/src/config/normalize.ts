@@ -497,6 +497,16 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.subagent_depth = value
       }
+      // CP-ocp-065 C-1: attached return for subagent runs (optional boolean, default off).
+      if (own(experimental, "subagent_attached_return")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.subagent_attached_return,
+          experimental.subagent_attached_return,
+          ["experimental", "subagent_attached_return"],
+          diagnostics,
+        )
+        if (value !== undefined) result.subagent_attached_return = value
+      }
       if (own(experimental, "location_idle_timeout")) {
         const value = decodeEncoded(
           ConfigExperimental.Info.fields.location_idle_timeout,

@@ -2385,6 +2385,7 @@ export type ConfigEntry =
           portable_shell_scanner?: boolean
           todo?: boolean
           subagent_depth?: number
+          subagent_attached_return?: boolean
           location_idle_timeout?: string | false
           content_filter_fallback?: ConfigExperimentalContentFilterFallback
           permission_timeout?: number
