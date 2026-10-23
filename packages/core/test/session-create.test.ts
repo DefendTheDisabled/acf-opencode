@@ -805,9 +805,10 @@ describe("Session.create", () => {
       const session = yield* Session.Service
       const parent = yield* session.create({ location })
 
-      expect(
-        yield* session.fork({ sessionID: parent.id }).pipe(Effect.flip),
-      ).toMatchObject({ _tag: "Session.ForkEmptyError", sessionID: parent.id })
+      expect(yield* session.fork({ sessionID: parent.id }).pipe(Effect.flip)).toMatchObject({
+        _tag: "Session.ForkEmptyError",
+        sessionID: parent.id,
+      })
     }),
   )
 
@@ -922,7 +923,12 @@ describe("Session.create", () => {
       const input = { id, location }
       const created = yield* session.create(input)
 
-      yield* db.update(SessionTable).set({ agent: Agent.defaultID }).where(eq(SessionTable.id, id)).run().pipe(Effect.orDie)
+      yield* db
+        .update(SessionTable)
+        .set({ agent: Agent.defaultID })
+        .where(eq(SessionTable.id, id))
+        .run()
+        .pipe(Effect.orDie)
 
       expect(yield* session.create(input)).toMatchObject({ id: created.id, agent: "build" })
     }),
@@ -1272,8 +1278,8 @@ describe("SessionTransfer", () => {
       const exported = yield* transfer.export({ sessionID: source.id })
       expect(exported.messages.map((message) => message.type)).toEqual(["user", "assistant"])
       expect(exported.messages).toMatchObject([Expected.user("Settled"), { id: assistantMessageID, type: "assistant" }])
-      expect(exported.messages[1]).toHaveProperty("time.completed", undefined)
-      expect(exported.messages[1]).toHaveProperty("snapshotCoverage", undefined)
+      expect(exported.messages[1]).not.toHaveProperty("time.completed")
+      expect(exported.messages[1]).not.toHaveProperty("snapshotCoverage")
     }),
   )
 
@@ -1474,84 +1480,86 @@ describe("SessionTransfer", () => {
   )
 
   for (const scope of ["paths", "empty", "unknown"] as const)
-    it.effect(`roundtrips Snapshot JSON and ${scope} redo scope; sanitized export withholds operational authority`, () =>
-      Effect.gen(function* () {
-        const session = yield* Session.Service
-        const transfer = yield* SessionTransfer.Service
-        const bus = yield* Bus.Service
-        const { db } = yield* Database.Service
-        const source = yield* session.create({ location })
-        const boundary = yield* session.prompt({ sessionID: source.id, text: "Synthetic fixture", resume: false })
-        yield* SessionInbox.promote(db, bus, source.id, "steer")
-        const assistantMessageID = SessionMessage.ID.create()
-        const secret = RelativePath.make("private/secret-snapshot.ts")
-        const notice = {
-          scope: "synthetic-scope",
-          episode: "synthetic-episode",
-          ordinal: 1,
-          fingerprint: `files:files:${secret}`,
-          condition: `files (${secret})`,
-          notice: "first" as const,
-          text: `Snapshot capture failed — files (${secret}).`,
-          acknowledge: true,
-          resumed: true,
-        }
-        yield* bus.publish(SessionEvent.Step.Started, {
-          sessionID: source.id,
-          assistantMessageID,
-          started: 0,
-          agent: Agent.ID.make("build"),
-          model: Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.ID.make("provider") }),
-          snapshot: Snapshot.ID.make("before"),
-          snapshotNotice: notice,
-        })
-        yield* bus.publish(SessionEvent.Step.Ended, {
-          sessionID: source.id,
-          assistantMessageID,
-          finish: "stop",
-          snapshot: Snapshot.ID.make("after"),
-          files: [secret],
-          snapshotCoverage: { status: "covered" },
-          cost: Money.USD.zero,
-          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-        })
-        // Seed existing state to cover unknown scope as well as new exact selections, without attempting restore.
-        const marker = {
-          messageID: boundary.id,
-          snapshot: scope === "paths" ? Snapshot.ID.make("original") : undefined,
-          restoreFiles: scope === "paths" ? [secret] : scope === "empty" ? [] : undefined,
-        }
-        yield* bus.publish(SessionEvent.RevertEvent.Staged, { sessionID: source.id, revert: marker })
-        const exported = yield* transfer.export({ sessionID: source.id })
-        const codec = Schema.fromJsonString(SessionTransfer.Data)
-        const decoded = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(exported))
-        expect(decoded.info.revert?.messageID).toBe(boundary.id)
-        expect(decoded.info.revert?.snapshot).toEqual(marker.snapshot)
-        expect(decoded.info.revert?.restoreFiles).toEqual(marker.restoreFiles)
-        expect(decoded.info.revert?.files).toBeUndefined()
-        expect(decoded.messages[1]).toMatchObject({
-          snapshot: { start: "before", end: "after", files: [secret] },
-          snapshotCoverage: { status: "covered" },
-          snapshotNotice: notice,
-        })
-        // Remove only this synthetic source so the real importer can retain the original message/marker IDs.
-        yield* session.remove(source.id)
-        const imported = yield* transfer.import({ data: decoded, location })
-        const roundtrip = yield* transfer.export({ sessionID: imported.id })
-        expect(roundtrip.messages).toEqual(decoded.messages)
-        expect(roundtrip.info.revert).toEqual(decoded.info.revert)
-        const sanitized = yield* transfer.export({ sessionID: imported.id, sanitize: true })
-        expect(Schema.encodeSync(codec)(sanitized)).not.toContain(secret)
-        expect(sanitized.messages[1]).toHaveProperty("snapshotCoverage.status", "uncovered")
-        expect(sanitized.info.revert?.messageID).toBe(boundary.id)
-        expect(sanitized.info.revert?.files).toBeUndefined()
-        if (scope === "paths") {
-          expect(sanitized.info.revert?.restoreFiles).toEqual(["[redacted:restore-file:0]"])
-          expect(sanitized.info.revert?.snapshot).toBeUndefined()
-        }
-        if (scope === "empty") expect(sanitized.info.revert?.restoreFiles).toEqual([])
-        if (scope === "unknown") expect(sanitized.info.revert?.restoreFiles).toBeUndefined()
-      }),
+    it.effect(
+      `roundtrips Snapshot JSON and ${scope} redo scope; sanitized export withholds operational authority`,
+      () =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const transfer = yield* SessionTransfer.Service
+          const bus = yield* Bus.Service
+          const { db } = yield* Database.Service
+          const source = yield* session.create({ location })
+          const boundary = yield* session.prompt({ sessionID: source.id, text: "Synthetic fixture", resume: false })
+          yield* SessionInbox.promote(db, bus, source.id, "steer")
+          const assistantMessageID = SessionMessage.ID.create()
+          const secret = RelativePath.make("private/secret-snapshot.ts")
+          const notice = {
+            scope: "synthetic-scope",
+            episode: "synthetic-episode",
+            ordinal: 1,
+            fingerprint: `files:files:${secret}`,
+            condition: `files (${secret})`,
+            notice: "first" as const,
+            text: `Snapshot capture failed — files (${secret}).`,
+            acknowledge: true,
+            resumed: true,
+          }
+          yield* bus.publish(SessionEvent.Step.Started, {
+            sessionID: source.id,
+            assistantMessageID,
+            started: 0,
+            agent: Agent.ID.make("build"),
+            model: Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.ID.make("provider") }),
+            snapshot: Snapshot.ID.make("before"),
+            snapshotNotice: notice,
+          })
+          yield* bus.publish(SessionEvent.Step.Ended, {
+            sessionID: source.id,
+            assistantMessageID,
+            finish: "stop",
+            snapshot: Snapshot.ID.make("after"),
+            files: [secret],
+            snapshotCoverage: { status: "covered" },
+            cost: Money.USD.zero,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          })
+          // Seed existing state to cover unknown scope as well as new exact selections, without attempting restore.
+          const marker = {
+            messageID: boundary.id,
+            snapshot: scope === "paths" ? Snapshot.ID.make("original") : undefined,
+            restoreFiles: scope === "paths" ? [secret] : scope === "empty" ? [] : undefined,
+          }
+          yield* bus.publish(SessionEvent.RevertEvent.Staged, { sessionID: source.id, revert: marker })
+          const exported = yield* transfer.export({ sessionID: source.id })
+          const codec = Schema.fromJsonString(SessionTransfer.Data)
+          const decoded = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(exported))
+          expect(decoded.info.revert?.messageID).toBe(boundary.id)
+          expect(decoded.info.revert?.snapshot).toEqual(marker.snapshot)
+          expect(decoded.info.revert?.restoreFiles).toEqual(marker.restoreFiles)
+          expect(decoded.info.revert?.files).toBeUndefined()
+          expect(decoded.messages[1]).toMatchObject({
+            snapshot: { start: "before", end: "after", files: [secret] },
+            snapshotCoverage: { status: "covered" },
+            snapshotNotice: notice,
+          })
+          // Remove only this synthetic source so the real importer can retain the original message/marker IDs.
+          yield* session.remove(source.id)
+          const imported = yield* transfer.import({ data: decoded, location })
+          const roundtrip = yield* transfer.export({ sessionID: imported.id })
+          expect(roundtrip.messages).toEqual(decoded.messages)
+          expect(roundtrip.info.revert).toEqual(decoded.info.revert)
+          const sanitized = yield* transfer.export({ sessionID: imported.id, sanitize: true })
+          expect(Schema.encodeSync(codec)(sanitized)).not.toContain(secret)
+          expect(sanitized.messages[1]).toHaveProperty("snapshotCoverage.status", "uncovered")
+          expect(sanitized.info.revert?.messageID).toBe(boundary.id)
+          expect(sanitized.info.revert?.files).toBeUndefined()
+          if (scope === "paths") {
+            expect(sanitized.info.revert?.restoreFiles).toEqual([RelativePath.make("[redacted:restore-file:0]")])
+            expect(sanitized.info.revert?.snapshot).toBeUndefined()
+          }
+          if (scope === "empty") expect(sanitized.info.revert?.restoreFiles).toEqual([])
+          if (scope === "unknown") expect(sanitized.info.revert?.restoreFiles).toBeUndefined()
+        }),
     )
 
   it.effect("rejects an existing session ID without changing its transcript", () =>

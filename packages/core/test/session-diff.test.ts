@@ -203,7 +203,9 @@ describe("Session.diff", () => {
               }),
             ),
           )
-          expect(yield* SessionDiff.turn(database.db, failing, { session, active: true }).pipe(Effect.flip)).toBe(failure)
+          expect(yield* SessionDiff.turn(database.db, failing, { session, active: true }).pipe(Effect.flip)).toBe(
+            failure,
+          )
           expect(calls).toEqual(["capture"])
         }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
       }),

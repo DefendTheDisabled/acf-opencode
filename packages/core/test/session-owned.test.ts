@@ -1033,7 +1033,9 @@ describe("Snapshot authority", () => {
           .run()
         const handle = fixture.sessions.forSession(sessionID)
         const before = yield* fixture.store.messages({ sessionID, order: "asc" })
-        expect(yield* handle.revert.stage({ messageID: target.prompt.id, files: false }).pipe(Effect.flip)).toMatchObject({
+        expect(
+          yield* handle.revert.stage({ messageID: target.prompt.id, files: false }).pipe(Effect.flip),
+        ).toMatchObject({
           _tag: "Snapshot.Error",
           refusal: { reason: "incomplete_coverage" },
         })

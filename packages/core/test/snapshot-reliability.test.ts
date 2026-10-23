@@ -230,12 +230,14 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
 })
 
 function captureError(error: Snapshot.Error, warning: unknown) {
+  const diagnostic =
+    typeof warning === "object" && warning !== null && "diagnostic" in warning ? warning.diagnostic : undefined
   expect(error).toBeInstanceOf(Snapshot.Error)
   expect(error.operation).toBe("capture")
   expect(Schema.is(CauseCode)(error.code)).toBe(true)
-  expect(warning).toMatchObject({ operation: "capture", causeCode: error.code, diagnostic: expect.any(String) })
-  const diagnostic =
-    typeof warning === "object" && warning !== null && "diagnostic" in warning ? warning.diagnostic : undefined
+  expect(warning).toHaveProperty("operation", "capture")
+  expect(warning).toHaveProperty("causeCode", error.code)
+  expect(typeof diagnostic).toBe("string")
   expect(String(diagnostic).length).toBeLessThanOrEqual(1024)
   return String(diagnostic)
 }
