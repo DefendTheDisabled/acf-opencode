@@ -23,6 +23,8 @@ interface SubagentEntry {
   status: string
   current: boolean
   prefix: string
+  /** Listed only to place the session on screen or a listed descendant in the tree; shown dimmed. */
+  context: boolean
 }
 
 export function SubagentsTab(props: { sessionID: string }) {
@@ -45,26 +47,30 @@ export function SubagentsTab(props: { sessionID: string }) {
     const current = session()
     if (!current) return []
 
-    const result = sessionFamily<SessionInfo>(data.session.list(), current.id).map(
-      ({ session, prefix }): SubagentEntry => {
-        const title = withTimestampedFallback(session)
-        const agentMatch = title.match(/@(\w+) subagent/)
-        return {
-          sessionID: session.id,
-          agent: session.agent
-            ? Locale.titlecase(session.agent)
-            : agentMatch
-              ? Locale.titlecase(agentMatch[1])
-              : "Subagent",
-          title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
-          status: data.session.status(session.id),
-          current: session.id === route.sessionID,
-          prefix,
-        }
-      },
-    )
+    // The filter is applied inside the tree so the session on screen and the ancestors of every listed row
+    // stay listed (dimmed when filtered out): a child view never shows a panel that omits itself.
+    const result = sessionFamily<SessionInfo>(data.session.list(), current.id, {
+      keep: (session) => (data.session.status(session.id) === "running") === filter.active,
+      pin: route.sessionID,
+    }).map(({ session, prefix, context }): SubagentEntry => {
+      const title = withTimestampedFallback(session)
+      const agentMatch = title.match(/@(\w+) subagent/)
+      return {
+        sessionID: session.id,
+        agent: session.agent
+          ? Locale.titlecase(session.agent)
+          : agentMatch
+            ? Locale.titlecase(agentMatch[1])
+            : "Subagent",
+        title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
+        status: data.session.status(session.id),
+        current: session.id === route.sessionID,
+        prefix,
+        context: context === true,
+      }
+    })
 
-    return result.filter((entry) => (filter.active ? entry.status === "running" : entry.status !== "running"))
+    return result
   })
 
   let selectedSessionID = ""
@@ -204,10 +210,7 @@ export function SubagentsTab(props: { sessionID: string }) {
   return (
     <Show when={composer.active("subagents")}>
       <scrollbox scrollbarOptions={{ visible: false }} maxHeight={5} ref={(r: ScrollBoxRenderable) => (scroll = r)}>
-        <Show
-          when={entries().length > 0}
-          fallback={<text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>}
-        >
+        <Show when={entries().length > 0}>
           <For each={entries()}>
             {(entry, index) => {
               const active = createMemo(() => index() === store.selected)
@@ -238,9 +241,11 @@ export function SubagentsTab(props: { sessionID: string }) {
                       fg={
                         active()
                           ? theme.text.action.primary.focused
-                          : entry.current
-                            ? theme.text.action.primary.selected
-                            : theme.text.action.primary.base
+                          : entry.context
+                            ? theme.text.muted
+                            : entry.current
+                              ? theme.text.action.primary.selected
+                              : theme.text.action.primary.base
                       }
                       attributes={active() ? TextAttributes.BOLD : undefined}
                       wrapMode="none"
@@ -258,6 +263,11 @@ export function SubagentsTab(props: { sessionID: string }) {
               )
             }}
           </For>
+        </Show>
+        {/* Context rows alone (the session on screen and its ancestors) are not matches: still say so, after the
+            rows, so a row's index stays its scroll position. */}
+        <Show when={entries().every((entry) => entry.context)}>
+          <text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>
         </Show>
       </scrollbox>
     </Show>

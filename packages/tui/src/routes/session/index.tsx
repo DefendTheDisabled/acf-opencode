@@ -89,7 +89,7 @@ import { deduplicateVisibleImages } from "../../prompt/attachment"
 import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
-import { closePickerOnPermission } from "./picker-close"
+import { closePickerOnForm, closePickerOnPermission } from "./picker-close"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
@@ -244,6 +244,11 @@ export function Session(props: {
     first: () => promptedPermissions()[0]?.id,
     open: () => composer.open,
     child: () => !!session()?.parentID,
+    close: () => setComposer("open", false),
+  })
+  closePickerOnForm({
+    first: () => forms()[0]?.id,
+    open: () => composer.open,
     close: () => setComposer("open", false),
   })
   const disabled = createMemo(() => promptedPermissions().length > 0 || forms().length > 0)
@@ -1366,7 +1371,13 @@ export function Session(props: {
           const sessionData = session()
           if (!sessionData) return
           const transcript = await client.api.session.export({ sessionID: sessionData.id })
-          const content = formatSessionTranscript(transcript.info, transcript.messages, true)
+          const content = formatSessionTranscript(
+            transcript.info,
+            transcript.messages,
+            true,
+            true,
+            configState.data.session.timestamps === "show",
+          )
           await clipboard.write(content)
           toast.show({ message: "Session transcript copied to clipboard!", variant: "success" })
         } catch {
@@ -1397,7 +1408,13 @@ export function Session(props: {
           })
           const content =
             options.format === "markdown"
-              ? formatSessionTranscript(transcript.info, transcript.messages, options.thinking, options.tools)
+              ? formatSessionTranscript(
+                  transcript.info,
+                  transcript.messages,
+                  options.thinking,
+                  options.tools,
+                  configState.data.session.timestamps === "show",
+                )
               : JSON.stringify(transcript, null, 2) + EOL
 
           if (options.action === "copy") {
@@ -2108,6 +2125,16 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
           <Show when={interrupted()}>
             <span style={{ fg: theme.text.muted }}> · interrupted</span>
           </Show>
+          {/* ACF CP-ocp-070 (UI-19): the wall clock of a finished answer; a retry footer has no completion yet. */}
+          <Show
+            when={
+              config.data.session.timestamps === "show" && ctx.terminal.width >= 60
+                ? props.message.time.completed
+                : undefined
+            }
+          >
+            {(completed) => <span style={{ fg: theme.text.muted }}> · {Locale.datetime(completed())}</span>}
+          </Show>
         </text>
       </box>
     </>
@@ -2404,6 +2431,7 @@ function ShellMessage(props: { message: Extract<SessionMessageInfo, { type: "she
 
 function UserMessage(props: { message: SessionMessageUser }) {
   const ctx = use()
+  const config = useConfig()
   const newDesigns = useNewDesigns()
   const data = useData()
   const local = useLocal()
@@ -2526,6 +2554,10 @@ function UserMessage(props: { message: SessionMessageUser }) {
                 }}
               </For>
             </box>
+          </Show>
+          {/* ACF CP-ocp-070 (UI-19): when it was sent; a queued or steering prompt is not sent yet. */}
+          <Show when={config.data.session.timestamps === "show" && !delivery()}>
+            <text fg={theme.text.muted}>{Locale.datetime(props.message.time.created)}</text>
           </Show>
         </box>
       </box>
@@ -3789,14 +3821,17 @@ function recordValue(value: unknown): Record<string, unknown> | undefined {
   return isRecord(value) ? value : undefined
 }
 
-function formatSessionTranscript(
+export function formatSessionTranscript(
   session: SessionInfo,
   messages: SessionMessageInfo[],
   thinking: boolean,
   tools = true,
+  timestamps = false,
 ) {
+  // ACF CP-ocp-070 (UI-19): with session.timestamps "show", each heading carries the wall clock.
+  const at = (time: number | undefined) => (timestamps && time ? ` · ${Locale.datetime(time)}` : "")
   const body = messages.flatMap((message) => {
-    if (message.type === "user") return [`## User\n\n${message.text}`]
+    if (message.type === "user") return [`## User${at(message.time.created)}\n\n${message.text}`]
     if (message.type === "shell")
       return [`## Shell\n\n\`\`\`\n$ ${message.command}\n${message.output?.output ?? ""}\n\`\`\``]
     if (message.type !== "assistant") return []
@@ -3816,7 +3851,7 @@ function formatSessionTranscript(
       return [`**Tool: ${item.name}**\n\n**Input:**\n\`\`\`json\n${input}\n\`\`\`\n\n${output}`]
     })
     if (content.length === 0) return []
-    return [`## Assistant\n\n${content.join("\n\n")}`]
+    return [`## Assistant${at(message.time.completed)}\n\n${content.join("\n\n")}`]
   })
   return `# ${withTimestampedFallback(session)}\n\n**Session ID:** ${session.id}\n**Created:** ${new Date(session.time.created).toLocaleString()}\n**Updated:** ${new Date(session.time.updated).toLocaleString()}\n\n---\n\n${body.join("\n\n---\n\n")}\n`
 }

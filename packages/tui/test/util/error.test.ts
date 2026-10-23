@@ -13,6 +13,17 @@ describe("util.error", () => {
     expect(errorMessage(err)).toBe("bad input")
   })
 
+  // ACF CP-ocp-070 (UI-13): the promise client rejects with the server's typed error bodies
+  // (client/src/promise/generated/types.ts ConflictError, SessionBusyError); their message is what is shown.
+  test("shows the message of typed conflict and busy errors", () => {
+    expect(errorMessage({ _tag: "ConflictError", message: "Session already has a staged revert" })).toBe(
+      "Session already has a staged revert",
+    )
+    expect(errorMessage({ _tag: "SessionBusyError", sessionID: "ses_1", message: "Session is busy" })).toBe(
+      "Session is busy",
+    )
+  })
+
   test("never returns bare {} for opaque object errors", () => {
     expect(errorFormat({})).not.toBe("{}")
     expect(errorFormat({})).toContain("no message")

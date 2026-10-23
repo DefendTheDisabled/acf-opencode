@@ -64,6 +64,7 @@ type RunProviderModel = {
   }
   limit?: {
     context: number
+    input?: number
   }
   status?: string
   variants?: Record<string, unknown>

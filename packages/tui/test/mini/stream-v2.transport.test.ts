@@ -14,6 +14,8 @@ import {
   type ToolContent,
 } from "@opencode/client/promise"
 import { createSessionTransport } from "../../src/mini/stream-v2.transport"
+import { runModelUsageLimit, runProviders } from "../../src/mini/catalog.shared"
+import { catalogModel, catalogProvider } from "./fixture/catalog"
 import { runPromptQueue } from "../../src/mini/runtime.queue"
 import { entryBody } from "../../src/mini/entry.body"
 import type { FooterView, StreamCommit } from "../../src/mini/types"
@@ -708,6 +710,61 @@ describe("V2 mini transport", () => {
       type: "stream.patch",
       patch: { usage: { tokens: 0, percent: undefined, cost: 0.1234 } },
     })
+    await transport.close()
+  })
+
+  // ACF CP-ocp-070 (CACHE-04): the whole chain the mini footer uses, from the model catalog through the
+  // footer catalog adapter to the transport, divides by the input limit (272K), not the window (400K).
+  test("the context percentage is a share of the catalog model's input limit", async () => {
+    const providers = runProviders(
+      [catalogProvider("test", "Test")],
+      [
+        {
+          ...catalogModel({ id: "model", providerID: "test" }),
+          limit: { context: 400_000, input: 272_000, output: 128_000 },
+        },
+      ],
+    )
+    const events = feed()
+    events.push(connected())
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events] }),
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+      contextLimit: (model) => runModelUsageLimit(providers, model),
+    })
+
+    events.push({
+      id: "evt_step_started",
+      created: 1,
+      type: "session.step.started",
+      durable: durable("ses_1", 1),
+      data: {
+        started: 1,
+        sessionID: "ses_1",
+        assistantMessageID: "msg_assistant",
+        agent: "build",
+        model: { providerID: "test", id: "model" },
+      },
+    })
+    events.push({
+      id: "evt_step_ended",
+      created: 2,
+      type: "session.step.ended",
+      durable: durable("ses_1", 2),
+      data: {
+        sessionID: "ses_1",
+        assistantMessageID: "msg_assistant",
+        finish: "stop",
+        cost: 0,
+        tokens: { input: 232_005, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
+    })
+
+    while (!ui.events.some((event) => event.type === "stream.patch" && event.patch.usage)) await Bun.sleep(0)
+    expect(ui.events).toContainEqual({ type: "stream.patch", patch: { usage: { tokens: 232_005, percent: 85 } } })
     await transport.close()
   })
 

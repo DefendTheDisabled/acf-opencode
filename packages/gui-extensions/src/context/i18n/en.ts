@@ -14,6 +14,7 @@ export default {
   "stats.provider": "Provider",
   "stats.model": "Model",
   "stats.limit": "Context Limit",
+  "stats.inputLimit": "Input Limit",
   "stats.totalTokens": "Total Tokens",
   "stats.usage": "Usage",
   "stats.inputTokens": "Input Tokens",

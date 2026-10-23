@@ -6,6 +6,7 @@ import type {
   OpenCodeClient,
   ProviderListOutput,
 } from "@opencode/client/promise"
+import { usageLimit } from "../util/session"
 import type { RunAgent, RunCommand, RunProvider, RunReference } from "./types"
 
 type CurrentAgent = AgentListOutput["data"][number]
@@ -65,7 +66,7 @@ export function runProviders(providers: CurrentProvider[], models: CurrentModel[
     provider.models[model.id] = {
       name: model.name,
       cost: cost === undefined ? undefined : { input: cost },
-      limit: { context: model.limit.context },
+      limit: { context: model.limit.context, input: model.limit.input },
       status: model.status,
       variants: Object.fromEntries((model.variants ?? []).map((variant) => [variant.id, {}])),
     }
@@ -73,6 +74,11 @@ export function runProviders(providers: CurrentProvider[], models: CurrentModel[
   }
 
   return [...grouped.values()]
+}
+
+/** ACF CP-ocp-070 (CACHE-04): the footer gauge's denominator for a catalog model, as the full TUI's. */
+export function runModelUsageLimit(providers: readonly RunProvider[], model: { providerID: string; modelID: string }) {
+  return usageLimit(providers.find((provider) => provider.id === model.providerID)?.models[model.modelID]?.limit)
 }
 
 export async function loadRunAgents(sdk: OpenCodeClient, ref: LocationRef, signal?: AbortSignal): Promise<RunAgent[]> {
