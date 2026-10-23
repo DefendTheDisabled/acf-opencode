@@ -27,7 +27,9 @@ const decodeLocation = Schema.decodeUnknownSync(Schema.fromJsonString(Location.R
  * range through the turn containing a later user message. Compares the range's
  * first recorded start snapshot with its last recorded end snapshot; only a step
  * still running in the active Session compares against the working copy. Like VCS
- * diffs, an omitted `context` yields full-file patches.
+ * diffs, an omitted `context` yields full-file patches. This is a net range
+ * comparison, not attribution to individual steps inside an uncovered interval;
+ * it grants no undo authority.
  *
  * A Session without any idle marker predates them, so its prompts span until the
  * next user message instead.
@@ -90,8 +92,6 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
       start: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshot.start')`,
       end: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshot.end')`,
       completed: sql<number | null>`json_extract(${SessionMessageTable.data}, '$.time.completed')`,
-      coverage: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshotCoverage.status')`,
-      files: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.snapshot.files')`,
     })
     .from(SessionMessageTable)
     .where(
@@ -109,15 +109,7 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
   const final = steps[steps.length - 1]
   if (!first || !final) return []
   const running = input.active && final.completed === null
-  if (
-    steps.some(
-      (step) =>
-        !step.start ||
-        (running && step === final
-          ? step.coverage === "uncovered" || step.coverage === "unavailable"
-          : step.coverage !== "covered" || !step.end || step.files === null || step.completed === null),
-    )
-  )
+  if (!first.start || (!running && !final.end))
     return yield* new Snapshot.Error({
       operation: "diff",
       message: "Incomplete Snapshot coverage",

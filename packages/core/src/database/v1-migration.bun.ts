@@ -427,26 +427,6 @@ export function transformSession(input: TransformInput): TransformResult {
         owned.flatMap((part) => (part.type === "patch" ? [part.hash] : []))[0]
       const end = owned.flatMap((part) => (part.type === "step-finish" && part.snapshot ? [part.snapshot] : [])).at(-1)
       const snapshotFiles = Array.from(new Set(owned.flatMap((part) => (part.type === "patch" ? part.files : []))))
-      // Inspect EVERY step before aggregating. Even a complete-looking old interval remains unstamped (DD-2).
-      const steps = owned.filter((part) => part.type === "step-start" || part.type === "step-finish")
-      let open = false
-      let complete = steps.length > 0
-      for (const part of steps) {
-        if (part.type === "step-start") {
-          if (open || !part.snapshot) complete = false
-          open = true
-          continue
-        }
-        if (!open || !part.snapshot) complete = false
-        open = false
-      }
-      const barrier =
-        !complete ||
-        open ||
-        assistant.time.completed === undefined ||
-        assistant.snapshotCoverage?.status === "pending" ||
-        assistant.snapshotCoverage?.status === "uncovered" ||
-        (assistant.error?.name === "SnapshotAuthorityError" && assistant.error.data.barrier)
       const finish = normalizeFinish(assistant.finish)
       return [
         row(item.row, {
@@ -459,8 +439,7 @@ export function transformSession(input: TransformInput): TransformResult {
             variant: assistant.variant ?? "default",
           },
           content,
-          ...(barrier ? { snapshotCoverage: { status: "uncovered" } } : {}),
-          // Keep old pending/failure/recovery evidence without claiming that imported history is certified.
+          // DD-2 keeps every imported interval unstamped; old failure/recovery evidence remains diagnostic.
           ...(assistant.snapshotCoverage ? { metadata: { snapshotLegacy: assistant.snapshotCoverage } } : {}),
           ...(start || end || snapshotFiles.length
             ? {

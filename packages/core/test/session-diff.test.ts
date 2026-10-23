@@ -82,7 +82,11 @@ describe("Session.diff", () => {
             yield* SessionInbox.promote(database.db, bus, created.id, "steer")
             return admitted.id
           })
-          const step = Effect.fn(function* (edit: () => Promise<unknown>, end: "recorded" | "unrecorded" | "running") {
+          const step = Effect.fn(function* (
+            edit: () => Promise<unknown>,
+            end: "recorded" | "unrecorded" | "running",
+            options: { readonly stamped?: boolean; readonly start?: boolean } = {},
+          ) {
             const before = yield* snapshot.capture()
             if (!before) throw new Error("Start snapshot missing")
             const assistantMessageID = SessionMessage.ID.create()
@@ -91,7 +95,7 @@ describe("Session.diff", () => {
               assistantMessageID,
               agent: Agent.defaultID,
               model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test-provider") },
-              snapshot: before,
+              snapshot: options.start === false ? undefined : before,
               started: 0,
             })
             yield* Effect.promise(edit)
@@ -104,7 +108,7 @@ describe("Session.diff", () => {
               ...usage,
               snapshot: after,
               files: after && before ? yield* snapshot.files({ from: before, to: after }) : undefined,
-              snapshotCoverage: { status: after ? "covered" : "uncovered" },
+              snapshotCoverage: options.stamped === false ? undefined : { status: after ? "covered" : "uncovered" },
             })
             return assistantMessageID
           })
@@ -175,6 +179,32 @@ describe("Session.diff", () => {
           expect((yield* sessions.diff({ sessionID: forked.id, context: 0 })).map(summarize)).toEqual([
             ["third.txt", "added", 1, 0],
           ])
+          // Committed deletion removed the old idle marker; close that busy period before the new range.
+          yield* idle("succeeded")
+
+          // A read-only range compares real endpoints, not changes attributed to its individual steps.
+          const net = yield* prompt("Show net change across unknown and uncovered steps")
+          yield* step(write("net.txt", "first\n"), "recorded", { stamped: false })
+          yield* step(write("net.txt", "middle\n"), "unrecorded")
+          yield* step(write("net.txt", "final\n"), "recorded", { stamped: false })
+          yield* idle("succeeded")
+          const preview = yield* sessions.diff({ sessionID: created.id, from: net, context: 0 })
+          expect(preview.map(summarize)).toEqual([["net.txt", "added", 1, 0]])
+          expect(preview[0]?.patch).toContain("+final\n")
+          expect(preview[0]?.patch).not.toContain("+first\n")
+          expect(preview[0]?.patch).not.toContain("+middle\n")
+          expect(
+            yield* sessions.revert.stage({ sessionID: created.id, messageID: net, files: false }).pipe(Effect.flip),
+          ).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
+          expect((yield* sessions.get(created.id)).revert).toBeUndefined()
+          expect(yield* Effect.promise(() => Bun.file(path.join(directory, "net.txt")).text())).toBe("final\n")
+
+          // A later valid start must not substitute for the range's missing first start.
+          yield* prompt("Missing first endpoint")
+          yield* step(write("missing-first.txt", "first\n"), "recorded", { start: false })
+          yield* step(write("missing-first.txt", "last\n"), "recorded")
+          yield* idle("succeeded")
+          expect(yield* diff().pipe(Effect.flip)).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
 
           // A missing completed end is not a partial successful preview of an earlier recorded end.
           yield* prompt("Edit both files again")

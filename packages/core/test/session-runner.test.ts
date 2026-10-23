@@ -5467,8 +5467,11 @@ describe("SessionRunnerLLM", () => {
                 .filter((part) => part.type === "text")
                 .map((part) => ({ role: message.role, text: part.text, cached: part.cache_control !== undefined })),
             )
-            const warning = blocks.filter((block) => block.text?.startsWith("[Snapshot]"))
+            const warning = blocks.filter((block) => block.text?.startsWith("[Snapshot] Capture is failing"))
             expect(warning).toHaveLength(index === 2 ? 1 : 0)
+            expect(blocks.filter((block) => block.text === "[Snapshot] Capture is working again.")).toHaveLength(
+              index === 3 ? 1 : 0,
+            )
             const question = ["Healthy request", "First affected request", "Current affected request", "Later request"][
               index
             ]
@@ -5478,7 +5481,7 @@ describe("SessionRunnerLLM", () => {
                 .filter(
                   (block) =>
                     block.text?.includes("MAXIMUM STEPS REACHED") ||
-                    block.text?.startsWith("[Snapshot]") ||
+                    block.text?.startsWith("[Snapshot] Capture is failing") ||
                     block.text === "Plugin request-only tail",
                 )
                 .every((block) => !block.cached),

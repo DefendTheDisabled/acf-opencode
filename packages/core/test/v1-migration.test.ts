@@ -128,7 +128,7 @@ const transform = (messages: V1Migration.SourceMessage[], parts: V1Migration.Sou
 }
 
 describe("V1Migration.transformSession", () => {
-  test("checks every legacy step, keeps strict unknown triples and retains failure/recovery evidence", () => {
+  test("keeps all legacy authority unknown and retains failure/recovery evidence without per-step inference", () => {
     const parent = user("msg_legacy_parent")
     const finish = (id: string, owner: string, snapshot?: string) =>
       part(id, owner, {
@@ -164,13 +164,13 @@ describe("V1Migration.transformSession", () => {
       ],
     )
     const data = (id: string) => result.messages.find((message) => message.id === id)?.data
-    expect(data(complete.id)).not.toHaveProperty("snapshotCoverage")
-    expect(data(hole.id)).toHaveProperty("snapshotCoverage.status", "uncovered")
+    for (const message of [complete, hole, pending, restored, failed])
+      expect(data(message.id)).not.toHaveProperty("snapshotCoverage")
+    expect(data(hole.id)).toHaveProperty("snapshot", { start: "first", end: "last" })
     expect(data(pending.id)).toHaveProperty("metadata.snapshotLegacy.status", "pending")
     expect(data(restored.id)).toHaveProperty("metadata.snapshotLegacy.status", "restored")
     expect(data(restored.id)).not.toHaveProperty("snapshotNotice.resumed")
     expect(data(failed.id)).toHaveProperty("error.barrier", true)
-    expect(data(failed.id)).toHaveProperty("snapshotCoverage.status", "uncovered")
     for (const restoreFiles of [undefined, [], ["a.ts"]]) {
       // The migration reads JSON column values: omitted is unknown, never an explicit undefined wire value.
       const marker = {

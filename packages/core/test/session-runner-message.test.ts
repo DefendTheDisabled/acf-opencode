@@ -40,7 +40,7 @@ describe("toLLMMessages", () => {
     })
     const later = SessionMessage.User.make({ id: id("later"), type: "user", text: "Continue", time: { created } })
     const first = toLLMMessages([recovered], model)
-    expect(first).toEqual([Message.make({ role: "user", content: "Snapshot capture is working again." })])
+    expect(first).toEqual([Message.make({ role: "user", content: "[Snapshot] Capture is working again." })])
     expect(first[0].requestOnly).not.toBe(true)
     expect(toLLMMessages([recovered, later], model).slice(0, 1)).toEqual(first)
   })

@@ -20,7 +20,8 @@ export interface Capture {
 }
 const failing = new Map<string, Failure>()
 const locks = KeyedMutex.makeUnsafe<string>()
-export const RECOVERED = "Snapshot capture is working again."
+/** Model-only chronological correction; transcript wording is owned by the native clients. */
+export const RECOVERED = "[Snapshot] Capture is working again."
 
 /** Normalize once BEFORE forking: typed capture failures never become provider failures. */
 export const capture = (snapshots: Snapshot.Interface): Effect.Effect<Capture> =>
