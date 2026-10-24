@@ -113,9 +113,17 @@ export function createSessionSteps(input: {
 
   // What a run must wait for before it knows every step: the startup plugins, or the replacement of
   // a plugin whose step is gone.
+  // Once a startup wait has run out, later runs do not wait for startup again (every new session would
+  // otherwise pay the full wait while it lasts); they go on at once and still say plugins are starting.
+  let gaveUp = false
   const waiting = () => {
     const startup = input.loading()
-    if (startup) return { promise: startup, plugin: "plugin startup", plugins: [] as string[] }
+    if (startup)
+      return {
+        promise: gaveUp ? Promise.reject(new Error("still starting")) : startup,
+        plugin: "plugin startup",
+        plugins: [] as string[],
+      }
     if (departed.size === 0 || !input.settling) return undefined
     return { promise: input.settling(), plugin: "plugin reload", plugins: [...departed] }
   }
@@ -143,8 +151,10 @@ export function createSessionSteps(input: {
     // Steps registered while waiting run once it is over. A wait that fails or runs out goes on
     // without the steps it waited for; the warning says so.
     const later = bounded(wait.promise, waitLimit).then((message): Promise<Outcome> | Outcome => {
-      if (message !== undefined)
+      if (message !== undefined) {
+        if (wait.plugin === "plugin startup") gaveUp = true
         return { failures: [], expired: { plugin: wait.plugin, plugins: wait.plugins, message }, lost: lost(kind) }
+      }
       // The lifecycle has settled: a plugin still without a step was turned off or failed, not
       // replaced; a failed one is reported (`lost`).
       for (const plugin of departed) if (!registered(plugin)) departed.delete(plugin)

@@ -122,8 +122,34 @@ describe("createSessionSteps", () => {
       const fork = await steps.afterFork("ses_b", "ses_a")
       expect(fork).toHaveLength(1)
       expect(fork?.[0]?.plugin).toBe("plugin startup")
-      expect(fork?.[0]?.message).toMatch(/did not finish within 0\.02 s|inventory failed/)
+      // The creation's wait ran out first, so the fork does not wait again (gave up on startup).
+      expect(fork?.[0]?.message).toBe("still starting")
     }
+  })
+
+  test("after a startup wait runs out once, later creations do not wait again but still warn until startup ends", async () => {
+    const startup = Promise.withResolvers<void>()
+    let loading: Promise<void> | undefined = startup.promise
+    const warned: string[] = []
+    const steps = createSessionSteps({
+      loading: () => loading,
+      failed: none,
+      waitMs: 300,
+      warn: (message) => warned.push(message),
+    })
+    steps.register("beforeCreate", "present", () => {})
+    const first = Date.now()
+    await steps.beforeCreate("ses_a")
+    expect(Date.now() - first).toBeGreaterThanOrEqual(250)
+    const second = Date.now()
+    await steps.beforeCreate("ses_b")
+    expect(Date.now() - second).toBeLessThan(150)
+    expect(warned).toEqual([STARTUP_WARNING, STARTUP_WARNING])
+    // Startup over: nothing waits or warns.
+    loading = undefined
+    startup.resolve()
+    await steps.beforeCreate("ses_c")
+    expect(warned).toHaveLength(2)
   })
 
   test("a present step that refuses while startup runs out still abandons the creation", async () => {
