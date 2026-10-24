@@ -257,9 +257,8 @@ describe("refused content is never serialized again (R-14)", () => {
   })
 
   test("every other assistant is serialized as before, an errored one included", () => {
-    expect(SessionRecentText.messageToText(assistant("error", "kept"))).toBe(
-      "[Assistant]: kept\n[Assistant reasoning]: kept reasoning",
-    )
+    // Upstream v2.1.4 (#58015) leaves reasoning out of the recent text for every assistant.
+    expect(SessionRecentText.messageToText(assistant("error", "kept"))).toBe("[Assistant]: kept")
     expect(SessionRecentText.messageToText(assistant(undefined, "open"))).toContain("[Assistant]: open")
   })
 })
