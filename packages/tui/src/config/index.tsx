@@ -178,6 +178,10 @@ export const Info = Schema.Struct({
         description:
           "Show the date and time under each user message, at the end of each finished answer and in copied or exported transcripts (default hide)",
       }),
+      subagents: Schema.optional(Schema.Literals(["panel", "tree"])).annotate({
+        description:
+          "How subagents are shown: 'panel' lists them in the bottom panel, which stays open inside a subagent; 'tree' uses a session tree dialog, a two-line header inside a subagent and the bottom panel for shells and terminals only (default panel)",
+      }),
       markdown: Schema.optional(Schema.Literals(["source", "rendered"])).annotate({
         description: "Show Markdown syntax markers or conceal them in rendered transcript content",
       }),

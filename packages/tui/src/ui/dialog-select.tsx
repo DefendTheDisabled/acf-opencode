@@ -102,6 +102,12 @@ export interface DialogSelectOption<T = any> {
   searchFooter?: JSX.Element | string
   details?: string[]
   footer?: JSX.Element | string
+  /**
+   * ACF CP-ocp-070: a footer drawn as given rather than inside a text node, so it can hold its own click targets
+   * (which stop propagation to keep the row's click from also selecting). Called once with an accessor for the row's
+   * secondary colour, so selecting the row (which changes the colour) does not rebuild it mid-click.
+   */
+  footerView?: (color: () => RGBA) => JSX.Element
   footerColor?: RGBA
   /** Cells the footer extends into the row's right padding, e.g. 2 for a `DialogSelectChoice` so its value lines up with plain footers. */
   footerOverhang?: number
@@ -806,6 +812,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
                             footer={
                               flatten() ? (option.searchFooter ?? option.category ?? option.footer) : option.footer
                             }
+                            footerView={flatten() ? undefined : option.footerView}
                             footerColor={option.footerColor}
                             footerOverhang={option.footerOverhang}
                             titleWidth={option.titleWidth}
@@ -887,6 +894,7 @@ function DialogSelectRow(props: {
   active: boolean
   current: boolean
   footer?: JSX.Element | string
+  footerView?: (color: () => RGBA) => JSX.Element
   footerColor?: RGBA
   footerOverhang?: number
   titleWidth?: number
@@ -953,10 +961,13 @@ function DialogSelectRow(props: {
           <span style={{ fg: secondary() }}>{" " + props.description}</span>
         </Show>
       </text>
-      <Show when={props.footer}>
+      <Show when={props.footer && !props.footerView}>
         <box flexShrink={0} marginRight={props.footerOverhang ? -props.footerOverhang : undefined}>
           <text fg={props.active || !props.footerColor ? secondary() : props.footerColor}>{props.footer}</text>
         </box>
+      </Show>
+      <Show when={props.footerView}>
+        <box flexShrink={0}>{props.footerView?.(secondary)}</box>
       </Show>
     </box>
   )
