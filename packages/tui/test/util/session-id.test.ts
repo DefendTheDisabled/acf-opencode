@@ -49,8 +49,20 @@ describe("fitBreadcrumb", () => {
     expect(width(fit)).toBeLessThanOrEqual(60)
     expect(fit.labels[1]).toBe(long[2])
     expect(fit.labels[0]!.length).toBeLessThan(long[0]!.length)
-    const narrow = fitBreadcrumb(long, 20)
+    const narrow = fitBreadcrumb(long, 21)
+    expect(narrow.keep).toEqual([0, 2])
     expect(stringWidth(narrow.labels[1]!)).toBeGreaterThanOrEqual(12)
+    expect(width(narrow)).toBeLessThanOrEqual(21)
+  })
+
+  test("never exceeds the width, down to one column: the current title alone when nothing else fits", () => {
+    const long = ["A very long root conversation title indeed", "x", "An equally long current subagent title here"]
+    for (const labels of [long, path, ["Root", "Current subagent"], ["Only the current one"]])
+      for (let columns = 1; columns <= 60; columns++)
+        expect(width(fitBreadcrumb(labels, columns))).toBeLessThanOrEqual(columns)
+    const tiny = fitBreadcrumb(long, 17)
+    expect(tiny.keep).toEqual([2])
+    expect(tiny.elided).toBe(false)
   })
 
   test("measures wide characters by display width", () => {

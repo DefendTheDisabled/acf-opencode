@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
+import { MouseButton } from "@opentui/core"
 import type { Config } from "../../../src/config"
 import { createAppFixture } from "../../fixture/app"
 import { json } from "../../fixture/tui-client"
@@ -12,6 +13,7 @@ const ids = {
   review: "ses_review00BBBBBBBB",
   draft: "ses_draft000CCCCCCCC",
   find: "ses_find0000DDDDDDDD",
+  plan: "ses_plan0000EEEEEEEE",
 }
 
 function info(id: string, title: string, created: number, parentID?: string) {
@@ -31,11 +33,18 @@ function info(id: string, title: string, created: number, parentID?: string) {
 const family = [
   info(ids.root, "Root work", 1),
   info(ids.review, "Review caching plan", 10, ids.root),
+  info(ids.plan, "Plan rollout", 15, ids.root),
   info(ids.draft, "Draft test plan", 20, ids.root),
   info(ids.find, "Find call sites", 30, ids.review),
 ]
 
-async function open(sessionID: string, config: Config.Info) {
+async function open(
+  sessionID: string,
+  config: Config.Info,
+  active: Record<string, { type: "running" }> = { [ids.draft]: { type: "running" } },
+  // Child lists held back until the promise settles, by parent ID.
+  delays: Record<string, Promise<void>> = {},
+) {
   const interrupted: string[] = []
   const state = await tmpdir()
   const app = await createAppFixture({
@@ -47,16 +56,19 @@ async function open(sessionID: string, config: Config.Info) {
     fetch: (url, request) => {
       if (url.pathname === "/api/session") {
         const parent = url.searchParams.get("parentID")
-        return json({
-          data: family.filter((item) => (item.parentID ?? null) === (parent === "null" ? null : parent)),
-          cursor: {},
-        })
+        const respond = () =>
+          json({
+            data: family.filter((item) => (item.parentID ?? null) === (parent === "null" ? null : parent)),
+            cursor: {},
+          })
+        const delay = parent ? delays[parent] : undefined
+        return delay ? delay.then(respond) : respond()
       }
-      if (url.pathname === "/api/session/active") return json({ data: { [ids.draft]: { type: "running" } } })
+      if (url.pathname === "/api/session/active") return json({ data: active })
       const interrupt = url.pathname.match(/^\/api\/session\/([^/]+)\/interrupt$/)?.[1]
       if (interrupt && request.method === "POST") {
         interrupted.push(interrupt)
-        return new Response(null, { status: 204 })
+        return json({ interrupted: true })
       }
       const id = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
       const found = family.find((item) => item.id === id)
@@ -98,6 +110,8 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   expect(header(first)).toContain("ses_…DDDDDDDD")
   expect(first).toContain("General  (1 of 1)")
   expect(first).not.toContain("Subagents")
+  // No typing box: the bottom of a subagent stays free (the root shows its prompt and "ctrl+p commands" there).
+  expect(first).not.toContain("ctrl+p commands")
 
   // The copy key copies the session on screen.
   app.mockInput.pressKey("y", { ctrl: true })
@@ -116,10 +130,15 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => !frame.includes("Session Tree"))
 
-  // Esc goes to the parent; → to its next sibling by creation time.
+  // Esc goes to the parent; → and ← move among its siblings by creation time (Review, Plan, Draft), wrapping.
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"))
   app.mockInput.pressArrow("right")
+  await app.waitForFrame((frame) => header(frame).includes("Plan rollout"))
+  expect(app.captureCharFrame()).toContain("(2 of 3)")
+  app.mockInput.pressArrow("left")
+  await app.waitForFrame((frame) => header(frame).includes("Review caching plan"))
+  app.mockInput.pressArrow("left")
   await app.waitForFrame((frame) => header(frame).includes("Draft test plan"))
 
   // Ctrl+P works inside a subagent.
@@ -165,13 +184,21 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
 
 test("tree mode: the root keeps its prompt; Down opens the tree only from an empty prompt, on the newest subagent", async () => {
   const { app } = await open(ids.root, tree)
-  await app.waitForFrame((frame) => frame.includes("1 subagent"))
-  expect(header(app.captureCharFrame())).toBe("")
+  const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  expect(header(start)).toBe("")
+  // The running-subagent count opens the tree when clicked.
+  const lines = start.split("\n")
+  const footer = lines.findIndex((line) => line.includes("1 subagent"))
+  await app.mockMouse.click(lines[footer]!.indexOf("1 subagent") + 1, footer)
+  await app.waitForFrame((frame) => frame.includes("Session Tree"))
+  app.mockInput.pressEscape()
+  await app.waitForFrame((frame) => !frame.includes("Session Tree"))
   app.mockInput.pressArrow("down")
   await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("General: Find call sites"))
   app.mockInput.pressEnter()
   await app.waitForFrame((frame) => header(frame).includes("Root work › Draft test plan"))
-  app.mockInput.pressEscape()
+  // Up goes to the parent.
+  app.mockInput.pressArrow("up")
   await app.waitForFrame((frame) => header(frame) === "" && frame.includes("1 subagent"))
   await app.mockInput.typeText("draft")
   app.mockInput.pressArrow("down")
@@ -180,6 +207,103 @@ test("tree mode: the root keeps its prompt; Down opens the tree only from an emp
   await app.renderOnce()
   expect(app.captureCharFrame()).not.toContain("Session Tree")
 })
+test("tree mode: the header's ID, keys and path are click targets; the tree never stops the root", async () => {
+  const { app, copy, interrupted } = await open(ids.find, tree, {
+    [ids.root]: { type: "running" },
+    [ids.draft]: { type: "running" },
+  })
+  const first = await app.waitForFrame((frame) => header(frame).includes("Find call sites") && frame.includes("Parent"))
+  const lines = first.split("\n")
+  const keys = lines.findIndex((line) => line.includes("Parent"))
+
+  // Tree opens the session tree. On the root row Ctrl+D does nothing; on a running subagent it stops it.
+  await app.mockMouse.click(lines[keys]!.indexOf("Tree") + 1, keys)
+  await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("General: Plan rollout"))
+  // Rows: Root work, Draft, Plan, Review, Find (on screen). Ctrl+D on the running root, then on idle Plan, stops
+  // nothing; on running Draft it stops Draft.
+  for (const _ of [1, 2, 3, 4]) app.mockInput.pressArrow("up")
+  app.mockInput.pressKey("d", { ctrl: true })
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressKey("d", { ctrl: true })
+  app.mockInput.pressArrow("up")
+  app.mockInput.pressKey("d", { ctrl: true })
+  await app.waitFor(() => interrupted.length >= 1)
+  await Bun.sleep(100)
+  expect(interrupted).toEqual([ids.draft])
+  app.mockInput.pressEscape()
+  await app.waitForFrame((frame) => !frame.includes("Session Tree"))
+
+  // Parent goes up one level.
+  await app.mockMouse.click(lines[keys]!.indexOf("Parent") + 1, keys)
+  const parent = await app.waitForFrame(
+    (frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"),
+  )
+  const crumbs = parent.split("\n")
+  const row = crumbs.findIndex((line) => line.includes(" › "))
+
+  // The short ID copies the full ID of the session on screen. (Its toast then covers the right of the header for a
+  // few seconds; the root's segment, at the left, is clicked next.)
+  await app.mockMouse.click(crumbs[row]!.indexOf("ses_…BBBBBBBB") + 4, row)
+  await app.waitFor(() => copy.mock.calls.length === 1)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.review)
+
+  // A path segment goes to that session.
+  await app.mockMouse.click(crumbs[row]!.indexOf("Root work") + 1, row)
+  await app.waitForFrame((frame) => header(frame) === "" && frame.includes("ctrl+p commands"))
+})
+
+test("tree mode: ● marks the session on screen even while it runs; a moved selection survives the family loading", async () => {
+  const release = Promise.withResolvers<void>()
+  const { app, copy } = await open(
+    ids.root,
+    tree,
+    { [ids.root]: { type: "running" }, [ids.draft]: { type: "running" } },
+    { [ids.review]: release.promise },
+  )
+  // Opened from the indicator: the root prompt may hold a draft another test typed, and Down keeps it.
+  const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
+  await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
+  const opened = await app.waitForFrame(
+    (frame) => frame.includes("Session Tree") && frame.includes("General: Plan rollout"),
+  )
+  expect(opened).not.toContain("Find call sites")
+  const row = (frame: string, title: string) =>
+    frame.split("\n").find((line, index) => index > 0 && line.includes(title)) ?? ""
+  // The running root is the session on screen: ●, not the running marker (⋯ with animations off); Draft runs.
+  expect(row(opened, "Root work")).toContain("●")
+  expect(row(opened, "Root work")).not.toContain("⋯")
+  expect(row(opened, "General: Draft test plan")).toContain("⋯")
+  expect(row(opened, "General: Draft test plan")).not.toContain("●")
+
+  // The tree opened on the newest subagent, Draft; move to Plan, then let Review's children arrive.
+  app.mockInput.pressArrow("down")
+  await app.renderOnce()
+  release.resolve()
+  await app.waitForFrame((frame) => frame.includes("General: Find call sites"))
+  await Bun.sleep(100)
+  app.mockInput.pressKey("y", { ctrl: true })
+  await app.waitFor(() => copy.mock.calls.length === 1)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.plan)
+})
+
+test("tree mode: inside a subagent, the tab menu copies that subagent and offers the root", async () => {
+  const { app, copy } = await open(ids.find, tree)
+  // Once the family has loaded, the tab carries the root' title.
+  const first = await app.waitForFrame(
+    (frame) => header(frame).includes("Root work") && frame.split("\n")[0]!.includes("Root work"),
+  )
+  const tab = first.split("\n")[0]!
+  await app.mockMouse.click(tab.indexOf("Root work") + 1, 0, MouseButton.RIGHT)
+  const menu = await app.waitForFrame((frame) => frame.includes("Copy root session ID"))
+  const lines = menu.split("\n")
+  const item = lines.findIndex((line) => line.includes("Copy session ID"))
+  await app.mockMouse.click(lines[item]!.indexOf("Copy session ID") + 1, item)
+  await app.waitFor(() => copy.mock.calls.length === 1)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.find)
+})
+
 test("panel mode (default): a subagent keeps upstream's forced panel and no header; Ctrl+P and the copy key work", async () => {
   const { app, copy } = await open(ids.find, {
     animations: false,

@@ -29,7 +29,7 @@ export type BreadcrumbFit = {
 /**
  * Fit a root-to-current path into `width` columns. Keeps the root and the current (last) segment, drops middle
  * segments from the root side first, and only then truncates the root title and finally the current title (never
- * below `min` columns for the current one).
+ * below `min` columns for the current one). Where even that does not fit, the current title alone, cut to `width`.
  */
 export function fitBreadcrumb(labels: string[], width: number, min = 12): BreadcrumbFit {
   const count = labels.length
@@ -48,7 +48,7 @@ export function fitBreadcrumb(labels: string[], width: number, min = 12): Breadc
     return {
       keep: all,
       elided: false,
-      labels: labels.map((label) => Locale.truncateWidth(label, Math.max(min, width))),
+      labels: labels.map((label) => Locale.truncateWidth(label, Math.max(1, width))),
     }
   }
   if (size(all, false) <= width) return result(all, false)
@@ -62,9 +62,18 @@ export function fitBreadcrumb(labels: string[], width: number, min = 12): Breadc
   const fixed = elided ? stringWidth(BREADCRUMB_ELISION) : stringWidth(BREADCRUMB_SEPARATOR)
   const current = stringWidth(labels[count - 1] ?? "")
   const space = Math.max(0, width - fixed)
-  // Truncate the root first, down to one column plus the ellipsis, then the current title, never below `min`.
-  const rootWidth = Math.max(2, space - current)
-  const root = Locale.truncateWidth(labels[0] ?? "", rootWidth)
-  const last = Locale.truncateWidth(labels[count - 1] ?? "", Math.max(min, space - stringWidth(root)))
-  return { keep, elided, labels: [root, last] }
+  // Truncate the root first, down to one column plus the ellipsis, then the current title, never below `min` — when
+  // root and current still fit together that way.
+  if (space - 2 >= Math.min(current, min)) {
+    const rootWidth = Math.max(2, space - current)
+    const root = Locale.truncateWidth(labels[0] ?? "", rootWidth)
+    const last = Locale.truncateWidth(labels[count - 1] ?? "", Math.max(min, space - stringWidth(root)))
+    return { keep, elided, labels: [root, last] }
+  }
+  // Narrower still: the current title alone, cut to the width.
+  return {
+    keep: [count - 1],
+    elided: false,
+    labels: [Locale.truncateWidth(labels[count - 1] ?? "", Math.max(1, width))],
+  }
 }

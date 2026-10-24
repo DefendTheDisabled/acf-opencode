@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, Index, Show, type JSX } from "solid-js"
 import { TextAttributes } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import type { SessionInfo } from "@opencode/client"
@@ -47,6 +47,23 @@ export function siblingPosition(sessions: readonly SessionInfo[], session: Sessi
     .filter((item) => item.parentID === session.parentID)
     .toSorted((a, b) => a.time.created - b.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   return { index: siblings.findIndex((item) => item.id === session.id) + 1, total: siblings.length }
+}
+
+/** Line 2's left part in `width` columns: drop the position, then shorten the agent; the usage stays longest. */
+export function fitHeaderLeft(input: { agent: string; position?: string; usage?: string }, width: number) {
+  const rest = (position: boolean) =>
+    [position ? input.position : undefined, input.usage]
+      .filter(Boolean)
+      .map((part) => `  ${part}`)
+      .join("")
+  const full = [true, false]
+    .map((position) => rest(position))
+    .find((tail) => stringWidth(input.agent) + stringWidth(tail) <= width)
+  if (full !== undefined) return { agent: input.agent, rest: full }
+  const tail = rest(false)
+  const room = width - stringWidth(tail)
+  if (room >= 4) return { agent: Locale.truncateWidth(input.agent, room), rest: tail }
+  return { agent: "", rest: Locale.truncateWidth(input.usage ?? input.agent, Math.max(1, width)) }
 }
 
 export type HeaderItem = { id: string; label: string; key?: string }
@@ -125,7 +142,7 @@ export function SubagentHeader(props: { sessionID: string; width?: number }) {
   const shortID = createMemo(() => formatSessionIdShort(props.sessionID))
   const crumbs = createMemo(() => {
     const items = path()
-    const fit = fitBreadcrumb(items.map(breadcrumbLabel), Math.max(12, width() - stringWidth(shortID()) - 2))
+    const fit = fitBreadcrumb(items.map(breadcrumbLabel), Math.max(1, width() - stringWidth(shortID()) - 2))
     return fit.keep.map((index, position) => ({
       session: items[index]!,
       label: fit.labels[position] ?? "",
@@ -158,11 +175,17 @@ export function SubagentHeader(props: { sessionID: string; width?: number }) {
     const value = data.session.cost(props.sessionID)
     return value > 0 ? money.format(value) : undefined
   })
-  const left = createMemo(() =>
-    [agent(), position().total > 0 ? `(${position().index} of ${position().total})` : "", usage() ?? ""]
-      .filter(Boolean)
-      .join("  "),
+  const fitted = createMemo(() =>
+    fitHeaderLeft(
+      {
+        agent: agent(),
+        position: position().total > 0 ? `(${position().index} of ${position().total})` : undefined,
+        usage: usage(),
+      },
+      width(),
+    ),
   )
+  const left = createMemo(() => fitted().agent + fitted().rest)
   const layout = createMemo(() =>
     headerLineLayout({
       left: left(),
@@ -193,30 +216,32 @@ export function SubagentHeader(props: { sessionID: string; width?: number }) {
       paddingLeft={2}
       paddingRight={1}
     >
+      {/* Index, not For: while a subagent works its usage, cost and sessions update many times a second, and a
+          click target rebuilt between mouse-down and mouse-up loses the click. Index keeps each target in place. */}
       <box flexDirection="row" height={1}>
-        <For each={crumbs()}>
+        <Index each={crumbs()}>
           {(crumb, index) => {
-            const last = () => index() === crumbs().length - 1
+            const last = () => index === crumbs().length - 1
             return (
               <>
-                <Show when={crumb.separator}>
+                <Show when={crumb().separator}>
                   <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>
-                    {crumb.separator}
+                    {crumb().separator}
                   </text>
                 </Show>
-                <HeaderButton onClick={() => route.navigate({ type: "session", sessionID: crumb.session.id })}>
+                <HeaderButton onClick={() => route.navigate({ type: "session", sessionID: crumb().session.id })}>
                   <text
                     fg={last() ? theme.text.base : theme.text.muted}
                     attributes={last() ? TextAttributes.BOLD : undefined}
                     wrapMode="none"
                   >
-                    {crumb.label}
+                    {crumb().label}
                   </text>
                 </HeaderButton>
               </>
             )
           }}
-        </For>
+        </Index>
         <text wrapMode="none" flexShrink={0}>
           {" "}
         </text>
@@ -229,24 +254,24 @@ export function SubagentHeader(props: { sessionID: string; width?: number }) {
       <box flexDirection="row" justifyContent="space-between" height={1}>
         <box flexDirection="row" flexShrink={0}>
           <text fg={theme.text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-            {agent()}
+            {fitted().agent}
           </text>
           <text fg={theme.text.muted} wrapMode="none">
-            {left().slice(agent().length)}
+            {fitted().rest}
             {layout().cost ? `  · ${cost()}` : ""}
           </text>
         </box>
         <box flexDirection="row" gap={2} flexShrink={0}>
-          <For each={layout().items}>
+          <Index each={layout().items}>
             {(item) => (
-              <HeaderButton onClick={() => keymap.dispatch(item.id)}>
+              <HeaderButton onClick={() => keymap.dispatch(item().id)}>
                 <text fg={theme.text.base} wrapMode="none">
-                  {item.label}
-                  <span style={{ fg: theme.text.muted }}>{item.text.slice(item.label.length)}</span>
+                  {item().label}
+                  <span style={{ fg: theme.text.muted }}>{item().text.slice(item().label.length)}</span>
                 </text>
               </HeaderButton>
             )}
-          </For>
+          </Index>
         </box>
       </box>
     </box>

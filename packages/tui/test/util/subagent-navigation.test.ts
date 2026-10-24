@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionInfo } from "@opencode/client"
 import { sessionTreeRows, sessionTreeTitle } from "../../src/routes/session/dialog-session-tree"
-import { breadcrumbLabel, headerLineLayout, sessionPath, siblingPosition } from "../../src/routes/session/header"
+import {
+  breadcrumbLabel,
+  fitHeaderLeft,
+  headerLineLayout,
+  sessionPath,
+  siblingPosition,
+} from "../../src/routes/session/header"
+import { stringWidth } from "../../src/util/string-width"
 
 // ACF CP-ocp-070 C6/C8: the Session Tree's rows and the navigation header's pure parts.
 function session(id: string, title: string, parentID?: string, created = 0, agent?: string) {
@@ -95,5 +102,18 @@ describe("navigation header", () => {
     expect(noKeys.items.map((item) => item.text)).toEqual(["Parent", "Prev", "Next"])
     const bare = headerLineLayout({ left, items, width: 40 })
     expect(bare.items).toEqual([])
+  })
+
+  test("line 2's left part drops the position, then shortens the agent, keeping the usage; never over the width", () => {
+    const input = { agent: "General", position: "(1 of 2)", usage: "232.0K (85%)" }
+    expect(fitHeaderLeft(input, 40)).toEqual({ agent: "General", rest: "  (1 of 2)  232.0K (85%)" })
+    expect(fitHeaderLeft(input, 25)).toEqual({ agent: "General", rest: "  232.0K (85%)" })
+    const short = fitHeaderLeft(input, 18)
+    expect(short.rest).toBe("  232.0K (85%)")
+    expect(short.agent.length).toBeLessThan("General".length)
+    for (let columns = 1; columns <= 40; columns++) {
+      const fit = fitHeaderLeft(input, columns)
+      expect(stringWidth(fit.agent + fit.rest)).toBeLessThanOrEqual(columns)
+    }
   })
 })

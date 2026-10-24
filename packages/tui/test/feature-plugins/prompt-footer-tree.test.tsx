@@ -60,12 +60,18 @@ async function render(tree: boolean, running: boolean) {
 }
 
 test("tree mode: subagent count opens the tree, shell count opens the shells, accent colour", async () => {
-  const { app, dispatched } = await render(true, true)
+  const { app, dispatched, accent } = await render(true, true)
   try {
     const frame = app.captureCharFrame()
-    expect(frame).toContain("1 subagent")
+    // The spinner (⋯ with animations off) and the count, both in the accent colour.
+    expect(frame).toContain("⋯ 1 subagent")
     expect(frame).toContain("1 shell")
     expect(frame).not.toContain("↓ 1 subagent")
+    const span = app
+      .captureSpans()
+      .lines.flatMap((line) => line.spans)
+      .find((item) => item.text.includes("1 subagent"))
+    expect(span?.fg).toEqual(accent as NonNullable<typeof span>["fg"])
     await app.mockMouse.click(frame.indexOf("1 subagent") + 1, 0)
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
     expect(dispatched).toEqual(["session.tree", "session.shells"])
@@ -79,6 +85,7 @@ test("panel mode: one target, upstream wording", async () => {
   try {
     const frame = app.captureCharFrame()
     expect(frame).toContain("↓ 1 subagent")
+    expect(frame).not.toContain("⋯")
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
     expect(dispatched).toEqual(["session.child.first"])
   } finally {
