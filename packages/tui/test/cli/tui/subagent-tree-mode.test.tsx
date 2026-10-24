@@ -14,6 +14,7 @@ const ids = {
   draft: "ses_draft000CCCCCCCC",
   find: "ses_find0000DDDDDDDD",
   plan: "ses_plan0000EEEEEEEE",
+  other: "ses_other000FFFFFFFF",
 }
 
 function info(id: string, title: string, created: number, parentID?: string) {
@@ -71,7 +72,8 @@ async function open(
         return json({ interrupted: true })
       }
       const id = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
-      const found = family.find((item) => item.id === id)
+      // Another conversation, readable by ID but outside this family.
+      const found = [...family, info(ids.other, "Other work", 2)].find((item) => item.id === id)
       if (found) return json({ data: found })
       if (/^\/api\/session\/[^/]+\/message$/.test(url.pathname)) return json({ data: [], cursor: {} })
       if (/^\/api\/session\/[^/]+\/(inbox|permission)$/.test(url.pathname)) return json({ data: [] })
@@ -174,7 +176,9 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   await app.mockInput.typeText("Shell commands")
   await app.waitForFrame((frame) => /Shell commands\s+Session/.test(frame))
   app.mockInput.pressEnter()
-  await app.waitForFrame((frame) => frame.includes("No shell commands"))
+  const shells = await app.waitForFrame((frame) => frame.includes("No shell commands"))
+  // Tree mode's panel has Shell and Terminals only.
+  expect(shells).not.toContain("Subagents")
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => !frame.includes("No shell commands"))
   expect(header(app.captureCharFrame())).toContain("Draft test plan")
@@ -302,6 +306,32 @@ test("tree mode: inside a subagent, the tab menu copies that subagent and offers
   await app.mockMouse.click(lines[item]!.indexOf("Copy session ID") + 1, item)
   await app.waitFor(() => copy.mock.calls.length === 1)
   expect(copy.mock.calls[0]?.[0]).toBe(ids.find)
+})
+
+test("tree mode: a row keeps its click while sessions outside the family arrive", async () => {
+  const { app } = await open(ids.root, tree)
+  const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
+  await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
+  const opened = await app.waitForFrame(
+    (frame) => frame.includes("Session Tree") && frame.includes("General: Find call sites"),
+  )
+  const lines = opened.split("\n")
+  const row = lines.findIndex((line) => line.includes("General: Plan rollout"))
+  const x = lines[row]!.indexOf("Plan rollout") + 1
+  // Mouse down on Plan; another conversation is created and read into the store; mouse up opens Plan.
+  await app.mockMouse.pressDown(x, row)
+  app.events.emit({
+    id: "evt_other_created",
+    created: 3,
+    type: "session.created",
+    durable: { aggregateID: ids.other, seq: 1, version: 1 },
+    data: { sessionID: ids.other },
+  })
+  await Bun.sleep(150)
+  await app.renderOnce()
+  await app.mockMouse.release(x, row)
+  await app.waitForFrame((frame) => header(frame).includes("Root work › Plan rollout"))
 })
 
 test("panel mode (default): a subagent keeps upstream's forced panel and no header; Ctrl+P and the copy key work", async () => {

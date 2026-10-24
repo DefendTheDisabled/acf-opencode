@@ -53,12 +53,19 @@ describe("loadFamily", () => {
     expect([...known.keys()].toSorted()).toEqual(["check", "draft", "find", "review", "root"])
   })
 
-  test("a family cut off at the limit is reported, even when the next queued session is a leaf's sibling", async () => {
-    // Root, then one of its children, are expanded; the other child (with its own child) waits in the queue.
-    const { store, known } = fake(family, { known: ["root"] })
+  test("a family cut off at the limit is reported, even when the last expanded session is a leaf", async () => {
+    // Root, then its first child (a leaf), are expanded; the second child, which has a child, waits in the queue.
+    const { store, known } = fake(
+      [session("root"), session("leaf", "root"), session("branch", "root"), session("twig", "branch")],
+      {
+        known: ["root"],
+      },
+    )
     expect(await loadFamily(store, "root", { limit: 2 })).toEqual({ state: "done", failed: 0, truncated: true })
-    expect(known.has("review") && known.has("draft") && known.has("find")).toBe(true)
-    expect(known.has("check")).toBe(false)
+    expect(known.has("leaf") && known.has("branch")).toBe(true)
+    expect(known.has("twig")).toBe(false)
+    const whole = fake(family, { known: ["root"] })
+    expect(await loadFamily(whole.store, "root", { limit: 5 })).toEqual({ state: "done", failed: 0, truncated: false })
   })
 
   test("an ancestor that cannot be read counts once, and the family loads from the highest session read", async () => {
