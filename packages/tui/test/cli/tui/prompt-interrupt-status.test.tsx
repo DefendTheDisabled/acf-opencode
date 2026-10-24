@@ -38,3 +38,17 @@ test("the interrupt status names the configured key (ACF CP-ocp-070)", async () 
     app.renderer.destroy()
   }
 })
+
+test("an unbound interrupt names no key (ACF CP-ocp-070)", async () => {
+  const text = RGBA.fromHex("#ffffff")
+  const app = await testRender(
+    () => <PromptInterruptStatus armed={false} shortcut="" text={text} subdued={text} warning={text} />,
+    { width: 30, height: 1 },
+  )
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame().trim()).toBe("interrupt")
+  } finally {
+    app.renderer.destroy()
+  }
+})

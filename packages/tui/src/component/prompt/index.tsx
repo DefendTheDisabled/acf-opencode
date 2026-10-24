@@ -109,7 +109,7 @@ function randomIndex(count: number) {
 
 export function PromptInterruptStatus(props: {
   armed: boolean
-  /** ACF CP-ocp-070: session.interrupt's configured key; upstream's text named Esc whatever it was. */
+  /** ACF CP-ocp-070: session.interrupt's configured key, "" when it has none; upstream's text named Esc whatever it was. */
   shortcut?: string
   animations?: boolean
   text: RGBA
@@ -140,7 +140,7 @@ export function PromptInterruptStatus(props: {
 
   return (
     <text fg={props.armed ? armedColor() : props.text} wrapMode="none" truncate flexShrink={1}>
-      {props.shortcut ?? "esc"}{" "}
+      {props.shortcut === "" ? "" : `${props.shortcut ?? "esc"} `}
       <span style={{ fg: props.armed ? armedColor() : props.subdued }}>
         {props.armed ? "again to interrupt" : "interrupt"}
       </span>
@@ -1949,7 +1949,9 @@ export function Prompt(props: PromptProps) {
                         armed={store.interrupt > 0}
                         // "esc", as upstream wrote it and the mini footer shows Esc.
                         shortcut={
-                          shortcuts.get("session.interrupt") === "escape" ? "esc" : shortcuts.get("session.interrupt")
+                          shortcuts.get("session.interrupt") === "escape"
+                            ? "esc"
+                            : (shortcuts.get("session.interrupt") ?? "")
                         }
                         animations={animationsEnabled()}
                         text={theme.text.base}

@@ -1601,8 +1601,16 @@ export function Session(props: {
   // ACF CP-ocp-070 C7: in tree mode nothing holds the keyboard inside a subagent, so Esc and Ctrl+C go to the parent
   // there, as the forced panel's do upstream; neither quits the app from a subagent. This layer outranks the interrupt
   // below, so Esc stays navigation even where Esc is also the interrupt key.
+  // Only while nothing else owns the bottom of the view: no panel, dialog, permission or form (a subagent view shows no
+  // permissions today and forms take their own mode; the condition keeps their keys theirs regardless).
   const subagentKeys = createMemo(
-    () => treeMode() && !!session()?.parentID && !composer.open && dialog.stack.length === 0,
+    () =>
+      treeMode() &&
+      !!session()?.parentID &&
+      !composer.open &&
+      dialog.stack.length === 0 &&
+      promptedPermissions().length === 0 &&
+      forms().length === 0,
   )
   Keymap.createLayer(() => ({
     enabled: subagentKeys,

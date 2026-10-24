@@ -189,10 +189,12 @@ export function DialogSessionTree() {
           </box>
         ),
         // A cell for every row, first match wins: ● the session on screen; v2's ! or ? when it waits for a permission
-        // or an answer; a spinner while it runs (the selected row's colour when selected). ● and the spinner use v1's primary,
-        // which v2 calls hue.interactive (theme v1-migrate: interactive = v1 primary, step 200 = its colour).
+        // or an answer; a spinner while it runs. ● and the spinner use v1's primary, which v2 calls hue.interactive (theme
+        // v1-migrate: interactive = v1 primary, step 200 = its colour); on the selected row, whose background is that same
+        // colour in the default theme, they take the row's text colour instead.
         gutter: (color: RGBA) => {
-          if (id === current.sessionID) return <text fg={theme.hue.interactive[200]}>●</text>
+          if (id === current.sessionID)
+            return <text fg={color === theme.text.action.primary.focused ? color : theme.hue.interactive[200]}>●</text>
           const marker = attention(id)
           if (marker) return sessionStatusGutter(theme, marker, false)?.(color)
           if (data.session.status(id) === "running")

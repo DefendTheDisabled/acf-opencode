@@ -133,6 +133,13 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   const opened = await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("Draft test plan"))
   expect(opened).toContain("Root work")
   expect(opened).toContain("General: Review caching plan")
+  // The selected row is the session on screen: its ● is drawn in the row's text colour, not the selection's background.
+  const marker = app
+    .captureSpans()
+    .lines.flatMap((line) => line.spans)
+    .find((span) => span.text.trim() === "●")
+  expect(marker).toBeDefined()
+  expect(marker!.fg.equals(marker!.bg)).toBeFalse()
   app.mockInput.pressArrow("up")
   app.mockInput.pressKey("y", { ctrl: true })
   await app.waitFor(() => copy.mock.calls.length === 2)
@@ -484,4 +491,20 @@ test("tree mode, upstream keys: Esc stays navigation in a subagent; Interrupt na
   app.mockInput.pressEscape()
   await app.waitFor(() => interrupted.length === 2)
   expect(interrupted).toEqual([ids.find, ids.root])
+})
+
+test("ACF keys: the Interrupt button appearing during a click on Parent does not change what the click does", async () => {
+  // Find is idle, so no Interrupt button until the first Ctrl+X K arms it, mid-click.
+  const { app, interrupted } = await open(ids.find, acf)
+  const first = await app.waitForFrame((frame) => header(frame).includes("Find call sites") && frame.includes("Parent"))
+  expect(keyLine(first)).not.toContain("Interrupt")
+  const row = first.split("\n").findIndex((line) => line.includes("Parent"))
+  const x = first.split("\n")[row]!.indexOf("Parent") + 1
+  await app.mockMouse.pressDown(x, row)
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("k")
+  await app.waitFor(() => keyLine(app.captureCharFrame()).includes("Interrupt again ctrl+x k"))
+  await app.mockMouse.release(x, row)
+  await app.waitForFrame((frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"))
+  expect(interrupted).toEqual([])
 })

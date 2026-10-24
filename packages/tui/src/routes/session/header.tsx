@@ -70,7 +70,8 @@ export type HeaderItem = { id: string; label: string; key?: string }
 
 /**
  * Line 2's layout in `width` columns: drop the cost, then the Tree item, then the keys beside the labels, then the
- * whole right-hand group. The agent, position and usage stay.
+ * navigation buttons, keeping the interrupt (its armed hint must not vanish on the first press), then everything. The
+ * agent, position and usage stay.
  */
 export function headerLineLayout(input: { left: string; cost?: string; items: HeaderItem[]; width: number }) {
   const text = (item: HeaderItem, keys: boolean) => (keys && item.key ? `${item.label} ${item.key}` : item.label)
@@ -85,11 +86,14 @@ export function headerLineLayout(input: { left: string; cost?: string; items: He
       right(items, keys) <=
     input.width
   const noTree = input.items.filter((item) => item.id !== "session.tree")
+  const stop = input.items.filter((item) => item.id === "session.interrupt")
   const steps: Array<{ cost: boolean; items: HeaderItem[]; keys: boolean }> = [
     { cost: true, items: input.items, keys: true },
     { cost: false, items: input.items, keys: true },
     { cost: false, items: noTree, keys: true },
     { cost: false, items: noTree, keys: false },
+    { cost: false, items: stop, keys: true },
+    { cost: false, items: stop, keys: false },
   ]
   const step = steps.find((item) => fits(item.cost, item.items, item.keys)) ?? { cost: false, items: [], keys: false }
   return {
@@ -197,14 +201,14 @@ export function SubagentHeader(props: {
       cost: cost(),
       width: width(),
       items: [
-        // The interrupt while the subagent runs or after its first press. Its key is left out when it is Esc, which
-        // goes to the parent here (upstream's default key; ACF's config moves the interrupt off Esc).
+        // The interrupt while the subagent runs or after its first press. It names its first key other than Esc and
+        // Ctrl+C, which go to the parent here (Esc is upstream's default; ACF's config moves the interrupt to Ctrl+X K).
         ...(data.session.status(props.sessionID) === "running" || props.armed
           ? [
               {
                 id: "session.interrupt",
                 label: props.armed ? "Interrupt again" : "Interrupt",
-                key: shortcuts.get("session.interrupt") === "escape" ? undefined : shortcuts.get("session.interrupt"),
+                key: shortcuts.list("session.interrupt").find((key) => key !== "escape" && key !== "ctrl+c"),
               },
             ]
           : []),
@@ -278,15 +282,27 @@ export function SubagentHeader(props: {
           </text>
         </box>
         <box flexDirection="row" gap={2} flexShrink={0}>
-          <Index each={layout().items}>
+          {/* The interrupt is its own button, outside the Index: it comes and goes as the subagent runs, and in the
+              Index it would shift which command each position's button runs, even between mouse-down and mouse-up. */}
+          <Show when={layout().items.find((item) => item.id === "session.interrupt")}>
+            {(item) => (
+              <HeaderButton onClick={() => keymap.dispatch("session.interrupt")}>
+                <text
+                  fg={props.armed ? theme.text.feedback.warning.base : theme.text.base}
+                  wrapMode="none"
+                  selectable={false}
+                >
+                  {item().label}
+                  <span style={{ fg: theme.text.muted }}>{item().text.slice(item().label.length)}</span>
+                </text>
+              </HeaderButton>
+            )}
+          </Show>
+          <Index each={layout().items.filter((item) => item.id !== "session.interrupt")}>
             {(item) => (
               <HeaderButton onClick={() => keymap.dispatch(item().id)}>
                 <text
-                  fg={
-                    item().id === "session.interrupt" && props.armed
-                      ? theme.text.feedback.warning.base
-                      : theme.text.base
-                  }
+                  fg={theme.text.base}
                   wrapMode="none"
                   // A button: a click must not leave a selection, which the next Esc would clear instead of going up.
                   selectable={false}

@@ -104,6 +104,22 @@ describe("navigation header", () => {
     expect(bare.items).toEqual([])
   })
 
+  test("line 2 keeps the interrupt after the navigation buttons go, so its armed hint stays (CP-ocp-070)", () => {
+    const items = [
+      { id: "session.interrupt", label: "Interrupt again", key: "ctrl+x k" },
+      { id: "session.parent", label: "Parent", key: "" },
+      { id: "session.child.previous", label: "Prev", key: "" },
+      { id: "session.child.next", label: "Next", key: "" },
+      { id: "session.tree", label: "Tree", key: "ctrl+x s" },
+    ]
+    // An 80-column window: 72 columns for the header, a long agent name with its position and usage.
+    const left = "Associate-gpt  (2 of 3)  232.0K (85%)"
+    const narrow = headerLineLayout({ left, items, width: 72 })
+    expect(narrow.items.map((item) => item.text)).toEqual(["Interrupt again ctrl+x k"])
+    const tighter = headerLineLayout({ left, items, width: 56 })
+    expect(tighter.items.map((item) => item.text)).toEqual(["Interrupt again"])
+  })
+
   test("line 2's left part drops the position, then shortens the agent, keeping the usage; never over the width", () => {
     const input = { agent: "General", position: "(1 of 2)", usage: "232.0K (85%)" }
     expect(fitHeaderLeft(input, 40)).toEqual({ agent: "General", rest: "  (1 of 2)  232.0K (85%)" })
