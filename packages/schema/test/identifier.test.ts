@@ -27,9 +27,16 @@ describe("Identifier.compare", () => {
     expect(Identifier.compare(after, before)).toBe(1)
   })
 
-  test("holds across the wrap for IDs created up to about 397 days apart", () => {
-    expect(Identifier.compare(at(-200 * day), at(190 * day))).toBe(-1)
-    expect(Identifier.compare(at(190 * day), at(-200 * day))).toBe(1)
+  test("orders IDs up to about 794 days old across the wrap", () => {
+    const now = wrap + 400 * day
+    expect(Identifier.compare(at(-390 * day), at(390 * day), now)).toBe(-1)
+    expect(Identifier.compare(at(390 * day), at(-390 * day), now)).toBe(1)
+    expect(Identifier.compare(at(-393 * day), at(399 * day), now)).toBe(-1)
+  })
+
+  test("places an ID minted up to a day ahead of the clock as new, not 795 days old", () => {
+    const now = wrap + 1_000
+    expect(Identifier.compare(at(-60_000), at(now - wrap + 3_600_000), now)).toBe(-1)
   })
 
   test("reads the time field with or without a prefix", () => {
@@ -39,9 +46,14 @@ describe("Identifier.compare", () => {
     expect(Identifier.compare("evt_" + before, "msg_" + after)).toBe(-1)
   })
 
-  test("keeps string order for IDs without the time field or with the same time field", () => {
+  test("keeps string order for other shapes and for equal time fields", () => {
     expect(Identifier.compare("msg_001", "msg_002")).toBe(-1)
     expect(Identifier.compare("msg_b", "msg_a")).toBe(1)
-    expect(Identifier.compare("msg_000000000001a", "msg_000000000001b")).toBe(-1)
+    // A January 2026 legacy short ID: hex digits, but not the 26-character shape, so plain string order applies.
+    const legacy = "msg_19bf1e55cceb4054s964pm"
+    const modern = at(60_000)
+    expect(Identifier.compare(legacy, modern)).toBe(legacy < modern ? -1 : 1)
+    const field = at(60_000).slice(0, 16)
+    expect(Identifier.compare(field + "A".repeat(14), field + "B".repeat(14))).toBe(-1)
   })
 })
