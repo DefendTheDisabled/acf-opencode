@@ -131,6 +131,7 @@ import { SessionLocationMissing } from "./location-missing"
 import { isRecord } from "../../util/record"
 import { parseTodos } from "../../util/todo"
 import { createHistoryPrepend } from "./history"
+import { anchorScroll } from "../../util/scroll-anchor"
 import { context, use, type PendingAction } from "./render-context"
 import { INLINE_TOOL_ICON_WIDTH, InlineToolRow, ReasoningPart, TextPart, toolDisplay } from "./message-parts"
 import { defaultVerbosity, type GroupKind, type SessionEntry } from "./grouping/session"
@@ -406,6 +407,8 @@ export function Session(props: {
   let sent = false
   let restored = false
   let scroll: ScrollBoxRenderable
+  // Keeps the reader's place while content above changes height, whenever the transcript is not following its bottom.
+  let place: ReturnType<typeof anchorScroll> | undefined
   createEffect(() => {
     if (restored || !synced() || !rowsSynced() || !scroll || scroll.isDestroyed) return
     restored = true
@@ -418,6 +421,8 @@ export function Session(props: {
     props.scrollRef?.(undefined)
     prependHistory.cancel()
     firstJump()?.()
+    place?.release()
+    place = undefined
     if (!scroll || scroll.isDestroyed) return
     scroll.verticalScrollBar.off("change", updateAwayFromBottom)
     scroll.content.off("resize", holdAnchor)
@@ -483,7 +488,6 @@ export function Session(props: {
         active: () => route.sessionID === id,
       })
     },
-    height: () => scroll.scrollHeight,
     afterLayout,
     active: (id) => route.sessionID === id && Boolean(scroll && !scroll.isDestroyed),
     scrollBy: (amount) => {
@@ -497,11 +501,12 @@ export function Session(props: {
     if (revealingOlderRows || !scroll || scroll.isDestroyed || scroll.scrollTop > scroll.viewport.height) return false
     if (current === 0) return prependHistory(scrollBy)
     revealingOlderRows = true
-    const before = scroll.scrollHeight
     scroll.stickyScroll = false
+    // Following is now off, so the anchor holds the place while the older rows mount; only the reader's movement remains.
+    place?.reselect()
     setHiddenRows(rowsBefore(weights(), current, TRANSCRIPT_BACKFILL_CHUNK))
     afterLayout(() => {
-      scroll.scrollBy(scroll.scrollHeight - before + scrollBy)
+      scroll.scrollBy(scrollBy)
       scroll.stickyScroll = !navigationMessage()
       revealingOlderRows = false
     })
@@ -900,7 +905,17 @@ export function Session(props: {
         footerHints={[{ title: "steer", label: "enter", group: "primary" }]}
       />
     ))
-  const alignMessage = (messageID: string, top: number) => {
+  /** Where a jump to a message scrolls: its row's top, or the line above an assistant reply. */
+  const messageTop = (messageID: string) => {
+    const child = anchors.forMessage(messageID)
+    if (!child) return
+    const y = scroll.scrollTop + child.node.y - scroll.viewport.y
+    const message = data.session.message.get(route.sessionID, messageID)
+    return Math.max(0, y - (message?.type === "assistant" ? 1 : 0))
+  }
+  const alignMessage = (messageID: string, top: number, retried = false) => {
+    // The jump replaces any page movement still waiting for older history.
+    prependHistory.supersede()
     scroll.stickyScroll = false
     setNavigationMessage(messageID)
     updateAwayFromBottom()
@@ -914,7 +929,11 @@ export function Session(props: {
     )
     afterLayout(() => {
       if (navigationMessage() !== messageID) return
-      scroll.scrollTo(top)
+      // Older history can land above the message between measuring and scrolling: measure again (one retry, which
+      // also recomputes the slack the new target needs).
+      const fresh = messageTop(messageID) ?? top
+      if (fresh !== top && !retried) return alignMessage(messageID, fresh, true)
+      scroll.scrollTo(fresh)
     })
   }
 
@@ -944,15 +963,14 @@ export function Session(props: {
 
   const jumpToMessage = (messageID: string) =>
     ensureAllRows(() => {
-      const child = anchors.forMessage(messageID)
-      if (!child) return
-      const y = scroll.scrollTop + child.node.y - scroll.viewport.y
-      const message = data.session.message.get(route.sessionID, messageID)
-      alignMessage(messageID, Math.max(0, y - (message?.type === "assistant" ? 1 : 0)))
+      const top = messageTop(messageID)
+      if (top === undefined) return
+      alignMessage(messageID, top)
     })
 
   function toBottom() {
     clearMessageNavigation()
+    prependHistory.supersede()
     ensureAllRowsPending = undefined
     if (awayTimer) clearTimeout(awayTimer)
     awayTimer = undefined
@@ -1683,7 +1701,10 @@ export function Session(props: {
             const hold = { node: anchor, top: layoutTop(anchor) - scroll.scrollTop }
             held = hold
             afterLayout(() => {
-              if (held === hold) held = undefined
+              if (held !== hold) return
+              held = undefined
+              // The hold owned the position while the group laid out; pick the reader's row again from here.
+              place?.reselect()
             })
           }
           sessionTabs.setGroupExpanded(sessionID, id, expanded)
@@ -1732,6 +1753,9 @@ export function Session(props: {
                   props.scrollRef?.(r)
                   scroll.verticalScrollBar.on("change", updateAwayFromBottom)
                   scroll.content.on("resize", holdAnchor)
+                  place?.release()
+                  // A disclosure hold owns the position while its group lays out.
+                  place = anchorScroll(r, renderer.root, { paused: () => held !== undefined })
                 }}
                 viewportOptions={{
                   paddingRight: showScrollbar() ? 1 : 0,

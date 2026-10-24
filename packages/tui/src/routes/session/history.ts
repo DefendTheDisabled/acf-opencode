@@ -1,8 +1,10 @@
+// Loads an older page while the reader pages up. The transcript's scroll anchoring (util/scroll-anchor.ts), or bottom
+// following when the reader is at the end, keeps the reader's place as each page lays out, so only the reader's own
+// page movement, deferred until the page is in, is applied here.
 export function createHistoryPrepend(input: {
   sessionID: () => string
   more: (sessionID: string) => boolean
   loadMore: (sessionID: string) => Promise<void>
-  height: () => number
   afterLayout: (continuation: () => void) => void
   active: (sessionID: string) => boolean
   scrollBy: (amount: number) => void
@@ -23,7 +25,6 @@ export function createHistoryPrepend(input: {
       if (!input.more(sessionID)) return false
       const current = { scrollBy, continuation }
       pending = current
-      const before = input.height()
       void input.loadMore(sessionID).then(
         () =>
           input.afterLayout(() => {
@@ -31,7 +32,7 @@ export function createHistoryPrepend(input: {
             const after = pending.after
             pending = undefined
             if (!input.active(sessionID)) return
-            input.scrollBy(input.height() - before + current.scrollBy)
+            input.scrollBy(current.scrollBy)
             current.continuation?.()
             after?.()
           }),
@@ -50,9 +51,15 @@ export function createHistoryPrepend(input: {
         pending.continuation = undefined
         pending.after = undefined
       },
+      /** A jump (End, a message) replaces the deferred page movement and its continuation. */
+      supersede() {
+        if (!pending) return
+        pending.scrollBy = 0
+        pending.continuation = undefined
+      },
       after(continuation: () => void) {
         if (!pending) return continuation()
-        // A jump supersedes deferred scrolling, but must wait for anchor compensation.
+        // A jump supersedes deferred scrolling, but must wait until the page is in.
         pending.scrollBy = 0
         pending.after = continuation
       },
