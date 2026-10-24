@@ -34,9 +34,10 @@ describe("Identifier.compare", () => {
     expect(Identifier.compare(at(-393 * day), at(399 * day), now)).toBe(-1)
   })
 
-  test("places an ID minted up to a day ahead of the clock as new, not 795 days old", () => {
+  test("places an ID minted less than a day ahead of the clock as new, and one more than a day ahead as old", () => {
     const now = wrap + 1_000
-    expect(Identifier.compare(at(-60_000), at(now - wrap + 3_600_000), now)).toBe(-1)
+    expect(Identifier.compare(at(-60_000), at(1_000 + day - 1_000), now)).toBe(-1)
+    expect(Identifier.compare(at(-60_000), at(1_000 + day + 3_600_000), now)).toBe(1)
   })
 
   test("reads the time field with or without a prefix", () => {
@@ -46,13 +47,28 @@ describe("Identifier.compare", () => {
     expect(Identifier.compare("evt_" + before, "msg_" + after)).toBe(-1)
   })
 
+  test("orders a fork's copies by their fork's time, then by copied sequence", () => {
+    // projector.ts names a copy after the fork event: msg_<event body>_<seq>.
+    const fork = Identifier.create(false, wrap - 60_000)
+    expect(Identifier.compare(`msg_${fork}_12`, at(60_000))).toBe(-1)
+    expect(Identifier.compare(at(60_000), `msg_${fork}_12`)).toBe(1)
+    expect(Identifier.compare(`msg_${fork}_9`, `msg_${fork}_10`)).toBe(-1)
+    expect(Identifier.compare(`msg_${fork}_10`, `msg_${fork}_9`)).toBe(1)
+  })
+
+  test("places January 2026 legacy short IDs by their full time", () => {
+    // v1 CP-029's example; its first 11 hex digits are 2026-01-24T21:24:59.214Z in milliseconds.
+    const legacy = "msg_19bf1e55cceb4054s964pm"
+    expect(Identifier.compare(legacy, at(60_000))).toBe(-1)
+    expect(Identifier.compare(at(60_000), legacy)).toBe(1)
+    expect(Identifier.compare(legacy, "msg_" + Identifier.create(false, Date.UTC(2026, 1, 1)))).toBe(-1)
+    expect(Identifier.compare("msg_" + Identifier.create(false, Date.UTC(2026, 0, 20)), legacy)).toBe(-1)
+    expect(Identifier.compare("msg_19bf0000000a4054s964pm", legacy)).toBe(-1)
+  })
+
   test("keeps string order for other shapes and for equal time fields", () => {
     expect(Identifier.compare("msg_001", "msg_002")).toBe(-1)
     expect(Identifier.compare("msg_b", "msg_a")).toBe(1)
-    // A January 2026 legacy short ID: hex digits, but not the 26-character shape, so plain string order applies.
-    const legacy = "msg_19bf1e55cceb4054s964pm"
-    const modern = at(60_000)
-    expect(Identifier.compare(legacy, modern)).toBe(legacy < modern ? -1 : 1)
     const field = at(60_000).slice(0, 16)
     expect(Identifier.compare(field + "A".repeat(14), field + "B".repeat(14))).toBe(-1)
   })

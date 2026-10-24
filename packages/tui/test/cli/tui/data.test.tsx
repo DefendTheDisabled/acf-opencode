@@ -1328,10 +1328,15 @@ test("shows history from before the ID rollover while an undo after it is staged
   const events = createEventStream()
   const sessionID = "ses_revert_rollover"
   const [earlier, boundary, later] = rolloverIDs()
+  // A January 2026 legacy short ID (v1 CP-029) and a pre-wrap fork copy (projector.ts: msg_<fork event>_<seq>).
+  const legacy = "msg_19bf1e55cceb4054s964pm"
+  const copy = "msg_" + Identifier.create(false, idWrap - 120_000) + "_3"
   const history = [
-    { type: "user", id: earlier, text: "Before the rollover", time: { created: 1 } },
-    { type: "user", id: boundary, text: "Undone", time: { created: 2 } },
-    { type: "user", id: later, text: "Also undone", time: { created: 3 } },
+    { type: "user", id: legacy, text: "January", time: { created: 1 } },
+    { type: "user", id: copy, text: "Forked", time: { created: 2 } },
+    { type: "user", id: earlier, text: "Before the rollover", time: { created: 3 } },
+    { type: "user", id: boundary, text: "Undone", time: { created: 4 } },
+    { type: "user", id: later, text: "Also undone", time: { created: 5 } },
   ]
   const calls = createFetch((url) => {
     if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: history.toReversed(), cursor: {} })
@@ -1373,10 +1378,10 @@ test("shows history from before the ID rollover while an undo after it is staged
 
   try {
     await data.session.sync(sessionID)
-    await wait(() => data.session.message.list(sessionID).length === 3)
+    await wait(() => data.session.message.list(sessionID).length === 5)
     const shown = () => rows.flatMap((row) => (row.type === "message" ? [row.messageID] : []))
     await wait(() => shown().length > 0)
-    expect(shown()).toEqual([earlier])
+    expect(shown()).toEqual([legacy, copy, earlier])
 
     emitEvent(events, {
       id: Event.ID.create(),
@@ -1386,9 +1391,9 @@ test("shows history from before the ID rollover while an undo after it is staged
       data: { sessionID, to: boundary },
     })
 
-    await wait(() => data.session.message.list(sessionID).length !== 3)
-    expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual([earlier])
-    expect(shown()).toEqual([earlier])
+    await wait(() => data.session.message.list(sessionID).length !== 5)
+    expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual([legacy, copy, earlier])
+    expect(shown()).toEqual([legacy, copy, earlier])
   } finally {
     app.renderer.destroy()
   }
