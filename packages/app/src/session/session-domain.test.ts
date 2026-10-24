@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import type { SessionMessageAssistant, SessionMessageInfo, SessionMessageUser } from "@opencode/client/promise"
+import { Identifier } from "@opencode/schema/identifier"
 import { selectSessionUserMessages, selectVisibleSessionUserMessages } from "./session-domain"
 
 const user = (id: string): SessionMessageUser => ({
@@ -28,4 +29,12 @@ test("selects user history strictly before the revert boundary", () => {
   expect(selectVisibleSessionUserMessages(users, "msg_b").map((message) => message.id)).toEqual(["msg_a"])
   expect(selectVisibleSessionUserMessages(users.slice(2), "msg_b")).toEqual([])
   expect(selectVisibleSessionUserMessages(users)).toBe(users)
+})
+
+test("keeps user history from before the ID rollover when the revert boundary follows it", () => {
+  // Message IDs carry milliseconds modulo 2^36; this is the 2026-08-14 wrap.
+  const wrap = Math.ceil(Date.UTC(2026, 7, 1) / 2 ** 36) * 2 ** 36
+  const [earlier, boundary] = [wrap - 60_000, wrap + 60_000].map((at) => user("msg_" + Identifier.create(false, at)))
+
+  expect(selectVisibleSessionUserMessages([earlier, boundary], boundary.id)).toEqual([earlier])
 })

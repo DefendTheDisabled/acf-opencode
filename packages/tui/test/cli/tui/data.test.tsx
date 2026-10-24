@@ -4,6 +4,7 @@ import { testRender } from "@opentui/solid"
 import type { OpenCodeEvent } from "@opencode/client"
 import { SessionMessage } from "@opencode/core/session/message"
 import { Event } from "@opencode/schema/event"
+import { Identifier } from "@opencode/schema/identifier"
 import { Expected } from "../../../../core/test/lib/session-message"
 import { createEffect, onMount, type ParentProps } from "solid-js"
 import { ConfigProvider } from "../../../src/config"
@@ -1260,6 +1261,134 @@ test("removes committed revert messages from local state", async () => {
     expect(data.session.pending.list(sessionID).map((item) => item.id)).toEqual(["msg_001"])
     expect(data.session.input.list(sessionID)).toEqual(["msg_001"])
     expect(data.session.input.has(sessionID, "msg_002")).toBe(false)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+// Message IDs carry milliseconds modulo 2^36; this is the 2026-08-14 wrap, after which new IDs sort first as strings.
+const idWrap = Math.ceil(Date.UTC(2026, 7, 1) / 2 ** 36) * 2 ** 36
+const rolloverIDs = () => [-60_000, 60_000, 120_000].map((offset) => "msg_" + Identifier.create(false, idWrap + offset))
+
+test("keeps inbox items from before the ID rollover when a revert commits after it", async () => {
+  const events = createEventStream()
+  const sessionID = "session-revert-rollover"
+  const [earlier, boundary, later] = rolloverIDs()
+  const calls = createFetch((url) => {
+    if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: [], cursor: {} })
+  }, events)
+  let data!: ReturnType<typeof useData>
+
+  function Probe() {
+    data = useData()
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    for (const [seq, inboxID] of [earlier, boundary, later].entries()) {
+      emitEvent(events, {
+        id: Event.ID.create(),
+        created: seq,
+        type: "session.inbox.enqueued",
+        durable: durable(sessionID, seq),
+        data: { sessionID, inboxID, item: { type: "user", payload: { text: inboxID }, delivery: "steer" } },
+      })
+    }
+    await wait(() => data.session.message.list(sessionID).length === 3)
+
+    emitEvent(events, {
+      id: Event.ID.create(),
+      created: 3,
+      type: "session.revert.committed",
+      durable: durable(sessionID, 3),
+      data: { sessionID, to: boundary },
+    })
+
+    await wait(() => data.session.message.list(sessionID).length !== 3)
+    expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual([earlier])
+    expect(data.session.pending.list(sessionID).map((item) => item.id)).toEqual([earlier])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("shows history from before the ID rollover while an undo after it is staged and once it commits", async () => {
+  const events = createEventStream()
+  const sessionID = "ses_revert_rollover"
+  const [earlier, boundary, later] = rolloverIDs()
+  const history = [
+    { type: "user", id: earlier, text: "Before the rollover", time: { created: 1 } },
+    { type: "user", id: boundary, text: "Undone", time: { created: 2 } },
+    { type: "user", id: later, text: "Also undone", time: { created: 3 } },
+  ]
+  const calls = createFetch((url) => {
+    if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: history.toReversed(), cursor: {} })
+    if (url.pathname === `/api/session/${sessionID}/inbox`) return json({ data: [] })
+    if (url.pathname !== `/api/session/${sessionID}`) return
+    return json({
+      data: {
+        id: sessionID,
+        projectID: "proj_test",
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 0, updated: 0 },
+        title: "Revert rollover",
+        location: { directory },
+        revert: { messageID: boundary },
+      },
+    })
+  }, events)
+  let data!: ReturnType<typeof useData>
+  let rows!: ReturnType<typeof createSessionRows>
+
+  function Probe() {
+    data = useData()
+    rows = createSessionRows(() => sessionID)
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    await data.session.sync(sessionID)
+    await wait(() => data.session.message.list(sessionID).length === 3)
+    const shown = () => rows.flatMap((row) => (row.type === "message" ? [row.messageID] : []))
+    await wait(() => shown().length > 0)
+    expect(shown()).toEqual([earlier])
+
+    emitEvent(events, {
+      id: Event.ID.create(),
+      created: 4,
+      type: "session.revert.committed",
+      durable: durable(sessionID, 4),
+      data: { sessionID, to: boundary },
+    })
+
+    await wait(() => data.session.message.list(sessionID).length !== 3)
+    expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual([earlier])
+    expect(shown()).toEqual([earlier])
   } finally {
     app.renderer.destroy()
   }

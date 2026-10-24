@@ -1,4 +1,5 @@
 import type { SessionMessageUser } from "@opencode/client/promise"
+import { Identifier } from "@opencode/schema/identifier"
 import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { useLocation } from "@solidjs/router"
 import { createEffect, on, onCleanup } from "solid-js"
@@ -268,7 +269,7 @@ export function createSessionTimelineInteraction(session: SessionModel) {
     on(
       () => visibleUserMessages().at(-1)?.id,
       (lastID, previousID) => {
-        if (lastID && previousID && lastID > previousID) setState("messageID", undefined)
+        if (lastID && previousID && Identifier.compare(lastID, previousID) > 0) setState("messageID", undefined)
       },
       { defer: true },
     ),

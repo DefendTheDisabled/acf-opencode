@@ -40,6 +40,7 @@ import type {
   WebSearchProvider,
 } from "../promise"
 import { Worktree } from "@opencode/schema/worktree"
+import { Identifier } from "@opencode/schema/identifier"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import {
@@ -1159,10 +1160,12 @@ export function createData(config: CreateDataInput) {
           "session",
           "pending",
           event.data.sessionID,
-          (store.session.pending[event.data.sessionID] ?? []).filter((item) => item.id < event.data.to),
+          (store.session.pending[event.data.sessionID] ?? []).filter(
+            (item) => Identifier.compare(item.id, event.data.to) < 0,
+          ),
         )
         message.update(event.data.sessionID, (draft, index) => {
-          const position = draft.findIndex((item) => item.id >= event.data.to)
+          const position = draft.findIndex((item) => Identifier.compare(item.id, event.data.to) >= 0)
           if (position === -1) return
           for (const item of draft.splice(position)) index.delete(item.id)
         })
