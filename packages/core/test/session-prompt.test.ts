@@ -82,6 +82,8 @@ const locations = makeGlobalNode({
                 Effect.succeed(content.content.length > 5 * 1024 * 1024 ? { ...content, content: "AA==" } : content),
             }),
             Layer.mock(Snapshot.Service, {
+              isEnabled: () => false,
+              scopeKey: crypto.randomUUID(),
               capture: () => Effect.undefined,
               restore: () => Effect.void,
             }),
@@ -269,10 +271,26 @@ describe("Session.prompt", () => {
       })
       yield* SessionInbox.promote(db, bus, sessionID, "steer")
       const stale = SessionMessage.ID.make("msg_stale_assistant")
-      yield* db.insert(SessionMessageTable).values(assistantRow(stale, 100)).run().pipe(Effect.orDie)
+      const row = assistantRow(stale, 100)
+      // This is healthy new-writer authority, not an unfinished legacy interval that commit must refuse.
+      yield* db
+        .insert(SessionMessageTable)
+        .values({
+          ...row,
+          data: {
+            ...row.data,
+            snapshot: { start: "before", end: "after", files: [] },
+            snapshotCoverage: { status: "covered" },
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            time: { created: 0, completed: 1 },
+          },
+        })
+        .run()
+        .pipe(Effect.orDie)
       yield* bus.publish(SessionEvent.RevertEvent.Staged, {
         sessionID,
-        revert: { messageID: boundary.id, files: [] },
+        revert: { messageID: boundary.id, restoreFiles: [], files: [] },
       })
       expect((yield* session.get(sessionID)).revert?.messageID).toBe(boundary.id)
 
@@ -302,7 +320,7 @@ describe("Session.prompt", () => {
       yield* SessionInbox.promote(db, bus, sessionID, "steer")
       yield* bus.publish(SessionEvent.RevertEvent.Staged, {
         sessionID,
-        revert: { messageID: boundary.id, files: [] },
+        revert: { messageID: boundary.id, restoreFiles: [], files: [] },
       })
       wakeCalls.length = 0
 

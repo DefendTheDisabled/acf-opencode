@@ -35,6 +35,8 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
     const snapshots = Snapshot.Service.of({
       transform: () => Effect.succeed({ dispose: Effect.void }),
       reload: () => Effect.void,
+      scopeKey: "server-refusal-fixture",
+      isEnabled: () => true,
       capture: () => Effect.succeed(Snapshot.ID.make("tree-current")),
       files: () => Effect.succeed([]),
       diff: () =>
@@ -83,6 +85,7 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
                 tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
                 snapshot: Snapshot.ID.make("tree-end"),
                 files: [RelativePath.make("nested/inner.txt")],
+                snapshotCoverage: { status: "covered" },
               })
             }),
           interrupt: () => Effect.succeed(false),

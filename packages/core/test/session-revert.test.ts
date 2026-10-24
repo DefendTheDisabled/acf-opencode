@@ -24,6 +24,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
+import { initRepo } from "./fixture/git"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
@@ -71,6 +72,82 @@ const counted = testEffect(
 )
 
 describe("Session.revert files", () => {
+  counted.live("moving a marker validates the combined restore before changing old reverted bytes", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const directory = path.join(tmp.path, "project")
+      const a = path.join(directory, "a.txt")
+      const nested = path.join(directory, "sub")
+      const b = path.join(nested, "b.txt")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(nested, { recursive: true })
+        await Bun.write(a, "original a\n")
+        await Bun.write(b, "original b\n")
+        await initRepo(directory)
+        await $`git add .`.cwd(directory).quiet()
+      })
+      const session = yield* Session.Service
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const created = yield* session.create({ location: { directory: AbsolutePath.make(directory) } })
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* plugins.awaitActivation
+        const snapshot = yield* Snapshot.Service
+        const prompts: SessionMessage.ID[] = []
+        for (const file of [b, a]) {
+          const prompt = yield* session.prompt({ sessionID: created.id, text: "Edit fixture file", resume: false })
+          prompts.push(prompt.id)
+          yield* SessionInbox.promote(database.db, bus, created.id, "steer")
+          const before = yield* snapshot.capture()
+          if (!before) throw new Error("Initial snapshot missing")
+          const assistantMessageID = SessionMessage.ID.create()
+          yield* bus.publish(SessionEvent.Step.Started, {
+            sessionID: created.id,
+            assistantMessageID,
+            agent: Agent.defaultID,
+            model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test-provider") },
+            snapshot: before,
+            started: 0,
+          })
+          yield* Effect.promise(() => Bun.write(file, "changed\n"))
+          const after = yield* snapshot.capture()
+          if (!after) throw new Error("Edited snapshot missing")
+          yield* bus.publish(SessionEvent.Step.Ended, {
+            sessionID: created.id,
+            assistantMessageID,
+            finish: "stop",
+            cost: Money.USD.zero,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            snapshot: after,
+            files: yield* snapshot.files({ from: before, to: after }),
+            snapshotCoverage: { status: "covered" },
+          })
+        }
+        const staged = yield* session.revert.stage({ sessionID: created.id, messageID: prompts[1] })
+        expect(yield* Effect.promise(() => Bun.file(a).text())).toBe("original a\n")
+        // This formerly ordinary directory becomes an independent, NON-unborn repository after staging.
+        yield* Effect.promise(() => initRepo(nested))
+        const head = yield* Effect.promise(() => $`git rev-parse HEAD`.cwd(nested).text())
+        const history = yield* session.messages({ sessionID: created.id })
+        wakes.count = 0
+        const moved = yield* session.revert.stage({ sessionID: created.id, messageID: prompts[0] }).pipe(Effect.exit)
+        // First assert the safety property: the old two-call code changes this file before refusing.
+        expect(yield* Effect.promise(() => Bun.file(a).text())).toBe("original a\n")
+        const error = yield* Effect.flip(moved)
+        expect(error._tag === "Snapshot.Error" ? error.refusal : error).toEqual({
+          reason: "nested_repository_boundary",
+          path: "sub/",
+        })
+        expect(yield* Effect.promise(() => Bun.file(b).text())).toBe("changed\n")
+        expect(yield* Effect.promise(() => $`git rev-parse HEAD`.cwd(nested).text())).toBe(head)
+        expect((yield* session.get(created.id)).revert).toEqual(staged)
+        expect(yield* session.messages({ sessionID: created.id })).toEqual(history)
+        expect(wakes.count).toBe(0)
+      }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
+    }),
+  )
+
   it.live(
     "undoes and restores a file rename without losing either path",
     () =>
@@ -120,6 +197,7 @@ describe("Session.revert files", () => {
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
             snapshot: after,
             files: yield* snapshot.files({ from: before, to: after }),
+            snapshotCoverage: { status: "covered" },
           })
 
           yield* Effect.promise(() => Bun.write(path.join(directory, "unrelated.txt"), "Keep this later edit.\n"))
@@ -215,6 +293,7 @@ describe("Session.revert files", () => {
             tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
             snapshot: after,
             files: changed,
+            snapshotCoverage: { status: "covered" },
           })
           const head = () => Effect.promise(() => $`git rev-parse HEAD`.cwd(nested).text())
           const history = yield* head()

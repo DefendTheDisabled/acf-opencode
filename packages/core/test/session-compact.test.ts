@@ -154,7 +154,7 @@ describe("Session.compact", () => {
       })
       yield* bus.publish(SessionEvent.RevertEvent.Staged, {
         sessionID: created.id,
-        revert: { messageID, files: [] },
+        revert: { messageID, restoreFiles: [], files: [] },
       })
 
       expect((yield* session.get(created.id)).revert?.messageID).toBe(messageID)

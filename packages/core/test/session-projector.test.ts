@@ -824,6 +824,80 @@ describe("SessionProjector", () => {
     }),
   )
 
+  it.effect("same-ID attempt replacement clears all old Snapshot authority but keeps due presentation", () =>
+    Effect.gen(function* () {
+      const db = yield* seedSession()
+      const bus = yield* Bus.Service
+      const assistantMessageID = SessionMessage.ID.make("msg_snapshot_retry")
+      const notice = {
+        scope: "scope",
+        episode: "episode",
+        ordinal: 1,
+        fingerprint: "capture:prepare",
+        condition: "capture (prepare)",
+        notice: "first" as const,
+        acknowledge: true,
+      }
+      const started = { sessionID, assistantMessageID, agent: build, model, started: 0 }
+      yield* bus.publish(SessionEvent.Step.Started, {
+        ...started,
+        snapshot: Snapshot.ID.make("old-start"),
+        snapshotNotice: notice,
+      })
+      yield* bus.publish(SessionEvent.Step.Ended, {
+        sessionID,
+        assistantMessageID,
+        finish: "stop",
+        snapshot: Snapshot.ID.make("old-end"),
+        files: [RelativePath.make("old.ts")],
+        snapshotCoverage: { status: "covered" },
+        cost: Money.USD.make(1),
+        tokens: { input: 2, output: 3, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+      yield* bus.publish(SessionEvent.Step.Started, { ...started, snapshot: Snapshot.ID.make("new") })
+      const replaced = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.id, assistantMessageID))
+        .get()
+      expect(replaced?.data).toHaveProperty("snapshot", { start: "new" })
+      expect(replaced?.data).not.toHaveProperty("snapshotCoverage")
+      expect(replaced?.data).toHaveProperty("cost", 1)
+      expect(replaced?.data).toHaveProperty("tokens", {
+        input: 2,
+        output: 3,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      })
+      expect(replaced?.data).toHaveProperty("snapshotNotice", notice)
+      yield* bus.publish(SessionEvent.Step.Started, { ...started, snapshotCoverage: { status: "uncovered" } })
+      const row = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.id, assistantMessageID))
+        .get()
+      expect(row?.data).not.toHaveProperty("snapshot")
+      expect(row?.data).toHaveProperty("cost", 1)
+      expect(row?.data).toHaveProperty("tokens", { input: 2, output: 3, reasoning: 0, cache: { read: 0, write: 0 } })
+      expect(row?.data).toHaveProperty("snapshotCoverage.status", "uncovered")
+      expect(row?.data).toHaveProperty("snapshotNotice", notice)
+      // An old terminal event without the new field cannot inherit a covered stamp or the old file list.
+      yield* bus.publish(SessionEvent.Step.Failed, {
+        sessionID,
+        assistantMessageID,
+        error: { type: "provider.error", message: "failed" },
+      })
+      const failed = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.id, assistantMessageID))
+        .get()
+      expect(failed?.data).not.toHaveProperty("snapshotCoverage")
+      expect(failed?.data).not.toHaveProperty("snapshot.files")
+      expect(failed?.data).toHaveProperty("error.message", "failed")
+    }),
+  )
+
   it.effect("projects ended and failed step terminal state", () =>
     Effect.gen(function* () {
       const db = yield* seedSession()

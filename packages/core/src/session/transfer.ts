@@ -122,6 +122,7 @@ const layer = Layer.effect(
                       tokens_reasoning: input.data.info.tokens.reasoning,
                       tokens_cache_read: input.data.info.tokens.cache.read,
                       tokens_cache_write: input.data.info.tokens.cache.write,
+                      revert: input.data.info.revert ?? null,
                       time_created: DateTime.toEpochMillis(input.data.info.time.created),
                       time_updated: importedAt,
                       time_idle: input.data.info.time.idle ? DateTime.toEpochMillis(input.data.info.time.idle) : null,
@@ -163,7 +164,8 @@ export const node = makeGlobalNode({
 })
 
 function isSettled(message: SessionMessage.Info) {
-  if (message.type === "assistant") return message.time.completed !== undefined
+  // An unfinished assistant is also recovery evidence: omitting it would erase a crash barrier on transfer.
+  if (message.type === "assistant") return true
   if (message.type === "shell" || message.type === "compaction") return message.status !== "running"
   return true
 }
@@ -193,6 +195,10 @@ function sanitize(data: Data): Data {
       revert: data.info.revert
         ? {
             ...data.info.revert,
+            snapshot: data.info.revert.restoreFiles?.length ? undefined : data.info.revert.snapshot,
+            restoreFiles: data.info.revert.restoreFiles?.map((file, index) =>
+              RelativePath.make(redact("restore-file", String(index), file)),
+            ),
             files: data.info.revert.files?.map((file, index) => ({
               ...file,
               file: redact("revert-file", String(index), file.file),
@@ -264,6 +270,29 @@ function sanitizeMessage(message: SessionMessage.Info): SessionMessage.Info {
     return {
       ...message,
       metadata: meta,
+      // Sanitized paths are diagnostic, never certificates for restoring real files.
+      snapshotCoverage:
+        message.snapshotCoverage?.status === "covered" ? { status: "uncovered" } : message.snapshotCoverage,
+      snapshot: message.snapshot
+        ? {
+            ...message.snapshot,
+            files: message.snapshot.files?.map((file, index) =>
+              RelativePath.make(redact("snapshot-file", String(index), file)),
+            ),
+          }
+        : undefined,
+      snapshotNotice: message.snapshotNotice
+        ? {
+            ...message.snapshotNotice,
+            scope: redact("snapshot-scope", message.id, message.snapshotNotice.scope),
+            fingerprint: redact("snapshot-fingerprint", message.id, message.snapshotNotice.fingerprint),
+            condition: redact("snapshot-condition", message.id, message.snapshotNotice.condition),
+            text:
+              message.snapshotNotice.text === undefined
+                ? undefined
+                : redact("snapshot-text", message.id, message.snapshotNotice.text),
+          }
+        : undefined,
       content: message.content.map((content) => {
         if (content.type === "text")
           return {

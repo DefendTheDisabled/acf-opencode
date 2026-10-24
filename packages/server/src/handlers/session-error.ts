@@ -37,7 +37,7 @@ export function failedMessageDecode(error: Session.MessageDecodeError) {
 const isRefusal = Schema.is(SnapshotSchema.Refusal)
 const unsafePath = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 
-const refusalText: Record<SnapshotSchema.RefusalReason, (target: string) => string> = {
+const refusalText: Partial<Record<SnapshotSchema.RefusalReason, (target: string) => string>> = {
   nested_repository_boundary: (target) => `${target} is inside a separate Git repository, which is never changed.`,
   gitlink_pointer: (target) =>
     `the snapshot records ${target} as a pointer to a separate Git repository, not as file content.`,
@@ -49,16 +49,30 @@ const refusalText: Record<SnapshotSchema.RefusalReason, (target: string) => stri
  * A refused undo or redo changed no file and the user can act on its reason, so it reaches the client as a 409.
  * Any other restore failure keeps the generic log-reference response.
  */
-export function failedRestore(operation: "stage" | "clear", sessionID: Session.ID) {
+export function failedRestore(operation: "stage" | "clear" | "commit" | "resume" | "diff", sessionID: Session.ID) {
   const fallback = failedSnapshot(`${operation} session revert`, sessionID)
   return (error: Snapshot.Error): Effect.Effect<never, SnapshotRefusalError | UnknownError> => {
-    const refusal = error.operation === "restore" && isRefusal(error.refusal) ? error.refusal : undefined
+    const refusal = isRefusal(error.refusal) ? error.refusal : undefined
     if (!refusal) return fallback(error)
     const path =
       refusal.path !== undefined && Array.from(refusal.path).length <= 512 && !unsafePath.test(refusal.path)
         ? refusal.path
         : undefined
     const action = operation === "stage" ? "Undo" : "Redo"
+    const message =
+      operation === "diff"
+        ? "File preview unavailable."
+        : refusal.reason === "incomplete_coverage"
+          ? "Undo refused: Snapshot coverage is incomplete or cannot be verified in the selected range. No files or messages were changed."
+          : refusal.reason === "baseline_unavailable"
+            ? "Undo refused: the Snapshot baseline could not be captured. No files or messages were changed."
+            : refusal.reason === "saved_authority_unavailable"
+              ? `${action} refused: the saved Snapshot baseline or exact file list is unavailable. No files or messages were changed. Start a new session from current files to continue; this session and its saved state remain.`
+              : refusal.reason === "unresolved_marker"
+                ? "Cannot continue from this undo point: Snapshot coverage is incomplete or cannot be verified in the reverted history. No messages were removed. Redo if its saved authority is available, or start a new session from current files; this session remains."
+                : refusal.reason === "staged_resume"
+                  ? "Resolve the staged undo with a new prompt or redo before resuming agent work. No files or messages were changed."
+                  : `${action} refused: ${refusalText[refusal.reason]?.(path ?? "a selected path")} No files were changed.`
     return Effect.logInfo(`refused ${operation} session revert`, { reason: refusal.reason, path }).pipe(
       Effect.annotateLogs({ sessionID }),
       Effect.andThen(
@@ -67,7 +81,7 @@ export function failedRestore(operation: "stage" | "clear", sessionID: Session.I
             reason: refusal.reason,
             ...(path === undefined ? {} : { path }),
             sessionID,
-            message: `${action} refused: ${refusalText[refusal.reason](path ?? "a selected path")} No files were changed.`,
+            message,
           }),
         ),
       ),

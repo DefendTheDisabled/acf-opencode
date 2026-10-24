@@ -128,6 +128,133 @@ const transform = (messages: V1Migration.SourceMessage[], parts: V1Migration.Sou
 }
 
 describe("V1Migration.transformSession", () => {
+  const start = (snapshot?: string) => ({ type: "step-start", snapshot })
+  const finish = (snapshot?: string) => ({
+    type: "step-finish",
+    snapshot,
+    reason: "stop",
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  })
+  test.each([
+    {
+      name: "missing first start",
+      parts: [start(), finish("middle"), start("later"), finish("last")],
+      start: undefined,
+      end: "last",
+    },
+    {
+      name: "aborted trailing start",
+      parts: [start("first"), finish("middle"), start("later")],
+      start: "first",
+      end: undefined,
+    },
+    {
+      name: "missing last finish snapshot",
+      parts: [start("first"), finish("middle"), start("later"), finish()],
+      start: "first",
+      end: undefined,
+    },
+    {
+      name: "first part is a finish",
+      parts: [finish("middle"), start("later"), finish("last")],
+      start: undefined,
+      end: "last",
+    },
+    {
+      name: "step parts prevent snapshot fallback",
+      parts: [{ type: "snapshot", snapshot: "fallback" }, start(), finish("last")],
+      start: undefined,
+      end: "last",
+    },
+    {
+      name: "normal multi-step",
+      parts: [start("first"), finish("middle"), start("later"), finish("last")],
+      start: "first",
+      end: "last",
+    },
+    { name: "retry start", parts: [start("first"), start("first"), finish("last")], start: "first", end: "last" },
+    {
+      name: "no-step snapshot fallback",
+      parts: [{ type: "snapshot", snapshot: "fallback" }],
+      start: "fallback",
+      end: undefined,
+    },
+    { name: "no-step patch fallback", parts: [], start: "patch", end: undefined },
+  ])("keeps exact step boundary snapshots: $name", (input) => {
+    const parent = user("msg_boundary_parent")
+    const message = assistant("msg_boundary_assistant", parent.id)
+    const result = transform(
+      [parent, message],
+      [
+        ...input.parts.map((value, index) => part(`prt_${String(index).padStart(2, "0")}`, message.id, value)),
+        part("prt_99", message.id, { type: "patch", hash: "patch", files: ["a.ts", "b.ts"] }),
+      ],
+    )
+    const data = result.messages[1].data
+    if (input.start === undefined) expect(data).not.toHaveProperty("snapshot.start")
+    if (input.start !== undefined) expect(data).toHaveProperty("snapshot.start", input.start)
+    if (input.end === undefined) expect(data).not.toHaveProperty("snapshot.end")
+    if (input.end !== undefined) expect(data).toHaveProperty("snapshot.end", input.end)
+    expect(data).toHaveProperty("snapshot.files", ["a.ts", "b.ts"])
+    expect(data).not.toHaveProperty("snapshotCoverage")
+  })
+  test("keeps all legacy authority unknown and retains failure/recovery evidence without per-step inference", () => {
+    const parent = user("msg_legacy_parent")
+    const finish = (id: string, owner: string, snapshot?: string) =>
+      part(id, owner, {
+        type: "step-finish",
+        reason: "stop",
+        snapshot,
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+    const complete = assistant("msg_legacy_complete", parent.id)
+    const hole = assistant("msg_legacy_hole", parent.id)
+    const pending = assistant("msg_legacy_pending", parent.id, { snapshotCoverage: { status: "pending" } })
+    const restored = assistant("msg_legacy_restored", parent.id, {
+      snapshotCoverage: { status: "restored", episodeID: "episode" },
+    })
+    const failed = assistant("msg_legacy_failed", parent.id, {
+      error: {
+        name: "SnapshotAuthorityError",
+        data: { operation: "capture_authority_barrier", barrier: true, message: "not covered" },
+      },
+    })
+    const result = transform(
+      [parent, complete, hole, pending, restored, failed],
+      [
+        part("prt_01", complete.id, { type: "step-start", snapshot: "first" }),
+        finish("prt_02", complete.id, "last"),
+        part("prt_01", hole.id, { type: "step-start", snapshot: "first" }),
+        finish("prt_02", hole.id, "middle"),
+        part("prt_03", hole.id, { type: "step-start" }),
+        finish("prt_04", hole.id),
+        part("prt_05", hole.id, { type: "step-start", snapshot: "later" }),
+        finish("prt_06", hole.id, "last"),
+      ],
+    )
+    const data = (id: string) => result.messages.find((message) => message.id === id)?.data
+    for (const message of [complete, hole, pending, restored, failed])
+      expect(data(message.id)).not.toHaveProperty("snapshotCoverage")
+    expect(data(hole.id)).toHaveProperty("snapshot", { start: "first", end: "last" })
+    expect(data(pending.id)).toHaveProperty("metadata.snapshotLegacy.status", "pending")
+    expect(data(restored.id)).toHaveProperty("metadata.snapshotLegacy.status", "restored")
+    expect(data(restored.id)).not.toHaveProperty("snapshotNotice.resumed")
+    expect(data(failed.id)).toHaveProperty("error.barrier", true)
+    for (const restoreFiles of [undefined, [], ["a.ts"]]) {
+      // The migration reads JSON column values: omitted is unknown, never an explicit undefined wire value.
+      const marker = {
+        messageID: parent.id,
+        snapshot: "original",
+        ...(restoreFiles === undefined ? {} : { restoreFiles }),
+      }
+      const migrated = transform([parent], [], Object.assign(session(), { revert: marker }))
+      expect(migrated.session.revert).toMatchObject({ messageID: parent.id, snapshot: "original" })
+      expect(migrated.session.revert?.restoreFiles?.map((file) => String(file))).toEqual(restoreFiles)
+    }
+    expect(() => transform([parent], [], Object.assign(session(), { revert: {} }))).toThrow("cannot discard")
+  })
   test("maps ordinary user text, agents, ignored fields, order, and timestamps", () => {
     const message = user("msg_000000000001aaaaaaaaaaaaaa", {
       system: "discard",
@@ -335,8 +462,18 @@ describe("V1Migration.transformSession", () => {
     const result = transform(
       [closure, marked],
       [
-        part("prt_44", closure.id, { type: "text", text: "Branch closed.", synthetic: true, metadata: { "acf.branch_closure": payload } }),
-        part("prt_45", marked.id, { type: "text", text: "Closed too.", synthetic: true, metadata: { "acf.branch_closure": payload } }),
+        part("prt_44", closure.id, {
+          type: "text",
+          text: "Branch closed.",
+          synthetic: true,
+          metadata: { "acf.branch_closure": payload },
+        }),
+        part("prt_45", marked.id, {
+          type: "text",
+          text: "Closed too.",
+          synthetic: true,
+          metadata: { "acf.branch_closure": payload },
+        }),
       ],
     )
     expect(result.messages[0].data).toEqual({
@@ -1284,7 +1421,7 @@ describe("V1Migration database workflow", () => {
           tokens_cache_read, tokens_cache_write, revert, agent, model, metadata, time_created, time_updated,
           time_compacting, time_archived
         ) VALUES (
-          'ses_test', 'global', 'test', '/tmp/test', 'Test', '1', 99, 99, 99, 99, 99, 99, '{}', 'preserved',
+          'ses_test', 'global', 'test', '/tmp/test', 'Test', '1', 99, 99, 99, 99, 99, 99, '{"messageID":"msg_saved","restoreFiles":[]}', 'preserved',
           '{"id":"selected","providerID":"selected-provider","variant":"selected-variant"}', '{"keep":true}',
           1, 2, 3, 4
         )`)
@@ -1334,7 +1471,7 @@ describe("V1Migration database workflow", () => {
           tokens_reasoning: 0,
           tokens_cache_read: 0,
           tokens_cache_write: 0,
-          revert: null,
+          revert: '{"messageID":"msg_saved","restoreFiles":[]}',
           time_created: 1,
           time_updated: 2,
           time_compacting: null,
@@ -1342,7 +1479,7 @@ describe("V1Migration database workflow", () => {
         })
         expect(yield* db.get(sql`SELECT cost, revert, time_compacting FROM session WHERE id = 'ses_test'`)).toEqual({
           cost: 99,
-          revert: "{}",
+          revert: '{"messageID":"msg_saved","restoreFiles":[]}',
           time_compacting: 3,
         })
         expect(yield* db.get(sql`SELECT value FROM kv WHERE key = 'migration.v1-v2'`)).toEqual({

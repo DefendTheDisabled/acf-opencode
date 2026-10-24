@@ -1,4 +1,14 @@
 const source = {
+  "ui.snapshot.title": "Snapshot",
+  "ui.snapshot.recovered": "Snapshot capture is working again.",
+  "ui.snapshot.acknowledge":
+    "Snapshot capture is failing. Capture failure prevents /undo from reverting file changes made during affected turns. Details are in the transcript.",
+  "ui.snapshot.acknowledgeRecovered":
+    "Snapshot capture failed and is working again. Capture failure prevents /undo from reverting file changes made during affected turns. Details are in the transcript.",
+  "ui.snapshot.previewUnavailable": "File preview unavailable.",
+  "ui.snapshot.messagesOnly": "Only message history was changed; file snapshots were unavailable.",
+  "ui.snapshot.selectedFiles.one": "{{count}} selected file.",
+  "ui.snapshot.selectedFiles.other": "{{count}} selected files.",
   "ui.sessionReview.title": "Session changes",
   "ui.sessionReview.title.git": "Git changes",
   "ui.sessionReview.title.branch": "Branch changes",

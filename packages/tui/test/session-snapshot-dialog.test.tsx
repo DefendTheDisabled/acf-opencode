@@ -1,0 +1,292 @@
+import { expect, test } from "bun:test"
+import { readFile, stat } from "node:fs/promises"
+import path from "node:path"
+import { createAppFixture } from "./fixture/app"
+import { tmpdir } from "./fixture/fixture"
+import { directory, json } from "./fixture/tui-client"
+
+function info(id: string) {
+  return {
+    id,
+    title: "Snapshot undo",
+    projectID: "proj_test",
+    location: { directory },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 0, updated: 0 },
+  }
+}
+
+test.each([false, true])(
+  "message-action undo changes the composer only after successful admission (%s)",
+  async (success) => {
+    const id = `ses_snapshot_dialog_${crypto.randomUUID()}`
+    const session = info(id)
+    const requested = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<Response>()
+    const staged = { messageID: "msg_boundary", restoreFiles: [], files: [] }
+    await using setup = await createAppFixture({
+      width: 100,
+      height: 30,
+      config: { animations: false, tabs: { enabled: false } },
+      args: { sessionID: id },
+      fetch: (url) => {
+        if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+        if (url.pathname === `/api/session/${id}`) return json({ data: session })
+        if (url.pathname === `/api/session/${id}/inbox`) return json({ data: [] })
+        if (url.pathname === `/api/session/${id}/message`)
+          return json({
+            data: [{ id: "msg_boundary", type: "user", text: "Earlier input", time: { created: 1 } }],
+            cursor: {},
+          })
+        if (url.pathname === `/api/session/${id}/revert/stage`) {
+          requested.resolve()
+          return response.promise
+        }
+      },
+    })
+    await setup.ready
+    try {
+      await setup.waitForFrame((frame) => frame.includes("Earlier input"))
+      await setup.mockInput.typeText("Keep this draft")
+      await setup.waitForFrame(() => setup.renderer.currentFocusedEditor?.plainText === "Keep this draft")
+      const editor = setup.renderer.currentFocusedEditor
+      const click = async (text: string) => {
+        const frame = await setup.waitForFrame((value) => value.includes(text))
+        const lines = frame.split("\n")
+        const row = lines.findIndex((line) => line.includes(text))
+        await setup.mockMouse.click(lines[row]!.indexOf(text) + 2, row)
+      }
+      await click("Earlier input")
+      await click("Revert")
+      await requested.promise
+      await setup.waitForVisualIdle({ quietFrames: 1 })
+      expect(editor?.plainText).toBe("Keep this draft")
+      response.resolve(
+        success
+          ? json({ data: staged })
+          : json(
+              {
+                _tag: "SnapshotRefusalError",
+                reason: "incomplete_coverage",
+                sessionID: id,
+                message:
+                  "Undo refused: Snapshot coverage is incomplete or cannot be verified in the selected range. No files or messages were changed.",
+              },
+              { status: 409 },
+            ),
+      )
+      if (success) await setup.waitForFrame(() => editor?.plainText === "Earlier input")
+      if (!success) await setup.waitForFrame((frame) => frame.includes("Undo refused"))
+      expect(editor?.plainText).toBe(success ? "Earlier input" : "Keep this draft")
+    } finally {
+      response.resolve(json({ data: staged }))
+    }
+  },
+)
+
+test.each(["dialog", "permission", "form"] as const)(
+  "Snapshot acknowledgement waits for %s, retains recovery, and persists only actual confirmation",
+  async (blocker) => {
+    await using temporary = await tmpdir()
+    const id = `ses_snapshot_ack_${crypto.randomUUID()}`
+    const session = info(id)
+    const notice = {
+      scope: "fixture-scope",
+      episode: crypto.randomUUID(),
+      ordinal: 1,
+      fingerprint: "capture:prepare",
+      condition: "capture (prepare)",
+      notice: "first" as const,
+      text: "Snapshot capture failed — capture (prepare).\nCapture failure prevents /undo from reverting file changes made during this turn.",
+      acknowledge: true,
+    }
+    const user = { id: "msg_boundary", type: "user", text: "Earlier input", time: { created: 0 } }
+    const failure = {
+      id: "msg_snapshot",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "test", id: "test" },
+      content: [],
+      time: { created: 1 },
+      snapshotCoverage: { status: "uncovered" },
+      snapshotNotice: notice,
+    }
+    const recovered = {
+      ...failure,
+      finish: "stop",
+      cost: 0,
+      tokens: session.tokens,
+      time: { created: 1, completed: 2 },
+      snapshotNotice: { ...notice, resumed: true },
+    }
+    const permission = { id: "per_snapshot", sessionID: id, action: "shell", resources: ["fixture-only command"] }
+    const form = {
+      id: "frm_snapshot",
+      sessionID: id,
+      title: "Fixture question",
+      fields: [{ key: "answer", type: "string", title: "Answer" }],
+    }
+    let blocked = true
+    let registered = false
+    let repaired = false
+    const fetch = (url: URL) => {
+      if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+      if (url.pathname === `/api/session/${id}`) return json({ data: session })
+      if (url.pathname === `/api/session/${id}/inbox`) return json({ data: [] })
+      if (url.pathname === `/api/session/${id}/message`)
+        return json({ data: [user, ...(registered ? [repaired ? recovered : failure] : [])], cursor: {} })
+      if (url.pathname === `/api/session/${id}/permission`)
+        return json({ data: blocked && blocker === "permission" ? [permission] : [] })
+      if (url.pathname === `/api/session/${id}/form`) return json({ data: blocked && blocker === "form" ? [form] : [] })
+    }
+    const key = JSON.stringify([notice.scope, notice.episode])
+    const acknowledgement = path.join(temporary.path, "test", "tui", "snapshot-acknowledgements.json")
+    const exists = () =>
+      stat(acknowledgement).then(
+        () => true,
+        () => false,
+      )
+    const recorded = () =>
+      readFile(acknowledgement, "utf8")
+        .then((text) => JSON.parse(text) as Record<string, unknown>)
+        .catch(() => ({}) as Record<string, unknown>)
+    {
+      await using setup = await createAppFixture({
+        width: 120,
+        height: 45,
+        state: temporary.path,
+        config: { animations: false, tabs: { mode: "off" }, session: { sidebar: "hide" } },
+        args: { sessionID: id },
+        fetch,
+      })
+      await setup.ready
+      if (blocker === "dialog") {
+        const frame = await setup.waitForFrame((frame) => frame.includes("Earlier input"))
+        const lines = frame.split("\n")
+        const row = lines.findIndex((line) => line.includes("Earlier input"))
+        await setup.mockMouse.click(lines[row]!.indexOf("Earlier input") + 2, row)
+        await setup.waitForFrame((frame) => frame.includes("Revert"))
+      }
+      if (blocker !== "dialog")
+        await setup.waitForFrame((frame) => frame.includes(blocker === "form" ? form.title : permission.resources[0]!))
+      registered = true
+      setup.events.emit({
+        id: "evt_snapshot_failed",
+        created: 1,
+        type: "session.step.started",
+        durable: { aggregateID: id, seq: 1, version: 1 },
+        data: {
+          sessionID: id,
+          assistantMessageID: failure.id,
+          agent: "build",
+          model: failure.model,
+          started: 1,
+          snapshotCoverage: { status: "uncovered" },
+          snapshotNotice: notice,
+        },
+      })
+      await setup.waitForFrame((frame) => frame.includes("Snapshot capture failed"))
+      expect(setup.captureCharFrame()).not.toContain("Details are in the transcript.")
+      expect(await exists()).toBe(false)
+      repaired = true
+      setup.events.emit({
+        id: "evt_snapshot_recovered",
+        created: 2,
+        type: "session.step.ended",
+        durable: { aggregateID: id, seq: 2, version: 1 },
+        data: {
+          sessionID: id,
+          assistantMessageID: failure.id,
+          finish: "stop",
+          cost: 0,
+          tokens: session.tokens,
+          snapshotCoverage: { status: "uncovered" },
+          snapshotNotice: recovered.snapshotNotice,
+        },
+      })
+      await setup.waitForFrame((frame) => frame.includes("Snapshot capture is working again."))
+      expect(setup.captureCharFrame()).not.toContain("Details are in the transcript.")
+      expect(await exists()).toBe(false)
+      blocked = false
+      if (blocker === "dialog") setup.mockInput.pressEscape()
+      if (blocker === "permission")
+        setup.events.emit({
+          id: "evt_permission_replied",
+          created: 3,
+          type: "permission.replied",
+          data: { sessionID: id, requestID: permission.id, reply: "once" },
+        })
+      if (blocker === "form")
+        setup.events.emit({
+          id: "evt_form_replied",
+          created: 3,
+          type: "form.replied",
+          data: { sessionID: id, id: form.id, answer: {} },
+        })
+      await setup.waitForFrame((frame) => frame.includes("Snapshot capture failed and is working again."))
+      expect(await exists()).toBe(false)
+      setup.mockInput.pressEnter()
+      await setup.waitForFrame((frame) => !frame.includes("Snapshot capture failed and is working again."))
+      // Persistence is asynchronous disk work, not a frame budget. Wait for its actual atomic file publication.
+      const deadline = Date.now() + 2000
+      while ((await recorded())[key] !== true && Date.now() < deadline) await Bun.sleep(10)
+      expect((await recorded())[key]).toBe(true)
+    }
+    {
+      await using setup = await createAppFixture({
+        width: 120,
+        height: 45,
+        state: temporary.path,
+        config: { animations: false, tabs: { mode: "off" }, session: { sidebar: "hide" } },
+        args: { sessionID: id },
+        fetch,
+      })
+      await setup.ready
+      const frame = await setup.waitForFrame((frame) => frame.includes("Snapshot capture is working again."))
+      expect(frame).not.toContain("Snapshot capture failed and is working again.")
+      expect(frame).not.toContain("Details are in the transcript.")
+    }
+  },
+)
+
+test.each([
+  { name: "unavailable preview", restoreFiles: ["a.ts"], snapshot: "saved", preview: true, messagesOnly: false },
+  { name: "known empty preview", restoreFiles: [], files: [], preview: false, messagesOnly: false },
+  { name: "messages-only history", restoreFiles: [], files: [], preview: false, messagesOnly: true },
+])("renders $name without conflating missing and empty file lists", async (fixture) => {
+  const id = `ses_snapshot_preview_${crypto.randomUUID()}`
+  const session = {
+    ...info(id),
+    revert: {
+      messageID: "msg_boundary",
+      restoreFiles: fixture.restoreFiles,
+      files: fixture.files,
+      snapshot: fixture.snapshot,
+      messagesOnly: fixture.messagesOnly,
+    },
+  }
+  await using setup = await createAppFixture({
+    width: 120,
+    height: 35,
+    config: { animations: false, tabs: { mode: "off" }, session: { sidebar: "hide" } },
+    args: { sessionID: id },
+    fetch: (url) => {
+      if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+      if (url.pathname === `/api/session/${id}`) return json({ data: session })
+      if (url.pathname === `/api/session/${id}/inbox`) return json({ data: [] })
+      if (url.pathname === `/api/session/${id}/message`)
+        return json({
+          data: [{ id: "msg_boundary", type: "user", text: "Earlier input", time: { created: 1 } }],
+          cursor: {},
+        })
+    },
+  })
+  await setup.ready
+  const frame = await setup.waitForFrame((frame) => frame.includes("1 message reverted"))
+  expect(frame.includes("File preview unavailable.")).toBe(fixture.preview)
+  expect(frame.includes("Only message history was changed; file snapshots were unavailable.")).toBe(
+    fixture.messagesOnly,
+  )
+  if (fixture.preview) expect(frame).toContain("1 selected file.")
+})

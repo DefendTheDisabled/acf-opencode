@@ -14,6 +14,7 @@ import { SessionMessage } from "../message.js"
 import { SessionHistory } from "../history.js"
 import { SessionRecentText } from "../recent-text.js"
 import type { FileAttachment } from "@opencode/schema/prompt"
+import { SessionSnapshot } from "../snapshot-coverage.js"
 
 const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
 
@@ -290,8 +291,12 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
       ]
     case "assistant":
       // Refused content is never replayed (CP-ocp-053 §3.7); the row stays stored as diagnostic data.
-      if (SessionRecentText.refused(message)) return []
-      return assistant(message, model, providerMetadataKey)
+      return [
+        ...(SessionRecentText.refused(message) ? [] : assistant(message, model, providerMetadataKey)),
+        ...(message.snapshotNotice?.resumed
+          ? [Message.make({ role: "user", content: SessionSnapshot.RECOVERED })]
+          : []),
+      ]
     case "compaction": {
       if (message.status !== "completed") return []
       // History selection only keeps native windows the target model can replay.

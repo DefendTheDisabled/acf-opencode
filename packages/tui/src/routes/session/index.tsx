@@ -10,6 +10,7 @@ import {
   onCleanup,
   Show,
   Switch,
+  untrack,
   type Accessor,
 } from "solid-js"
 import path from "node:path"
@@ -73,6 +74,8 @@ import { DialogFork } from "./dialog-fork"
 import { DialogTimeline } from "./dialog-timeline"
 import { DialogGoUpsell } from "../../component/dialog-go-upsell"
 import { useStorage } from "../../context/storage"
+import { DialogAlert } from "../../ui/dialog-alert"
+import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { Composer } from "./composer"
 import { DialogSessionTree } from "./dialog-session-tree"
 import { SubagentHeader } from "./header"
@@ -661,6 +664,48 @@ export function Session(props: {
   })
   const dialog = useDialog()
   const storage = useStorage()
+  const [snapshotAcknowledged, acknowledgeSnapshot] = storage.store<Record<string, boolean>>(
+    "snapshot-acknowledgements",
+    { initial: {} },
+  )
+  const confirmedSnapshots = new Set<string>()
+  const snapshotDialog = { key: "" }
+  onCleanup(() => {
+    if (dialog.key === snapshotDialog) dialog.clear()
+  })
+  const snapshotPending = () =>
+    SnapshotNotices.pending(
+      messages().flatMap((message) => (message.type === "assistant" ? [message] : [])),
+      (key) => snapshotAcknowledged[key] === true || confirmedSnapshots.has(key),
+    )
+  createEffect(() => {
+    const pending = snapshotPending()
+    const blocked = permissions().length > 0 || forms().length > 0
+    if (dialog.key === snapshotDialog && (!pending || pending.key !== snapshotDialog.key || blocked)) {
+      dialog.clear()
+      return
+    }
+    if (!pending || blocked || dialog.stack.length > 0) return
+    snapshotDialog.key = pending.key
+    untrack(() =>
+      dialog.replace(
+        () => (
+          <DialogAlert
+            title="Snapshot"
+            message={SnapshotNotices.acknowledge(snapshotPending()?.recovered ?? pending.recovered)}
+            onConfirm={() => {
+              confirmedSnapshots.add(pending.key)
+              void acknowledgeSnapshot((draft) => {
+                draft[pending.key] = true
+              }).catch(() => undefined)
+            }}
+          />
+        ),
+        undefined,
+        { key: snapshotDialog },
+      ),
+    )
+  })
   const [goUpsell, updateGoUpsell] = storage.store<{ lastSeenAt?: number; dontShow?: boolean }>("go-upsell", {
     initial: {},
   })
@@ -1684,7 +1729,9 @@ export function Session(props: {
                 <Show when={session()?.revert?.messageID}>
                   <RevertMessage
                     count={messagesFromRevert().filter((message) => message.type === "user").length}
-                    files={session()!.revert!.files ?? []}
+                    files={session()!.revert!.files}
+                    restoreFiles={session()!.revert!.restoreFiles}
+                    messagesOnly={session()!.revert!.messagesOnly}
                   />
                 </Show>
                 <Show when={navigationSlack()}>
@@ -2162,6 +2209,13 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
   const freeLimit = createMemo(() => props.message.error?.type === "provider.free-limit")
   return (
     <>
+      <For each={SnapshotNotices.lines(props.message)}>
+        {(text) => (
+          <box paddingLeft={3}>
+            <text fg={theme.text.feedback.warning.base}>{text}</text>
+          </box>
+        )}
+      </For>
       <Show when={props.message.error && !interrupted() && !props.message.retry}>
         <Show
           when={freeLimit()}
@@ -2391,7 +2445,9 @@ function CompactionQueued() {
 
 function RevertMessage(props: {
   count: number
-  files: ReadonlyArray<{
+  restoreFiles?: readonly string[]
+  messagesOnly?: boolean
+  files?: ReadonlyArray<{
     readonly file: string
     readonly status: "added" | "modified" | "deleted"
     readonly additions: number
@@ -2435,7 +2491,18 @@ function RevertMessage(props: {
         <text fg={theme.text.muted}>
           {props.count} message{props.count === 1 ? "" : "s"} reverted
         </text>
-        <Show when={props.files.length > 0}>
+        <Show when={props.messagesOnly}>
+          <text fg={theme.text.muted}>{SnapshotNotices.messagesOnly}</text>
+        </Show>
+        <Show when={props.files === undefined}>
+          <text fg={theme.text.muted}>
+            {SnapshotNotices.previewUnavailable}
+            {props.restoreFiles === undefined
+              ? ""
+              : ` ${props.restoreFiles.length} selected file${props.restoreFiles.length === 1 ? "" : "s"}.`}
+          </text>
+        </Show>
+        <Show when={(props.files?.length ?? 0) > 0}>
           <box paddingTop={1} paddingBottom={1} flexDirection="column">
             <For each={props.files}>
               {(file) => (

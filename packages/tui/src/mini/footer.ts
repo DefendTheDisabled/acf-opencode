@@ -747,7 +747,7 @@ export class RunFooter implements FooterApi {
     const desired =
       type === "permission"
         ? this.base + PERMISSION_ROWS
-        : type === "form"
+        : type === "form" || type === "snapshot"
           ? this.base + FORM_ROWS
           : ["command", "skill", "agent", "model", "variant", "settings"].includes(route)
             ? 1 + panel.frame + panel.limit

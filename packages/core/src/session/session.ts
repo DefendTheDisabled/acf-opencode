@@ -165,24 +165,29 @@ export const make = Effect.fn("Session.make")(function* () {
             type: "user",
             delivery: input.delivery ?? "steer",
           })
-          if (existing) return existing
-          const item = yield* restore(
-            SessionPrompt.prepare({ session, messageID, input }).pipe(
-              Effect.provideService(Instance.Service, instances),
-              Effect.provideService(FSUtil.Service, fs),
-            ),
+          const item = existing
+            ? undefined
+            : yield* restore(
+                SessionPrompt.prepare({ session, messageID, input }).pipe(
+                  Effect.provideService(Instance.Service, instances),
+                  Effect.provideService(FSUtil.Service, fs),
+                ),
+              )
+          return yield* SessionInbox.serialized(
+            sessionID,
+            Effect.gen(function* () {
+              const fresh = yield* get(sessionID)
+              if (item)
+                yield* SessionRevert.commitUnlocked(bus, fresh).pipe(Effect.provideService(Database.Service, database))
+              const admitted = item ? yield* admission.admit({ id: messageID, sessionID, item }) : existing
+              if (input.resume !== false && (item || !fresh.revert)) yield* execution.wake(sessionID)
+              if (!admitted) return yield* new PromptConflictError({ sessionID, messageID })
+              return admitted
+            }),
           )
-          // Commit a staged revert only after preparation succeeds, before admitting new work.
-          if (session.revert) yield* SessionRevert.commit(bus, session)
-          return yield* admission.admit({
-            id: messageID,
-            sessionID: session.id,
-            item,
-          })
         }).pipe(
           Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
         )
-        if (input.resume !== false) yield* execution.wake(sessionID)
         return admitted
       }),
     ),
@@ -236,6 +241,7 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { messageID?: SessionMessage.ID; skill: Skill.ID; resume?: boolean },
   ) {
     const session = yield* get(sessionID)
+    if (input.resume !== false && session.revert) return yield* SessionRevert.refused("staged_resume")
     const skill = yield* SessionSkill.get({ session, skill: input.skill }).pipe(
       Effect.provideService(Instance.Service, instances),
     )
@@ -258,27 +264,35 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
-    const session = yield* get(sessionID)
-    if (session.revert) yield* SessionRevert.commit(bus, session)
     const inputID = input.id ?? SessionMessage.ID.create()
-    const admitted = yield* admission
-      .admitCompaction({
-        id: inputID,
-        sessionID,
-        delivery: input.delivery ?? "steer",
-      })
-      .pipe(
-        Effect.catchTag("SessionInbox.LifecycleConflict", () => new CompactionConflictError({ sessionID, inputID })),
-      )
-    yield* execution.wake(sessionID)
-    return admitted
+    return yield* SessionInbox.serialized(
+      sessionID,
+      Effect.gen(function* () {
+        const fresh = yield* get(sessionID)
+        yield* SessionRevert.commitUnlocked(bus, fresh).pipe(Effect.provideService(Database.Service, database))
+        const admitted = yield* admission
+          .admitCompactionUnlocked({
+            id: inputID,
+            sessionID,
+            delivery: input.delivery ?? "steer",
+          })
+          .pipe(
+            Effect.catchTag(
+              "SessionInbox.LifecycleConflict",
+              () => new CompactionConflictError({ sessionID, inputID }),
+            ),
+          )
+        yield* execution.wake(sessionID)
+        return admitted
+      }),
+    )
   })
   const wait = Effect.fn("Session.wait")(function* (sessionID: SessionSchema.ID) {
     yield* get(sessionID)
     yield* execution.awaitIdle(sessionID)
   })
   const resume = Effect.fn("Session.resume")(function* (sessionID: SessionSchema.ID) {
-    yield* get(sessionID)
+    if ((yield* get(sessionID)).revert) return yield* SessionRevert.refused("staged_resume")
     yield* execution.resume(sessionID)
   })
   const synthetic = Effect.fn("Session.synthetic")(
@@ -352,27 +366,42 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { messageID: SessionMessage.ID; files?: boolean },
   ) {
-    const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    return yield* SessionRevert.stage({ session, messageID: input.messageID, files: input.files }).pipe(
-      Effect.provideService(Instance.Service, instances),
-      Effect.provideService(Database.Service, database),
-      Effect.provideService(Bus.Service, bus),
+    return yield* SessionInbox.serialized(
+      sessionID,
+      Effect.gen(function* () {
+        const session = yield* get(sessionID)
+        if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+        return yield* SessionRevert.stage({ session, messageID: input.messageID, files: input.files }).pipe(
+          Effect.provideService(Instance.Service, instances),
+          Effect.provideService(Database.Service, database),
+          Effect.provideService(Bus.Service, bus),
+        )
+      }),
     )
   })
   const clear = Effect.fn("Session.revert.clear")(function* (sessionID: SessionSchema.ID) {
-    const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    yield* SessionRevert.clear(session).pipe(
-      Effect.provideService(Instance.Service, instances),
-      Effect.provideService(Bus.Service, bus),
+    return yield* SessionInbox.serialized(
+      sessionID,
+      Effect.gen(function* () {
+        const session = yield* get(sessionID)
+        if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+        yield* SessionRevert.clear(session).pipe(
+          Effect.provideService(Instance.Service, instances),
+          Effect.provideService(Bus.Service, bus),
+        )
+        return yield* execution.wake(sessionID)
+      }),
     )
-    return yield* execution.wake(sessionID)
   })
   const commit = Effect.fn("Session.revert.commit")(function* (sessionID: SessionSchema.ID) {
-    const session = yield* get(sessionID)
-    if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    return yield* SessionRevert.commit(bus, session)
+    return yield* SessionInbox.serialized(
+      sessionID,
+      Effect.gen(function* () {
+        const session = yield* get(sessionID)
+        if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
+        return yield* SessionRevert.commitUnlocked(bus, session).pipe(Effect.provideService(Database.Service, database))
+      }),
+    )
   })
   const revert = { stage, clear, commit }
   const operations = {

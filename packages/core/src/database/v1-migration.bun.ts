@@ -17,6 +17,7 @@ import path from "node:path"
 import type { Database as SQLiteDatabase } from "bun:sqlite"
 import { Project } from "@opencode/schema/project"
 import { Agent } from "@opencode/schema/agent"
+import { PersistedRevert } from "@opencode/schema/session-revert"
 
 /** v1's branch-closure record marker (CP-ocp-023), kept on import (CP-ocp-066 C-2). */
 const CLOSURE_KEY = "acf.branch_closure"
@@ -226,6 +227,11 @@ const decodePart = Schema.decodeUnknownOption(SessionV1.Part)
 let runtimeState: RuntimeState = { status: "idle" }
 
 export function transformSession(input: TransformInput): TransformResult {
+  const revert =
+    input.session.revert === null
+      ? null
+      : Option.getOrUndefined(Schema.decodeUnknownOption(PersistedRevert)(input.session.revert))
+  if (revert === undefined) throw new Error("Invalid legacy Snapshot revert; migration cannot discard its saved state")
   const warnings: Warning[] = []
   const messages = input.messages
     .map((row) => {
@@ -415,11 +421,16 @@ export function transformSession(input: TransformInput): TransformResult {
         if (part.type !== "tool") return []
         return [migrateTool(part, item.row.time_created)]
       })
-      const start =
-        owned.flatMap((part) => (part.type === "step-start" && part.snapshot ? [part.snapshot] : []))[0] ??
-        owned.flatMap((part) => (part.type === "snapshot" ? [part.snapshot] : []))[0] ??
-        owned.flatMap((part) => (part.type === "patch" ? [part.hash] : []))[0]
-      const end = owned.flatMap((part) => (part.type === "step-finish" && part.snapshot ? [part.snapshot] : [])).at(-1)
+      const steps = owned.filter((part) => part.type === "step-start" || part.type === "step-finish")
+      const first = steps[0]
+      const start = steps.length
+        ? first?.type === "step-start"
+          ? first.snapshot
+          : undefined
+        : (owned.flatMap((part) => (part.type === "snapshot" ? [part.snapshot] : []))[0] ??
+          owned.flatMap((part) => (part.type === "patch" ? [part.hash] : []))[0])
+      const last = steps.at(-1)
+      const end = last?.type === "step-finish" ? last.snapshot : undefined
       const snapshotFiles = Array.from(new Set(owned.flatMap((part) => (part.type === "patch" ? part.files : []))))
       const finish = normalizeFinish(assistant.finish)
       return [
@@ -433,6 +444,8 @@ export function transformSession(input: TransformInput): TransformResult {
             variant: assistant.variant ?? "default",
           },
           content,
+          // DD-2 keeps every imported interval unstamped; old failure/recovery evidence remains diagnostic.
+          ...(assistant.snapshotCoverage ? { metadata: { snapshotLegacy: assistant.snapshotCoverage } } : {}),
           ...(start || end || snapshotFiles.length
             ? {
                 snapshot: {
@@ -505,7 +518,7 @@ export function transformSession(input: TransformInput): TransformResult {
       tokens_reasoning: assistants.reduce((total, item) => total + item.tokens.reasoning, 0),
       tokens_cache_read: assistants.reduce((total, item) => total + item.tokens.cache.read, 0),
       tokens_cache_write: assistants.reduce((total, item) => total + item.tokens.cache.write, 0),
-      revert: null,
+      revert,
       time_compacting: null,
     },
     watermark: migrated.length - 1,
@@ -1051,20 +1064,22 @@ function migrateError(error: NonNullable<(typeof SessionV1.Assistant.Type)["erro
         ? "The model exceeded its output limit"
         : error.name
   const type =
-    error.name === "ProviderAuthError"
-      ? "provider.auth"
-      : error.name === "ContentFilterError"
-        ? "provider.content-filter"
-        : error.name === "ContextOverflowError"
-          ? "provider.invalid-request"
-          : error.name === "StructuredOutputError" || error.name === "MessageOutputLengthError"
-            ? "provider.invalid-output"
-            : error.name === "MessageAbortedError"
-              ? "aborted"
-              : error.name === "APIError"
-                ? "provider.error"
-                : "unknown"
-  return { type, message }
+    error.name === "SnapshotAuthorityError"
+      ? "snapshot.authority"
+      : error.name === "ProviderAuthError"
+        ? "provider.auth"
+        : error.name === "ContentFilterError"
+          ? "provider.content-filter"
+          : error.name === "ContextOverflowError"
+            ? "provider.invalid-request"
+            : error.name === "StructuredOutputError" || error.name === "MessageOutputLengthError"
+              ? "provider.invalid-output"
+              : error.name === "MessageAbortedError"
+                ? "aborted"
+                : error.name === "APIError"
+                  ? "provider.error"
+                  : "unknown"
+  return { type, message, ...(error.name === "SnapshotAuthorityError" ? { barrier: error.data.barrier } : {}) }
 }
 
 function normalizeFinish(finish: string | undefined) {

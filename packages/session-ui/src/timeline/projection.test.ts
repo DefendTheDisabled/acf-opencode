@@ -6,6 +6,7 @@ import type {
   SessionMessageInfo,
 } from "@opencode/client/promise"
 import { createStore } from "solid-js/store"
+import { timelinePresets, type TimelineDetail } from "./detail"
 import {
   createTimelineProjection,
   reasoningHeading,
@@ -51,6 +52,36 @@ const part = (key: string, partID: string) =>
 const user = (userMessageID = "user-1") => new TimelineRow.UserMessage({ userMessageID })
 
 const keys = (rows: TimelineRow.TimelineRow[]) => rows.map(TimelineRow.key)
+
+test("snapshot notices retain empty steps and split content chronologically, without grouping them away", () => {
+  const message: SessionMessageAssistant = {
+    id: "snapshot",
+    type: "assistant",
+    agent: "build",
+    model: { id: "model", providerID: "provider" },
+    content: [],
+    time: { created: 1 },
+    snapshotCoverage: { status: "uncovered" },
+  }
+  const project = (detail?: TimelineDetail) =>
+    Timeline.constructSessionMessageRows([message], false, { type: "idle" }, undefined, false, false, undefined, detail)
+      .rows
+  expect(project()).toEqual([])
+  message.snapshotNotice = {
+    scope: "scope",
+    episode: "episode",
+    fingerprint: "capture:prepare",
+    condition: "capture (prepare)",
+    notice: "first",
+    text: "Snapshot capture failed — capture (prepare).",
+    acknowledge: true,
+  }
+  expect(keys(project())).toEqual(["notice:snapshot"])
+  for (const preset of timelinePresets.filter((preset) => ["detailed", "text-only"].includes(preset.id)))
+    expect(keys(project(preset.value))).toEqual(["notice:snapshot"])
+  message.content = [{ type: "text", text: "Independent provider response" }]
+  expect(keys(project())).toEqual(["assistant-part:part:part:snapshot:snapshot:text:0", "notice:snapshot"])
+})
 
 describe("Timeline.resolveContent", () => {
   const assistant = (content: SessionMessageAssistant["content"]): SessionMessageAssistant => ({

@@ -86,8 +86,12 @@ it.live("serves turn diffs by user message with range validation", () =>
 
     expect(yield* diff()).toEqual({ status: 200, body: { data: [] } })
     expect((yield* request(`/api/session/${sessionID}/prompt`, { id: ids.user, text: "prompt" })).status).toBe(200)
-    // Not a git repository, so steps record no snapshots and the turn has no diff.
-    expect(yield* diff(`?from=${ids.user}&context=3`)).toEqual({ status: 200, body: { data: [] } })
+    // Not a git repository, so the steps record no snapshots. CP-ocp-069 (B2) refuses the preview of a turn without
+    // a start snapshot instead of reporting no changed files: the turn's tools may still have changed files.
+    expect(yield* diff(`?from=${ids.user}&context=3`)).toMatchObject({
+      status: 409,
+      body: { _tag: "SnapshotRefusalError", reason: "incomplete_coverage", message: "File preview unavailable." },
+    })
     expect(yield* diff(`?from=${ids.assistant}`)).toMatchObject({
       status: 400,
       body: { _tag: "InvalidRequestError", field: "from" },
