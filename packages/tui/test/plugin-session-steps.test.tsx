@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import path from "node:path"
 import { createPluginContext, type Dispose, type Registry, type usePluginHost } from "../src/plugin/api"
-import { createSessionSteps, SessionStepError } from "../src/plugin/steps"
+import {
+  createAttachableSessionSteps,
+  createSessionSteps,
+  SESSION_STEP_TIMEOUT_MS,
+  SESSION_STEP_WAIT_MS,
+  SessionStepError,
+  STARTUP_WARNING,
+} from "../src/plugin/steps"
 import { createAppFixture } from "./fixture/app"
 import type { SessionStepsControl } from "./fixture/plugin/session-steps/tui"
 import { directory, json, type FetchHandler } from "./fixture/tui-client"
@@ -93,20 +100,71 @@ describe("createSessionSteps", () => {
     expect(log).toEqual(["ses_a -> ses_b"])
   })
 
-  test("a startup that does not finish in time, or fails, is a failed step: the creation is abandoned, the fork warned", async () => {
+  test("a startup that does not finish in time, or fails, lets the creation proceed with a warning; the fork is warned", async () => {
     for (const make of [() => new Promise<void>(() => {}), () => Promise.reject(new Error("inventory failed"))]) {
       const startup = make()
       startup.catch(() => undefined)
-      const steps = createSessionSteps({ loading: () => startup, failed: none, timeoutMs: 20 })
-      const error = await steps.beforeCreate("ses_a")?.catch((error: unknown) => error)
-      expect(error).toBeInstanceOf(SessionStepError)
-      const message = (error as SessionStepError).failures[0]?.message
-      expect((error as SessionStepError).failures).toEqual([{ plugin: "plugin startup", message: message as string }])
-      expect(message).toMatch(/did not finish within 0\.02 s|inventory failed/)
-      expect(await steps.afterFork("ses_b", "ses_a")).toEqual([
-        { plugin: "plugin startup", message: message as string },
-      ])
+      const warned: string[] = []
+      const steps = createSessionSteps({
+        loading: () => startup,
+        failed: none,
+        waitMs: 20,
+        warn: (message) => warned.push(message),
+      })
+      const ran: string[] = []
+      steps.register("beforeCreate", "present", (input) => {
+        ran.push(input.sessionID)
+      })
+      // The present step still ran; the creation goes on without the steps it waited for.
+      await steps.beforeCreate("ses_a")
+      expect(ran).toEqual(["ses_a"])
+      expect(warned).toEqual([STARTUP_WARNING])
+      const fork = await steps.afterFork("ses_b", "ses_a")
+      expect(fork).toHaveLength(1)
+      expect(fork?.[0]?.plugin).toBe("plugin startup")
+      expect(fork?.[0]?.message).toMatch(/did not finish within 0\.02 s|inventory failed/)
     }
+  })
+
+  test("a present step that refuses while startup runs out still abandons the creation", async () => {
+    const warned: string[] = []
+    const steps = createSessionSteps({
+      loading: () => new Promise<void>(() => {}),
+      failed: none,
+      waitMs: 20,
+      warn: (message) => warned.push(message),
+    })
+    steps.register("beforeCreate", "refuses", () => Promise.reject(new Error("no pin")))
+    const error = await steps.beforeCreate("ses_a")?.catch((error: unknown) => error)
+    expect((error as SessionStepError).failures).toEqual([{ plugin: "refuses", message: "no pin" }])
+    expect(warned).toEqual([STARTUP_WARNING])
+  })
+
+  test("the startup wait has its own bound, longer than a step's", async () => {
+    const startup = Promise.withResolvers<void>()
+    let loading: Promise<void> | undefined = startup.promise
+    const warned: string[] = []
+    const steps = createSessionSteps({
+      loading: () => loading,
+      failed: none,
+      timeoutMs: 20,
+      waitMs: 2_000,
+      warn: (message) => warned.push(message),
+    })
+    const pending = steps.beforeCreate("ses_a")
+    const log: string[] = []
+    steps.register("beforeCreate", "late", (input) => {
+      log.push(input.sessionID)
+    })
+    // Longer than a step may take, well within the wait.
+    await Bun.sleep(150)
+    loading = undefined
+    startup.resolve()
+    await pending
+    expect(log).toEqual(["ses_a"])
+    expect(warned).toEqual([])
+    expect(SESSION_STEP_WAIT_MS).toBeGreaterThanOrEqual(15_000)
+    expect(SESSION_STEP_TIMEOUT_MS).toBe(5_000)
   })
 
   test("a step registered before startup ends starts at once; one registered while waiting runs after it, each once", async () => {
@@ -225,24 +283,63 @@ describe("createSessionSteps", () => {
     expect(log).toEqual(["first ses_a", "second ses_a"])
   })
 
-  test("a plugin whose creation step failed to load again fails the creation; a failed plugin with no such step and one turned off do not", async () => {
+  test("a plugin whose creation step failed to load again lets creations proceed, warning on each; a failed plugin with no such step and one turned off do not warn", async () => {
     let failed: string[] = []
-    const steps = createSessionSteps({ loading: loaded, failed: () => failed, settling: async () => undefined })
+    const warned: string[] = []
+    const steps = createSessionSteps({
+      loading: loaded,
+      failed: () => failed,
+      settling: async () => undefined,
+      warn: (message) => warned.push(message),
+    })
     const off = steps.register("beforeCreate", "claude", () => {})
     // A reload removes the step and its replacement fails to load.
     off()
     failed = ["claude"]
-    const error = await steps.beforeCreate("ses_a")?.catch((error: unknown) => error)
-    expect(error).toBeInstanceOf(SessionStepError)
-    expect((error as SessionStepError).failures).toEqual([
-      { plugin: "claude", message: "failed to load, so its step did not run" },
-    ])
-    // Still failed: the next creation fails too.
-    const again = await steps.beforeCreate("ses_b")?.catch((error: unknown) => error)
-    expect((again as SessionStepError).failures).toHaveLength(1)
+    const lost =
+      "claude failed to load, so its new-session step didn't run; new sessions use defaults until it loads. Check /plugins."
+    await steps.beforeCreate("ses_a")
+    expect(warned).toEqual([lost])
+    expect(steps.abandoned("ses_a")).toBe(false)
+    // Still failed: the next creation proceeds and warns again.
+    await steps.beforeCreate("ses_b")
+    expect(warned).toEqual([lost, lost])
     // Turned off (no longer failed), or another plugin failed that never had a creation step: nothing.
     failed = ["unrelated"]
     expect(steps.beforeCreate("ses_c")).toBeUndefined()
+    expect(warned).toHaveLength(2)
+  })
+
+  test("a reload that does not settle in time lets the creation proceed, naming the plugin", async () => {
+    const warned: string[] = []
+    const steps = createSessionSteps({
+      loading: loaded,
+      failed: none,
+      settling: () => new Promise<void>(() => {}),
+      waitMs: 20,
+      warn: (message) => warned.push(message),
+    })
+    const off = steps.register("beforeCreate", "claude", () => {})
+    off()
+    await steps.beforeCreate("ses_a")
+    expect(warned).toEqual(["claude was still reloading; this session was created without its new-session step."])
+    expect(steps.abandoned("ses_a")).toBe(false)
+  })
+
+  test("the TUI's runner hands its warnings to the attached plugin source", async () => {
+    const steps = createAttachableSessionSteps({ waitMs: 20 })
+    const warned: string[] = []
+    const detach = steps.attach({
+      loading: () => new Promise<void>(() => {}),
+      failed: () => [],
+      settling: async () => undefined,
+      warn: (message) => warned.push(message),
+    })
+    await steps.beforeCreate("ses_a")
+    expect(warned).toEqual([STARTUP_WARNING])
+    detach()
+    // Detached: no plugins, so nothing waits and nothing warns.
+    expect(steps.beforeCreate("ses_b")).toBeUndefined()
   })
 
   test("a fork step never rejects, and a plugin that failed to load counts as a failed step", async () => {
@@ -279,7 +376,11 @@ const messages = [
 ]
 
 async function launch(
-  input: { args?: NonNullable<Parameters<typeof createAppFixture>[0]>["args"]; fetch?: FetchHandler } = {},
+  input: {
+    args?: NonNullable<Parameters<typeof createAppFixture>[0]>["args"]
+    fetch?: FetchHandler
+    idleTimeout?: number
+  } = {},
 ) {
   const attempts: string[] = []
   const prompts: string[] = []
@@ -289,6 +390,7 @@ async function launch(
     width: 112,
     height: 34,
     args: input.args ?? { newSessionID: "ses_chosen" },
+    idleTimeout: input.idleTimeout,
     config: {
       animations: false,
       tabs: { enabled: false },
@@ -422,6 +524,75 @@ describe("beforeCreate", () => {
     ])
     expect(run.attempts).toEqual(["ses_chosen"])
   })
+})
+
+describe("beforeCreate while plugins are still starting", () => {
+  test("startup is not over while the server's inventory is still empty; the plugin.updated that follows ends it", async () => {
+    const steps = control()
+    let activated = false
+    const run = await launch({
+      fetch: async (url) => {
+        if (url.pathname !== "/api/plugin") return undefined
+        // The server answers before its first activation completes, as a cold server does.
+        if (!activated)
+          return json({
+            location: { directory, project: { id: "proj_test", directory, canonical: directory } },
+            data: [],
+          })
+        return undefined
+      },
+    })
+    await using setup = run.setup
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+    await setup.mockInput.typeText("hello")
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame(() => steps.calls.length === 1)
+    await Bun.sleep(1_000)
+    expect(run.attempts).toEqual([])
+    activated = true
+    setup.events.emit({ id: "evt_plugins", created: 1, type: "plugin.updated", data: {} })
+    await setup.waitForFrame(() => run.prompts.length === 1)
+    expect(run.attempts).toEqual(["ses_chosen"])
+    expect(setup.captureCharFrame()).not.toContain("Plugins were still starting")
+  })
+
+  // Takes the real wait (SESSION_STEP_WAIT_MS): the server's plugin list is held past it.
+  test("when the wait runs out, the session is created anyway, the present step ran, and a warning says so", async () => {
+    const steps = control()
+    const inventory = Promise.withResolvers<void>()
+    // The fixture server would otherwise drop the held request after 10 idle seconds, ending startup early.
+    const run = await launch({
+      idleTimeout: 0,
+      fetch: async (url) => {
+        if (url.pathname === "/api/plugin") await inventory.promise
+        return undefined
+      },
+    })
+    await using setup = run.setup
+    // Disposed first: the held request must end before the fixture server can stop.
+    using _release = { [Symbol.dispose]: () => inventory.resolve() }
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+    await setup.mockInput.typeText("hello")
+    setup.mockInput.pressEnter()
+    const sent = Date.now()
+    // The fixture plugin loaded with the first reconcile, so its step starts at once.
+    await setup.waitForFrame(() => steps.calls.length === 1)
+    await Bun.sleep(1_000)
+    expect(run.attempts).toEqual([])
+    let warned = false
+    while (Date.now() - sent < SESSION_STEP_WAIT_MS + 5_000 && !(run.attempts.length && warned)) {
+      await Bun.sleep(100)
+      await setup.renderOnce()
+      warned ||= setup.captureCharFrame().includes("Plugins were still starting")
+    }
+    expect(run.attempts).toEqual(["ses_chosen"])
+    expect(warned).toBe(true)
+    expect(Date.now() - sent).toBeGreaterThanOrEqual(SESSION_STEP_WAIT_MS - 500)
+    await setup.waitForFrame(() => run.prompts.length === 1)
+    expect(run.prompts).toEqual(["ses_chosen"])
+  }, 40_000)
 })
 
 describe("afterFork", () => {

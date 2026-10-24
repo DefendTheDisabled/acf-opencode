@@ -97,10 +97,19 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
       return json({ version: "test", pid: 0, urls: [], paths: { tmp: "/tmp" }, capabilities: { persistentPty: true } })
     if (url.pathname === "/api/location")
       return json({ directory, project: { id: "proj_test", directory: worktree, canonical: worktree } })
+    // A real server's inventory always holds its built-in plugins once activated; an empty list means
+    // activation has not finished (the TUI's session steps wait for a full one).
     if (url.pathname === "/api/plugin")
       return json({
         location: { directory, project: { id: "proj_test", directory: worktree, canonical: worktree } },
-        data: [],
+        data: [
+          {
+            id: "fixture-builtin",
+            source: { type: "builtin" },
+            state: { status: "active" },
+            features: { server: true },
+          },
+        ],
       })
     if (url.pathname === "/api/vcs")
       return json({

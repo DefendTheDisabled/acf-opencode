@@ -252,9 +252,10 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
 
   // Session steps (Context.session) wait for the plugins present at startup: the server's plugin
   // list arrives after the first reconcile, and a fork requested by a startup flag runs before
-  // either. Startup ends once the first list request has settled and the lifecycle chain it fed has
-  // drained. A later reload holds steps back only while it replaces a plugin that had registered one.
+  // either. Startup ends once a list request has brought the server's activated inventory (or failed)
+  // and the lifecycle chain it fed has drained. A later reload holds steps back only while it replaces a plugin that had registered one.
   const startup = Promise.withResolvers<void>()
+  const opened = Date.now()
   let started = false
   const drain = async () => {
     await Promise.resolve()
@@ -269,6 +270,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
     void drain().then(() => {
       started = true
       startup.resolve()
+      log.info("plugin startup settled", { durationMs: Date.now() - opened })
     })
   }
   const steps = data.session.steps
@@ -277,6 +279,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
       loading: () => (started ? undefined : startup.promise),
       failed: () => store.states.flatMap((state) => (state.status === "failed" ? [state.id ?? state.target] : [])),
       settling: drain,
+      warn: (message) => host.toast.show({ variant: "warning", message, duration: 8000 }),
     }),
   )
 
@@ -571,6 +574,10 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
     client.api.plugin
       .list({ location: data.location.default() })
       .then((response) => {
+        // The server's inventory is empty until its first plugin activation completes (its built-in plugins
+        // are always in it after that); a later plugin.updated brings the full list. Startup is not over
+        // before that list: the server's TUI plugins, and their session steps, arrive with it.
+        const complete = response.data.length > 0
         const failed = response.data.filter(
           (plugin) =>
             plugin.state.status === "failed" &&
@@ -581,7 +588,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
         )
         setServerPlugins(response.data)
         const first = failed[0]
-        if (!first) return
+        if (!first) return complete
         host.toast.show({
           variant: "error",
           title: failed.length === 1 ? `Plugin failed: ${serverPluginName(first)}` : `${failed.length} plugins failed`,
@@ -589,9 +596,13 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
             (failed.length > 1 ? `${failed.map(serverPluginName).join(", ")}\n` : "") + "Run /plugins to view details.",
           action: { label: "Open plugins", run: () => host.keymap.dispatch("plugins.list") },
         })
+        return complete
       })
-      .catch(() => undefined)
-      .finally(endStartup)
+      // A failed request ends startup too: the steps' wait must not outlast a server that cannot answer.
+      .catch(() => true)
+      .then((complete) => {
+        if (complete) endStartup()
+      })
   createEffect(
     on(
       () => JSON.stringify(data.location.default()),
