@@ -214,12 +214,15 @@ export function DialogSessionTree() {
     })
   })
   // At the root, start on the newest subagent (v1's first child), so Enter goes straight there; inside a subagent,
-  // on the session on screen. The start follows the family as it loads until you move; then your row is kept.
-  const focus = createMemo(() => {
+  // on the session on screen. The start follows the family as it loads until you move. The list's own focusing moves
+  // only to that start, so a move elsewhere is yours: from then on the target is frozen (the list does not refocus a
+  // changed target) and the selected row is kept by value as rows arrive (preserveSelection).
+  const start = createMemo(() => {
     if (data.session.get(current.sessionID)?.parentID) return current.sessionID
     return options()[1]?.value ?? current.sessionID
   })
   const [moved, setMoved] = createSignal(false)
+  const focus = createMemo<string | undefined>((previous) => (moved() && previous !== undefined ? previous : start()))
   const note = createMemo(() => {
     const value = load()
     if (value.state === "loading") return "Loading the family…"
@@ -236,7 +239,9 @@ export function DialogSessionTree() {
       current={current.sessionID}
       focusTarget={focus()}
       preserveSelection={moved()}
-      onMove={() => setMoved(true)}
+      onMove={(option) => {
+        if (option.value !== start()) setMoved(true)
+      }}
       footer={<Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>}
       onSelect={(option) => {
         route.navigate({ type: "session", sessionID: option.value })

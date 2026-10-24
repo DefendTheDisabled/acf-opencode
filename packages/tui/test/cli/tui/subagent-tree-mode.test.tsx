@@ -15,6 +15,7 @@ const ids = {
   find: "ses_find0000DDDDDDDD",
   plan: "ses_plan0000EEEEEEEE",
   other: "ses_other000FFFFFFFF",
+  newest: "ses_newest00GGGGGGGG",
 }
 
 function info(id: string, title: string, created: number, parentID?: string) {
@@ -47,6 +48,8 @@ async function open(
   delays: Record<string, Promise<void>> = {},
 ) {
   const interrupted: string[] = []
+  // Sessions read by ID, in order.
+  const read: string[] = []
   const state = await tmpdir()
   const app = await createAppFixture({
     width: 120,
@@ -73,8 +76,13 @@ async function open(
       }
       const id = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
       // Another conversation, readable by ID but outside this family.
-      const found = [...family, info(ids.other, "Other work", 2)].find((item) => item.id === id)
-      if (found) return json({ data: found })
+      const found = [...family, info(ids.other, "Other work", 2), info(ids.newest, "Newest work", 40, ids.root)].find(
+        (item) => item.id === id,
+      )
+      if (found) {
+        read.push(found.id)
+        return json({ data: found })
+      }
       if (/^\/api\/session\/[^/]+\/message$/.test(url.pathname)) return json({ data: [], cursor: {} })
       if (/^\/api\/session\/[^/]+\/(inbox|permission)$/.test(url.pathname)) return json({ data: [] })
       return undefined
@@ -87,7 +95,7 @@ async function open(
     await state[Symbol.asyncDispose]()
   })
   await app.ready
-  return { app, copy, interrupted }
+  return { app, copy, interrupted, read }
 }
 
 const disposers: Array<() => Promise<void>> = []
@@ -281,11 +289,20 @@ test("tree mode: ● marks the session on screen even while it runs; a moved sel
   expect(row(opened, "General: Draft test plan")).toContain("⋯")
   expect(row(opened, "General: Draft test plan")).not.toContain("●")
 
-  // The tree opened on the newest subagent, Draft; move to Plan, then let Review's children arrive.
+  // The tree opened on the newest subagent, Draft; move to Plan, then let Review's children arrive and a newer
+  // subagent of the root start (which would otherwise be the start row).
   app.mockInput.pressArrow("down")
   await app.renderOnce()
   release.resolve()
   await app.waitForFrame((frame) => frame.includes("General: Find call sites"))
+  app.events.emit({
+    id: "evt_newest_created",
+    created: 40,
+    type: "session.created",
+    durable: { aggregateID: ids.newest, seq: 1, version: 1 },
+    data: { sessionID: ids.newest },
+  } as never)
+  await app.waitForFrame((frame) => frame.includes("General: Newest work"))
   await Bun.sleep(100)
   app.mockInput.pressKey("y", { ctrl: true })
   await app.waitFor(() => copy.mock.calls.length === 1)
@@ -309,7 +326,7 @@ test("tree mode: inside a subagent, the tab menu copies that subagent and offers
 })
 
 test("tree mode: a row keeps its click while sessions outside the family arrive", async () => {
-  const { app } = await open(ids.root, tree)
+  const { app, read } = await open(ids.root, tree)
   const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
   const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
   await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
@@ -319,7 +336,8 @@ test("tree mode: a row keeps its click while sessions outside the family arrive"
   const lines = opened.split("\n")
   const row = lines.findIndex((line) => line.includes("General: Plan rollout"))
   const x = lines[row]!.indexOf("Plan rollout") + 1
-  // Mouse down on Plan; another conversation is created and read into the store; mouse up opens Plan.
+  // Mouse down on Plan; another conversation is created and read into the store; mouse up opens Plan. (Events are
+  // cast: the store reads a created session by ID, so the payload's other fields do not matter here.)
   await app.mockMouse.pressDown(x, row)
   app.events.emit({
     id: "evt_other_created",
@@ -327,11 +345,33 @@ test("tree mode: a row keeps its click while sessions outside the family arrive"
     type: "session.created",
     durable: { aggregateID: ids.other, seq: 1, version: 1 },
     data: { sessionID: ids.other },
-  })
-  await Bun.sleep(150)
+  } as never)
+  await app.waitFor(() => read.includes(ids.other))
+  await Bun.sleep(50)
   await app.renderOnce()
   await app.mockMouse.release(x, row)
   await app.waitForFrame((frame) => header(frame).includes("Root work › Plan rollout"))
+})
+
+test("tree mode: until you move, the start row follows the family as it loads", async () => {
+  const { app, copy } = await open(ids.root, tree)
+  const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
+  await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
+  await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("General: Find call sites"))
+  // Opened on Draft, the newest subagent. A newer one starts before any move: the selection follows it.
+  app.events.emit({
+    id: "evt_newest_created",
+    created: 40,
+    type: "session.created",
+    durable: { aggregateID: ids.newest, seq: 1, version: 1 },
+    data: { sessionID: ids.newest },
+  } as never)
+  await app.waitForFrame((frame) => frame.includes("General: Newest work"))
+  await Bun.sleep(100)
+  app.mockInput.pressKey("y", { ctrl: true })
+  await app.waitFor(() => copy.mock.calls.length === 1)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.newest)
 })
 
 test("panel mode (default): a subagent keeps upstream's forced panel and no header; Ctrl+P and the copy key work", async () => {
