@@ -93,6 +93,91 @@ describe("createSessionSteps", () => {
     expect(log).toEqual(["ses_a -> ses_b"])
   })
 
+  test("a startup that does not finish in time, or fails, is a failed step: the creation is abandoned, the fork warned", async () => {
+    for (const make of [() => new Promise<void>(() => {}), () => Promise.reject(new Error("inventory failed"))]) {
+      const startup = make()
+      startup.catch(() => undefined)
+      const steps = createSessionSteps({ loading: () => startup, failed: none, timeoutMs: 20 })
+      const error = await steps.beforeCreate("ses_a")?.catch((error: unknown) => error)
+      expect(error).toBeInstanceOf(SessionStepError)
+      const message = (error as SessionStepError).failures[0]?.message
+      expect((error as SessionStepError).failures).toEqual([{ plugin: "plugin startup", message: message as string }])
+      expect(message).toMatch(/did not finish within 0\.02 s|inventory failed/)
+      expect(await steps.afterFork("ses_b", "ses_a")).toEqual([
+        { plugin: "plugin startup", message: message as string },
+      ])
+    }
+  })
+
+  test("a step registered before startup ends starts at once; one registered while waiting runs after it, each once", async () => {
+    const startup = Promise.withResolvers<void>()
+    let loading: Promise<void> | undefined = startup.promise
+    const steps = createSessionSteps({ loading: () => loading, failed: none })
+    const log: string[] = []
+    steps.register("beforeCreate", "early", (input) => {
+      log.push(`early ${input.sessionID}`)
+    })
+    const pending = steps.beforeCreate("ses_a")
+    // Captured in the creation's own tick, though startup is still running.
+    expect(log).toEqual(["early ses_a"])
+    steps.register("beforeCreate", "late", (input) => {
+      log.push(`late ${input.sessionID}`)
+    })
+    await Bun.sleep(10)
+    expect(log).toEqual(["early ses_a"])
+    loading = undefined
+    startup.resolve()
+    await pending
+    expect(log).toEqual(["early ses_a", "late ses_a"])
+  })
+
+  test("a retry with no step left clears the abandoned mark, so the session view reports that session again", async () => {
+    const steps = createSessionSteps({ loading: loaded, failed: none })
+    const off = steps.register("beforeCreate", "refuses", () => Promise.reject(new Error("no")))
+    await steps.beforeCreate("ses_a")?.catch(() => undefined)
+    expect(steps.abandoned("ses_a")).toBe(true)
+    off()
+    expect(steps.beforeCreate("ses_a")).toBeUndefined()
+    expect(steps.abandoned("ses_a")).toBe(false)
+  })
+
+  test("while a plugin with a step is being replaced, a creation waits for its replacement; a plugin turned off holds nothing back", async () => {
+    let settled = Promise.withResolvers<void>()
+    let settles = 0
+    const steps = createSessionSteps({
+      loading: loaded,
+      failed: none,
+      settling: () => {
+        settles++
+        return settled.promise
+      },
+    })
+    const log: string[] = []
+    const off = steps.register("beforeCreate", "claude", () => {
+      log.push("old")
+    })
+    // The reload's cleanup unregisters the step; the new generation has not registered yet.
+    off()
+    const pending = steps.beforeCreate("ses_a")
+    expect(pending).toBeDefined()
+    steps.register("beforeCreate", "claude", (input) => {
+      log.push(`new ${input.sessionID}`)
+    })
+    settled.resolve()
+    await pending
+    expect(log).toEqual(["new ses_a"])
+    // Turned off: one creation waits for the lifecycle to settle, later ones do not.
+    const gone = steps.register("afterFork", "other", () => {})
+    gone()
+    settled = Promise.withResolvers<void>()
+    const fork = steps.afterFork("ses_c", "ses_a")
+    settled.resolve()
+    expect(await fork).toEqual([])
+    const before = settles
+    expect(steps.afterFork("ses_d", "ses_a")).toBeUndefined()
+    expect(settles).toBe(before)
+  })
+
   test("a fork step never rejects, and a plugin that failed to load counts as a failed step", async () => {
     const steps = createSessionSteps({ loading: loaded, failed: () => ["broken.plugin"] })
     steps.register("afterFork", "rejects", () => Promise.reject(new Error("copy failed")))

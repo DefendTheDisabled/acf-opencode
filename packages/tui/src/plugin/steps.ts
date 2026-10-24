@@ -43,18 +43,25 @@ export function createSessionSteps(input: {
   readonly loading: () => Promise<void> | undefined
   // Plugins whose load failed: their steps cannot have been registered.
   readonly failed: () => readonly string[]
+  // Settles when the plugin lifecycle has no work left. Consulted only while a plugin that had
+  // registered a step is gone (a reload replacing it), so its replacement's step is not skipped.
+  readonly settling?: () => Promise<void>
   readonly timeoutMs?: number
 }) {
   const timeout = input.timeoutMs ?? SESSION_STEP_TIMEOUT_MS
+  type Entry<K extends SessionStepKind> = { readonly plugin: string; readonly step: SessionStep<K> }
   const steps = {
-    beforeCreate: new Map<symbol, { readonly plugin: string; readonly step: SessionStep<"beforeCreate"> }>(),
-    afterFork: new Map<symbol, { readonly plugin: string; readonly step: SessionStep<"afterFork"> }>(),
+    beforeCreate: new Map<symbol, Entry<"beforeCreate">>(),
+    afterFork: new Map<symbol, Entry<"afterFork">>(),
   }
+  // Plugins whose step was unregistered and not registered again yet: a reload in progress, or a
+  // plugin turned off. Cleared once the lifecycle has settled without them.
+  const departed = new Set<string>()
+  const registered = (plugin: string) =>
+    [...steps.beforeCreate.values(), ...steps.afterFork.values()].some((entry) => entry.plugin === plugin)
   // Sessions whose creation a step abandoned, so the session view does not report them as missing on
   // top of the step's own reason. Bounded; IDs are unique.
   const abandoned = new Set<string>()
-  const entries = <K extends SessionStepKind>(kind: K) =>
-    [...steps[kind].values()] as { readonly plugin: string; readonly step: SessionStep<K> }[]
 
   const bounded = (work: Promise<unknown>) => {
     const timer = Promise.withResolvers<string>()
@@ -62,37 +69,62 @@ export function createSessionSteps(input: {
     return Promise.race([work.then(() => undefined, errorMessage), timer.promise]).finally(() => clearTimeout(handle))
   }
 
-  // Every step starts in this tick, before any of them is awaited, so each can capture state
+  // Every step given starts in this tick, before any of them is awaited, so each can capture state
   // synchronously; a step that throws synchronously counts as a failure, not as a crash.
-  const invoke = <K extends SessionStepKind>(kind: K, value: Inputs[K]) =>
+  const invoke = <K extends SessionStepKind>(value: Inputs[K], entries: readonly Entry<K>[]) =>
     Promise.all(
-      entries(kind).map((entry) =>
+      entries.map((entry) =>
         bounded(Promise.try(entry.step, value)).then((message) =>
           message === undefined ? undefined : { plugin: entry.plugin, message },
         ),
       ),
     ).then((results) => results.filter((result): result is SessionStepFailure => result !== undefined))
 
+  // What a run must wait for before it knows every step: the startup plugins, or the replacement of
+  // a plugin whose step is gone.
+  const waiting = () => {
+    const startup = input.loading()
+    if (startup) return { promise: startup, plugin: "plugin startup" }
+    if (departed.size === 0 || !input.settling) return undefined
+    return { promise: input.settling(), plugin: "plugin reload" }
+  }
+
   const run = <K extends SessionStepKind>(kind: K, value: Inputs[K]) => {
-    const loading = input.loading()
-    if (!loading) return steps[kind].size === 0 ? undefined : invoke(kind, value)
-    return bounded(loading).then(() => invoke(kind, value))
+    const map = steps[kind] as Map<symbol, Entry<K>>
+    const wait = waiting()
+    // The steps registered now start at once, so a wait for others never delays their capture.
+    const present = new Set(map.keys())
+    const now = present.size === 0 ? undefined : invoke(value, [...map.values()])
+    if (!wait) return now
+    // Steps registered while waiting run once it is over. A wait that fails or runs out is itself a
+    // failure: which steps would have run is unknown, so the creation must not proceed as if none did.
+    const later = bounded(wait.promise).then((message) => {
+      if (message !== undefined) return [{ plugin: wait.plugin, message }]
+      // The lifecycle has settled: a plugin still without a step was turned off, not replaced.
+      for (const plugin of departed) if (!registered(plugin)) departed.delete(plugin)
+      return invoke(
+        value,
+        [...map.entries()].flatMap(([key, entry]) => (present.has(key) ? [] : [entry])),
+      )
+    })
+    return Promise.all([now ?? [], later]).then(([first, second]) => [...first, ...second])
   }
 
   return {
     register<K extends SessionStepKind>(kind: K, plugin: string, step: SessionStep<K>) {
       const key = Symbol(plugin)
-      ;(steps[kind] as Map<symbol, { readonly plugin: string; readonly step: SessionStep<K> }>).set(key, {
-        plugin,
-        step,
-      })
+      ;(steps[kind] as Map<symbol, Entry<K>>).set(key, { plugin, step })
+      departed.delete(plugin)
       return () => {
-        steps[kind].delete(key)
+        if (steps[kind].delete(key)) departed.add(plugin)
       }
     },
     /** Rejects with SessionStepError when a step failed or timed out; the creation is then abandoned. */
     beforeCreate(sessionID: string): Promise<void> | undefined {
-      return run("beforeCreate", { sessionID })?.then((failures) => {
+      const pending = run("beforeCreate", { sessionID })
+      // With no step to run, a retry under an abandoned launch ID is an ordinary session again.
+      if (!pending) return void abandoned.delete(sessionID)
+      return pending.then((failures) => {
         // A retry under the same launch ID that succeeds is an ordinary session again.
         if (!failures.length) return void abandoned.delete(sessionID)
         abandoned.add(sessionID)
@@ -121,25 +153,26 @@ export type SessionStepRunner = ReturnType<typeof createSessionSteps>
 type PluginSource = {
   readonly loading: () => Promise<void> | undefined
   readonly failed: () => readonly string[]
+  readonly settling: () => Promise<void>
 }
 
 /**
  * The TUI's runner, created by its data context (which owns session creation and sits above the
  * dialog layer, so the fork dialog reaches it too). The plugin provider, mounted below, attaches its
- * startup state; until then steps wait for it.
+ * startup state while it is created, before any creation or fork can run; with none attached there
+ * are no plugins, so nothing waits.
  */
 export function createAttachableSessionSteps() {
-  const attached = Promise.withResolvers<void>()
   let source: PluginSource | undefined
   const runner = createSessionSteps({
-    loading: () => (source ? source.loading() : attached.promise.then(() => source?.loading())),
+    loading: () => source?.loading(),
     failed: () => source?.failed() ?? [],
+    settling: () => source?.settling() ?? Promise.resolve(),
   })
   return {
     ...runner,
     attach(next: PluginSource) {
       source = next
-      attached.resolve()
       return () => {
         if (source === next) source = undefined
       }

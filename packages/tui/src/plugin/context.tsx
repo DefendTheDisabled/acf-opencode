@@ -253,7 +253,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
   // Session steps (Context.session) wait for the plugins present at startup: the server's plugin
   // list arrives after the first reconcile, and a fork requested by a startup flag runs before
   // either. Startup ends once the first list request has settled and the lifecycle chain it fed has
-  // drained; later reloads do not hold steps back.
+  // drained. A later reload holds steps back only while it replaces a plugin that had registered one.
   const startup = Promise.withResolvers<void>()
   let started = false
   const drain = async () => {
@@ -276,6 +276,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
     steps.attach({
       loading: () => (started ? undefined : startup.promise),
       failed: () => store.states.flatMap((state) => (state.status === "failed" ? [state.id ?? state.target] : [])),
+      settling: drain,
     }),
   )
 
