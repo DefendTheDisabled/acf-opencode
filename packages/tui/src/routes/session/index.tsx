@@ -1598,13 +1598,18 @@ export function Session(props: {
     bindings: ["session.copy.id", ...(session()?.parentID ? ["command.palette.show"] : [])],
   }))
 
-  // ACF CP-ocp-070 C7: in tree mode nothing holds the keyboard inside a subagent, so Esc goes to the parent there, as
-  // the forced panel's Esc does upstream.
+  // ACF CP-ocp-070 C7: in tree mode nothing holds the keyboard inside a subagent, so Esc and Ctrl+C go to the parent
+  // there, as the forced panel's do upstream; neither quits the app from a subagent. This layer outranks the interrupt
+  // below, so Esc stays navigation even where Esc is also the interrupt key.
+  const subagentKeys = createMemo(
+    () => treeMode() && !!session()?.parentID && !composer.open && dialog.stack.length === 0,
+  )
   Keymap.createLayer(() => ({
-    enabled: () => treeMode() && !!session()?.parentID && !composer.open && dialog.stack.length === 0,
+    enabled: subagentKeys,
+    priority: 2,
     commands: [
       {
-        bind: "escape",
+        bind: "escape,ctrl+c",
         title: "Go to parent session",
         group: "Session",
         run: () => {
@@ -1613,6 +1618,31 @@ export function Session(props: {
         },
       },
     ],
+  }))
+
+  // ACF CP-ocp-070 (2026-10-24): a subagent has no prompt in tree mode, so its interrupt lives here. The configured key
+  // twice within five seconds stops the subagent on screen and its branch, never its parent; the header shows the hint.
+  // The route is keyed by session, so a first press never carries over to another session.
+  const [stopArmedAt, setStopArmedAt] = createSignal(0)
+  const stopSubagent = () => {
+    const now = Date.now()
+    const armed = stopArmedAt()
+    if (armed && now - armed < 5000) {
+      setStopArmedAt(0)
+      void client.api.session
+        .interrupt({ sessionID: route.sessionID, resume: true })
+        .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
+      return
+    }
+    setStopArmedAt(now)
+    setTimeout(() => {
+      if (stopArmedAt() === now) setStopArmedAt(0)
+    }, 5000)
+  }
+  Keymap.createLayer(() => ({
+    enabled: subagentKeys,
+    priority: 1,
+    commands: [{ id: "session.interrupt", title: "Interrupt session", group: "Session", run: stopSubagent }],
   }))
 
   createEffect(
@@ -1683,7 +1713,7 @@ export function Session(props: {
         >
           <Show when={session()}>
             <Show when={treeMode() && session()?.parentID}>
-              <SubagentHeader sessionID={route.sessionID} width={contentWidth()} />
+              <SubagentHeader sessionID={route.sessionID} width={contentWidth()} armed={stopArmedAt() > 0} />
             </Show>
             <box flexGrow={1} minHeight={0} position="relative">
               <scrollbox

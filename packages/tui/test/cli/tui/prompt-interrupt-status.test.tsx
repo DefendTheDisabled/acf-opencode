@@ -23,3 +23,18 @@ test("armed interrupt status renders visible warning text", async () => {
     app.renderer.destroy()
   }
 })
+
+test("the interrupt status names the configured key (ACF CP-ocp-070)", async () => {
+  const text = RGBA.fromHex("#ffffff")
+  const app = await testRender(
+    () => <PromptInterruptStatus armed={false} shortcut="ctrl+x k" text={text} subdued={text} warning={text} />,
+    { width: 30, height: 1 },
+  )
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("ctrl+x k interrupt")
+    expect(app.captureCharFrame()).not.toContain("esc")
+  } finally {
+    app.renderer.destroy()
+  }
+})

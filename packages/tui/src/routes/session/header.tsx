@@ -114,7 +114,12 @@ function HeaderButton(props: { onClick: () => void; children: JSX.Element }) {
   )
 }
 
-export function SubagentHeader(props: { sessionID: string; width?: number }) {
+export function SubagentHeader(props: {
+  sessionID: string
+  width?: number
+  /** The interrupt has had its first press. */
+  armed?: boolean
+}) {
   const data = useData()
   const route = useRoute()
   const theme = useTheme()
@@ -192,6 +197,17 @@ export function SubagentHeader(props: { sessionID: string; width?: number }) {
       cost: cost(),
       width: width(),
       items: [
+        // The interrupt while the subagent runs or after its first press. Its key is left out when it is Esc, which
+        // goes to the parent here (upstream's default key; ACF's config moves the interrupt off Esc).
+        ...(data.session.status(props.sessionID) === "running" || props.armed
+          ? [
+              {
+                id: "session.interrupt",
+                label: props.armed ? "Interrupt again" : "Interrupt",
+                key: shortcuts.get("session.interrupt") === "escape" ? undefined : shortcuts.get("session.interrupt"),
+              },
+            ]
+          : []),
         { id: "session.parent", label: "Parent", key: shortcuts.get("session.parent") },
         { id: "session.child.previous", label: "Prev", key: shortcuts.get("session.child.previous") },
         { id: "session.child.next", label: "Next", key: shortcuts.get("session.child.next") },
@@ -265,7 +281,16 @@ export function SubagentHeader(props: { sessionID: string; width?: number }) {
           <Index each={layout().items}>
             {(item) => (
               <HeaderButton onClick={() => keymap.dispatch(item().id)}>
-                <text fg={theme.text.base} wrapMode="none">
+                <text
+                  fg={
+                    item().id === "session.interrupt" && props.armed
+                      ? theme.text.feedback.warning.base
+                      : theme.text.base
+                  }
+                  wrapMode="none"
+                  // A button: a click must not leave a selection, which the next Esc would clear instead of going up.
+                  selectable={false}
+                >
                   {item().label}
                   <span style={{ fg: theme.text.muted }}>{item().text.slice(item().label.length)}</span>
                 </text>

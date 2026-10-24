@@ -109,6 +109,8 @@ function randomIndex(count: number) {
 
 export function PromptInterruptStatus(props: {
   armed: boolean
+  /** ACF CP-ocp-070: session.interrupt's configured key; upstream's text named Esc whatever it was. */
+  shortcut?: string
   animations?: boolean
   text: RGBA
   subdued: RGBA
@@ -138,7 +140,7 @@ export function PromptInterruptStatus(props: {
 
   return (
     <text fg={props.armed ? armedColor() : props.text} wrapMode="none" truncate flexShrink={1}>
-      esc{" "}
+      {props.shortcut ?? "esc"}{" "}
       <span style={{ fg: props.armed ? armedColor() : props.subdued }}>
         {props.armed ? "again to interrupt" : "interrupt"}
       </span>
@@ -214,6 +216,7 @@ export function Prompt(props: PromptProps) {
   const history = usePromptHistory()
   const stash = usePromptStash()
   const keymap = Keymap.use()
+  const shortcuts = Keymap.useShortcuts()
   const renderer = useRenderer()
   const measure = (text: string) => measureEditText(text, { widthMethod: renderer.widthMethod })
   const exit = useExit()
@@ -1944,6 +1947,10 @@ export function Prompt(props: PromptProps) {
                       </box>
                       <PromptInterruptStatus
                         armed={store.interrupt > 0}
+                        // "esc", as upstream wrote it and the mini footer shows Esc.
+                        shortcut={
+                          shortcuts.get("session.interrupt") === "escape" ? "esc" : shortcuts.get("session.interrupt")
+                        }
                         animations={animationsEnabled()}
                         text={theme.text.base}
                         subdued={theme.text.muted}
