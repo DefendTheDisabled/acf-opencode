@@ -34,7 +34,7 @@ export function create(descending: boolean, timestamp = Date.now()) {
 // Message and event ID shapes. Current: `ascending`'s 12-hex time field and 14 base62 characters, plus `_<seq>` on a
 // fork's copies (core/src/session/projector.ts). Legacy: January 2026 short IDs, whose first 11 hex digits are the
 // creation time in milliseconds (v1 CP-029 census: lengths 23-27).
-const current = new RegExp(`^(?:[a-z]+_)?([0-9a-f]{12})[0-9A-Za-z]{${length - 12}}(?:_(\\d+))?$`)
+const current = new RegExp(`^((?:[a-z]+_)?([0-9a-f]{12})[0-9A-Za-z]{${length - 12}})(?:_(\\d+))?$`)
 const legacy = /^(?:[a-z]+_)?([0-9a-f]{11})[0-9A-Za-z]{8,12}$/
 const span = 2 ** 48
 const skew = 86_400_000
@@ -42,21 +42,23 @@ const skew = 86_400_000
 // Orders message IDs by creation. A current ID's time field keeps milliseconds modulo 2^36, so it wraps every 795 days
 // (last on 2026-08-14) and plain string order then puts newer IDs first. Each field is placed at its latest time not
 // after `now` plus a day of clock skew: right for IDs minted in the 2^36 ms before that (January 2026 IDs leave it in
-// March 2028). A fork's copies share the fork's field and follow their copied sequence; legacy IDs carry their full
-// time. Other shapes, and ties, keep plain string order. Descending IDs share the current shape: do not pass them.
+// March 2028). Copies of one fork share its whole ID before `_<seq>` and follow their copied sequence; legacy IDs carry
+// their full time. Other shapes, and ties, keep plain string order. Descending IDs share the current shape: do not
+// pass them.
 export function compare(a: string, b: string, now = Date.now()) {
   const limit = (now + skew) * 0x1000 + 0xfff
   const place = (id: string) => {
     const match = current.exec(id)
-    if (match)
-      return [limit - ((limit - parseInt(match[1], 16)) % span), match[2] === undefined ? -1 : Number(match[2])]
-    const time = legacy.exec(id)?.[1]
-    const placed = time === undefined ? undefined : parseInt(time, 16) * 0x1000
-    return placed === undefined || placed > limit ? undefined : [placed, -1]
+    if (match) return { time: limit - ((limit - parseInt(match[2], 16)) % span), base: match[1], seq: match[3] }
+    const field = legacy.exec(id)?.[1]
+    const time = field === undefined ? undefined : parseInt(field, 16) * 0x1000
+    return time === undefined || time > limit ? undefined : { time, base: id, seq: undefined }
   }
   const x = place(a)
   const y = place(b)
-  if (x && y && x[0] !== y[0]) return x[0] < y[0] ? -1 : 1
-  if (x && y && x[1] !== y[1]) return x[1] < y[1] ? -1 : 1
+  if (x && y && x.time !== y.time) return x.time < y.time ? -1 : 1
+  // Only copies of the same fork: another ID can share a time field (same millisecond and counter) without being one.
+  if (x?.seq !== undefined && y?.seq !== undefined && x.base === y.base && Number(x.seq) !== Number(y.seq))
+    return Number(x.seq) < Number(y.seq) ? -1 : 1
   return a < b ? -1 : a > b ? 1 : 0
 }

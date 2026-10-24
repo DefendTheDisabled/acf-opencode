@@ -56,6 +56,16 @@ describe("Identifier.compare", () => {
     expect(Identifier.compare(`msg_${fork}_10`, `msg_${fork}_9`)).toBe(1)
   })
 
+  test("orders the sequence only between copies of the same fork", () => {
+    // Same time field (millisecond and counter), different random tails: not copies of one fork.
+    const field = at(60_000).slice(0, 16)
+    const copy = `${field}${"A".repeat(14)}_9`
+    const other = `${field}${"B".repeat(14)}`
+    expect(Identifier.compare(copy, other)).toBe(-1)
+    expect(Identifier.compare(other, copy)).toBe(1)
+    expect(Identifier.compare(`${field}${"A".repeat(14)}_10`, `${field}${"B".repeat(14)}_9`)).toBe(-1)
+  })
+
   test("places January 2026 legacy short IDs by their full time", () => {
     // v1 CP-029's example; its first 11 hex digits are 2026-01-24T21:24:59.214Z in milliseconds.
     const legacy = "msg_19bf1e55cceb4054s964pm"
