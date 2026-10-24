@@ -57,8 +57,25 @@ export function createSessionSteps(input: {
   // Plugins whose step was unregistered and not registered again yet: a reload in progress, or a
   // plugin turned off. Cleared once the lifecycle has settled without them.
   const departed = new Set<string>()
+  // How often each plugin's steps were unregistered: a replacement registers anew, and a run tells
+  // a replacement of a step it already ran from a genuinely new one by this count.
+  const departures = new Map<string, number>()
+  // Plugins that registered a creation step during this TUI's life. If one of them is failed and has
+  // no step now, its step cannot run: that is a failure, not "no step" (a plugin turned off is not
+  // failed and holds nothing back).
+  const participants = new Set<string>()
   const registered = (plugin: string) =>
     [...steps.beforeCreate.values(), ...steps.afterFork.values()].some((entry) => entry.plugin === plugin)
+  const lost = (kind: SessionStepKind): SessionStepFailure[] =>
+    kind !== "beforeCreate"
+      ? []
+      : input
+          .failed()
+          .filter(
+            (plugin) =>
+              participants.has(plugin) && ![...steps.beforeCreate.values()].some((entry) => entry.plugin === plugin),
+          )
+          .map((plugin) => ({ plugin, message: "failed to load, so its step did not run" }))
   // Sessions whose creation a step abandoned, so the session view does not report them as missing on
   // top of the step's own reason. Bounded; IDs are unique.
   const abandoned = new Set<string>()
@@ -94,18 +111,26 @@ export function createSessionSteps(input: {
     const wait = waiting()
     // The steps registered now start at once, so a wait for others never delays their capture.
     const present = new Set(map.keys())
+    const ran = new Map([...map.values()].map((entry) => [entry.plugin, departures.get(entry.plugin) ?? 0]))
     const now = present.size === 0 ? undefined : invoke(value, [...map.values()])
-    if (!wait) return now
+    if (!wait) {
+      const failed = lost(kind)
+      if (!failed.length) return now
+      return (now ?? Promise.resolve([])).then((results) => [...failed, ...results])
+    }
     // Steps registered while waiting run once it is over. A wait that fails or runs out is itself a
     // failure: which steps would have run is unknown, so the creation must not proceed as if none did.
     const later = bounded(wait.promise).then((message) => {
       if (message !== undefined) return [{ plugin: wait.plugin, message }]
-      // The lifecycle has settled: a plugin still without a step was turned off, not replaced.
+      // The lifecycle has settled: a plugin still without a step was turned off or failed, not
+      // replaced; a failed one is reported (`lost`).
       for (const plugin of departed) if (!registered(plugin)) departed.delete(plugin)
-      return invoke(
-        value,
-        [...map.entries()].flatMap(([key, entry]) => (present.has(key) ? [] : [entry])),
-      )
+      // A replacement of a plugin whose step already ran for this creation does not run again: the
+      // earlier generation has made this creation's handoff, and a second one could undo it.
+      const replaced = (entry: Entry<K>) =>
+        ran.has(entry.plugin) && departures.get(entry.plugin) !== ran.get(entry.plugin)
+      const fresh = [...map.entries()].flatMap(([key, entry]) => (present.has(key) || replaced(entry) ? [] : [entry]))
+      return invoke(value, fresh).then((results) => [...lost(kind), ...results])
     })
     return Promise.all([now ?? [], later]).then(([first, second]) => [...first, ...second])
   }
@@ -115,8 +140,11 @@ export function createSessionSteps(input: {
       const key = Symbol(plugin)
       ;(steps[kind] as Map<symbol, Entry<K>>).set(key, { plugin, step })
       departed.delete(plugin)
+      if (kind === "beforeCreate") participants.add(plugin)
       return () => {
-        if (steps[kind].delete(key)) departed.add(plugin)
+        if (!steps[kind].delete(key)) return
+        departed.add(plugin)
+        departures.set(plugin, (departures.get(plugin) ?? 0) + 1)
       }
     },
     /** Rejects with SessionStepError when a step failed or timed out; the creation is then abandoned. */

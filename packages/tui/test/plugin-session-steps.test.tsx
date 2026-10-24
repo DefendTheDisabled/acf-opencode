@@ -178,6 +178,53 @@ describe("createSessionSteps", () => {
     expect(settles).toBe(before)
   })
 
+  test("a plugin replaced while a run waits does not hand the same creation over again; a new owner still runs", async () => {
+    const startup = Promise.withResolvers<void>()
+    let loading: Promise<void> | undefined = startup.promise
+    const steps = createSessionSteps({ loading: () => loading, failed: none })
+    const log: string[] = []
+    const off = steps.register("beforeCreate", "claude", (input) => {
+      log.push(`old ${input.sessionID}`)
+    })
+    const pending = steps.beforeCreate("ses_a")
+    expect(log).toEqual(["old ses_a"])
+    // The startup reconcile replaces the plugin (same owner, a new generation) and adds another.
+    off()
+    steps.register("beforeCreate", "claude", (input) => {
+      log.push(`new ${input.sessionID}`)
+    })
+    steps.register("beforeCreate", "other", (input) => {
+      log.push(`other ${input.sessionID}`)
+    })
+    loading = undefined
+    startup.resolve()
+    await pending
+    expect(log).toEqual(["old ses_a", "other ses_a"])
+    // The next creation runs the new generation.
+    await steps.beforeCreate("ses_b")
+    expect(log.slice(2).toSorted()).toEqual(["new ses_b", "other ses_b"])
+  })
+
+  test("a plugin whose creation step failed to load again fails the creation; a failed plugin with no such step and one turned off do not", async () => {
+    let failed: string[] = []
+    const steps = createSessionSteps({ loading: loaded, failed: () => failed, settling: async () => undefined })
+    const off = steps.register("beforeCreate", "claude", () => {})
+    // A reload removes the step and its replacement fails to load.
+    off()
+    failed = ["claude"]
+    const error = await steps.beforeCreate("ses_a")?.catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(SessionStepError)
+    expect((error as SessionStepError).failures).toEqual([
+      { plugin: "claude", message: "failed to load, so its step did not run" },
+    ])
+    // Still failed: the next creation fails too.
+    const again = await steps.beforeCreate("ses_b")?.catch((error: unknown) => error)
+    expect((again as SessionStepError).failures).toHaveLength(1)
+    // Turned off (no longer failed), or another plugin failed that never had a creation step: nothing.
+    failed = ["unrelated"]
+    expect(steps.beforeCreate("ses_c")).toBeUndefined()
+  })
+
   test("a fork step never rejects, and a plugin that failed to load counts as a failed step", async () => {
     const steps = createSessionSteps({ loading: loaded, failed: () => ["broken.plugin"] })
     steps.register("afterFork", "rejects", () => Promise.reject(new Error("copy failed")))
