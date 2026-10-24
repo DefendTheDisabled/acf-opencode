@@ -646,15 +646,60 @@ describe("beforeCreate while plugins are still starting", () => {
     expect(setup.captureCharFrame()).not.toContain("Plugins were still starting")
   })
 
-  test("when the server's plugin list cannot be read, the session is created at once with a warning; a later successful check ends startup", async () => {
+  // Either read of the check can fail: the activation barrier (integration list) or the plugin list after it.
+  test.each(["/api/integration", "/api/plugin"])(
+    "when %s cannot be read, the session is created at once with a warning; a later successful check ends startup",
+    async (unreadable) => {
+      const steps = control()
+      let failing = true
+      const run = await launch({
+        serverOnly: true,
+        fetch: async (url) => {
+          if (url.pathname === unreadable && failing) return json({ message: "unavailable" }, { status: 500 })
+          if (url.pathname === "/api/plugin")
+            return json({ location: where, data: failing ? [builtin] : [builtin, discovered] })
+          return undefined
+        },
+      })
+      await using setup = run.setup
+      await setup.ready
+      await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+      await setup.mockInput.typeText("hello")
+      setup.mockInput.pressEnter()
+      const sent = Date.now()
+      await setup.waitForFrame(() => run.prompts.length === 1)
+      // No wait for a list that cannot be read, and no abandoned creation: a warning once it exists.
+      expect(Date.now() - sent).toBeLessThan(SESSION_STEP_WAIT_MS / 3)
+      await setup.waitForFrame((frame) => frame.includes("OpenCode could not list its plugins"))
+      expect(run.attempts).toEqual(["ses_chosen"])
+      expect(steps.calls).toEqual([])
+      // The server can answer again: the next check ends startup, and the plugin's step runs.
+      failing = false
+      setup.events.emit({ id: "evt_plugins", created: 1, type: "plugin.updated", data: {} })
+      await Bun.sleep(1_500)
+      setup.mockInput.pressKey("F6")
+      await setup.renderOnce()
+      await setup.mockInput.typeText("again")
+      setup.mockInput.pressEnter()
+      await setup.waitForFrame(() => run.prompts.length === 2)
+      expect(steps.calls.map((call) => call.kind)).toEqual(["beforeCreate"])
+      expect((steps.calls[0]?.input as { sessionID: string }).sessionID).toBe(run.attempts[1])
+    },
+  )
+
+  test("a warning earned by a creation whose create request then fails is not shown when the retry succeeds", async () => {
     const steps = control()
     let failing = true
+    let creates = 0
     const run = await launch({
       serverOnly: true,
-      fetch: async (url) => {
+      fetch: async (url, request) => {
         if (url.pathname === "/api/integration" && failing) return json({ message: "unavailable" }, { status: 500 })
         if (url.pathname === "/api/plugin")
           return json({ location: where, data: failing ? [builtin] : [builtin, discovered] })
+        // The first create request fails after the steps earned the unreadable-list warning.
+        if (url.pathname === "/api/session" && request.method === "POST" && creates++ === 0)
+          return json({ message: "create failed" }, { status: 500 })
         return undefined
       },
     })
@@ -663,24 +708,19 @@ describe("beforeCreate while plugins are still starting", () => {
     await setup.waitForFrame((frame) => frame.includes("Demo Model"))
     await setup.mockInput.typeText("hello")
     setup.mockInput.pressEnter()
-    const sent = Date.now()
-    await setup.waitForFrame(() => run.prompts.length === 1)
-    // No wait for a list that cannot be read, and no abandoned creation: a warning once it exists.
-    expect(Date.now() - sent).toBeLessThan(SESSION_STEP_WAIT_MS / 3)
-    await setup.waitForFrame((frame) => frame.includes("OpenCode could not list its plugins"))
-    expect(run.attempts).toEqual(["ses_chosen"])
-    expect(steps.calls).toEqual([])
-    // The server can answer again: the next check ends startup, and the plugin's step runs.
+    await setup.waitForFrame((frame) => frame.includes("Creating a session failed") && frame.includes("hello"))
+    expect(setup.captureCharFrame()).not.toContain("OpenCode could not list its plugins")
+    // Startup recovers, and the retry under the same launch ID succeeds: no stale warning.
     failing = false
     setup.events.emit({ id: "evt_plugins", created: 1, type: "plugin.updated", data: {} })
     await Bun.sleep(1_500)
-    setup.mockInput.pressKey("F6")
-    await setup.renderOnce()
-    await setup.mockInput.typeText("again")
     setup.mockInput.pressEnter()
-    await setup.waitForFrame(() => run.prompts.length === 2)
-    expect(steps.calls.map((call) => call.kind)).toEqual(["beforeCreate"])
-    expect((steps.calls[0]?.input as { sessionID: string }).sessionID).toBe(run.attempts[1])
+    await setup.waitForFrame(() => run.prompts.length === 1)
+    expect(run.prompts).toEqual(["ses_chosen"])
+    expect(steps.calls.map((call) => (call.input as { sessionID: string }).sessionID)).toEqual(["ses_chosen"])
+    await Bun.sleep(600)
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).not.toContain("OpenCode could not list its plugins")
   })
 
   // Takes the real wait (SESSION_STEP_WAIT_MS): the server's plugin activation is held past it.
