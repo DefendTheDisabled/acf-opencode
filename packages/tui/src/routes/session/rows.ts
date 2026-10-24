@@ -1,5 +1,6 @@
 import type { SessionInboxEnqueued, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
+import { Identifier } from "@opencode/schema/identifier"
 import { createEffect, on, onCleanup, type Accessor } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { useConfig } from "../../config"
@@ -64,7 +65,7 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
     const visible = queued.size === 0 ? messages : messages.filter((message) => !queued.has(message.id))
     const boundary = revertBoundary()
     const rows = reduceSessionRows(
-      boundary ? visible.filter((message) => message.id < boundary) : visible,
+      boundary ? visible.filter((message) => Identifier.compare(message.id, boundary) < 0) : visible,
       inputs,
       turnTokens(),
       verbosity(),

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionInboxInfo, SessionMessageInfo } from "@opencode/client/promise"
+import { Identifier } from "@opencode/schema/identifier"
 import { createRoot } from "solid-js"
 import { applyTimelineMessageHandoff, visibleTimelineMessages } from "./controller-projection"
 import { createTimelineProjection } from "./projection"
@@ -179,6 +180,18 @@ describe("visibleTimelineMessages", () => {
       "msg_3",
     ])
     expect(visibleTimelineMessages(messages, [], "msg_0")).toEqual([])
+  })
+
+  test("keeps messages from before the ID rollover when a revert is staged after it", () => {
+    // Message IDs carry milliseconds modulo 2^36; this is the 2026-08-14 wrap.
+    const wrap = Math.ceil(Date.UTC(2026, 7, 1) / 2 ** 36) * 2 ** 36
+    const [earlier, boundary] = [wrap - 60_000, wrap + 60_000].map((at) => "msg_" + Identifier.create(false, at))
+    const history = [
+      { id: earlier, type: "user", text: "before the rollover", time: { created: 1 } },
+      { id: boundary, type: "user", text: "reverted", time: { created: 2 } },
+    ] satisfies SessionMessageInfo[]
+
+    expect(visibleTimelineMessages(history, [], boundary).map((message) => message.id)).toEqual([earlier])
   })
 
   test("keeps a pre-promotion failed idle marker after the pending input that triggered it", () => {

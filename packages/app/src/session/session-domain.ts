@@ -1,4 +1,5 @@
 import type { SessionMessageInfo, SessionMessageUser } from "@opencode/client/promise"
+import { Identifier } from "@opencode/schema/identifier"
 
 export function selectSessionUserMessages(messages: SessionMessageInfo[]) {
   return messages.filter((message): message is SessionMessageUser => message.type === "user")
@@ -7,5 +8,5 @@ export function selectSessionUserMessages(messages: SessionMessageInfo[]) {
 export function selectVisibleSessionUserMessages(messages: SessionMessageUser[], revertMessageID?: string) {
   if (!revertMessageID) return messages
 
-  return messages.filter((message) => message.id < revertMessageID)
+  return messages.filter((message) => Identifier.compare(message.id, revertMessageID) < 0)
 }
