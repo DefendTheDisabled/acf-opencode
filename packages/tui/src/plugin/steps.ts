@@ -128,7 +128,7 @@ export function createSessionSteps(input: {
       // A replacement of a plugin whose step already ran for this creation does not run again: the
       // earlier generation has made this creation's handoff, and a second one could undo it.
       const replaced = (entry: Entry<K>) =>
-        ran.has(entry.plugin) && departures.get(entry.plugin) !== ran.get(entry.plugin)
+        ran.has(entry.plugin) && (departures.get(entry.plugin) ?? 0) !== ran.get(entry.plugin)
       const fresh = [...map.entries()].flatMap(([key, entry]) => (present.has(key) || replaced(entry) ? [] : [entry]))
       return invoke(value, fresh).then((results) => [...lost(kind), ...results])
     })

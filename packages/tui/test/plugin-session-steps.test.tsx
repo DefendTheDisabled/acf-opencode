@@ -205,6 +205,26 @@ describe("createSessionSteps", () => {
     expect(log.slice(2).toSorted()).toEqual(["new ses_b", "other ses_b"])
   })
 
+  test("a plugin that registers another step while a run waits, without replacing its first, runs both", async () => {
+    const startup = Promise.withResolvers<void>()
+    let loading: Promise<void> | undefined = startup.promise
+    const steps = createSessionSteps({ loading: () => loading, failed: none })
+    const log: string[] = []
+    steps.register("beforeCreate", "claude", (input) => {
+      log.push(`first ${input.sessionID}`)
+    })
+    const pending = steps.beforeCreate("ses_a")
+    expect(log).toEqual(["first ses_a"])
+    // Same owner, nothing unregistered: an additional step, not a replacement.
+    steps.register("beforeCreate", "claude", (input) => {
+      log.push(`second ${input.sessionID}`)
+    })
+    loading = undefined
+    startup.resolve()
+    await pending
+    expect(log).toEqual(["first ses_a", "second ses_a"])
+  })
+
   test("a plugin whose creation step failed to load again fails the creation; a failed plugin with no such step and one turned off do not", async () => {
     let failed: string[] = []
     const steps = createSessionSteps({ loading: loaded, failed: () => failed, settling: async () => undefined })
