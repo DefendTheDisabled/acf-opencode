@@ -21,6 +21,7 @@
     "./promise/api": "./src/promise/api.ts",
     "./service": "./src/promise/service.ts",
     "./solid": "./src/solid/index.ts",
+    "./snapshot-notices": "./src/snapshot-notices.ts",
     "./effect": "./src/effect/index.ts",
     "./effect/api": "./src/effect/api.ts",
     "./effect/service": "./src/effect/service.ts"

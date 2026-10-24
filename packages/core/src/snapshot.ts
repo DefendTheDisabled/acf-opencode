@@ -2,23 +2,24 @@ export * as Snapshot from "./snapshot.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import path from "path"
-import { Clock, Context, Effect, Fiber, Layer, Schema, Scope } from "effect"
+import { Clock, Context, Duration, Effect, Fiber, Layer, Schema, Scope } from "effect"
 import { FileDiff } from "@opencode/schema/file-diff"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Git } from "./git.js"
 import { Global } from "@opencode/util/global"
 import { Location } from "./location.js"
 import { AbsolutePath, RelativePath } from "./schema.js"
-import { ID, Refusal } from "@opencode/schema/snapshot"
+import { CauseCode, Coverage, ID, Presentation, Refusal } from "@opencode/schema/snapshot"
 import { Hash } from "@opencode/util/hash"
 import { State } from "./state.js"
 
-export { ID, Refusal }
+export { Coverage, ID, Presentation, Refusal }
 
 export class Error extends Schema.TaggedError<Error>()("Snapshot.Error", {
   operation: Schema.Literals(["capture", "files", "diff", "restore"]),
   message: Schema.String,
   cause: Schema.optional(Schema.Defect()),
+  code: Schema.optional(CauseCode),
   /** Set only when a restore was refused before it changed any file. */
   refusal: Schema.optional(Refusal),
 }) {}
@@ -45,10 +46,13 @@ export type Editor = {
 export interface Interface extends State.Transformable<Editor> {
   /**
    * Capture the current Location-scoped filesystem state as a content-addressed
-   * tree. Returns `undefined` when snapshots are disabled, unsupported, or the
-   * best-effort capture fails.
+   * tree. `undefined` means intentionally disabled or unsupported, never failure.
    */
-  readonly capture: () => Effect.Effect<ID | undefined>
+  readonly capture: () => Effect.Effect<ID | undefined, Error>
+  /** The native policy predicate; querying it performs no capture or discovery. */
+  readonly isEnabled: () => boolean
+  /** Opaque identity for process-local capture-condition presentation, not restore authority. */
+  readonly scopeKey: string
 
   /**
    * List project-relative paths changed between two captured trees without
@@ -92,11 +96,13 @@ const layer = Layer.effect(
       }),
     })
     // Cache a scope-owned fiber so caller cancellation stops waiting without poisoning shared initialization.
-    const repositoryFiber = yield* Effect.cached(
+    const [repositoryFiber, invalidateRepository] = yield* Effect.cachedInvalidateWithTTL(
       Effect.gen(function* () {
         const source = yield* git.repo.discover(location.project.directory)
         if (!source) return yield* new Error({ operation: "capture", message: "Project is not a Git repository" })
-        const worktree = AbsolutePath.make(yield* fs.realPath(source.worktree).pipe(Effect.orDie))
+        const worktree = AbsolutePath.make(
+          yield* fs.realPath(source.worktree).pipe(Effect.mapError((cause) => failure("capture", cause))),
+        )
         const gitDirectory = AbsolutePath.make(
           path.join(global.data, "snapshot", location.project.id, Hash.fast(worktree)),
         )
@@ -106,13 +112,19 @@ const layer = Layer.effect(
               .create({ worktree, gitDirectory, seed: source })
               .pipe(Effect.mapError((cause) => failure("capture", cause)))
         return { source, worktree, snapshotRepository }
-      }).pipe(Effect.forkIn(lifetime)),
+      }).pipe(
+        // Invalidate only this failed initialization; the next ordinary caller starts its replacement.
+        // The scope-owned child starts after its cached handle is published, and waiters retain that handle.
+        Effect.tapError((): Effect.Effect<void> => invalidateRepository),
+        Effect.forkIn(lifetime, { startImmediately: false }),
+      ),
+      Duration.infinity,
     )
     const repository = repositoryFiber.pipe(Effect.uninterruptible, Effect.flatMap(Fiber.join))
 
     const scope = Effect.fnUntraced(function* (worktree: AbsolutePath) {
       if (!FSUtil.contains(worktree, location.directory))
-        return yield* new Error({ operation: "capture", message: "Location is outside the project" })
+        return yield* new Error({ operation: "capture", code: "scope", message: "Location is outside the project" })
       return RelativePath.make(path.relative(worktree, location.directory).replaceAll("\\", "/") || ".")
     })
 
@@ -143,7 +155,14 @@ const layer = Layer.effect(
         yield* packWhenDue(repo.snapshotRepository)
         return ID.make(tree)
       }).pipe(
-        Effect.catch((cause) => Effect.logWarning("failed to capture snapshot", { cause }).pipe(Effect.as(undefined))),
+        Effect.mapError((cause) => failure("capture", cause)),
+        Effect.tapError((cause) =>
+          Effect.logWarning("failed to capture snapshot", {
+            causeCode: cause.code,
+            operation: cause.operation,
+            diagnostic: String(cause.cause ?? cause).slice(0, 1024),
+          }),
+        ),
       )
     })
 
@@ -209,7 +228,18 @@ const layer = Layer.effect(
         .pipe(Effect.mapError((cause) => failure("restore", cause)))
     })
 
-    return Service.of({ transform: state.transform, reload: state.reload, capture, files, diff, restore })
+    return Service.of({
+      transform: state.transform,
+      reload: state.reload,
+      capture,
+      isEnabled: enabled,
+      scopeKey: Hash.fast(
+        path.join(global.data, "snapshot", location.project.id, Hash.fast(location.project.directory)),
+      ),
+      files,
+      diff,
+      restore,
+    })
   }).pipe(Effect.withSpan("Snapshot.boot")),
 )
 
@@ -225,6 +255,8 @@ export const noopLayer = Layer.succeed(
     transform: () => Effect.succeed({ dispose: Effect.void }),
     reload: () => Effect.void,
     capture: () => Effect.undefined,
+    isEnabled: () => false,
+    scopeKey: "unavailable",
     files: () => Effect.succeed([]),
     diff: () => Effect.succeed([]),
     restore: () => Effect.void,
@@ -232,7 +264,7 @@ export const noopLayer = Layer.succeed(
 )
 
 function failure(operation: Error["operation"], cause: unknown) {
-  if (cause instanceof Error && cause.operation === operation) return cause
+  if (cause instanceof Error && cause.operation === operation && (operation !== "capture" || cause.code)) return cause
   // Only a refused restore keeps its reason; any other failure stays an ordinary error.
   const refusal =
     operation === "restore" && cause instanceof Git.OperationError && cause.operation === "restore"
@@ -242,6 +274,14 @@ function failure(operation: Error["operation"], cause: unknown) {
     operation,
     message: cause instanceof globalThis.Error ? cause.message : String(cause),
     cause,
+    code:
+      operation === "capture"
+        ? cause instanceof Error
+          ? (cause.code ?? "capture")
+          : cause instanceof Git.OperationError
+            ? cause.operation
+            : "prepare"
+        : undefined,
     ...(refusal ? { refusal } : {}),
   })
 }

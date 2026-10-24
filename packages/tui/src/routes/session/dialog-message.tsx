@@ -9,6 +9,7 @@ import { DialogFork } from "./dialog-fork"
 import type { PromptInfo } from "../../prompt/history"
 import { projectedPromptInput } from "../../prompt/codec"
 import { useNewDesigns } from "../../config"
+import { useRoute } from "../../context/route"
 
 export function DialogMessage(props: {
   messageID: string
@@ -20,6 +21,7 @@ export function DialogMessage(props: {
   const toast = useToast()
   const client = useClient()
   const newDesigns = useNewDesigns()
+  const route = useRoute()
   const message = createMemo(() => data.session.message.get(props.sessionID, props.messageID))
 
   return (
@@ -39,14 +41,12 @@ export function DialogMessage(props: {
           description: "undo messages and file changes",
           onSelect: (dialog) => {
             const value = message()
-            if (value?.type === "user") {
-              props.setPrompt?.({
-                ...projectedPromptInput(value),
-                pasted: [],
-              })
-            }
             void client.api.session.revert
               .stage({ sessionID: props.sessionID, messageID: props.messageID })
+              .then(() => {
+                if (route.data.type !== "session" || route.data.sessionID !== props.sessionID) return
+                if (value?.type === "user") props.setPrompt?.({ ...projectedPromptInput(value), pasted: [] })
+              })
               .catch((error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))
             dialog.clear()
           },

@@ -231,6 +231,155 @@ afterEach(() => {
 })
 
 describe("V2 mini transport", () => {
+  test("queues local snapshot acknowledgement after permission/form, retains recovery, and replays notices", async () => {
+    const events = feed()
+    events.push(connected())
+    const notice = {
+      scope: "scope",
+      episode: "episode",
+      ordinal: 1,
+      fingerprint: "capture:prepare",
+      condition: "capture (prepare)",
+      notice: "first" as const,
+      acknowledge: true,
+      text: "Snapshot capture failed — capture (prepare).\nCapture failure prevents /undo from reverting file changes made during this turn.",
+    }
+    const message: SessionMessages[number] = {
+      id: "msg_snapshot",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "test", id: "model" },
+      content: [],
+      time: { created: 1 },
+      snapshotCoverage: { status: "uncovered" },
+      snapshotNotice: notice,
+    }
+    const permission: PermissionRequest = {
+      id: "per_snapshot",
+      sessionID: "ses_1",
+      action: "read",
+      resources: ["file"],
+    }
+    const request = form("frm_snapshot", "ses_1")
+    const permissions = { ses_1: [permission] }
+    const forms = { ses_1: [request] }
+    const ui = footer()
+    const formVisible = defer()
+    const formSettled = defer()
+    const ended = defer()
+    const started = defer()
+    const saved: string[] = []
+    const record = ui.api.event
+    spyOn(ui.api, "event").mockImplementation((event) => {
+      record(event)
+      if (event.type === "stream.view" && event.view.type === "form") formVisible.resolve()
+      if (event.type === "stream.view" && event.view.type !== "permission" && event.view.type !== "form")
+        formSettled.resolve()
+      if (event.type === "stream.patch" && event.patch.usage) ended.resolve()
+      if (event.type === "stream.patch" && event.patch.status === "assistant responding") started.resolve()
+    })
+    const view = () => ui.events.findLast((event) => event.type === "stream.view")?.view
+    const transport = await createSessionTransport({
+      sdk: sdk({
+        streams: [events],
+        messages: { ses_1: [message] },
+        permissions,
+        forms,
+      }),
+      sessionID: "ses_1",
+      thinking: false,
+      replay: true,
+      footer: ui.api,
+      snapshots: {
+        load: async () => ({}),
+        confirm: async (key) => {
+          saved.push(key)
+        },
+      },
+    })
+    try {
+      expect(view()?.type).toBe("permission")
+      expect(ui.commits.map((commit) => entryBody(commit))).toContainEqual({ type: "text", content: notice.text })
+      expect(saved).toEqual([])
+      permissions.ses_1 = []
+      events.push({
+        id: "evt_permission_done",
+        type: "permission.replied",
+        created: 2,
+        data: { sessionID: "ses_1", requestID: permission.id, reply: "once" },
+      })
+      await formVisible.promise
+      expect(view()?.type).toBe("form")
+      expect(saved).toEqual([])
+      forms.ses_1 = []
+      events.push({
+        id: "evt_form_done",
+        type: "form.cancelled",
+        created: 3,
+        data: { sessionID: "ses_1", id: request.id },
+      })
+      await formSettled.promise
+      expect(view()).toMatchObject({ type: "snapshot", recovered: false })
+      if (message.type !== "assistant") throw new Error("Expected assistant fixture")
+      message.snapshotNotice = { ...notice, resumed: true }
+      events.push({
+        id: "evt_snapshot_end",
+        type: "session.step.ended",
+        created: 4,
+        durable: durable("ses_1", 4),
+        data: {
+          sessionID: "ses_1",
+          assistantMessageID: message.id,
+          finish: "stop",
+          cost: 0,
+          tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          snapshotCoverage: { status: "uncovered" },
+          snapshotNotice: message.snapshotNotice,
+        },
+      })
+      await ended.promise
+      const acknowledgement = view()
+      expect(acknowledgement).toMatchObject({ type: "snapshot", recovered: true })
+      expect(ui.commits.filter((commit) => commit.text === notice.text)).toHaveLength(1)
+      expect(ui.commits.at(-1)?.text).toBe("Snapshot capture is working again.")
+      expect(saved).toEqual([])
+      if (acknowledgement?.type !== "snapshot") throw new Error("Expected local acknowledgement")
+      acknowledgement.confirm()
+      expect(saved).toEqual([JSON.stringify(["scope", "episode"])])
+      expect(view()?.type).toBe("prompt")
+      expect(
+        await transport.replayOnResize({
+          localRows: () => [],
+          reset: async () => {
+            ui.commits.length = 0
+          },
+        }),
+      ).toBe(true)
+      expect(ui.commits.map((commit) => commit.text)).toEqual([notice.text, "Snapshot capture is working again."])
+      expect(view()?.type).toBe("prompt")
+      events.push({
+        id: "evt_snapshot_again",
+        type: "session.step.started",
+        created: 5,
+        durable: durable("ses_1", 5),
+        data: {
+          sessionID: "ses_1",
+          assistantMessageID: message.id,
+          started: 5,
+          agent: "build",
+          model: message.model,
+          snapshotCoverage: { status: "uncovered" },
+          snapshotNotice: { ...notice, episode: "another episode" },
+        },
+      })
+      await started.promise
+      expect(ui.commits.filter((commit) => commit.text === notice.text)).toHaveLength(2)
+      expect(view()).toMatchObject({ type: "snapshot", recovered: false })
+    } finally {
+      await transport.close()
+      events.close()
+    }
+  })
   test.each(["steer", "queue"] as const)("cancels the first local %s after attaching while busy", async (delivery) => {
     const events = feed()
     events.push(connected())

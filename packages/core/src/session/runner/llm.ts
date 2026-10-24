@@ -34,6 +34,7 @@ import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
+import { SessionSnapshot } from "../snapshot-coverage.js"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
@@ -54,6 +55,7 @@ const layer = Layer.effect(
     const plugins = yield* Plugin.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
+    const snapshots = yield* Snapshot.Service
     const retries = yield* SessionRetrySettings.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
@@ -87,6 +89,7 @@ const layer = Layer.effect(
               const pending = yield* SessionInbox.serialized(
                 sessionID,
                 Effect.gen(function* () {
+                  if ((yield* store.get(sessionID))?.revert) return "staged" as const
                   const next = yield* SessionInbox.nextPromotable(
                     db,
                     sessionID,
@@ -110,6 +113,7 @@ const layer = Layer.effect(
                   return next
                 }),
               )
+              if (pending === "staged") return DrainResult.Complete()
               if (!continuing && pending?.delivery !== "steer") {
                 entering = true
                 step = 1
@@ -261,12 +265,17 @@ const layer = Layer.effect(
           toolChoice: stepLimitReached ? "none" : undefined,
           webSocket: "session",
           inputTokens: SessionCompaction.estimatePrompt(loaded),
+          tail: SessionSnapshot.tail(snapshots),
         })
         let refused: SessionContentFilter.Decision | undefined
         const outcome = yield* steps.attempt({
           isLocationClosed: lifecycle.isClosed,
           sessionID,
           assistantMessageID,
+          previous: loaded.messages.find(
+            (message): message is SessionMessage.Assistant =>
+              message.type === "assistant" && message.id === assistantMessageID,
+          ),
           agent: loaded.agent.id,
           model: loaded.model,
           prepared,

@@ -20,6 +20,30 @@ const model = Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.
 const build = Agent.defaultID
 
 describe("toLLMMessages", () => {
+  test("Snapshot recovery is chronological ordinary user history, even when its own interval is uncovered", () => {
+    const recovered = SessionMessage.Assistant.make({
+      id: id("snapshot-recovered"),
+      type: "assistant",
+      agent: build,
+      model,
+      content: [],
+      time: { created, completed: created },
+      snapshotCoverage: { status: "uncovered" },
+      snapshotNotice: {
+        scope: "scope",
+        episode: "episode",
+        ordinal: 1,
+        fingerprint: "capture:prepare",
+        condition: "capture (prepare)",
+        resumed: true,
+      },
+    })
+    const later = SessionMessage.User.make({ id: id("later"), type: "user", text: "Continue", time: { created } })
+    const first = toLLMMessages([recovered], model)
+    expect(first).toEqual([Message.make({ role: "user", content: "[Snapshot] Capture is working again." })])
+    expect(first[0].requestOnly).not.toBe(true)
+    expect(toLLMMessages([recovered, later], model).slice(0, 1)).toEqual(first)
+  })
   test("background user shells enter model context only through their completion notification", () => {
     const shell = SessionMessage.Shell.make({
       id: id("background-shell"),

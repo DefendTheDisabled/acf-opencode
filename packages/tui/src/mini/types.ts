@@ -161,6 +161,7 @@ export type MiniHost = {
     }
   }
   preferences: {
+    snapshots?: { load(): Promise<Record<string, boolean>>; confirm(key: string): Promise<void> }
     resolveVariant(model: RunInput["model"]): Promise<string | undefined>
     saveVariant(model: RunInput["model"], variant: string | undefined): Promise<void>
   }
@@ -297,6 +298,7 @@ export type RunEntryBody =
 // "prompt".
 export type FooterView =
   | { type: "prompt" }
+  | { type: "snapshot"; key: string; recovered: boolean; confirm(): void }
   | { type: "permission"; request: MiniPermissionRequest }
   | { type: "form"; request: MiniFormRequest }
 

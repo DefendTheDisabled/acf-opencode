@@ -27,7 +27,9 @@ const decodeLocation = Schema.decodeUnknownSync(Schema.fromJsonString(Location.R
  * range through the turn containing a later user message. Compares the range's
  * first recorded start snapshot with its last recorded end snapshot; only a step
  * still running in the active Session compares against the working copy. Like VCS
- * diffs, an omitted `context` yields full-file patches.
+ * diffs, an omitted `context` yields full-file patches. This is a net range
+ * comparison, not attribution to individual steps inside an uncovered interval;
+ * it grants no undo authority.
  *
  * A Session without any idle marker predates them, so its prompts span until the
  * next user message instead.
@@ -105,8 +107,15 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
     .pipe(Effect.orDie)
   const first = steps[0]
   const final = steps[steps.length - 1]
-  const from = steps.find((step) => step.start)?.start
-  if (!first || !final || !from) return []
+  if (!first || !final) return []
+  const running = input.active && end === undefined && final.completed === null
+  if (!first.start || (!running && !final.end))
+    return yield* new Snapshot.Error({
+      operation: "diff",
+      message: "Incomplete Snapshot coverage",
+      refusal: { reason: "incomplete_coverage" },
+    })
+  const from = first.start
   const switches = yield* db
     .select({
       seq: SessionMessageTable.seq,
@@ -123,12 +132,15 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
   const before = switches.findLast((row) => row.seq < first.seq)?.location
   const after = switches.find((row) => row.seq > first.seq)?.previous
   const location = before ? decodeLocation(before) : after ? decodeLocation(after) : input.session.location
-  const recorded = steps.findLast((step) => step.end)?.end
   return yield* Effect.gen(function* () {
     const snapshot = yield* Snapshot.Service
-    const running = input.active && final.completed === null
-    const to = running ? ((yield* snapshot.capture()) ?? recorded) : recorded
-    if (!to) return []
+    const to = running ? yield* snapshot.capture() : final.end
+    if (!from || !to)
+      return yield* new Snapshot.Error({
+        operation: "diff",
+        message: "Snapshot preview baseline unavailable",
+        refusal: { reason: "baseline_unavailable" },
+      })
     return yield* snapshot.diff({
       from: Snapshot.ID.make(from),
       to: Snapshot.ID.make(to),

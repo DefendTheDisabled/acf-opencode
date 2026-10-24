@@ -1,4 +1,5 @@
 import type { SessionInboxEnqueued, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
+import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { createEffect, on, onCleanup, type Accessor } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { useConfig } from "../../config"
@@ -304,15 +305,20 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
       if (event.data.sessionID === sessionID()) appendFooter(event.data.assistantMessageID)
     }),
     data.on("session.step.started", (event) => {
-      if (event.data.sessionID === sessionID()) removeFooter(event.data.assistantMessageID)
+      if (event.data.sessionID !== sessionID()) return
+      if (SnapshotNotices.due(event.data)) appendFooter(event.data.assistantMessageID)
+      else removeFooter(event.data.assistantMessageID)
     }),
     data.on("session.step.ended", (event) => {
-      if (event.data.sessionID !== sessionID() || ["tool-calls", "unknown"].includes(event.data.finish)) return
+      if (event.data.sessionID !== sessionID()) return
+      if (SnapshotNotices.due(event.data)) return rebuild()
+      if (["tool-calls", "unknown"].includes(event.data.finish) && !SnapshotNotices.due(event.data)) return
       appendFooter(event.data.assistantMessageID)
       if (turnTokens()) rebuild()
     }),
     data.on("session.step.failed", (event) => {
       if (event.data.sessionID !== sessionID()) return
+      if (SnapshotNotices.due(event.data)) return rebuild()
       appendFooter(event.data.assistantMessageID)
       if (turnTokens()) rebuild()
     }),
@@ -401,7 +407,7 @@ export function reduceSessionRows(
       })
     })
     const terminal = (message.finish && !["tool-calls", "unknown"].includes(message.finish)) || message.error
-    if (terminal || message.retry) {
+    if (terminal || message.retry || SnapshotNotices.due(message)) {
       rows.push({ entry: { type: "assistant-footer", messageID: message.id } })
     }
     if (terminal && legacy) flushTurn(rows)

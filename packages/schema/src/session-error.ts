@@ -11,4 +11,6 @@ export const Error = Schema.Struct({
   response: Schema.Struct({ body: Schema.String }).pipe(optional),
   /** How long the provider asked to wait before trying again, counted from when the failure was recorded. */
   retryAfterMs: NonNegativeInt.pipe(optional),
+  /** Retained legacy SnapshotAuthorityError classification, not an undo certificate. */
+  barrier: Schema.Boolean.pipe(optional),
 }).annotate({ identifier: "Session.StructuredError" })

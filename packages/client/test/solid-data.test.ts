@@ -14,6 +14,114 @@ const session = (viewed: number): SessionInfo => ({
   location: { directory: "/project" },
 })
 
+test("live step retries replace the complete Snapshot tuple while retaining due notice presentation", async () => {
+  const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
+  const api = OpenCode.make({
+    baseUrl: "http://opencode.local",
+    fetch: async () => Response.json({ data: [], cursor: {} }),
+  })
+  const setup = createRoot((dispose) => ({
+    dispose,
+    data: createData({
+      api: () => api,
+      directory: "/project",
+      event: {
+        on: () => () => {},
+        listen(handler) {
+          listeners.add(handler)
+          return () => listeners.delete(handler)
+        },
+      },
+    }),
+  }))
+  let sequence = 0
+  const dispatch = (
+    event: Extract<OpenCodeEvent, { type: "session.step.started" | "session.step.ended" | "session.step.failed" }>,
+  ) => {
+    const details = { ...event, id: `evt_snapshot_${++sequence}`, durable: { ...event.durable, seq: sequence } }
+    listeners.forEach((listener) => listener({ name: details.type, details }))
+  }
+  const base = { id: "evt_snapshot", created: 1, durable: { aggregateID: "ses_refresh", seq: 1, version: 1 } }
+  const data = { sessionID: "ses_refresh", assistantMessageID: "msg_snapshot" }
+  const notice = {
+    scope: "scope",
+    episode: "episode",
+    ordinal: 1,
+    fingerprint: "capture:prepare",
+    condition: "capture (prepare)",
+    notice: "first" as const,
+    acknowledge: true,
+    text: "Snapshot capture failed",
+  }
+  try {
+    await setup.data.session.message.sync("ses_refresh")
+    dispatch({
+      ...base,
+      type: "session.step.started",
+      data: {
+        ...data,
+        agent: "build",
+        model: { providerID: "test", id: "test" },
+        snapshot: "before",
+        started: 0,
+        snapshotCoverage: { status: "uncovered" },
+        snapshotNotice: notice,
+      },
+    })
+    dispatch({
+      ...base,
+      type: "session.step.ended",
+      data: {
+        ...data,
+        finish: "stop",
+        snapshot: "after",
+        files: ["a.ts"],
+        snapshotCoverage: { status: "covered" },
+        cost: 1,
+        tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
+    })
+    expect(setup.data.session.message.get("ses_refresh", "msg_snapshot")).toHaveProperty("snapshot.files", ["a.ts"])
+    dispatch({
+      ...base,
+      type: "session.step.started",
+      data: { ...data, agent: "build", model: { providerID: "test", id: "test" }, snapshot: "new", started: 1 },
+    })
+    const replaced = setup.data.session.message.get("ses_refresh", "msg_snapshot")
+    expect(replaced).toHaveProperty("snapshot", { start: "new" })
+    expect(replaced).toHaveProperty("snapshotCoverage", undefined)
+    expect(replaced).toHaveProperty("cost", 1)
+    expect(replaced).toHaveProperty("tokens", { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } })
+    expect(replaced).toHaveProperty("snapshotNotice", notice)
+    dispatch({
+      ...base,
+      type: "session.step.started",
+      data: { ...data, agent: "build", model: { providerID: "test", id: "test" }, started: 2 },
+    })
+    const retry = setup.data.session.message.get("ses_refresh", "msg_snapshot")
+    expect(retry).toHaveProperty("snapshot", undefined)
+    expect(retry).toHaveProperty("snapshotCoverage", undefined)
+    expect(retry).toHaveProperty("cost", 1)
+    expect(retry).toHaveProperty("tokens", { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } })
+    expect(retry).toHaveProperty("snapshotNotice", notice)
+    dispatch({
+      ...base,
+      type: "session.step.failed",
+      data: {
+        ...data,
+        error: { type: "provider.error", message: "failed" },
+        snapshotCoverage: { status: "uncovered" },
+      },
+    })
+    const failed = setup.data.session.message.get("ses_refresh", "msg_snapshot")
+    expect(failed).toHaveProperty("snapshotCoverage.status", "uncovered")
+    expect(failed).toHaveProperty("snapshot.files", undefined)
+    expect(failed).toHaveProperty("error.message", "failed")
+  } finally {
+    setup.dispose()
+  }
+})
+
 test("uses the configured initial window and retains normal cursor page sizes", async () => {
   const requests: { limit: string | null; cursor: string | null }[] = []
   const api = OpenCode.make({
@@ -66,12 +174,19 @@ test("counts every subagent page in a root session's cost", async () => {
       const url = new URL((input instanceof Request ? input : new Request(input, init)).url)
       requests.push(`${url.pathname}?${url.searchParams}`)
 
-      if (url.pathname === "/api/session/ses_root") return Response.json({ data: { ...session(0), id: "ses_root", cost: 0.5 } })
+      if (url.pathname === "/api/session/ses_root")
+        return Response.json({ data: { ...session(0), id: "ses_root", cost: 0.5 } })
 
       if (url.searchParams.get("cursor") === "page_2")
-        return Response.json({ data: Array.from({ length: 50 }, (_, index) => child(200 + index)), cursor: { next: "page_3" } })
+        return Response.json({
+          data: Array.from({ length: 50 }, (_, index) => child(200 + index)),
+          cursor: { next: "page_3" },
+        })
 
-      return Response.json({ data: Array.from({ length: 200 }, (_, index) => child(index)), cursor: { next: "page_2" } })
+      return Response.json({
+        data: Array.from({ length: 200 }, (_, index) => child(index)),
+        cursor: { next: "page_2" },
+      })
     },
   })
   const setup = createRoot((dispose) => ({
