@@ -727,14 +727,13 @@ export const layer = Layer.effect(
               ]
             // A tail with nothing before it to join stands as it is.
             const alone = !render(own, 0)
-            return [
-              ...exchanges,
-              TRANSCRIPT_LEVELS.map((level) => (alone || render(own, level) ? render(group, level) : "")),
-            ]
+            const renders = TRANSCRIPT_LEVELS.map((level) => (alone || render(own, level) ? render(group, level) : ""))
+            // As upstream, an exchange with nothing to show is left out. Leaving it out here rather than afterwards
+            // keeps it from becoming the exchange a later tail joins, which would hide the tail at every level.
+            return renders[0] ? [...exchanges, renders] : exchanges
           },
           recent ? [TRANSCRIPT_LEVELS.map((level) => (level === OMITTED ? "" : recent))] : [],
         )
-        .filter((renders) => renders[0])
       if (exchanges.length === 0) return undefined
       const note = (omitted: number) =>
         omitted ? `[${omitted} older ${omitted === 1 ? "exchange" : "exchanges"} omitted]\n\n` : ""

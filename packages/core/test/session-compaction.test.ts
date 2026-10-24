@@ -826,6 +826,46 @@ for (const [label, flagged] of [
       expect(transcript!.includes("\n[User]: status notice")).toBe(true)
     }),
   )
+
+// ACF CP-ocp-063: as upstream, an exchange with nothing to show is left out of the transcript. It is left out before a
+// tail looks for the exchange to join, so a tail that has no visible exchange before it still stands. The control has
+// no tail: nothing is left to show, so the request is sent unshortened, as upstream sends it.
+for (const [label, flagged] of [
+  ["request-only tail after an exchange with nothing to show still stands", true],
+  ["control: without a tail, an exchange with nothing to show leaves the request unshortened", false],
+] as const)
+  it.effect(`compaction shortening: a ${label}`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const hooks = yield* PluginHooks.Service
+      const session = yield* insertSession(Session.ID.make(flagged ? "ses_tail_after_empty" : "ses_empty_alone"))
+      yield* hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          // Reasoning estimated at 250k tokens, past the 200k window; a transcript never shows reasoning. The empty user
+          // message starts a second exchange that shows nothing either.
+          event.messages.splice(
+            0,
+            event.messages.length,
+            Message.assistant([{ type: "reasoning", text: "x".repeat(1_000_000) }]),
+            Message.user(""),
+          )
+          if (flagged) event.tail?.push(Message.user("status notice"))
+        }),
+      )
+
+      expect(yield* compactManually(session, [textUser("Next question")])).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(1)
+      const reasoning = requests[0]!.messages.some((message) =>
+        message.content.some((part) => part.type === "reasoning"),
+      )
+      const texts = requests[0]!.messages.flatMap((message) =>
+        message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+      )
+      expect(reasoning).toBe(!flagged)
+      expect(texts.some((text) => text.includes("[User]: status notice"))).toBe(flagged)
+    }),
+  )
+
 it.effect("compaction keeps the output limit for a request that fits its target", () =>
   Effect.gen(function* () {
     requests = []
