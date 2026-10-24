@@ -115,13 +115,22 @@ for (const mode of ["add", "interrupt-control", "location-invalidate"] as const 
           const pluginReactions = integrations
             .reload()
             .pipe(Effect.andThen(providers.reload()), Effect.andThen(models.reload()))
+          // The credential rows each add created, in order, found by comparing the rows before and after it.
+          const added: string[] = []
+          const credentialIDs = Effect.map(integrations.get(integrationID), (info) =>
+            (info?.connections ?? []).flatMap((connection) =>
+              connection.type === "credential" ? [connection.id] : [],
+            ),
+          )
           const addAccount = Effect.gen(function* () {
+            const before = new Set(yield* credentialIDs)
             const attempt = yield* integrations.oauth.connect({ integrationID, methodID })
             yield* integrations.oauth.complete({
               integrationID,
               attemptID: attempt.attemptID,
               code: "fake-code#fake-state",
             })
+            added.push(...(yield* credentialIDs).filter((id) => !before.has(id)))
             yield* pluginReactions
           }).pipe(Effect.orDie)
 
@@ -159,7 +168,8 @@ for (const mode of ["add", "interrupt-control", "location-invalidate"] as const 
             rSawChildAnswer: requestR1?.rendered.some((line) => line.includes("C-DONE")) ?? false,
             requests: Object.fromEntries(w.rt.script.counts),
             rows: info?.connections.length ?? 0,
-            activeIsNewest: active !== undefined && info?.connections.at(-1)?.credentialID === active.credentialID,
+            // The row the last add created is the active one (each add makes one new row).
+            activeIsNewest: added.length === 3 && active?.type === "credential" && active.id === added.at(-1),
             events: Object.fromEntries(
               [...WATCHED].map((type) => [type, events.filter((item) => item === type).length]),
             ),
