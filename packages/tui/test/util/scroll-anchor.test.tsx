@@ -262,6 +262,74 @@ describe("TUI scroll anchoring", () => {
     expect(t.scroll.scrollTop).toBe(10)
   })
 
+  test("a scroll made together with a layout change above the view keeps its target row", async () => {
+    const t = await mount(rows(30))
+    t.scroll.scrollTo(20)
+    await frame()
+
+    t.scroll.scrollTo(10)
+    t.resize(5, 3)
+    expect((await frame()).split("\n")[0]).toBe("row 10")
+    expect(t.scroll.scrollTop).toBe(12)
+  })
+
+  test("a scroll during a layout pass with no content resize re-selects the anchor at the end of the turn", async () => {
+    const heights = rows(30)
+    heights[25] = 2
+    const t = await mount(heights)
+    t.scroll.scrollTo(10)
+    await frame()
+    // Another owner scrolls inside the pass, after the anchor's own hook; the total height does not change.
+    const root = testSetup!.renderer.root
+    const scroll = () => {
+      root.off("layout-changed", scroll)
+      t.scroll.scrollTop = 15
+    }
+    root.on("layout-changed", scroll)
+    t.resize(25, 1)
+    t.resize(26, 2)
+    expect((await frame()).split("\n")[0]).toBe("row 15")
+
+    t.resize(3, 3)
+    expect((await frame()).split("\n")[0]).toBe("row 15")
+    expect(t.scroll.scrollTop).toBe(17)
+  })
+
+  test("released in the middle of a pass, it corrects nothing afterwards", async () => {
+    const t = await mount(rows(20))
+    t.scroll.scrollTo(10)
+    const before = await frame()
+    const root = testSetup!.renderer.root
+    const release = () => {
+      root.off("layout-changed", release)
+      t.anchor!.release()
+    }
+    root.on("layout-changed", release)
+    t.resize(3, 4)
+    // The pass's own hook ran before the release.
+    expect(await frame()).toBe(before)
+
+    t.resize(4, 3)
+    expect(await frame()).not.toBe(before)
+  })
+
+  test("following turned off without a scroll holds nothing until the anchor is picked (control)", async () => {
+    const t = await mount(rows(20))
+    t.scroll.stickyScroll = false
+    const before = await frame()
+    t.resize(3, 4)
+    expect(await frame()).not.toBe(before)
+  })
+
+  test("following turned off without a scroll, then picked, holds the view", async () => {
+    const t = await mount(rows(20))
+    t.scroll.stickyScroll = false
+    t.anchor!.reselect()
+    const before = await frame()
+    t.resize(3, 4)
+    expect(await frame()).toBe(before)
+  })
+
   test("while paused another owner keeps the position; afterwards the anchor is picked again", async () => {
     const [paused, setPaused] = createSignal(false)
     const t = await mount(rows(20), { paused })

@@ -43,15 +43,19 @@ const READS = 2
 const cache = new Map<string, { idle: number; result: Promise<SubagentSummary> }>()
 const slots = { active: 0, waiting: [] as (() => void)[] }
 
+// A slot is taken when the read is asked for, and a finishing read hands its slot straight to the next waiter, so a
+// burst of finished cards never runs more than READS reads at once.
 function slot<T>(run: () => Promise<T>) {
-  const ready = slots.active < READS ? Promise.resolve() : new Promise<void>((resolve) => slots.waiting.push(resolve))
-  return ready.then(() => {
-    slots.active++
-    return run().finally(() => {
+  const free = slots.active < READS
+  if (free) slots.active++
+  const ready = free ? Promise.resolve() : new Promise<void>((resolve) => slots.waiting.push(resolve))
+  return ready.then(() =>
+    run().finally(() => {
+      const next = slots.waiting.shift()
+      if (next) return next()
       slots.active--
-      slots.waiting.shift()?.()
-    })
-  })
+    }),
+  )
 }
 
 async function read(list: ListMessages, sessionID: string) {
@@ -80,7 +84,9 @@ export function readSubagentSummary(list: ListMessages, sessionID: string, idle:
   return result
 }
 
-/** For tests: forget every cached summary. */
+/** For tests, between tests: forget every cached summary and any read a test left waiting. */
 export function resetSubagentSummaries() {
   cache.clear()
+  slots.active = 0
+  slots.waiting.length = 0
 }

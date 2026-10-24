@@ -91,6 +91,7 @@ async function open(input: {
   width?: number
 }) {
   const requests: string[] = []
+  const infos: string[] = []
   const state = await tmpdir()
   const page = input.page ?? 200
   const messages = input.childMessages ?? []
@@ -112,8 +113,10 @@ async function open(input: {
       if (url.pathname === "/api/session/active")
         return json({ data: input.running ? { [child]: { type: "running" } } : {} })
       if (url.pathname === `/api/session/${root}`) return json({ data: info(root, "Root work") })
-      if (url.pathname === `/api/session/${child}`)
+      if (url.pathname === `/api/session/${child}`) {
+        infos.push(url.pathname)
         return json({ data: info(child, "Inspect the cache", root, input.idle) })
+      }
       if (url.pathname === `/api/session/${root}/message`)
         return json({ data: [...input.rootMessages].reverse(), cursor: {} })
       if (url.pathname === `/api/session/${child}/message`) {
@@ -138,7 +141,7 @@ async function open(input: {
     await state[Symbol.asyncDispose]()
   })
   await app.ready
-  return { app, requests }
+  return { app, requests, infos }
 }
 
 const disposers: Array<() => Promise<void>> = []
@@ -285,7 +288,7 @@ test("a long status stays one row, cut in the middle", async () => {
 })
 
 test("panel mode keeps upstream's one-line card and makes no subagent request", async () => {
-  const { app, requests } = await open({
+  const { app, requests, infos } = await open({
     config: panel,
     rootMessages: [user("msg_root_u", 1), card("running")],
     childMessages: [user("msg_child_u", 3), assistant("msg_child_a", [tool("t1", "read", { path: "a" }, 4)], 4)],
@@ -295,8 +298,153 @@ test("panel mode keeps upstream's one-line card and makes no subagent request", 
   await Bun.sleep(200)
   expect(rows(app.captureCharFrame()).status).not.toContain("↳")
   expect(requests).toHaveLength(0)
+  expect(infos).toHaveLength(0)
   expect(rows(frame).title).toContain("General Subagent")
 })
+
+test("a tool call still streaming its input is activity, not 0 toolcalls", async () => {
+  const { app } = await open({
+    config: tree,
+    rootMessages: [user("msg_root_u", 1), card("running")],
+    childMessages: [
+      user("msg_child_u", 3),
+      assistant(
+        "msg_child_a",
+        [{ type: "tool", id: "t1", name: "read", time: { created: 4 }, state: { status: "streaming", input: "" } }],
+        4,
+        { time: { created: 4 } },
+      ),
+    ],
+    running: true,
+  })
+  const frame = await app.waitForFrame((frame) => rows(frame).status.includes("↳ Read"))
+  expect(rows(frame).status.trim()).toBe("↳ Read")
+})
+
+test("after a failed tool call the subagent carrying on is not shown as 0 toolcalls", async () => {
+  const failed = {
+    type: "tool",
+    id: "t1",
+    name: "read",
+    time: { created: 4 },
+    state: { status: "error", input: { path: "missing.ts" }, error: { type: "tool", message: "not found" } },
+  }
+  const { app } = await open({
+    config: tree,
+    rootMessages: [user("msg_root_u", 1), card("running")],
+    childMessages: [
+      user("msg_child_u", 3),
+      assistant("msg_child_a", [failed], 4),
+      assistant("msg_child_b", [], 5_000, { time: { created: 5_000 } }),
+    ],
+    running: true,
+  })
+  const frame = await app.waitForFrame((frame) => rows(frame).status.includes("↳ Read"))
+  expect(rows(frame).status).toContain("↳ Read missing.ts")
+})
+
+test("a failed call keeps no status line when its subagent later runs for another call", async () => {
+  const errored = card("running")
+  errored.content[0]!.state = {
+    status: "error",
+    input: { description: "Inspect the cache", subagent_type: "general", prompt: "Look" },
+    error: { type: "tool", message: "aborted" },
+    metadata: { sessionID: child },
+  } as never
+  const { app, requests } = await open({
+    config: tree,
+    rootMessages: [user("msg_root_u", 1), errored],
+    childMessages: [user("msg_child_u", 3), assistant("msg_child_a", [tool("t1", "read", { path: "a" }, 4)], 4)],
+    running: true,
+  })
+  await app.waitForFrame((frame) => frame.includes("Inspect the cache"))
+  await Bun.sleep(300)
+  expect(rows(app.captureCharFrame()).status).not.toContain("↳")
+  expect(requests).toHaveLength(0)
+})
+
+test("a finished card follows a newer finish of its subagent, every linked card alike", async () => {
+  const messages: unknown[] = [
+    user("msg_child_u", 1_000),
+    assistant("msg_child_1", [tool("t1", "read", { path: "a" }, 1_100)], 1_100, {
+      time: { created: 1_100, completed: 2_000 },
+    }),
+  ]
+  const continued = card("completed")
+  continued.id = "msg_root_b"
+  continued.content[0]!.id = "call_2"
+  ;(continued.content[0]!.state as { input: Record<string, unknown> }).input.sessionID = child
+  const setup = {
+    config: tree,
+    rootMessages: [user("msg_root_u", 1), card("completed"), continued],
+    childMessages: messages,
+    idle: 2_000,
+  }
+  const { app } = await open(setup)
+  await app.waitForFrame((frame) => frame.split("\n").filter((line) => line.includes("↳ 1 toolcall ")).length === 2)
+
+  // The subagent resumed and finished again within one event batch: no card saw it running.
+  messages.push(
+    user("msg_child_u2", 3_000),
+    assistant(
+      "msg_child_2",
+      [tool("t2", "grep", { pattern: "x" }, 3_100), tool("t3", "read", { path: "b" }, 3_200)],
+      3_100,
+      {
+        time: { created: 3_100, completed: 7_000 },
+      },
+    ),
+  )
+  setup.idle = 7_000
+  app.events.emit({
+    id: "evt_child_again",
+    created: 30,
+    type: "session.execution.succeeded",
+    durable: { aggregateID: child, seq: 30, version: 1 },
+    data: { sessionID: child },
+  } as never)
+  const frame = await app.waitForFrame(
+    (frame) => frame.split("\n").filter((line) => line.includes("↳ 3 toolcalls")).length === 2,
+  )
+  expect(frame).not.toContain("↳ 1 toolcall ")
+})
+
+for (const animations of [false, true]) {
+  test(`a sync call's title wraps the same running and finished (animations ${animations ? "on" : "off"})`, async () => {
+    const description = "Inspect the cache layer and the paging code for anchoring"
+    const title = "Inspect the cache layer"
+    const lines = (frame: string) => {
+      const all = frame.split("\n")
+      const at = all.findIndex((line) => line.includes(title))
+      const end = all.findIndex((line, index) => index > at && line.includes("↳"))
+      return all.slice(at, end).map((line) => line.slice(7).trimEnd())
+    }
+    const config = { ...tree, animations }
+    const childMessages = [
+      user("msg_child_u", 3),
+      assistant("msg_child_a", [tool("t1", "read", { path: "a" }, 4)], 4, { time: { created: 4 } }),
+    ]
+    const running = await open({
+      config,
+      width: 60,
+      rootMessages: [user("msg_root_u", 1), card("running", description)],
+      childMessages,
+      running: true,
+    })
+    const before = lines(await running.app.waitForFrame((frame) => frame.includes("↳ Read")))
+    const finished = await open({
+      config,
+      width: 60,
+      rootMessages: [user("msg_root_u", 1), card("completed", description)],
+      childMessages,
+      idle: 5_000,
+    })
+    const after = lines(await finished.app.waitForFrame((frame) => frame.includes("toolcall")))
+    expect(before.length).toBeGreaterThan(1)
+    expect(before.join(" ")).not.toContain("Async")
+    expect(after).toEqual(before)
+  })
+}
 
 for (const animations of [false, true]) {
   test(`the title wraps the same running and finished (animations ${animations ? "on" : "off"}, async badge)`, async () => {

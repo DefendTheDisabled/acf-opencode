@@ -656,6 +656,7 @@ export function Session(props: {
           return
         }
         scroll.scrollTo(target)
+        place?.reselect()
         updateAwayFromBottom()
       })
     restore()
@@ -935,6 +936,8 @@ export function Session(props: {
       const fresh = messageTop(messageID) ?? top
       if (fresh !== top && !retried) return alignMessage(messageID, fresh, true)
       scroll.scrollTo(fresh)
+      // Following is off now; a jump that moved nothing fires no scroll event to pick the anchor.
+      place?.reselect()
     })
   }
 
@@ -1099,6 +1102,7 @@ export function Session(props: {
                 afterLayout(() => {
                   if (firstJump() !== cancel) return
                   scroll.scrollTo(0)
+                  place?.reselect()
                   setFirstJump(undefined)
                   updateAwayFromBottom()
                 })
@@ -3653,17 +3657,23 @@ function useSubagentStatus(input: {
   const client = useClient()
   const pathFormatter = usePathFormatter()
   const tree = createMemo(() => ctx.config.session?.subagents === "tree")
+  // A failed call keeps no line (v1's failed sync Task), even when its subagent later runs again for another call.
+  const shown = createMemo(() => tree() && input.part().state.status !== "error")
   const finished = createMemo(() => !input.running() && input.part().state.status === "completed")
   const messages = createMemo(() => {
     const id = input.sessionID()
     return id ? data.session.message.list(id) : []
+  })
+  const idle = createMemo(() => {
+    const id = input.sessionID()
+    return id ? data.session.get(id)?.time.idle : undefined
   })
 
   // The subagent whose loads finished in the current run of the effect; dropped whenever it runs again.
   const [hydrated, setHydrated] = createSignal<string>()
   createEffect(
     on(
-      [tree, input.sessionID, input.running, () => client.connection.status(), () => messages().length === 0] as const,
+      [shown, input.sessionID, input.running, () => client.connection.status(), () => messages().length === 0] as const,
       ([enabled, id, running, connection]) => {
         setHydrated(undefined)
         if (!enabled || !id || !running || connection !== "connected") return
@@ -3681,29 +3691,34 @@ function useSubagentStatus(input: {
     return Boolean(id && hydrated() === id && !data.session.message.more(id))
   })
 
-  const [summary, setSummary] = createSignal<SubagentSummary>()
+  // Kept with its subagent's ID: a newer finish (the subagent resumed, perhaps within one event batch, so `finished`
+  // never changed) shows the earlier total until the new one is read.
+  const [summary, setSummary] = createSignal<{ sessionID: string; result: SubagentSummary }>()
   createEffect(
-    on([tree, input.sessionID, finished, () => client.connection.status()] as const, ([enabled, id, done, connection]) => {
-      setSummary(undefined)
-      if (!enabled || !id || !done || connection !== "connected") return
-      const run = { current: true }
-      onCleanup(() => (run.current = false))
-      // At a finish v2 has already started refreshing the subagent's info; waiting for it gives the new idle time.
-      void data.session
-        .sync(id)
-        .then(() =>
-          readSubagentSummary((query) => client.api.message.list(query), id, data.session.get(id)?.time.idle ?? 0),
-        )
-        .then(
-          (result) => run.current && setSummary(result),
-          () => undefined,
-        )
-    }),
+    on(
+      [shown, input.sessionID, finished, () => client.connection.status(), idle] as const,
+      ([enabled, id, done, connection]) => {
+        if (!enabled || !id || !done) return setSummary(undefined)
+        if (connection !== "connected") return
+        const run = { current: true }
+        onCleanup(() => (run.current = false))
+        // At a finish v2 has already started refreshing the subagent's info; waiting for it gives the new idle time.
+        void data.session
+          .sync(id)
+          .then(() =>
+            readSubagentSummary((query) => client.api.message.list(query), id, data.session.get(id)?.time.idle ?? 0),
+          )
+          .then(
+            (result) => run.current && setSummary({ sessionID: id, result }),
+            () => undefined,
+          )
+      },
+    ),
   )
 
   const latest = createMemo(() => subagentStatus(messages()))
   const detail = createMemo(() => {
-    if (!tree() || !input.description()) return
+    if (!shown() || !input.description()) return
     if (input.running()) {
       const current = latest()
       if (current.retry) return `↳ ${formatSubagentRetry(current.retry.attempt, current.retry.message)}`
@@ -3711,7 +3726,8 @@ function useSubagentStatus(input: {
       return whole() ? `↳ ${formatSubagentToolcalls(0)}` : "↳ …"
     }
     if (!finished()) return
-    const result = summary()
+    const known = summary()
+    const result = known && known.sessionID === input.sessionID() ? known.result : undefined
     return result ? `↳ ${formatCompletedSubagentDetail(result.calls, Locale.duration(result.duration))}` : "↳ …"
   })
   const retrying = createMemo(() => input.running() && Boolean(latest().retry))
@@ -3719,7 +3735,8 @@ function useSubagentStatus(input: {
 }
 
 /** What a running subagent is doing, from its messages: a retry of its latest model call or compaction, else its
- * latest tool call. */
+ * latest tool call in any state (one still streaming its input shows its name; a failed one is still the last thing it
+ * did). No tool call at all is what the card's `0 toolcalls` stands on. */
 export function subagentStatus(messages: readonly SessionMessageInfo[]) {
   const last = messages.findLast((message) => message.type === "assistant" || message.type === "compaction")
   // Only an assistant step and a running compaction carry a retry.
@@ -3728,16 +3745,12 @@ export function subagentStatus(messages: readonly SessionMessageInfo[]) {
   const tool = messages
     .flatMap((message) =>
       message.type === "assistant"
-        ? message.content.filter(
-            (part): part is SessionMessageAssistantTool =>
-              part.type === "tool" && (part.state.status === "running" || part.state.status === "completed"),
-          )
+        ? message.content.filter((part): part is SessionMessageAssistantTool => part.type === "tool")
         : [],
     )
-    .reduce<SessionMessageAssistantTool | undefined>(
-      (newest, part) => (!newest || part.time.created >= newest.time.created ? part : newest),
-      undefined,
-    )
+    .reduce<
+      SessionMessageAssistantTool | undefined
+    >((newest, part) => (!newest || part.time.created >= newest.time.created ? part : newest), undefined)
   return { tool }
 }
 
