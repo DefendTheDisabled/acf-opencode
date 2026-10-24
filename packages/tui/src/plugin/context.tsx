@@ -28,6 +28,7 @@ import { useClient } from "../context/client"
 import { useData } from "../context/data"
 import { errorMessage } from "../util/error"
 import { createPluginContext, usePluginHost, type Dispose, type RegisteredSlot, type SlotRender } from "./api"
+import { PLUGINS_UNAVAILABLE } from "./steps"
 import { createSourceWatcher } from "./watch"
 import { discoverPluginTargets, localSource, mergePluginTargets } from "./discovery"
 import { createPluginSources } from "./source"
@@ -252,11 +253,17 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
 
   // Session steps (Context.session) wait for the plugins present at startup: the server's plugin
   // list arrives after the first reconcile, and a fork requested by a startup flag runs before
-  // either. Startup ends once a list request has brought the server's activated inventory (or failed)
-  // and the lifecycle chain it fed has drained. A later reload holds steps back only while it replaces a plugin that had registered one.
+  // either. Startup ends once the server has finished activating its plugins (its integration list
+  // waits for that), a plugin list read after it has been reconciled, and the lifecycle chain has
+  // drained. When either read fails, startup is unavailable rather than over: steps go on without
+  // waiting and warn, until a later check succeeds. A later reload holds steps back only while it
+  // replaces a plugin that had registered one.
   const startup = Promise.withResolvers<void>()
+  // Rejected only when a check fails; a creation then warns instead of waiting.
+  startup.promise.catch(() => undefined)
   const opened = Date.now()
   let started = false
+  let unavailable = false
   const drain = async () => {
     await Promise.resolve()
     for (;;) {
@@ -276,7 +283,12 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
   const steps = data.session.steps
   onCleanup(
     steps.attach({
-      loading: () => (started ? undefined : startup.promise),
+      loading: () => {
+        if (started) return undefined
+        // Each creation while the plugin list is unavailable tries again, without waiting for it.
+        if (unavailable) check()
+        return startup.promise
+      },
       failed: () => store.states.flatMap((state) => (state.status === "failed" ? [state.id ?? state.target] : [])),
       settling: drain,
       warn: (message) => host.toast.show({ variant: "warning", message, duration: 8000 }),
@@ -574,10 +586,6 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
     client.api.plugin
       .list({ location: data.location.default() })
       .then((response) => {
-        // The server's inventory is empty until its first plugin activation completes (its built-in plugins
-        // are always in it after that); a later plugin.updated brings the full list. Startup is not over
-        // before that list: the server's TUI plugins, and their session steps, arrive with it.
-        const complete = response.data.length > 0
         const failed = response.data.filter(
           (plugin) =>
             plugin.state.status === "failed" &&
@@ -588,7 +596,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
         )
         setServerPlugins(response.data)
         const first = failed[0]
-        if (!first) return complete
+        if (!first) return true
         host.toast.show({
           variant: "error",
           title: failed.length === 1 ? `Plugin failed: ${serverPluginName(first)}` : `${failed.length} plugins failed`,
@@ -596,21 +604,41 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
             (failed.length > 1 ? `${failed.map(serverPluginName).join(", ")}\n` : "") + "Run /plugins to view details.",
           action: { label: "Open plugins", run: () => host.keymap.dispatch("plugins.list") },
         })
-        return complete
+        return true
       })
-      // A failed request ends startup too: the steps' wait must not outlast a server that cannot answer.
-      .catch(() => true)
-      .then((complete) => {
-        if (complete) endStartup()
+      .catch(() => false)
+  // The startup check (see `startup`): the integration list answers only after the server's plugin
+  // activation has settled, every batch of it; the plugin list read after it is then complete. One
+  // check at a time; a failed one makes startup unavailable until a later one succeeds.
+  let checking: Promise<void> | undefined
+  const activated = () => client.api.integration.list({ location: data.location.default() })
+  const check = () => {
+    if (started || checking) return
+    const failed = () => {
+      if (started) return
+      unavailable = true
+      startup.reject(new Error(PLUGINS_UNAVAILABLE))
+    }
+    checking = activated()
+      .then(() => syncServerPlugins())
+      .then((listed) => (listed ? endStartup() : failed()), failed)
+      .finally(() => {
+        checking = undefined
       })
+  }
   createEffect(
     on(
       () => JSON.stringify(data.location.default()),
-      () => void syncServerPlugins(),
+      () => {
+        void syncServerPlugins()
+        check()
+      },
     ),
   )
   onCleanup(client.event.on("plugin.updated", syncServerPlugins))
   onCleanup(client.event.on("server.connected", syncServerPlugins))
+  onCleanup(client.event.on("plugin.updated", check))
+  onCleanup(client.event.on("server.connected", check))
   onMount(() => {
     let disposing: Promise<void> | undefined
     const dispose = () => {

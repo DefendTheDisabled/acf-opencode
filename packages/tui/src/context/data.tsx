@@ -36,8 +36,15 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       session: {
         ...data.session,
         steps,
-        create: (input: Parameters<typeof data.session.create>[0]) =>
-          data.session.create(input, { before: (id) => steps.beforeCreate(id) }),
+        create: (input: Parameters<typeof data.session.create>[0]) => {
+          const created = data.session.create(input, { before: (id) => steps.beforeCreate(id) })
+          // A step's warning is shown once the session exists; the caller reports a failed creation.
+          created.request.then(
+            () => steps.created(created.id),
+            () => steps.dropped(created.id),
+          )
+          return created
+        },
         title: {
           pending: (sessionID: string) => generatingTitles[sessionID] === true,
           async generate(sessionID: string) {

@@ -8,8 +8,9 @@ import { errorMessage } from "../util/error"
 // Only a step that is present and refuses (rejects, throws or runs out of time) abandons a creation:
 // the plugin said no. Anything this module merely cannot know fails open with a visible warning,
 // because a session on default settings is a smaller loss than a session that cannot be opened:
-// plugins still starting or reloading when the wait runs out, and a plugin that once registered a
-// creation step but has since failed to load.
+// plugins still starting or reloading when the wait runs out, a plugin list that could not be read,
+// and a plugin that once registered a creation step but has since failed to load. A creation's
+// warning is shown once the session exists; a creation a step refused shows only the refusal.
 
 /** How long one step may take. */
 export const SESSION_STEP_TIMEOUT_MS = 5_000
@@ -17,6 +18,9 @@ export const SESSION_STEP_TIMEOUT_MS = 5_000
 export const SESSION_STEP_WAIT_MS = 15_000
 
 export const STARTUP_WARNING = "Plugins were still starting; this session was created without their new-session steps."
+/** Why a startup wait failed when the server's plugin lists could not be read. */
+export const PLUGINS_UNAVAILABLE = "OpenCode could not list its plugins"
+export const UNAVAILABLE_WARNING = `${PLUGINS_UNAVAILABLE}, so this session was created without their new-session steps.`
 
 export type SessionStepKind = keyof SessionSteps
 type Inputs = {
@@ -50,7 +54,7 @@ export function forkStepWarning(failures: readonly SessionStepFailure[] | undefi
 
 export function createSessionSteps(input: {
   // Undefined once the plugins present at startup have finished activating; until then, a promise
-  // that settles when they have. Startup forks run before then.
+  // that settles when they have, or rejects when that cannot be known. Startup forks run before then.
   readonly loading: () => Promise<void> | undefined
   // Plugins whose load failed: their steps cannot have been registered.
   readonly failed: () => readonly string[]
@@ -93,6 +97,8 @@ export function createSessionSteps(input: {
   // Sessions whose creation a step abandoned, so the session view does not report them as missing on
   // top of the step's own reason. Bounded; IDs are unique.
   const abandoned = new Set<string>()
+  // A creation's warning, held until the session exists (`created`) or the creation fails (`dropped`).
+  const notices = new Map<string, string>()
 
   const bounded = (work: Promise<unknown>, limit = timeout) => {
     const timer = Promise.withResolvers<string>()
@@ -120,7 +126,8 @@ export function createSessionSteps(input: {
     const startup = input.loading()
     if (startup)
       return {
-        promise: gaveUp ? Promise.reject(new Error("still starting")) : startup,
+        // Having given up, a run does not wait, but still reports a startup that cannot be known.
+        promise: gaveUp ? Promise.race([startup, Promise.reject(new Error("still starting"))]) : startup,
         plugin: "plugin startup",
         plugins: [] as string[],
       }
@@ -175,13 +182,13 @@ export function createSessionSteps(input: {
     ...(outcome.expired === undefined
       ? []
       : outcome.expired.plugin === "plugin startup"
-        ? [STARTUP_WARNING]
+        ? [outcome.expired.message === PLUGINS_UNAVAILABLE ? UNAVAILABLE_WARNING : STARTUP_WARNING]
         : [
             `${outcome.expired.plugins.join(", ") || "A plugin"} was still reloading; this session was created without its new-session step.`,
           ]),
     ...outcome.lost.map(
       (plugin) =>
-        `${plugin} failed to load, so its new-session step didn't run; new sessions use defaults until it loads. Check /plugins.`,
+        `${plugin} failed to load, so its new-session step didn't run; new sessions are created without it until it loads. Check /plugins.`,
     ),
   ]
 
@@ -199,21 +206,38 @@ export function createSessionSteps(input: {
     },
     /**
      * Rejects with SessionStepError when a present step failed or timed out; the creation is then
-     * abandoned. A wait that ran out and a failed participant only warn (input.warn).
+     * abandoned, and only the refusal is reported. A wait that ran out, a plugin list that could not
+     * be read and a failed participant let the creation go on; their warning (input.warn) is shown
+     * once the session exists (`created`).
      */
     beforeCreate(sessionID: string): Promise<void> | undefined {
       const pending = run("beforeCreate", { sessionID })
       // With no step to run, a retry under an abandoned launch ID is an ordinary session again.
       if (!pending) return void abandoned.delete(sessionID)
       return pending.then((outcome) => {
-        const shown = warnings(outcome)
-        if (shown.length) input.warn?.(shown.join("\n"))
+        if (outcome.failures.length) {
+          abandoned.add(sessionID)
+          if (abandoned.size > 64) abandoned.delete(abandoned.values().next().value as string)
+          throw new SessionStepError(outcome.failures)
+        }
         // A retry under the same launch ID that succeeds is an ordinary session again.
-        if (!outcome.failures.length) return void abandoned.delete(sessionID)
-        abandoned.add(sessionID)
-        if (abandoned.size > 64) abandoned.delete(abandoned.values().next().value as string)
-        throw new SessionStepError(outcome.failures)
+        abandoned.delete(sessionID)
+        const shown = warnings(outcome)
+        if (!shown.length) return
+        notices.set(sessionID, shown.join("\n"))
+        if (notices.size > 64) notices.delete(notices.keys().next().value as string)
       })
+    },
+    /** The session exists: show the warning its creation earned, if any. */
+    created(sessionID: string) {
+      const notice = notices.get(sessionID)
+      if (notice === undefined) return
+      notices.delete(sessionID)
+      input.warn?.(notice)
+    },
+    /** The creation failed after its steps: its warning would describe a session that does not exist. */
+    dropped(sessionID: string) {
+      notices.delete(sessionID)
     },
     /** Whether a step abandoned this session's creation (its own toast gives the reason). */
     abandoned: (sessionID: string) => abandoned.has(sessionID),
