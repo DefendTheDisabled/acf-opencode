@@ -1,0 +1,307 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import path from "node:path"
+import { createSessionSteps, SessionStepError } from "../src/plugin/steps"
+import { createAppFixture } from "./fixture/app"
+import type { SessionStepsControl } from "./fixture/plugin/session-steps/tui"
+import { directory, json, type FetchHandler } from "./fixture/tui-client"
+
+// Context.session: plugin steps before the TUI creates a session and after it forks one.
+
+const fixturePlugin = path.join(import.meta.dir, "fixture", "plugin", "session-steps")
+
+function control() {
+  const value: SessionStepsControl = { calls: [] }
+  ;(globalThis as { __sessionSteps?: SessionStepsControl }).__sessionSteps = value
+  return value
+}
+
+afterEach(() => {
+  delete (globalThis as { __sessionSteps?: SessionStepsControl }).__sessionSteps
+})
+
+describe("createSessionSteps", () => {
+  const loaded = () => undefined
+  const none = () => []
+
+  test("with no step registered and plugins loaded, nothing is awaited", () => {
+    const steps = createSessionSteps({ loading: loaded, failed: none })
+    expect(steps.beforeCreate("ses_a")).toBeUndefined()
+    expect(steps.afterFork("ses_b", "ses_a")).toBeUndefined()
+  })
+
+  test("every step starts in the same tick, before any is awaited", async () => {
+    const steps = createSessionSteps({ loading: loaded, failed: none })
+    const log: string[] = []
+    const held = Promise.withResolvers<void>()
+    steps.register("beforeCreate", "one", (input) => {
+      log.push(`one ${input.sessionID}`)
+      return held.promise
+    })
+    steps.register("beforeCreate", "two", (input) => {
+      log.push(`two ${input.sessionID}`)
+    })
+    const pending = steps.beforeCreate("ses_a")
+    expect(log).toEqual(["one ses_a", "two ses_a"])
+    held.resolve()
+    await pending
+  })
+
+  test("a rejecting, throwing or slow step fails the creation and names its plugin", async () => {
+    const steps = createSessionSteps({ loading: loaded, failed: none, timeoutMs: 20 })
+    steps.register("beforeCreate", "rejects", () => Promise.reject(new Error("refused")))
+    steps.register("beforeCreate", "throws", () => {
+      throw new Error("broken")
+    })
+    steps.register("beforeCreate", "slow", () => new Promise<void>(() => {}))
+    steps.register("beforeCreate", "fine", () => {})
+    const error = await steps.beforeCreate("ses_a")?.catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(SessionStepError)
+    expect((error as SessionStepError).failures).toEqual([
+      { plugin: "rejects", message: "refused" },
+      { plugin: "throws", message: "broken" },
+      { plugin: "slow", message: "did not finish within 0.02 s" },
+    ])
+  })
+
+  test("an unregistered step no longer runs", () => {
+    const steps = createSessionSteps({ loading: loaded, failed: none })
+    const log: string[] = []
+    const off = steps.register("afterFork", "one", () => {
+      log.push("ran")
+    })
+    off()
+    expect(steps.afterFork("ses_b", "ses_a")).toBeUndefined()
+    expect(log).toEqual([])
+  })
+
+  test("steps wait for the startup plugins, then run", async () => {
+    const startup = Promise.withResolvers<void>()
+    let loading: Promise<void> | undefined = startup.promise
+    const steps = createSessionSteps({ loading: () => loading, failed: none })
+    const log: string[] = []
+    const pending = steps.afterFork("ses_b", "ses_a")
+    // Registered while loading, as a plugin activated by the startup reconcile would be.
+    steps.register("afterFork", "late", (input) => {
+      log.push(`${input.sourceID} -> ${input.sessionID}`)
+    })
+    await Bun.sleep(10)
+    expect(log).toEqual([])
+    loading = undefined
+    startup.resolve()
+    expect(await pending).toEqual([])
+    expect(log).toEqual(["ses_a -> ses_b"])
+  })
+
+  test("a fork step never rejects, and a plugin that failed to load counts as a failed step", async () => {
+    const steps = createSessionSteps({ loading: loaded, failed: () => ["broken.plugin"] })
+    steps.register("afterFork", "rejects", () => Promise.reject(new Error("copy failed")))
+    expect(await steps.afterFork("ses_b", "ses_a")).toEqual([
+      { plugin: "broken.plugin", message: "failed to load, so its step did not run" },
+      { plugin: "rejects", message: "copy failed" },
+    ])
+  })
+})
+
+const session = (id: string) => ({
+  id,
+  title: id,
+  projectID: "proj_test",
+  location: { directory },
+  cost: 0,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  time: { created: 0, updated: 0 },
+})
+
+const messages = [
+  {
+    type: "assistant",
+    id: "msg_b",
+    agent: "build",
+    model: { providerID: "fixture", id: "fixture" },
+    finish: "stop",
+    time: { created: 2, completed: 3 },
+    content: [{ type: "text", text: "First answer" }],
+  },
+  { type: "user", id: "msg_a", text: "First prompt", time: { created: 1 } },
+]
+
+async function launch(
+  input: { args?: NonNullable<Parameters<typeof createAppFixture>[0]>["args"]; fetch?: FetchHandler } = {},
+) {
+  const attempts: string[] = []
+  const prompts: string[] = []
+  const forks: string[] = []
+  const known = new Map<string, ReturnType<typeof session>>([["ses_source", session("ses_source")]])
+  const setup = await createAppFixture({
+    width: 112,
+    height: 34,
+    args: input.args ?? { newSessionID: "ses_chosen" },
+    config: {
+      animations: false,
+      tabs: { enabled: false },
+      keybinds: { "session.new": "f6" },
+      plugins: [fixturePlugin],
+    },
+    fetch: async (url, request) => {
+      const custom = await input.fetch?.(url, request)
+      if (custom) return custom
+      if (url.pathname === "/api/agent")
+        return json({
+          location: { directory, project: { id: "proj_test", directory, canonical: directory } },
+          data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }],
+        })
+      if (url.pathname === "/api/provider")
+        return json({
+          location: { directory, project: { id: "proj_test", directory, canonical: directory } },
+          data: [{ id: "demo", name: "Demo" }],
+        })
+      if (url.pathname === "/api/model")
+        return json({
+          location: { directory, project: { id: "proj_test", directory, canonical: directory } },
+          data: [{ id: "model", providerID: "demo", name: "Demo Model", variants: [] }],
+        })
+      if (url.pathname === "/api/session" && request.method === "POST") {
+        const record = (await request.json()) as { id: string }
+        attempts.push(record.id)
+        known.set(record.id, session(record.id))
+        return json({ data: session(record.id) })
+      }
+      if (url.pathname === "/api/session" && request.method === "GET")
+        return json({ data: [...known.values()], cursor: {} })
+      const fork = /^\/api\/session\/([^/]+)\/fork$/.exec(url.pathname)
+      if (fork) {
+        forks.push(fork[1] ?? "")
+        known.set("ses_fork", session("ses_fork"))
+        return json({ data: session("ses_fork") })
+      }
+      if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+        prompts.push(url.pathname.split("/")[3] ?? "")
+        return json({ data: {} })
+      }
+      if (/^\/api\/session\/ses_source\/message$/.test(url.pathname)) return json({ data: messages, cursor: {} })
+      if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+        return json({ data: [], cursor: {} })
+      if (/^\/api\/session\/[^/]+\/(agent|model)$/.test(url.pathname)) return new Response(null, { status: 204 })
+      const one = /^\/api\/session\/([^/]+)$/.exec(url.pathname)
+      if (one) {
+        const record = known.get(one[1] ?? "")
+        return record ? json({ data: record }) : json({ message: "not found" }, { status: 404 })
+      }
+      return undefined
+    },
+  })
+  return { setup, attempts, prompts, forks }
+}
+
+type Route = { type: string; sessionID?: string }
+const routeOf = (steps: SessionStepsControl) => steps.context?.ui.router.current() as Route | undefined
+
+describe("beforeCreate", () => {
+  test("runs with the new session's ID before the create request, which waits for it", async () => {
+    const steps = control()
+    const held = Promise.withResolvers<void>()
+    steps.beforeCreate = () => held.promise
+    const run = await launch()
+    await using setup = run.setup
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+    await setup.mockInput.typeText("hello")
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame(() => steps.calls.length === 1)
+    expect(steps.calls[0]).toMatchObject({ kind: "beforeCreate", input: { sessionID: "ses_chosen" } })
+    await Bun.sleep(200)
+    expect(run.attempts).toEqual([])
+    expect(run.prompts).toEqual([])
+    held.resolve()
+    await setup.waitForFrame(() => run.prompts.length === 1)
+    expect(run.attempts).toEqual(["ses_chosen"])
+    expect(run.prompts).toEqual(["ses_chosen"])
+  })
+
+  test("a failed step abandons the creation, restores the draft, and the retry reuses the launch ID", async () => {
+    const steps = control()
+    steps.beforeCreate = () => Promise.reject(new Error("pin unconfirmed"))
+    const run = await launch()
+    await using setup = run.setup
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+    await setup.mockInput.typeText("hello")
+    setup.mockInput.pressEnter()
+    // The toast's second line can be the session view's own "Session not found" (it syncs the
+    // optimistic session after the rollback removed it), so only the title is asserted here; the
+    // step error's wording is covered by createSessionSteps above.
+    await setup.waitForFrame((frame) => frame.includes("Creating a session failed") && frame.includes("hello"))
+    expect(run.attempts).toEqual([])
+    expect(run.prompts).toEqual([])
+    expect(setup.renderer.currentFocusedEditor?.plainText).toBe("hello")
+
+    steps.beforeCreate = undefined
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame(() => run.prompts.length === 1)
+    expect(steps.calls.map((call) => (call.input as { sessionID: string }).sessionID)).toEqual([
+      "ses_chosen",
+      "ses_chosen",
+    ])
+    expect(run.attempts).toEqual(["ses_chosen"])
+  })
+})
+
+describe("afterFork", () => {
+  test("a startup --session --fork waits for the step before the fork is shown", async () => {
+    const steps = control()
+    const held = Promise.withResolvers<void>()
+    steps.afterFork = () => held.promise
+    const run = await launch({ args: { sessionID: "ses_source", fork: true } })
+    await using setup = run.setup
+    await setup.ready
+    await setup.waitForFrame(() => steps.calls.length === 1)
+    expect(steps.calls[0]).toMatchObject({
+      kind: "afterFork",
+      input: { sessionID: "ses_fork", sourceID: "ses_source" },
+    })
+    await Bun.sleep(200)
+    expect(routeOf(steps)?.sessionID).not.toBe("ses_fork")
+    held.resolve()
+    await setup.waitForFrame(() => routeOf(steps)?.sessionID === "ses_fork")
+    expect(run.forks).toEqual(["ses_source"])
+  })
+
+  test("the /fork dialog keeps forking until the step finishes, then shows the fork", async () => {
+    const steps = control()
+    const held = Promise.withResolvers<void>()
+    steps.afterFork = () => held.promise
+    const run = await launch({ args: { sessionID: "ses_source" } })
+    await using setup = run.setup
+    await setup.waitForFrame((frame) => frame.includes("First answer"))
+    await setup.mockInput.typeText("/fork")
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes("Fork session") && frame.includes("Full session"))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame(() => steps.calls.length === 1)
+    expect(steps.calls[0]).toMatchObject({
+      kind: "afterFork",
+      input: { sessionID: "ses_fork", sourceID: "ses_source" },
+      route: { type: "session", sessionID: "ses_source" },
+    })
+    await Bun.sleep(200)
+    expect(setup.captureCharFrame()).toContain("Forking session")
+    expect(routeOf(steps)?.sessionID).toBe("ses_source")
+    held.resolve()
+    await setup.waitForFrame((frame) => frame.includes("Forked session"))
+    expect(routeOf(steps)?.sessionID).toBe("ses_fork")
+  })
+
+  test("a failed fork step still shows the fork, with a warning", async () => {
+    const steps = control()
+    steps.afterFork = () => Promise.reject(new Error("copy failed"))
+    const run = await launch({ args: { sessionID: "ses_source" } })
+    await using setup = run.setup
+    await setup.waitForFrame((frame) => frame.includes("First answer"))
+    await setup.mockInput.typeText("/fork")
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes("Fork session") && frame.includes("Full session"))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes("a plugin step did not complete"))
+    expect(routeOf(steps)?.sessionID).toBe("ses_fork")
+  })
+})

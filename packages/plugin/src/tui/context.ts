@@ -541,6 +541,28 @@ export interface UI {
   readonly slot: (claim: SlotClaim) => () => void
 }
 
+/**
+ * Steps a plugin runs around the TUI's own session creation and forking. The TUI starts every
+ * registered step synchronously, in registration order and in one tick, then awaits them together,
+ * bounded at a few seconds. A registration ends when its returned function is called or the plugin
+ * is deactivated.
+ */
+export interface SessionSteps {
+  /**
+   * Runs once the TUI has chosen a new session's ID and before it asks the server to create the
+   * session. A step that rejects or does not finish in time abandons the creation: no session is
+   * created, nothing is sent, and the draft returns to the message box.
+   */
+  beforeCreate(step: (input: { readonly sessionID: string }) => void | Promise<void>): () => void
+  /**
+   * Runs after the server has forked a session and before the TUI shows the fork. A step that
+   * rejects or does not finish in time is reported in a warning; the fork is still shown.
+   */
+  afterFork(
+    step: (input: { readonly sessionID: string; readonly sourceID: string }) => void | Promise<void>,
+  ): () => void
+}
+
 export interface Context {
   readonly options: Readonly<Record<string, any>>
   readonly location: LocationRef | undefined
@@ -548,6 +570,7 @@ export interface Context {
   readonly renderer: CliRenderer
   readonly client: OpenCodeClient
   readonly data: Data
+  readonly session: SessionSteps
   readonly attention: Attention
   readonly theme: ResolvedTheme
   readonly themeMode: "dark" | "light"

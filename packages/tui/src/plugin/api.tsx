@@ -32,6 +32,7 @@ import { useSessionTabs } from "../context/session-tabs"
 import { useOptionalPanel } from "../context/panel"
 import { useLocal } from "../context/local"
 import { abbreviateHome } from "../util/path-format"
+import type { SessionStep, SessionStepKind, SessionStepRegistry } from "./steps"
 
 export type Dispose = () => Promise<void>
 
@@ -94,6 +95,8 @@ export function createPluginContext(input: {
   options: Readonly<Record<string, any>> | undefined
   owned: Dispose[]
   registry: Registry
+  // Absent where a context is built without a plugin provider (tests): steps then never run.
+  steps?: SessionStepRegistry
 }): Context {
   const host = input.host
   input.owned.push(async () => host.panel?.release(input.id))
@@ -143,6 +146,18 @@ export function createPluginContext(input: {
     input.owned.push(async () => unregister())
     return unregister
   }
+  // Ended with the activation (owned), so a reloaded plugin never leaves a step behind.
+  const sessionStep = <K extends SessionStepKind>(kind: K, step: SessionStep<K>) => {
+    const remove = input.steps?.register(kind, input.id, step)
+    let registered = true
+    const unregister = () => {
+      if (!registered) return
+      registered = false
+      remove?.()
+    }
+    input.owned.push(async () => unregister())
+    return unregister
+  }
   let cleanups: Set<() => void> | undefined = new Set()
   input.owned.push(async () => {
     const active = cleanups
@@ -158,6 +173,10 @@ export function createPluginContext(input: {
     renderer: host.renderer,
     client: host.client.api,
     data: host.data,
+    session: {
+      beforeCreate: (step) => sessionStep("beforeCreate", step),
+      afterFork: (step) => sessionStep("afterFork", step),
+    },
     attention: host.attention,
     get theme() {
       return host.themes.currentTokens()

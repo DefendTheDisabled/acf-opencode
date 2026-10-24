@@ -1540,14 +1540,20 @@ export function createData(config: CreateDataInput) {
       // Returns the ID synchronously along with the in-flight request:
       // callers gate session-dependent sends on the request (prompt() gates
       // itself on any in-flight create of its session automatically).
-      create(input: {
-        id?: string
-        title?: string
-        agent?: string
-        model?: ModelRef
-        location?: LocationRef
-        projectID?: string
-      }) {
+      // `before` runs once the ID is known, synchronously in this call, and
+      // the create request waits for it; a rejection abandons the creation
+      // through the same rollback as a failed request.
+      create(
+        input: {
+          id?: string
+          title?: string
+          agent?: string
+          model?: ModelRef
+          location?: LocationRef
+          projectID?: string
+        },
+        options?: { before?: (id: string) => Promise<unknown> | undefined },
+      ) {
         const { projectID, ...payload } = input
         const id = payload.id ?? SessionID.create()
         const location = payload.location ?? defaultLocation()
@@ -1572,8 +1578,9 @@ export function createData(config: CreateDataInput) {
           sync.complete(`session.pending:${id}`)
           sync.complete(`session.message:${id}`)
         }
+        const before = options?.before ? Promise.try(options.before, id) : undefined
         // Wrapped so even a synchronous client failure reaches the rollback.
-        const request = Promise.resolve()
+        const request = Promise.resolve(before)
           .then(() => api().session.create({ ...payload, id, location }))
           .then((info) => {
             sessionOutbox.delete(id)

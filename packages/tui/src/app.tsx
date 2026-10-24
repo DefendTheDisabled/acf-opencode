@@ -99,6 +99,7 @@ import { UpdateNotificationProvider, useUpdateNotification, type UpdateSource } 
 import { PluginProvider, usePlugin, type PackageSource } from "./plugin/context"
 import { localPluginDirectories } from "./plugin/discovery"
 import { PluginRoute, Slot } from "./plugin/render"
+import { forkStepWarning } from "./plugin/steps"
 import { CommandPaletteDialog } from "./component/command-palette"
 import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/keymap"
 
@@ -689,6 +690,15 @@ function App() {
     })
   })
 
+  // A startup fork is shown once plugin steps have finished. These forks start before plugins have
+  // loaded; the steps wait for that themselves.
+  const showStartupFork = async (sessionID: string, sourceID: string) => {
+    const stepping = data.session.steps.afterFork(sessionID, sourceID)
+    const warning = forkStepWarning(stepping && (await stepping))
+    route.navigate({ type: "session", sessionID, prompt: startupPrompt })
+    if (warning) toast.show({ message: warning, variant: "warning", duration: 8000 })
+  }
+
   let continued = false
   createEffect(() => {
     if (continued || !args.continue) return
@@ -710,7 +720,7 @@ function App() {
         }
         void client.api.session
           .fork({ sessionID: match })
-          .then((result) => route.navigate({ type: "session", sessionID: result.id, prompt: startupPrompt }))
+          .then((result) => showStartupFork(result.id, match))
           .catch(toast.error)
       })
       .catch(toast.error)
@@ -721,9 +731,10 @@ function App() {
   createEffect(() => {
     if (forked || !args.sessionID || !args.fork) return
     forked = true
+    const source = args.sessionID
     void client.api.session
-      .fork({ sessionID: args.sessionID })
-      .then((result) => route.navigate({ type: "session", sessionID: result.id, prompt: startupPrompt }))
+      .fork({ sessionID: source })
+      .then((result) => showStartupFork(result.id, source))
       .catch(toast.error)
   })
 

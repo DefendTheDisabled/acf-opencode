@@ -161,6 +161,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
       id,
       options: item.options,
       owned,
+      steps,
       registry: {
         has: (kind, name) => Boolean(store.registrations[id]?.[kind][name]),
         set: (
@@ -248,6 +249,35 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
     )
     return result
   }
+
+  // Session steps (Context.session) wait for the plugins present at startup: the server's plugin
+  // list arrives after the first reconcile, and a fork requested by a startup flag runs before
+  // either. Startup ends once the first list request has settled and the lifecycle chain it fed has
+  // drained; later reloads do not hold steps back.
+  const startup = Promise.withResolvers<void>()
+  let started = false
+  const drain = async () => {
+    await Promise.resolve()
+    for (;;) {
+      const current = loading
+      await current
+      if (current === loading) return
+    }
+  }
+  const endStartup = () => {
+    if (started) return
+    void drain().then(() => {
+      started = true
+      startup.resolve()
+    })
+  }
+  const steps = data.session.steps
+  onCleanup(
+    steps.attach({
+      loading: () => (started ? undefined : startup.promise),
+      failed: () => store.states.flatMap((state) => (state.status === "failed" ? [state.id ?? state.target] : [])),
+    }),
+  )
 
   // Hot-reload local plugin sources: watch the discovery directory and any
   // local entrypoints (see watch.ts for the mechanics), debounced into a
@@ -560,6 +590,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
         })
       })
       .catch(() => undefined)
+      .finally(endStartup)
   createEffect(
     on(
       () => JSON.stringify(data.location.default()),

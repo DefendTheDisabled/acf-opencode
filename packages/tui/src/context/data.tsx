@@ -3,6 +3,7 @@ import type { LocationRef } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin/tui"
 import { createStore } from "solid-js/store"
 import { createSimpleContext } from "./helper"
+import { createAttachableSessionSteps } from "../plugin/steps"
 import { useClient } from "./client"
 
 export { locationKey } from "@opencode/client/solid"
@@ -19,6 +20,9 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       directory: props.directory,
     })
     data satisfies Plugin.Context["data"]
+    // Plugin steps around session creation and forking (Context.session); the plugin provider
+    // attaches to this runner and registers its plugins' steps.
+    const steps = createAttachableSessionSteps()
     const [generatingTitles, setGeneratingTitles] = createStore<Record<string, boolean | undefined>>({})
     return {
       ...data,
@@ -31,6 +35,9 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       },
       session: {
         ...data.session,
+        steps,
+        create: (input: Parameters<typeof data.session.create>[0]) =>
+          data.session.create(input, { before: (id) => steps.beforeCreate(id) }),
         title: {
           pending: (sessionID: string) => generatingTitles[sessionID] === true,
           async generate(sessionID: string) {

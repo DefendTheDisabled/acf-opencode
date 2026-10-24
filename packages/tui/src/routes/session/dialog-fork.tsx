@@ -9,6 +9,7 @@ import { useToast } from "../../ui/toast"
 import { errorMessage } from "../../util/error"
 import { Locale } from "../../util/locale"
 import { projectedPromptInput } from "../../prompt/codec"
+import { forkStepWarning } from "../../plugin/steps"
 
 export function DialogFork(props: { sessionID: string; messageID?: string; onMove?: (messageID?: string) => void }) {
   const data = useData()
@@ -30,6 +31,9 @@ export function DialogFork(props: { sessionID: string; messageID?: string; onMov
         return undefined
       })
     if (!result) return dialog.clear()
+    // Plugin steps finish before the fork is shown, while the dialog still says it is forking.
+    const stepping = data.session.steps.afterFork(result.id, props.sessionID)
+    const warning = forkStepWarning(stepping && (await stepping))
     const message = messageID ? data.session.message.get(props.sessionID, messageID) : undefined
     const prompt = message?.type === "user" ? projectedPromptInput(message) : undefined
     route.navigate({
@@ -44,7 +48,11 @@ export function DialogFork(props: { sessionID: string; messageID?: string; onMov
         : undefined,
     })
     dialog.clear()
-    toast.show({ message: "Forked session", variant: "success", duration: 4000 })
+    toast.show(
+      warning
+        ? { message: warning, variant: "warning", duration: 8000 }
+        : { message: "Forked session", variant: "success", duration: 4000 },
+    )
   }
 
   onMount(() => {
