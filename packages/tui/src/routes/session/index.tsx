@@ -378,6 +378,8 @@ export function Session(props: {
         data.session.form.sync(sessionID).catch(() => undefined),
       ])
       const info = data.session.get(sessionID)
+      // A plugin step abandoned this creation: the prompt's recovery shows the step's reason.
+      if (!info && data.session.steps.abandoned(sessionID)) return
       if (!info) {
         toast.show({
           message: `Session not found: ${sessionID}`,
@@ -390,7 +392,7 @@ export function Session(props: {
       editor.reconnect(info.location.directory)
       setSynced(true)
     })().catch((error) => {
-      if (route.sessionID !== sessionID) return
+      if (route.sessionID !== sessionID || data.session.steps.abandoned(sessionID)) return
       toast.show({
         message: errorMessage(error),
         variant: "error",

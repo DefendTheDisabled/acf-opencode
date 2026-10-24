@@ -50,6 +50,9 @@ export function createSessionSteps(input: {
     beforeCreate: new Map<symbol, { readonly plugin: string; readonly step: SessionStep<"beforeCreate"> }>(),
     afterFork: new Map<symbol, { readonly plugin: string; readonly step: SessionStep<"afterFork"> }>(),
   }
+  // Sessions whose creation a step abandoned, so the session view does not report them as missing on
+  // top of the step's own reason. Bounded; IDs are unique.
+  const abandoned = new Set<string>()
   const entries = <K extends SessionStepKind>(kind: K) =>
     [...steps[kind].values()] as { readonly plugin: string; readonly step: SessionStep<K> }[]
 
@@ -90,9 +93,15 @@ export function createSessionSteps(input: {
     /** Rejects with SessionStepError when a step failed or timed out; the creation is then abandoned. */
     beforeCreate(sessionID: string): Promise<void> | undefined {
       return run("beforeCreate", { sessionID })?.then((failures) => {
-        if (failures.length) throw new SessionStepError(failures)
+        // A retry under the same launch ID that succeeds is an ordinary session again.
+        if (!failures.length) return void abandoned.delete(sessionID)
+        abandoned.add(sessionID)
+        if (abandoned.size > 64) abandoned.delete(abandoned.values().next().value as string)
+        throw new SessionStepError(failures)
       })
     },
+    /** Whether a step abandoned this session's creation (its own toast gives the reason). */
+    abandoned: (sessionID: string) => abandoned.has(sessionID),
     /** Never rejects: the fork exists already, so failures are only reported. */
     afterFork(sessionID: string, sourceID: string): Promise<readonly SessionStepFailure[]> | undefined {
       // Read after loading settles: a plugin that failed to load counts as a failed step, not as

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import path from "node:path"
+import { createPluginContext, type Dispose, type Registry, type usePluginHost } from "../src/plugin/api"
 import { createSessionSteps, SessionStepError } from "../src/plugin/steps"
 import { createAppFixture } from "./fixture/app"
 import type { SessionStepsControl } from "./fixture/plugin/session-steps/tui"
@@ -196,6 +197,27 @@ async function launch(
 type Route = { type: string; sessionID?: string }
 const routeOf = (steps: SessionStepsControl) => steps.context?.ui.router.current() as Route | undefined
 
+test("a step registered through a plugin context ends with that activation", async () => {
+  const steps = createSessionSteps({ loading: () => undefined, failed: () => [] })
+  const owned: Dispose[] = []
+  const registry: Registry = { has: () => false, set() {}, remove() {}, active: () => true }
+  const host = {
+    app: { version: "test", channel: "test" },
+    client: { api: {} },
+    keymap: {},
+    shortcuts: {},
+    keymapState: {},
+    sessionTabs: {},
+  } as unknown as ReturnType<typeof usePluginHost>
+  const context = createPluginContext({ host, id: "fixture", options: undefined, owned, registry, steps })
+  context.session.beforeCreate(() => {})
+  context.session.afterFork(() => {})
+  expect(steps.beforeCreate("ses_a")).toBeDefined()
+  for (const dispose of owned.toReversed()) await dispose()
+  expect(steps.beforeCreate("ses_a")).toBeUndefined()
+  expect(steps.afterFork("ses_b", "ses_a")).toBeUndefined()
+})
+
 describe("beforeCreate", () => {
   test("runs with the new session's ID before the create request, which waits for it", async () => {
     const steps = control()
@@ -220,17 +242,21 @@ describe("beforeCreate", () => {
 
   test("a failed step abandons the creation, restores the draft, and the retry reuses the launch ID", async () => {
     const steps = control()
-    steps.beforeCreate = () => Promise.reject(new Error("pin unconfirmed"))
+    steps.beforeCreate = () => Promise.reject(new Error("PINFAIL"))
     const run = await launch()
     await using setup = run.setup
     await setup.ready
     await setup.waitForFrame((frame) => frame.includes("Demo Model"))
     await setup.mockInput.typeText("hello")
     setup.mockInput.pressEnter()
-    // The toast's second line can be the session view's own "Session not found" (it syncs the
-    // optimistic session after the rollback removed it), so only the title is asserted here; the
-    // step error's wording is covered by createSessionSteps above.
-    await setup.waitForFrame((frame) => frame.includes("Creating a session failed") && frame.includes("hello"))
+    // The toast gives the step's reason, and the session view, which mounts on the rolled-back
+    // optimistic session, does not replace it with its own "Session not found".
+    await setup.waitForFrame(
+      (frame) => frame.includes("Creating a session failed") && frame.includes("PINFAIL") && frame.includes("hello"),
+    )
+    await Bun.sleep(600)
+    expect(setup.captureCharFrame()).toContain("PINFAIL")
+    expect(setup.captureCharFrame()).not.toContain("Session not found")
     expect(run.attempts).toEqual([])
     expect(run.prompts).toEqual([])
     expect(setup.renderer.currentFocusedEditor?.plainText).toBe("hello")
