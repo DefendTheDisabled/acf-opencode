@@ -132,6 +132,7 @@ import { isRecord } from "../../util/record"
 import { parseTodos } from "../../util/todo"
 import { createHistoryPrepend } from "./history"
 import { anchorScroll } from "../../util/scroll-anchor"
+import { readSubagentSummary, type SubagentSummary } from "./subagent-history"
 import { context, use, type PendingAction } from "./render-context"
 import { INLINE_TOOL_ICON_WIDTH, InlineToolRow, ReasoningPart, TextPart, toolDisplay } from "./message-parts"
 import { defaultVerbosity, type GroupKind, type SessionEntry } from "./grouping/session"
@@ -3087,6 +3088,8 @@ function InlineTool(props: {
   spinner?: boolean
   running?: boolean
   status?: JSX.Element
+  detail?: string
+  detailColor?: RGBA
   children: JSX.Element
   part: SessionMessageAssistantTool
   onClick?: () => void
@@ -3133,6 +3136,8 @@ function InlineTool(props: {
       pending={props.pending}
       spinner={props.spinner}
       status={props.status}
+      detail={props.detail}
+      detailColor={props.detailColor}
       onMouseOver={() => clickable() && setHover(true)}
       onMouseOut={() => setHover(false)}
       onMouseUp={() => {
@@ -3569,6 +3574,7 @@ function WebSearch(props: ToolProps) {
 function Subagent(props: ToolProps) {
   const { navigate } = useRoute()
   const data = useData()
+  const theme = useTheme()
   const sessionID = createMemo(() => stringValue(props.metadata.sessionID) ?? stringValue(props.metadata.sessionId))
   const description = createMemo(() => stringValue(props.input.description))
   const continuation = createMemo(() => Boolean(stringValue(props.input.sessionID)))
@@ -3577,6 +3583,7 @@ function Subagent(props: ToolProps) {
     const id = sessionID()
     return props.part.state.status === "running" || Boolean(id && data.session.status(id) === "running")
   })
+  const status = useSubagentStatus({ sessionID, description, running: isRunning, part: () => props.part })
 
   return (
     <InlineTool
@@ -3586,14 +3593,20 @@ function Subagent(props: ToolProps) {
       complete={description()}
       pending="Delegating…"
       part={props.part}
+      detail={status.detail()}
+      detailColor={status.retrying() ? theme.text.feedback.warning.base : undefined}
       onClick={() => {
         const id = sessionID()
         if (id) navigate({ type: "session", sessionID: id })
       }}
       status={
         // ACF's sync/async vocabulary on screen (CP-ocp-066; v1 showed "Task (async)"); the Job underneath stays a
-        // native background job.
-        isBackgroundSubagent(props.metadata, props.part.state.status) ? <StatusBadge>Async</StatusBadge> : undefined
+        // native background job. Tree mode shows it from the start for a call that asked to run async, so the title
+        // does not rewrap when the call returns.
+        isBackgroundSubagent(props.metadata, props.part.state.status) ||
+        (status.tree() && props.input.background === true) ? (
+          <StatusBadge>Async</StatusBadge>
+        ) : undefined
       }
     >
       {`${continuation() ? "Continue subagent" : `${Locale.titlecase(stringValue(props.input.agent) ?? stringValue(props.input.subagent_type) ?? "General")} Subagent`} — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
@@ -3619,6 +3632,142 @@ export function isBackgroundSubagent(
   status: SessionMessageAssistantTool["state"]["status"],
 ) {
   return status === "completed" && metadata.status === "running"
+}
+
+/**
+ * The subagent card's status line in tree mode (CP-ocp-072; v1's Task card, acf-main 59a3033282): one line, reserved
+ * from the start, so the card keeps its height while the subagent works and when it finishes.
+ *
+ * While it runs, the line follows v2's own store, loaded the way v2 loads any session (`session.sync`,
+ * `session.message.sync`): a no-op while v2's copy is current, a reload after a reconnect or after v2 unloaded the
+ * family. Once it has finished, the total comes from a server read (subagent-history.ts), never the store.
+ */
+function useSubagentStatus(input: {
+  sessionID: Accessor<string | undefined>
+  description: Accessor<string | undefined>
+  running: Accessor<boolean>
+  part: Accessor<SessionMessageAssistantTool>
+}) {
+  const ctx = use()
+  const data = useData()
+  const client = useClient()
+  const pathFormatter = usePathFormatter()
+  const tree = createMemo(() => ctx.config.session?.subagents === "tree")
+  const finished = createMemo(() => !input.running() && input.part().state.status === "completed")
+  const messages = createMemo(() => {
+    const id = input.sessionID()
+    return id ? data.session.message.list(id) : []
+  })
+
+  // The subagent whose loads finished in the current run of the effect; dropped whenever it runs again.
+  const [hydrated, setHydrated] = createSignal<string>()
+  createEffect(
+    on(
+      [tree, input.sessionID, input.running, () => client.connection.status(), () => messages().length === 0] as const,
+      ([enabled, id, running, connection]) => {
+        setHydrated(undefined)
+        if (!enabled || !id || !running || connection !== "connected") return
+        const run = { current: true }
+        onCleanup(() => (run.current = false))
+        void Promise.all([data.session.sync(id), data.session.message.sync(id)]).then(
+          () => run.current && setHydrated(id),
+          () => undefined,
+        )
+      },
+    ),
+  )
+  const whole = createMemo(() => {
+    const id = input.sessionID()
+    return Boolean(id && hydrated() === id && !data.session.message.more(id))
+  })
+
+  const [summary, setSummary] = createSignal<SubagentSummary>()
+  createEffect(
+    on([tree, input.sessionID, finished, () => client.connection.status()] as const, ([enabled, id, done, connection]) => {
+      setSummary(undefined)
+      if (!enabled || !id || !done || connection !== "connected") return
+      const run = { current: true }
+      onCleanup(() => (run.current = false))
+      // At a finish v2 has already started refreshing the subagent's info; waiting for it gives the new idle time.
+      void data.session
+        .sync(id)
+        .then(() =>
+          readSubagentSummary((query) => client.api.message.list(query), id, data.session.get(id)?.time.idle ?? 0),
+        )
+        .then(
+          (result) => run.current && setSummary(result),
+          () => undefined,
+        )
+    }),
+  )
+
+  const latest = createMemo(() => subagentStatus(messages()))
+  const detail = createMemo(() => {
+    if (!tree() || !input.description()) return
+    if (input.running()) {
+      const current = latest()
+      if (current.retry) return `↳ ${formatSubagentRetry(current.retry.attempt, current.retry.message)}`
+      if (current.tool) return `↳ ${subagentActivity(current.tool, (file) => pathFormatter.format(file))}`
+      return whole() ? `↳ ${formatSubagentToolcalls(0)}` : "↳ …"
+    }
+    if (!finished()) return
+    const result = summary()
+    return result ? `↳ ${formatCompletedSubagentDetail(result.calls, Locale.duration(result.duration))}` : "↳ …"
+  })
+  const retrying = createMemo(() => input.running() && Boolean(latest().retry))
+  return { tree, detail, retrying }
+}
+
+/** What a running subagent is doing, from its messages: a retry of its latest model call or compaction, else its
+ * latest tool call. */
+export function subagentStatus(messages: readonly SessionMessageInfo[]) {
+  const last = messages.findLast((message) => message.type === "assistant" || message.type === "compaction")
+  // Only an assistant step and a running compaction carry a retry.
+  const retry = last && "retry" in last ? last.retry : undefined
+  if (retry) return { retry: { attempt: retry.attempt, message: retry.error.message } }
+  const tool = messages
+    .flatMap((message) =>
+      message.type === "assistant"
+        ? message.content.filter(
+            (part): part is SessionMessageAssistantTool =>
+              part.type === "tool" && (part.state.status === "running" || part.state.status === "completed"),
+          )
+        : [],
+    )
+    .reduce<SessionMessageAssistantTool | undefined>(
+      (newest, part) => (!newest || part.time.created >= newest.time.created ? part : newest),
+      undefined,
+    )
+  return { tool }
+}
+
+/** `<Tool> <subject>`, the subject from the call's input (v2 tool calls carry no tool-chosen title). */
+export function subagentActivity(tool: SessionMessageAssistantTool, format: (file: string) => string) {
+  const name = canonicalToolName(tool.name)
+  const input = typeof tool.state.input === "string" ? {} : tool.state.input
+  const keys =
+    name === "shell" ? ["description", "command"] : ["command", "path", "pattern", "url", "query", "description"]
+  const key = keys.find((item) => typeof input[item] === "string" && (input[item] as string).trim())
+  const subject = key === undefined ? "" : key === "path" ? format(input[key] as string) : (input[key] as string)
+  return oneLine(`${Locale.titlecase(name)}${subject ? ` ${subject}` : ""}`)
+}
+
+/** Runs of whitespace, newlines included, as one space: the status line is one row. */
+function oneLine(text: string) {
+  return text.replace(/\s+/g, " ").trim()
+}
+
+export function formatSubagentToolcalls(count: number) {
+  return `${count} toolcall${count === 1 ? "" : "s"}`
+}
+
+export function formatSubagentRetry(attempt: number, message: string) {
+  return `Retrying (attempt ${attempt}) · ${Locale.truncate(oneLine(message), 80)}`
+}
+
+export function formatCompletedSubagentDetail(toolcalls: number, duration: string) {
+  if (toolcalls === 0) return duration
+  return `${formatSubagentToolcalls(toolcalls)} · ${duration}`
 }
 
 export { executeCallSummary }

@@ -213,6 +213,11 @@ export function InlineToolRow(props: {
   failure?: string
   spinner?: boolean
   status?: JSX.Element
+  /** A status line under the text, cut at the row's width rather than wrapped (CP-ocp-072). A row given one keeps the
+   * same layout running and finished - icon or spinner in a fixed gutter - so neither the title's wrapping nor the
+   * row's height changes as the status does. */
+  detail?: string
+  detailColor?: RGBA
   children: JSX.Element
   onMouseOver?: () => void
   onMouseOut?: () => void
@@ -220,6 +225,46 @@ export function InlineToolRow(props: {
 }) {
   return (
     <box paddingLeft={3} onMouseOver={props.onMouseOver} onMouseOut={props.onMouseOut} onMouseUp={props.onMouseUp}>
+      <Show when={props.detail !== undefined} fallback={<InlineToolRowBody {...props} />}>
+        <box flexDirection="row">
+          <box width={INLINE_TOOL_ICON_WIDTH} flexShrink={0}>
+            <Show when={props.spinner} fallback={<text fg={props.iconColor ?? props.color}>{props.icon}</text>}>
+              <Spinner color={props.color} />
+            </Show>
+          </box>
+          <Show
+            when={props.status}
+            fallback={
+              <text flexGrow={1} fg={props.color}>
+                {props.children}
+              </text>
+            }
+          >
+            {(status) => (
+              <InlineToolLabel color={props.color} status={status()}>
+                {props.children}
+              </InlineToolLabel>
+            )}
+          </Show>
+        </box>
+        <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
+          <text fg={props.detailColor ?? props.color} wrapMode="none" truncate={true}>
+            {props.detail}
+          </text>
+        </box>
+      </Show>
+      <Show when={props.failed && props.errorExpanded}>
+        <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
+          <text fg={props.errorColor}>{props.error}</text>
+        </box>
+      </Show>
+    </box>
+  )
+}
+
+function InlineToolRowBody(props: Parameters<typeof InlineToolRow>[0]) {
+  return (
+    <>
       <Switch>
         <Match when={props.spinner}>
           <Show when={props.status} fallback={<Spinner color={props.color} children={props.children} />}>
@@ -269,12 +314,7 @@ export function InlineToolRow(props: {
           </Show>
         </Match>
       </Switch>
-      <Show when={props.failed && props.errorExpanded}>
-        <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
-          <text fg={props.errorColor}>{props.error}</text>
-        </box>
-      </Show>
-    </box>
+    </>
   )
 }
 
