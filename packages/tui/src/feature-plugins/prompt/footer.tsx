@@ -94,8 +94,9 @@ export function PromptFooter(props: {
                 </box>
               </Show>
               <Show when={live() && tree()}>
-                {/* ACF CP-ocp-070 C16 (session.subagents: "tree"): running subagents in the accent colour with a
-                    spinner, as v1's active-task indicator; it opens the session tree. Shells are their own target. */}
+                {/* ACF CP-ocp-070 C16 (session.subagents: "tree"): running subagents with a spinner in v1's active-task
+                    colour, v1 primary, which v2 calls hue.interactive (step 200 is the v1 colour); it opens the session
+                    tree. Shells are their own target. */}
                 <box flexDirection="row" flexShrink={0}>
                   <Show when={subagents()}>
                     {(value) => (
@@ -104,7 +105,7 @@ export function PromptFooter(props: {
                         flexDirection="row"
                         onMouseUp={() => props.context.keymap.dispatch("session.tree")}
                       >
-                        <Spinner color={props.context.theme.hue.accent[500]}>{value()}</Spinner>
+                        <Spinner color={props.context.theme.hue.interactive[200]}>{value()}</Spinner>
                       </box>
                     )}
                   </Show>

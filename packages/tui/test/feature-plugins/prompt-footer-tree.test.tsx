@@ -10,14 +10,17 @@ import { TestTuiContexts } from "../fixture/tui-environment"
 import { directory } from "../fixture/tui-client"
 import { tmpdir } from "../fixture/fixture"
 
-// ACF CP-ocp-070 C16: in tree mode the running-subagent count is a spinner in the accent colour that opens the session
-// tree, and the shell count is its own click target; panel mode keeps upstream's single target.
+// ACF CP-ocp-070 C16: in tree mode the running-subagent count is a spinner in v1's active-task colour (v1 `primary`,
+// v2 `hue.interactive[200]`) that opens the session tree, and the shell count is its own click target; panel mode keeps
+// upstream's single target.
 async function render(tree: boolean, running: boolean) {
   await using state = await tmpdir()
   const dispatched: string[] = []
+  let primary: unknown
   let accent: unknown
   const Footer = () => {
     const theme = useTheme()
+    primary = theme.hue.interactive[200]
     accent = theme.hue.accent[500]
     const context = {
       location: { directory: "/workspace" },
@@ -56,14 +59,14 @@ async function render(tree: boolean, running: boolean) {
     { width: 80, height: 1 },
   )
   await app.renderOnce()
-  return { app, dispatched, accent }
+  return { app, dispatched, primary, accent }
 }
 
-test("tree mode: subagent count opens the tree, shell count opens the shells, accent colour", async () => {
-  const { app, dispatched, accent } = await render(true, true)
+test("tree mode: subagent count opens the tree, shell count opens the shells, in v1's active-task colour", async () => {
+  const { app, dispatched, primary, accent } = await render(true, true)
   try {
     const frame = app.captureCharFrame()
-    // The spinner (⋯ with animations off) and the count, both in the accent colour.
+    // The spinner (⋯ with animations off) and the count, both in v1's primary, not v2's dark accent purple.
     expect(frame).toContain("⋯ 1 subagent")
     expect(frame).toContain("1 shell")
     expect(frame).not.toContain("↓ 1 subagent")
@@ -71,7 +74,8 @@ test("tree mode: subagent count opens the tree, shell count opens the shells, ac
       .captureSpans()
       .lines.flatMap((line) => line.spans)
       .find((item) => item.text.includes("1 subagent"))
-    expect(span?.fg).toEqual(accent as NonNullable<typeof span>["fg"])
+    expect(primary).not.toEqual(accent)
+    expect(span?.fg).toEqual(primary as NonNullable<typeof span>["fg"])
     await app.mockMouse.click(frame.indexOf("1 subagent") + 1, 0)
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
     expect(dispatched).toEqual(["session.tree", "session.shells"])
