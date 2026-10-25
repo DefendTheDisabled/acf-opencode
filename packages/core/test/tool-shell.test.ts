@@ -1211,7 +1211,7 @@ describe("ShellTool", () => {
   )
 
   productionIt.live(
-    "identifies agent shell commands without inheriting a stale session ID",
+    "identifies agent shell commands without inheriting stale session or tool-call IDs",
     () =>
       Effect.acquireUseRelease(
         Effect.promise(() => tmpdir()),
@@ -1222,15 +1222,22 @@ describe("ShellTool", () => {
               const sessions = yield* Session.Service
               yield* sessions.environment({
                 sessionID,
-                variables: { AGENT: "0", OPENCODE: "0", AI_AGENT: "", OPENCODE_SESSION_ID: "stale" },
+                variables: {
+                  AGENT: "0",
+                  OPENCODE: "0",
+                  AI_AGENT: "",
+                  OPENCODE_SESSION_ID: "stale",
+                  OPENCODE_TOOL_CALL_ID: "stale",
+                },
               })
               const command = isWindows
-                ? '[Console]::Out.Write("$env:AGENT|$env:OPENCODE|$env:AI_AGENT|$env:OPENCODE_SESSION_ID")'
-                : 'printf %s "$AGENT|$OPENCODE|$AI_AGENT|$OPENCODE_SESSION_ID"'
-              const settled = yield* executeTool(registry, call({ command }))
+                ? '[Console]::Out.Write("$env:AGENT|$env:OPENCODE|$env:AI_AGENT|$env:OPENCODE_SESSION_ID|$env:OPENCODE_TOOL_CALL_ID")'
+                : 'printf %s "$AGENT|$OPENCODE|$AI_AGENT|$OPENCODE_SESSION_ID|$OPENCODE_TOOL_CALL_ID"'
+              const input = call({ command })
+              const settled = yield* executeTool(registry, input)
 
               expect(settled.status).toBe("completed")
-              expect(settled.content?.[0]).toEqual({ type: "text", text: `1|1|opencode|${sessionID}` })
+              expect(settled.content?.[0]).toEqual({ type: "text", text: `1|1|opencode|${sessionID}|${input.call.id}` })
             }),
           )
         },
