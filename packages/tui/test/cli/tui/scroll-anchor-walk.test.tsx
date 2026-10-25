@@ -58,6 +58,8 @@ async function open(input: {
   /** Newest-first page size for the root transcript, and a gate the older pages wait on. */
   page?: number
   older?: Promise<void>
+  /** Answer the first read with every message, whatever page size the client asks for (all loaded at once). */
+  whole?: boolean
   height?: number
 }) {
   const state = await tmpdir()
@@ -87,7 +89,7 @@ async function open(input: {
         pages.push(cursor ?? "first")
         if (cursor) await input.older
         const end = cursor ? Number(cursor) : messages.length
-        const limit = Number(url.searchParams.get("limit") ?? page)
+        const limit = input.whole ? end : Number(url.searchParams.get("limit") ?? page)
         const start = Math.max(0, end - Math.min(limit, page))
         return json({ data: messages.slice(start, end).toReversed(), cursor: start > 0 ? { next: String(start) } : {} })
       }
@@ -195,13 +197,15 @@ test("walk 1: a visible card changing status leaves the rows below it in place",
 test("walk 2: scrolled up, older rows mounting above the view leave the read text in place (#58666)", async () => {
   // Every message is loaded, but v2 mounts only the newest rows; paging up mounts older ones above the view.
   const messages = Array.from({ length: 80 }, (_, index) => user(index))
-  const t = await open({ config, messages: [...messages, subagentCall(80)] })
+  const t = await open({ config, messages: [...messages, subagentCall(80)], whole: true })
   await t.app.waitForFrame((frame) => frame.includes("History message 0079"))
   const scroll = t.transcript()
   scroll.scrollTo(0)
   await frames(t.app, 3)
   const start = topMessage(t.app.captureCharFrame().split("\n"))!
-  expect(Number(start)).toBeGreaterThan(0)
+  // The top of the mounted rows, with older loaded rows not yet mounted above it.
+  expect(Number(start)).toBeGreaterThan(20)
+  expect(t.pages).toEqual(["first"])
   const recording = t.record()
 
   t.app.mockInput.pressKey("F8")
