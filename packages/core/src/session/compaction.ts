@@ -25,12 +25,10 @@ import { Database } from "../database/database.js"
 import { llmClient } from "../effect/app-node-platform.js"
 import { Model } from "../model.js"
 import { State } from "../state.js"
-import { PluginHooks } from "../plugin/hooks.js"
 import { Token } from "../util/token.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
-import { SessionHistoryHook } from "./hooked-history.js"
 import type { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionNotice } from "./notice.js"
@@ -95,8 +93,6 @@ type Failure = {
 }
 
 type Prepared = Effect.Success<ReturnType<SessionModelRequest.Interface["compaction"]>> & {
-  readonly history?: ReadonlyArray<SessionMessage.Info>
-  readonly checkpoint?: SessionMessage.ID
   readonly summary?: SessionCompactionSummary
 }
 
@@ -254,7 +250,6 @@ export const layer = Layer.effect(
     const catalog = yield* Model.Service
     const models = yield* SessionRunnerModel.Service
     const db = (yield* Database.Service).db
-    const presentation = yield* SessionHistoryHook.make
     const requests = yield* SessionModelRequest.Service
     const retries = yield* SessionRetrySettings.Service
 
@@ -652,11 +647,11 @@ export const layer = Layer.effect(
               : undefined
         const request =
           unchanged ??
-          flattenAndDropOldest(shrink.history, context, target, prepared) ??
+          flattenAndDropOldest(shrink.history, context, target) ??
           (rejections > 0
             ? undefined
             : asText
-              ? flattenAndDropOldest(shrink.history, context, Number.POSITIVE_INFINITY, prepared)
+              ? flattenAndDropOldest(shrink.history, context, Number.POSITIVE_INFINITY)
               : shrink.history)
         if (!request) {
           return yield* Effect.fail<Failure>({
@@ -725,19 +720,8 @@ export const layer = Layer.effect(
      * detail is lost from the oldest history first and whole exchanges are omitted only as a last resort. The newest
      * exchange is never omitted; undefined when the transcript cannot fit even so.
      */
-    const flattenAndDropOldest = (
-      request: LLMRequest,
-      context: SessionContext.Loaded,
-      target: number,
-      prepared: Prepared,
-    ) => {
-      const previous =
-        prepared.history === undefined
-          ? previousCompaction(context.messages)
-          : prepared.history.find(
-              (row): row is SessionMessage.CompactionCompleted =>
-                row.id === prepared.checkpoint && row.type === "compaction" && row.status === "completed",
-            )
+    const flattenAndDropOldest = (request: LLMRequest, context: SessionContext.Loaded, target: number) => {
+      const previous = previousCompaction(context.messages)
       const end =
         request.messages.findLastIndex(
           (message) =>
@@ -748,18 +732,7 @@ export const layer = Layer.effect(
       // TODO: Read the previous summary from the hooked request once it no longer merges summary and recent into one
       // message. Until then it is rebuilt from storage, which drops a compaction hook's edits to that message.
       const lead = summary
-        ? [
-            ...(prepared.history === undefined
-              ? []
-              : request.messages.slice(
-                  0,
-                  Math.max(
-                    0,
-                    request.messages.findIndex((message) => message.id === summary.id),
-                  ),
-                )),
-            ...toLLMMessages([{ ...summary, metadata: { ...summary.metadata, recent: "" } }], context.model.ref),
-          ]
+        ? toLLMMessages([{ ...summary, metadata: { ...summary.metadata, recent: "" } }], context.model.ref)
         : request.messages.slice(0, end)
       const recent = summary ? SessionRecentText.kept(summary) : ""
 
@@ -923,14 +896,8 @@ export const layer = Layer.effect(
       webSocket?: "session",
       summary = false,
     ) {
-      const history = yield* presentation({ ...context, messages }, "compaction")
-      const base = transcript(context, history.messages)
-      const previous = history.hooked
-        ? history.messages.find(
-            (row): row is SessionMessage.CompactionCompleted =>
-              row.id === history.checkpoint && row.type === "compaction" && row.status === "completed",
-          )
-        : previousCompaction(messages)
+      const base = transcript(context, messages)
+      const previous = previousCompaction(messages)
       const defaults: SessionCompactionSummary | undefined = summary
         ? {
             kind: previous ? "update" : "initial",
@@ -953,7 +920,6 @@ export const layer = Layer.effect(
       return {
         ...prepared,
         summary: defaults,
-        ...(history.hooked ? { history: history.messages, checkpoint: history.checkpoint } : {}),
       }
     })
 
@@ -1056,7 +1022,6 @@ export const node = makeLocationNode({
     Database.node,
     llmClient,
     Model.node,
-    PluginHooks.node,
     SessionModelRequest.node,
     SessionRunnerModel.node,
     SessionRetrySettings.node,
@@ -1225,28 +1190,7 @@ export const estimateContext = (context: SessionContext.Loaded) => {
 }
 
 /** The prompt size: `measured` is what the provider reported at the latest response, `estimated` is the text since. */
-export const estimatePrompt = (context: SessionContext.Loaded, edited?: ReadonlyArray<SessionMessage.Info>) => {
-  const base = measuredPrompt(context)
-  if (edited === undefined) return base
-  const visible = (messages: ReadonlyArray<SessionMessage.Info>) => {
-    const request = transcript(context, messages)
-    return estimateRequest({
-      ...request,
-      tools: context.tools.definitions,
-      messages: SessionModelRequest.boundImages(
-        SessionModelRequest.unsupportedParts(request.messages, context.model.capabilities),
-      ),
-    })
-  }
-  const current = visible(edited)
-  // An anchor may already have measured a pruned presentation: never subtract pruning from it again.
-  return {
-    measured: base.measured,
-    estimated: Math.max(0, base.estimated + Math.max(0, current - visible(context.messages)), current - base.measured),
-  }
-}
-
-const measuredPrompt = (context: SessionContext.Loaded) => {
+export const estimatePrompt = (context: SessionContext.Loaded) => {
   const anchorIndex = context.messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))
   const anchor = context.messages[anchorIndex]
   const base = transcript(context, context.messages.slice(Math.max(0, anchorIndex)))

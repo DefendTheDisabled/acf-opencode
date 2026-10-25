@@ -154,28 +154,15 @@ const withRecentText = Effect.fnUntraced(function* (
   const first = entries[0]
   const compaction = first?.message
   if (compaction?.type !== "compaction" || compaction.status !== "completed") return entries
-  const kept = yield* keptRows(db, sessionID, compaction, first.seq)
-  if (kept === undefined) return entries
-  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
-  return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
-})
-
-/** ACF CP-ocp-074 S8: the kept range, before it is collapsed into a checkpoint's recent text. */
-export const keptRows = Effect.fnUntraced(function* (
-  db: DatabaseService,
-  sessionID: SessionSchema.ID,
-  compaction: SessionMessage.CompactionCompleted,
-  before?: number,
-) {
   const keepID = compaction.metadata?.keepID
-  if (!Schema.is(SessionMessage.ID)(keepID)) return undefined
+  if (!Schema.is(SessionMessage.ID)(keepID)) return entries
   const start = yield* db
     .select({ seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
     .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
     .get()
     .pipe(Effect.orDie)
-  if (!start) return undefined
+  if (!start) return entries
   const rows = yield* db
     .select()
     .from(SessionMessageTable)
@@ -183,20 +170,15 @@ export const keptRows = Effect.fnUntraced(function* (
       and(
         eq(SessionMessageTable.session_id, sessionID),
         gte(SessionMessageTable.seq, start.seq),
-        lt(
-          SessionMessageTable.seq,
-          before ??
-            db
-              .select({ seq: SessionMessageTable.seq })
-              .from(SessionMessageTable)
-              .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, compaction.id))),
-        ),
+        lt(SessionMessageTable.seq, first.seq),
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  return (yield* Effect.forEach(rows, decodeMessageRow)).filter((message) => !retired(message))
+  const kept = yield* Effect.forEach(rows, decodeMessageRow)
+  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
+  return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (

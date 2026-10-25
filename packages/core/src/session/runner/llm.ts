@@ -14,7 +14,6 @@ import { TuiEvent } from "@opencode/schema/tui-event"
 import { SessionEvent } from "../event.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionHistory } from "../history.js"
-import { SessionHistoryHook } from "../hooked-history.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
@@ -56,7 +55,6 @@ const layer = Layer.effect(
     const plugins = yield* Plugin.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
-    const presentation = yield* SessionHistoryHook.make
     const snapshots = yield* Snapshot.Service
     const retries = yield* SessionRetrySettings.Service
     // Title generation starts once input is visible and must not delay model execution.
@@ -242,21 +240,15 @@ const layer = Layer.effect(
           continue
         }
         yield* compaction.precompute(Effect.succeed(loaded))
-        const settings = yield* compaction.settings
-        const facts = {
-          auto: settings.auto,
-          buffer: settings.buffer,
-          ceiling: SessionCompaction.ceiling(loaded.model.limit, settings.buffer),
-        }
-        const history = yield* presentation(loaded, "primary", assistantMessageID, facts)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
           model: loaded.model,
           tools: loaded.tools,
           initial: loaded.initial,
-          messages: history.messages,
+          messages: loaded.messages,
         })
+        const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
           assistantMessageID,
           session: loaded.session,
@@ -275,9 +267,13 @@ const layer = Layer.effect(
           // Keep tool definitions on the final Step to preserve the provider's cached prefix.
           toolChoice: stepLimitReached ? "none" : undefined,
           webSocket: "session",
-          inputTokens: SessionCompaction.estimatePrompt(loaded, history.changed ? history.messages : undefined),
+          inputTokens: SessionCompaction.estimatePrompt(loaded),
           tail: SessionSnapshot.tail(snapshots),
-          compaction: facts,
+          compaction: {
+            auto: settings.auto,
+            buffer: settings.buffer,
+            ceiling: SessionCompaction.ceiling(loaded.model.limit, settings.buffer),
+          },
         })
         let refused: SessionContentFilter.Decision | undefined
         const outcome = yield* steps.attempt({
