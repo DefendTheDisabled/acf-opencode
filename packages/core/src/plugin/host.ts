@@ -6,7 +6,7 @@ import { EventManifest } from "@opencode/schema/event-manifest"
 import type { Event } from "@opencode/schema/event"
 import { ServerConfig } from "@opencode/schema/mcp"
 import { App } from "../app.js"
-import { Effect, Schema, Stream } from "effect"
+import { Effect, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { AISDK } from "../aisdk.js"
 import { Command } from "../command.js"
@@ -63,6 +63,33 @@ type RpcEvent = Event.Payload & {
   readonly data: Readonly<Record<string, unknown>>
 }
 const isRpcEvent = (event: Event.Payload): event is RpcEvent => event.type.startsWith("rpc.")
+type Reload = Agent.Interface["reload"]
+type Defaults = Set<Permission.Ruleset>
+// Agent.reload is stable per Location; weak keys retain no disposed service graph.
+const defaults = new WeakMap<Reload, Map<string, Defaults>>()
+export function permissionDefaults(reload: Reload) {
+  const current = defaults.get(reload)
+  if (current) return current
+  const registry = new Map<string, Defaults>()
+  defaults.set(reload, registry)
+  return registry
+}
+
+function registerDefaults(reload: Reload, entries: Defaults, rules: Permission.Ruleset) {
+  return Effect.gen(function* () {
+    if (rules.some((rule) => /[*?]/.test(rule.action)))
+      return yield* Effect.die(new Error("Permission defaults require literal actions"))
+    const entry = rules.map((rule) => ({ ...rule }))
+    entries.add(entry)
+    const dispose = Effect.gen(function* () {
+      if (entries.delete(entry)) yield* reload()
+    })
+    yield* Effect.addFinalizer(() => dispose)
+    yield* reload()
+    return { dispose }
+  })
+}
+
 export const make = Effect.fn("PluginHost.make")(function* (
   plugin: Pick<Interface, "list">,
   pluginID: string = "test",
@@ -116,6 +143,8 @@ export const make = Effect.fn("PluginHost.make")(function* (
   const decodeWorktrees = Schema.decodeUnknownEffect(Schema.Array(Worktree.ListEntry))
   // A context made here directly (tests, built-ins) has one owner; plugin activations each get their own (`activation`).
   const owned = ownedIntegration(integration, {})
+  const permissions = new Set<Permission.Ruleset>()
+  permissionDefaults(agents.reload).set(pluginID, permissions)
 
   const listAgents = Effect.fn("PluginHost.listAgents")((ref: Location.Ref) =>
     Effect.gen(function* () {
@@ -429,6 +458,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
         }),
     },
     permission: {
+      defaults: (rules) => registerDefaults(agents.reload, permissions, rules),
       hook: (name, callback) => hooks.register("permission", name, callback),
       list: (input) => permission.forSession(input.sessionID),
       get: (input) =>
@@ -676,10 +706,20 @@ export function storage(kv: KV.Interface, pluginID: string): Plugin.Context["sto
 export function activation(
   host: Plugin.Context,
   input: { readonly pluginID: string; readonly kv: KV.Interface; readonly integration: Integration.Interface },
+  scope: Scope.Scope,
 ): Plugin.Context {
   const owned = ownedIntegration(input.integration, {})
+  const registry = permissionDefaults(host.agent.reload)
+  const permissions = new Set<Permission.Ruleset>()
+  registry.delete(input.pluginID)
+  registry.set(input.pluginID, permissions)
   return {
     ...host,
+    permission: {
+      ...host.permission,
+      defaults: (rules) =>
+        registerDefaults(host.agent.reload, permissions, rules).pipe(Effect.provideService(Scope.Scope, scope)),
+    },
     storage: storage(input.kv, input.pluginID),
     integration: {
       ...host.integration,
