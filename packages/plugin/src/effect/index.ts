@@ -1,5 +1,5 @@
 export * as Plugin from "./plugin.js"
-export { storedNoticeKey, type StoredNotice } from "./session.js"
+export { storedNoticeKey, type StoredNotice, type NoticePolicy } from "./session.js"
 export type { StorageEntry, StorageScanOptions, StorageScanResult } from "../storage.js"
 
 export { Agent } from "@opencode/schema/agent"

@@ -63,6 +63,9 @@ type RpcEvent = Event.Payload & {
   readonly data: Readonly<Record<string, unknown>>
 }
 const isRpcEvent = (event: Event.Payload): event is RpcEvent => event.type.startsWith("rpc.")
+// Internal registrar: activation can attribute hooks without exposing an owner override to plugin code.
+const registrars = new WeakMap<Plugin.Context, PluginHooks.Interface["register"]>()
+
 export const make = Effect.fn("PluginHost.make")(function* (
   plugin: Pick<Interface, "list">,
   pluginID: string = "test",
@@ -608,6 +611,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
       context: (input) => sessions.context(input.sessionID),
     },
   }
+  registrars.set(context, hooks.register)
   return context
 })
 
@@ -675,12 +679,16 @@ export function storage(kv: KV.Interface, pluginID: string): Plugin.Context["sto
  */
 export function activation(
   host: Plugin.Context,
-  input: { readonly pluginID: string; readonly kv: KV.Interface; readonly integration: Integration.Interface },
+  input: { readonly pluginID: string; readonly builtin?: boolean; readonly kv: KV.Interface; readonly integration: Integration.Interface },
 ): Plugin.Context {
   const owned = ownedIntegration(input.integration, {})
   return {
     ...host,
     storage: storage(input.kv, input.pluginID),
+    session: {
+      ...host.session,
+      hook: (name, callback, options) => registrars.get(host)?.("session", name, callback, options, { id: input.pluginID, builtin: input.builtin === true }) ?? host.session.hook(name, callback, options),
+    },
     integration: {
       ...host.integration,
       transform: owned.transform,

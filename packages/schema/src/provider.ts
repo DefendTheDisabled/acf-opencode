@@ -50,6 +50,10 @@ export type Transport = typeof Transport.Type
 export const Encoding = Schema.Literals(["zstd", "gzip", "none"]).annotate({ identifier: "Provider.Encoding" })
 export type Encoding = typeof Encoding.Type
 
+/** ACF CP-ocp-075: the user's request-only content policy, separate from plugin defaults. */
+export const Notices = Schema.Struct({ requestOnly: Schema.Literals(["allow", "refuse"]).pipe(optional) })
+export type Notices = typeof Notices.Type
+
 export const Settings = Schema.StructWithRest(
   Schema.Struct({
     timeout: Schema.Union([Schema.Finite, Schema.Literal(false)]).pipe(optional),
@@ -58,6 +62,7 @@ export const Settings = Schema.StructWithRest(
     compaction: Compaction.pipe(optional),
     transport: Transport.pipe(optional),
     encoding: Encoding.pipe(optional),
+    notices: Notices.pipe(optional),
   }),
   [Schema.Record(Schema.String, Schema.Any)],
 ).annotate({ identifier: "Provider.Settings" })

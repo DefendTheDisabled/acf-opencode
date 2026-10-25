@@ -15,6 +15,7 @@ export const Settings = Schema.StructWithRest(
     compaction: Provider.Compaction.pipe(optional),
     transport: Provider.Transport.pipe(optional),
     encoding: Provider.Encoding.pipe(optional),
+    notices: Provider.Notices.pipe(optional),
   }),
   [Schema.Record(Schema.String, Schema.UndefinedOr(Schema.Json))],
 ).annotate({ identifier: "Config.Provider.Settings" })
@@ -24,6 +25,7 @@ export const ModelSettings = Schema.StructWithRest(
   Schema.Struct({
     compaction: Provider.Compaction.pipe(optional),
     encoding: Provider.Encoding.pipe(optional),
+    notices: Provider.Notices.pipe(optional),
   }),
   [Schema.Record(Schema.String, Schema.UndefinedOr(Schema.Json))],
 ).annotate({ identifier: "Config.Model.Settings" })

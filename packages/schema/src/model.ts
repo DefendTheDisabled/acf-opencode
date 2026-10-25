@@ -52,6 +52,7 @@ export const Settings = Schema.StructWithRest(
   Schema.Struct({
     compaction: Provider.Compaction.pipe(optional),
     encoding: Provider.Encoding.pipe(optional),
+    notices: Provider.Notices.pipe(optional),
   }),
   // Provider packages may define arbitrary model-level options beyond OpenCode's shared compaction policy.
   [Schema.Record(Schema.String, Schema.Any)],
@@ -109,6 +110,8 @@ export const Info = Schema.Struct({
   name: Schema.String,
   compatibility: Compatibility.pipe(optional),
   package: Provider.Package.pipe(optional),
+  /** ACF CP-ocp-075: plugin recommendation; an explicit user setting always wins. */
+  notices: Schema.Struct({ default: Schema.Literals(["allow", "refuse"]).pipe(optional) }).pipe(optional),
   ...Overlays,
   capabilities: Capabilities,
   variants: Schema.Array(Variant),

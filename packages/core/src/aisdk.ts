@@ -134,6 +134,7 @@ function prepareOptions(model: RuntimeInfo, pkg: string) {
   delete options.headerTimeout
   delete options.chunkTimeout
   delete options.compaction
+  delete options.notices
   delete options.transport
   options.fetch = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const opts = { ...(init ?? {}) }
@@ -464,6 +465,7 @@ function requestSettings(settings: Readonly<Record<string, unknown>> | undefined
           "baseURL",
           "chunkTimeout",
           "compaction",
+          "notices",
           "fetch",
           "headerTimeout",
           "timeout",

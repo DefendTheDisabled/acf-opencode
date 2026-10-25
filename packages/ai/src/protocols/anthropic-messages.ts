@@ -877,7 +877,9 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
   const providerMetadataKey = request.model.route.providerMetadataKey ?? request.model.provider
   // Text updates stay where they are unless a user turn follows them; then they move after the latest
   // user turn, the nearest spot where Anthropic accepts a native system message.
-  const holdUpdates = supportsNativeSystemUpdates(request)
+  // ACF CP-ocp-075 DD-1 B: stored instruction updates on refusing routes keep their chronological position.
+  // This internal request metadata is never Anthropic wire metadata.
+  const holdUpdates = request.metadata?.["opencode.notices.requestOnly"] !== "refuse" && supportsNativeSystemUpdates(request)
   const held: Array<LLMRequest["messages"][number]> = []
   const releaseHeld = Effect.fnUntraced(function* () {
     const native = acceptsNativeSystemAfter(messages.findLast((message) => message.role !== "system"))

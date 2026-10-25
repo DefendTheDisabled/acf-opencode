@@ -123,7 +123,7 @@ export const undelivered = Effect.fnUntraced(function* (
  * does not count as a failure here. The run is read from the stored transcript, not the provider context, so the
  * line survives compaction and restart.
  */
-export const zero = Effect.fnUntraced(function* (
+export const zeroEpoch = Effect.fnUntraced(function* (
   input: {
     readonly jobs: Pick<Job.Interface, "get" | "live" | "pendingBackground">
     readonly db: DatabaseService
@@ -139,7 +139,7 @@ export const zero = Effect.fnUntraced(function* (
     since === undefined
       ? SubagentCompletion.legacyRun(yield* input.store.messages({ sessionID, order: "asc" }))
       : yield* input.store.messages({ sessionID, order: "asc", afterSeq: since })
-  const attached = messages.some(
+  const attached = messages.findLast(
     (message) =>
       (message.type === "synthetic" && notice(message.metadata) !== undefined) ||
       (message.type === "assistant" && message.content.some((part) => SubagentCompletion.launchOf(part) !== undefined)),
@@ -149,8 +149,12 @@ export const zero = Effect.fnUntraced(function* (
   for (const record of yield* input.jobs.pendingBackground)
     if (record.recovery.kind === "subagent" && record.recovery.parentSessionID === sessionID && record.exhausted === true)
       return false
-  return !messages.some((message) => message.type === "synthetic" && notice(message.metadata)?.stored === true)
+  if (messages.some((message) => message.type === "synthetic" && notice(message.metadata)?.stored === true)) return false
+  return { generation: job.generation, attachment: attached.id }
 })
+
+/** Boolean consumers retain CP-ocp-066's contract; the runner needs the epoch for stored-status dedupe. */
+export const zero = (...args: Parameters<typeof zeroEpoch>) => zeroEpoch(...args).pipe(Effect.map(Boolean))
 
 /** A subagent result notice's facts: whether it was admitted as a stored notice (stop evidence). */
 const notice = (metadata: Record<string, unknown> | undefined) => {

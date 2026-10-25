@@ -20,6 +20,7 @@ import type {
   SessionRequest,
   SessionRequestKind,
   SessionTitle,
+  NoticePolicy,
 } from "@opencode/plugin/effect/session"
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
@@ -28,6 +29,7 @@ import { Cause, Context, Effect, Layer, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
+import { Bus } from "../bus.js"
 import { Permission } from "../permission.js"
 import { PluginHooks } from "../plugin/hooks.js"
 import { QuestionTool } from "../tool/plugin/question.js"
@@ -37,7 +39,9 @@ import { SessionModelTransport } from "./model-transport.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionSystemPrompt } from "./system-prompt.js"
-import { toLLMMessages } from "./runner/to-llm-message.js"
+import { toLLMMessagesWithSources } from "./runner/to-llm-message.js"
+import { SessionNotice } from "./notice.js"
+import { SessionRefusal } from "./refusal.js"
 import type { SessionMessage } from "./message.js"
 
 const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
@@ -85,6 +89,9 @@ export interface Input {
   readonly compaction?: SessionContext["compaction"]
   readonly assistantMessageID?: SessionMessage.ID
   readonly summary?: SessionCompactionSummary
+  readonly sources?: ReadonlyArray<string | undefined>
+  readonly notices?: NoticePolicy
+  readonly reused?: boolean
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -113,7 +120,7 @@ export const baseTranscript = (input: {
     ]
       .filter((part) => part.length > 0)
       .map(SystemPart.make),
-    messages: toLLMMessages(input.messages, input.model.ref, providerMetadataKey),
+    ...toLLMMessagesWithSources(input.messages, input.model.ref, providerMetadataKey),
   }
 }
 
@@ -232,11 +239,13 @@ export const layer = Layer.effect(
     const hooks = yield* PluginHooks.Service
     const transport = yield* SessionModelTransport.Service
     const app = yield* App.Metadata
+    const bus = yield* Bus.Service
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
       S extends SessionRequest & { tools?: Definitions },
     >(kind: SessionRequestKind, input: Input, shape: (draft: SessionRequest, tools: Definitions) => Effect.Effect<S>) {
       const session = input.session
       const model = input.model
+      const refusing = kind === "primary" && (input.notices ?? SessionNotice.policy(model)).requestOnly === "refuse"
       const scope = { sessionID: session.id, agent: input.agent, model: model.ref, kind }
       const tools = input.tools ?? {
         definitions: [],
@@ -255,7 +264,7 @@ export const layer = Layer.effect(
           model: model.ref,
           system: input.system,
           messages: input.messages,
-          tail: kind === "primary" ? (input.tail ?? []) : [],
+          tail: kind === "primary" && !refusing ? (input.tail ?? []) : [],
           options:
             kind === "primary" || kind === "compaction"
               ? { maxTokens: outputLimit(model.limit, input.inputTokens) }
@@ -284,6 +293,7 @@ export const layer = Layer.effect(
       ]
       const base = LLM.request({
         model: model.model,
+        ...(refusing ? { metadata: { "opencode.notices.requestOnly": "refuse" } } : {}),
         http: {
           headers: {
             "x-opencode-session-id": session.id,
@@ -424,8 +434,8 @@ export const layer = Layer.effect(
     })
 
     const agentHook =
-      (name: "context" | "compaction" | "generate", input: Input) => (draft: SessionRequest, tools: Definitions) =>
-        hooks.trigger("session", name, {
+      (name: "context" | "compaction" | "generate", input: Input) => (draft: SessionRequest, tools: Definitions) => Effect.gen(function* () {
+        const event = {
           ...draft,
           agent: input.agent,
           tools,
@@ -435,9 +445,17 @@ export const layer = Layer.effect(
                 compaction: input.compaction,
                 assistantMessageID: input.assistantMessageID,
                 apiModelID: input.model.model.id,
+                notices: input.notices ?? SessionNotice.policy(input.model),
+                declare: (_ids: ReadonlyArray<string>) => {},
               }
             : {}),
-        })
+        }
+        if (name !== "context" || event.notices?.requestOnly !== "refuse") return yield* hooks.trigger("session", name, event)
+        const barrier = SessionRefusal.guard(event, input.sources, bus)
+        yield* hooks.triggerGuarded("session", "context", event, barrier.run)
+        yield* barrier.finish
+        return event
+      })
 
     return Service.of({
       primary: (input) => prepare("primary", input, agentHook("context", input)),
@@ -451,5 +469,5 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [PluginHooks.node, SessionModelTransport.node, App.node],
+  deps: [PluginHooks.node, SessionModelTransport.node, App.node, Bus.node],
 })

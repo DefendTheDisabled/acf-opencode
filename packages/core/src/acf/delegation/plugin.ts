@@ -303,6 +303,7 @@ export const Plugin = {
     yield* ctx.session.hook("context", (event) =>
       Effect.gen(function* () {
         if (!Array.isArray(event.tail)) return
+        if (event.notices?.requestOnly === "refuse") return
         if (!AttachedReturn.enabledIn(yield* config.entries())) return
         if (yield* subagents.zero(event.sessionID)) event.tail.push(Message.user(DelegationText.STATUS))
       }),

@@ -31,7 +31,8 @@ interface Failures extends Record<keyof Domains, unknown> {
 }
 
 type Callback<Event, Error> = (event: Event) => Effect.Effect<void, Error>
-type Entry = { readonly callback: Function; readonly options?: ModelHookOptions }
+export type Owner = { readonly id: string; readonly builtin: boolean }
+type Entry = { readonly callback: Function; readonly options?: ModelHookOptions; readonly owner?: Owner }
 
 const eventProviderID = (event: unknown) => {
   if (typeof event !== "object" || event === null || !("model" in event)) return undefined
@@ -51,11 +52,19 @@ export interface Interface {
     name: Name,
     callback: Callback<Domains[Domain][Name], Failures[Domain][Name]>,
     options?: ModelHookOptions,
+    owner?: Owner,
   ) => Effect.Effect<State.Registration, never, Scope.Scope>
   readonly trigger: <Domain extends keyof Domains, Name extends keyof Domains[Domain] & keyof Failures[Domain]>(
     domain: Domain,
     name: Name,
     event: Domains[Domain][Name],
+  ) => Effect.Effect<Domains[Domain][Name], Failures[Domain][Name]>
+  /** ACF CP-ocp-075: filtered, ordered dispatch with the registration's host-owned attribution. */
+  readonly triggerGuarded: <Domain extends keyof Domains, Name extends keyof Domains[Domain] & keyof Failures[Domain]>(
+    domain: Domain,
+    name: Name,
+    event: Domains[Domain][Name],
+    guard: (owner: Owner | undefined, run: Callback<Domains[Domain][Name], Failures[Domain][Name]>) => Effect.Effect<void, Failures[Domain][Name]>,
   ) => Effect.Effect<Domains[Domain][Name], Failures[Domain][Name]>
   /** ACF CP-ocp-074: preserves registration order and filters while the caller wraps each callback separately. */
   readonly dispatch: <Domain extends keyof Domains, Name extends keyof Domains[Domain] & keyof Failures[Domain]>(
@@ -64,6 +73,7 @@ export interface Interface {
     event: Domains[Domain][Name],
     run: (
       callback: Callback<Domains[Domain][Name], Failures[Domain][Name]>,
+      owner?: Owner,
     ) => Effect.Effect<void, Failures[Domain][Name]>,
   ) => Effect.Effect<Domains[Domain][Name], Failures[Domain][Name]>
 }
@@ -77,11 +87,11 @@ const layer = Layer.effect(
     const key = (domain: keyof Domains, name: PropertyKey) => `${domain}.${String(name)}`
 
     const register: Interface["register"] = Effect.fn("PluginHooks.register")(
-      function* (domain, name, callback, options) {
+      function* (domain, name, callback, options, owner) {
         const scope = yield* Scope.Scope
         const id = key(domain, name)
         let active = true
-        const entry = { callback, options }
+        const entry = { callback, options, owner }
         callbacks.set(id, [...(callbacks.get(id) ?? []), entry])
         const dispose = Effect.sync(() => {
           if (!active) return
@@ -100,12 +110,15 @@ const layer = Layer.effect(
         if (entry.options?.providerID !== undefined && entry.options.providerID !== eventProviderID(event)) continue
         yield* run(
           entry.callback as Callback<Domains[typeof domain][typeof name], Failures[typeof domain][typeof name]>,
+          entry.owner,
         )
       }
       return event
     })
     const trigger: Interface["trigger"] = (domain, name, event) =>
       dispatch(domain, name, event, (callback) => callback(event))
+    const triggerGuarded: Interface["triggerGuarded"] = (domain, name, event, guard) =>
+      dispatch(domain, name, event, (callback, owner) => guard(owner, callback))
 
     const has: Interface["has"] = (domain, name, providerID) =>
       Effect.sync(() =>
@@ -114,7 +127,7 @@ const layer = Layer.effect(
         ),
       )
 
-    return Service.of({ has, register, trigger, dispatch })
+    return Service.of({ has, register, trigger, triggerGuarded, dispatch })
   }),
 )
 

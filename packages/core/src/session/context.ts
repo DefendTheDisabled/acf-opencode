@@ -39,6 +39,12 @@ export interface FilterPlan extends SessionContentFilter.Configured {
   readonly resolved?: SessionRunnerModel.Resolved
 }
 
+export interface Serving {
+  readonly selected: SessionRunnerModel.Resolved
+  readonly served: SessionRunnerModel.Resolved
+  readonly plan?: FilterPlan
+}
+
 export interface Loaded {
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
@@ -65,7 +71,8 @@ export interface Interface {
   /** Selects the Session, agent, instructions, and tools used by subsequent work. */
   readonly select: (sessionID: SessionSchema.ID) => Effect.Effect<Selection, AgentNotFoundError>
   /** Resolves the model and active history for that selection. */
-  readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
+  readonly load: (selection: Selection, serving?: Serving) => Effect.Effect<Loaded, SessionRunnerModel.Error>
+  readonly serving: (session: SessionSchema.Info) => Effect.Effect<Serving, SessionRunnerModel.Error>
   readonly resolveModel: (
     session: SessionSchema.Info,
   ) => Effect.Effect<SessionRunnerModel.Resolved, SessionRunnerModel.Error>
@@ -240,8 +247,8 @@ const layer = Layer.effect(
       }
     })
 
-    const load = Effect.fn("SessionContext.load")(function* (selection: Selection) {
-      const resolved = yield* serving(selection.session)
+    const load = Effect.fn("SessionContext.load")(function* (selection: Selection, prepared?: Serving) {
+      const resolved = prepared ?? (yield* serving(selection.session))
       const history = yield* SessionHistory.entriesForRunner(
         db,
         selection.session.id,
@@ -261,7 +268,7 @@ const layer = Layer.effect(
       }
     })
 
-    return Service.of({ select, load, resolveModel, resolveServing, selectTitle, request })
+    return Service.of({ select, load, serving, resolveModel, resolveServing, selectTitle, request })
   }),
 )
 

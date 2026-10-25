@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Clock, Effect, Exit, FiberMap, Layer } from "effect"
+import { Cause, Clock, Effect, Exit, FiberMap, Layer, Option } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
@@ -35,6 +35,11 @@ import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
 import { SessionSnapshot } from "../snapshot-coverage.js"
+import { SessionNotice } from "../notice.js"
+import { AttachedReturn } from "../attached-return.js"
+import { DelegationText } from "../../acf/delegation/text.js"
+import { Job } from "../../job.js"
+import { Config } from "../../config.js"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
@@ -57,6 +62,7 @@ const layer = Layer.effect(
     const steps = yield* SessionStep.make
     const snapshots = yield* Snapshot.Service
     const retries = yield* SessionRetrySettings.Service
+    const jobs = yield* Job.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -65,6 +71,7 @@ const layer = Layer.effect(
       let force = input.force
       let continuing = input.continuation !== undefined
       let step = input.continuation?.step ?? 1
+      const turn: { first?: SessionMessage.ID } = {}
       let entering = true
       const promotable = input.promotable ?? "input"
       if (!force && !continuing) {
@@ -117,6 +124,7 @@ const layer = Layer.effect(
               if (!continuing && pending?.delivery !== "steer") {
                 entering = true
                 step = 1
+                turn.first = undefined
               }
               if (pending?.type === "move")
                 return DrainResult.Moved({ continuation: continuing ? { step } : undefined })
@@ -186,7 +194,7 @@ const layer = Layer.effect(
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
                       onlyIfMissing: true,
                     })
-                  if (promoted > 0) step = 1
+                  if (promoted > 0) { step = 1; turn.first = undefined }
                   return { _tag: "Ready" as const, context: yield* context.load(selected) }
                 }),
               )
@@ -199,7 +207,7 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
-        continuing = yield* runStep(next.context, step)
+        continuing = yield* runStep(next.context, step, turn)
         step++
         force = false
         entering = false
@@ -214,7 +222,7 @@ const layer = Layer.effect(
     })
 
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
-    const runStep = Effect.fn("SessionRunner.runStep")(function* (first: SessionContext.Loaded, step: number) {
+    const runStep = Effect.fn("SessionRunner.runStep")(function* (first: SessionContext.Loaded, step: number, turn: { first?: SessionMessage.ID }) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
       const retry = yield* SessionRunnerRetry.make(bus, sessionID).pipe(
@@ -226,12 +234,18 @@ const layer = Layer.effect(
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input, except stored
         // notices waiting ahead of any control, which reach the step's next request (CP-ocp-060 §3.4).
-        const loaded =
-          initial ??
-          (yield* SessionInbox.promoteNotices(db, bus, sessionID).pipe(
-            Effect.andThen(prepareContext(sessionID)),
-            Effect.flatMap(context.load),
-          ))
+        const preparation = initial ? { loaded: initial, reused: false } : yield* Effect.gen(function* () {
+          const selection = yield* context.select(sessionID)
+          const serving = yield* context.serving(selection.session)
+          const reused = (yield* db.select({ id: SessionMessageTable.id }).from(SessionMessageTable).where(eq(SessionMessageTable.id, assistantMessageID)).get().pipe(Effect.orDie)) !== undefined
+          // CP-ocp-075: resolve ONCE before any write. A reused response cannot acquire later rows ahead of it.
+          if (!(reused && SessionNotice.policy(serving.served).requestOnly === "refuse")) {
+            yield* SessionInbox.promoteNotices(db, bus, sessionID)
+            yield* InstructionState.prepare(db, bus, selection.instructions, sessionID)
+          }
+          return { loaded: yield* context.load(selection, serving), reused }
+        })
+        const loaded = preparation.loaded
         initial = undefined
         const compacted = yield* compaction.compact({ reason: "auto", context: loaded })
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
@@ -241,16 +255,35 @@ const layer = Layer.effect(
         }
         yield* compaction.precompute(Effect.succeed(loaded))
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
+        turn.first ??= assistantMessageID
+        const notices = SessionNotice.policy(loaded.model)
+        const refusing = notices.requestOnly === "refuse"
+        const rows = [...loaded.messages]
+        if (refusing) {
+          const add = Effect.fnUntraced(function* (key: string, text: string) {
+            const stored = yield* SessionNotice.storeNow(db, bus, sessionID, { producer: "opencode", key, kind: "event" }, text, { reused: preparation.reused })
+            if (stored.status === "stored") rows.push(stored.row)
+          })
+          const warning = SessionSnapshot.due(yield* store.messages({ sessionID, order: "asc" }).pipe(Effect.orDie))
+          if (warning) yield* add(warning.key, warning.text)
+          if (stepLimitReached) yield* add(`max-steps:${turn.first}`, MAX_STEPS_PROMPT)
+          const entries = yield* Effect.serviceOption(Config.Service).pipe(Effect.flatMap((config) => Option.isSome(config) ? config.value.entries() : Effect.succeed([])))
+          const zero = AttachedReturn.enabledIn(entries) ? yield* AttachedReturn.zeroEpoch({ jobs, db, store }, sessionID).pipe(Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false as const))) : false
+          if (zero) yield* add(`attached-zero:${zero.generation}:${zero.attachment}`, DelegationText.STATUS)
+        }
         const transcript = SessionModelRequest.baseTranscript({
           agent: loaded.agent.info,
           model: loaded.model,
           tools: loaded.tools,
           initial: loaded.initial,
-          messages: loaded.messages,
+          messages: rows,
         })
         const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
           assistantMessageID,
+          notices,
+          reused: preparation.reused,
+          sources: transcript.sources,
           session: loaded.session,
           agent: loaded.agent.id,
           model: loaded.model,
@@ -258,7 +291,7 @@ const layer = Layer.effect(
           system: transcript.system,
           // The step-limit warning is for this request only; flagged so the cache breakpoint stays on the conversation
           // (CP-ocp-063).
-          messages: stepLimitReached
+          messages: stepLimitReached && !refusing
             ? [
                 ...transcript.messages,
                 Message.make({ role: "assistant", content: MAX_STEPS_PROMPT, requestOnly: true }),
@@ -267,8 +300,8 @@ const layer = Layer.effect(
           // Keep tool definitions on the final Step to preserve the provider's cached prefix.
           toolChoice: stepLimitReached ? "none" : undefined,
           webSocket: "session",
-          inputTokens: SessionCompaction.estimatePrompt(loaded),
-          tail: SessionSnapshot.tail(snapshots),
+          inputTokens: SessionCompaction.estimatePrompt({ ...loaded, messages: rows }),
+          tail: refusing ? [] : SessionSnapshot.tail(snapshots),
           compaction: {
             auto: settings.auto,
             buffer: settings.buffer,
@@ -542,5 +575,6 @@ export const node = makeLocationNode({
     Snapshot.node,
     ToolOutput.node,
     Database.node,
+    Job.node,
   ],
 })

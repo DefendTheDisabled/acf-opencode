@@ -327,3 +327,9 @@ export const toLLMMessages = (
   model: Model.Ref,
   providerMetadataKey: string = model.providerID,
 ) => messages.flatMap((message) => toLLMMessage(message, model, providerMetadataKey))
+
+/** ACF CP-ocp-075: every derived message, including ID-less tool/recovery/native items, keeps its source row. */
+export const toLLMMessagesWithSources = (messages: readonly SessionMessage.Info[], model: Model.Ref, providerMetadataKey: string = model.providerID) => {
+  const entries = messages.flatMap((row) => toLLMMessage(row, model, providerMetadataKey).map((message) => ({ message, source: row.id })))
+  return { messages: entries.map((entry) => entry.message), sources: entries.map((entry) => entry.source) }
+}

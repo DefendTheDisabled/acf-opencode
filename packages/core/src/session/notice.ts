@@ -9,6 +9,11 @@ import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
+import { Bus } from "../bus.js"
+import { SessionEvent } from "./event.js"
+import { SessionInbox } from "./inbox.js"
+import type { Resolved } from "../model-resolver.js"
+import type { NoticePolicy } from "@opencode/plugin/effect/session"
 
 // ACF stored notices (CP-ocp-060, NOTICE-01). A stored notice is a `synthetic` row the model reads but that is never a
 // turn: it never starts a request by itself and never counts as new input. Only this marker makes a row a notice;
@@ -85,6 +90,23 @@ export const withoutAdmissions = (
 
 /** Identity of a key within a session's notices. */
 export const identity = (value: Pick<Marker, "producer" | "key">) => `${value.producer}\u0000${value.key}`
+
+/** ACF CP-ocp-075: resolve on the serving model, never the originally selected route. */
+export const policy = (model: Pick<Resolved, "notices">): NoticePolicy => ({
+  requestOnly: model.notices?.requestOnly ?? model.notices?.default ?? "allow",
+  source: model.notices?.requestOnly !== undefined ? "user" : model.notices?.default !== undefined ? "plugin" : "default",
+})
+
+/** Host-only same-request notice. A reused response row must never acquire a later, preceding notice. */
+export const storeNow = (db: DatabaseService, bus: Bus.Interface, sessionID: SessionSchema.ID, value: Marker, text: string, options: { readonly reused: boolean }) =>
+  SessionInbox.serialized(sessionID, Effect.gen(function* () {
+    if (options.reused) return { status: "deferred" as const }
+    if (yield* find(db, sessionID, value)) return { status: "existing" as const }
+    yield* bus.publish(SessionEvent.Synthetic, { sessionID, text, metadata: { [KEY]: value } })
+    const row = (yield* storedRows(db, sessionID, value))[0]
+    if (!row) return yield* Effect.die(new Error("Stored host notice was not projected"))
+    return { status: "stored" as const, row: yield* SessionHistory.decodeMessageRow(row) }
+  }))
 
 const decodeSynthetic = Schema.decodeUnknownSync(SyntheticPayload)
 

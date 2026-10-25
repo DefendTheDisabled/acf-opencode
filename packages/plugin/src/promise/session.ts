@@ -65,7 +65,19 @@ export interface SessionRequest {
   options: SessionRequestOptions
 }
 
+/** ACF CP-ocp-075: policy for the request's serving model, not the session's original selection. */
+export interface NoticePolicy {
+  readonly requestOnly: "allow" | "refuse"
+  readonly source: "user" | "plugin" | "default"
+}
+
 export interface SessionContext extends SessionRequest {
+  /** ACF CP-ocp-075. Absent on hosts without the refusal barrier. */
+  readonly notices?: NoticePolicy
+  /** Under refuse, declare reproducible edits/removals by source-row ID (including all derived tool/snapshot messages),
+   * and additions by their unique message IDs, before returning. Edit handed ID-less copies in place; moves and
+   * request-only content are never accepted. Undeclared changes are undone. No-op under allow; absent on stock hosts. */
+  readonly declare?: (ids: ReadonlyArray<string>) => void
   readonly agent: Agent.ID
   /** ACF context hooks only, absent on stock hosts. `auto: false` disables overflow compaction too.
    * `buffer: 0` is meaningful; `ceiling` is the host trigger size (not a reserve), undefined for unknown windows. */
