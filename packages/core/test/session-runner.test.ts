@@ -30,6 +30,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
+import { Job } from "@opencode/core/job"
 import { Event } from "@opencode/schema/event"
 import { App } from "@opencode/core/app"
 import { Permission } from "@opencode/core/permission"
@@ -68,11 +69,15 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginPromise } from "@opencode/core/plugin/promise"
 import { OptimizePlugin } from "@opencode/core/plugin/optimize"
 import { IdentityPlugin } from "@opencode/core/plugin/identity"
+import { AcfDelegation } from "@opencode/core/acf/delegation/plugin"
+import { DelegationText } from "@opencode/core/acf/delegation/text"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { QuestionTool } from "@opencode/core/tool/plugin/question"
 import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigCompaction } from "@opencode/schema/config/compaction"
+import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Tool } from "@opencode/core/tool"
 import type { Info as ToolInfo } from "@opencode/schema/tool"
 import { InstructionStateTable, SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
@@ -89,7 +94,21 @@ import { SessionSystemPrompt } from "@opencode/core/session/system-prompt"
 import { ID, Model } from "@opencode/core/model"
 import { Location } from "@opencode/core/location"
 import { Provider } from "@opencode/core/provider"
-import { Cause, Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Queue, Schema, Scope, Stream } from "effect"
+import {
+  Cause,
+  Context,
+  DateTime,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Queue,
+  Schema,
+  Scope,
+  Stream,
+} from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, desc, eq, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
@@ -230,6 +249,13 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
     notices: undefined as SessionRunnerModel.Resolved["notices"],
     replacementNotices: undefined as SessionRunnerModel.Resolved["notices"],
+    attachedEnabled: false,
+    attachedRunning: false,
+    attachedReadFailure: false,
+    attachedReads: 0,
+    delegationReads: 0,
+    noticeFailure: undefined as string | undefined,
+    noticeFailures: 0,
     // A second resolvable model with its own route, for fallbacks that `replacement` (OpenAI Chat) cannot stand for.
     fallbackModel: undefined as typeof model | undefined,
     modelResolveHook: resolvesModel,
@@ -425,7 +451,7 @@ const layer = Layer.unwrap(
       load: () => Effect.succeed(Instructions.empty),
     })
     const mcpInstructions = Layer.mock(McpInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
-    const config = Config.testLayer([
+    const documents = [
       new Document({
         type: "document",
         info: new Info({
@@ -435,7 +461,90 @@ const layer = Layer.unwrap(
           }),
         }),
       }),
-    ])
+    ]
+    const config = Layer.effect(
+      Config.Service,
+      Effect.gen(function* () {
+        const base = yield* Config.Service.pipe(Effect.provide(Config.testLayer(documents)))
+        return Config.Service.of({
+          ...base,
+          entries: () =>
+            base.entries().pipe(
+              Effect.map((entries) =>
+                state.attachedEnabled
+                  ? [
+                      ...entries,
+                      new Document({
+                        type: "document",
+                        info: new Info({
+                          experimental: new ConfigExperimental.Info({ subagent_attached_return: true }),
+                        }),
+                      }),
+                    ]
+                  : entries,
+              ),
+            ),
+        })
+      }),
+    )
+    const jobs = Layer.mock(Job.Service)({
+      get: (id) =>
+        Effect.suspend(() => {
+          if (id !== sessionID || !state.attachedEnabled) return Effect.undefined
+          state.attachedReads++
+          if (state.attachedReadFailure) return Effect.die(new Error("Injected attached-status read failure"))
+          return Effect.succeed(
+            state.attachedRunning
+              ? {
+                  id,
+                  type: "subagent",
+                  status: "running" as const,
+                  started_at: 0,
+                  generation: 1,
+                }
+              : undefined,
+          )
+        }),
+      live: Effect.sync(() =>
+        state.attachedRunning
+          ? [
+              {
+                id: sessionID,
+                generation: 1,
+                status: "running" as const,
+                recovery: {
+                  kind: "subagent" as const,
+                  parentSessionID: otherSessionID,
+                  childSessionID: sessionID,
+                  agent: "build",
+                  description: "fixture run",
+                  since: -1,
+                },
+                outcome: Effect.never,
+              },
+            ]
+          : [],
+      ),
+      pendingBackground: Effect.succeed([]),
+    })
+    const persistentBus = Layer.effect(
+      Bus.Service,
+      Effect.gen(function* () {
+        const base = yield* Bus.Service.pipe(Effect.provide(Bus.configured({ persist: true })))
+        const publish: Bus.Interface["publish"] = (definition, data, options) => {
+          if (state.noticeFailure && definition.type === SessionEvent.Synthetic.type) {
+            const payload = Schema.decodeUnknownOption(SessionEvent.Synthetic.data)(data)
+            const marker = Option.isSome(payload) ? SessionNotice.marker(payload.value.metadata) : undefined
+            if (marker?.producer === "opencode" && marker.key.startsWith(state.noticeFailure)) {
+              state.noticeFailures++
+              return Effect.die(new Error(`Injected host notice store failure: ${state.noticeFailure}`))
+            }
+          }
+          return base.publish(definition, data, options)
+        }
+        return Bus.Service.of({ ...base, publish })
+      }),
+    )
     const promptModels = Layer.mock(Model.Service, {
       get: () => Effect.undefined,
       all: () => Effect.succeed([]),
@@ -478,6 +587,8 @@ const layer = Layer.unwrap(
       ReferenceInstructions.node.replace(referenceInstructions),
       Permission.node.replace(permission),
       Config.node.replace(config),
+      Job.node.replace(jobs),
+      Bus.node.replace(persistentBus),
       PluginSupervisor.node.replace(Layer.empty),
       Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
       SessionModelTransport.node.replace(modelTransport),
@@ -550,7 +661,6 @@ const layer = Layer.unwrap(
       ]),
       [
         ...replacements,
-        Bus.node.replace(Bus.configured({ persist: true })),
         LocationServiceMap.node.replace(promptLocationNode),
         Model.node.replace(promptModels),
         SessionExecution.node.replace(execution),
@@ -697,7 +807,161 @@ const scenario = (
     }),
   )
 
+const loadAttachedStatus = Effect.gen(function* () {
+  const hooks = yield* PluginHooks.Service
+  const state = yield* RunnerState
+  const subagents = yield* SubagentJob.Service.pipe(
+    Effect.provide(
+      Layer.mock(SubagentJob.Service, {
+        zero: () =>
+          Effect.sync(() => {
+            state.delegationReads++
+            return state.attachedRunning
+          }),
+      }),
+    ),
+  )
+  yield* AcfDelegation.Plugin.effect(
+    host({
+      tool: { transform: () => Effect.succeed({ dispose: Effect.void }) },
+      session: {
+        hook: (name, callback, options) =>
+          hooks.register("session", name, callback, options, {
+            id: AcfDelegation.Plugin.id,
+            builtin: true,
+          }),
+      },
+    }),
+  ).pipe(Effect.provideService(SubagentJob.Service, subagents))
+})
+
 describe("refusing primary requests (CP-ocp-075)", () => {
+  for (const policy of ["refuse", "allow"] as const)
+    scenario(`T-6 ${policy}: attached-zero status uses its policy carrier and attachment epoch`, function* (s) {
+      s.notices = { default: policy }
+      s.attachedEnabled = true
+      s.attachedRunning = true
+      const seen: number[] = []
+      const hooks = yield* PluginHooks.Service
+      const observe = () =>
+        hooks.register("session", "context", (event) =>
+          Effect.sync(() => {
+            seen.push(
+              event.messages.filter((message) =>
+                message.content.some((part) => part.type === "text" && part.text === DelegationText.STATUS),
+              ).length,
+            )
+          }),
+        )
+      yield* observe()
+      yield* loadAttachedStatus
+      yield* observe()
+      yield* s.bus.publish(SessionEvent.Synthetic, {
+        sessionID,
+        text: "First async attachment returned",
+        metadata: { source: "subagent" },
+      })
+      yield* s.llm.push(
+        TestLLM.text("First answer", "attached-first"),
+        TestLLM.text("Second answer", "attached-second"),
+      )
+      yield* s.runPrompt("First attachment epoch")
+      yield* s.runPrompt("Same attachment epoch")
+      const statuses = (yield* s.messages).filter(
+        (row): row is SessionMessage.Synthetic =>
+          row.type === "synthetic" && SessionNotice.is(row) && row.text === DelegationText.STATUS,
+      )
+      expect(statuses).toHaveLength(policy === "refuse" ? 1 : 0)
+      expect(s.attachedReads).toBe(policy === "refuse" ? 2 : 0)
+      expect(s.delegationReads).toBe(policy === "refuse" ? 0 : 2)
+      expect(seen).toEqual(policy === "refuse" ? [1, 1, 1, 1] : [0, 0, 0, 0])
+      for (const request of s.requests) {
+        expect(requestText(request).split(DelegationText.STATUS)).toHaveLength(2)
+        expect(request.messages.at(-1)?.requestOnly === true).toBe(policy === "allow")
+      }
+      yield* s.bus.publish(SessionEvent.Synthetic, {
+        sessionID,
+        text: "New async attachment returned",
+        metadata: { source: "subagent" },
+      })
+      yield* s.llm.push(TestLLM.text("New epoch answer", "attached-new"))
+      yield* s.runPrompt("New attachment epoch")
+      const stored = (yield* s.messages).filter(
+        (row): row is SessionMessage.Synthetic =>
+          row.type === "synthetic" && SessionNotice.is(row) && row.text === DelegationText.STATUS,
+      )
+      expect(stored).toHaveLength(policy === "refuse" ? 2 : 0)
+      expect(new Set(stored.map((row) => SessionNotice.marker(row.metadata)?.key)).size).toBe(stored.length)
+      expect(seen.slice(-2)).toEqual(policy === "refuse" ? [2, 2] : [0, 0])
+    })
+
+  for (const producer of ["snapshot:", "max-steps:", "attached-zero:"] as const)
+    scenario(`T-7 ${producer} store failure is a typed step failure before dispatch`, function* (s) {
+      s.notices = { default: "refuse" }
+      if (producer === "snapshot:") {
+        s.snapshotEnabled = true
+        s.snapshotError = true
+        yield* s.llm.push(TestLLM.text("An uncovered response", "uncovered"))
+        yield* s.runPrompt("Establish a durable snapshot failure")
+        s.requests.length = 0
+      }
+      if (producer === "max-steps:") {
+        const agents = yield* Agent.Service
+        yield* agents.transform((editor) =>
+          editor.update(Agent.ID.make("build"), (agent) => {
+            agent.steps = 1
+          }),
+        )
+      }
+      if (producer === "attached-zero:") {
+        s.attachedEnabled = true
+        s.attachedRunning = true
+        yield* s.bus.publish(SessionEvent.Synthetic, {
+          sessionID,
+          text: "Async attachment returned",
+          metadata: { source: "subagent" },
+        })
+      }
+      s.noticeFailure = producer
+      yield* s.admit("A required host notice cannot be stored")
+      const runner = yield* SessionRunner.Service
+      const error = yield* runner.drain({ sessionID, force: false }).pipe(Effect.flip)
+      expect(error).toMatchObject({
+        _tag: "StepFailedError",
+        error: {
+          message: expect.stringContaining("Injected host notice store failure"),
+        },
+      })
+      expect(s.noticeFailures).toBe(1)
+      expect(s.requests).toHaveLength(0)
+    })
+
+  scenario("T-7 advisory attached read failure sends; a subsequent known-due store failure does not", function* (s) {
+    s.notices = { default: "refuse" }
+    s.attachedEnabled = true
+    s.attachedRunning = true
+    s.attachedReadFailure = true
+    s.noticeFailure = "attached-zero:"
+    yield* s.bus.publish(SessionEvent.Synthetic, {
+      sessionID,
+      text: "Async attachment returned",
+      metadata: { source: "subagent" },
+    })
+    yield* s.llm.push(TestLLM.text("Sent despite advisory read failure", "advisory"))
+    yield* s.runPrompt("The condition cannot be read")
+    expect(s.requests).toHaveLength(1)
+    expect(s.attachedReads).toBe(1)
+    expect(s.noticeFailures).toBe(0)
+    expect(requestText(s.requests[0]!)).not.toContain(DelegationText.STATUS)
+    s.attachedReadFailure = false
+    yield* s.admit("The status is now known due")
+    const runner = yield* SessionRunner.Service
+    const error = yield* runner.drain({ sessionID, force: false }).pipe(Effect.flip)
+    expect(error).toMatchObject({ _tag: "StepFailedError" })
+    expect(s.noticeFailures).toBe(1)
+    expect(s.requests).toHaveLength(1)
+  })
+
   for (const change of ["before", "after"] as const)
     scenario(`T-23 i–iii policy changes ${change} serving bind once per reused-row preparation`, function* (s) {
       s.notices = { default: "allow" }
