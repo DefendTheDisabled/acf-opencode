@@ -698,6 +698,70 @@ const scenario = (
   )
 
 describe("refusing primary requests (CP-ocp-075)", () => {
+  for (const change of ["before", "after"] as const)
+    scenario(`T-23 i–iii policy changes ${change} serving bind once per reused-row preparation`, function* (s) {
+      s.notices = { default: "allow" }
+      let resolutions = 0
+      let calls = 0
+      const policies: Array<string | undefined> = []
+      // This fixture has neither a fallback nor title/compaction generation: each serving computation resolves once.
+      s.modelResolveHook = Effect.sync(() => {
+        resolutions++
+        if (change === "before" && resolutions === 2) s.notices = { default: "refuse" }
+      })
+      // Instruction observation is after serving and before load on the writing (allow) retry path.
+      s.systemLoadHook = Effect.sync(() => {
+        if (change === "after" && resolutions === 2) s.notices = { default: "refuse" }
+      })
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "retry", (event) =>
+        Effect.sync(() => {
+          event.decision = { retry: true, delay: 0 }
+        }),
+      )
+      yield* hooks.register("session", "context", (event) =>
+        Effect.gen(function* () {
+          policies.push(event.notices?.requestOnly)
+          event.tail?.push(Message.user("policy-bound volatile tail"))
+          calls++
+          if (calls === 1) s.systemBaseline = "Changed between attempts"
+          if (calls > 2) return
+          yield* s.session.synthetic({
+            sessionID,
+            text: `Waiting policy notice ${calls}`,
+            metadata: { stored_notice: { producer: "fixture", key: `binding:${calls}`, kind: "event" } },
+          })
+        }).pipe(Effect.orDie),
+      )
+      yield* s.admit("Bind the serving result")
+      yield* s.llm.push(
+        TestLLM.failAfter(incompleteStream(), LLMEvent.stepStart({ index: 0 })),
+        TestLLM.failAfter(incompleteStream(), LLMEvent.stepStart({ index: 0 })),
+        TestLLM.text("Bound retry response", "bound-retry"),
+      )
+      yield* s.resume
+      expect(s.requests).toHaveLength(3)
+      expect(resolutions).toBe(3)
+      expect(policies).toEqual(["allow", change === "before" ? "refuse" : "allow", "refuse"])
+      expect(requestText(s.requests[0]!)).not.toContain("Waiting policy notice")
+      for (const request of s.requests.slice(1)) {
+        expect(requestText(request).includes("Waiting policy notice 1")).toBe(change === "after")
+        expect(requestText(request).includes("Changed between attempts")).toBe(change === "after")
+        expect(requestText(request)).not.toContain("Waiting policy notice 2")
+      }
+      expect(s.requests.map((request) => request.messages.some((message) => message.requestOnly === true))).toEqual([
+        true,
+        change === "after",
+        false,
+      ])
+      yield* s.llm.push(TestLLM.text("Next writing preparation", "bound-next"))
+      yield* s.runPrompt("Deliver the deferred notice")
+      expect(requestText(s.requests[3]!)).toContain("Waiting policy notice 1")
+      expect(requestText(s.requests[3]!)).toContain("Waiting policy notice 2")
+      expect(requestText(s.requests[3]!)).toContain("Changed between attempts")
+      expect(resolutions).toBe(4)
+    })
+
   scenario("T-4 max-step notice keeps the first assistant key across output-limit continuation", function* (s) {
     s.notices = { default: "refuse" }
     const agents = yield* Agent.Service
@@ -9014,6 +9078,39 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     )
   const requestedModels = (s: Scenario) => s.requests.map((request) => String(request.model.id))
   const requestTexts = (request: LLMRequest | undefined) => JSON.stringify(request?.messages ?? [])
+
+  for (const [selected, served] of [
+    ["refuse", "allow"],
+    ["allow", "refuse"],
+  ] as const)
+    scenario(`CP075 T-1 fallback changes notice policy from ${selected} to ${served}`, function* (s) {
+      s.notices = { requestOnly: selected }
+      s.replacementNotices = { default: served }
+      yield* configure({ ...PAIR, repeat: 1 })
+      const policies: unknown[] = []
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          policies.push(event.notices)
+          event.tail?.push(Message.user("fallback policy tail"))
+        }),
+      )
+      yield* s.llm.push(refusal(), TestLLM.text("Fallback policy response", "policy-fallback"))
+      yield* s.runPrompt("Use the actual serving model policy")
+      expect(requestedModels(s)).toEqual(["fake-model", "replacement"])
+      expect(policies).toEqual([
+        { requestOnly: selected, source: "user" },
+        { requestOnly: served, source: "plugin" },
+      ])
+      expect(s.requests.map((request) => request.messages.some((message) => message.requestOnly === true))).toEqual([
+        selected === "allow",
+        served === "allow",
+      ])
+      expect(s.requests.map((request) => request.metadata?.["opencode.notices.requestOnly"])).toEqual([
+        selected === "refuse" ? "refuse" : undefined,
+        served === "refuse" ? "refuse" : undefined,
+      ])
+    })
 
   scenario("R-1: three retries, then the fourth refusal switches to the fallback, which answers", function* (s) {
     yield* configure(PAIR)
