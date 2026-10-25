@@ -71,7 +71,7 @@ const layer = Layer.effect(
       let force = input.force
       let continuing = input.continuation !== undefined
       let step = input.continuation?.step ?? 1
-      const turn: { first?: SessionMessage.ID } = {}
+      const turn: { first?: SessionMessage.ID } = { first: input.continuation?.first }
       let entering = true
       const promotable = input.promotable ?? "input"
       if (!force && !continuing) {
@@ -90,7 +90,10 @@ const layer = Layer.effect(
             while (true) {
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
-                return DrainResult.Reloaded({ force, continuation: continuing ? { step } : undefined })
+                return DrainResult.Reloaded({
+                  force,
+                  continuation: continuing ? { step, first: turn.first } : undefined,
+                })
               }
               // Location entry and idle boundaries allow queued controls, not necessarily queued prompts.
               const pending = yield* SessionInbox.serialized(
@@ -127,7 +130,7 @@ const layer = Layer.effect(
                 turn.first = undefined
               }
               if (pending?.type === "move")
-                return DrainResult.Moved({ continuation: continuing ? { step } : undefined })
+                return DrainResult.Moved({ continuation: continuing ? { step, first: turn.first } : undefined })
               if (pending?.type === "compaction") {
                 const compacted = yield* restore(
                   Effect.gen(function* () {
@@ -194,7 +197,10 @@ const layer = Layer.effect(
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
                       onlyIfMissing: true,
                     })
-                  if (promoted > 0) { step = 1; turn.first = undefined }
+                  if (promoted > 0) {
+                    step = 1
+                    turn.first = undefined
+                  }
                   return { _tag: "Ready" as const, context: yield* context.load(selected) }
                 }),
               )
@@ -222,7 +228,11 @@ const layer = Layer.effect(
     })
 
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
-    const runStep = Effect.fn("SessionRunner.runStep")(function* (first: SessionContext.Loaded, step: number, turn: { first?: SessionMessage.ID }) {
+    const runStep = Effect.fn("SessionRunner.runStep")(function* (
+      first: SessionContext.Loaded,
+      step: number,
+      turn: { first?: SessionMessage.ID },
+    ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
       const retry = yield* SessionRunnerRetry.make(bus, sessionID).pipe(
@@ -234,17 +244,25 @@ const layer = Layer.effect(
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input, except stored
         // notices waiting ahead of any control, which reach the step's next request (CP-ocp-060 §3.4).
-        const preparation = initial ? { loaded: initial, reused: false } : yield* Effect.gen(function* () {
-          const selection = yield* context.select(sessionID)
-          const serving = yield* context.serving(selection.session)
-          const reused = (yield* db.select({ id: SessionMessageTable.id }).from(SessionMessageTable).where(eq(SessionMessageTable.id, assistantMessageID)).get().pipe(Effect.orDie)) !== undefined
-          // CP-ocp-075: resolve ONCE before any write. A reused response cannot acquire later rows ahead of it.
-          if (!(reused && SessionNotice.policy(serving.served).requestOnly === "refuse")) {
-            yield* SessionInbox.promoteNotices(db, bus, sessionID)
-            yield* InstructionState.prepare(db, bus, selection.instructions, sessionID)
-          }
-          return { loaded: yield* context.load(selection, serving), reused }
-        })
+        const preparation = initial
+          ? { loaded: initial, reused: false }
+          : yield* Effect.gen(function* () {
+              const selection = yield* context.select(sessionID)
+              const serving = yield* context.serving(selection.session)
+              const reused =
+                (yield* db
+                  .select({ id: SessionMessageTable.id })
+                  .from(SessionMessageTable)
+                  .where(eq(SessionMessageTable.id, assistantMessageID))
+                  .get()
+                  .pipe(Effect.orDie)) !== undefined
+              // CP-ocp-075: resolve ONCE before any write. A reused response cannot acquire later rows ahead of it.
+              if (!(reused && SessionNotice.policy(serving.served).requestOnly === "refuse")) {
+                yield* SessionInbox.promoteNotices(db, bus, sessionID)
+                yield* InstructionState.prepare(db, bus, selection.instructions, sessionID)
+              }
+              return { loaded: yield* context.load(selection, serving), reused }
+            })
         const loaded = preparation.loaded
         initial = undefined
         const compacted = yield* compaction.compact({ reason: "auto", context: loaded })
@@ -261,14 +279,29 @@ const layer = Layer.effect(
         const rows = [...loaded.messages]
         if (refusing) {
           const add = Effect.fnUntraced(function* (key: string, text: string) {
-            const stored = yield* SessionNotice.storeNow(db, bus, sessionID, { producer: "opencode", key, kind: "event" }, text, { reused: preparation.reused })
+            const stored = yield* SessionNotice.storeNow(
+              db,
+              bus,
+              sessionID,
+              { producer: "opencode", key, kind: "event" },
+              text,
+              { reused: preparation.reused },
+            )
             if (stored.status === "stored") rows.push(stored.row)
           })
           const warning = SessionSnapshot.due(yield* store.messages({ sessionID, order: "asc" }).pipe(Effect.orDie))
           if (warning) yield* add(warning.key, warning.text)
           if (stepLimitReached) yield* add(`max-steps:${turn.first}`, MAX_STEPS_PROMPT)
-          const entries = yield* Effect.serviceOption(Config.Service).pipe(Effect.flatMap((config) => Option.isSome(config) ? config.value.entries() : Effect.succeed([])))
-          const zero = AttachedReturn.enabledIn(entries) ? yield* AttachedReturn.zeroEpoch({ jobs, db, store }, sessionID).pipe(Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false as const))) : false
+          const entries = yield* Effect.serviceOption(Config.Service).pipe(
+            Effect.flatMap((config) => (Option.isSome(config) ? config.value.entries() : Effect.succeed([]))),
+          )
+          const zero = AttachedReturn.enabledIn(entries)
+            ? yield* AttachedReturn.zeroEpoch({ jobs, db, store }, sessionID).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false as const),
+                ),
+              )
+            : false
           if (zero) yield* add(`attached-zero:${zero.generation}:${zero.attachment}`, DelegationText.STATUS)
         }
         const transcript = SessionModelRequest.baseTranscript({
@@ -291,12 +324,13 @@ const layer = Layer.effect(
           system: transcript.system,
           // The step-limit warning is for this request only; flagged so the cache breakpoint stays on the conversation
           // (CP-ocp-063).
-          messages: stepLimitReached && !refusing
-            ? [
-                ...transcript.messages,
-                Message.make({ role: "assistant", content: MAX_STEPS_PROMPT, requestOnly: true }),
-              ]
-            : transcript.messages,
+          messages:
+            stepLimitReached && !refusing
+              ? [
+                  ...transcript.messages,
+                  Message.make({ role: "assistant", content: MAX_STEPS_PROMPT, requestOnly: true }),
+                ]
+              : transcript.messages,
           // Keep tool definitions on the final Step to preserve the provider's cached prefix.
           toolChoice: stepLimitReached ? "none" : undefined,
           webSocket: "session",

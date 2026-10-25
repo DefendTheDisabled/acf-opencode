@@ -434,28 +434,30 @@ export const layer = Layer.effect(
     })
 
     const agentHook =
-      (name: "context" | "compaction" | "generate", input: Input) => (draft: SessionRequest, tools: Definitions) => Effect.gen(function* () {
-        const event = {
-          ...draft,
-          agent: input.agent,
-          tools,
-          ...(name === "compaction" && input.summary ? { summary: structuredClone(input.summary) } : {}),
-          ...(name === "context"
-            ? {
-                compaction: input.compaction,
-                assistantMessageID: input.assistantMessageID,
-                apiModelID: input.model.model.id,
-                notices: input.notices ?? SessionNotice.policy(input.model),
-                declare: (_ids: ReadonlyArray<string>) => {},
-              }
-            : {}),
-        }
-        if (name !== "context" || event.notices?.requestOnly !== "refuse") return yield* hooks.trigger("session", name, event)
-        const barrier = SessionRefusal.guard(event, input.sources, bus)
-        yield* hooks.triggerGuarded("session", "context", event, barrier.run)
-        yield* barrier.finish
-        return event
-      })
+      (name: "context" | "compaction" | "generate", input: Input) => (draft: SessionRequest, tools: Definitions) =>
+        Effect.gen(function* () {
+          const event = {
+            ...draft,
+            agent: input.agent,
+            tools,
+            ...(name === "compaction" && input.summary ? { summary: structuredClone(input.summary) } : {}),
+            ...(name === "context"
+              ? {
+                  compaction: input.compaction,
+                  assistantMessageID: input.assistantMessageID,
+                  apiModelID: input.model.model.id,
+                  notices: input.notices ?? SessionNotice.policy(input.model),
+                  declare: (_ids: ReadonlyArray<string>) => {},
+                }
+              : {}),
+          }
+          if (name !== "context" || event.notices?.requestOnly !== "refuse")
+            return yield* hooks.trigger("session", name, event)
+          const barrier = SessionRefusal.guard(event, input.sources, bus)
+          yield* hooks.triggerGuarded("session", "context", event, barrier.run)
+          yield* barrier.finish
+          return event
+        })
 
     return Service.of({
       primary: (input) => prepare("primary", input, agentHook("context", input)),

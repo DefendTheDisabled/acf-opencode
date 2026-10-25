@@ -71,6 +71,86 @@ const prepare = (kind: SessionRequestKind, messages: Array<Message>) =>
   }).pipe(Effect.provideService(SessionModelTransport.Service, transport))
 
 describe("SessionModelRequest request tail (CP-ocp-063)", () => {
+  it.effect("CP-075 T-3/T-19 only primary gets policy/declarations and rejects message/tail mutation", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      const seen: unknown[] = []
+      for (const hook of ["context", "compaction", "generate", "title"] as const)
+        yield* hooks.register("session", hook, (event) =>
+          Effect.sync(() => {
+            seen.push([hook, event.notices, typeof event.declare])
+            event.messages.push(Message.user("undeclared addition"))
+            event.tail?.push(Message.user("volatile tail"))
+          }),
+        )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      for (const kind of ["primary", "compaction", "generate", "title"] as const) {
+        const prepared = yield* requests[kind]({
+          ...input(history()),
+          model: { ...model, notices: { default: "refuse" } },
+        })
+        expect(prepared.request.messages).toHaveLength(kind === "primary" ? 3 : 5)
+        expect(prepared.request.messages.at(-1)?.requestOnly).toBe(kind === "primary" ? undefined : true)
+        expect(prepared.request.metadata?.["opencode.notices.requestOnly"]).toBe(
+          kind === "primary" ? "refuse" : undefined,
+        )
+      }
+      expect(seen).toEqual([
+        ["context", { requestOnly: "refuse", source: "plugin" }, "function"],
+        ["compaction", undefined, "undefined"],
+        ["generate", undefined, "undefined"],
+        ["title", undefined, "undefined"],
+      ])
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
+  it.effect("CP-075 T-25 refusing Claude instruction updates lower in place; allow keeps native hold", () =>
+    Effect.gen(function* () {
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const serving = SessionRunnerModel.resolved(
+        AnthropicMessages.route.model({ id: "claude-opus-5-5", provider: "anthropic" }),
+        {
+          capabilities: { tools: true, input: ["text"], output: ["text"] },
+          cost: [],
+          limit: { context: 200_000, output: 32_000 },
+        },
+      )
+      for (const refusing of [false, true]) {
+        const bodies: string[] = []
+        for (const retry of [false, true]) {
+          const messages = [
+            Message.user("before"),
+            Message.system("stored instruction update"),
+            Message.user("later input"),
+            ...(retry ? [Message.user("stored recovery notice")] : []),
+          ]
+          const prepared = yield* requests.primary({
+            ...input(messages),
+            model: { ...serving, notices: { default: refusing ? "refuse" : "allow" } },
+          })
+          const compiled = yield* compileRequest(prepared.request)
+          expect(JSON.stringify(compiled.body)).not.toContain("opencode.notices.requestOnly")
+          bodies.push(
+            blocks(compiled.body)
+              .map((block) => block.text ?? "")
+              .join("\n"),
+          )
+        }
+        for (const body of bodies) {
+          const update = body.indexOf("stored instruction update")
+          const later = body.indexOf("later input")
+          expect(update).toBeGreaterThanOrEqual(0)
+          expect(later).toBeGreaterThanOrEqual(0)
+          expect(refusing ? update < later : update > later).toBe(true)
+        }
+        const update = bodies[1]!.indexOf("stored instruction update")
+        const recovery = bodies[1]!.indexOf("stored recovery notice")
+        expect(recovery).toBeGreaterThanOrEqual(0)
+        expect(refusing ? update < recovery : update > recovery).toBe(true)
+      }
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
   it.effect("T-9a every request hook sees an empty tail array", () =>
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service

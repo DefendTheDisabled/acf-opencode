@@ -94,19 +94,30 @@ export const identity = (value: Pick<Marker, "producer" | "key">) => `${value.pr
 /** ACF CP-ocp-075: resolve on the serving model, never the originally selected route. */
 export const policy = (model: Pick<Resolved, "notices">): NoticePolicy => ({
   requestOnly: model.notices?.requestOnly ?? model.notices?.default ?? "allow",
-  source: model.notices?.requestOnly !== undefined ? "user" : model.notices?.default !== undefined ? "plugin" : "default",
+  source:
+    model.notices?.requestOnly !== undefined ? "user" : model.notices?.default !== undefined ? "plugin" : "default",
 })
 
 /** Host-only same-request notice. A reused response row must never acquire a later, preceding notice. */
-export const storeNow = (db: DatabaseService, bus: Bus.Interface, sessionID: SessionSchema.ID, value: Marker, text: string, options: { readonly reused: boolean }) =>
-  SessionInbox.serialized(sessionID, Effect.gen(function* () {
-    if (options.reused) return { status: "deferred" as const }
-    if (yield* find(db, sessionID, value)) return { status: "existing" as const }
-    yield* bus.publish(SessionEvent.Synthetic, { sessionID, text, metadata: { [KEY]: value } })
-    const row = (yield* storedRows(db, sessionID, value))[0]
-    if (!row) return yield* Effect.die(new Error("Stored host notice was not projected"))
-    return { status: "stored" as const, row: yield* SessionHistory.decodeMessageRow(row) }
-  }))
+export const storeNow = (
+  db: DatabaseService,
+  bus: Bus.Interface,
+  sessionID: SessionSchema.ID,
+  value: Marker,
+  text: string,
+  options: { readonly reused: boolean },
+) =>
+  SessionInbox.serialized(
+    sessionID,
+    Effect.gen(function* () {
+      if (options.reused) return { status: "deferred" as const }
+      if (yield* find(db, sessionID, value)) return { status: "existing" as const }
+      yield* bus.publish(SessionEvent.Synthetic, { sessionID, text, metadata: { [KEY]: value } })
+      const row = (yield* storedRows(db, sessionID, value))[0]
+      if (!row) return yield* Effect.die(new Error("Stored host notice was not projected"))
+      return { status: "stored" as const, row: yield* SessionHistory.decodeMessageRow(row) }
+    }),
+  )
 
 const decodeSynthetic = Schema.decodeUnknownSync(SyntheticPayload)
 

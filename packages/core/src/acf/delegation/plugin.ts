@@ -210,7 +210,9 @@ export const Plugin = {
     const receipt = <A extends DelegationText.ToolResult>(result: A) =>
       config
         .entries()
-        .pipe(Effect.map((entries) => (AttachedReturn.enabledIn(entries) ? DelegationText.withReceipt(result) : result)))
+        .pipe(
+          Effect.map((entries) => (AttachedReturn.enabledIn(entries) ? DelegationText.withReceipt(result) : result)),
+        )
 
     yield* ctx.tool.transform((editor) =>
       editor.update(name, (tool) => {

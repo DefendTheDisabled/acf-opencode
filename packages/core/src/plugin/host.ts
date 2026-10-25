@@ -679,7 +679,12 @@ export function storage(kv: KV.Interface, pluginID: string): Plugin.Context["sto
  */
 export function activation(
   host: Plugin.Context,
-  input: { readonly pluginID: string; readonly builtin?: boolean; readonly kv: KV.Interface; readonly integration: Integration.Interface },
+  input: {
+    readonly pluginID: string
+    readonly builtin?: boolean
+    readonly kv: KV.Interface
+    readonly integration: Integration.Interface
+  },
 ): Plugin.Context {
   const owned = ownedIntegration(input.integration, {})
   return {
@@ -687,7 +692,11 @@ export function activation(
     storage: storage(input.kv, input.pluginID),
     session: {
       ...host.session,
-      hook: (name, callback, options) => registrars.get(host)?.("session", name, callback, options, { id: input.pluginID, builtin: input.builtin === true }) ?? host.session.hook(name, callback, options),
+      hook: (name, callback, options) =>
+        registrars.get(host)?.("session", name, callback, options, {
+          id: input.pluginID,
+          builtin: input.builtin === true,
+        }) ?? host.session.hook(name, callback, options),
     },
     integration: {
       ...host.integration,

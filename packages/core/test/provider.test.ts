@@ -31,6 +31,7 @@ describe("Provider", () => {
         reasoningEffort: "high",
         chunkTimeout: 1000,
         compaction: { type: "native" },
+        notices: { requestOnly: "refuse" },
         transport: "websocket",
       }),
     ).toEqual({

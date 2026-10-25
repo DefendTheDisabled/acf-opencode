@@ -61,7 +61,11 @@ export const admitted = Effect.fnUntraced(function* (
     .select({ id: SessionInboxTable.id })
     .from(SessionInboxTable)
     .where(
-      and(eq(SessionInboxTable.id, id), eq(SessionInboxTable.session_id, sessionID), eq(SessionInboxTable.type, "synthetic")),
+      and(
+        eq(SessionInboxTable.id, id),
+        eq(SessionInboxTable.session_id, sessionID),
+        eq(SessionInboxTable.type, "synthetic"),
+      ),
     )
     .get()
     .pipe(Effect.orDie)
@@ -97,7 +101,11 @@ export const outstanding = Effect.fnUntraced(function* (
 })
 
 /** Outstanding records the session still waits for: evidence never holds it (C-1). */
-export const owed = (jobs: Pick<Job.Interface, "pendingBackground">, db: DatabaseService, sessionID: SessionSchema.ID) =>
+export const owed = (
+  jobs: Pick<Job.Interface, "pendingBackground">,
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) =>
   outstanding(jobs, db, sessionID).pipe(Effect.map((records) => records.filter((record) => record.evidence !== true)))
 
 /** Records parented by the session whose delivery was exhausted (C-4): the session's result says so. */
@@ -147,9 +155,14 @@ export const zeroEpoch = Effect.fnUntraced(function* (
   if (!attached) return false
   if ((yield* owed(input.jobs, input.db, sessionID)).length > 0) return false
   for (const record of yield* input.jobs.pendingBackground)
-    if (record.recovery.kind === "subagent" && record.recovery.parentSessionID === sessionID && record.exhausted === true)
+    if (
+      record.recovery.kind === "subagent" &&
+      record.recovery.parentSessionID === sessionID &&
+      record.exhausted === true
+    )
       return false
-  if (messages.some((message) => message.type === "synthetic" && notice(message.metadata)?.stored === true)) return false
+  if (messages.some((message) => message.type === "synthetic" && notice(message.metadata)?.stored === true))
+    return false
   return { generation: job.generation, attachment: attached.id }
 })
 
@@ -160,7 +173,9 @@ export const zero = (...args: Parameters<typeof zeroEpoch>) => zeroEpoch(...args
 const notice = (metadata: Record<string, unknown> | undefined) => {
   if (metadata?.source !== "subagent") return undefined
   const stored = metadata[SessionNotice.KEY]
-  return { stored: typeof stored === "object" && stored !== null && (stored as { producer?: unknown }).producer === "subagent" }
+  return {
+    stored: typeof stored === "object" && stored !== null && (stored as { producer?: unknown }).producer === "subagent",
+  }
 }
 
 /** The coordinator's hold decision for one session (C-1). */

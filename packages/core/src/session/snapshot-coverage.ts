@@ -150,13 +150,29 @@ export const tail = (snapshots: Snapshot.Interface): Message[] => {
 
 /** ACF CP-ocp-075: session-local, restart/fork-stable cadence. Keys are opaque; the warned condition is positional. */
 export const due = (rows: ReadonlyArray<SessionMessage.Info>) => {
-  const warning = rows.findLastIndex((row) => SessionNotice.is(row) && SessionNotice.marker(row.metadata)?.producer === "opencode" && SessionNotice.marker(row.metadata)!.key.startsWith("snapshot:"))
+  const warning = rows.findLastIndex(
+    (row) =>
+      SessionNotice.is(row) &&
+      SessionNotice.marker(row.metadata)?.producer === "opencode" &&
+      SessionNotice.marker(row.metadata)!.key.startsWith("snapshot:"),
+  )
   const recovered = rows.findLastIndex((row) => row.type === "assistant" && row.snapshotNotice?.resumed === true)
-  const affected = rows.flatMap((row, index) => row.type === "assistant" && row.snapshotCoverage?.status === "uncovered" ? [{ row, index }] : [])
+  const affected = rows.flatMap((row, index) =>
+    row.type === "assistant" && row.snapshotCoverage?.status === "uncovered" ? [{ row, index }] : [],
+  )
   const since = affected.filter((item) => item.index > Math.max(warning, recovered))
   const latest = since.at(-1)?.row
   if (!latest?.snapshotNotice) return
   const previous = affected.findLast((item) => item.index < warning)?.row.snapshotNotice
-  if (warning >= 0 && recovered < warning && previous?.fingerprint === latest.snapshotNotice.fingerprint && since.length < 6) return
-  return { key: `snapshot:${latest.id}`, text: `[Snapshot] Capture is failing — ${latest.snapshotNotice.condition}. Capture failure prevents /undo from reverting file changes made during this turn.` }
+  if (
+    warning >= 0 &&
+    recovered < warning &&
+    previous?.fingerprint === latest.snapshotNotice.fingerprint &&
+    since.length < 6
+  )
+    return
+  return {
+    key: `snapshot:${latest.id}`,
+    text: `[Snapshot] Capture is failing — ${latest.snapshotNotice.condition}. Capture failure prevents /undo from reverting file changes made during this turn.`,
+  }
 }

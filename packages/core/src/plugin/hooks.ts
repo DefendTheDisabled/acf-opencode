@@ -64,7 +64,10 @@ export interface Interface {
     domain: Domain,
     name: Name,
     event: Domains[Domain][Name],
-    guard: (owner: Owner | undefined, run: Callback<Domains[Domain][Name], Failures[Domain][Name]>) => Effect.Effect<void, Failures[Domain][Name]>,
+    guard: (
+      owner: Owner | undefined,
+      run: Callback<Domains[Domain][Name], Failures[Domain][Name]>,
+    ) => Effect.Effect<void, Failures[Domain][Name]>,
   ) => Effect.Effect<Domains[Domain][Name], Failures[Domain][Name]>
   /** ACF CP-ocp-074: preserves registration order and filters while the caller wraps each callback separately. */
   readonly dispatch: <Domain extends keyof Domains, Name extends keyof Domains[Domain] & keyof Failures[Domain]>(

@@ -228,6 +228,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     snapshotScope: crypto.randomUUID(),
     compaction,
     replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
+    notices: undefined as SessionRunnerModel.Resolved["notices"],
+    replacementNotices: undefined as SessionRunnerModel.Resolved["notices"],
     // A second resolvable model with its own route, for fallbacks that `replacement` (OpenAI Chat) cannot stand for.
     fallbackModel: undefined as typeof model | undefined,
     modelResolveHook: resolvesModel,
@@ -355,6 +357,8 @@ const layer = Layer.unwrap(
               cost: [],
               limit: modelLimits.get(String(selected.id)) ?? defaultModelLimit,
               variant: session.model?.variant,
+              notices:
+                selected === replacementModel || selected === fallback ? state.replacementNotices : state.notices,
               compaction:
                 selected === replacementModel || selected === fallback
                   ? (state.replacementCompaction ?? state.compaction)
@@ -692,6 +696,103 @@ const scenario = (
       return yield* body(s)
     }),
   )
+
+describe("refusing primary requests (CP-ocp-075)", () => {
+  scenario("T-4 max-step notice keeps the first assistant key across output-limit continuation", function* (s) {
+    s.notices = { default: "refuse" }
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("build"), (agent) => {
+        agent.steps = 1
+      }),
+    )
+    yield* s.llm.push(
+      TestLLM.complete(
+        { reason: { normalized: "length" } },
+        LLMEvent.textStart({ id: "limited" }),
+        LLMEvent.textDelta({ id: "limited", text: "partial" }),
+        LLMEvent.textEnd({ id: "limited" }),
+      ),
+      TestLLM.text("finished", "finished"),
+    )
+    yield* s.runPrompt("Continue at the step limit")
+    expect(s.requests).toHaveLength(2)
+    const history = yield* s.messages
+    const first = history.find((message) => message.type === "assistant")!
+    const notices = history.filter(SessionNotice.is)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]!.metadata?.stored_notice).toMatchObject({ producer: "opencode", key: `max-steps:${first.id}` })
+    for (const request of s.requests) {
+      const notice = request.messages.find((message) => message.id === notices[0]!.id)
+      expect(notice?.role).toBe("user")
+      expect(request.messages.every((message) => !message.requestOnly)).toBe(true)
+      expect(request.toolChoice).toMatchObject({ type: "none" })
+    }
+    expect(s.requests[0]!.messages.at(-1)!.id).toBe(notices[0]!.id)
+    expect(s.requests[1]!.messages.findIndex((message) => message.id === notices[0]!.id)).toBeLessThan(
+      s.requests[1]!.messages.findIndex((message) => message.id === first.id),
+    )
+  })
+
+  scenario(
+    "T-20b/T-23 an existing-row retry defers a plugin notice, changed instructions and snapshot warning",
+    function* (s) {
+      s.notices = { default: "refuse" }
+      s.snapshotEnabled = true
+      s.snapshotError = true
+      const hooks = yield* PluginHooks.Service
+      let calls = 0
+      yield* hooks.register("session", "context", () =>
+        Effect.gen(function* () {
+          if (++calls !== 1) return
+          s.systemBaseline = "Changed during the failed attempt"
+          yield* s.session.synthetic({
+            sessionID,
+            text: "Deferred plugin notice",
+            metadata: { stored_notice: { producer: "fixture", key: "retry", kind: "event" } },
+          })
+        }).pipe(Effect.orDie),
+      )
+      yield* s.admit("Try a refusal-safe retry")
+      yield* s.llm.push(
+        TestLLM.failAfter(incompleteStream(), LLMEvent.stepStart({ index: 0 })),
+        TestLLM.text("Recovered response", "recovered"),
+      )
+      const scheduled = yield* subscribeRetries(s)
+      const run = yield* s.resume.pipe(Effect.forkChild)
+      yield* Queue.take(scheduled)
+      yield* TestClock.adjust("2400 millis")
+      yield* Fiber.join(run)
+      expect(s.requests).toHaveLength(2)
+      for (const request of s.requests) {
+        expect(requestText(request)).not.toContain("Deferred plugin notice")
+        expect(requestText(request)).not.toContain("Changed during the failed attempt")
+        expect(requestText(request)).not.toContain("[Snapshot] Capture is failing")
+      }
+      expect((yield* s.inbox).some((item) => item.type === "synthetic")).toBe(true)
+      yield* s.llm.push(TestLLM.text("Next response", "next"))
+      yield* s.runPrompt("Next writing preparation")
+      const request = s.requests[2]!
+      expect(requestText(request)).toContain("Deferred plugin notice")
+      expect(requestText(request)).toContain("Changed during the failed attempt")
+      expect(requestText(request)).toContain("[Snapshot] Capture is failing")
+      const response = request.messages.findIndex((message) =>
+        message.content.some((part) => part.type === "text" && part.text === "Recovered response"),
+      )
+      for (const match of [
+        "Deferred plugin notice",
+        "Changed during the failed attempt",
+        "[Snapshot] Capture is failing",
+      ])
+        expect(
+          request.messages.findIndex((message) =>
+            message.content.some((part) => part.type === "text" && part.text.includes(match)),
+          ),
+        ).toBeGreaterThan(response)
+      expect(request.messages.every((message) => !message.requestOnly)).toBe(true)
+    },
+  )
+})
 
 scenario("S7 completed text enters later requests consistently without its old proof", function* (s) {
   const hooks = yield* PluginHooks.Service
@@ -2023,7 +2124,11 @@ describe("SessionRunnerLLM", () => {
     yield* stream.release
     const moved = yield* Fiber.join(run)
 
-    expect(moved).toEqual(SessionRunner.DrainResult.Moved({ continuation: { step: 2 } }))
+    expect(moved).toEqual(
+      SessionRunner.DrainResult.Moved({
+        continuation: { step: 2, first: (yield* s.messages).find((message) => message.type === "assistant")!.id },
+      }),
+    )
     expect(s.requests).toHaveLength(1)
     expect(yield* SessionInbox.find(s.db, compaction.id)).toMatchObject({ id: compaction.id })
     if (moved._tag !== "Moved") throw new Error("Expected a Location handoff")

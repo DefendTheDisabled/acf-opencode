@@ -879,7 +879,8 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
   // user turn, the nearest spot where Anthropic accepts a native system message.
   // ACF CP-ocp-075 DD-1 B: stored instruction updates on refusing routes keep their chronological position.
   // This internal request metadata is never Anthropic wire metadata.
-  const holdUpdates = request.metadata?.["opencode.notices.requestOnly"] !== "refuse" && supportsNativeSystemUpdates(request)
+  const holdUpdates =
+    request.metadata?.["opencode.notices.requestOnly"] !== "refuse" && supportsNativeSystemUpdates(request)
   const held: Array<LLMRequest["messages"][number]> = []
   const releaseHeld = Effect.fnUntraced(function* () {
     const native = acceptsNativeSystemAfter(messages.findLast((message) => message.role !== "system"))
@@ -1391,10 +1392,7 @@ const onContentBlockDelta = Effect.fnUntraced(function* (
   return [state, NO_EVENTS] satisfies StepResult
 })
 
-const onContentBlockStop = Effect.fnUntraced(function* (
-  state: ParserState,
-  event: AnthropicEvent,
-) {
+const onContentBlockStop = Effect.fnUntraced(function* (state: ParserState, event: AnthropicEvent) {
   if (event.index === undefined) return [state, NO_EVENTS] satisfies StepResult
   if (event.index in state.compactions) {
     const { [event.index]: content, ...compactions } = state.compactions

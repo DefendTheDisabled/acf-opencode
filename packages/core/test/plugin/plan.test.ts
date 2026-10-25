@@ -158,6 +158,21 @@ const reminders = Effect.gen(function* () {
 })
 
 describe("plan plugin reminders", () => {
+  it.effect("CP-075 T-8 refuse withholds only the splice, never the stored Plan reminder", () =>
+    Effect.gen(function* () {
+      const f = yield* run()
+      const messages = [Message.user("Plan after compaction")]
+      const event = { ...request(plan, messages), notices: { requestOnly: "refuse", source: "user" } as const }
+      yield* f.contextHook(event)
+      expect(messages).toHaveLength(1)
+      expect(f.persisted).toHaveLength(1)
+      expect(f.persisted[0]).toContain("You are in Plan mode")
+      // Once an ordinary boundary delivers that copy, the plugin neither splices nor writes another one.
+      yield* f.contextHook({ ...event, messages: [Message.user(f.persisted[0]!), ...messages] })
+      expect(f.persisted).toHaveLength(1)
+    }),
+  )
+
   it.effect("injects enter and leave reminders on agent switches", () =>
     Effect.gen(function* () {
       const { persisted } = yield* run([agentSelected(plan, build), agentSelected(build, plan)])

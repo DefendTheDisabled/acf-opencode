@@ -8,6 +8,7 @@ import type { Promotable } from "../inbox.js"
 import type { AgentNotFoundError, MessageDecodeError, StepFailedError } from "../error.js"
 import { SessionRunnerModel } from "./model.js"
 import type { Instructions } from "../../instructions/index.js"
+import type { SessionMessage } from "../message.js"
 
 export type RunError =
   | AIError
@@ -18,7 +19,7 @@ export type RunError =
   | Instructions.InitializationBlocked
   | FileSystem.DirectoryNotFoundError
 
-export type Continuation = { readonly step: number }
+export type Continuation = { readonly step: number; readonly first?: SessionMessage.ID }
 
 export type DrainResult = Data.TaggedEnum<{
   Complete: {}
