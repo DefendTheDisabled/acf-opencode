@@ -1,5 +1,5 @@
 // CP-ocp-075 T-9–T-16/T-24: canonical groups, per-callback declarations and detached media.
-import { describe, expect, test } from "bun:test"
+import { describe, expect } from "bun:test"
 import { Media, Message, ToolCallPart, ToolResultPart } from "@opencode/ai"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { Agent } from "@opencode/schema/agent"
@@ -248,21 +248,6 @@ describe("SessionRefusal declaration barrier", () => {
       )
     }),
   )
-
-  test("§13 conforming writer fixture refuses an ambiguous call before attempting an edit", () => {
-    const groups = [
-      { row: "first", calls: ["call_1"] },
-      { row: "second", calls: ["call_1"] },
-    ]
-    const operation = () => {
-      const owners = groups.filter((group) => group.calls.includes("call_1"))
-      if (owners.length !== 1) throw new Error("Ambiguous tool call: call_1")
-      return owners[0]!.row
-    }
-    expect(operation).toThrow("Ambiguous tool call")
-    groups.pop()
-    expect(operation()).toBe("first")
-  })
 
   it.effect("T-13 declared moves and duplicated reconstructed rows keep certified order/content", () =>
     Effect.gen(function* () {

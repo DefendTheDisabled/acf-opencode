@@ -70,18 +70,18 @@ describe("CP-075 durable snapshot cadence", () => {
     expect(SessionSnapshot.due(rows)?.key).toBe("snapshot:msg_after-recovery")
   })
 
-  test("T-5 fork/restart cadence uses position, never the parent row ID copied in the warning key", () => {
+  test("T-5 unit: cloned fork-shaped rows use position, not a parent row ID copied in the warning key", () => {
     const rows = [assistant("child-a"), warning("child-a", "snapshot:msg_parent_a"), assistant("child-b")]
     expect(SessionSnapshot.due(rows)).toBeUndefined()
-    const restarted = rows.map((row) => ({ ...row }))
-    expect(SessionSnapshot.due(restarted)).toEqual(SessionSnapshot.due(rows))
-    restarted.push(assistant("child-change", "capture:refresh"))
-    expect(SessionSnapshot.due(restarted)?.key).toBe("snapshot:msg_child-change")
+    const cloned = rows.map((row) => ({ ...row }))
+    expect(SessionSnapshot.due(cloned)).toEqual(SessionSnapshot.due(rows))
+    cloned.push(assistant("child-change", "capture:refresh"))
+    expect(SessionSnapshot.due(cloned)?.key).toBe("snapshot:msg_child-change")
     // The warning's key remains opaque. It does not need to identify any row in this child.
     expect(rows.some((row) => row.id === "msg_parent_a")).toBe(false)
   })
 
-  test("T-5 another session's failing map never changes selection on these unchanged durable rows", () => {
+  test("T-5 unit purity: selecting a separate row array does not change this input's result", () => {
     const rows = [assistant("a"), warning("a"), assistant("b")]
     const before = SessionSnapshot.due(rows)
     const other = [assistant("other")]

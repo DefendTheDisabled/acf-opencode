@@ -286,6 +286,12 @@ const layer = Layer.effect(
               { producer: "opencode", key, kind: "event" },
               text,
               { reused: preparation.reused },
+            ).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.fail(new StepFailedError({ error: toSessionError(Cause.squash(cause)) })),
+              ),
             )
             if (stored.status === "stored") rows.push(stored.row)
           })
