@@ -22,7 +22,7 @@ export interface PermissionHooks {
 
 export type PermissionDomain = Pick<PermissionApi, "list" | "get" | "reply"> & {
   readonly hook: Hooks<PermissionHooks>
-  /** Promise form of the Effect `defaults`: the same contract, but a wildcard action or malformed rule rejects. */
+  /** Activation-owned; see Effect defaults in ../effect/permission.ts. Malformed rules or wildcard actions reject. */
   readonly defaults: (rules: Permission.Ruleset) => Promise<Registration>
   /**
    * Evaluates the session's permission rules and, when approval is required, prompts the user and

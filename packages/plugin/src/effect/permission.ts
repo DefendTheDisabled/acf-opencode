@@ -25,10 +25,10 @@ export interface PermissionHooks {
 export type PermissionDomain = Pick<PermissionApi<unknown>, "list" | "get" | "reply"> & {
   readonly hook: Hooks<PermissionHooks>
   /**
-   * Registers literal-action defaults for every agent, after the user's global rules and before per-agent rules; among
-   * defaults, later activations and calls win. A user global rule naming the same literal action suppresses them for
-   * every resource. Each call is independent and owned by the plugin's activation, not the caller's Scope: it lasts
-   * until its `dispose` or the activation ends. A wildcard action or malformed rule dies; resource wildcards are fine.
+   * Literal-action defaults apply to all agents after user globals, before per-agent rules; later activation/call wins.
+   * A user-global literal matched by the permission evaluator suppresses that action's defaults for every resource.
+   * Each call is independent and activation-owned, not caller-scoped: until its `dispose` or activation end.
+   * Malformed rules or wildcard actions die; resource wildcards are allowed.
    */
   readonly defaults: (rules: Permission.Ruleset) => Effect.Effect<Registration, never, Scope.Scope>
   /**
