@@ -42,6 +42,7 @@ import { type AutocompleteOption, type AutocompleteRef, Autocomplete } from "./a
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
+import { needsInterruptConfirmation } from "../../util/session-interrupt"
 import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogIntegration } from "../dialog-integration"
@@ -513,17 +514,17 @@ export function Prompt(props: PromptProps) {
         // have async subagents running beneath it. Projected status is not stop authority; the server decides whether
         // anything needs stopping, and a stop with nothing to stop is a no-op.
         enabled: props.sessionID !== undefined,
-        run: () => {
+        run: (_input: string | undefined, event?: KeyEvent) => {
           if (auto()?.visible) return
           if (!input.focused) return
           // TODO: this should be its own command
-          if (store.mode === "shell") {
+          if (store.mode === "shell" && needsInterruptConfirmation(event)) {
             setStore("mode", "normal")
             return
           }
           if (!props.sessionID) return
 
-          setStore("interrupt", store.interrupt + 1)
+          setStore("interrupt", needsInterruptConfirmation(event) ? store.interrupt + 1 : 2)
           // Only the latest press's timer resets the count, so an older timer cannot clear a newly armed press
           // (v1 `session-interrupt.ts`; CP-ocp-066 audit N1).
           const armedAt = Date.now()
@@ -1949,7 +1950,7 @@ export function Prompt(props: PromptProps) {
                         armed={store.interrupt > 0}
                         // "esc", as upstream wrote it and the mini footer shows Esc.
                         shortcut={
-                          shortcuts.get("session.interrupt") === "escape"
+                          store.interrupt > 0 || shortcuts.get("session.interrupt") === "escape"
                             ? "esc"
                             : (shortcuts.get("session.interrupt") ?? "")
                         }

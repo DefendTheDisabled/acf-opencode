@@ -398,12 +398,17 @@ test("panel mode (default): a subagent keeps upstream's forced panel and no head
 // ACF CP-ocp-070 (2026-10-24): ACF's keys move the interrupt to Ctrl+X K and take Ctrl+D off quitting.
 const acf: Config.Info = {
   ...tree,
-  keybinds: { ...tree.keybinds, "session.interrupt": "<leader>k", "app.exit": "ctrl+c,<leader>q" },
+  keybinds: {
+    ...tree.keybinds,
+    "session.interrupt": "<leader>k",
+    "session.tree.interrupt": "<leader>k",
+    "app.exit": "ctrl+c,<leader>q",
+  },
 }
 
 const keyLine = (frame: string) => frame.split("\n").find((line) => line.includes("Parent")) ?? ""
 
-test("ACF keys: Ctrl+X K twice stops only the subagent on screen; Esc and Ctrl+C go up; the root stops on its own", async () => {
+test("ACF keys: Ctrl+X K once stops only the subagent on screen; Esc and Ctrl+C go up; the root stops on its own", async () => {
   const { app, interrupted } = await open(ids.find, acf, {
     [ids.root]: { type: "running" },
     [ids.find]: { type: "running" },
@@ -415,34 +420,28 @@ test("ACF keys: Ctrl+X K twice stops only the subagent on screen; Esc and Ctrl+C
   await app.waitForFrame((frame) => header(frame).includes("Find call sites") && keyLine(frame).includes("Interrupt"))
   expect(keyLine(app.captureCharFrame())).toContain("Interrupt ctrl+x k")
   leaderK()
-  await app.waitForFrame((frame) => keyLine(frame).includes("Interrupt again ctrl+x k"))
-  expect(interrupted).toEqual([])
-  leaderK()
   await app.waitFor(() => interrupted.length === 1)
   expect(interrupted).toEqual([ids.find])
+  await app.renderOnce()
+  expect(keyLine(app.captureCharFrame())).not.toContain("again")
 
-  // A first press does not carry to another subagent (the route is keyed by session): arm here, go up with Esc (which
-  // stops nothing), press once in Review: that only arms. Ctrl+C in Review then goes to the root and does not quit.
-  leaderK()
-  await app.waitForFrame((frame) => keyLine(frame).includes("Interrupt again"))
+  // Esc and Ctrl+C navigate without any additional stop, and Ctrl+C does not quit inside a subagent.
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"))
-  leaderK()
-  await app.waitForFrame((frame) => keyLine(frame).includes("Interrupt again"))
-  await Bun.sleep(300)
   expect(interrupted).toEqual([ids.find])
   app.mockInput.pressKey("c", { ctrl: true })
   await app.waitForFrame((frame) => header(frame) === "" && frame.includes("ctrl+p commands"))
   expect(app.renderer.isDestroyed).toBeFalse()
   expect(interrupted).toEqual([ids.find])
 
-  // The root's hint names the configured key; Ctrl+X K twice stops the root.
+  // The root's hint names the configured key; Ctrl+X K once stops the root without an armed hint.
   await app.waitForFrame((frame) => frame.includes("ctrl+x k interrupt"))
   leaderK()
-  await app.waitForFrame((frame) => frame.includes("ctrl+x k again to interrupt"))
-  leaderK()
   await app.waitFor(() => interrupted.length === 2)
+  await Bun.sleep(150)
   expect(interrupted).toEqual([ids.find, ids.root])
+  await app.renderOnce()
+  expect(app.captureCharFrame()).not.toContain("again to interrupt")
 
   // Ctrl+D at an empty prompt does not quit. (Another test's draft may sit in the prompt; Ctrl+C clears it.)
   if (app.renderer.currentFocusedEditor?.plainText) app.mockInput.pressKey("c", { ctrl: true })
@@ -472,12 +471,11 @@ test("tree mode, upstream keys: Esc stays navigation in a subagent; Interrupt na
   const row = first.split("\n").findIndex((line) => line.includes("Parent"))
   const x = first.split("\n")[row]!.indexOf("Interrupt") + 1
   await app.mockMouse.click(x, row)
-  await app.waitFor(() => keyLine(app.captureCharFrame()).includes("Interrupt again"))
-  await app.mockMouse.click(x, row)
   // The stop request is asynchronous; let it reach the fake server.
   await Bun.sleep(300)
   await app.waitFor(() => interrupted.length === 1)
   expect(interrupted).toEqual([ids.find])
+  expect(keyLine(app.captureCharFrame())).not.toContain("again")
 
   // The clicks left no selection (which the next Esc would clear instead). Esc goes to Review, then to the root,
   // stopping nothing; at the root, Esc twice is still upstream's interrupt.
@@ -488,23 +486,117 @@ test("tree mode, upstream keys: Esc stays navigation in a subagent; Interrupt na
   await app.waitForFrame((frame) => header(frame) === "" && frame.includes("esc interrupt"))
   expect(interrupted).toEqual([ids.find])
   app.mockInput.pressEscape()
+  await app.waitForFrame((frame) => frame.includes("esc again to interrupt"))
+  expect(interrupted).toEqual([ids.find])
   app.mockInput.pressEscape()
   await app.waitFor(() => interrupted.length === 2)
   expect(interrupted).toEqual([ids.find, ids.root])
 })
 
 test("ACF keys: the Interrupt button appearing during a click on Parent does not change what the click does", async () => {
-  // Find is idle, so no Interrupt button until the first Ctrl+X K arms it, mid-click.
+  // Find starts running mid-click; the new button must not replace Parent's click target.
   const { app, interrupted } = await open(ids.find, acf)
   const first = await app.waitForFrame((frame) => header(frame).includes("Find call sites") && frame.includes("Parent"))
   expect(keyLine(first)).not.toContain("Interrupt")
   const row = first.split("\n").findIndex((line) => line.includes("Parent"))
   const x = first.split("\n")[row]!.indexOf("Parent") + 1
   await app.mockMouse.pressDown(x, row)
-  app.mockInput.pressKey("x", { ctrl: true })
-  app.mockInput.pressKey("k")
-  await app.waitFor(() => keyLine(app.captureCharFrame()).includes("Interrupt again ctrl+x k"))
+  app.events.emit({
+    id: "evt_find_running",
+    created: 0,
+    type: "session.execution.started",
+    durable: { aggregateID: ids.find, seq: 1, version: 1 },
+    data: { sessionID: ids.find },
+  })
+  await app.waitForFrame((frame) => keyLine(frame).includes("Interrupt ctrl+x k"))
   await app.mockMouse.release(x, row)
   await app.waitForFrame((frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"))
   expect(interrupted).toEqual([])
+})
+
+for (const key of ["<leader>k", "ctrl+i"]) {
+  test(`one-press interrupt: ${key} and Esc share a binding list without sharing confirmation hints`, async () => {
+    const { app, interrupted } = await open(
+      ids.root,
+      { ...acf, keybinds: { ...acf.keybinds, "session.interrupt": `${key},escape` } },
+      { [ids.root]: { type: "running" } },
+    )
+    await app.waitForFrame((frame) => frame.includes("interrupt"))
+    app.mockInput.pressEscape()
+    await app.waitForFrame((frame) => frame.includes("esc again to interrupt"))
+    expect(interrupted).toEqual([])
+    if (key === "<leader>k") {
+      app.mockInput.pressKey("x", { ctrl: true })
+      app.mockInput.pressKey("k")
+    } else app.mockInput.pressKey("i", { ctrl: true })
+    await app.waitFor(() => interrupted.length === 1)
+    await Bun.sleep(150)
+    expect(interrupted).toEqual([ids.root])
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("again to interrupt")
+    // A fresh chord, not just an Esc-armed one, also acts at once.
+    if (key === "<leader>k") {
+      app.mockInput.pressKey("x", { ctrl: true })
+      app.mockInput.pressKey("k")
+    } else app.mockInput.pressKey("i", { ctrl: true })
+    await app.waitFor(() => interrupted.length === 2)
+    await Bun.sleep(150)
+    expect(interrupted).toEqual([ids.root, ids.root])
+  })
+}
+
+for (const viewed of [ids.find, ids.root]) {
+  test(`one-press interrupt: the tree opened from ${viewed} owns its chord and ignores Ctrl+D`, async () => {
+    const { app, interrupted } = await open(viewed, acf, {
+      [ids.root]: { type: "running" },
+      [ids.find]: { type: "running" },
+      [ids.draft]: { type: "running" },
+    })
+    const chord = () => {
+      app.mockInput.pressKey("x", { ctrl: true })
+      app.mockInput.pressKey("k")
+    }
+    await app.waitForFrame((frame) =>
+      viewed === ids.root ? frame.includes("ctrl+x k interrupt") : header(frame).includes("Find call sites"),
+    )
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("s")
+    const frame = await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("stop ctrl+x k"))
+    expect(frame).not.toContain("stop ctrl+d")
+    if (viewed === ids.find) for (const _ of [1, 2, 3]) app.mockInput.pressArrow("up")
+    app.mockInput.pressKey("d", { ctrl: true })
+    await Bun.sleep(150)
+    expect(interrupted).toEqual([])
+    chord()
+    await app.waitFor(() => interrupted.length === 1)
+    await Bun.sleep(150)
+    expect(interrupted).toEqual([ids.draft])
+    expect(app.captureCharFrame()).toContain("Session Tree")
+    app.mockInput.pressArrow("up")
+    chord()
+    await Bun.sleep(150)
+    expect(interrupted).toEqual([ids.draft])
+    app.mockInput.pressEscape()
+    await app.waitForFrame((frame) => !frame.includes("Session Tree"))
+    // The same chord outside the dialog acts on the viewed session, in one press.
+    if (viewed === ids.root) await app.waitFor(() => app.renderer.currentFocusedEditor !== null)
+    chord()
+    await app.waitFor(() => interrupted.length === 2)
+    await Bun.sleep(150)
+    expect(interrupted).toEqual([ids.draft, viewed])
+  })
+}
+
+test("one-press interrupt: a running root in shell-entry mode still stops on one deliberate chord", async () => {
+  const { app, interrupted } = await open(ids.root, acf, { [ids.root]: { type: "running" } })
+  await app.waitForFrame((frame) => frame.includes("ctrl+x k interrupt"))
+  await app.mockInput.typeText("!")
+  await app.waitForFrame((frame) => frame.includes("esc exit shell mode"))
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("k")
+  await app.waitFor(() => interrupted.length === 1)
+  await Bun.sleep(150)
+  expect(interrupted).toEqual([ids.root])
+  expect(app.captureCharFrame()).toContain("esc exit shell mode")
+  expect(app.captureCharFrame()).not.toContain("again to interrupt")
 })

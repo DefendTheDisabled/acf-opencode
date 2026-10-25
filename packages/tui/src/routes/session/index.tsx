@@ -31,6 +31,7 @@ import {
   TextAttributes,
   RGBA,
   MouseEvent,
+  type KeyEvent,
   type Renderable,
 } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
@@ -82,6 +83,7 @@ import { SubagentHeader } from "./header"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
+import { needsInterruptConfirmation } from "../../util/session-interrupt"
 import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
@@ -1653,14 +1655,14 @@ export function Session(props: {
     ],
   }))
 
-  // ACF CP-ocp-070 (2026-10-24): a subagent has no prompt in tree mode, so its interrupt lives here. The configured key
-  // twice within five seconds stops the subagent on screen and its branch, never its parent; the header shows the hint.
+  // ACF CP-ocp-070: a subagent has no prompt in tree mode, so its interrupt lives here. Deliberate keys and clicks
+  // stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
   // The route is keyed by session, so a first press never carries over to another session.
   const [stopArmedAt, setStopArmedAt] = createSignal(0)
-  const stopSubagent = () => {
+  const stopSubagent = (_input: string | undefined, event?: KeyEvent) => {
     const now = Date.now()
     const armed = stopArmedAt()
-    if (armed && now - armed < 5000) {
+    if (!needsInterruptConfirmation(event) || (armed && now - armed < 5000)) {
       setStopArmedAt(0)
       void client.api.session
         .interrupt({ sessionID: route.sessionID, resume: true })
