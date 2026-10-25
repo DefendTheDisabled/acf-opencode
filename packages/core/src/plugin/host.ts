@@ -64,30 +64,26 @@ type RpcEvent = Event.Payload & {
 }
 const isRpcEvent = (event: Event.Payload): event is RpcEvent => event.type.startsWith("rpc.")
 type Reload = Agent.Interface["reload"]
-type Defaults = Set<Permission.Ruleset>
 // Agent.reload is stable per Location; weak keys retain no disposed service graph.
-const defaults = new WeakMap<Reload, Map<string, Defaults>>()
+const defaults = new WeakMap<Reload, Map<string, Set<Permission.Ruleset>>>()
 export function permissionDefaults(reload: Reload) {
-  const current = defaults.get(reload)
-  if (current) return current
-  const registry = new Map<string, Defaults>()
+  const registry = defaults.get(reload) ?? new Map<string, Set<Permission.Ruleset>>()
   defaults.set(reload, registry)
   return registry
 }
 
-function registerDefaults(reload: Reload, entries: Defaults, rules: Permission.Ruleset) {
+function registerDefaults(reload: Reload, entries: Set<Permission.Ruleset>, rules: Permission.Ruleset) {
   return Effect.gen(function* () {
-    if (rules.some((rule) => /[*?]/.test(rule.action)))
+    // Plugin data can bypass the types; decode it before it reaches Core's agent transform or the evaluator.
+    const entry = Schema.decodeUnknownSync(Permission.Ruleset)(rules).map((rule) => ({ ...rule }))
+    if (entry.some((rule) => /[*?]/.test(rule.action)))
       return yield* Effect.die(new Error("Permission defaults require literal actions"))
-    const entry = rules.map((rule) => ({ ...rule }))
     entries.add(entry)
-    const dispose = Effect.gen(function* () {
-      if (entries.delete(entry)) yield* reload()
-    })
+    const dispose = Effect.uninterruptible(Effect.suspend(() => (entries.delete(entry) ? reload() : Effect.void)))
     yield* Effect.addFinalizer(() => dispose)
     yield* reload()
     return { dispose }
-  })
+  }).pipe(Effect.uninterruptible)
 }
 
 export const make = Effect.fn("PluginHost.make")(function* (
@@ -717,8 +713,7 @@ export function activation(
     ...host,
     permission: {
       ...host.permission,
-      defaults: (rules) =>
-        registerDefaults(host.agent.reload, permissions, rules).pipe(Effect.provideService(Scope.Scope, scope)),
+      defaults: (rules) => registerDefaults(host.agent.reload, permissions, rules).pipe(Scope.provide(scope)),
     },
     storage: storage(input.kv, input.pluginID),
     integration: {

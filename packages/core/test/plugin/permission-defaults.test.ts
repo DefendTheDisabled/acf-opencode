@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { Effect, Exit, Layer, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
 import { ConfigAgentPlugin } from "@opencode/core/config/plugin/agent"
@@ -10,6 +10,7 @@ import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginPromise } from "@opencode/core/plugin/promise"
+import { State } from "@opencode/core/state"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { Registration } from "@opencode/plugin/effect/registration"
 import { Document, Info } from "@opencode/schema/config"
@@ -22,6 +23,9 @@ const it = testEffect(layer())
 const build = Agent.ID.make("build")
 const allow: Permission.Ruleset = [{ action: "compress", resource: "*", effect: "allow" }]
 const global: Permission.Ruleset = [{ action: "*", resource: "*", effect: "ask" }]
+// Plugin JavaScript or JSON can hand the host data that the types forbid.
+const malformed = (rules: unknown) => rules as Permission.Ruleset
+const died = (exit: Exit.Exit<unknown, unknown>) => Exit.isFailure(exit) && Cause.hasDies(exit.cause)
 
 function setup(info: Info = Info.make({ permissions: global }), register = true) {
   return Effect.gen(function* () {
@@ -30,15 +34,18 @@ function setup(info: Info = Info.make({ permissions: global }), register = true)
     const kv = yield* KV.Service
     const integration = yield* Integration.Service
     const scope = yield* Scope.Scope
+    const reports: State.Failure[] = []
     yield* agents.transform((editor) => editor.update(build, () => {}))
     const base = yield* PluginHost.make(plugins)
     const context = PluginHost.activation(base, { pluginID: "icm", kv, integration }, scope)
     if (register) yield* context.permission.defaults(allow)
+    // As in production, the built-in's transform runs in a registration group: its failure disables the built-in.
     yield* ConfigAgentPlugin.Plugin.effect(base).pipe(
+      State.group((failure) => reports.push(failure)),
       Effect.provide(Config.testLayer([new Document({ type: "document", info })])),
     )
     const rules = () => agents.get(build).pipe(Effect.map((agent) => agent!.permissions))
-    return { agents, plugins, base, context, rules }
+    return { agents, plugins, base, context, rules, reports }
   })
 }
 
@@ -210,7 +217,7 @@ for (const action of ["*", "comp*", "comp?"]) {
       const result = yield* current.context.permission
         .defaults([{ action, resource: "*", effect: "allow" }])
         .pipe(Effect.exit)
-      expect(Exit.isFailure(result)).toBe(true)
+      expect(died(result)).toBe(true)
       expect(Permission.evaluate("compress", "any", yield* current.rules()).effect).toBe("ask")
     }),
   )
@@ -245,9 +252,159 @@ it.effect("CP-074 S12 the same plugin ID stays independent across two native Loc
       expect(second.base.location.directory).not.toBe(first.base.location.directory)
       expect(second.base.agent.reload).not.toBe(first.base.agent.reload)
       yield* second.context.permission.defaults([{ action: "compress", resource: "*", effect: "deny" }])
+      // The first Location caches its agents; rebuild them so a registry shared across Locations would be read.
+      yield* first.agents.reload()
       expect(Permission.evaluate("compress", "any", yield* first.rules()).effect).toBe("allow")
       expect(Permission.evaluate("compress", "any", yield* second.rules()).effect).toBe("deny")
     }).pipe(Effect.provide(Layer.fresh(layer())))
+    yield* first.agents.reload()
     expect(Permission.evaluate("compress", "any", yield* first.rules()).effect).toBe("allow")
+  }),
+)
+
+it.effect("CP-074 S12 malformed plugin rules die without disabling the config agent built-in", () =>
+  Effect.gen(function* () {
+    const current = yield* setup(
+      Info.make({
+        permissions: [...global, { action: "bash", resource: "*", effect: "deny" }],
+        agents: { configured: { description: "Config-created agent" } },
+      }),
+      false,
+    )
+    const exit = yield* current.context.permission
+      .defaults(malformed([{ resource: "*", effect: "allow" }]))
+      .pipe(Effect.exit)
+    expect({
+      died: died(exit),
+      reports: current.reports.length,
+      configured: (yield* current.agents.get(Agent.ID.make("configured"))) !== undefined,
+      bash: Permission.evaluate("bash", "any", yield* current.rules()).effect,
+    }).toEqual({ died: true, reports: 0, configured: true, bash: "deny" })
+  }),
+)
+
+it.effect("CP-074 S12 malformed plugin rules die when no user literal rule would read them", () =>
+  Effect.gen(function* () {
+    const current = yield* setup()
+    const exit = yield* current.context.permission
+      .defaults(malformed([{ resource: "*", effect: "allow" }]))
+      .pipe(Effect.exit)
+    expect(died(exit)).toBe(true)
+    const rules = yield* current.rules()
+    expect(Permission.evaluate("read", "any", rules).effect).toBe("ask")
+    expect(Permission.evaluate("compress", "any", rules).effect).toBe("allow")
+  }),
+)
+
+for (const example of [
+  { name: "missing resource", rule: { action: "compress", effect: "deny" } },
+  { name: "unknown effect", rule: { action: "compress", resource: "*", effect: "permit" } },
+]) {
+  it.effect(`CP-074 S12 malformed plugin rule dies: ${example.name}`, () =>
+    Effect.gen(function* () {
+      const current = yield* setup()
+      const exit = yield* current.context.permission.defaults(malformed([example.rule])).pipe(Effect.exit)
+      expect(died(exit)).toBe(true)
+      expect(PluginHost.permissionDefaults(current.base.agent.reload).get("icm")?.size).toBe(1)
+      expect(Permission.evaluate("compress", "any", yield* current.rules()).effect).toBe("allow")
+    }),
+  )
+}
+
+it.effect("CP-074 S12 Promise registrations reject malformed plugin rules", () =>
+  Effect.gen(function* () {
+    const current = yield* setup(undefined, false)
+    const rejected: unknown[] = []
+    const plugin = PluginPromise.fromPromise({
+      id: "promise-malformed",
+      async setup(ctx) {
+        await ctx.permission
+          .defaults(malformed([{ resource: "*", effect: "allow" }]))
+          .catch((error: unknown) => rejected.push(error))
+      },
+    })
+    yield* current.plugins.activate([{ ...plugin, revision: "1" }])
+    expect(rejected).toHaveLength(1)
+    expect(PluginHost.permissionDefaults(current.base.agent.reload).get("promise-malformed")?.size).toBe(0)
+    expect(Permission.evaluate("compress", "any", yield* current.rules()).effect).toBe("ask")
+  }),
+)
+
+it.effect("CP-074 S12 a plugin whose setup fails after registering leaves no defaults", () =>
+  Effect.gen(function* () {
+    const current = yield* setup(undefined, false)
+    const plugin: Plugin.Generation = {
+      id: "failing",
+      revision: "1",
+      effect: (ctx) => ctx.permission.defaults(allow).pipe(Effect.andThen(Effect.die(new Error("setup failed")))),
+    }
+    yield* current.plugins.activate([plugin])
+    expect(PluginHost.permissionDefaults(current.base.agent.reload).get("failing")?.size).toBe(0)
+    expect(Permission.evaluate("compress", "any", yield* current.rules()).effect).toBe("ask")
+  }),
+)
+
+it.effect("CP-074 S12 a call made after its activation closed is cleaned up at once", () =>
+  Effect.gen(function* () {
+    const current = yield* setup(undefined, false)
+    const contexts: Context[] = []
+    yield* current.plugins.activate([
+      { id: "late", revision: "1", effect: (ctx) => Effect.sync(() => void contexts.push(ctx)) },
+    ])
+    yield* current.plugins.activate([])
+    yield* contexts[0]!.permission.defaults(allow)
+    expect(PluginHost.permissionDefaults(current.base.agent.reload).get("late")?.size).toBe(0)
+    expect(Permission.evaluate("compress", "any", yield* current.rules()).effect).toBe("ask")
+  }),
+)
+
+// Parks a reload that has a queued gate, so an interrupt can land while a registration or disposal is half applied.
+function gated() {
+  return Effect.gen(function* () {
+    const base = yield* PluginHost.make(yield* Plugin.Service)
+    const kv = yield* KV.Service
+    const integration = yield* Integration.Service
+    const scope = yield* Scope.Scope
+    const gates: Array<{ entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> }> = []
+    const count = { reloads: 0 }
+    const reload = Effect.gen(function* () {
+      const gate = gates.shift()
+      if (gate) {
+        yield* Deferred.succeed(gate.entered, undefined)
+        yield* Deferred.await(gate.release)
+      }
+      count.reloads++
+    })
+    const host: Context = { ...base, agent: { ...base.agent, reload: () => reload } }
+    const context = PluginHost.activation(host, { pluginID: "gated", kv, integration }, scope)
+    const interrupt = <A>(effect: Effect.Effect<A, never, Scope.Scope>) =>
+      Effect.gen(function* () {
+        const gate = { entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+        gates.push(gate)
+        const fiber = yield* effect.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.await(gate.entered)
+        const stopping = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Deferred.succeed(gate.release, undefined)
+        yield* Fiber.join(stopping)
+      })
+    return { context, count, interrupt }
+  })
+}
+
+it.effect("CP-074 S12 interrupting a registration cannot skip its reload", () =>
+  Effect.gen(function* () {
+    const probe = yield* gated()
+    yield* probe.interrupt(probe.context.permission.defaults(allow))
+    expect(probe.count.reloads).toBe(1)
+  }),
+)
+
+it.effect("CP-074 S12 interrupting a disposal cannot skip its reload", () =>
+  Effect.gen(function* () {
+    const probe = yield* gated()
+    const registration = yield* probe.context.permission.defaults(allow)
+    expect(probe.count.reloads).toBe(1)
+    yield* probe.interrupt(registration.dispose)
+    expect(probe.count.reloads).toBe(2)
   }),
 )

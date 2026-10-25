@@ -22,7 +22,7 @@ export interface PermissionHooks {
 
 export type PermissionDomain = Pick<PermissionApi, "list" | "get" | "reply"> & {
   readonly hook: Hooks<PermissionHooks>
-  /** Scoped literal-action defaults beat global wildcards; matching user literals and per-agent rules win. */
+  /** Promise form of the Effect `defaults`: the same contract, but a wildcard action or malformed rule rejects. */
   readonly defaults: (rules: Permission.Ruleset) => Promise<Registration>
   /**
    * Evaluates the session's permission rules and, when approval is required, prompts the user and
