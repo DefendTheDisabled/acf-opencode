@@ -190,7 +190,7 @@ export interface SessionRetry {
 /** Stored shape with JSON timestamps, mutable for presentation edits; not decoded DateTime objects. */
 export type SessionMessageEncoded = Types.DeepMutable<typeof SessionMessage.Info.Encoded>
 
-/** ACF CP-ocp-074: detached, encoded rows before conversion; edits affect this request, never storage. */
+/** ACF CP-ocp-074: detached JSON edits, never stored. Remove optional keys with delete, not undefined. */
 export interface SessionHistory {
   readonly sessionID: Session.ID
   readonly agent: Agent.ID

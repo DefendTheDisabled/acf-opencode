@@ -125,6 +125,7 @@ for (const mode of [
   "promise-fail",
   "other-provider",
   "flush",
+  "flush-fail",
   "refused",
   "two",
 ] as const)
@@ -159,9 +160,14 @@ for (const mode of [
               if (mode !== "same" && mode !== "other-provider")
                 event.text = event.text.replace(" [marker]", "") + (mode === "two" ? ":first" : "")
               if (mode === "invalid") Object.assign(event, { text: 42 })
-              if (mode === "fail") return yield* Effect.die("hook failure after edit")
+              if (mode === "fail" || mode === "flush-fail") return yield* Effect.die("hook failure after edit")
             }),
-          mode === "other-provider" ? { providerID: "elsewhere" } : undefined,
+          // T7.10 registers for the matching provider, so the hook is eligible on the step-finish flush path.
+          mode === "other-provider"
+            ? { providerID: "elsewhere" }
+            : mode === "flush-fail"
+              ? { providerID: "test" }
+              : undefined,
         )
         if (mode === "two")
           yield* f.hooks.register("session", "text.completed", (event) =>
@@ -175,7 +181,7 @@ for (const mode of [
       yield* f.llm.push(
         TestLLM.complete(
           { reason: { normalized: mode === "refused" ? "content-filter" : "stop" } },
-          ...events(mode !== "flush", mode === "two"),
+          ...events(mode !== "flush" && mode !== "flush-fail", mode === "two"),
         ),
       )
       const result = yield* f.run.pipe(Effect.exit)
@@ -203,6 +209,19 @@ for (const mode of [
       if (mode === "edit") {
         expect(JSON.stringify(converted)).toContain('"text":"answer"')
         expect(JSON.stringify(converted)).not.toContain("provider-proof")
+      }
+      if (mode === "flush-fail") {
+        // T7.10: no `text-end` preceded the step finish, so the callback ran on the step-finish flush, edited its
+        // draft and then failed. The original text and proof were published once and the step settled normally.
+        expect(JSON.stringify(converted)).toContain('"text":"answer [marker]"')
+        expect(JSON.stringify(converted)).toContain("provider-proof")
+        expect(row.finish).toBe("stop")
+        expect(row.error).toBeUndefined()
+        const durable = yield* f.db.select().from(EventTable).where(eq(EventTable.aggregate_id, f.sessionID)).all()
+        const ended = durable.filter((event) => event.type === "session.text.ended.1")
+        expect(ended).toHaveLength(1)
+        expect(ended[0].data).toMatchObject({ text: "answer [marker]", native: proof })
+        expect(durable.filter((event) => event.type === "session.step.ended.1")).toHaveLength(1)
       }
     }),
   )

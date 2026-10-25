@@ -516,3 +516,48 @@ for (const endpoint of [false, true])
       ).not.toHaveProperty("retry")
     }),
   )
+
+// CP-ocp-074 S8 (implementation audit S-2): the `history` hook runs at native compaction request preparation, with
+// purpose "compaction", for both mechanisms and for manual and automatic compaction, and its edited rows reach the
+// provider request. Uses the loopback fake provider above. The trigger mechanism rebuilds its retained user messages
+// from storage (`SessionHistory.load(..., "local")` in compaction.ts); CP §7.2 item 3 states that rebuild is outside
+// S8, so the stored window deliberately keeps the original text. This pins that boundary, it does not endorse it.
+for (const endpoint of [false, true])
+  for (const manual of [false, true])
+    it.live(
+      `S8 history hook edits the native ${endpoint ? "endpoint" : "trigger"} ${manual ? "manual" : "automatic"} compaction request`,
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* setup({ endpoint })
+          const seen: Array<{ purpose: string; texts: string[] }> = []
+          yield* fixture.prompt("Original durable request")
+          yield* fixture.hooks.register("session", "history", (event) =>
+            Effect.sync(() => {
+              seen.push({
+                purpose: event.purpose,
+                texts: event.messages.flatMap((row) => (row.type === "user" ? [row.text] : [])),
+              })
+              for (const row of event.messages) if (row.type === "user") row.text = "edited by history hook"
+            }),
+          )
+          expect(yield* manual ? fixture.compact : fixture.overflow).toEqual({ status: "completed" })
+          expect(seen).toHaveLength(1)
+          expect(seen[0].purpose).toBe("compaction")
+          expect(seen[0].texts).toContain("Original durable request")
+          expect(fixture.state.calls).toBe(1)
+          const sent = JSON.stringify(fixture.bodies[0])
+          expect(sent).toContain("edited by history hook")
+          expect(sent).not.toContain("Original durable request")
+          const window = decode(yield* fixture.checkpoint)
+          expect(JSON.stringify(window)).not.toContain("edited by history hook")
+          if (endpoint) {
+            // The provider's replacement window is stored as returned.
+            expect(window[0]?.content).toEqual([Message.text("endpoint retained")])
+            return
+          }
+          // Outside S8: the retained user message comes from storage, so it is the original text, not the hooked row.
+          expect(window.filter((message) => message.role === "user").map((message) => message.content)).toEqual([
+            [Message.text("Original durable request")],
+          ])
+        }),
+    )
