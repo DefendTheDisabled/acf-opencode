@@ -51,6 +51,27 @@ const it = testEffect(
   ),
 )
 describe("ConfigCompactionPlugin.Plugin", () => {
+  it.live("CP-074 S4 exposes a detached copy of folded settings, not the last document", () =>
+    Effect.gen(function* () {
+      const config = yield* Config.Test
+      const bus = yield* Bus.Service
+      const compaction = yield* SessionCompaction.Service
+      yield* config.setEntries([
+        new Document({ type: "document", info: new Info({ compaction: new ConfigCompaction.Info({ auto: false }) }) }),
+        new Document({
+          type: "document",
+          info: new Info({ compaction: new ConfigCompaction.Info({ buffer: 20_000 }) }),
+        }),
+      ])
+      yield* ConfigCompactionPlugin.Plugin.effect(host({ event: { subscribe: () => bus.subscribe(Event.Updated) } }))
+      const settings = yield* compaction.settings
+      expect(settings).toEqual({ auto: false, buffer: 20_000, keep: 15_000, precompute: false })
+      expect(SessionCompaction.ceiling(limit, settings.buffer)).toBe(80_000)
+      Object.assign(settings, { auto: true, buffer: 0 })
+      expect(yield* compaction.settings).toEqual({ auto: false, buffer: 20_000, keep: 15_000, precompute: false })
+    }),
+  )
+
   it.live("merges settings and reloads changed config", () =>
     Effect.gen(function* () {
       const compaction = yield* SessionCompaction.Service

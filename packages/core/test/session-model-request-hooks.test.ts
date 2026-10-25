@@ -40,6 +40,23 @@ const transport = SessionModelTransport.Service.of({
 })
 
 describe("SessionModelRequest HTTP hooks", () => {
+  it.effect("CP-074 S4 stays absent on auxiliary hooks and does not change an unused provider request", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      const seen: boolean[] = []
+      for (const name of ["compaction", "generate", "title"] as const)
+        yield* hooks.register("session", name, (event) =>
+          Effect.sync(() => void seen.push(Object.hasOwn(event, "compaction"))),
+        )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const input = { session, agent: Agent.ID.make("build"), model, system: [], messages: [] }
+      const enriched = { ...input, compaction: { auto: false, buffer: 0, ceiling: 200_000 } }
+      for (const kind of ["compaction", "generate", "title"] as const) yield* requests[kind](enriched)
+      expect(seen).toEqual([false, false, false])
+      expect((yield* requests.primary(enriched)).request).toEqual((yield* requests.primary(input)).request)
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
   it.effect("tags every Session request kind on http.request and http.response", () =>
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service

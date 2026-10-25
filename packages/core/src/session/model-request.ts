@@ -81,6 +81,7 @@ export interface Input {
   readonly inputTokens?: { readonly measured: number; readonly estimated: number }
   /** Private Core producer input, appended before plugin request-only tail producers. */
   readonly tail?: Array<Message>
+  readonly compaction?: SessionContext["compaction"]
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -420,13 +421,22 @@ export const layer = Layer.effect(
     })
 
     const agentHook =
-      (name: "context" | "compaction" | "generate", agent: Agent.ID) => (draft: SessionRequest, tools: Definitions) =>
-        hooks.trigger("session", name, { ...draft, agent, tools })
+      (name: "context" | "compaction" | "generate", input: Input) => (draft: SessionRequest, tools: Definitions) =>
+        hooks.trigger("session", name, {
+          ...draft,
+          agent: input.agent,
+          tools,
+          ...(name === "context"
+            ? {
+                compaction: input.compaction,
+              }
+            : {}),
+        })
 
     return Service.of({
-      primary: (input) => prepare("primary", input, agentHook("context", input.agent)),
-      compaction: (input) => prepare("compaction", input, agentHook("compaction", input.agent)),
-      generate: (input) => prepare("generate", input, agentHook("generate", input.agent)),
+      primary: (input) => prepare("primary", input, agentHook("context", input)),
+      compaction: (input) => prepare("compaction", input, agentHook("compaction", input)),
+      generate: (input) => prepare("generate", input, agentHook("generate", input)),
       title: (input) => prepare("title", input, (draft) => hooks.trigger("session", "title", draft)),
     })
   }),

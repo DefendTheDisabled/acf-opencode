@@ -67,6 +67,7 @@ export type Outcome =
   | { readonly status: "failed"; readonly error: SessionError.Error }
 
 export interface Interface extends State.Transformable<Editor> {
+  readonly settings: Effect.Effect<Readonly<Settings>>
   readonly compact: (trigger: Trigger) => Effect.Effect<Outcome>
   /**
    * Starts a background summary when the context nears the threshold. Never waits for it. Loads `context` only when
@@ -942,6 +943,7 @@ export const layer = Layer.effect(
     })
 
     return Service.of({
+      settings: Effect.sync(() => ({ ...state.get() })),
       transform: state.transform,
       reload: state.reload,
       // A manual compaction settles through its `/compact` inbox item, which the runner owns.
@@ -1175,6 +1177,11 @@ const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer
   // A buffer that leaves no room, such as one set for a larger model, is ignored.
   if (buffer !== undefined && buffer < window) return window - buffer
   return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0)
+}
+
+export const ceiling = (limit: SessionContext.Loaded["model"]["limit"], buffer?: number) => {
+  const value = calculateCeiling(limit, buffer)
+  return Number.isFinite(value) ? value : undefined
 }
 
 /** The largest summary request that leaves `RESERVE_MIN` of the window for the summary. Zero for an unknown window. */

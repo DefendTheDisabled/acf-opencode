@@ -1039,6 +1039,76 @@ const watchRename = Effect.fnUntraced(function* (sessionID: Session.ID) {
 })
 
 describe("SessionRunnerLLM", () => {
+  const cases: Array<{
+    name: string
+    limit: ModelLimit
+    settings?: Partial<SessionCompaction.Settings>
+    expected: SessionHooks["context"]["compaction"]
+  }> = [
+    { name: "default", limit: defaultModelLimit, expected: { auto: true, buffer: undefined, ceiling: 170_000 } },
+    {
+      name: "disabled",
+      limit: defaultModelLimit,
+      settings: { auto: false, buffer: 20_000 },
+      expected: { auto: false, buffer: 20_000, ceiling: 180_000 },
+    },
+    {
+      name: "zero",
+      limit: defaultModelLimit,
+      settings: { buffer: 0 },
+      expected: { auto: true, buffer: 0, ceiling: 200_000 },
+    },
+    {
+      name: "oversized",
+      limit: defaultModelLimit,
+      settings: { buffer: 200_000 },
+      expected: { auto: true, buffer: 200_000, ceiling: 170_000 },
+    },
+    {
+      name: "small",
+      limit: { context: 20_000, output: 1_000 },
+      expected: { auto: true, buffer: undefined, ceiling: 17_000 },
+    },
+    {
+      name: "input",
+      limit: { context: 200_000, input: 100_000, output: 1_000 },
+      expected: { auto: true, buffer: undefined, ceiling: 84_000 },
+    },
+    {
+      name: "input-zero",
+      limit: { context: 200_000, input: 0, output: 1_000 },
+      expected: { auto: true, buffer: undefined, ceiling: 170_000 },
+    },
+    {
+      name: "unknown",
+      limit: { context: 0, input: 0, output: 1_000 },
+      expected: { auto: true, buffer: undefined, ceiling: undefined },
+    },
+  ]
+  for (const item of cases) {
+    scenario(
+      `CP-074 S4 reports ${item.name} effective compaction settings to Effect and Promise plugins`,
+      function* (s) {
+        const compaction = yield* SessionCompaction.Service
+        if (item.settings) yield* compaction.transform((editor) => editor.configure(item.settings!))
+        s.currentModel = testModel(`cp074-${item.name}`, item.limit)
+        const hooks = yield* PluginHooks.Service
+        const seen: Array<SessionHooks["context"]["compaction"]> = []
+        yield* hooks.register("session", "context", (event) => Effect.sync(() => void seen.push(event.compaction)))
+        yield* PluginPromise.fromPromise({
+          id: "test.cp074-compaction",
+          async setup(ctx) {
+            await ctx.session.hook("context", (event) => {
+              seen.push(event.compaction)
+            })
+          },
+        }).effect(host({ session: { hook: (name, callback) => hooks.register("session", name, callback) } }))
+        yield* s.runPrompt("Read the effective settings")
+        expect(seen).toEqual([item.expected, item.expected])
+      },
+    )
+  }
+
   scenario("generates the title while the first model step is still running", function* (s) {
     yield* prepareTitleGeneration
 

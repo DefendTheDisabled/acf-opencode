@@ -248,6 +248,7 @@ const layer = Layer.effect(
           initial: loaded.initial,
           messages: loaded.messages,
         })
+        const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
           session: loaded.session,
           agent: loaded.agent.id,
@@ -267,6 +268,11 @@ const layer = Layer.effect(
           webSocket: "session",
           inputTokens: SessionCompaction.estimatePrompt(loaded),
           tail: SessionSnapshot.tail(snapshots),
+          compaction: {
+            auto: settings.auto,
+            buffer: settings.buffer,
+            ceiling: SessionCompaction.ceiling(loaded.model.limit, settings.buffer),
+          },
         })
         let refused: SessionContentFilter.Decision | undefined
         const outcome = yield* steps.attempt({
