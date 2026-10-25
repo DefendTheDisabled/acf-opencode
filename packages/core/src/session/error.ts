@@ -11,6 +11,11 @@ export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Session.
   sessionID: SessionSchema.ID,
 }) {}
 
+export class InstructionsNotReadyError extends Schema.TaggedError<InstructionsNotReadyError>()(
+  "Session.InstructionsNotReadyError",
+  { sessionID: SessionSchema.ID },
+) {}
+
 export class InvalidListCursorError extends Schema.TaggedError<InvalidListCursorError>()(
   "Session.InvalidListCursorError",
   {},

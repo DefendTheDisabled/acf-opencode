@@ -842,6 +842,8 @@ export function createData(config: CreateDataInput) {
         }
         return
       }
+      case "session.instructions.rebaselined":
+        return
       case "session.instructions.updated":
         // Mirror the projector: the initial baseline and empty-rendering deltas carry no text
         // and produce no transcript message.

@@ -710,6 +710,27 @@ const layer = Layer.effectDiscard(
         yield* InstructionState.apply(db, event.data.sessionID, event.durable.seq, event.data.delta)
       }),
     )
+    yield* bus.project(SessionEvent.InstructionsRebaselined, (event) =>
+      Effect.gen(function* () {
+        yield* db
+          .update(SessionMessageTable)
+          .set({
+            data: sql`json_set(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined', json_object('by', ${event.data.sessionID}, 'seq', ${event.durable.seq}))`,
+          })
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, event.data.sessionID),
+              eq(SessionMessageTable.type, "system"),
+              lt(SessionMessageTable.seq, event.durable.seq),
+              sql`json_extract(${SessionMessageTable.data}, '$.metadata.notice') = 'instructions'`,
+              sql`json_type(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined') is null`,
+            ),
+          )
+          .run()
+          .pipe(Effect.orDie)
+        yield* InstructionState.advanceEpoch(db, event.data.sessionID, event.durable.seq)
+      }),
+    )
     yield* bus.project(SessionEvent.Synthetic, (event) => run(db, event))
     yield* bus.project(SessionEvent.Skill.Activated, (event) => run(db, event))
     yield* bus.project(SessionEvent.Shell.Started, (event) => run(db, event))
@@ -813,6 +834,21 @@ const layer = Layer.effectDiscard(
           .update(SessionTable)
           .set({ revert: null, time_updated: event.created })
           .where(eq(SessionTable.id, event.data.sessionID))
+          .run()
+          .pipe(Effect.orDie)
+        yield* db
+          .update(SessionMessageTable)
+          .set({
+            data: sql`json_remove(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined')`,
+          })
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, event.data.sessionID),
+              eq(SessionMessageTable.type, "system"),
+              sql`json_extract(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined.by') = ${event.data.sessionID}`,
+              sql`json_extract(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined.seq') >= ${boundary.seq}`,
+            ),
+          )
           .run()
           .pipe(Effect.orDie)
         yield* InstructionState.rewind(db, event.data.sessionID, boundary.seq)

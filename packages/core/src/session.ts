@@ -32,6 +32,7 @@ import {
   CompactionConflictError,
   ForkEmptyError,
   InboxConflictError,
+  InstructionsNotReadyError,
   InvalidListCursorError,
   MessageDecodeError,
   MessageNotFoundError,
@@ -107,6 +108,7 @@ export {
   CompactionConflictError,
   ForkEmptyError,
   InboxConflictError,
+  InstructionsNotReadyError,
   InvalidListCursorError,
   MessageDecodeError,
   MessageNotFoundError,
@@ -184,6 +186,9 @@ export interface Interface {
   readonly switchAgent: (input: { sessionID: SessionSchema.ID; agent: Agent.ID }) => Effect.Effect<void, NotFoundError>
   readonly switchModel: (input: { sessionID: SessionSchema.ID; model: Model.Ref }) => Effect.Effect<void, NotFoundError>
   readonly rename: (input: { sessionID: SessionSchema.ID; title: string }) => Effect.Effect<void, NotFoundError>
+  readonly rebaselineInstructions: (input: {
+    sessionID: SessionSchema.ID
+  }) => Effect.Effect<void, NotFoundError | InstructionsNotReadyError>
   readonly archive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly unarchive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly setMetadata: (input: {
@@ -413,6 +418,12 @@ const layer = Layer.effect(
       messages: Effect.fn("Session.messages")(function* (input) {
         yield* result.get(input.sessionID)
         return yield* store.messages(input)
+      }),
+      rebaselineInstructions: Effect.fn("Session.rebaselineInstructions")(function* (input) {
+        yield* result.get(input.sessionID)
+        if ((yield* InstructionState.current(db, input.sessionID)) === undefined)
+          return yield* new InstructionsNotReadyError({ sessionID: input.sessionID })
+        yield* bus.publish(SessionEvent.InstructionsRebaselined, input)
       }),
       message: (input) => sessions.forSession(input.sessionID).message(input.messageID),
       context: Effect.fn("Session.context")(function* (sessionID) {

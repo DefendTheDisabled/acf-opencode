@@ -4,7 +4,7 @@ import { SessionTransfer } from "@opencode/schema/session-transfer"
 import { Tool } from "@opencode/schema/tool"
 import { Skill } from "@opencode/schema/skill"
 import { eq } from "drizzle-orm"
-import { Clock, Context, DateTime, Effect, Layer, Schema } from "effect"
+import { Clock, Context, DateTime, Effect, Layer, Schema, Struct } from "effect"
 import { map } from "effect/Array"
 import path from "path"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -77,6 +77,8 @@ const layer = Layer.effect(
         const messages = input.data.messages.filter(isSettled).map((message, index) => {
           const encoded = encodeMessage(message)
           const { id: _, type, ...data } = encoded
+          if (data.metadata && Object.hasOwn(data.metadata, "instructionsRebaselined"))
+            data.metadata = Struct.omit(data.metadata, ["instructionsRebaselined"])
           return {
             id: message.id,
             session_id: sessionID,

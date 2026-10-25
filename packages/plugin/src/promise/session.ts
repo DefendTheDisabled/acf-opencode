@@ -216,5 +216,7 @@ export type SessionDomain = Pick<
   readonly messages?: (
     input: typeof SessionInput.Messages.Encoded,
   ) => Promise<ReadonlyArray<typeof SessionMessage.Info.Encoded>>
+  /** ACF: durably folds admitted instructions and retires their narration; no reread, compaction or wake. */
+  readonly rebaselineInstructions?: (input: typeof SessionInput.Ref.Encoded) => Promise<void>
   readonly hook: ModelHooks<SessionHooks>
 }

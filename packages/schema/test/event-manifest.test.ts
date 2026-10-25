@@ -125,6 +125,7 @@ describe("public event manifest", () => {
         "session.execution.failed.1",
         "session.execution.interrupted.1",
         "session.instructions.updated.2",
+        "session.instructions.rebaselined.1",
         "session.synthetic.1",
         "session.skill.activated.1",
         "session.shell.started.1",

@@ -281,6 +281,13 @@ export const InstructionsUpdated = Event.durable({
 })
 export type InstructionsUpdated = typeof InstructionsUpdated.Type
 
+export const InstructionsRebaselined = Event.durable({
+  type: "session.instructions.rebaselined",
+  durable: { aggregate: "sessionID", version: 1 },
+  schema: { ...Base },
+})
+export type InstructionsRebaselined = typeof InstructionsRebaselined.Type
+
 export const Synthetic = Event.durable({
   type: "session.synthetic",
   ...options,
@@ -692,6 +699,7 @@ export const Definitions = Event.inventory(
   Execution.Failed,
   Execution.Interrupted,
   InstructionsUpdated,
+  InstructionsRebaselined,
   Synthetic,
   Skill.Activated,
   Shell.Started,

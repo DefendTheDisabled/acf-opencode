@@ -189,6 +189,11 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
 })
 
+const retired = (message: SessionMessage.Info) =>
+  message.type === "system" &&
+  message.metadata?.notice === "instructions" &&
+  Boolean(message.metadata.instructionsRebaselined)
+
 export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
@@ -201,7 +206,7 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
         const messages = yield* messageEntries(db, sessionID, boundary)
         return {
           initial: yield* InstructionState.initial(db, sessionID, instructions),
-          entries: messages,
+          entries: messages.filter((entry) => !retired(entry.message)),
         }
       }),
     )
@@ -227,7 +232,7 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
         const assembled = yield* InstructionState.preview(db, sessionID, instructions, observed)
         return {
           initial: assembled.initial,
-          messages: settled.map((entry) => entry.message),
+          messages: settled.map((entry) => entry.message).filter((message) => !retired(message)),
           instructionUpdate: assembled.update,
         }
       }),

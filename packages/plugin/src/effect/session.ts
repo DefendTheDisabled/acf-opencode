@@ -214,5 +214,7 @@ export type SessionDomain = Pick<
 > & {
   /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
   readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
+  /** ACF: durably folds admitted instructions and retires their narration; no reread, compaction or wake. */
+  readonly rebaselineInstructions?: (input: typeof SessionInput.Ref.Type) => Effect.Effect<void, unknown>
   readonly hook: ModelHooks<SessionHooks>
 }
