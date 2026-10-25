@@ -694,6 +694,67 @@ const scenario = (
   )
 
 // Nominal retry gaps: exponential from 2s capped at 10s, for 10 retries.
+scenario("S8 primary edits stored-shape text before context, without editing storage", function* (s) {
+  const hooks = yield* PluginHooks.Service
+  const order: string[] = []
+  yield* hooks.register("session", "history", (event) =>
+    Effect.sync(() => {
+      order.push("history")
+      expect(event.purpose).toBe("primary")
+      expect(event.assistantMessageID).toStartWith("msg_")
+      expect(event.apiModelID).toBe("fake-model")
+      for (const row of event.messages)
+        if (row.type === "user") {
+          expect(typeof row.time.created).toBe("number")
+          row.text = row.text.replace("ORIGINAL BODY", "HOOKED BODY")
+        }
+    }),
+  )
+  yield* hooks.register("session", "context", (event) =>
+    Effect.sync(() => {
+      order.push("context")
+      expect(
+        event.messages
+          .flatMap((row) => row.content)
+          .some((part) => part.type === "text" && part.text.includes("HOOKED BODY")),
+      ).toBe(true)
+    }),
+  )
+  yield* s.llm.push(TestLLM.text("answer", "history-answer"))
+  yield* s.runPrompt("ORIGINAL BODY")
+  expect(order).toEqual(["history", "context"])
+  expect(requestText(s.requests[0])).toContain("HOOKED BODY")
+  expect(requestText(s.requests[0])).not.toContain("ORIGINAL BODY")
+  expect((yield* s.context).find((row) => row.type === "user")).toMatchObject({ text: "ORIGINAL BODY" })
+})
+
+scenario("S8 primary output limit follows the edited request estimate", function* (s) {
+  s.currentModel = smallWindowModel
+  const hooks = yield* PluginHooks.Service
+  yield* hooks.register("session", "history", (event) =>
+    Effect.sync(() => {
+      for (const row of event.messages) if (row.type === "user") row.text += "x".repeat(300_000)
+    }),
+  )
+  yield* s.llm.push(TestLLM.text("answer", "estimate-answer"))
+  yield* s.runPrompt("Short stored prompt")
+  expect(s.requests[0].generation?.maxTokens).toBe(1_024)
+})
+
+scenario("S7 completed text enters later requests consistently without its old proof", function* (s) {
+  const hooks = yield* PluginHooks.Service
+  yield* hooks.register("session", "text.completed", (event) =>
+    Effect.sync(() => {
+      event.text = event.text.replace(" [marker]", "")
+    }),
+  )
+  yield* s.llm.push(TestLLM.text("first [marker]", "a"), TestLLM.text("second", "b"))
+  yield* s.runPrompt("First")
+  yield* s.runPrompt("Second")
+  expect(requestText(s.requests[1])).toContain("first")
+  expect(requestText(s.requests[1])).not.toContain("[marker]")
+})
+
 const RETRY_GAPS = [2_000, 4_000, 8_000, ...Array<number>(7).fill(10_000)]
 // Longest possible gap per retry (+20% jitter); advancing the clock by these always fires the retry.
 const RETRY_GAPS_MAX = RETRY_GAPS.map((gap) => gap * 1.2)

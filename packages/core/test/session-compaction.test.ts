@@ -16,6 +16,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { EventTable } from "@opencode/core/event/sql"
 import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionHistoryHook } from "@opencode/core/session/hooked-history"
 import type { SessionContext } from "@opencode/core/session/context"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -111,6 +112,8 @@ const it = testEffect(
     ],
   ),
 )
+const presented = (...input: Parameters<Effect.Success<typeof SessionHistoryHook.make>>) =>
+  Effect.flatMap(SessionHistoryHook.make, (prepare) => prepare(...input))
 
 test("compaction prompt preserves detailed work state and relevant files", () => {
   const prompt = SessionCompaction.buildPrompt(false)
@@ -460,6 +463,284 @@ const loaded = (session: Session.Info, messages: readonly SessionMessage.Info[])
   agent: { id: Agent.defaultID, info: Agent.Info.default(Agent.defaultID) },
   initial: "Session instructions",
   tools: { definitions: [], execute: () => Effect.die("Compaction must not execute tools") },
+})
+
+it.effect("S8 unchanged history round-trips times, proof, tools and attachments exactly", () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.create())
+    const rows = Schema.decodeUnknownSync(Schema.Array(SessionMessage.Info))([
+      {
+        id: "msg_user",
+        type: "user",
+        text: "same",
+        time: { created: 123 },
+        skills: [{ id: "skill", name: "skill", text: "same" }],
+        files: [{ data: "YQ==", mime: "text/plain", source: { type: "inline" }, name: "a.txt" }],
+      },
+      {
+        id: "msg_answer",
+        type: "assistant",
+        agent: "build",
+        model: resolved.ref,
+        time: { created: 124, streamed: 125, completed: 126 },
+        content: [
+          { type: "reasoning", text: "same", native: { signature: "proof" }, time: { created: 124, completed: 125 } },
+          { type: "text", text: "same", native: { signature: "text-proof" } },
+          {
+            type: "tool",
+            id: "call",
+            name: "read",
+            native: { thoughtSignature: "call-proof" },
+            state: { status: "completed", input: { x: 1 }, content: [{ type: "text", text: "output" }] },
+            time: { created: 124, completed: 126 },
+          },
+        ],
+      },
+    ])
+    const context = loaded(session, rows)
+    const noHook = yield* presented(context, "primary", SessionMessage.ID.create())
+    expect(noHook.messages).toBe(rows)
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "history", (event) =>
+      Effect.sync(() => {
+        expect(typeof event.messages[0].time.created).toBe("number")
+        expect(event.purpose).toBe("primary")
+      }),
+    )
+    const unchanged = yield* presented(context, "primary", SessionMessage.ID.create())
+    expect(Schema.encodeSync(Schema.Array(SessionMessage.Info))(unchanged.messages)).toEqual(
+      Schema.encodeSync(Schema.Array(SessionMessage.Info))(rows),
+    )
+    expect(unchanged.changed).toBe(false)
+    const render = (messages: readonly SessionMessage.Info[]) =>
+      JSON.stringify(
+        SessionModelRequest.baseTranscript({
+          agent: context.agent.info,
+          model: context.model,
+          tools: context.tools,
+          initial: context.initial,
+          messages,
+        }),
+      )
+    expect(render(unchanged.messages)).toBe(render(noHook.messages))
+  }),
+)
+
+it.effect("S8 each callback sees earlier accepted edits and restored facts; malformed results keep that input", () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.create())
+    const rows = [textUser("original")]
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "history", (event) =>
+      Effect.sync(() => {
+        if (event.messages[0].type !== "user") throw new Error("bad fixture")
+        event.messages[0].text = "first edit"
+        event.messages[0].time.created = 999
+        Object.assign(event, {
+          apiModelID: "wrong",
+          model: { id: "wrong", providerID: "wrong" },
+          tools: { invented: {} },
+          compaction: { auto: true },
+        })
+      }),
+    )
+    yield* hooks.register("session", "history", (event) =>
+      Effect.sync(() => {
+        expect(event.apiModelID).toBe(resolved.model.id)
+        expect(event.model).toEqual(resolved.ref)
+        expect(event.tools).toEqual({})
+        expect(event.compaction).toEqual({ auto: false, buffer: 0, ceiling: 0 })
+        expect(event.messages[0]).toMatchObject({ text: "first edit" })
+        expect(event.messages[0].time.created).toBe(DateTime.toEpochMillis(rows[0].time.created))
+        Object.assign(event, { messages: [{ not: "a row" }] })
+      }),
+    )
+    const result = yield* presented(loaded(session, rows), "primary", SessionMessage.ID.create(), {
+      auto: false,
+      buffer: 0,
+      ceiling: 0,
+    })
+    expect(result.messages).toEqual([{ ...rows[0], text: "first edit" }])
+    expect(rows[0].text).toBe("original")
+  }),
+)
+
+it.effect("S8 fresh-ID check rejects a stored ID outside the selected window", () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.create())
+    const hidden = textUser("before checkpoint")
+    const shown = textUser("selected")
+    yield* storeMessages(session.id, [hidden, shown])
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "history", (event) =>
+      Effect.sync(() => {
+        event.messages.unshift({ id: hidden.id, type: "synthetic", text: "collision", time: { created: 0 } })
+        if (event.messages[1].type === "user") event.messages[1].text = "not accepted either"
+      }),
+    )
+    expect((yield* presented(loaded(session, [shown]), "compaction")).messages).toEqual([shown])
+  }),
+)
+
+for (const drop of [false, true])
+  it.effect(`S8 kept edits and synthetic prefix survive text fallback; checkpoint dropped=${drop}`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const session = yield* insertSession(Session.ID.create())
+      const kept = textUser("original kept body")
+      const checkpoint = SessionMessage.CompactionCompleted.make({
+        id: SessionMessage.ID.create(),
+        type: "compaction",
+        status: "completed",
+        reason: "manual",
+        summary: "OLD CHECKPOINT SUMMARY",
+        metadata: { keepID: kept.id },
+        time: { created: DateTime.makeUnsafe(0) },
+      })
+      const older = textUser("newest detail ".repeat(8_000))
+      const latest = textUser("kept future exchange")
+      yield* storeMessages(session.id, [kept, checkpoint, older, latest])
+      const store = yield* SessionStore.Service
+      const messages = yield* store.context(session.id)
+      const hooks = yield* PluginHooks.Service
+      const prefix = SessionMessage.ID.create()
+      yield* hooks.register("session", "history", (event) =>
+        Effect.sync(() => {
+          expect(event.purpose).toBe("compaction")
+          if (!event.kept || event.kept[0]?.type !== "user") throw new Error("missing kept rows")
+          event.kept[0].text = "KEPT EDIT ACCEPTED"
+          if (drop) event.messages = event.messages.filter((row) => row.id !== checkpoint.id)
+          event.messages.unshift({ id: prefix, type: "synthetic", text: "PREFIX CARRIER", time: { created: 0 } })
+        }),
+      )
+      yield* hooks.register("session", "history", (event) =>
+        Effect.sync(() => {
+          if (!drop)
+            expect(event.messages.find((row) => row.id === checkpoint.id)?.metadata?.recent).toContain(
+              "KEPT EDIT ACCEPTED",
+            )
+        }),
+      )
+      const compaction = yield* SessionCompaction.Service
+      const context = { ...loaded(session, messages), model: { ...resolved, limit: { context: 8_000, output: 1_000 } } }
+      const bus = yield* Bus.Service
+      const inputID = SessionMessage.ID.create()
+      yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "manual", inputID })
+      expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+      const body = JSON.stringify(requests[0].messages)
+      expect(body).toContain("newest detail")
+      expect(body).not.toContain("original kept body")
+      if (!drop) {
+        expect(requests[0].messages.slice(0, 2).map((row) => row.id)).toEqual([prefix, checkpoint.id])
+        expect(body).toContain("PREFIX CARRIER")
+        expect(body).toContain("KEPT EDIT ACCEPTED")
+        expect(body).toContain("OLD CHECKPOINT SUMMARY")
+      }
+      if (drop) expect(body).not.toContain("OLD CHECKPOINT SUMMARY")
+    }),
+  )
+
+it.effect("S8 keeps collections disjoint and restores both after a kept-to-primary move", () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.create())
+    const kept = textUser("keep original")
+    const checkpoint = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "checkpoint",
+      metadata: { keepID: kept.id },
+      time: { created: DateTime.makeUnsafe(0) },
+    })
+    yield* storeMessages(session.id, [kept, checkpoint])
+    const rows = yield* (yield* SessionStore.Service).context(session.id)
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "history", (event) =>
+      Effect.sync(() => {
+        if (!event.kept) throw new Error("missing kept")
+        event.messages.unshift(...event.kept)
+        event.kept = []
+      }),
+    )
+    const result = yield* presented(loaded(session, rows), "primary", SessionMessage.ID.create())
+    expect(result.messages).toEqual(rows)
+  }),
+)
+
+it.effect("S8 primary renders accepted kept edits once through its checkpoint", () =>
+  Effect.gen(function* () {
+    const session = yield* insertSession(Session.ID.create())
+    const kept = textUser("original kept")
+    const checkpoint = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "checkpoint",
+      metadata: { keepID: kept.id },
+      time: { created: DateTime.makeUnsafe(0) },
+    })
+    yield* storeMessages(session.id, [kept, checkpoint, textUser("latest")])
+    const rows = yield* (yield* SessionStore.Service).context(session.id)
+    const context = loaded(session, rows)
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "history", (event) =>
+      Effect.sync(() => {
+        expect(event.purpose).toBe("primary")
+        if (event.kept?.[0]?.type !== "user") throw new Error("missing kept row")
+        event.kept[0].text = "KEPT_ONCE"
+      }),
+    )
+    const result = yield* presented(context, "primary", SessionMessage.ID.create())
+    // Message metadata also carries recent for consumers; only content is sent as prompt text.
+    const body = SessionModelRequest.baseTranscript({
+      agent: context.agent.info,
+      model: context.model,
+      tools: context.tools,
+      initial: context.initial,
+      messages: result.messages,
+    })
+      .messages.flatMap((message) => message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
+      .join("\n")
+    expect(body).not.toContain("original kept")
+    expect(body.split("KEPT_ONCE")).toHaveLength(2)
+  }),
+)
+
+test("S8 estimate never credits repeated pruning, retains opaque measured share, and covers visible growth", () => {
+  const session = Session.Info.make({
+    id: Session.ID.create(),
+    projectID: Project.ID.global,
+    cost: Money.USD.zero,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
+    location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
+  })
+  const native = SessionMessage.CompactionCompleted.make({
+    id: SessionMessage.ID.create(),
+    type: "compaction",
+    status: "completed",
+    reason: "manual",
+    summary: "",
+    model: resolved.ref,
+    native: { messages: [] },
+    time: { created: DateTime.makeUnsafe(0) },
+  })
+  const anchor = measured("answer", 70_000)
+  const context = loaded(session, [native, textUser("stored ".repeat(30_000)), anchor, textUser("latest")])
+  const base = SessionCompaction.estimatePrompt(context)
+  const shorter = context.messages.filter((row) => row.type !== "user" || row.text === "latest")
+  for (const presentation of [shorter, shorter, [...shorter, textUser("restored visible ".repeat(10_000))]]) {
+    const estimate = SessionCompaction.estimatePrompt(context, presentation)
+    expect(estimate.measured).toBe(base.measured)
+    expect(estimate.estimated).toBeGreaterThanOrEqual(base.estimated)
+    const visible = SessionCompaction.estimatePrompt({
+      ...context,
+      messages: presentation.map((row) => (row.type === "assistant" ? { ...row, tokens: undefined } : row)),
+    })
+    expect(estimate.measured + estimate.estimated).toBeGreaterThanOrEqual(visible.measured + visible.estimated)
+  }
 })
 
 /** Opens the compaction's message as the runner does when it delivers `/compact`, then compacts. */

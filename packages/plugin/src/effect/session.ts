@@ -178,7 +178,44 @@ export interface SessionRetry {
   decision: SessionRetryDecision
 }
 
+/** Stored shape with JSON timestamps, mutable for presentation edits; not decoded DateTime objects. */
+export type SessionMessageEncoded = Types.DeepMutable<typeof SessionMessage.Info.Encoded>
+
+/** ACF CP-ocp-074: detached, encoded rows before conversion; edits affect this request, never storage. */
+export interface SessionHistory {
+  readonly sessionID: Session.ID
+  readonly agent: Agent.ID
+  readonly model: Model.Ref
+  readonly apiModelID: string
+  readonly assistantMessageID?: SessionMessage.ID
+  readonly purpose: "primary" | "compaction"
+  readonly tools: Readonly<Record<string, { readonly description: string; readonly input: JsonSchema.JsonSchema }>>
+  readonly compaction?: { readonly auto: boolean; readonly buffer?: number; readonly ceiling?: number }
+  messages: Array<SessionMessageEncoded>
+  kept?: Array<SessionMessageEncoded>
+}
+
+/** Awaited after the copy commits, in the child's Location; failures do not veto the fork. */
+export interface SessionFork {
+  readonly parentID: Session.ID
+  readonly sessionID: Session.ID
+  readonly rows: ReadonlyArray<readonly [SessionMessage.ID, SessionMessage.ID]>
+}
+
+/** ACF CP-ocp-074: normal text ends only, before storage. An edit drops replay proof; interruption discards it. */
+export interface SessionTextCompleted {
+  readonly sessionID: Session.ID
+  readonly agent: Agent.ID
+  readonly model: Model.Ref
+  readonly assistantMessageID: SessionMessage.ID
+  readonly ordinal: number
+  text: string
+}
+
 export interface SessionHooks {
+  readonly history: SessionHistory
+  readonly fork: SessionFork
+  readonly "text.completed": SessionTextCompleted
   readonly prompt: SessionPrompt
   readonly context: SessionContext
   readonly compaction: SessionCompaction

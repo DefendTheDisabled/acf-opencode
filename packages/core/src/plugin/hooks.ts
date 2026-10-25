@@ -57,6 +57,15 @@ export interface Interface {
     name: Name,
     event: Domains[Domain][Name],
   ) => Effect.Effect<Domains[Domain][Name], Failures[Domain][Name]>
+  /** ACF CP-ocp-074: preserves registration order and filters while the caller wraps each callback separately. */
+  readonly dispatch: <Domain extends keyof Domains, Name extends keyof Domains[Domain] & keyof Failures[Domain]>(
+    domain: Domain,
+    name: Name,
+    event: Domains[Domain][Name],
+    run: (
+      callback: Callback<Domains[Domain][Name], Failures[Domain][Name]>,
+    ) => Effect.Effect<void, Failures[Domain][Name]>,
+  ) => Effect.Effect<Domains[Domain][Name], Failures[Domain][Name]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/PluginHooks") {}
@@ -86,14 +95,17 @@ const layer = Layer.effect(
       },
     )
 
-    const trigger: Interface["trigger"] = Effect.fnUntraced(function* (domain, name, event) {
+    const dispatch: Interface["dispatch"] = Effect.fnUntraced(function* (domain, name, event, run) {
       for (const entry of callbacks.get(key(domain, name)) ?? []) {
         if (entry.options?.providerID !== undefined && entry.options.providerID !== eventProviderID(event)) continue
-        const result: Effect.Effect<void, Failures[typeof domain][typeof name]> = entry.callback(event)
-        yield* result
+        yield* run(
+          entry.callback as Callback<Domains[typeof domain][typeof name], Failures[typeof domain][typeof name]>,
+        )
       }
       return event
     })
+    const trigger: Interface["trigger"] = (domain, name, event) =>
+      dispatch(domain, name, event, (callback) => callback(event))
 
     const has: Interface["has"] = (domain, name, providerID) =>
       Effect.sync(() =>
@@ -102,7 +114,7 @@ const layer = Layer.effect(
         ),
       )
 
-    return Service.of({ has, register, trigger })
+    return Service.of({ has, register, trigger, dispatch })
   }),
 )
 

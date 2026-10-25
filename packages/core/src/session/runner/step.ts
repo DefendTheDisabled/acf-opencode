@@ -91,6 +91,7 @@ export const make = Effect.gen(function* () {
     // The start snapshot only has to exist before local tools run, which cannot happen before Step.Started,
     // so it is captured while the provider request is in flight instead of delaying it.
     const pendingStartSnapshot = yield* SessionSnapshot.capture(snapshots).pipe(Effect.forkScoped)
+    const completion = { active: yield* hooks.has("session", "text.completed", input.model.ref.providerID) }
     const publisher = createLLMEventPublisher(bus, {
       sessionID: input.sessionID,
       assistantMessageID: input.assistantMessageID,
@@ -101,6 +102,24 @@ export const make = Effect.gen(function* () {
       snapshotScope: snapshots.scopeKey,
       snapshotNotice: input.previous?.snapshotNotice,
       started: yield* Clock.currentTimeMillis,
+      // ACF CP-ocp-074 S7: escape the publisher's mask only while a plugin runs; retain its durable writes.
+      completeText: completion.active
+        ? Effect.fnUntraced(function* (event) {
+            if (!completion.active) return event.text
+            const draft = { ...event, sessionID: input.sessionID, agent: input.agent, model: input.model.ref }
+            const exit = yield* hooks
+              .trigger("session", "text.completed", draft)
+              .pipe(Effect.interruptible, Effect.exit)
+            if (Exit.isSuccess(exit) && typeof draft.text === "string") return draft.text
+            if (Exit.hasInterrupts(exit)) completion.active = false
+            yield* Effect.logWarning("text.completed hook failed; keeping original text", {
+              sessionID: input.sessionID,
+              ordinal: event.ordinal,
+              exit,
+            })
+            return event.text
+          })
+        : undefined,
     })
     // DD-1 keeps dispatch overlap, but a silent provider must not postpone a known capture failure notice.
     const failureNotice = yield* Fiber.join(pendingStartSnapshot).pipe(

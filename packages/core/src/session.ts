@@ -1,10 +1,13 @@
 export * as Session from "./session.js"
 export * from "./session/schema.js"
 
-import { DateTime, Effect, Layer, Context, Stream } from "effect"
+import { Cause, DateTime, Effect, Layer, Context, Stream } from "effect"
 import { LLMClient } from "@opencode/ai"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
-import { and, desc, eq } from "drizzle-orm"
+import { and, asc, desc, eq } from "drizzle-orm"
+import { alias } from "drizzle-orm/sqlite-core"
+import { Plugin } from "./plugin/service.js"
+import { PluginHooks } from "./plugin/hooks.js"
 import { Project } from "./project.js"
 import { Model } from "@opencode/schema/model"
 import { Location } from "./location.js"
@@ -363,13 +366,49 @@ const layer = Layer.effect(
         // The fork adopts the parent's newest instruction values rather than the
         // values in effect at the boundary; copied history may contain frozen
         // instruction-update text the initial baseline already reflects.
-        yield* bus.publish(SessionEvent.Forked, {
-          sessionID,
-          parentID: parent.id,
-          boundary: { type: input.before ? "before" : "through", messageID: boundary.id },
-          ...inherited,
-        })
-        return yield* result.get(sessionID).pipe(Effect.orDie)
+        // ACF CP-ocp-074 S11: capture the copy receipt inside the committing transaction, not after publication.
+        const rows: Array<readonly [SessionMessage.ID, SessionMessage.ID]> = []
+        const source = alias(SessionMessageTable, "fork_parent")
+        yield* bus.publish(
+          SessionEvent.Forked,
+          {
+            sessionID,
+            parentID: parent.id,
+            boundary: { type: input.before ? "before" : "through", messageID: boundary.id },
+            ...inherited,
+          },
+          {
+            commit: () =>
+              db
+                .select({ parent: source.id, child: SessionMessageTable.id })
+                .from(SessionMessageTable)
+                .innerJoin(source, and(eq(source.session_id, parent.id), eq(source.seq, SessionMessageTable.seq)))
+                .where(eq(SessionMessageTable.session_id, sessionID))
+                .orderBy(asc(SessionMessageTable.seq))
+                .all()
+                .pipe(
+                  Effect.orDie,
+                  Effect.tap((copied) =>
+                    Effect.sync(() => rows.push(...copied.map((row) => [row.parent, row.child] as const))),
+                  ),
+                  Effect.asVoid,
+                ),
+          },
+        )
+        const child = yield* result.get(sessionID).pipe(Effect.orDie)
+        const contain = (cause: Cause.Cause<unknown>) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.failCause(cause).pipe(Effect.orDie)
+            : Effect.logWarning("session fork hook failed", { parentID: parent.id, sessionID, cause })
+        yield* Effect.gen(function* () {
+          yield* Plugin.awaitActivation
+          const hooks = yield* PluginHooks.Service
+          const event = { parentID: parent.id, sessionID, rows }
+          yield* hooks.dispatch("session", "fork", event, (callback) =>
+            Effect.suspend(() => callback(event)).pipe(Effect.catchCause(contain)),
+          )
+        }).pipe(instances.provide(child), Effect.catchCause(contain))
+        return child
       }),
       get: (sessionID) => sessions.forSession(sessionID).get(),
       environment: Effect.fn("Session.environment")(function* (input) {

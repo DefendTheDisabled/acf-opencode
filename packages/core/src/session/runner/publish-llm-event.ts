@@ -30,6 +30,11 @@ type Input = {
   readonly snapshotNotice?: Snapshot.Presentation
   readonly started: number
   readonly assistantMessageID: SessionMessage.ID
+  readonly completeText?: (event: {
+    assistantMessageID: SessionMessage.ID
+    ordinal: number
+    text: string
+  }) => Effect.Effect<string>
 }
 
 const asRecord = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : { value })
@@ -176,7 +181,13 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
   const native = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]
   const fragments = (
     name: string,
-    ended: (id: string, value: string, ordinal: number, native?: SessionMessage.Native) => Effect.Effect<void>,
+    ended: (
+      id: string,
+      value: string,
+      ordinal: number,
+      native?: SessionMessage.Native,
+      normal?: boolean,
+    ) => Effect.Effect<void>,
     delta?: (id: string, value: string, ordinal: number) => Effect.Effect<void>,
     single = false,
   ) => {
@@ -232,7 +243,12 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       }
       return current.ordinal
     })
-    const end = Effect.fnUntraced(function* (id: string, native?: SessionMessage.Native, value?: string) {
+    const end = Effect.fnUntraced(function* (
+      id: string,
+      native?: SessionMessage.Native,
+      value?: string,
+      normal = false,
+    ) {
       const current = chunks.get(id)
       if (!current) return yield* Effect.die(new Error(`${name} end before start: ${id}`))
       if (current.timer) yield* Fiber.interrupt(current.timer)
@@ -242,12 +258,13 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
         value ?? current.values.join(""),
         current.ordinal,
         native === undefined ? current.native : { ...current.native, ...native },
+        normal,
       )
       chunks.delete(id)
       return undefined
     })
-    const flush = Effect.fnUntraced(function* () {
-      for (const id of Array.from(chunks.keys())) yield* end(id)
+    const flush = Effect.fnUntraced(function* (normal = false) {
+      for (const id of Array.from(chunks.keys())) yield* end(id, undefined, undefined, normal)
     })
     /** Publish batched deltas now, keeping every fragment open. */
     const publishPending = Effect.fnUntraced(function* () {
@@ -270,14 +287,16 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
 
   const text = fragments(
     "text",
-    (_textID, value, ordinal, native) =>
+    (_textID, value, ordinal, native, normal) =>
       Effect.gen(function* () {
+        const text =
+          normal && input.completeText ? yield* input.completeText({ assistantMessageID, ordinal, text: value }) : value
         yield* bus.publish(SessionEvent.Text.Ended, {
           sessionID: input.sessionID,
           assistantMessageID: yield* currentAssistantMessageID(),
           ordinal,
-          text: value,
-          native,
+          text,
+          native: text === value ? native : undefined,
         })
       }),
     (_textID, value, ordinal) =>
@@ -337,8 +356,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     yield* reasoning.publishPending()
   })
 
-  const flushFragments = Effect.fnUntraced(function* () {
-    yield* text.flush()
+  const flushFragments = Effect.fnUntraced(function* (normal = false) {
+    yield* text.flush(normal)
     yield* reasoning.flush()
     yield* toolInput.flush()
   })
@@ -515,7 +534,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
         yield* text.append(event.id, event.text, native(event.providerMetadata))
         return
       case "text-end":
-        yield* text.end(event.id, native(event.providerMetadata), event.text)
+        yield* text.end(event.id, native(event.providerMetadata), event.text, true)
         return
       case "reasoning-start":
         outputStarted = true
@@ -641,7 +660,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
         return
       }
       case "step-finish":
-        yield* flushFragments()
+        yield* flushFragments(true)
         if (stepSettlement) return yield* Effect.die(new Error("Duplicate step finish"))
         stepSettlement = {
           finish: event.reason.normalized,
