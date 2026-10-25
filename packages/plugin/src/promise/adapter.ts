@@ -1,4 +1,6 @@
 import { Tool } from "@opencode/schema/tool"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { SessionInput } from "../session-input.js"
 import type { Rpc } from "@opencode/schema/rpc"
 import type { RpcCallOptions, RpcEventPayload } from "@opencode/client/promise/api"
 import { Effect, Schema, SchemaAST, Stream } from "effect"
@@ -614,6 +616,13 @@ export function fromPromise(plugin: Plugin) {
               ),
           },
           session: {
+            messages: (input) =>
+              run(
+                Schema.decodeUnknownEffect(SessionInput.Messages)(input).pipe(
+                  Effect.flatMap(host.session.messages!),
+                  Effect.flatMap(Schema.encodeEffect(Schema.Array(SessionMessage.Info))),
+                ),
+              ),
             hook: (name, callback, options) =>
               register(
                 host.session.hook(name, (event) => Effect.promise(() => Promise.resolve(callback(event))), options),

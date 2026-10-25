@@ -8,8 +8,9 @@ import type { SessionInbox } from "@opencode/schema/session-inbox"
 import type { SessionError } from "@opencode/schema/session-error"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { TokenUsage } from "@opencode/schema/token-usage"
-import type { JsonSchema, Types } from "effect"
+import type { Effect, JsonSchema, Types } from "effect"
 import type { ModelHooks } from "./registration.js"
+import type { SessionInput } from "../session-input.js"
 
 /**
  * Metadata key of an ACF stored notice (CP-ocp-060): text the model reads that is never a turn. Write one with
@@ -211,5 +212,7 @@ export type SessionDomain = Pick<
   | "wait"
   | "context"
 > & {
+  /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
+  readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
   readonly hook: ModelHooks<SessionHooks>
 }
