@@ -15,7 +15,7 @@ import {
   type Usage,
 } from "@opencode/ai"
 import type { StreamOptions } from "@opencode/ai/route"
-import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
+import type { SessionCompactionResult, SessionCompactionSummary } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Clock, Context, Effect, Exit, Fiber, Layer, Ref, Result, Scope, Stream } from "effect"
@@ -97,6 +97,7 @@ type Failure = {
 type Prepared = Effect.Success<ReturnType<SessionModelRequest.Interface["compaction"]>> & {
   readonly history?: ReadonlyArray<SessionMessage.Info>
   readonly checkpoint?: SessionMessage.ID
+  readonly summary?: SessionCompactionSummary
 }
 
 type Streamed = {
@@ -460,34 +461,69 @@ export const layer = Layer.effect(
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
 
-      const previous = previousCompaction(messages)
-      const prompt = buildPrompt(previous !== undefined, previous?.summary.includes(LEGACY_HEADING) ?? false)
-      const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
-      const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
-      const prepared = yield* prepare(context, messages, budget)
+      const prepared = yield* prepare(context, messages, budget, undefined, true)
+      const defaults = prepared.summary!
+      const chosen = prepared.event.summary
+      const lines =
+        chosen?.accept !== "text" &&
+        Array.isArray(chosen?.accept?.lines) &&
+        chosen.accept.lines.every((line) => typeof line === "string")
+          ? chosen.accept.lines.map((line) => line.trim()).filter(Boolean)
+          : undefined
+      const invalid =
+        typeof chosen?.instruction !== "string" || !chosen.instruction.trim()
+          ? "instruction"
+          : chosen.accept !== "text" && !lines?.length
+            ? "accept"
+            : chosen.nudge !== undefined && typeof chosen.nudge !== "string"
+              ? "nudge"
+              : undefined
+      if (invalid)
+        yield* Effect.logWarning("invalid compaction summary policy; keeping defaults", {
+          sessionID: context.session.id,
+          field: invalid,
+        })
+      const policy: SessionCompactionSummary = invalid
+        ? defaults
+        : { ...chosen!, kind: defaults.kind, accept: lines ? { lines } : "text" }
+      const filled = (text: string) =>
+        policy.accept === "text"
+          ? text.trim().length > 0
+          : text.split("\n").some((line) => policy.accept !== "text" && policy.accept.lines.includes(line.trim()))
       const started = yield* Ref.make(false)
 
-      // Hooks saw the request without the summary prompt, so it is appended here. A reply that ignores the
-      // template gets one reminder before it counts as a failure. Both are for this request only, flagged so the
+      // Hooks select the summary instruction and acceptance policy; every variant appends that instruction here.
+      // An unaccepted reply gets the selected correction once, if present. Both are request-only, flagged so the
       // cache breakpoint stays on the conversation (CP-ocp-063).
       const send = (request: LLMRequest) =>
         Effect.gen(function* () {
           const prompted = fitOutput(
             LLMRequest.update(request, {
-              messages: [...request.messages, Message.make({ role: "user", content: prompt, requestOnly: true })],
+              messages: [
+                ...request.messages,
+                Message.make({ role: "user", content: policy.instruction, requestOnly: true }),
+              ],
             }),
             context.model.limit,
           )
           const reply = yield* stream(context, prompted, prepared.options, started, background)
           if (filled(reply.text)) return reply
 
-          const nudged = fitOutput(
-            LLMRequest.update(prompted, {
-              messages: [...prompted.messages, Message.make({ role: "user", content: NUDGE, requestOnly: true })],
-            }),
-            context.model.limit,
-          )
-          const retry = yield* stream(context, nudged, prepared.options, started, background)
+          const retry =
+            policy.nudge === undefined
+              ? reply
+              : yield* Effect.gen(function* () {
+                  const nudged = fitOutput(
+                    LLMRequest.update(prompted, {
+                      messages: [
+                        ...prompted.messages,
+                        Message.make({ role: "user", content: policy.nudge!, requestOnly: true }),
+                      ],
+                    }),
+                    context.model.limit,
+                  )
+                  return yield* stream(context, nudged, prepared.options, started, background)
+                })
           if (filled(retry.text)) return retry
           return yield* Effect.fail<Failure>({
             error: {
@@ -499,7 +535,7 @@ export const layer = Layer.effect(
           })
         })
 
-      const overhead = Token.estimate(prompt) + Token.estimate(NUDGE)
+      const overhead = Token.estimate(policy.instruction) + Token.estimate(policy.nudge ?? "")
       // Automatic compaction starts past the ceiling, so the whole conversation is sent unchanged while the window can
       // still fit the summary. Below that, the history before the tail is sent instead, as before: unchanged when it fits,
       // which still reuses the cache for that shorter prefix, and as text otherwise. Dropping exchanges to make room
@@ -885,10 +921,26 @@ export const layer = Layer.effect(
       messages: ReadonlyArray<SessionMessage.Info>,
       budget: number,
       webSocket?: "session",
+      summary = false,
     ) {
       const history = yield* presentation({ ...context, messages }, "compaction")
       const base = transcript(context, history.messages)
+      const previous = history.hooked
+        ? history.messages.find(
+            (row): row is SessionMessage.CompactionCompleted =>
+              row.id === history.checkpoint && row.type === "compaction" && row.status === "completed",
+          )
+        : previousCompaction(messages)
+      const defaults: SessionCompactionSummary | undefined = summary
+        ? {
+            kind: previous ? "update" : "initial",
+            instruction: buildPrompt(previous !== undefined, previous?.summary.includes(LEGACY_HEADING) ?? false),
+            accept: { lines: SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##")) },
+            nudge: NUDGE,
+          }
+        : undefined
       const prepared = yield* requests.compaction({
+        summary: defaults,
         session: context.session,
         agent: context.agent.id,
         model: context.model,
@@ -898,7 +950,11 @@ export const layer = Layer.effect(
         webSocket,
         inputTokens: { measured: budget, estimated: 0 },
       })
-      return history.hooked ? { ...prepared, history: history.messages, checkpoint: history.checkpoint } : prepared
+      return {
+        ...prepared,
+        summary: defaults,
+        ...(history.hooked ? { history: history.messages, checkpoint: history.checkpoint } : {}),
+      }
     })
 
     /** A request hook supplied the summary itself, so no model call happens. */

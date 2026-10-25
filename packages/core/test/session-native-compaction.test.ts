@@ -196,6 +196,7 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
   yield* hooks.register("session", "http.request", (event) =>
     Effect.sync(() => event.request.headers.set("x-http-hook", event.kind)),
   )
+  yield* hooks.register("session", "compaction", (event) => Effect.sync(() => expect(event.summary).toBeUndefined()))
   const prompt = Effect.fnUntraced(function* (text: string, synthetic = false) {
     const id = SessionMessage.ID.create()
     yield* inbox.admit({

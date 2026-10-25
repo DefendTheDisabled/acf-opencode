@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test"
 import {
+  AIError,
   GenerationOptions,
   LLMClient,
   LLMEvent,
+  InvalidRequestError,
   LanguageModel,
   Message,
   ToolDefinition,
@@ -38,11 +40,12 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Money } from "@opencode/schema/money"
 import { Skill } from "@opencode/schema/skill"
 import { Shell } from "@opencode/schema/shell"
-import { DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
+import { DateTime, Deferred, Effect, Fiber, Layer, Logger, Schema, Stream } from "effect"
 import { asc, eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 
 let requests: LLMRequest[] = []
+const replies = { values: undefined as Array<string | AIError> | undefined }
 /** Runs before a request's response streams; tests hold it back to keep a background summary in flight. */
 let beforeResponse: Effect.Effect<void> = Effect.void
 const model = LanguageModel.make({
@@ -63,11 +66,13 @@ const cost = [
 const client = Layer.mock(LLMClient.Service)({
   stream: (request: LLMRequest) => {
     requests.push(request)
+    const answer = replies.values?.shift() ?? "## Objective\n- manual summary"
+    if (answer instanceof AIError) return Stream.fail(answer)
     return Stream.fromEffect(beforeResponse).pipe(
       Stream.drain,
       Stream.concat(
         Stream.make(
-          LLMEvent.textDelta({ id: "summary", text: "## Objective\n- manual summary" }),
+          LLMEvent.textDelta({ id: "summary", text: answer }),
           LLMEvent.stepFinish({
             index: 0,
             reason: { normalized: "stop" },
@@ -1342,6 +1347,313 @@ const enablePrecompute = Effect.gen(function* () {
   yield* compaction.transform((editor) => editor.configure({ precompute: true }))
   return compaction
 })
+
+const policyFixture = (messages: ReadonlyArray<SessionMessage.Info> = [textUser("Earlier"), textUser("Latest")]) =>
+  Effect.acquireRelease(
+    Effect.gen(function* () {
+      requests = []
+      replies.values = undefined
+      const session = yield* insertSession(Session.ID.create())
+      yield* storeMessages(session.id, messages)
+      const hooks = yield* PluginHooks.Service
+      const compaction = yield* SessionCompaction.Service
+      const bus = yield* Bus.Service
+      const run = Effect.fnUntraced(function* (selected = resolved) {
+        const inputID = SessionMessage.ID.create()
+        yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "manual", inputID })
+        return yield* compaction.compact({
+          reason: "manual",
+          context: { ...loaded(session, messages), model: selected },
+          inputID,
+        })
+      })
+      return { session, messages, hooks, compaction, run }
+    }),
+    () =>
+      Effect.sync(() => {
+        replies.values = undefined
+        beforeResponse = Effect.void
+      }),
+  )
+const lastText = (request: LLMRequest) =>
+  request.messages
+    .at(-1)
+    ?.content.map((part) => (part.type === "text" ? part.text : ""))
+    .join("")
+const defaultNudge =
+  "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template."
+
+for (const mode of ["initial", "update", "legacy"] as const)
+  it.effect(`K1 default ${mode} requests and acceptance are unchanged with an observer`, () =>
+    Effect.gen(function* () {
+      const checkpoint = SessionMessage.CompactionCompleted.make({
+        id: SessionMessage.ID.create(),
+        type: "compaction",
+        status: "completed",
+        reason: "manual",
+        summary: mode === "legacy" ? "## Additional Context\nold" : "## Objective\nold",
+        time: { created: DateTime.makeUnsafe(0) },
+      })
+      const f = yield* policyFixture([
+        ...(mode === "initial" ? [] : [checkpoint]),
+        textUser("Earlier"),
+        textUser("Latest"),
+      ])
+      replies.values = ["not a heading", "## Objective\naccepted"]
+      expect(yield* f.run()).toEqual({ status: "completed" })
+      const baseline = JSON.stringify(requests)
+      expect(requests).toHaveLength(2)
+      expect(lastText(requests[0])).toBe(SessionCompaction.buildPrompt(mode !== "initial", mode === "legacy"))
+      expect(lastText(requests[1])).toBe(defaultNudge)
+      yield* f.hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          expect(event.summary).toEqual({
+            kind: mode === "initial" ? "initial" : "update",
+            instruction: SessionCompaction.buildPrompt(mode !== "initial", mode === "legacy"),
+            accept: {
+              lines: SessionCompaction.buildPrompt(false)
+                .split("\n")
+                .filter((line) => line.startsWith("##")),
+            },
+            nudge: defaultNudge,
+          })
+        }),
+      )
+      requests = []
+      replies.values = ["not a heading", "## Objective\naccepted"]
+      expect(yield* f.run()).toEqual({ status: "completed" })
+      expect(JSON.stringify(requests)).toBe(baseline)
+    }),
+  )
+
+it.effect("K1 text acceptance and two callbacks use the final instruction without a correction", () =>
+  Effect.gen(function* () {
+    const f = yield* policyFixture()
+    yield* f.hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        expect(event.summary?.kind).toBe("initial")
+        event.summary = { kind: "initial", instruction: "FIRST", accept: "text" }
+      }),
+    )
+    yield* f.hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        expect(event.summary).toEqual({ kind: "initial", instruction: "FIRST", accept: "text" })
+        event.summary!.instruction += " FINAL"
+      }),
+    )
+    replies.values = ["non-template continuation"]
+    expect(yield* f.run()).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(1)
+    expect(requests[0].messages.at(-1)).toEqual(
+      Message.make({ role: "user", content: "FIRST FINAL", requestOnly: true }),
+    )
+    expect(yield* (yield* SessionStore.Service).context(f.session.id)).toMatchObject([
+      { type: "compaction", summary: "non-template continuation" },
+    ])
+  }),
+)
+
+for (const mode of ["retry-accept", "retry-reject", "no-nudge", "blank-line"] as const)
+  it.effect(`K1 marker acceptance ${mode}`, () =>
+    Effect.gen(function* () {
+      const f = yield* policyFixture()
+      yield* f.hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          event.summary = {
+            kind: "initial",
+            instruction: "CUSTOM",
+            accept: { lines: [" BEGIN ", ""] },
+            ...(mode.startsWith("retry") ? { nudge: "CORRECT ONCE" } : {}),
+          }
+        }),
+      )
+      replies.values = [
+        mode === "blank-line" ? "" : "prefixBEGINsuffix",
+        mode === "retry-accept" ? "  BEGIN  \nbody" : "still wrong",
+      ]
+      const result = yield* f.run()
+      expect(result.status).toBe(mode === "retry-accept" ? "completed" : "failed")
+      expect(requests).toHaveLength(mode.startsWith("retry") ? 2 : 1)
+      if (mode.startsWith("retry")) expect(lastText(requests[1])).toBe("CORRECT ONCE")
+      if (mode === "blank-line") expect(result).toMatchObject({ error: { message: "Compaction produced no summary" } })
+      if (mode === "retry-reject" || mode === "no-nudge")
+        expect(result).toMatchObject({ error: { message: "Compaction summary did not match the required template" } })
+    }),
+  )
+
+for (const field of ["instruction", "markers", "mixed", "nudge"] as const) {
+  const warnings: unknown[] = []
+  const logger = Logger.make((entry) => {
+    if (entry.logLevel === "Warn") warnings.push(entry.message)
+  })
+  it.effect(`K1 invalid in-place ${field} falls back to independent defaults and logs`, () =>
+    Effect.gen(function* () {
+      warnings.length = 0
+      const f = yield* policyFixture()
+      yield* f.hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          const policy = event.summary!
+          if (field === "instruction") {
+            policy.instruction = " "
+            return
+          }
+          if (field === "markers") {
+            if (policy.accept !== "text") policy.accept.lines.splice(0)
+            return
+          }
+          if (field === "mixed") {
+            Object.assign(policy, { accept: { lines: ["BEGIN", 1] } })
+            return
+          }
+          Object.assign(policy, { nudge: 42 })
+        }),
+      )
+      expect(yield* f.run()).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(1)
+      expect(lastText(requests[0])).toBe(SessionCompaction.buildPrompt(false))
+      expect(JSON.stringify(warnings)).toContain("invalid compaction summary policy")
+      expect(JSON.stringify(warnings)).toContain(field === "markers" || field === "mixed" ? "accept" : field)
+    }).pipe(Effect.provide(Logger.layer([logger]))),
+  )
+}
+
+for (const dropped of [false, true])
+  it.effect(`K1 seeds after S8 checkpoint decision dropped=${dropped}`, () =>
+    Effect.gen(function* () {
+      const checkpoint = SessionMessage.CompactionCompleted.make({
+        id: SessionMessage.ID.create(),
+        type: "compaction",
+        status: "completed",
+        reason: "manual",
+        summary: "## Additional Context\nlegacy",
+        time: { created: DateTime.makeUnsafe(0) },
+      })
+      const f = yield* policyFixture([checkpoint, textUser("Earlier"), textUser("Latest")])
+      yield* f.hooks.register("session", "history", (event) =>
+        Effect.sync(() => {
+          if (dropped) event.messages = event.messages.filter((row) => row.id !== checkpoint.id)
+          event.messages.unshift({
+            id: SessionMessage.ID.create(),
+            type: "synthetic",
+            text: "prefix",
+            time: { created: 0 },
+          })
+        }),
+      )
+      yield* f.hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          expect(event.summary?.kind).toBe(dropped ? "initial" : "update")
+          expect(event.summary?.instruction).toBe(SessionCompaction.buildPrompt(!dropped, !dropped))
+        }),
+      )
+      expect(yield* f.run()).toEqual({ status: "completed" })
+      expect(lastText(requests[0])).toBe(SessionCompaction.buildPrompt(!dropped, !dropped))
+    }),
+  )
+
+it.effect("K1 selected instruction survives overflow-shortened variants", () =>
+  Effect.gen(function* () {
+    const f = yield* policyFixture([textUser("x".repeat(80_000)), textUser("Latest")])
+    yield* f.hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        event.summary = { kind: "initial", instruction: "ALWAYS SELECTED", accept: "text" }
+      }),
+    )
+    replies.values = [
+      new AIError({
+        reason: new InvalidRequestError({ message: "fixture too long", classification: "context-overflow" }),
+      }),
+      "accepted",
+    ]
+    expect(yield* f.run()).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(2)
+    expect(JSON.stringify(requests[1].messages).length).toBeLessThan(JSON.stringify(requests[0].messages).length)
+    for (const request of requests)
+      expect(request.messages.at(-1)).toEqual(
+        Message.make({ role: "user", content: "ALWAYS SELECTED", requestOnly: true }),
+      )
+  }),
+)
+
+it.effect("K1 selected overhead lowers the shortened transcript's target", () =>
+  Effect.gen(function* () {
+    const f = yield* policyFixture([
+      ...Array.from({ length: 20 }, () => textUser("x".repeat(2_000))),
+      textUser("Latest"),
+    ])
+    const selected = { ...resolved, limit: { context: 8_000, output: 2_000 } }
+    const short = yield* f.hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        event.summary = { kind: "initial", instruction: "SHORT", accept: "text" }
+      }),
+    )
+    replies.values = ["accepted"]
+    expect(yield* f.run(selected)).toEqual({ status: "completed" })
+    const before = requests[0]
+    yield* short.dispose
+    yield* f.hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        event.summary = { kind: "initial", instruction: "I".repeat(12_000), accept: "text" }
+      }),
+    )
+    requests = []
+    replies.values = ["accepted"]
+    expect(yield* f.run(selected)).toEqual({ status: "completed" })
+    const conversation = (request: LLMRequest) => JSON.stringify(request.messages.slice(0, -1)).length
+    expect(conversation(requests[0])).toBeLessThan(conversation(before))
+  }),
+)
+
+it.effect("K1 background selection is held without a second selection when swapped in", () =>
+  Effect.gen(function* () {
+    const history = precomputeHistory()
+    const f = yield* policyFixture(history.due)
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const kinds: string[] = []
+    beforeResponse = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+    yield* f.hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        kinds.push(event.summary?.kind ?? "missing")
+        event.summary = { kind: "initial", instruction: "EARLY", accept: "text" }
+      }),
+    )
+    replies.values = ["accepted background"]
+    yield* enablePrecompute
+    yield* Effect.gen(function* () {
+      yield* f.compaction.precompute(Effect.succeed(loaded(f.session, history.near)))
+      yield* Deferred.await(entered)
+      expect(kinds).toEqual(["initial"])
+      yield* f.hooks.register("session", "compaction", (event) =>
+        Effect.sync(() => {
+          event.summary = { kind: "initial", instruction: "LATE", accept: "text" }
+        }),
+      )
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* f.compaction.compact({ reason: "auto", context: loaded(f.session, history.due) })).toEqual({
+        status: "completed",
+      })
+      expect(requests).toHaveLength(1)
+      expect(lastText(requests[0])).toBe("EARLY")
+      expect(kinds).toEqual(["initial"])
+    }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+  }),
+)
+
+it.effect("K1 hook result still skips the model", () =>
+  Effect.gen(function* () {
+    const f = yield* policyFixture()
+    yield* f.hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        expect(event.summary?.kind).toBe("initial")
+        event.summary = { kind: "initial", instruction: "NEVER SENT", accept: "text" }
+        event.result = { summary: "plugin continuation" }
+      }),
+    )
+    expect(yield* f.run()).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(0)
+  }),
+)
 
 it.effect("background summaries stay off unless enabled", () =>
   Effect.gen(function* () {

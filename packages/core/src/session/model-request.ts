@@ -14,6 +14,7 @@ import {
 import type { StreamOptions } from "@opencode/ai/route"
 import type {
   SessionCompaction,
+  SessionCompactionSummary,
   SessionContext,
   SessionGenerate,
   SessionRequest,
@@ -83,6 +84,7 @@ export interface Input {
   readonly tail?: Array<Message>
   readonly compaction?: SessionContext["compaction"]
   readonly assistantMessageID?: SessionMessage.ID
+  readonly summary?: SessionCompactionSummary
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -427,6 +429,7 @@ export const layer = Layer.effect(
           ...draft,
           agent: input.agent,
           tools,
+          ...(name === "compaction" && input.summary ? { summary: structuredClone(input.summary) } : {}),
           ...(name === "context"
             ? {
                 compaction: input.compaction,

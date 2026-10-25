@@ -85,9 +85,18 @@ export interface SessionCompactionResult {
   tokens?: TokenUsage.Info
 }
 
+/** ACF CP-ocp-074 K1: selection applies to every summary variant, including background precompute. */
+export interface SessionCompactionSummary {
+  readonly kind: "initial" | "update"
+  instruction: string
+  accept: { lines: Array<string> } | "text"
+  nudge?: string
+}
+
 export interface SessionCompaction extends SessionContext {
   /** Set to use this compaction and skip the model request. */
   result?: SessionCompactionResult
+  summary?: SessionCompactionSummary
 }
 
 export interface SessionGenerate extends SessionContext {}
