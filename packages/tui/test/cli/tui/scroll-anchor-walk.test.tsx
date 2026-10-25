@@ -43,7 +43,7 @@ const subagentCall = (index: number) => ({
       time: { created: index },
       state: {
         status: "completed",
-        input: { description: "Inspect the cache", subagent_type: "general", prompt: "Look", background: true },
+        input: { description: "Inspect the cache", subagent_type: "general", prompt: "Look", async: true },
         content: [{ type: "text", text: "started" }],
         metadata: { sessionID: child, status: "running" },
       },

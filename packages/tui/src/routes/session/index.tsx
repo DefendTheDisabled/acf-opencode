@@ -3605,10 +3605,10 @@ function Subagent(props: ToolProps) {
       }}
       status={
         // ACF's sync/async vocabulary on screen (CP-ocp-066; v1 showed "Task (async)"); the Job underneath stays a
-        // native background job. Tree mode shows it from the start for a call that asked to run async, so the title
-        // does not rewrap when the call returns.
+        // native background job. Tree mode shows it from the start for a call that asked to run async (ACF's `async`,
+        // upstream's `background`), so the title does not rewrap when the call returns.
         isBackgroundSubagent(props.metadata, props.part.state.status) ||
-        (status.tree() && props.input.background === true) ? (
+        (status.tree() && (props.input.async === true || props.input.background === true)) ? (
           <StatusBadge>Async</StatusBadge>
         ) : undefined
       }

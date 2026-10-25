@@ -41,12 +41,12 @@ function card(status: "running" | "completed", description = "Inspect the cache"
           status === "running"
             ? {
                 status,
-                input: { description, subagent_type: "general", prompt: "Look", background },
+                input: { description, subagent_type: "general", prompt: "Look", async: background },
                 metadata: { sessionID: child },
               }
             : {
                 status,
-                input: { description, subagent_type: "general", prompt: "Look", background },
+                input: { description, subagent_type: "general", prompt: "Look", async: background },
                 content: [{ type: "text", text: "done" }],
                 metadata: { sessionID: child, status: background ? "running" : "completed" },
               },
@@ -301,6 +301,23 @@ test("panel mode keeps upstream's one-line card and makes no subagent request", 
   expect(infos).toHaveLength(0)
   expect(rows(frame).title).toContain("General Subagent")
 })
+
+for (const key of ["async", "background"] as const) {
+  test(`a call that asked to run async (${key}) shows the Async badge before it returns`, async () => {
+    const started = card("running")
+    const input = (started.content[0]!.state as { input: Record<string, unknown> }).input
+    delete input.async
+    input[key] = true
+    const { app } = await open({
+      config: tree,
+      rootMessages: [user("msg_root_u", 1), started],
+      childMessages: [user("msg_child_u", 3)],
+      running: true,
+    })
+    const frame = await app.waitForFrame((frame) => rows(frame).status.includes("↳ 0 toolcalls"))
+    expect(rows(frame).title).toContain("Async")
+  })
+}
 
 test("a tool call still streaming its input is activity, not 0 toolcalls", async () => {
   const { app } = await open({
