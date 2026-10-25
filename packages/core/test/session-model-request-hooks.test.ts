@@ -3,6 +3,8 @@ import { OpenAIChat } from "@opencode/ai/protocols"
 import { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { Model } from "@opencode/schema/model"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { Location } from "@opencode/core/location"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -40,6 +42,29 @@ const transport = SessionModelTransport.Service.of({
 })
 
 describe("SessionModelRequest HTTP hooks", () => {
+  it.effect("CP-074 S10 exposes the response and API model identity, not a catalog alias", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      const seen: Array<{ response: SessionMessage.ID | undefined; api: string | undefined; catalog: string }> = []
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          seen.push({ response: event.assistantMessageID, api: event.apiModelID, catalog: event.model.id })
+        }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const response = SessionMessage.ID.make("msg_cp074_prepared")
+      yield* requests.primary({
+        session,
+        agent: Agent.ID.make("build"),
+        assistantMessageID: response,
+        model: { ...model, ref: { ...model.ref, id: Model.ID.make("catalog-alias") } },
+        system: [],
+        messages: [],
+      })
+      expect(seen).toEqual([{ response, api: "gpt-5.5", catalog: "catalog-alias" }])
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
   it.effect("CP-074 S4 stays absent on auxiliary hooks and does not change an unused provider request", () =>
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service

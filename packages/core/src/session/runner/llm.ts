@@ -250,6 +250,7 @@ const layer = Layer.effect(
         })
         const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
+          assistantMessageID,
           session: loaded.session,
           agent: loaded.agent.id,
           model: loaded.model,

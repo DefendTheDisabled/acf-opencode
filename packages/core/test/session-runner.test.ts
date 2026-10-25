@@ -1039,6 +1039,45 @@ const watchRename = Effect.fnUntraced(function* (sessionID: Session.ID) {
 })
 
 describe("SessionRunnerLLM", () => {
+  scenario("CP-074 S10 keeps preparation identity on plain Retry and changes it after compaction", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    const seen: Array<{ response: SessionMessage.ID | undefined; api: string | undefined }> = []
+    yield* hooks.register("session", "context", (event) =>
+      Effect.sync(() => {
+        seen.push({ response: event.assistantMessageID, api: event.apiModelID })
+      }),
+    )
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        event.decision = { retry: true, delay: 0 }
+      }),
+    )
+    yield* s.llm.push(Stream.fail(providerUnavailable()), TestLLM.text("Recovered", "cp074-retry"))
+    yield* s.runPrompt("Retry once")
+    expect(seen).toHaveLength(2)
+    const first = requireAssistant(yield* s.context)
+    expect(seen).toEqual([
+      { response: first.id, api: "fake-model" },
+      { response: first.id, api: "fake-model" },
+    ])
+    yield* setupOverflowRecovery(s)
+    const count = seen.length
+    yield* s.llm.push(
+      [
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.providerError({ message: "prompt too long", classification: "context-overflow" }),
+      ],
+      TestLLM.text("## Objective\n- Recover overflow", "cp074-summary"),
+      TestLLM.text("After compaction", "cp074-after"),
+    )
+    yield* s.runPrompt("Continue through an in-step compaction")
+    const after = requireAssistant(yield* s.context)
+    expect(seen.slice(count)).toHaveLength(2)
+    expect(seen[count]!.response).toBeDefined()
+    expect(seen[count]!.response).not.toBe(after.id)
+    expect(seen.at(-1)).toEqual({ response: after.id, api: "recovery" })
+  })
+
   const cases: Array<{
     name: string
     limit: ModelLimit

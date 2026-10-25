@@ -82,6 +82,7 @@ export interface Input {
   /** Private Core producer input, appended before plugin request-only tail producers. */
   readonly tail?: Array<Message>
   readonly compaction?: SessionContext["compaction"]
+  readonly assistantMessageID?: SessionMessage.ID
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -429,6 +430,8 @@ export const layer = Layer.effect(
           ...(name === "context"
             ? {
                 compaction: input.compaction,
+                assistantMessageID: input.assistantMessageID,
+                apiModelID: input.model.model.id,
               }
             : {}),
         })

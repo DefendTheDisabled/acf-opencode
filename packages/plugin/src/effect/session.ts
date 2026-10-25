@@ -69,6 +69,10 @@ export interface SessionContext extends SessionRequest {
   /** ACF context hooks only, absent on stock hosts. `auto: false` disables overflow compaction too.
    * `buffer: 0` is meaningful; `ceiling` is the host trigger size (not a reserve), undefined for unknown windows. */
   readonly compaction?: { readonly auto: boolean; readonly buffer?: number; readonly ceiling?: number }
+  /** ACF context preparation identity, not evidence of a sent request; absent on stock hosts. */
+  readonly assistantMessageID?: SessionMessage.ID
+  /** Provider API model ID, which may differ from `model.id`. */
+  readonly apiModelID?: string
   tools: Record<string, { description: string; input: JsonSchema.JsonSchema }>
 }
 
