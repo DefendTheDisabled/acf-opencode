@@ -49,6 +49,27 @@ describe("CP-075 source-row conversion", () => {
 })
 
 describe("CP-075 durable snapshot cadence", () => {
+  test("T-5 own covered recovery without resumed warns on the next same-condition failure", () => {
+    const covered = {
+      ...assistant("covered"),
+      snapshotCoverage: { status: "covered" as const },
+      snapshotNotice: undefined,
+    }
+    const rows = [assistant("failed"), warning("failed"), covered, assistant("failed-again")]
+    expect(covered.snapshotNotice).toBeUndefined()
+    expect(SessionSnapshot.due(rows)?.key).toBe("snapshot:msg_failed-again")
+    expect(SessionSnapshot.due([assistant("failed"), warning("failed"), assistant("no-recovery")])).toBeUndefined()
+    expect(
+      SessionSnapshot.due([covered, assistant("failed"), warning("failed"), assistant("still-failed")]),
+    ).toBeUndefined()
+    // An interrupted turn can carry resumed without final covered coverage; retain this independent recovery fact.
+    const resumed = { ...assistant("resumed", "capture:prepare", true), snapshotCoverage: undefined }
+    expect(
+      SessionSnapshot.due([assistant("failed"), warning("failed"), resumed, assistant("after-resumed")])?.key,
+    ).toBe("snapshot:msg_after-resumed")
+    expect(SessionSnapshot.due([assistant("failed"), warning("failed"), covered])).toBeUndefined()
+  })
+
   test("T-5 first/change/N6/recovery and returning A→B→A conditions have distinct occurrence keys", () => {
     const rows: SessionMessage.Info[] = [assistant("a")]
     expect(SessionSnapshot.due(rows)?.key).toBe("snapshot:msg_a")

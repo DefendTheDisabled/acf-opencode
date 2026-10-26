@@ -78,6 +78,7 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginPromise } from "@opencode/core/plugin/promise"
 import { OptimizePlugin } from "@opencode/core/plugin/optimize"
 import { IdentityPlugin } from "@opencode/core/plugin/identity"
+import { PlanPlugin } from "@opencode/core/plugin/plan"
 import { AcfDelegation } from "@opencode/core/acf/delegation/plugin"
 import { DelegationText } from "@opencode/core/acf/delegation/text"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
@@ -253,7 +254,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     currentModel: model,
     snapshotEnabled: false,
     snapshotError: false,
-    snapshotScope: crypto.randomUUID(),
+    snapshotCode: "prepare" as NonNullable<Snapshot.Error["code"]>,
+    snapshotScope: String(crypto.randomUUID()),
     compaction,
     replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
     isolated: false,
@@ -574,7 +576,9 @@ const kernel = Layer.unwrap(
             const noop = yield* Snapshot.Service.pipe(Effect.provide(Snapshot.noopLayer))
             return Snapshot.Service.of({
               ...noop,
-              scopeKey: state.snapshotScope,
+              get scopeKey() {
+                return state.snapshotScope
+              },
               isEnabled: () => state.snapshotEnabled,
               capture: () =>
                 !state.snapshotEnabled
@@ -583,7 +587,7 @@ const kernel = Layer.unwrap(
                     ? Effect.fail(
                         new Snapshot.Error({
                           operation: "capture",
-                          code: "prepare",
+                          code: state.snapshotCode,
                           message: "fixture snapshot failure",
                         }),
                       )
@@ -890,11 +894,11 @@ const T20Packet = Schema.toCodecJson(
 const t20data = Schema.toCodecJson(SessionTransfer.Data)
 const t20messages = Schema.toCodecJson(Schema.Array(Message))
 const t20export = (data: SessionTransfer.Data) => JSON.stringify(Schema.encodeSync(t20data)(data))
-const t20positions = (s: Scenario) =>
+const t20positions = (s: Scenario, id = sessionID) =>
   s.db
     .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
-    .where(eq(SessionMessageTable.session_id, sessionID))
+    .where(eq(SessionMessageTable.session_id, id))
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
@@ -1051,14 +1055,15 @@ const t20prepare = (s: Scenario, trace: T20Trace, response: SessionMessage.ID, g
         }),
     )
   })
-const t20child = (root: string, payload: unknown) =>
+const replayChild = (root: string, payload: unknown, prefix: "CP075_T20A" | "CP075_T5") =>
   Effect.uninterruptible(
     Effect.promise(async () => {
       const input = path.join(root, "input.json")
       await Bun.write(
         path.join(root, "test-root-owner.json"),
         JSON.stringify({
-          purpose: "CP-ocp-075 T-20a fake-transport replay",
+          purpose:
+            prefix === "CP075_T20A" ? "CP-ocp-075 T-20a fake-transport replay" : "CP-ocp-075 T-5 actual runner replay",
           parentPID: process.pid,
           owner: "Partner-GPT ses_e8b3157c9ffeD00sWi6tDb2EAl",
           entry: import.meta.path,
@@ -1087,11 +1092,11 @@ const t20child = (root: string, payload: unknown) =>
         OPENCODE_CONFIG_DIR: path.join(root, "config"),
         OPENCODE_DB: path.join(root, "child-opencode.db"),
         BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-        CP075_T20A_INPUT: input,
-        CP075_T20A_ROOT: root,
+        [`${prefix}_INPUT`]: input,
+        [`${prefix}_ROOT`]: root,
       })
       const child = Bun.spawn({
-        cmd: [process.execPath, "test", "--no-env-file", import.meta.path, "--test-name-pattern", "^CP075_T20A_CHILD$"],
+        cmd: [process.execPath, "test", "--no-env-file", import.meta.path, "--test-name-pattern", `^${prefix}_CHILD$`],
         cwd: path.dirname(import.meta.dir),
         env,
         stdin: "ignore",
@@ -1104,9 +1109,12 @@ const t20child = (root: string, payload: unknown) =>
         new Response(child.stderr).text(),
       ])
       expect(result[0], result.slice(1).join("\n")).toBe(0)
-      return Schema.decodeUnknownSync(T20Result)(await Bun.file(`${input}.out`).json())
+      const output: unknown = await Bun.file(`${input}.out`).json()
+      return output
     }),
   )
+const t20child = (root: string, payload: unknown) =>
+  replayChild(root, payload, "CP075_T20A").pipe(Effect.map(Schema.decodeUnknownSync(T20Result)))
 const t20it = testEffect(makeLayer(true, TestLLM.layer({ fallback: [] })))
 const t20input = process.env.CP075_T20A_INPUT
 if (t20input)
@@ -1259,7 +1267,359 @@ if (!t20input)
     180_000,
   )
 
+const snapshotWarnings = (rows: ReadonlyArray<SessionMessage.Info>) =>
+  rows.filter(
+    (row): row is SessionMessage.Synthetic =>
+      row.type === "synthetic" &&
+      SessionNotice.marker(row.metadata)?.producer === "opencode" &&
+      SessionNotice.marker(row.metadata)!.key.startsWith("snapshot:"),
+  )
+type T5Kind = "cadence" | "recovery"
+const T5Packet = Schema.toCodecJson(
+  Schema.Struct({
+    kind: Schema.Literals(["cadence", "recovery"]),
+    scope: Schema.String,
+    histories: Schema.Array(
+      Schema.Struct({
+        data: SessionTransfer.Data,
+        positions: Schema.Array(Schema.Struct({ id: SessionMessage.ID, seq: Schema.Number })),
+        events: Schema.Array(
+          Schema.Struct({
+            id: Event.ID,
+            type: Schema.String,
+            created: Schema.Number,
+            seq: Schema.Number,
+            aggregateID: Schema.String,
+            data: Schema.Record(Schema.String, Schema.Json),
+          }),
+        ),
+      }),
+    ),
+    blobs: Schema.Array(Schema.Struct({ hash: Instructions.Hash, value: Schema.Json })),
+  }),
+)
+const T5Result = Schema.Struct({
+  pid: Schema.Number,
+  scope: Schema.String,
+  requests: Schema.Array(Schema.String),
+  warnings: Schema.Array(
+    Schema.Struct({
+      key: Schema.String,
+      text: Schema.String,
+      seq: Schema.Number,
+      sourceID: SessionMessage.ID,
+      sourceSeq: Schema.Number,
+    }),
+  ),
+})
+const t5rows = (s: Scenario, id = sessionID) => s.session.messages({ sessionID: id, order: "asc" })
+const t5turn = (s: Scenario, id: Session.ID, name: string, failed = true) =>
+  Effect.gen(function* () {
+    s.snapshotEnabled = true
+    s.snapshotError = failed
+    const before = s.requests.length
+    yield* s.llm.push(TestLLM.text(`${name} answer`, name))
+    yield* s.session.prompt({ sessionID: id, text: `${name} question`, resume: false })
+    yield* s.session.resume(id)
+    expect(s.requests.length).toBe(before + 1)
+    const row = (yield* t5rows(s, id)).findLast((item) => item.type === "assistant")
+    expect(row).toBeDefined()
+    if (!row) return yield* Effect.die("Runner produced no assistant row")
+    expect(row.snapshotCoverage?.status).toBe(failed ? "uncovered" : "covered")
+    if (failed) expect(row.snapshotNotice?.scope).toBe(s.snapshotScope)
+    return row
+  })
+const t5finish = (s: Scenario, kind: T5Kind) =>
+  Effect.gen(function* () {
+    const before = s.requests.length
+    const old = snapshotWarnings(yield* t5rows(s))
+    if (kind === "recovery") {
+      // B consumed the scope's resumed flag before freeze. A must establish its OWN covered row.
+      const recovered = yield* t5turn(s, sessionID, "A3", false)
+      expect(recovered.snapshotNotice?.resumed).not.toBe(true)
+      expect(snapshotWarnings(yield* t5rows(s))).toHaveLength(old.length)
+      const failed = yield* t5turn(s, sessionID, "A4")
+      expect(snapshotWarnings(yield* t5rows(s))).toHaveLength(old.length)
+      expect(SessionSnapshot.due(yield* t5rows(s))?.key).toBe(`snapshot:${failed.id}`)
+      yield* t5turn(s, sessionID, "A5")
+    }
+    if (kind === "cadence") {
+      yield* t5turn(s, sessionID, "A8")
+      expect(snapshotWarnings(yield* t5rows(s))).toHaveLength(old.length + 1)
+      // The child has minted a different process-local failure episode at A8, not a recovery.
+      yield* t5turn(s, sessionID, "A9")
+    }
+    const rows = yield* t5rows(s)
+    const warnings = snapshotWarnings(rows)
+    expect(warnings).toHaveLength(old.length + 1)
+    const positions = new Map((yield* t20positions(s)).map((row) => [row.id, row.seq]))
+    return {
+      pid: process.pid,
+      scope: (yield* Snapshot.Service).scopeKey,
+      requests: s.requests.slice(before).map(requestText),
+      warnings: warnings.map((row) => {
+        const key = SessionNotice.marker(row.metadata)!.key
+        const source = rows.find((item) => key === `snapshot:${item.id}`)
+        expect(source?.type).toBe("assistant")
+        if (!source) throw new Error("Stored warning does not name its actual affected row")
+        return {
+          key,
+          text: row.text,
+          seq: positions.get(row.id)!,
+          sourceID: source.id,
+          sourceSeq: positions.get(source.id)!,
+        }
+      }),
+    }
+  })
+const t5freeze = (s: Scenario, kind: T5Kind) =>
+  Effect.gen(function* () {
+    const transfer = yield* SessionTransfer.Service
+    return {
+      kind,
+      scope: (yield* Snapshot.Service).scopeKey,
+      histories: yield* Effect.forEach([sessionID, otherSessionID], (id) =>
+        Effect.gen(function* () {
+          const events = yield* s.db
+            .select()
+            .from(EventTable)
+            .where(eq(EventTable.aggregate_id, id))
+            .orderBy(asc(EventTable.seq))
+            .all()
+            .pipe(Effect.orDie)
+          return {
+            data: yield* transfer.export({ sessionID: id }),
+            positions: yield* t20positions(s, id),
+            events: events.map((event) => ({
+              id: event.id,
+              type: event.type,
+              created: event.created,
+              seq: event.seq,
+              aggregateID: event.aggregate_id,
+              data: Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(event.data),
+            })),
+          }
+        }),
+      ),
+      blobs: yield* s.db.select().from(InstructionBlobTable).all().pipe(Effect.orDie),
+    }
+  })
+const t5it = testEffect(makeLayer(true))
+const t5input = process.env.CP075_T5_INPUT
+if (t5input)
+  t5it.effect(
+    "CP075_T5_CHILD",
+    Effect.gen(function* () {
+      expect(process.env.CP075_T5_ROOT).toBe(path.dirname(t5input))
+      expect(path.basename(t5input)).toBe("input.json")
+      const packet = Schema.decodeUnknownSync(T5Packet)(yield* Effect.promise(() => Bun.file(t5input).json()))
+      const s = yield* setup
+      s.snapshotScope = packet.scope
+      s.notices = { default: "refuse" }
+      expect((yield* Snapshot.Service).scopeKey).toBe(packet.scope)
+      if (packet.blobs.length)
+        yield* s.db
+          .insert(InstructionBlobTable)
+          .values([...packet.blobs])
+          .run()
+          .pipe(Effect.orDie)
+      const transfer = yield* SessionTransfer.Service
+      for (const history of packet.histories) {
+        const id = history.data.info.id
+        yield* insertSession(id)
+        // Raw events, NOT diagnostic transfer data: transfer sanitizes covered -> uncovered.
+        yield* Effect.forEach(history.events, (event) => s.bus.replay(event), { discard: true })
+        yield* s.db
+          .update(SessionTable)
+          .set({
+            time_created: DateTime.toEpochMillis(history.data.info.time.created),
+            time_updated: DateTime.toEpochMillis(history.data.info.time.updated),
+          })
+          .where(eq(SessionTable.id, id))
+          .run()
+          .pipe(Effect.orDie)
+        expect(t20export(yield* transfer.export({ sessionID: id }))).toBe(t20export(history.data))
+        expect(yield* t20positions(s, id)).toEqual([...history.positions])
+        expect(
+          (yield* t5rows(s, id))
+            .filter((row) => row.type === "assistant" && row.snapshotNotice)
+            .every((row) => row.type === "assistant" && row.snapshotNotice?.scope === packet.scope),
+        ).toBe(true)
+      }
+      if (packet.kind === "recovery") {
+        const other = (yield* t5rows(s, otherSessionID)).findLast((row) => row.type === "assistant")
+        expect(other).toMatchObject({ snapshotCoverage: { status: "covered" }, snapshotNotice: { resumed: true } })
+      }
+      const result = yield* t5finish(s, packet.kind)
+      yield* Effect.promise(() => Bun.write(`${t5input}.out`, JSON.stringify(result)))
+    }),
+    90_000,
+  )
+if (!t5input)
+  for (const kind of ["cadence", "recovery"] as const)
+    t5it.effect(
+      `T-5 real shared-scope ${kind} survives a fresh process running new turns`,
+      Effect.gen(function* () {
+        const s = yield* setup
+        s.notices = { default: "refuse" }
+        yield* insertSession(otherSessionID)
+        const a = yield* s.session.get(sessionID)
+        const b = yield* s.session.get(otherSessionID)
+        expect(a.projectID).toBe(b.projectID)
+        expect(a.location.directory).toBe(b.location.directory)
+        expect((yield* Snapshot.Service).scopeKey).toBe(s.snapshotScope)
+        const first = yield* t5turn(s, sessionID, "A1")
+        expect(snapshotWarnings(yield* t5rows(s))).toHaveLength(0)
+        yield* t5turn(s, sessionID, "A2")
+        expect(snapshotWarnings(yield* t5rows(s)).map((row) => SessionNotice.marker(row.metadata)?.key)).toEqual([
+          `snapshot:${first.id}`,
+        ])
+        if (kind === "cadence") {
+          for (let index = 1; index <= 8; index++) yield* t5turn(s, otherSessionID, `B${index}`)
+          for (let index = 3; index <= 7; index++) {
+            yield* t5turn(s, sessionID, `A${index}`)
+            expect(snapshotWarnings(yield* t5rows(s))).toHaveLength(1)
+          }
+          expect(SessionSnapshot.due(yield* t5rows(s))).toBeDefined()
+        }
+        if (kind === "recovery") {
+          const other = yield* t5turn(s, otherSessionID, "B1", false)
+          expect(other.snapshotNotice).toMatchObject({ scope: s.snapshotScope, resumed: true })
+          // A has no own recovery yet: B's success alone cannot end A's episode.
+          expect(SessionSnapshot.due(yield* t5rows(s))).toBeUndefined()
+        }
+        const packet = yield* t5freeze(s, kind)
+        const oracle = yield* t5finish(s, kind)
+        const root = yield* tmpdirScoped("cp075-t5-")
+        const child = Schema.decodeUnknownSync(T5Result)(
+          yield* replayChild(root.path, Schema.encodeSync(T5Packet)(packet), "CP075_T5"),
+        )
+        expect(child.pid).not.toBe(process.pid)
+        expect(child.scope).toBe(packet.scope)
+        // New turns mint new row IDs. Retain/check raw keys, but compare their source positions, not invented equal UUIDs.
+        expect(child.warnings.map((row) => [row.text, row.seq, row.sourceSeq])).toEqual(
+          oracle.warnings.map((row) => [row.text, row.seq, row.sourceSeq]),
+        )
+        for (const row of child.warnings) expect(row.key).toBe(`snapshot:${row.sourceID}`)
+        expect(child.warnings[0]?.key).toBe(oracle.warnings[0]?.key)
+        if (kind === "cadence") {
+          expect(child.warnings.map((row) => row.key)).toEqual(oracle.warnings.map((row) => row.key))
+          expect(child.requests).toEqual(oracle.requests)
+        }
+        // Recovery is warning-selection parity only: CP-069's process-local recovered MODEL line is not this contract.
+      }),
+      180_000,
+    )
+
+scenario(
+  "T-5 real fork keeps opaque parent warning keys; same failure suppresses and changed failure warns",
+  function* (s) {
+    s.notices = { default: "refuse" }
+    yield* t5turn(s, sessionID, "parent-1")
+    yield* t5turn(s, sessionID, "parent-2")
+    const parent = yield* t5rows(s)
+    const key = SessionNotice.marker(snapshotWarnings(parent)[0]!.metadata)!.key
+    const fork = yield* s.session.fork({ sessionID })
+    const copied = yield* t5rows(s, fork.id)
+    expect(copied.every((row) => !parent.some((original) => original.id === row.id))).toBe(true)
+    expect(snapshotWarnings(copied).map((row) => SessionNotice.marker(row.metadata)?.key)).toEqual([key])
+    expect(copied.some((row) => key === `snapshot:${row.id}`)).toBe(false)
+    yield* t5turn(s, fork.id, "fork-same")
+    expect(snapshotWarnings(yield* t5rows(s, fork.id))).toHaveLength(1)
+    s.snapshotCode = "refresh"
+    const changed = yield* t5turn(s, fork.id, "fork-change")
+    expect(snapshotWarnings(yield* t5rows(s, fork.id))).toHaveLength(1)
+    yield* t5turn(s, fork.id, "fork-changed-next")
+    expect(snapshotWarnings(yield* t5rows(s, fork.id)).map((row) => SessionNotice.marker(row.metadata)?.key)).toEqual([
+      key,
+      `snapshot:${changed.id}`,
+    ])
+  },
+)
+
 describe("refusing primary requests (CP-ocp-075)", () => {
+  for (const policy of ["refuse", "allow"] as const)
+    scenario(`T-8 actual Plan ${policy}: in-step retry waits for ordinary stored-copy promotion`, function* (s) {
+      s.notices = { default: policy }
+      yield* s.db
+        .update(SessionTable)
+        .set({ agent: Agent.ID.make("plan") })
+        .where(eq(SessionTable.id, sessionID))
+        .run()
+        .pipe(Effect.orDie)
+      const hooks = yield* PluginHooks.Service
+      yield* PlanPlugin.Plugin.effect(
+        host({
+          agent: agentHost(yield* Agent.Service),
+          tool: { ...host().tool, hook: () => Effect.succeed({ dispose: Effect.void }) },
+          session: {
+            synthetic: s.session.synthetic,
+            hook: (name, callback, options) =>
+              hooks.register("session", name, callback, options, { id: PlanPlugin.Plugin.id, builtin: true }),
+          },
+        }),
+      )
+      const seen: Array<{
+        response?: SessionMessage.ID
+        pending: SessionInbox.Synthetic[]
+        stored: SessionMessage.ID[]
+      }> = []
+      yield* hooks.register(
+        "session",
+        "context",
+        (event) =>
+          Effect.gen(function* () {
+            seen.push({
+              response: event.assistantMessageID,
+              pending: (yield* s.inbox).filter((row): row is SessionInbox.Synthetic => row.type === "synthetic"),
+              stored: (yield* s.session.messages({ sessionID, order: "asc" })).map((row) => row.id),
+            })
+          }).pipe(Effect.orDie),
+        undefined,
+        { id: "cp075.plan-observer", builtin: true },
+      )
+      yield* hooks.register("session", "retry", (event) =>
+        Effect.sync(() => {
+          event.decision = { retry: true, delay: 0 }
+        }),
+      )
+      yield* s.llm.push(
+        TestLLM.failAfter(incompleteStream(), LLMEvent.stepStart({ index: 0 })),
+        TestLLM.text("Retry response", "plan-retry"),
+        TestLLM.text("Promoted response", "plan-promoted"),
+      )
+      yield* s.runPrompt("Reconcile a missing Plan reminder")
+      expect(seen[0]!.pending.length).toBeGreaterThan(0)
+      const reminder = seen[0]!.pending[0]!.payload.text
+      expect(reminder).toContain("You are in Plan mode")
+      expect(userTexts(s.requests[0]!).includes(reminder)).toBe(policy === "allow")
+      expect(userTexts(s.requests[1]!).includes(reminder)).toBe(policy === "allow")
+      expect(s.requests).toHaveLength(3)
+      expect(seen).toHaveLength(3)
+      expect(seen[1]!.response).toBe(seen[0]!.response)
+      expect(seen[2]!.response).not.toBe(seen[1]!.response)
+      const waiting = seen[1]!.pending
+      expect(waiting.length).toBeGreaterThan(0)
+      for (const row of waiting) {
+        expect(row.payload.metadata?.stored_notice).toBeUndefined()
+        expect(seen[1]!.stored).not.toContain(row.id)
+        expect(s.requests[1]!.messages.some((message) => message.id === row.id)).toBe(false)
+      }
+      const stored = (yield* s.session.messages({ sessionID, order: "asc" })).filter(
+        (row): row is SessionMessage.Synthetic => row.type === "synthetic" && row.text === reminder,
+      )
+      expect(stored.map((row) => row.id)).toEqual(waiting.map((row) => row.id))
+      expect(
+        s.requests[2]!.messages.filter((message) => waiting.some((row) => row.id === message.id)).map(
+          (message) => message.id,
+        ),
+      ).toEqual(waiting.map((row) => row.id))
+      expect(seen[2]!.pending).toHaveLength(0)
+      expect(yield* s.inbox).toHaveLength(0)
+      const events = yield* recordedEventTypes(sessionID)
+      expect(events).not.toContain("session.created.1")
+      expect(events).not.toContain("session.agent.selected.1")
+    })
   scenario(
     "T-23 iv automatic compaction refreshes serving and remints a reused response before writing",
     function* (s) {

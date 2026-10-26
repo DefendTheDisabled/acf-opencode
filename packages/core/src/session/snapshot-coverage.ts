@@ -156,7 +156,10 @@ export const due = (rows: ReadonlyArray<SessionMessage.Info>) => {
       SessionNotice.marker(row.metadata)?.producer === "opencode" &&
       SessionNotice.marker(row.metadata)!.key.startsWith("snapshot:"),
   )
-  const recovered = rows.findLastIndex((row) => row.type === "assistant" && row.snapshotNotice?.resumed === true)
+  const recovered = rows.findLastIndex(
+    (row) =>
+      row.type === "assistant" && (row.snapshotNotice?.resumed === true || row.snapshotCoverage?.status === "covered"),
+  )
   const affected = rows.flatMap((row, index) =>
     row.type === "assistant" && row.snapshotCoverage?.status === "uncovered" ? [{ row, index }] : [],
   )
