@@ -15373,6 +15373,16 @@
           },
           "encoding": {
             "$ref": "#/components/schemas/Provider.Encoding"
+          },
+          "notices": {
+            "type": "object",
+            "properties": {
+              "requestOnly": {
+                "type": "string",
+                "enum": ["allow", "refuse"]
+              }
+            },
+            "additionalProperties": false
           }
         },
         "allOf": [
@@ -15587,6 +15597,16 @@
           },
           "encoding": {
             "$ref": "#/components/schemas/Provider.Encoding"
+          },
+          "notices": {
+            "type": "object",
+            "properties": {
+              "requestOnly": {
+                "type": "string",
+                "enum": ["allow", "refuse"]
+              }
+            },
+            "additionalProperties": false
           }
         },
         "allOf": [
@@ -18042,6 +18062,16 @@
           "package": {
             "type": "string"
           },
+          "notices": {
+            "type": "object",
+            "properties": {
+              "default": {
+                "type": "string",
+                "enum": ["allow", "refuse"]
+              }
+            },
+            "additionalProperties": false
+          },
           "settings": {
             "$ref": "#/components/schemas/Model.Settings"
           },
@@ -18157,6 +18187,16 @@
           },
           "encoding": {
             "$ref": "#/components/schemas/Provider.Encoding"
+          },
+          "notices": {
+            "type": "object",
+            "properties": {
+              "requestOnly": {
+                "type": "string",
+                "enum": ["allow", "refuse"]
+              }
+            },
+            "additionalProperties": false
           }
         },
         "allOf": [
@@ -19205,6 +19245,16 @@
           },
           "encoding": {
             "$ref": "#/components/schemas/Provider.Encoding"
+          },
+          "notices": {
+            "type": "object",
+            "properties": {
+              "requestOnly": {
+                "type": "string",
+                "enum": ["allow", "refuse"]
+              }
+            },
+            "additionalProperties": false
           }
         },
         "allOf": [

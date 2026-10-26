@@ -375,9 +375,14 @@ export type ProviderSettings = {
   compaction?: ProviderCompaction
   transport?: ProviderTransport
   encoding?: ProviderEncoding
+  notices?: { requestOnly?: "allow" | "refuse" }
 } & { [x: string]: any }
 
-export type ModelSettings = { compaction?: ProviderCompaction; encoding?: ProviderEncoding } & { [x: string]: any }
+export type ModelSettings = {
+  compaction?: ProviderCompaction
+  encoding?: ProviderEncoding
+  notices?: { requestOnly?: "allow" | "refuse" }
+} & { [x: string]: any }
 
 export type ConfigProviderSettings = {
   timeout?: number | false
@@ -386,11 +391,14 @@ export type ConfigProviderSettings = {
   compaction?: ProviderCompaction
   transport?: ProviderTransport
   encoding?: ProviderEncoding
+  notices?: { requestOnly?: "allow" | "refuse" }
 } & { [x: string]: JsonValue | null }
 
-export type ConfigModelSettings = { compaction?: ProviderCompaction; encoding?: ProviderEncoding } & {
-  [x: string]: JsonValue | null
-}
+export type ConfigModelSettings = {
+  compaction?: ProviderCompaction
+  encoding?: ProviderEncoding
+  notices?: { requestOnly?: "allow" | "refuse" }
+} & { [x: string]: JsonValue | null }
 
 export type PermissionRule = { action: string; resource: string; effect: PermissionEffect }
 
@@ -2161,6 +2169,7 @@ export type ModelInfo = {
   name: string
   compatibility?: ModelCompatibility
   package?: string
+  notices?: { default?: "allow" | "refuse" }
   settings?: ModelSettings
   headers?: { [x: string]: string }
   body?: { [x: string]: any }
