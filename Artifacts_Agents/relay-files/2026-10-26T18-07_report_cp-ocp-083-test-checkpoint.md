@@ -6,6 +6,16 @@
 
 ---
 
+## Latest checkpoint: both production repairs received and discriminator-verified
+
+This section supersedes the pending-repair statements in the earlier checkpoint record below. Caller fix `4055e2b17ad8e3e8c8365a12a7153eecd2e8c72f` was cherry-picked as `8c2d1180b41a7cf3e6db3020bbe10a34ac107666`, without duplicating the original production commit.
+
+- `tmp/cp083/repairs`: strengthened native never-ending-command T8d and exact failed-form T11 **2 pass / 0 fail**, 12 assertions. The registration job cancels and its observer ends; the failure report contains both LAST_REPLY provenance and EARLIER_WORK.
+- `tmp/cp083/repaired-types`: Core `typecheck:tsc` **PASS** on the repaired pin.
+- `tmp/cp083/repaired-mutants`: new `registration-cancel` guard removal and the `undelivered` removal both genuinely turn their selected test red; both production buffers restored byte-for-byte. The original 12 were already executed in `mutants2`; this adds the thirteenth and requalifies T11 against its now-green stronger baseline. The mutation runner accepts optional IDs for bounded reruns.
+- **Still not run:** the entire 43-case file on 4055 after these two production repairs; all thirteen mutations as one run on 4055; correctly placed sibling-suite regression rerun; Full/native/Opus acceptance. The earlier 43/0 and 86/0 receipts remain precisely scoped to their earlier tree/test form. No all-green final-pin/whole-system claim follows from these focused checks.
+- Retain the worktree. All invoked test/mutation/typecheck children have returned terminal receipts; no test is intentionally left running. Latest checkpoint adds only test instruments and this addendum; no own production repair.
+
 ## Coordinates and authority
 
 Only the delegated `cp-ocp-083-tests/worktree`, branch `agent/cp-ocp-083-tests`, was edited. Base was `ee0e63d5ea5c8e4ca1fcddd115265fe67c53ed26`. Production `e75f0953d1b683dfdd451c371f396a5dfa96ff5c` was cherry-picked as `65a1f9a24bde53c31db4220270b52006994e7f5c`; the earlier message-only commit has an identical tree. No production edits are retained. No merge, launch, credentials, paid route, production DB, or cleanup was performed.

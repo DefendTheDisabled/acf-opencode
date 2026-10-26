@@ -32,7 +32,7 @@ $arguments = @(switch ($Action) {
   'Install' { @('install','--no-env-file','--backend=copyfile','--frozen-lockfile','--ignore-scripts','--filter','opencode','--filter','@opencode/core','--filter','@opencode/tui','--filter','@opencode/client') }
   'Test' { @('run','--no-env-file',"$worktree\packages\core\script\test.ts",'--no-env-file') + $TestArgument }
   'Typecheck' { @('run','--no-env-file','typecheck:tsc') }
-  'Mutate' { @('run','--no-env-file',"$worktree\packages\core\test\cp083-mutants.ts") }
+  'Mutate' { @('run','--no-env-file',"$worktree\packages\core\test\cp083-mutants.ts") + $TestArgument }
   'Format' { @('run','--no-env-file',"$worktree\node_modules\prettier\bin\prettier.cjs",'--write') + $TestArgument }
 })
 $start = [System.Diagnostics.ProcessStartInfo]::new()

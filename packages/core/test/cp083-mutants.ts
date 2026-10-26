@@ -114,10 +114,15 @@ const patches = [
     test: "T-1 registered hooks",
     edits: [[shell, "delete properties.attach", "// mutation: keep attach visible"]],
   },
+  {
+    id: "registration-cancel",
+    test: "T-8d interruption",
+    edits: [[shell, "Effect.onError(() => jobs.cancel(job.id, { generation: job.generation }).pipe(Effect.ignore)),", "Effect.tap(() => Effect.void),"]],
+  },
 ] as const
 
 const result: Array<{ id: string; code: number; red: boolean; restored: boolean }> = []
-for (const patch of patches) {
+for (const patch of patches.filter((patch) => process.argv.length <= 2 || process.argv.slice(2).includes(patch.id))) {
   const files = new Map<string, Buffer>()
   for (const [relative] of patch.edits) {
     const file = path.join(core, relative)
