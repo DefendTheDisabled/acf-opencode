@@ -120,7 +120,7 @@ export interface Resolved {
   readonly limit: Info["limit"]
   /** Model policy overrides the provider policy; omitted means summary compaction. */
   readonly compaction?: Provider.Compaction
-  readonly notices?: Provider.Notices & { readonly default?: "allow" | "refuse" }
+  readonly notices?: NonNullable<Provider.Settings["notices"]> & { readonly default?: "allow" | "refuse" }
   /** Provider transport policy; omitted means HTTP. */
   readonly transport?: Provider.Transport
   /** Milliseconds without streamed data before a WebSocket exchange fails; `false` disables the limit. */

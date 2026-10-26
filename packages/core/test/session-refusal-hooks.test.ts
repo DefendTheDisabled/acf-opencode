@@ -8,6 +8,8 @@ import { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
 import { Location } from "@opencode/core/location"
+import { Model } from "@opencode/core/model"
+import { Provider } from "@opencode/core/provider"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Project } from "@opencode/core/project"
@@ -69,8 +71,8 @@ const sessionFor = (id: string) =>
     time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
     location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
   })
-const modelFor = (provider: string, policy: "allow" | "refuse") =>
-  SessionRunnerModel.resolved(
+const modelFor = (provider: string, policy: "allow" | "refuse") => {
+  const resolved = SessionRunnerModel.resolved(
     AnthropicMessages.route
       .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
       .model({ id: "claude-sonnet-4-5", provider }),
@@ -81,6 +83,9 @@ const modelFor = (provider: string, policy: "allow" | "refuse") =>
       notices: { default: policy },
     },
   )
+  // Catalog aliases can differ from the route's physical provider; hooks filter the catalog identity.
+  return { ...resolved, ref: Model.Ref.make({ ...resolved.ref, providerID: Provider.ID.make(provider) }) }
+}
 const history = () => [
   Message.make({ id: "msg_1", role: "user", content: "first question" }),
   Message.make({ id: "msg_2", role: "assistant", content: "first answer" }),

@@ -232,7 +232,7 @@ it.effect(
       expect(calibration).toEqual(
         emitting ? { policy: "undefined", guarded: "undefined" } : { policy: "function", guarded: "function" },
       )
-      const cases = []
+      const cases: Array<{ name: string; prepared: string; body: string }> = []
       for (const sample of samples) {
         const first = yield* run(sample, false)
         expect(yield* run(sample, false)).toEqual(first)
@@ -250,7 +250,7 @@ it.effect(
         JSON.parse(yield* Effect.promise(() => fs.readFile(filename, "utf8"))),
       )
       expect(golden.calibration).toEqual({ policy: "undefined", guarded: "undefined" })
-      expect(cases).toEqual(golden.cases)
+      expect(cases).toEqual([...golden.cases])
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   30_000,
 )

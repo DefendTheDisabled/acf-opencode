@@ -83,6 +83,7 @@ export const guard = (
         title: "Request-only content",
         message: `${plugin} added content this model receives only once; OpenCode removed it because ${event.model.id} refuses request-only content. Details are in the log.`,
         variant: "warning",
+        duration: 5000,
       })
       .pipe(Effect.ignore)
   })

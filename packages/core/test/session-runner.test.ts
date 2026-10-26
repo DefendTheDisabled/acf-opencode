@@ -50,6 +50,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { Snapshot } from "@opencode/core/snapshot"
 import { SessionEvent } from "@opencode/core/session/event"
+import { StepFailedError } from "@opencode/core/session/error"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
@@ -498,6 +499,7 @@ const kernel = Layer.unwrap(
       }),
     )
     const jobs = Layer.mock(Job.Service)({
+      version: () => 0,
       get: (id) =>
         Effect.suspend(() => {
           if (id !== sessionID || !state.attachedEnabled) return Effect.undefined
@@ -537,23 +539,25 @@ const kernel = Layer.unwrap(
       ),
       pendingBackground: Effect.succeed([]),
     })
-    const persistentBus = Layer.effect(
-      Bus.Service,
-      Effect.gen(function* () {
-        const base = yield* Bus.Service.pipe(Effect.provide(Bus.configured({ persist: true })))
-        const publish: Bus.Interface["publish"] = (definition, data, options) => {
-          if (state.noticeFailure && definition.type === SessionEvent.Synthetic.type) {
-            const payload = Schema.decodeUnknownOption(SessionEvent.Synthetic.data)(data)
-            const marker = Option.isSome(payload) ? SessionNotice.marker(payload.value.metadata) : undefined
-            if (marker?.producer === "opencode" && marker.key.startsWith(state.noticeFailure)) {
-              state.noticeFailures++
-              return Effect.die(new Error(`Injected host notice store failure: ${state.noticeFailure}`))
+    const persistentBus = Bus.configured({ persist: true }).mapLayer((layer) =>
+      Layer.effect(
+        Bus.Service,
+        Effect.gen(function* () {
+          const base = yield* Bus.Service
+          const publish: Bus.Interface["publish"] = (definition, data, options) => {
+            if (state.noticeFailure && definition.type === SessionEvent.Synthetic.type) {
+              const payload = Schema.decodeUnknownOption(SessionEvent.Synthetic.data)(data)
+              const marker = Option.isSome(payload) ? SessionNotice.marker(payload.value.metadata) : undefined
+              if (marker?.producer === "opencode" && marker.key.startsWith(state.noticeFailure)) {
+                state.noticeFailures++
+                return Effect.die(new Error(`Injected host notice store failure: ${state.noticeFailure}`))
+              }
             }
+            return base.publish(definition, data, options)
           }
-          return base.publish(definition, data, options)
-        }
-        return Bus.Service.of({ ...base, publish })
-      }),
+          return Bus.Service.of({ ...base, publish })
+        }),
+      ).pipe(Layer.provide(layer)),
     )
     const promptModels = Layer.mock(Model.Service, {
       get: () => Effect.undefined,
@@ -843,7 +847,7 @@ const loadAttachedStatus = Effect.gen(function* () {
   )
   yield* AcfDelegation.Plugin.effect(
     host({
-      tool: { transform: () => Effect.succeed({ dispose: Effect.void }) },
+      tool: { ...host().tool, transform: () => Effect.succeed({ dispose: Effect.void }) },
       session: {
         hook: (name, callback, options) =>
           hooks.register("session", name, callback, options, {
@@ -973,7 +977,7 @@ const t20hooks = (s: Scenario) =>
       (event) =>
         Effect.sync(() => {
           trace.order.push("builtin")
-          expect(event).toBe(trace.shared)
+          expect(trace.shared).toBe(event)
         }),
       undefined,
       builtin,
@@ -1109,7 +1113,7 @@ if (t20input)
   t20it.effect(
     "CP075_T20A_CHILD",
     Effect.gen(function* () {
-      expect(path.dirname(t20input)).toBe(process.env.CP075_T20A_ROOT)
+      expect(process.env.CP075_T20A_ROOT).toBe(path.dirname(t20input))
       expect(path.basename(t20input)).toBe("input.json")
       const packet = Schema.decodeUnknownSync(T20Packet)(yield* Effect.promise(() => Bun.file(t20input).json()))
       const s = yield* setup
@@ -1133,7 +1137,7 @@ if (t20input)
         .pipe(Effect.orDie)
       const transfer = yield* SessionTransfer.Service
       expect(t20export(yield* transfer.export({ sessionID }))).toBe(t20export(packet.data))
-      expect(yield* t20positions(s)).toEqual(packet.positions)
+      expect(yield* t20positions(s)).toEqual([...packet.positions])
       const trace = yield* t20hooks(s)
       const result = {
         pid: process.pid,
@@ -1401,12 +1405,9 @@ describe("refusing primary requests (CP-ocp-075)", () => {
       yield* s.admit("A required host notice cannot be stored")
       const runner = yield* SessionRunner.Service
       const error = yield* runner.drain({ sessionID, force: false }).pipe(Effect.flip)
-      expect(error).toMatchObject({
-        _tag: "StepFailedError",
-        error: {
-          message: expect.stringContaining("Injected host notice store failure"),
-        },
-      })
+      expect(Schema.is(StepFailedError)(error)).toBe(true)
+      if (error._tag !== "Session.StepFailedError") return yield* Effect.die("Expected typed host-store failure")
+      expect(error.error.message).toContain("Injected host notice store failure")
       expect(s.noticeFailures).toBe(1)
       expect(s.requests).toHaveLength(0)
     })
@@ -1432,7 +1433,7 @@ describe("refusing primary requests (CP-ocp-075)", () => {
     yield* s.admit("The status is now known due")
     const runner = yield* SessionRunner.Service
     const error = yield* runner.drain({ sessionID, force: false }).pipe(Effect.flip)
-    expect(error).toMatchObject({ _tag: "StepFailedError" })
+    expect(Schema.is(StepFailedError)(error)).toBe(true)
     expect(s.noticeFailures).toBe(1)
     expect(s.requests).toHaveLength(1)
   })
@@ -1535,7 +1536,7 @@ describe("refusing primary requests (CP-ocp-075)", () => {
       )
       yield* s.runPrompt("Continue at the step limit")
       expect(s.requests).toHaveLength(2)
-      const history = yield* s.messages
+      const history = yield* s.session.messages({ sessionID, order: "asc" })
       const first = history.find((message) => message.type === "assistant")!
       const notices = history.filter(SessionNotice.is)
       expect(notices).toHaveLength(1)

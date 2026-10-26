@@ -78,7 +78,11 @@ describe("SessionModelRequest request tail (CP-ocp-063)", () => {
       for (const hook of ["context", "compaction", "generate", "title"] as const)
         yield* hooks.register("session", hook, (event) =>
           Effect.sync(() => {
-            seen.push([hook, event.notices, typeof event.declare])
+            seen.push([
+              hook,
+              "notices" in event ? event.notices : undefined,
+              "declare" in event ? typeof event.declare : "undefined",
+            ])
             event.messages.push(Message.user("undeclared addition"))
             event.tail?.push(Message.user("volatile tail"))
           }),

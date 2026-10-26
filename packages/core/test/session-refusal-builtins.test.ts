@@ -48,7 +48,7 @@ import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { WebSearchTool } from "@opencode/core/tool/plugin/websearch"
 import { WebSearch } from "@opencode/core/websearch"
-import { DateTime, Effect, Layer, Stream, Types } from "effect"
+import { DateTime, Effect, FileSystem, Layer, Stream, Types } from "effect"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 import { agentHost, host, modelHost } from "./plugin/host"
@@ -112,6 +112,7 @@ const privateGlobal = Layer.effect(
 ).pipe(Layer.provide(tempGlobalLayer))
 // Initializers acquire these execution services, but context callbacks never execute their operations.
 // Unexpected mock operations fail; no native tool execution graph is acquired.
+const memory = Environment.makeMemoryDriver()
 const it = testEffect(
   Layer.mergeAll(
     privateGlobal,
@@ -119,15 +120,17 @@ const it = testEffect(
     LayerNode.compile(PluginHooks.node),
     Layer.succeed(Location.Service, host().location),
     Layer.mock(Bus.Service, { subscribe: () => Stream.empty }),
-    Layer.mock(Environment.Service, {}),
+    Layer.mock(Environment.Service, { files: Environment.makeFiles(memory), spawner: memory.spawner }),
     Layer.mock(FileAccess.Service, {}),
-    Layer.mock(FileMutation.Service, {}),
+    Layer.mock(FileMutation.Service, { withLock: () => unexpected() }),
     Layer.mock(Form.Service, {}),
     Layer.mock(Formatter.Service, {}),
-    Layer.mock(FSUtil.Service, {}),
-    Layer.mock(Job.Service, {}),
+    Layer.mock(FSUtil.Service, { ...FileSystem.makeNoop({}), globMatch: () => unexpected() }),
+    Layer.mock(Job.Service, { version: () => 0 }),
     Layer.mock(Permission.Service, {}),
-    Layer.mock(Session.Service, {}),
+    Layer.mock(Session.Service, {
+      revert: { stage: () => unexpected(), clear: () => unexpected(), commit: () => unexpected() },
+    }),
     Layer.mock(Shell.Service, {}),
   ),
 )
@@ -360,13 +363,19 @@ const fixture = Effect.fnUntraced(function* () {
           }),
       },
     })
-    yield* plugin.effect(context).pipe(Effect.provide(captured))
+    type Services<T> = T extends Effect.Effect<unknown, unknown, infer R> ? R : never
+    const initialize: Effect.Effect<
+      void,
+      never,
+      Services<ReturnType<(typeof plugins)[number]["effect"]>>
+    > = plugin.effect(context)
+    yield* initialize.pipe(Effect.provide(captured))
     initialized.push(plugin.id)
   }
   expect(initialized).toHaveLength(16)
   expect(initialized).toEqual([...new Set(ROSTER.map((slot) => slot[0]))])
   expect(registered).toHaveLength(17)
-  expect(registered).toEqual(ROSTER)
+  expect(registered).toEqual([...ROSTER])
   expect(methods).toEqual(["chatgpt-browser", "chatgpt-headless"])
   const notice = (key: string, text: string) =>
     Message.make({
