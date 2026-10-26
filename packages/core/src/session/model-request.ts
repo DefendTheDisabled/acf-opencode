@@ -37,6 +37,7 @@ import { Tool } from "../tool.js"
 import { SessionAffinity } from "./affinity.js"
 import { SessionModelTransport } from "./model-transport.js"
 import { SessionRunnerModel } from "./runner/model.js"
+import { MAX_STEPS_PROMPT } from "./runner/max-steps.js"
 import { SessionSchema } from "./schema.js"
 import { SessionSystemPrompt } from "./system-prompt.js"
 import { toLLMMessagesWithSources } from "./runner/to-llm-message.js"
@@ -327,11 +328,25 @@ export const layer = Layer.effect(
         modelHook.baseURL !== undefined && modelHook.baseURL !== baseURL
           ? base.model.route.with({ endpoint: { baseURL: modelHook.baseURL } })
           : base.model.route
+      // The warning used to end assistant. Preserve Copilot initiation without changing its general tail policy.
+      const last = base.messages.at(-1)
+      const warning =
+        model.ref.providerID === "github-copilot" &&
+        last?.role === "user" &&
+        last.requestOnly === true &&
+        last.content.length === 1 &&
+        last.content[0]?.type === "text" &&
+        last.content[0].text === MAX_STEPS_PROMPT
+      const headers = warning ? { ...modelHook.headers } : modelHook.headers
+      if (warning) {
+        for (const key of Object.keys(headers)) if (key.toLowerCase() === "x-initiator") delete headers[key]
+        headers["x-initiator"] = "agent"
+      }
       const request = LLMRequest.update(base, {
         model: route === base.model.route ? base.model : LanguageModel.update(base.model, { route }),
         http: new HttpOptions({
           ...base.http,
-          headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers,
+          headers: Object.keys(headers).length === 0 ? undefined : headers,
         }),
       })
       const hasHttpHooks =

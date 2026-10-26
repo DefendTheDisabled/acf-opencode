@@ -1,5 +1,8 @@
 import { describe, expect } from "bun:test"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { AnthropicMessages, OpenAIChat, OpenAIResponses } from "@opencode/ai/protocols"
+import { LanguageModel, Message } from "@opencode/ai"
+import { compileRequest } from "@opencode/ai/route/client"
+import { App } from "@opencode/core/app"
 import { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
@@ -8,11 +11,15 @@ import { Model } from "@opencode/schema/model"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { Location } from "@opencode/core/location"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHost } from "@opencode/core/plugin/host"
+import { copilotFetch, GithubCopilotPlugin } from "@opencode/core/plugin/provider/github-copilot"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { MAX_STEPS_PROMPT } from "@opencode/core/session/runner/max-steps"
 import { DateTime, Effect, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { testEffect } from "./lib/effect"
@@ -42,6 +49,90 @@ const transport = SessionModelTransport.Service.of({
 })
 
 describe("SessionModelRequest HTTP hooks", () => {
+  for (const [name, protocol, endpoint] of [
+    ["chat", OpenAIChat, "chat/completions"],
+    ["responses", OpenAIResponses, "responses"],
+    ["messages", AnthropicMessages, "messages"],
+  ] as const)
+    it.effect(`CP-081 keeps Copilot ${name} host step limits agent-initiated, not confusable user text`, () =>
+      Effect.gen(function* () {
+        yield* GithubCopilotPlugin.effect(yield* PluginHost.make(yield* Plugin.Service))
+        const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+        const selected = SessionRunnerModel.resolved(
+          LanguageModel.make({ id: "test", provider: "github-copilot", route: protocol.route }),
+          {
+            capabilities: { tools: true, input: ["text"], output: ["text"] },
+            cost: [],
+            limit: { context: 200_000, output: 32_000 },
+          },
+        )
+        const host = Message.make({ role: "user", content: MAX_STEPS_PROMPT, requestOnly: true })
+        const seen: Headers[] = []
+        const send = copilotFetch(
+          "test",
+          async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            seen.push(new Headers(init?.headers))
+            return Response.json({ ok: true })
+          },
+          App.make({ name: "test", version: "1.2.3", channel: "test" }),
+        )
+        for (const [messages, expected] of [
+          [[host], "agent"], // Immediate limit: no preceding assistant is required.
+          [[Message.user(MAX_STEPS_PROMPT)], "user"], // Identical text, same position, real user provenance.
+          [[Message.make({ role: "user", content: "other host text", requestOnly: true })], "user"],
+          [[host, Message.user("a real later prompt")], "user"],
+          [[host, Message.make({ role: "user", content: "another request-only tail", requestOnly: true })], "user"],
+        ] as const) {
+          const prepared = yield* requests.primary({
+            session,
+            agent: Agent.ID.make("build"),
+            model: selected,
+            system: [],
+            messages: [...messages],
+          })
+          const compiled = yield* compileRequest(prepared.request)
+          yield* Effect.promise(() =>
+            send(`https://api.githubcopilot.com/v1/${endpoint}`, {
+              method: "POST",
+              headers: prepared.request.http?.headers,
+              body: JSON.stringify(compiled.body),
+            }),
+          )
+          expect(seen.at(-1)?.get("x-initiator")).toBe(expected)
+        }
+        // Before C2, the assistant body escalated even an explicitly user-labelled header, in any casing.
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "model.request", (event) =>
+          Effect.sync(() => {
+            event.headers["X-Initiator"] = "user"
+          }),
+        )
+        const explicit = yield* requests.primary({
+          session,
+          agent: Agent.ID.make("build"),
+          model: selected,
+          system: [],
+          messages: [host],
+        })
+        expect(new Headers(explicit.request.http?.headers).get("x-initiator")).toBe("agent")
+        const external = yield* requests.primary({
+          session,
+          agent: Agent.ID.make("build"),
+          model: SessionRunnerModel.resolved(
+            LanguageModel.make({ id: "test", provider: "test", route: protocol.route }),
+            {
+              capabilities: { tools: true, input: ["text"], output: ["text"] },
+              cost: [],
+              limit: { context: 200_000, output: 32_000 },
+            },
+          ),
+          system: [],
+          messages: [host],
+        })
+        expect(new Headers(external.request.http?.headers).get("x-initiator")).toBe("user")
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+    )
+
   it.effect("CP-074 S10 exposes the response and API model identity, not a catalog alias", () =>
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service

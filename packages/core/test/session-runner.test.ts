@@ -7396,7 +7396,11 @@ describe("SessionRunnerLLM", () => {
         agent.steps = 2
       }),
     )
-    s.currentModel = AnthropicMessages.route.model({ id: "claude-opus-5-5", provider: "fake" })
+    s.currentModel = LanguageModel.make({
+      id: "claude-opus-5-5",
+      provider: "github-copilot",
+      route: AnthropicMessages.route,
+    })
     yield* s.admit("Finish at the limit")
 
     yield* s.llm.push(
@@ -7429,6 +7433,8 @@ describe("SessionRunnerLLM", () => {
       role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
+    expect(String(s.requests[1]?.model.provider)).toBe("github-copilot")
+    expect(s.requests[1]?.http?.headers?.["x-initiator"]).toBe("agent")
     // CP-ocp-063: the warning is request-only, so cache placement skips it; the conversation before it is not.
     expect(s.requests[1]?.messages.at(-1)?.requestOnly).toBe(true)
     expect(s.requests[1]?.messages.slice(0, -1).some((message) => message.requestOnly === true)).toBe(false)
