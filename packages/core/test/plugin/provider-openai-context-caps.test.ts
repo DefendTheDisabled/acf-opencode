@@ -1,5 +1,8 @@
 import { describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
+import { Document, Info } from "@opencode/schema/config"
+import { Config } from "@opencode/core/config"
+import { ConfigProviderPlugin } from "@opencode/core/config/plugin/provider"
 import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
 import { Model } from "@opencode/core/model"
@@ -17,7 +20,7 @@ const full = { context: 1_050_000, input: 922_000, output: 128_000 }
 const setup = Effect.fn(function* (value: Credential.Value) {
   const catalog = yield* Provider.Service
   yield* catalog.transform((catalog) => {
-    for (const id of ["gpt-5.5", "gpt-5.6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-7"])
+    for (const id of ["gpt-5.5", "gpt-5.6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-7"])
       catalog.models.update(Provider.ID.openai, Model.ID.make(id), (model) => {
         model.limit = full
       })
@@ -60,10 +63,48 @@ describe("OpenAIContextCapsPlugin", () => {
         expect(yield* limit("gpt-5.5")).toEqual(legacy)
         expect(yield* limit("gpt-5.6-sol")).toEqual(legacy)
         expect(yield* limit("gpt-6-luna")).toEqual(legacy)
+        expect(yield* limit("gpt-6-astra")).toEqual(legacy)
         expect(yield* limit("gpt-6.1-sol")).toEqual(current)
         expect(yield* limit("gpt-6.1-sol-fast")).toEqual(current)
         expect(yield* limit("gpt-7")).toEqual(current)
         expect(yield* limit("gpt-6.2-mini")).toEqual(legacy)
+      }),
+    )
+
+  for (const methodID of ["chatgpt-browser", "chatgpt-headless", "chatgpt-token-sharing"])
+    it.effect(`explicit Astra limits override the signed-in ${methodID} cap`, () =>
+      Effect.gen(function* () {
+        yield* setup(oauth(methodID))
+        const legacy = { context: 400_000, input: 272_000, output: 128_000 }
+        const current = { context: 628_000, input: 500_000, output: 128_000 }
+        // Positive and confusable negative traverse the same active cap, before the real late config transform.
+        expect(yield* limit("gpt-6-astra")).toEqual(legacy)
+        const plugin = yield* Plugin.Service
+        yield* ConfigProviderPlugin.Plugin.effect(yield* PluginHost.make(plugin)).pipe(
+          Effect.provide(
+            Config.testLayer([
+              new Document({
+                type: "document",
+                info: Schema.decodeUnknownSync(Info)({
+                  providers: {
+                    openai: {
+                      models: {
+                        "gpt-6-astra": { limit: current },
+                        "gpt-6.1-sol": { limit: current },
+                        "gpt-5.6-sol": { limit: legacy },
+                        "gpt-6-luna": { limit: { context: current.context } },
+                      },
+                    },
+                  },
+                }),
+              }),
+            ]),
+          ),
+        )
+        expect(yield* limit("gpt-6-astra")).toEqual(current)
+        expect(yield* limit("gpt-6.1-sol")).toEqual(current)
+        expect(yield* limit("gpt-5.6-sol")).toEqual(legacy)
+        expect(yield* limit("gpt-6-luna")).toEqual({ ...legacy, context: current.context })
       }),
     )
 
@@ -72,6 +113,7 @@ describe("OpenAIContextCapsPlugin", () => {
       yield* setup(Credential.Key.make({ type: "key", key: "sk-test" }))
 
       expect(yield* limit("gpt-5.6-sol")).toEqual(full)
+      expect(yield* limit("gpt-6-astra")).toEqual(full)
       expect(yield* limit("gpt-6.1-sol")).toEqual(full)
     }),
   )
