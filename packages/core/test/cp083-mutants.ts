@@ -2,7 +2,7 @@
 import path from "path"
 import fs from "node:fs/promises"
 
-if (process.env.CP083_MUTATE !== "1") throw new Error("Invoke through cp083-run.ps1 -Action Mutate")
+if (process.env.CP083_MUTATE !== "1") throw new Error("Invoke through the isolated CP-ocp-083 Invoke-Check.ps1 wrapper")
 const core = path.resolve(import.meta.dir, "..")
 const out = process.env.CP083_EVIDENCE!
 const job = "src/session/subagent-job.ts"
@@ -117,7 +117,18 @@ const patches = [
   {
     id: "registration-cancel",
     test: "T-8d interruption",
-    edits: [[shell, "Effect.onError(() => jobs.cancel(job.id, { generation: job.generation }).pipe(Effect.ignore)),", "Effect.tap(() => Effect.void),"]],
+    edits: [
+      [
+        shell,
+        "Effect.onError(() => jobs.cancel(job.id, { generation: job.generation }).pipe(Effect.ignore)),",
+        "Effect.tap(() => Effect.void),",
+      ],
+    ],
+  },
+  {
+    id: "ctrlb-receipt",
+    test: "T-8 Ctrl\\+B keeps.*attach=true",
+    edits: [[shell, "attached ? result.info.notificationID : undefined", "undefined"]],
   },
 ] as const
 

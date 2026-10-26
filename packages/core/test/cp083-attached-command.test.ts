@@ -43,8 +43,16 @@ const config = (on = true) => ({
 const command = process.platform === "win32" ? "[Console]::Out.WriteLine('GRANTED')" : "printf 'GRANTED\\n'"
 const text = (result: { content?: ReadonlyArray<{ type: string; text?: string }> }) =>
   result.content?.map((part) => part.text ?? "").join("\n") ?? ""
-const world = (steps: Record<string, readonly Responder[]> = {}, on = true) =>
-  newWorld({ trace: makeTrace("cp083"), shell: true, retry: [], config: config(on), rootPrompt: "[[R]] caller", steps })
+const world = (steps: Record<string, readonly Responder[]> = {}, on = true, controls?: Controls) =>
+  newWorld({
+    trace: makeTrace("cp083"),
+    shell: true,
+    retry: [],
+    controls,
+    config: config(on),
+    rootPrompt: "[[R]] caller",
+    steps,
+  })
 
 // Instrument an existing instance boundary, with scoped restoration. No module mocks or product test seams.
 const replace = <O extends object, K extends keyof O>(object: O, key: K, value: O[K]) =>
@@ -816,9 +824,7 @@ describe("CP-083 observer handoff", () => {
         command: process.platform === "win32" ? "Start-Sleep -Seconds 600" : "sleep 600",
         background: true,
         attach: true,
-      }).pipe(
-        Effect.forkChild({ startImmediately: true }),
-      )
+      }).pipe(Effect.forkChild({ startImmediately: true }))
       yield* w.controls.reached("registered")
       yield* Fiber.interrupt(call)
       expect(state.handoff).toBeDefined()
@@ -832,9 +838,18 @@ describe("CP-083 observer handoff", () => {
   for (const attach of [false, true])
     it.live(`T-8 Ctrl+B keeps the foreground command's attach=${attach} choice`, () =>
       Effect.gen(function* () {
-        const w = yield* world({
-          C: [() => callTool("shell", { command, attach }), () => say("WAITING"), () => say("AFTER-RESULT")],
-        })
+        const controls = new Controls()
+        const w = yield* world(
+          {
+            C: [
+              () => callTool("shell", { command, attach }),
+              () => gatedSay(controls, "receipt", "WAITING"),
+              () => say("AFTER-RESULT"),
+            ],
+          },
+          true,
+          controls,
+        )
         yield* gateShell(w)
         yield* blocked(w)
         const ack = yield* acknowledgements(w)
@@ -845,6 +860,23 @@ describe("CP-083 observer handoff", () => {
         const owner = w.rt.trace.idOf("C") as Session.ID
         const moved = yield* w.rt.jobs.backgroundAll({ sessionID: owner })
         expect(moved).toHaveLength(1)
+        yield* controls.reached("receipt")
+        const part = (yield* w.rt.store.messages({ sessionID: owner, order: "asc" }))
+          .flatMap((row) => (row.type === "assistant" ? row.content : []))
+          .find((part) => part.type === "tool" && part.name === "shell")
+        expect(part).toMatchObject({ type: "tool", state: { status: "completed", metadata: { status: "running" } } })
+        if (part?.type === "tool" && part.state.status === "completed") {
+          if (attach) {
+            expect(part.state.metadata).toMatchObject({ attach: true, notificationID: moved[0]!.notificationID })
+            expect(text(part.state)).toContain("This command is attached")
+          }
+          if (!attach) {
+            expect(part.state.metadata).not.toHaveProperty("attach")
+            expect(part.state.metadata).not.toHaveProperty("notificationID")
+            expect(text(part.state)).not.toContain("This command is attached")
+          }
+        }
+        yield* controls.release("receipt")
         if (!attach) expect(text(yield* Fiber.join(call))).toContain("WAITING")
         yield* w.controls.release("shell:1")
         yield* ack(moved[0]!.notificationID!)

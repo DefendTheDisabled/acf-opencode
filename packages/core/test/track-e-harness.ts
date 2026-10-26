@@ -438,6 +438,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
       SubagentJob.node,
       Tool.node,
       PluginHooks.node,
+      // The optional registration's Effect requirements remain static in this shared node.
       Shell.node, ShellSelect.node, Environment.node, FileAccess.node, FSUtil.node, Global.node, Location.node,
     ],
   })
