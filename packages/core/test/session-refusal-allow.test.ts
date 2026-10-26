@@ -75,7 +75,10 @@ const stringify = (input: unknown) => {
 }
 const projection = (request: LLMRequest, body: unknown) => {
   const route = request.model.route
-  expect(typeof route.endpoint.path).toBe("string")
+  expect(typeof route.endpoint.path).toBe("function")
+  const resolved =
+    typeof route.endpoint.path === "function" ? route.endpoint.path({ request, body }) : route.endpoint.path
+  expect(resolved).toBe(`${AnthropicMessages.PATH}?beta=true`)
   return {
     ...LLMRequest.input(request),
     model: {
@@ -85,7 +88,7 @@ const projection = (request: LLMRequest, body: unknown) => {
         provider: route.provider,
         providerMetadataKey: route.providerMetadataKey,
         protocol: route.protocol,
-        endpoint: route.endpoint,
+        endpoint: { ...route.endpoint, path: { kind: typeof route.endpoint.path, value: resolved } },
         defaults: route.defaults,
         sanitizer: route.sanitizer,
         transport: route.transport.id,
