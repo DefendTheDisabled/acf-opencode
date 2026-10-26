@@ -1,4 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import path from "node:path"
+import { Global } from "@opencode/util/global"
+import { KV } from "@opencode/core/kv"
+import { SessionContext } from "@opencode/core/session/context"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { InstructionBlobTable } from "@opencode/core/session/sql"
+import { tmpdirScoped } from "./fixture/tmpdir"
+import { tempGlobalLayer } from "./fixture/global"
 import {
   AIError,
   CacheHint,
@@ -247,6 +255,8 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     snapshotScope: crypto.randomUUID(),
     compaction,
     replacementCompaction: undefined as SessionRunnerModel.Resolved["compaction"],
+    isolated: false,
+    client: testLLM,
     notices: undefined as SessionRunnerModel.Resolved["notices"],
     replacementNotices: undefined as SessionRunnerModel.Resolved["notices"],
     attachedEnabled: false,
@@ -319,7 +329,7 @@ const transformTools = (registry: Tool.Interface, tools: Readonly<Record<string,
   registry.transform((editor) =>
     Object.entries(tools).forEach(([name, tool]) => editor.add({ ...tool, name, options: options ?? tool.options })),
   )
-const layer = Layer.unwrap(
+const kernel = Layer.unwrap(
   Effect.map(RunnerState, (state) => {
     const modelTransport = Layer.succeed(
       SessionModelTransport.Service,
@@ -578,7 +588,7 @@ const layer = Layer.unwrap(
           }),
         ),
       ),
-      LayerNodePlatform.llmClient.replace(TestLLM.clientLayer.pipe(Layer.provide(testLLM))),
+      LayerNodePlatform.llmClient.replace(TestLLM.clientLayer.pipe(Layer.provide(state.client))),
       SessionRunnerModel.node.replace(models),
       InstructionBuiltIns.node.replace(systemContext),
       InstructionDiscovery.node.replace(instructionContext),
@@ -592,6 +602,7 @@ const layer = Layer.unwrap(
       PluginSupervisor.node.replace(Layer.empty),
       Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
       SessionModelTransport.node.replace(modelTransport),
+      ...(state.isolated ? [Global.node.replace(tempGlobalLayer)] : []),
     ]
     const runnerLayer = AppNodeBuilder.build(SessionRunnerLLM.node, [
       ...replacements,
@@ -658,6 +669,9 @@ const layer = Layer.unwrap(
         SessionExecution.node,
         Session.node,
         SessionTransfer.node,
+        SessionContext.node,
+        KV.node,
+        Global.node,
       ]),
       [
         ...replacements,
@@ -667,7 +681,13 @@ const layer = Layer.unwrap(
       ],
     )
   }),
-).pipe(Layer.provideMerge(Layer.sync(RunnerState, makeRunnerState)), Layer.provideMerge(testLLM))
+)
+const makeLayer = (isolated = false, client = testLLM) =>
+  kernel.pipe(
+    Layer.provideMerge(Layer.sync(RunnerState, () => Object.assign(makeRunnerState(), { isolated, client }))),
+    Layer.provideMerge(client),
+  )
+const layer = makeLayer()
 const it = testEffect(layer)
 const sessionID = Session.ID.make("ses_runner_test")
 const otherSessionID = Session.ID.make("ses_runner_other")
@@ -835,7 +855,462 @@ const loadAttachedStatus = Effect.gen(function* () {
   ).pipe(Effect.provideService(SubagentJob.Service, subagents))
 })
 
+const t20key = "cp075/t20a/fake-plugin-state"
+const T20Saved = Schema.Struct({ producer: Schema.String, stable: Schema.String, volatile: Schema.String })
+const T20Fingerprint = Schema.Struct({
+  messages: Schema.String,
+  body: Schema.String,
+  seen: Schema.Array(Schema.String),
+})
+const T20Result = Schema.Struct({ pid: Schema.Number, guarded: T20Fingerprint, unguarded: T20Fingerprint })
+const T20Packet = Schema.toCodecJson(
+  Schema.Struct({
+    version: Schema.Literal(1),
+    data: SessionTransfer.Data,
+    response: SessionMessage.ID,
+    saved: T20Saved,
+    positions: Schema.Array(Schema.Struct({ id: SessionMessage.ID, seq: Schema.Number })),
+    blobs: Schema.Array(Schema.Struct({ hash: Instructions.Hash, value: Schema.Json })),
+    events: Schema.Array(
+      Schema.Struct({
+        id: Event.ID,
+        type: Schema.String,
+        created: Schema.Number,
+        seq: Schema.Number,
+        aggregateID: Schema.String,
+        data: Schema.Record(Schema.String, Schema.Json),
+      }),
+    ),
+  }),
+)
+const t20data = Schema.toCodecJson(SessionTransfer.Data)
+const t20messages = Schema.toCodecJson(Schema.Array(Message))
+const t20export = (data: SessionTransfer.Data) => JSON.stringify(Schema.encodeSync(t20data)(data))
+const t20positions = (s: Scenario) =>
+  s.db
+    .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+    .from(SessionMessageTable)
+    .where(eq(SessionMessageTable.session_id, sessionID))
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+type T20Trace = {
+  guarded: boolean
+  shared?: SessionHooks["context"]
+  seen: string[]
+  order: string[]
+}
+const t20bootstrap = (s: Scenario) =>
+  Effect.gen(function* () {
+    s.currentModel = AnthropicMessages.route.model({ id: "claude-sonnet-4-5", provider: "anthropic" })
+    s.notices = { default: "refuse" }
+    s.attachedEnabled = true
+    s.attachedRunning = true
+    s.snapshotEnabled = false
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("build"), (agent) => {
+        agent.steps = 1
+      }),
+    )
+  })
+const t20hooks = (s: Scenario) =>
+  Effect.gen(function* () {
+    const hooks = yield* PluginHooks.Service
+    const kv = yield* KV.Service
+    const trace: T20Trace = { guarded: true, seen: [], order: [] }
+    const builtin = { id: "cp075.builtin-witness", builtin: true }
+    yield* hooks.register(
+      "session",
+      "context",
+      (event) =>
+        Effect.sync(() => {
+          trace.shared = event
+        }),
+      undefined,
+      builtin,
+    )
+    yield* hooks.register(
+      "session",
+      "context",
+      (event) =>
+        Effect.gen(function* () {
+          const saved = Schema.decodeUnknownSync(T20Saved)(yield* kv.get(t20key))
+          const rows = yield* s.session.messages({ sessionID, order: "asc" })
+          // Synthetic metadata is not projected onto canonical messages: resolve row IDs from actual stored rows.
+          const ids = rows
+            .filter((row) => SessionNotice.is(row) && SessionNotice.marker(row.metadata)?.producer === saved.producer)
+            .map((row) => row.id)
+          trace.order.push("filter")
+          trace.seen = event.messages.flatMap((message) =>
+            message.id !== undefined && ids.includes(SessionMessage.ID.make(message.id)) ? [message.id] : [],
+          )
+          expect(trace.seen).toHaveLength(3)
+          expect(event === trace.shared).toBe(!trace.guarded)
+          event.declare?.(ids)
+          event.messages = event.messages.filter(
+            (message) => message.id === undefined || !ids.includes(SessionMessage.ID.make(message.id)),
+          )
+          event.declare?.(["cp075.saved-carrier"])
+          event.messages.push(Message.make({ id: "cp075.saved-carrier", role: "user", content: saved.stable }))
+        }).pipe(Effect.orDie),
+      { providerID: "anthropic" },
+      { id: "cp075.declared-filter", builtin: false },
+    )
+    yield* hooks.register("session", "context", (event) =>
+      Effect.gen(function* () {
+        const saved = Schema.decodeUnknownSync(T20Saved)(yield* kv.get(t20key))
+        trace.order.push("unknown")
+        expect(event === trace.shared).toBe(!trace.guarded)
+        event.messages.push(Message.user(`${saved.volatile}:${process.pid}`))
+        event.tail?.push(Message.user(`${saved.volatile}:tail:${process.pid}`))
+      }),
+    )
+    yield* loadAttachedStatus
+    yield* hooks.register(
+      "session",
+      "context",
+      (event) =>
+        Effect.sync(() => {
+          trace.order.push("builtin")
+          expect(event).toBe(trace.shared)
+        }),
+      undefined,
+      builtin,
+    )
+    return trace
+  })
+const t20print = (request: LLMRequest, trace: T20Trace) =>
+  Effect.gen(function* () {
+    expect(trace.order).toEqual(["filter", "unknown", "builtin"])
+    expect(request.metadata?.["opencode.notices.requestOnly"]).toBe("refuse")
+    expect(request.messages.every((message) => message.requestOnly !== true)).toBe(true)
+    expect(trace.shared?.tail ?? []).toHaveLength(0)
+    const compiled = yield* compileRequest(request)
+    yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(compiled.body)
+    return {
+      messages: JSON.stringify(Schema.encodeSync(t20messages)(request.messages)),
+      body: JSON.stringify(compiled.body),
+      seen: [...trace.seen],
+    }
+  })
+const t20prepare = (s: Scenario, trace: T20Trace, response: SessionMessage.ID, guarded: boolean) =>
+  Effect.gen(function* () {
+    trace.guarded = guarded
+    trace.order.length = 0
+    const context = yield* SessionContext.Service
+    const hooks = yield* PluginHooks.Service
+    const run = Effect.gen(function* () {
+      const loaded = yield* context.load(yield* context.select(sessionID))
+      const transcript = SessionModelRequest.baseTranscript({
+        agent: loaded.agent.info,
+        model: loaded.model,
+        tools: loaded.tools,
+        initial: loaded.initial,
+        messages: loaded.messages,
+      })
+      const settings = yield* (yield* SessionCompaction.Service).settings
+      const prepared = yield* context.request.primary({
+        ...transcript,
+        session: loaded.session,
+        agent: loaded.agent.id,
+        model: loaded.model,
+        tools: loaded.tools,
+        assistantMessageID: response,
+        notices: SessionNotice.policy(loaded.model),
+        reused: false,
+        toolChoice: "none",
+        webSocket: "session",
+        tail: [],
+        inputTokens: SessionCompaction.estimatePrompt(loaded),
+        compaction: {
+          auto: settings.auto,
+          buffer: settings.buffer,
+          ceiling: SessionCompaction.ceiling(loaded.model.limit, settings.buffer),
+        },
+      })
+      return yield* t20print(prepared.request, trace)
+    })
+    if (guarded) return yield* run
+    // Local instance only. The PID-escape assertions also prove this is the request's actual hook instance.
+    const bypass: PluginHooks.Interface["triggerGuarded"] = (domain, name, event) => hooks.trigger(domain, name, event)
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const original = hooks.triggerGuarded
+        Object.assign(hooks, { triggerGuarded: bypass })
+        return original
+      }),
+      () => run,
+      (original) =>
+        Effect.sync(() => {
+          Object.assign(hooks, { triggerGuarded: original })
+        }),
+    )
+  })
+const t20child = (root: string, payload: unknown) =>
+  Effect.uninterruptible(
+    Effect.promise(async () => {
+      const input = path.join(root, "input.json")
+      await Bun.write(
+        path.join(root, "test-root-owner.json"),
+        JSON.stringify({
+          purpose: "CP-ocp-075 T-20a fake-transport replay",
+          parentPID: process.pid,
+          owner: "Partner-GPT ses_e8b3157c9ffeD00sWi6tDb2EAl",
+          entry: import.meta.path,
+          credentials: "none copied or used; child environment allowlisted",
+          retention: "owned disposable fixture",
+        }),
+      )
+      await Bun.write(input, JSON.stringify(payload))
+      const env: Record<string, string> = {}
+      for (const key of ["PATH", "Path", "SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"]) {
+        const value = process.env[key]
+        if (value !== undefined) env[key] = value
+      }
+      Object.assign(env, {
+        HOME: root,
+        USERPROFILE: root,
+        OPENCODE_TEST_HOME: root,
+        TEMP: root,
+        TMP: root,
+        TMPDIR: root,
+        OPENCODE_TEST_TMPDIR: root,
+        XDG_DATA_HOME: path.join(root, "data"),
+        XDG_CONFIG_HOME: path.join(root, "config"),
+        XDG_STATE_HOME: path.join(root, "state"),
+        XDG_CACHE_HOME: path.join(root, "cache"),
+        OPENCODE_CONFIG_DIR: path.join(root, "config"),
+        OPENCODE_DB: path.join(root, "child-opencode.db"),
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+        CP075_T20A_INPUT: input,
+        CP075_T20A_ROOT: root,
+      })
+      const child = Bun.spawn({
+        cmd: [process.execPath, "test", "--no-env-file", import.meta.path, "--test-name-pattern", "^CP075_T20A_CHILD$"],
+        cwd: path.dirname(import.meta.dir),
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const result = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ])
+      expect(result[0], result.slice(1).join("\n")).toBe(0)
+      return Schema.decodeUnknownSync(T20Result)(await Bun.file(`${input}.out`).json())
+    }),
+  )
+const t20it = testEffect(makeLayer(true, TestLLM.layer({ fallback: [] })))
+const t20input = process.env.CP075_T20A_INPUT
+if (t20input)
+  t20it.effect(
+    "CP075_T20A_CHILD",
+    Effect.gen(function* () {
+      expect(path.dirname(t20input)).toBe(process.env.CP075_T20A_ROOT)
+      expect(path.basename(t20input)).toBe("input.json")
+      const packet = Schema.decodeUnknownSync(T20Packet)(yield* Effect.promise(() => Bun.file(t20input).json()))
+      const s = yield* setup
+      yield* t20bootstrap(s)
+      yield* KV.Service.use((kv) => kv.set(t20key, packet.saved))
+      if (packet.blobs.length > 0)
+        yield* s.db
+          .insert(InstructionBlobTable)
+          .values([...packet.blobs])
+          .run()
+          .pipe(Effect.orDie)
+      yield* Effect.forEach(packet.events, (event) => s.bus.replay(event), { discard: true })
+      yield* s.db
+        .update(SessionTable)
+        .set({
+          time_created: DateTime.toEpochMillis(packet.data.info.time.created),
+          time_updated: DateTime.toEpochMillis(packet.data.info.time.updated),
+        })
+        .where(eq(SessionTable.id, sessionID))
+        .run()
+        .pipe(Effect.orDie)
+      const transfer = yield* SessionTransfer.Service
+      expect(t20export(yield* transfer.export({ sessionID }))).toBe(t20export(packet.data))
+      expect(yield* t20positions(s)).toEqual(packet.positions)
+      const trace = yield* t20hooks(s)
+      const result = {
+        pid: process.pid,
+        guarded: yield* t20prepare(s, trace, packet.response, true),
+        unguarded: yield* t20prepare(s, trace, packet.response, false),
+      }
+      expect(t20export(yield* transfer.export({ sessionID }))).toBe(t20export(packet.data))
+      yield* Effect.promise(() => Bun.write(`${t20input}.out`, JSON.stringify(result)))
+    }),
+    90_000,
+  )
+if (!t20input)
+  t20it.effect(
+    "T-20a first dispatch and fresh-process reconstruction agree; bypass discriminates",
+    Effect.gen(function* () {
+      const s = yield* setup
+      yield* t20bootstrap(s)
+      const kv = yield* KV.Service
+      yield* kv.set(t20key, { producer: "opencode", stable: "T20 saved filter state", volatile: "T20 per-request pid" })
+      const trace = yield* t20hooks(s)
+      const previous = SessionMessage.ID.make("msg_t20a_previous")
+      const coverage = { status: "uncovered" as const }
+      const presentation = {
+        scope: s.snapshotScope,
+        episode: "t20a",
+        fingerprint: "t20a",
+        condition: "fixture capture failure",
+      }
+      yield* s.bus.publishAll([
+        [
+          SessionEvent.Step.Started,
+          {
+            sessionID,
+            assistantMessageID: previous,
+            agent: Agent.ID.make("build"),
+            model: Model.Ref.make({
+              providerID: Provider.ID.make("anthropic"),
+              id: Model.ID.make("claude-sonnet-4-5"),
+            }),
+            started: 0,
+            snapshotCoverage: coverage,
+            snapshotNotice: presentation,
+          },
+        ],
+        [
+          SessionEvent.Step.Ended,
+          {
+            sessionID,
+            assistantMessageID: previous,
+            finish: "stop",
+            cost: Money.USD.zero,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            snapshotCoverage: coverage,
+            snapshotNotice: presentation,
+          },
+        ],
+        [SessionEvent.Synthetic, { sessionID, text: "Delivered async attachment", metadata: { source: "subagent" } }],
+      ])
+      yield* s.admit("Freeze the first all-notices dispatch")
+      yield* s.llm.push(TestLLM.text("Finish after the freeze", "t20a-finish"))
+      const paused = yield* s.resumePaused
+      expect(s.requests).toHaveLength(1)
+      const first = yield* t20print(s.requests[0]!, trace)
+      const transfer = yield* SessionTransfer.Service
+      const data = yield* transfer.export({ sessionID })
+      const notices = data.messages.filter(
+        (row) => SessionNotice.is(row) && SessionNotice.marker(row.metadata)?.producer === "opencode",
+      )
+      expect(notices.map((row) => SessionNotice.marker(row.metadata)!.key.split(":")[0])).toEqual([
+        "snapshot",
+        "max-steps",
+        "attached-zero",
+      ])
+      expect(first.seen).toEqual(notices.map((row) => row.id))
+      const response = trace.shared?.assistantMessageID
+      if (!response) return yield* Effect.die("Missing original preparation identity")
+      const recorded = yield* s.db
+        .select()
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, sessionID))
+        .orderBy(asc(EventTable.seq))
+        .all()
+        .pipe(Effect.orDie)
+      const packet = {
+        version: 1 as const,
+        data,
+        response,
+        saved: Schema.decodeUnknownSync(T20Saved)(yield* kv.get(t20key)),
+        positions: yield* t20positions(s),
+        blobs: yield* s.db.select().from(InstructionBlobTable).all().pipe(Effect.orDie),
+        events: recorded.map((event) => ({
+          id: event.id,
+          type: event.type,
+          created: event.created,
+          seq: event.seq,
+          aggregateID: event.aggregate_id,
+          data: Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Json))(event.data),
+        })),
+      }
+      const unguarded = yield* t20prepare(s, trace, response, false)
+      const root = yield* tmpdirScoped("cp075-t20a-")
+      const child = yield* t20child(root.path, Schema.encodeSync(T20Packet)(packet))
+      expect(child.pid).not.toBe(process.pid)
+      expect(child.guarded.messages).toBe(first.messages)
+      expect(child.guarded.body).toBe(first.body)
+      expect(child.guarded.seen).toEqual(first.seen)
+      expect(first.messages).toContain(packet.saved.stable)
+      expect(first.messages).not.toContain(packet.saved.volatile)
+      expect(first.body).not.toContain(packet.saved.volatile)
+      expect(unguarded.messages).toContain(`${packet.saved.volatile}:${process.pid}`)
+      expect(child.unguarded.messages).toContain(`${packet.saved.volatile}:${child.pid}`)
+      expect(child.unguarded.messages).not.toBe(unguarded.messages)
+      expect(child.unguarded.body).not.toBe(unguarded.body)
+      expect(s.delegationReads).toBe(0)
+      expect(t20export(yield* transfer.export({ sessionID }))).toBe(t20export(packet.data))
+      expect(yield* t20positions(s)).toEqual(packet.positions)
+      yield* paused.finish
+    }),
+    180_000,
+  )
+
 describe("refusing primary requests (CP-ocp-075)", () => {
+  scenario(
+    "T-23 iv automatic compaction refreshes serving and remints a reused response before writing",
+    function* (s) {
+      s.notices = { default: "refuse" }
+      yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "t23-warm", 3_950))
+      yield* s.runPrompt("Earlier question ".repeat(180))
+      s.requests.length = 0
+      let resolutions = 0
+      s.modelResolveHook = Effect.sync(() => {
+        resolutions++
+      })
+      const hooks = yield* PluginHooks.Service
+      const seen: Array<SessionMessage.ID | undefined> = []
+      yield* hooks.register("session", "retry", (event) =>
+        Effect.sync(() => {
+          event.decision = { retry: true, delay: 0 }
+        }),
+      )
+      yield* hooks.register("session", "context", (event) =>
+        Effect.gen(function* () {
+          seen.push(event.assistantMessageID)
+          if (seen.length !== 1) return
+          // The next attempt reuses this row but now exceeds its freshly resolved model's auto threshold.
+          s.currentModel = compactModel
+          s.systemBaseline = "Changed before automatic compaction"
+          yield* s.session.synthetic({
+            sessionID,
+            text: "Waiting through automatic compaction",
+            metadata: { stored_notice: { producer: "fixture", key: "t23-auto", kind: "event" } },
+          })
+        }).pipe(Effect.orDie),
+      )
+      yield* s.llm.push(
+        TestLLM.failAfter(incompleteStream(), LLMEvent.stepStart({ index: 0 })),
+        TestLLM.text("## Objective\n- Preserve the task", "t23-summary"),
+        TestLLM.text("Continued after automatic compaction", "t23-after"),
+      )
+      yield* s.runPrompt("Recent exact request ".repeat(180))
+      expect(seen).toHaveLength(2)
+      expect(seen[0]).toBeDefined()
+      expect(seen[1]).toBeDefined()
+      expect(seen[1]).not.toBe(seen[0])
+      // One initial preparation, one reused-row preparation that compacts, then a new-row preparation.
+      expect(resolutions).toBe(3)
+      expect(s.requests).toHaveLength(3)
+      expect((yield* s.messages).filter((row) => row.type === "compaction")).toMatchObject([
+        { status: "completed", reason: "auto" },
+      ])
+      expect(requestText(s.requests[1]!)).not.toContain("Waiting through automatic compaction")
+      expect(requestText(s.requests[2]!)).toContain("Waiting through automatic compaction")
+      expect(requestText(s.requests[2]!)).toContain("Changed before automatic compaction")
+      expect((yield* s.inbox).some((item) => item.type === "synthetic")).toBe(false)
+    },
+  )
+
   for (const policy of ["refuse", "allow"] as const)
     scenario(`T-6 ${policy}: attached-zero status uses its policy carrier and attachment epoch`, function* (s) {
       s.notices = { default: policy }
@@ -1026,41 +1501,103 @@ describe("refusing primary requests (CP-ocp-075)", () => {
       expect(resolutions).toBe(4)
     })
 
-  scenario("T-4 max-step notice keeps the first assistant key across output-limit continuation", function* (s) {
-    s.notices = { default: "refuse" }
-    const agents = yield* Agent.Service
-    yield* agents.transform((editor) =>
-      editor.update(Agent.ID.make("build"), (agent) => {
-        agent.steps = 1
-      }),
-    )
-    yield* s.llm.push(
-      TestLLM.complete(
-        { reason: { normalized: "length" } },
-        LLMEvent.textStart({ id: "limited" }),
-        LLMEvent.textDelta({ id: "limited", text: "partial" }),
-        LLMEvent.textEnd({ id: "limited" }),
-      ),
-      TestLLM.text("finished", "finished"),
-    )
-    yield* s.runPrompt("Continue at the step limit")
-    expect(s.requests).toHaveLength(2)
-    const history = yield* s.messages
-    const first = history.find((message) => message.type === "assistant")!
-    const notices = history.filter(SessionNotice.is)
-    expect(notices).toHaveLength(1)
-    expect(notices[0]!.metadata?.stored_notice).toMatchObject({ producer: "opencode", key: `max-steps:${first.id}` })
-    for (const request of s.requests) {
-      const notice = request.messages.find((message) => message.id === notices[0]!.id)
-      expect(notice?.role).toBe("user")
-      expect(request.messages.every((message) => !message.requestOnly)).toBe(true)
-      expect(request.toolChoice).toMatchObject({ type: "none" })
-    }
-    expect(s.requests[0]!.messages.at(-1)!.id).toBe(notices[0]!.id)
-    expect(s.requests[1]!.messages.findIndex((message) => message.id === notices[0]!.id)).toBeLessThan(
-      s.requests[1]!.messages.findIndex((message) => message.id === first.id),
-    )
-  })
+  for (const finish of ["length", "incomplete"] as const)
+    scenario(`T-4 max-step notice keeps the first assistant key across ${finish} continuation`, function* (s) {
+      s.notices = { default: "refuse" }
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "retry", (event) =>
+        Effect.sync(() => {
+          event.decision = { retry: true, delay: 0 }
+        }),
+      )
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make("build"), (agent) => {
+          agent.steps = 1
+        }),
+      )
+      yield* s.llm.push(
+        finish === "length"
+          ? TestLLM.complete(
+              { reason: { normalized: "length" } },
+              LLMEvent.textStart({ id: "limited" }),
+              LLMEvent.textDelta({ id: "limited", text: "partial" }),
+              LLMEvent.textEnd({ id: "limited" }),
+            )
+          : TestLLM.failAfter(
+              incompleteStream(),
+              LLMEvent.stepStart({ index: 0 }),
+              LLMEvent.textStart({ id: "limited" }),
+              LLMEvent.textDelta({ id: "limited", text: "partial" }),
+              LLMEvent.textEnd({ id: "limited" }),
+            ),
+        TestLLM.text("finished", "finished"),
+      )
+      yield* s.runPrompt("Continue at the step limit")
+      expect(s.requests).toHaveLength(2)
+      const history = yield* s.messages
+      const first = history.find((message) => message.type === "assistant")!
+      const notices = history.filter(SessionNotice.is)
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.metadata?.stored_notice).toMatchObject({ producer: "opencode", key: `max-steps:${first.id}` })
+      for (const request of s.requests) {
+        const notice = request.messages.find((message) => message.id === notices[0]!.id)
+        expect(notice?.role).toBe("user")
+        expect(request.messages.every((message) => !message.requestOnly)).toBe(true)
+        expect(request.toolChoice).toMatchObject({ type: "none" })
+      }
+      expect(s.requests[0]!.messages.at(-1)!.id).toBe(notices[0]!.id)
+      expect(s.requests[1]!.messages.findIndex((message) => message.id === notices[0]!.id)).toBeLessThan(
+        s.requests[1]!.messages.findIndex((message) => message.id === first.id),
+      )
+    })
+
+  for (const existing of [false, true])
+    for (const policy of ["refuse", "allow"] as const)
+      scenario(`T-20b RecoverFull ${policy}, response row ${existing ? "exists" : "does not exist"}`, function* (s) {
+        s.notices = { default: policy }
+        const hooks = yield* PluginHooks.Service
+        const seen: Array<SessionMessage.ID | undefined> = []
+        yield* hooks.register("session", "context", (event) =>
+          Effect.gen(function* () {
+            seen.push(event.assistantMessageID)
+            if (seen.length !== 1) return
+            s.systemBaseline = "Instruction changed before RecoverFull"
+            yield* s.session.synthetic({
+              sessionID,
+              text: "Plugin notice waiting for RecoverFull",
+              metadata: { stored_notice: { producer: "fixture", key: "recover-full", kind: "event" } },
+            })
+          }).pipe(Effect.orDie),
+        )
+        yield* s.llm.push(
+          existing
+            ? TestLLM.failAfter(continuationRejected("retry-full"), LLMEvent.stepStart({ index: 0 }))
+            : Stream.fail(continuationRejected("retry-full")),
+          TestLLM.text("RecoverFull response", "full-response"),
+          TestLLM.text("Later response", "full-later"),
+        )
+        yield* s.runPrompt("Recover transport without an invented new response")
+        expect(seen).toHaveLength(2)
+        expect(seen[0]).toBeDefined()
+        expect(seen[1]).toBe(seen[0])
+        const deferred = existing && policy === "refuse"
+        expect(requestText(s.requests[1]!).includes("Plugin notice waiting for RecoverFull")).toBe(!deferred)
+        expect(requestText(s.requests[1]!).includes("Instruction changed before RecoverFull")).toBe(!deferred)
+        expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
+        yield* s.runPrompt("Next writing preparation")
+        const later = s.requests[2]!
+        const response = later.messages.findIndex((message) => message.id === seen[0])
+        const notice = later.messages.findIndex((message) =>
+          message.content.some(
+            (part) => part.type === "text" && part.text.includes("Plugin notice waiting for RecoverFull"),
+          ),
+        )
+        expect(response).toBeGreaterThanOrEqual(0)
+        expect(notice).toBeGreaterThanOrEqual(0)
+        expect(notice > response).toBe(existing)
+        expect(requestText(later)).toContain("Instruction changed before RecoverFull")
+      })
 
   scenario(
     "T-20b/T-23 an existing-row retry defers a plugin notice, changed instructions and snapshot warning",
@@ -1073,6 +1610,8 @@ describe("refusing primary requests (CP-ocp-075)", () => {
       yield* hooks.register("session", "context", () =>
         Effect.gen(function* () {
           if (++calls !== 1) return
+          // If a reused attempt wrongly tries to publish its due warning, the armed trap fails the step.
+          s.noticeFailure = "snapshot:"
           s.systemBaseline = "Changed during the failed attempt"
           yield* s.session.synthetic({
             sessionID,
@@ -1098,6 +1637,8 @@ describe("refusing primary requests (CP-ocp-075)", () => {
         expect(requestText(request)).not.toContain("[Snapshot] Capture is failing")
       }
       expect((yield* s.inbox).some((item) => item.type === "synthetic")).toBe(true)
+      expect(s.noticeFailures).toBe(0)
+      s.noticeFailure = undefined
       yield* s.llm.push(TestLLM.text("Next response", "next"))
       yield* s.runPrompt("Next writing preparation")
       const request = s.requests[2]!
@@ -2217,33 +2758,38 @@ describe("SessionRunnerLLM", () => {
     expect(instructionEvents[1]?.metadata).toBeUndefined()
   })
 
-  scenario("retries the first request after system context becomes available", function* (s) {
-    const messageID = SessionMessage.ID.create()
-    s.systemUnavailable = true
-    yield* s.session.prompt({
-      id: messageID,
-      sessionID,
-      text: "First",
-      resume: false,
-    })
+  for (const policy of ["allow", "refuse"] as const)
+    scenario(
+      `T-23 ${policy}: missing instruction fold stays blocked until its initial source is available`,
+      function* (s) {
+        s.notices = { default: policy }
+        const messageID = SessionMessage.ID.create()
+        s.systemUnavailable = true
+        yield* s.session.prompt({
+          id: messageID,
+          sessionID,
+          text: "First",
+          resume: false,
+        })
 
-    const exit = yield* s.resume.pipe(Effect.exit)
+        const exit = yield* s.resume.pipe(Effect.exit)
 
-    expect(Exit.isFailure(exit)).toBe(true)
-    if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(Instructions.InitializationBlocked)
-    expect(s.requests).toHaveLength(0)
-    expect(yield* SessionInbox.has(s.db, sessionID, "steer")).toBe(true)
-    expect(
-      yield* s.db.select().from(InstructionStateTable).where(eq(InstructionStateTable.session_id, sessionID)).get(),
-    ).toBeUndefined()
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(Instructions.InitializationBlocked)
+        expect(s.requests).toHaveLength(0)
+        expect(yield* SessionInbox.has(s.db, sessionID, "steer")).toBe(true)
+        expect(
+          yield* s.db.select().from(InstructionStateTable).where(eq(InstructionStateTable.session_id, sessionID)).get(),
+        ).toBeUndefined()
 
-    s.systemUnavailable = false
-    yield* s.session.prompt({ id: messageID, sessionID, text: "First" })
-    yield* s.session.wait(sessionID)
+        s.systemUnavailable = false
+        yield* s.session.prompt({ id: messageID, sessionID, text: "First" })
+        yield* s.session.wait(sessionID)
 
-    expect(s.requests).toHaveLength(1)
-    expect(messageRoles(s.requests[0])).toEqual(["user"])
-  })
+        expect(s.requests).toHaveLength(1)
+        expect(messageRoles(s.requests[0])).toEqual(["user"])
+      },
+    )
 
   scenario(
     "preserves instruction state and interrupts the source Location runner after a Session moves",
@@ -9342,6 +9888,36 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     )
   const requestedModels = (s: Scenario) => s.requests.map((request) => String(request.model.id))
   const requestTexts = (request: LLMRequest | undefined) => JSON.stringify(request?.messages ?? [])
+
+  scenario("T-23 content-filter recovery's new response admits waiting notices under refuse", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    s.notices = { default: "refuse" }
+    s.replacementNotices = { default: "refuse" }
+    const hooks = yield* PluginHooks.Service
+    const seen: Array<SessionMessage.ID | undefined> = []
+    yield* hooks.register("session", "context", (event) =>
+      Effect.gen(function* () {
+        seen.push(event.assistantMessageID)
+        if (seen.length !== 1) return
+        s.systemBaseline = "Instruction changed at content-filter recovery"
+        yield* s.session.synthetic({
+          sessionID,
+          text: "Notice waiting at content-filter recovery",
+          metadata: { stored_notice: { producer: "fixture", key: "filter-recovery", kind: "event" } },
+        })
+      }).pipe(Effect.orDie),
+    )
+    yield* s.llm.push(refusal(), TestLLM.text("Fallback recovered", "new-response"))
+    yield* s.runPrompt("Recover on another refusing model")
+    expect(seen).toHaveLength(2)
+    expect(seen[0]).toBeDefined()
+    expect(seen[1]).not.toBe(seen[0])
+    expect(requestTexts(s.requests[0])).not.toContain("Notice waiting at content-filter recovery")
+    expect(requestTexts(s.requests[1])).toContain("Notice waiting at content-filter recovery")
+    expect(requestTexts(s.requests[1])).toContain("Instruction changed at content-filter recovery")
+    expect(requestTexts(s.requests[1])).not.toContain("Refused text")
+    expect(s.requests[1]!.metadata?.["opencode.notices.requestOnly"]).toBe("refuse")
+  })
 
   for (const [selected, served] of [
     ["refuse", "allow"],
