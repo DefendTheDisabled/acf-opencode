@@ -25,6 +25,10 @@ export const ContentFilterFallback = Schema.Struct({
 export type ContentFilterFallback = typeof ContentFilterFallback.Type
 
 export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
+  fast_models: Schema.Array(Schema.String).pipe(optional).annotate({
+    description:
+      "OpenAI model IDs that ask for priority when their root conversation is Fast. Defaults to gpt-6.1-sol and gpt-6-astra. An empty list disables Fast requests.",
+  }),
   portable_shell_scanner: Schema.Boolean.pipe(optional).annotate({
     description: "Enable the experimental portable shell permission scanner. Defaults to false.",
   }),

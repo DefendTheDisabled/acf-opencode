@@ -3,6 +3,7 @@ export * as PluginInternal from "./internal.js"
 import { LLMClient } from "@opencode/ai"
 import { AcfDelegation } from "../acf/delegation/plugin.js"
 import { AcfPermission } from "../acf/permission/plugin.js"
+import { AcfSpeed } from "../acf/speed/plugin.js"
 import type { Plugin } from "@opencode/plugin/effect/plugin"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
@@ -292,6 +293,7 @@ const post = [
   ConfigWebSearchPlugin.Plugin,
   ConfigPolicyPlugin.Plugin,
   AcfPermission.Plugin,
+  AcfSpeed.Plugin,
 ] as const satisfies readonly InternalPlugin[]
 
 // Repository config must not switch off policy enforcement or the Console connection that delivers

@@ -14,6 +14,7 @@ import { Locale } from "../../util/locale"
 import { stringWidth } from "../../util/string-width"
 import { contextUsage, formatContextUsage } from "../../util/session"
 import { BREADCRUMB_ELISION, BREADCRUMB_SEPARATOR, fitBreadcrumb, formatSessionIdShort } from "../../util/session-id"
+import { useSpeedLabel } from "../../feature-plugins/acf/speed"
 
 // ACF CP-ocp-070 C8: the navigation header inside a subagent (session.subagents: "tree") — where you are, and moving
 // from there. v1's two lines (Group 1b), with titles instead of agent names in the path.
@@ -137,6 +138,7 @@ export function SubagentHeader(props: {
   const width = createMemo(() => Math.max(20, (props.width ?? dimensions().width - 4) - 4))
 
   const session = createMemo(() => data.session.get(props.sessionID))
+  const speed = useSpeedLabel(() => props.sessionID)
   const path = createMemo(() => sessionPath((id) => data.session.get(id), props.sessionID))
   // A subagent opened directly (a tab restored after restart, a session-list pick) may arrive before its ancestors and
   // siblings: load the parent with its children, and any ancestor still missing at the top of the path.
@@ -189,7 +191,7 @@ export function SubagentHeader(props: {
       {
         agent: agent(),
         position: position().total > 0 ? `(${position().index} of ${position().total})` : undefined,
-        usage: usage(),
+        usage: [speed(), usage()].filter(Boolean).join("  ") || undefined,
       },
       width(),
     ),
