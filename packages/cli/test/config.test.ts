@@ -18,6 +18,34 @@ function run<A, E>(directory: string, effect: Effect.Effect<A, E, Config.Service
   )
 }
 
+test("CP-ocp-077 clock: validates, writes cli.json and reloads the choice through the native config service", async () => {
+  const decode = Schema.decodeUnknownSync(Config.Info)
+  expect(decode({}).clock).toBeUndefined()
+  expect(() => decode({ clock: "system" })).toThrow()
+  await using directory = await tmpdir()
+  for (const clock of ["24h", "12h"] as const) {
+    const changed = await run(
+      directory.path,
+      Effect.gen(function* () {
+        const service = yield* Config.Service
+        return yield* service.update((draft) => {
+          draft.clock = clock
+        })
+      }),
+    )
+    expect(changed.clock).toBe(clock)
+    expect(await Bun.file(path.join(directory.path, "cli.json")).json()).toMatchObject({ clock })
+    const reloaded = await run(
+      directory.path,
+      Effect.gen(function* () {
+        const service = yield* Config.Service
+        return yield* service.get()
+      }),
+    )
+    expect(reloaded.clock).toBe(clock)
+  }
+})
+
 test("generates reusable keybind schemas and preserves descriptions and numeric constraints", () => {
   const document = Schema.toJsonSchemaDocument(Config.Info)
   expect(document).toHaveProperty(["definitions", "TuiKeybind.BindingValue"])

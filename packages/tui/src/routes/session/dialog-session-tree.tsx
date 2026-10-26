@@ -1,19 +1,22 @@
 import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import type { RGBA } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
+import { useBindings } from "@opentui/keymap/solid"
 import type { SessionInfo } from "@opencode/client"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { useDialog } from "../../ui/dialog"
-import { DialogSelect, type DialogSelectOption } from "../../ui/dialog-select"
+import { dialogWidth, useDialog } from "../../ui/dialog"
+import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
 import { useRoute, useRouteData } from "../../context/route"
 import { useData } from "../../context/data"
 import { useClient } from "../../context/client"
 import { useClipboard } from "../../context/clipboard"
 import { useTheme } from "../../context/theme"
 import { useToast } from "../../ui/toast"
+import { useConfig } from "../../config"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
 import { formatSessionIdShort } from "../../util/session-id"
+import { stringWidth } from "../../util/string-width"
 import { sessionStatusGutter } from "../../component/dialog-session-list"
 import { Spinner } from "../../component/spinner"
 import { sessionPath } from "./header"
@@ -27,8 +30,46 @@ export type SessionTreeRow = {
   prefix: string
 }
 
-/** Root first, then depth-first; children newest first by creation time, ID only as a tie-break (v1's rule). */
-export function sessionTreeRows(sessions: readonly SessionInfo[], rootID: string): SessionTreeRow[] {
+export function treeStamp(time: number) {
+  const date = new Date(time)
+  const pad = (value: number) => String(value).padStart(2, "0")
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())}${Locale.effectiveClock() === "24h" ? "T" : " "}${Locale.time(time)}`
+}
+
+/** Fill only unseen ranks: later arrivals never lift a parent's held branch maximum while the tree is open. */
+export function rankFamily(
+  family: readonly SessionInfo[],
+  ranks: Map<string, number>,
+  activity: (session: SessionInfo) => number,
+) {
+  const children = new Map<string, SessionInfo[]>()
+  for (const session of family) {
+    if (!session.parentID) continue
+    const list = children.get(session.parentID) ?? []
+    list.push(session)
+    children.set(session.parentID, list)
+  }
+  const visiting = new Set<string>()
+  const rank = (session: SessionInfo): number => {
+    const held = ranks.get(session.id)
+    if (held !== undefined) return held
+    const own = activity(session)
+    if (visiting.has(session.id)) return own
+    visiting.add(session.id)
+    const value = Math.max(own, ...(children.get(session.id) ?? []).map(rank))
+    visiting.delete(session.id)
+    ranks.set(session.id, value)
+    return value
+  }
+  family.forEach(rank)
+}
+
+/** Root first, then depth-first; newest rank first, creation and wrap-safe ID as tie-breaks. */
+export function sessionTreeRows(
+  sessions: readonly SessionInfo[],
+  rootID: string,
+  rank = (session: SessionInfo) => session.time.created,
+): SessionTreeRow[] {
   const byParent = new Map<string, SessionInfo[]>()
   for (const session of sessions) {
     if (!session.parentID) continue
@@ -45,7 +86,7 @@ export function sessionTreeRows(sessions: readonly SessionInfo[], rootID: string
     seen.add(session.id)
     rows.push({ session, depth, prefix: depth === 0 ? "" : indent + (last ? "└─ " : "├─ ") })
     const children = (byParent.get(session.id) ?? []).toSorted(
-      (a, b) => b.time.created - a.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+      (a, b) => rank(b) - rank(a) || b.time.created - a.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     )
     const next = depth === 0 ? "" : indent + (last ? "   " : "│  ")
     children.forEach((child, index) => visit(child, depth + 1, next, index === children.length - 1))
@@ -73,7 +114,7 @@ export function sessionTreeTitle(session: SessionInfo, depth: number) {
 // directly, the family may be only partly loaded. Opening the tree reads what is missing: the session itself if
 // absent, its missing ancestors, then the family a level at a time — for each session not yet expanded, a session
 // read and its paged child list, the reads of a level in parallel. It stops after expanding `limit` sessions, or when
-// the dialog closes. Rows appear as they arrive; the dialog says while it is loading and what it could not load.
+// the dialog closes. Rows settle after loading or 400 ms; the dialog reports loading and what it could not load.
 export const FAMILY_LIMIT = 200
 
 export type FamilyLoad = { state: "loading" } | { state: "done"; failed: number; truncated: boolean }
@@ -135,12 +176,17 @@ export function DialogSessionTree() {
   const theme = useTheme().surface("dialog")
   const toast = useToast()
   const dimensions = useTerminalDimensions()
+  const config = useConfig()
+  let selection: DialogSelectRef<string> | undefined
+  let pressed: string | undefined
 
-  const copy = (sessionID: string) =>
-    void clipboard
+  const copy = (sessionID: string) => {
+    pressed = undefined
+    return void clipboard
       .write(sessionID)
       .then(() => toast.show({ message: "Session ID copied to clipboard!", variant: "success" }))
       .catch(() => toast.show({ message: "Failed to copy session ID", variant: "error" }))
+  }
 
   // The family's root, or the highest session the store holds when an ancestor could not be read.
   const rootID = createMemo(() => {
@@ -154,14 +200,28 @@ export function DialogSessionTree() {
       : (data.session.form.list(id)?.length ?? 0) > 0
         ? ("question" as const)
         : (false as const)
-  // While subagents work, the store's sessions change many times a second. The list keeps the same option objects
-  // (and array) until the tree's shape or titles change, and the time and markers read the store themselves, so rows
-  // are not rebuilt under the pointer: a row rebuilt between mouse-down and mouse-up loses the click.
+  const ranks = new Map<string, number>()
+  const [settled, setSettled] = createSignal(false)
+  const [target, setTarget] = createSignal<string>()
+  // A locale's morning day-period label can be wider than its evening one. This depends only on the clock setting.
+  const stampWidth = createMemo(() =>
+    Math.max(
+      ...Array.from({ length: 24 }, (_, hour) => stringWidth(treeStamp(new Date(2026, 11, 28, hour, 58).getTime()))),
+    ),
+  )
+  // Keep the array while only activity changes; live footers and markers read the store without rebuilding groups.
   let previous: { key: string; options: DialogSelectOption<string>[] } | undefined
   const options = createMemo(() => {
-    const rows = sessionTreeRows(data.session.list(), rootID())
-    // Dialog width less the list insets, gutter, time and short ID.
-    const titleWidth = Math.max(16, Math.min(88, dimensions().width) - 34)
+    if (!settled()) return []
+    const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
+    const now = Date.now()
+    rankFamily(family, ranks, (session) => (data.session.status(session.id) === "running" ? now : session.time.updated))
+    const rows = sessionTreeRows(family, rootID(), (session) => ranks.get(session.id) ?? session.time.updated)
+    // Dialog width less row chrome (12), stamp gap (1), short ID (13) and the widest clock stamp.
+    const titleWidth = Math.max(
+      16,
+      Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - 13 - stampWidth(),
+    )
     const titles = rows.map((row) => row.prefix + sessionTreeTitle(row.session, row.depth))
     const key = [titleWidth, ...rows.map((row, index) => `${row.session.id} ${titles[index]}`)].join("\n")
     if (previous?.key === key) return previous.options
@@ -174,7 +234,7 @@ export function DialogSessionTree() {
         footerView: (color: () => RGBA) => (
           <box flexDirection="row">
             <text fg={color()} wrapMode="none">
-              {Locale.time(data.session.get(id)?.time.updated ?? row.session.time.updated)}{" "}
+              {treeStamp(data.session.get(id)?.time.updated ?? row.session.time.updated)}{" "}
             </text>
             <text
               fg={color()}
@@ -211,21 +271,35 @@ export function DialogSessionTree() {
   const [open, setOpen] = createSignal(true)
   onCleanup(() => setOpen(false))
   onMount(() => {
-    dialog.setSize("large")
+    dialog.setSize("xlarge")
+    const settle = () => {
+      if (!open() || settled()) return
+      clearTimeout(timer)
+      const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
+      const now = Date.now()
+      rankFamily(family, ranks, (session) =>
+        data.session.status(session.id) === "running" ? now : session.time.updated,
+      )
+      const rows = sessionTreeRows(family, rootID(), (session) => ranks.get(session.id) ?? session.time.updated)
+      setSettled(true)
+      setTarget(
+        data.session.get(current.sessionID)?.parentID ? current.sessionID : (rows[1]?.session.id ?? current.sessionID),
+      )
+    }
+    const timer = setTimeout(settle, 400)
+    onCleanup(() => clearTimeout(timer))
+    for (const row of sessionTreeRows(data.session.list(), rootID())) {
+      if (data.session.status(row.session.id) !== "running") continue
+      data.session.invalidate(row.session.id)
+      void data.session.sync(row.session.id).catch(() => undefined)
+    }
     void loadFamily(data.session, current.sessionID, { alive: open }).then((value) => {
-      if (open()) setLoad(value)
+      if (!open()) return
+      setLoad(value)
+      settle()
     })
   })
-  // At the root, start on the newest subagent (v1's first child), so Enter goes straight there; inside a subagent,
-  // on the session on screen. The start follows the family as it loads until you move. The list's own focusing moves
-  // only to that start, so a move elsewhere is yours: from then on the target is frozen (the list does not refocus a
-  // changed target) and the selected row is kept by value as rows arrive (preserveSelection).
-  const start = createMemo(() => {
-    if (data.session.get(current.sessionID)?.parentID) return current.sessionID
-    return options()[1]?.value ?? current.sessionID
-  })
-  const [moved, setMoved] = createSignal(false)
-  const focus = createMemo<string | undefined>((previous) => (moved() && previous !== undefined ? previous : start()))
+  // The start is chosen once at settle: newest branch at the root, or the session on screen inside a subagent.
   const note = createMemo(() => {
     const value = load()
     if (value.state === "loading") return "Loading the family…"
@@ -234,20 +308,23 @@ export function DialogSessionTree() {
     return undefined
   })
 
-  return (
+  const view = (
     <DialogSelect
+      ref={(value) => {
+        selection = value
+      }}
       title="Session Tree"
       options={options()}
       renderFilter={false}
       current={current.sessionID}
-      focusTarget={focus()}
-      preserveSelection={moved()}
-      onMove={(option) => {
-        if (option.value !== start()) setMoved(true)
-      }}
+      focusTarget={target()}
+      preserveSelection={settled()}
+      emptyView={settled() ? undefined : <box />}
       footer={<Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>}
       onSelect={(option) => {
-        route.navigate({ type: "session", sessionID: option.value })
+        const sessionID = pressed ?? option.value
+        pressed = undefined
+        route.navigate({ type: "session", sessionID })
         dialog.clear()
       }}
       actions={[
@@ -270,5 +347,29 @@ export function DialogSessionTree() {
         },
       ]}
     />
+  )
+  // A viewed-session refresh can replace a named command's handler. An inline binding keeps Copy tree-local.
+  useBindings(() => ({
+    mode: "modal",
+    bindings: config.data.keybinds.get("session.copy.id").map((binding) => ({
+      ...binding,
+      cmd: () => {
+        const id = selection?.selected?.value
+        if (id) copy(id)
+      },
+    })),
+  }))
+  // Native mouse-up targets the row at release. Remember the row selected by mouse-down before it bubbles here.
+  return (
+    <box
+      onMouseDown={(event) => {
+        if (event.button === 0) pressed = selection?.selected?.value
+      }}
+      onMouseUp={() => {
+        pressed = undefined
+      }}
+    >
+      {view}
+    </box>
   )
 }

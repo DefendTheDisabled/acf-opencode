@@ -259,6 +259,9 @@ export const Info = Schema.Struct({
     description: "Experimental features that may change or be removed at any time",
   }),
   animations: Schema.optional(Schema.Boolean).annotate({ description: "Enable interface animations" }),
+  clock: Schema.optional(Schema.Literals(["12h", "24h"])).annotate({
+    description: "Clock format for times shown in the TUI: '24h' or '12h'; unset follows the system locale",
+  }),
   highlights: Schema.optional(Schema.Boolean).annotate({
     description: "Show the release highlights once after OpenCode updates",
   }),

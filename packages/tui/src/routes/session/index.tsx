@@ -4208,7 +4208,7 @@ export function formatSessionTranscript(
     if (content.length === 0) return []
     return [`## Assistant${at(message.time.completed)}\n\n${content.join("\n\n")}`]
   })
-  return `# ${withTimestampedFallback(session)}\n\n**Session ID:** ${session.id}\n**Created:** ${new Date(session.time.created).toLocaleString()}\n**Updated:** ${new Date(session.time.updated).toLocaleString()}\n\n---\n\n${body.join("\n\n---\n\n")}\n`
+  return `# ${withTimestampedFallback(session)}\n\n**Session ID:** ${session.id}\n**Created:** ${new Date(session.time.created).toLocaleString(undefined, Locale.clockOptions())}\n**Updated:** ${new Date(session.time.updated).toLocaleString(undefined, Locale.clockOptions())}\n\n---\n\n${body.join("\n\n---\n\n")}\n`
 }
 
 export function parseApplyPatchFiles(value: unknown) {

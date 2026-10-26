@@ -5,6 +5,7 @@ import { useDialog, type DialogContext } from "../ui/dialog"
 import { DialogSelect, DialogSelectChoice } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { DialogThemeList } from "./dialog-theme-list"
+import { Locale } from "../util/locale"
 
 type Setting = {
   title: string
@@ -55,6 +56,16 @@ export const settings: Setting[] = [
     values: [false, true],
     labels: ["off", "on"],
     keywords: ["motion", "effects"],
+  },
+  {
+    title: "Clock",
+    category: "Appearance",
+    path: ["clock"],
+    description: "Whether times show as 12-hour or 24-hour",
+    default: Locale.localeClock(),
+    values: ["12h", "24h"],
+    labels: ["12-hour", "24-hour"],
+    keywords: ["time format", "24-hour", "12-hour", "AM/PM"],
   },
   {
     title: "Sidebar",

@@ -1,9 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { MouseButton } from "@opentui/core"
+import { MouseButton, type Renderable, ScrollBoxRenderable, TextRenderable } from "@opentui/core"
 import type { Config } from "../../../src/config"
 import { createAppFixture } from "../../fixture/app"
 import { json } from "../../fixture/tui-client"
 import { tmpdir } from "../../fixture/fixture"
+import { Locale } from "../../../src/util/locale"
+import { treeStamp } from "../../../src/routes/session/dialog-session-tree"
 
 // ACF CP-ocp-070 F2: session.subagents "tree" — the session tree, the navigation header inside a subagent and no panel
 // there — against upstream's panel mode on the same family.
@@ -46,13 +48,17 @@ async function open(
   active: Record<string, { type: "running" }> = { [ids.draft]: { type: "running" } },
   // Child lists held back until the promise settles, by parent ID.
   delays: Record<string, Promise<void>> = {},
+  options: { width?: number; records?: typeof family } = {},
 ) {
   const interrupted: string[] = []
   // Sessions read by ID, in order.
   const read: string[] = []
+  const records = structuredClone(options.records ?? family)
+  const failed = new Set<string>()
+  const listed: string[] = []
   const state = await tmpdir()
   const app = await createAppFixture({
-    width: 120,
+    width: options.width ?? 120,
     height: 30,
     state: state.path,
     config,
@@ -60,9 +66,10 @@ async function open(
     fetch: (url, request) => {
       if (url.pathname === "/api/session") {
         const parent = url.searchParams.get("parentID")
+        if (parent) listed.push(parent)
         const respond = () =>
           json({
-            data: family.filter((item) => (item.parentID ?? null) === (parent === "null" ? null : parent)),
+            data: records.filter((item) => (item.parentID ?? null) === (parent === "null" ? null : parent)),
             cursor: {},
           })
         const delay = parent ? delays[parent] : undefined
@@ -76,11 +83,12 @@ async function open(
       }
       const id = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
       // Another conversation, readable by ID but outside this family.
-      const found = [...family, info(ids.other, "Other work", 2), info(ids.newest, "Newest work", 40, ids.root)].find(
+      const found = [...records, info(ids.other, "Other work", 2), info(ids.newest, "Newest work", 40, ids.root)].find(
         (item) => item.id === id,
       )
       if (found) {
         read.push(found.id)
+        if (failed.has(found.id)) return json({ message: "fixture read failed" }, { status: 503 })
         return json({ data: found })
       }
       if (/^\/api\/session\/[^/]+\/message$/.test(url.pathname)) return json({ data: [], cursor: {} })
@@ -95,12 +103,13 @@ async function open(
     await state[Symbol.asyncDispose]()
   })
   await app.ready
-  return { app, copy, interrupted, read }
+  return { app, copy, interrupted, read, records, failed, listed }
 }
 
 const disposers: Array<() => Promise<void>> = []
 afterEach(async () => {
   for (const dispose of disposers.splice(0)) await dispose()
+  Locale.setClock(undefined)
 })
 
 const tree: Config.Info = {
@@ -110,6 +119,301 @@ const tree: Config.Info = {
 }
 
 const header = (frame: string) => frame.split("\n").find((line) => line.includes(" › ")) ?? ""
+
+const order = (frame: string) =>
+  frame
+    .split("\n")
+    .filter((line) => /ses_…[A-G]{8}/.test(line))
+    .map((line) => line.match(/ses_…([A-G]{8})/)![1])
+const descendants = (node: Renderable): Renderable[] =>
+  node.getChildren().flatMap((child) => [child, ...descendants(child)])
+// Only the dialog deadline is controlled: replacing native renderer timers breaks its scene pump.
+function settleClock() {
+  const native = globalThis.setTimeout
+  const pending = new Map<ReturnType<typeof setTimeout>, { due: number; call: () => void }>()
+  const requested: number[] = []
+  let now = 0
+  const controlled = (callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+    if (delay !== 400 || typeof callback !== "function") return native(callback, delay, ...args)
+    requested.push(delay)
+    const id = native(() => {}, 60_000)
+    pending.set(id, { due: now + delay, call: () => callback(...args) })
+    return id
+  }
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(
+    Object.assign(controlled, { __promisify__: native.__promisify__ }) as typeof setTimeout,
+  )
+  return {
+    requested,
+    advance(ms: number) {
+      now += ms
+      for (const [id, item] of pending) {
+        if (item.due > now) continue
+        clearTimeout(id)
+        pending.delete(id)
+        item.call()
+      }
+    },
+    [Symbol.dispose]() {
+      timer.mockRestore()
+      for (const id of pending.keys()) clearTimeout(id)
+    },
+  }
+}
+async function showTree(app: Awaited<ReturnType<typeof createAppFixture>>) {
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
+  return app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("ses_…EEEEEEEE"))
+}
+
+test("CP-ocp-077 tall family centers the held subagent at settle", async () => {
+  const records = [
+    info(ids.root, "Tall root", 1),
+    ...Array.from({ length: 24 }, (_, index) =>
+      info(
+        `ses_tall_${String(index).padStart(8, "0")}`,
+        `Tall child ${String(index).padStart(2, "0")}`,
+        index + 2,
+        ids.root,
+      ),
+    ),
+  ]
+  const { app } = await open(records[1]!.id, tree, {}, {}, { records })
+  await app.waitForFrame((frame) => header(frame).includes("Tall child 00"))
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
+  await app.waitForFrame((frame) => frame.includes("Session Tree") && !frame.includes("Loading the family…"))
+  await app.renderOnce()
+  expect(
+    app
+      .captureCharFrame()
+      .split("\n")
+      .some((line) => line.includes("●") && line.includes("General: Tall child 00")),
+  ).toBeTrue()
+})
+
+test("CP-ocp-077 arrival ABOVE the pointer opens the originally pressed Plan, not its replacement", async () => {
+  const release = Promise.withResolvers<void>()
+  const records = [...structuredClone(family), info("ses_arrive00HHHHHHHH", "Arrived above pointer", 50, ids.draft)]
+  const { app } = await open(ids.root, tree, {}, { [ids.draft]: release.promise }, { records })
+  try {
+    await app.waitForFrame((frame) => frame.includes("ctrl+p commands"))
+    const first = await showTree(app)
+    const lines = first.split("\n")
+    const row = lines.findIndex((line) => line.includes("General: Plan rollout"))
+    const x = lines[row]!.indexOf("Plan rollout") + 1
+    await app.mockMouse.pressDown(x, row)
+    release.resolve()
+    await app.waitForFrame((frame) => frame.includes("General: Arrived above pointer"))
+    expect(app.captureCharFrame().split("\n")[row]).toContain("Arrived above pointer")
+    await app.mockMouse.release(x, row)
+    await app.waitForFrame((frame) => !frame.includes("Session Tree"))
+    expect(header(app.captureCharFrame())).toContain("Root work › Plan rollout")
+  } finally {
+    release.resolve()
+  }
+})
+
+test.each(["heading", "ID footer"])(
+  "CP-ocp-077 release on %s clears the press before keyboard Enter",
+  async (where) => {
+    const { app, copy } = await open(ids.root, tree)
+    await app.waitForFrame((frame) => frame.includes("1 subagent"))
+    const first = await showTree(app)
+    const lines = first.split("\n")
+    const plan = lines.findIndex((line) => line.includes("General: Plan rollout"))
+    await app.mockMouse.pressDown(lines[plan]!.indexOf("Plan rollout") + 1, plan)
+    const row = where === "heading" ? lines.findIndex((line) => line.includes("Session Tree")) : plan
+    const x = where === "heading" ? lines[row]!.indexOf("Session Tree") + 1 : lines[row]!.indexOf("ses_…EEEEEEEE") + 4
+    await app.mockMouse.release(x, row)
+    if (where === "ID footer") {
+      await app.waitFor(() => copy.mock.calls.length === 1)
+      expect(copy.mock.calls[0]?.[0]).toBe(ids.plan)
+    }
+    expect(app.captureCharFrame()).toContain("Session Tree")
+    app.mockInput.pressArrow("up")
+    app.mockInput.pressEnter()
+    await app.waitForFrame((frame) => !frame.includes("Session Tree"))
+    expect(header(app.captureCharFrame())).toContain("Root work › Review caching plan › Find call sites")
+  },
+)
+
+test("CP-ocp-077 settled activity order survives starts, finishes and refreshed timestamps", async () => {
+  const { app, records, read, copy } = await open(ids.root, { ...tree, clock: "24h" })
+  await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  const first = await showTree(app)
+  expect(order(first)).toEqual(["AAAAAAAA", "CCCCCCCC", "BBBBBBBB", "DDDDDDDD", "EEEEEEEE"])
+  const plan = records.find((item) => item.id === ids.plan)!
+  plan.time.updated = new Date(2026, 9, 25, 15, 2).getTime()
+  app.events.emit({
+    id: "evt_plan_started",
+    created: 100,
+    type: "session.execution.started",
+    durable: { aggregateID: ids.plan, seq: 1, version: 1 },
+    data: { sessionID: ids.plan },
+  })
+  await app.waitForFrame((frame) =>
+    frame.split("\n").some((line) => line.includes("⋯") && line.includes("ses_…EEEEEEEE")),
+  )
+  expect(order(app.captureCharFrame())).toEqual(order(first))
+  const count = read.filter((id) => id === ids.plan).length
+  app.events.emit({
+    id: "evt_plan_succeeded",
+    created: 101,
+    type: "session.execution.succeeded",
+    durable: { aggregateID: ids.plan, seq: 2, version: 1 },
+    data: { sessionID: ids.plan },
+  } as never)
+  await app.waitFor(() => read.filter((id) => id === ids.plan).length > count)
+  await app.waitForFrame((frame) => frame.includes("10-25T15:02"))
+  expect(order(app.captureCharFrame())).toEqual(order(first))
+  records.find((item) => item.id === ids.root)!.time.updated = new Date(2026, 9, 25, 16, 4).getTime()
+  app.events.emit({
+    id: "evt_root_viewed",
+    created: 102,
+    type: "session.viewed",
+    durable: { aggregateID: ids.root, seq: 1, version: 1 },
+    data: { sessionID: ids.root },
+  } as never)
+  await app.waitForFrame((frame) => frame.includes("10-25T16:04"))
+  app.mockInput.pressKey("y", { ctrl: true })
+  await app.waitFor(() => copy.mock.calls.length >= 1)
+  await app.renderOnce()
+  expect(copy.mock.calls).toHaveLength(1)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.draft)
+  app.mockInput.pressEnter()
+  await app.waitForFrame((frame) => header(frame).includes("Root work › Draft test plan"))
+})
+
+test.each([false, true])(
+  "CP-ocp-077 held running re-read (failure=%s), idle not re-read on reopen",
+  async (failure) => {
+    const { app, records, read, failed } = await open(ids.root, { ...tree, clock: "24h" })
+    await app.waitForFrame((frame) => frame.includes("1 subagent"))
+    const first = await showTree(app)
+    app.mockInput.pressEscape()
+    await app.waitForFrame((frame) => !frame.includes("Session Tree"))
+    const running = read.filter((id) => id === ids.draft).length
+    const idle = read.filter((id) => id === ids.plan).length
+    const draft = records.find((item) => item.id === ids.draft)!
+    draft.time.updated = new Date(2026, 9, 25, 15, 4).getTime()
+    if (failure) failed.add(ids.draft)
+    await showTree(app)
+    await app.waitFor(() => read.filter((id) => id === ids.draft).length === running + 1)
+    expect(read.filter((id) => id === ids.plan).length).toBe(idle)
+    if (!failure) await app.waitForFrame((frame) => frame.includes("10-25T15:04"))
+    if (failure) {
+      await app.renderOnce()
+      const fresh = app.captureCharFrame()
+      expect(fresh).not.toContain("10-25T15:04")
+      expect(order(fresh)).toEqual(order(first))
+      expect(fresh).toContain(treeStamp(20))
+    }
+  },
+)
+
+test("CP-ocp-077 clicked start keeps selection on insertion; Copy and Enter use that session", async () => {
+  const { app, copy } = await open(ids.root, tree)
+  await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  const first = await showTree(app)
+  const lines = first.split("\n")
+  const row = lines.findIndex((line) => line.includes("General: Draft test plan"))
+  // Mouse-down chooses the start row without mouse-up (which would navigate immediately).
+  await app.mockMouse.pressDown(lines[row]!.indexOf("Draft test plan") + 1, row)
+  app.events.emit({
+    id: "evt_clicked_new",
+    created: 40,
+    type: "session.created",
+    durable: { aggregateID: ids.newest, seq: 1, version: 1 },
+    data: { sessionID: ids.newest },
+  } as never)
+  await app.waitForFrame((frame) => frame.includes("General: Newest work"))
+  app.mockInput.pressKey("y", { ctrl: true })
+  await app.waitFor(() => copy.mock.calls.length === 1)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.draft)
+  app.mockInput.pressEnter()
+  await app.waitForFrame((frame) => header(frame).includes("Root work › Draft test plan"))
+})
+
+test("CP-ocp-077 slow settle: no rows at 399 ms; rows at 400; late branch activity and clicks stay stable", async () => {
+  const release = Promise.withResolvers<void>()
+  const records = structuredClone(family)
+  records.find((item) => item.id === ids.find)!.time.updated = 1000
+  const { app, listed } = await open(ids.root, tree, {}, { [ids.review]: release.promise }, { records })
+  await app.waitForFrame((frame) => frame.includes("ctrl+p commands"))
+  using clock = settleClock()
+  try {
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("s")
+    await app.renderOnce()
+    // Let the real fixture reads reach the blocked child list before moving only the dialog's clock.
+    await app.waitFor(() => listed.includes(ids.review))
+    expect(app.captureCharFrame()).toContain("Loading the family…")
+    expect(app.captureCharFrame()).not.toContain("No items available")
+    expect(app.captureCharFrame()).not.toContain("ses_…CCCCCCCC")
+    expect(clock.requested).toEqual([400])
+    clock.advance(399)
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("ses_…CCCCCCCC")
+    clock.advance(1)
+    await app.renderOnce()
+    const first = app.captureCharFrame()
+    expect(order(first)).toEqual(["AAAAAAAA", "CCCCCCCC", "EEEEEEEE", "BBBBBBBB"])
+    const lines = first.split("\n")
+    const row = lines.findIndex((line) => line.includes("General: Plan rollout"))
+    const x = lines[row]!.indexOf("Plan rollout") + 1
+    await app.mockMouse.pressDown(x, row)
+    release.resolve()
+    await app.waitForFrame((frame) => frame.includes("General: Find call sites"))
+    expect(order(app.captureCharFrame())).toEqual(["AAAAAAAA", "CCCCCCCC", "EEEEEEEE", "BBBBBBBB", "DDDDDDDD"])
+    await app.mockMouse.release(x, row)
+    await app.waitForFrame((frame) => header(frame).includes("Root work › Plan rollout"))
+  } finally {
+    release.resolve()
+  }
+})
+
+test("CP-ocp-077 loaded family settles without waiting for the deadline or showing the loading note", async () => {
+  const { app } = await open(ids.root, tree)
+  await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  await showTree(app)
+  app.mockInput.pressEscape()
+  await app.waitForFrame((frame) => !frame.includes("Session Tree"))
+  using clock = settleClock()
+  const frame = await showTree(app)
+  expect(clock.requested).toEqual([400])
+  expect(frame).toContain("ses_…CCCCCCCC")
+  expect(frame).not.toContain("Loading the family…")
+})
+
+test.each(["24h", "12h"] as const)("CP-ocp-077 xlarge width and title budget at 140/100/60/50 (%s)", async (clock) => {
+  const records = structuredClone(family)
+  records[0]!.title = "R".repeat(140)
+  const { app } = await open(ids.root, { ...tree, clock }, {}, {}, { width: 140, records })
+  await app.waitForFrame((frame) => frame.includes("ctrl+p commands"))
+  await showTree(app)
+  const stamp = Math.max(
+    ...Array.from({ length: 24 }, (_, hour) => Bun.stringWidth(treeStamp(new Date(2026, 11, 28, hour, 58).getTime()))),
+  )
+  for (const width of [140, 100, 60, 50]) {
+    app.resize(width, 30)
+    await app.renderOnce()
+    const texts = descendants(app.renderer.root).filter(
+      (node): node is TextRenderable => node instanceof TextRenderable,
+    )
+    const heading = texts.find((node) => node.plainText === "Session Tree")!
+    let panel = heading.parent!
+    while (!descendants(panel).some((node) => node instanceof ScrollBoxRenderable)) panel = panel.parent!
+    const title = descendants(panel).find(
+      (node): node is TextRenderable => node instanceof TextRenderable && node.plainText.startsWith("RRRR"),
+    )!
+    const expected = Math.max(16, Math.min(116, width - 2) - 12 - 1 - 13 - stamp)
+    expect(title.plainText).toBe("R".repeat(expected - 1) + "…")
+    expect(panel.width).toBe(Math.min(116, width - 2))
+    // At 50 the 16-cell title floor competes with the footer; the frame is intentionally recorded, not full-fit proof.
+    expect(app.captureCharFrame()).toContain("Session Tree")
+  }
+})
 
 test("tree mode: a subagent shows the path header and no panel; keys move, copy and open the tree", async () => {
   const { app, copy, interrupted } = await open(ids.find, tree)
@@ -201,7 +505,7 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   await app.waitForFrame((frame) => !frame.includes("Draft test plan ses_") && !header(frame).includes("Draft"))
 })
 
-test("tree mode: the root keeps its prompt; Down opens the tree only from an empty prompt, on the newest subagent", async () => {
+test("tree mode: the root keeps its prompt; Down opens the tree only from an empty prompt, on the most active branch", async () => {
   const { app } = await open(ids.root, tree)
   const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
   expect(header(start)).toBe("")
@@ -238,9 +542,9 @@ test("tree mode: the header's ID, keys and path are click targets; the tree neve
   // Tree opens the session tree. On the root row Ctrl+D does nothing; on a running subagent it stops it.
   await app.mockMouse.click(lines[keys]!.indexOf("Tree") + 1, keys)
   await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("General: Plan rollout"))
-  // Rows: Root work, Draft, Plan, Review, Find (on screen). Ctrl+D on the running root, then on idle Plan, stops
+  // Rows: Root work, Draft, Review, Find (on screen), Plan. Ctrl+D on the running root, then on idle Review, stops
   // nothing; on running Draft it stops Draft.
-  for (const _ of [1, 2, 3, 4]) app.mockInput.pressArrow("up")
+  for (const _ of [1, 2, 3]) app.mockInput.pressArrow("up")
   app.mockInput.pressKey("d", { ctrl: true })
   app.mockInput.pressArrow("down")
   app.mockInput.pressArrow("down")
@@ -280,10 +584,11 @@ test("tree mode: ● marks the session on screen even while it runs; a moved sel
     { [ids.root]: { type: "running" }, [ids.draft]: { type: "running" } },
     { [ids.review]: release.promise },
   )
-  // Opened from the indicator: the root prompt may hold a draft another test typed, and Down keeps it.
-  const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
-  const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
-  await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
+  // The shortcut opens independently of prompt drafts and keeps the pointer from hovering a newly exposed row.
+  await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  await app.waitFor(() => app.renderer.currentFocusedEditor !== null)
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
   const opened = await app.waitForFrame(
     (frame) => frame.includes("Session Tree") && frame.includes("General: Plan rollout"),
   )
@@ -296,10 +601,20 @@ test("tree mode: ● marks the session on screen even while it runs; a moved sel
   expect(row(opened, "General: Draft test plan")).toContain("⋯")
   expect(row(opened, "General: Draft test plan")).not.toContain("●")
 
-  // The tree opened on the newest subagent, Draft; move to Plan, then let Review's children arrive and a newer
+  // The tree settled after 400 ms on running Draft; move to Plan, then let Review's children arrive and a newer
   // subagent of the root start (which would otherwise be the start row).
+  app.mockInput.pressKey("y", { ctrl: true })
+  await app.waitFor(() => copy.mock.calls.length >= 1)
+  await app.renderOnce()
+  expect(copy.mock.calls).toHaveLength(1)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.draft)
   app.mockInput.pressArrow("down")
   await app.renderOnce()
+  app.mockInput.pressKey("y", { ctrl: true })
+  await app.waitFor(() => copy.mock.calls.length >= 2)
+  await app.renderOnce()
+  expect(copy.mock.calls).toHaveLength(2)
+  expect(copy.mock.calls[1]?.[0]).toBe(ids.plan)
   release.resolve()
   await app.waitForFrame((frame) => frame.includes("General: Find call sites"))
   app.events.emit({
@@ -312,8 +627,10 @@ test("tree mode: ● marks the session on screen even while it runs; a moved sel
   await app.waitForFrame((frame) => frame.includes("General: Newest work"))
   await Bun.sleep(100)
   app.mockInput.pressKey("y", { ctrl: true })
-  await app.waitFor(() => copy.mock.calls.length === 1)
-  expect(copy.mock.calls[0]?.[0]).toBe(ids.plan)
+  await app.waitFor(() => copy.mock.calls.length >= 3)
+  await app.renderOnce()
+  expect(copy.mock.calls).toHaveLength(3)
+  expect(copy.mock.calls[2]?.[0]).toBe(ids.plan)
 })
 
 test("tree mode: inside a subagent, the tab menu copies that subagent and offers the root", async () => {
@@ -360,13 +677,13 @@ test("tree mode: a row keeps its click while sessions outside the family arrive"
   await app.waitForFrame((frame) => header(frame).includes("Root work › Plan rollout"))
 })
 
-test("tree mode: until you move, the start row follows the family as it loads", async () => {
+test("CP-ocp-077 tree mode: without moving, the settled start survives a later subagent", async () => {
   const { app, copy } = await open(ids.root, tree)
   const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
   const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
   await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
   await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("General: Find call sites"))
-  // Opened on Draft, the newest subagent. A newer one starts before any move: the selection follows it.
+  // Opened on running Draft. A newer subagent must not take the selection, even before any move.
   app.events.emit({
     id: "evt_newest_created",
     created: 40,
@@ -378,7 +695,7 @@ test("tree mode: until you move, the start row follows the family as it loads", 
   await Bun.sleep(100)
   app.mockInput.pressKey("y", { ctrl: true })
   await app.waitFor(() => copy.mock.calls.length === 1)
-  expect(copy.mock.calls[0]?.[0]).toBe(ids.newest)
+  expect(copy.mock.calls[0]?.[0]).toBe(ids.draft)
 })
 
 test("panel mode (default): a subagent keeps upstream's forced panel and no header; Ctrl+P and the copy key work", async () => {
@@ -563,7 +880,7 @@ for (const viewed of [ids.find, ids.root]) {
     app.mockInput.pressKey("s")
     const frame = await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("stop ctrl+x k"))
     expect(frame).not.toContain("stop ctrl+d")
-    if (viewed === ids.find) for (const _ of [1, 2, 3]) app.mockInput.pressArrow("up")
+    if (viewed === ids.find) for (const _ of [1, 2]) app.mockInput.pressArrow("up")
     app.mockInput.pressKey("d", { ctrl: true })
     await Bun.sleep(150)
     expect(interrupted).toEqual([])

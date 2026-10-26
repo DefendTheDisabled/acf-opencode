@@ -1,12 +1,32 @@
+import { createSignal } from "solid-js"
 import { stringWidth } from "./string-width"
 
 export function titlecase(str: string) {
   return str.replace(/\b\w/g, (c) => c.toUpperCase())
 }
 
+export type Clock = "12h" | "24h"
+const [clock, setClock] = createSignal<Clock | undefined>()
+export { clock, setClock }
+
+/** Unset preserves the locale's existing output; only an explicit setting overrides its hour cycle. */
+export function clockOptions(): Intl.DateTimeFormatOptions {
+  const value = clock()
+  return value === undefined ? {} : { hourCycle: value === "24h" ? "h23" : "h12" }
+}
+
+export function localeClock(): Clock {
+  const cycle = new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).resolvedOptions().hourCycle
+  return cycle === "h23" || cycle === "h24" ? "24h" : "12h"
+}
+
+export function effectiveClock(): Clock {
+  return clock() ?? localeClock()
+}
+
 export function time(input: number): string {
   const date = new Date(input)
-  return date.toLocaleTimeString(undefined, { timeStyle: "short" })
+  return date.toLocaleTimeString(undefined, { timeStyle: "short", ...clockOptions() })
 }
 
 export function datetime(input: number): string {
