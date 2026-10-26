@@ -148,6 +148,7 @@ export interface Interface {
   readonly messages: (
     input: SessionStore.MessagesInput,
   ) => Effect.Effect<SessionMessage.Info[], NotFoundError | MessageDecodeError>
+  readonly changes: SessionStore.Interface["changes"]
   readonly message: (input: {
     sessionID: SessionSchema.ID
     messageID: SessionMessage.ID
@@ -453,6 +454,10 @@ const layer = Layer.effect(
               : undefined,
           },
         }
+      }),
+      changes: Effect.fn("Session.changes")(function* (input) {
+        yield* result.get(input.sessionID)
+        return yield* store.changes(input)
       }),
       messages: Effect.fn("Session.messages")(function* (input) {
         yield* result.get(input.sessionID)

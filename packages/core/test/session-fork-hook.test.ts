@@ -683,8 +683,8 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
       if (!recorded) return yield* Effect.die(new Error("Fork event not found"))
       expect(p.calls).toHaveLength(1)
 
-      yield* bus.remove(child.id)
       yield* db.delete(SessionTable).where(eq(SessionTable.id, child.id)).run().pipe(Effect.orDie)
+      yield* bus.remove(child.id)
       yield* bus.replay({
         id: recorded.id,
         created: recorded.created,

@@ -649,7 +649,10 @@ export function configured(options?: Options) {
                           yield* db
                             .insert(EventSequenceTable)
                             .values([{ aggregate_id: aggregateID, seq: finalSeq }])
-                            .onConflictDoUpdate({ target: EventSequenceTable.aggregate_id, set: { seq: finalSeq } })
+                            .onConflictDoUpdate({
+                              target: EventSequenceTable.aggregate_id,
+                              set: { seq: sql`max(${EventSequenceTable.seq}, ${finalSeq})` },
+                            })
                             .run()
                             .pipe(Effect.orDie)
                           if (persist) yield* db.insert(EventTable).values(rows).run().pipe(Effect.orDie)
@@ -707,17 +710,36 @@ export function configured(options?: Options) {
         }
 
         function remove(aggregateID: string) {
-          return db
-            .transaction(() =>
-              Effect.gen(function* () {
-                yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
-                yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
-              }),
-            )
-            .pipe(
-              Effect.tap(() => Effect.sync(() => sessions.delete(aggregateID as SessionID))),
-              Effect.orDie,
-            )
+          return durableLocks.withLock(aggregateID)(
+            Effect.uninterruptible(
+              db
+                .transaction(
+                  () =>
+                    Effect.gen(function* () {
+                      // A late cleanup of the old incarnation must not clear its live replacement (CP-ocp-079).
+                      const live = yield* db
+                        .select({ id: SessionTable.id })
+                        .from(SessionTable)
+                        .where(eq(SessionTable.id, aggregateID as SessionID))
+                        .get()
+                      if (live) return false
+                      yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
+                      yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
+                      return true
+                    }),
+                  { behavior: "immediate" },
+                )
+                .pipe(
+                  Effect.tap((cleaned) =>
+                    Effect.sync(() => {
+                      if (cleaned) sessions.delete(aggregateID as SessionID)
+                    }),
+                  ),
+                  Effect.asVoid,
+                  Effect.orDie,
+                ),
+            ),
+          )
         }
 
         function claim(aggregateID: string, ownerID: string) {

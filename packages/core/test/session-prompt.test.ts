@@ -10,7 +10,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Bus } from "@opencode/core/bus"
-import { EventTable } from "@opencode/core/event/sql"
+import { EventSequenceTable, EventTable } from "@opencode/core/event/sql"
 import { Location } from "@opencode/schema/location"
 import { SessionEvent } from "@opencode/core/session/event"
 import { Model } from "@opencode/core/model"
@@ -813,7 +813,9 @@ describe("Session.prompt", () => {
         .all()
         .pipe(Effect.orDie)
 
-      yield* bus.remove(sessionID)
+      // Projection-only fixture reset, not production cleanup of an absent session (CP-ocp-079).
+      yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, sessionID)).run().pipe(Effect.orDie)
+      yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, sessionID)).run().pipe(Effect.orDie)
       yield* db.delete(SessionInboxTable).where(eq(SessionInboxTable.session_id, sessionID)).run().pipe(Effect.orDie)
       yield* db
         .delete(SessionMessageTable)

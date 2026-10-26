@@ -296,8 +296,8 @@ it.effect(
         .orderBy(asc(EventTable.seq))
         .all()
       expect(recorded.filter((event) => event.data.native !== undefined)).toHaveLength(1)
-      yield* s.bus.remove(sessionID)
       yield* s.db.delete(SessionTable).where(eq(SessionTable.id, sessionID)).run()
+      yield* s.bus.remove(sessionID)
       for (const event of recorded)
         yield* s.bus.replay({
           id: event.id,

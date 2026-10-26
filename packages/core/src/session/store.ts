@@ -8,7 +8,8 @@ import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema
 import { Database } from "../database/database.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { SessionHistory } from "./history.js"
-import { MessageDecodeError } from "./error.js"
+import { MessageDecodeError, NotFoundError } from "./error.js"
+import { SessionChangeLog } from "./change-log.js"
 import { SessionMessage } from "./message.js"
 import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionTable } from "./sql.js"
@@ -54,6 +55,14 @@ export type MessagesInput = {
 }
 
 export interface Interface {
+  readonly changes: (input: { sessionID: Session.ID; after?: string }) => Effect.Effect<
+    {
+      revision: string
+      reset: boolean
+      entries: ReadonlyArray<{ seq: number; message: SessionMessage.Info }>
+    },
+    MessageDecodeError | NotFoundError
+  >
   readonly get: (sessionID: Session.ID) => Effect.Effect<Session.Info | undefined>
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
@@ -100,8 +109,17 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const { db } = yield* Database.Service
+    yield* SessionChangeLog.ensure(db)
 
     return Service.of({
+      changes: Effect.fn("SessionStore.changes")(function* (input) {
+        const read = yield* SessionChangeLog.read(db, input.sessionID, input.after)
+        if (!read) return yield* new NotFoundError({ sessionID: input.sessionID })
+        const entries = yield* Effect.forEach(read.rows, (row) =>
+          SessionHistory.decodeMessageRow(row).pipe(Effect.map((message) => ({ seq: row.seq, message }))),
+        )
+        return { revision: read.revision, reset: read.reset, entries }
+      }),
       get: Effect.fnUntraced(function* (sessionID) {
         const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
         return row ? fromRow(row) : undefined

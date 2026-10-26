@@ -7,6 +7,7 @@ import { V1Migration } from "@opencode/core/database/v1-migration"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionTable } from "@opencode/core/session/sql"
+import { SessionChangeLog } from "@opencode/core/session/change-log"
 import { Project } from "@opencode/core/project"
 import { Agent } from "@opencode/schema/agent"
 import { ProjectTable } from "@opencode/core/project/sql"
@@ -1057,6 +1058,82 @@ describe("V1Migration.transformSession", () => {
 })
 
 describe("V1Migration database workflow", () => {
+  test("T14.5c S14 sees distinct full revisions across actual next/legacy same-watermark replacement", async () => {
+    await using tmp = await tmpdir("cp079-import-")
+    const filename = path.join(tmp.path, "next.db")
+    await database(
+      Effect.gen(function* () {
+        const db = (yield* Database.Service).db
+        yield* db.run(sql`PRAGMA foreign_keys=ON`)
+        yield* SessionChangeLog.ensure(db)
+        yield* db
+          .insert(ProjectTable)
+          .values({ id: Project.ID.global, worktree: AbsolutePath.make(tmp.path), sandboxes: [] })
+          .onConflictDoNothing()
+          .run()
+        yield* db
+          .insert(SessionTable)
+          .values({ ...session(), title: "fixture", directory: AbsolutePath.make(tmp.path) })
+          .run()
+        yield* db.run(sql`INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+        VALUES ('msg_next','ses_test','user',0,1,1,'{"text":"next","time":{"created":1}}')`)
+        yield* db.run(sql`INSERT INTO session(id,project_id,slug,directory,title,version,time_created,time_updated)
+        VALUES ('ses_test','global','same',${tmp.path},'fixture','1',1,1)`)
+        yield* db.run(
+          sql`INSERT INTO message VALUES ('msg_legacy','ses_test',1,1,'{"role":"user","time":{"created":1},"agent":"build","model":{"providerID":"provider","modelID":"model"}}')`,
+        )
+        yield* db.run(
+          sql`INSERT INTO part VALUES ('prt_legacy','msg_legacy','ses_test',1,1,'{"type":"text","text":"legacy"}')`,
+        )
+        yield* db.run(sql`ATTACH DATABASE ${filename} AS cp079next`)
+        for (const [target, source] of [
+          ["project", "project"],
+          ["session", "session_v2"],
+          ["session_message", "session_message"],
+        ]) {
+          yield* db.run(sql.raw(`CREATE TABLE cp079next.${target} AS SELECT * FROM main.${source}`))
+        }
+        yield* db.run(sql`DETACH DATABASE cp079next`)
+        yield* db.run(sql`DELETE FROM session_v2`)
+        expect(yield* db.all(sql`SELECT id FROM session_message`)).toEqual([])
+        const observed: Array<NonNullable<Effect.Success<ReturnType<typeof SessionChangeLog.read>>>> = []
+        const wrapped = new Proxy(db, {
+          get(target, key) {
+            if (key === "transaction")
+              return (...args: Parameters<typeof db.transaction>) =>
+                db.transaction(...args).pipe(
+                  Effect.tap(() =>
+                    Effect.gen(function* () {
+                      const read = yield* SessionChangeLog.read(db, SessionSchema.ID.make("ses_test"))
+                      if (read) observed.push(read)
+                    }),
+                  ),
+                )
+            return Reflect.get(target, key, target)
+          },
+        })
+        yield* V1Migration.run({ nextDatabasePath: filename }).pipe(
+          Effect.provideService(Database.Service, { db: wrapped }),
+        )
+        const unstable = observed.filter((read) => !JSON.parse(read.revision).imported)
+        const next = unstable.find((read) => read.rows.some((row) => row.id === "msg_next"))!
+        const legacy = unstable.find((read) =>
+          read.rows.some((row) => "text" in row.data && row.data.text === "legacy"),
+        )!
+        expect(next).toBeDefined()
+        expect(legacy).toBeDefined()
+        expect(next.reset).toBe(true)
+        expect(legacy.reset).toBe(true)
+        expect(JSON.parse(next.revision).seq).toBe(JSON.parse(legacy.revision).seq)
+        expect(next.revision).not.toBe(legacy.revision)
+        const after = yield* SessionChangeLog.read(db, SessionSchema.ID.make("ses_test"), legacy.revision)
+        expect(after?.reset).toBe(true)
+        expect((yield* SessionChangeLog.read(db, SessionSchema.ID.make("ses_test"), after!.revision))?.reset).toBe(
+          false,
+        )
+      }),
+    )
+  })
   const createLegacyTables = Effect.fnUntraced(function* (db: Effect.Success<typeof makeDb>) {
     yield* db.run(sql`
       CREATE TABLE session (

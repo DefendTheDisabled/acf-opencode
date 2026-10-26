@@ -254,6 +254,11 @@ export type SessionDomain = Pick<
 > & {
   /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
   readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
+  /** ACF S14: atomic whole-history baseline or changed rows in stored seq order. Feature-detect on stock hosts.
+   * Opaque revisions are session/life/server scoped. Apply reset before reuse; incomplete imports always reset. */
+  readonly changes?: (
+    input: typeof SessionInput.Changes.Type,
+  ) => Effect.Effect<typeof SessionInput.ChangesResult.Type, unknown>
   /** ACF: durably folds admitted instructions and retires their narration; no reread, compaction or wake. */
   readonly rebaselineInstructions?: (input: typeof SessionInput.Ref.Type) => Effect.Effect<void, unknown>
   readonly hook: ModelHooks<SessionHooks>

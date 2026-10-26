@@ -640,8 +640,8 @@ describe("Session.create", () => {
         .pipe(Effect.orDie)
       if (!recorded) return yield* Effect.die(new Error("Fork event not found"))
 
-      yield* bus.remove(forked.id)
       yield* db.delete(SessionTable).where(eq(SessionTable.id, forked.id)).run().pipe(Effect.orDie)
+      yield* bus.remove(forked.id)
       yield* bus.replay({
         id: recorded.id,
         created: recorded.created,
@@ -693,8 +693,8 @@ describe("Session.create", () => {
       if (!recorded) return yield* Effect.die(new Error("Fork event not found"))
       yield* entries.put({ sessionID: parent.id, key: "deploy-target", value: "staging" })
       yield* entries.put({ sessionID: parent.id, key: "new-parent-entry", value: true })
-      yield* bus.remove(forked.id)
       yield* db.delete(SessionTable).where(eq(SessionTable.id, forked.id)).run().pipe(Effect.orDie)
+      yield* bus.remove(forked.id)
       yield* bus.replay({
         id: recorded.id,
         created: recorded.created,

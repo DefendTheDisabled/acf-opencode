@@ -17,3 +17,10 @@ export const Messages = Schema.Struct({
   ),
 })
 export type Messages = typeof Messages.Type
+
+export const Changes = Schema.Struct({ ...Ref.fields, after: Schema.optional(Schema.String) })
+export const ChangesResult = Schema.Struct({
+  revision: Schema.String,
+  reset: Schema.Boolean,
+  entries: Schema.Array(Schema.Struct({ seq: Schema.Int, message: SessionMessage.Info })),
+})

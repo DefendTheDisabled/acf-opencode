@@ -42,7 +42,7 @@ import { Job } from "@opencode/core/job"
 import { Event } from "@opencode/schema/event"
 import { App } from "@opencode/core/app"
 import { Permission } from "@opencode/core/permission"
-import { EventTable } from "@opencode/core/event/sql"
+import { EventSequenceTable, EventTable } from "@opencode/core/event/sql"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { Form } from "@opencode/core/form"
@@ -2227,7 +2227,9 @@ const replaySessionProjection = (id: Session.ID) =>
       .all()
       .pipe(Effect.orDie)
 
-    yield* bus.remove(id)
+    // This fixture deliberately keeps the session while rebuilding projections; production cleanup refuses live rows.
+    yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, id)).run().pipe(Effect.orDie)
+    yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, id)).run().pipe(Effect.orDie)
     yield* db.delete(InstructionStateTable).where(eq(InstructionStateTable.session_id, id)).run().pipe(Effect.orDie)
     yield* db.delete(SessionInboxTable).where(eq(SessionInboxTable.session_id, id)).run().pipe(Effect.orDie)
     yield* db.delete(SessionMessageTable).where(eq(SessionMessageTable.session_id, id)).run().pipe(Effect.orDie)
@@ -3501,8 +3503,8 @@ describe("SessionRunnerLLM", () => {
       .where(eq(EventTable.aggregate_id, forked.id))
       .orderBy(asc(EventTable.seq))
       .all()
-    yield* s.bus.remove(forked.id)
     yield* s.db.delete(SessionTable).where(eq(SessionTable.id, forked.id)).run()
+    yield* s.bus.remove(forked.id)
     yield* Effect.forEach(
       recorded.map((event) => ({
         id: event.id,

@@ -616,6 +616,15 @@ export function fromPromise(plugin: Plugin) {
               ),
           },
           session: {
+            changes: host.session.changes
+              ? (input) =>
+                  run(
+                    Schema.decodeUnknownEffect(SessionInput.Changes)(input).pipe(
+                      Effect.flatMap(host.session.changes!),
+                      Effect.flatMap(Schema.encodeEffect(SessionInput.ChangesResult)),
+                    ),
+                  )
+              : undefined,
             rebaselineInstructions: (input) =>
               run(
                 Schema.decodeUnknownEffect(SessionInput.Ref)(input).pipe(

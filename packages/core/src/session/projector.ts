@@ -25,6 +25,7 @@ import { AbsolutePath, RelativePath } from "../schema.js"
 import type { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
 import { ProjectTable } from "../project/sql.js"
+import { SessionChangeLog } from "./change-log.js"
 
 type DatabaseService = Database.Interface["db"]
 type MessageEvent = Exclude<
@@ -181,6 +182,8 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
     .pipe(Effect.orDie)
   if (!stored) return yield* Effect.die(new SessionAlreadyProjected())
 
+  yield* SessionChangeLog.created(db, event.data.sessionID)
+
   if (event.data.instructionEntries)
     yield* InstructionEntry.initialize(db, event.data.sessionID, event.data.instructionEntries, event.created)
 
@@ -251,14 +254,12 @@ function run(db: DatabaseService, event: MessageEvent) {
       return db
         .update(SessionMessageTable)
         .set({ type, time_created: DateTime.toEpochMillis(message.time.created), data })
-        .where(
-          and(
-            eq(SessionMessageTable.id, message.id),
-            eq(SessionMessageTable.session_id, event.data.sessionID),
-          ),
-        )
+        .where(and(eq(SessionMessageTable.id, message.id), eq(SessionMessageTable.session_id, event.data.sessionID)))
         .run()
-        .pipe(Effect.orDie)
+        .pipe(
+          Effect.orDie,
+          Effect.andThen(SessionChangeLog.updated(db, event.data.sessionID, [message.id], event.durable.seq)),
+        )
     }
     const appendMessage = (message: SessionMessage.Info) => insertMessage(db, event, message)
     const adapter: SessionMessageUpdater.Adapter = {
@@ -451,6 +452,7 @@ const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const bus = yield* Bus.Service
     const db = (yield* Database.Service).db
+    yield* SessionChangeLog.ensure(db)
     yield* bus.project(SessionEvent.Created, (event) =>
       Effect.gen(function* () {
         const stored = yield* db
@@ -477,6 +479,7 @@ const layer = Layer.effectDiscard(
           .get()
           .pipe(Effect.orDie)
         if (!stored) return yield* Effect.die(new SessionAlreadyProjected())
+        yield* SessionChangeLog.created(db, event.data.sessionID)
       }),
     )
     yield* bus.project(SessionEvent.Moved, (event) =>
@@ -712,7 +715,7 @@ const layer = Layer.effectDiscard(
     )
     yield* bus.project(SessionEvent.InstructionsRebaselined, (event) =>
       Effect.gen(function* () {
-        yield* db
+        const changed = yield* db
           .update(SessionMessageTable)
           .set({
             data: sql`json_set(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined', json_object('by', ${event.data.sessionID}, 'seq', ${event.durable.seq}))`,
@@ -726,8 +729,15 @@ const layer = Layer.effectDiscard(
               sql`json_type(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined') is null`,
             ),
           )
-          .run()
+          .returning({ id: SessionMessageTable.id })
+          .all()
           .pipe(Effect.orDie)
+        yield* SessionChangeLog.updated(
+          db,
+          event.data.sessionID,
+          changed.map((row) => row.id),
+          event.durable.seq,
+        )
         yield* InstructionState.advanceEpoch(db, event.data.sessionID, event.durable.seq)
       }),
     )
@@ -820,6 +830,7 @@ const layer = Layer.effectDiscard(
           )
           .run()
           .pipe(Effect.orDie)
+        yield* SessionChangeLog.removed(db, event.data.sessionID, event.durable.seq)
         yield* db
           .delete(SessionInboxTable)
           .where(
@@ -836,7 +847,7 @@ const layer = Layer.effectDiscard(
           .where(eq(SessionTable.id, event.data.sessionID))
           .run()
           .pipe(Effect.orDie)
-        yield* db
+        const changed = yield* db
           .update(SessionMessageTable)
           .set({
             data: sql`json_remove(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined')`,
@@ -849,8 +860,15 @@ const layer = Layer.effectDiscard(
               sql`json_extract(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined.seq') >= ${boundary.seq}`,
             ),
           )
-          .run()
+          .returning({ id: SessionMessageTable.id })
+          .all()
           .pipe(Effect.orDie)
+        yield* SessionChangeLog.updated(
+          db,
+          event.data.sessionID,
+          changed.map((row) => row.id),
+          event.durable.seq,
+        )
         yield* InstructionState.rewind(db, event.data.sessionID, boundary.seq)
       }),
     )
