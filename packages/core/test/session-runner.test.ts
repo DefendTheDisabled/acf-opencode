@@ -1511,6 +1511,33 @@ if (!t5input)
       180_000,
     )
 
+scenario("T-5 another session's success does not reset A before a new same-condition failure", function* (s) {
+  s.notices = { default: "refuse" }
+  yield* insertSession(otherSessionID)
+  const first = yield* t5turn(s, sessionID, "A1")
+  yield* t5turn(s, sessionID, "A2")
+  const original = snapshotWarnings(yield* t5rows(s))
+  expect(original).toHaveLength(1)
+  const keys = original.map((row) => SessionNotice.marker(row.metadata)?.key)
+  const other = yield* t5turn(s, otherSessionID, "B1", false)
+  expect(other.snapshotNotice).toMatchObject({ scope: s.snapshotScope, resumed: true })
+  // The rivals diverge only after A fails again: B ended the scope episode, but A never recovered.
+  const failed = yield* t5turn(s, sessionID, "A3")
+  expect(failed.snapshotNotice?.fingerprint).toBe(first.snapshotNotice?.fingerprint)
+  expect(failed.snapshotNotice?.episode).not.toBe(first.snapshotNotice?.episode)
+  const rows = yield* t5rows(s)
+  expect(
+    rows.some(
+      (row) =>
+        row.type === "assistant" &&
+        (row.snapshotNotice?.resumed === true || row.snapshotCoverage?.status === "covered"),
+    ),
+  ).toBe(false)
+  expect(SessionSnapshot.due(rows)).toBeUndefined()
+  yield* t5turn(s, sessionID, "A4")
+  expect(snapshotWarnings(yield* t5rows(s)).map((row) => SessionNotice.marker(row.metadata)?.key)).toEqual(keys)
+})
+
 scenario(
   "T-5 real fork keeps opaque parent warning keys; same failure suppresses and changed failure warns",
   function* (s) {
