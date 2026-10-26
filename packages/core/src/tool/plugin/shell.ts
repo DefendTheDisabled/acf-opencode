@@ -5,7 +5,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Deferred, Effect, Schema, Scope } from "effect"
+import { Deferred, Effect, Option, Schema, Scope } from "effect"
 import path from "path"
 import { Config } from "../../config.js"
 import { Environment } from "../../environment/index.js"
@@ -15,6 +15,9 @@ import { Permission } from "../../permission.js"
 import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
+import { SessionMessage } from "../../session/message.js"
+import { AttachedReturn } from "../../session/attached-return.js"
+import { SubagentJob } from "../../session/subagent-job.js"
 import { Shell } from "../../shell.js"
 import { shellParserWasm } from "#shell-parser-wasm"
 import { ShellParse } from "../../shell/parse.js"
@@ -29,6 +32,8 @@ export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
 
 const BACKGROUND_INSTRUCTION =
   "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
+const ATTACHED_INSTRUCTION =
+  "This command is attached: in a subagent invocation, ending your response before its result arrives is a yield and does not return to your caller."
 const OS =
   process.platform === "darwin"
     ? "macOS"
@@ -63,6 +68,10 @@ export const Input = Schema.Struct({
     description:
       "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.",
   }),
+  attach: Schema.optionalKey(Schema.Boolean).annotate({
+    description:
+      "With background: keep this command attached until its result arrives. In a subagent invocation, ending your response before then is a yield and does not return to your caller; a top-level session is not held. Use for a result you need before you finish, such as a wait, and only for a command that ends on its own or has a timeout.",
+  }),
 })
 
 const StructuredOutput = Schema.Struct({
@@ -81,19 +90,25 @@ const Output = Schema.Struct({
 
 type Output = typeof Output.Type
 
-const resultMessages = (output: Output) => {
-  const notice = output.status === "running" ? BACKGROUND_INSTRUCTION : ShellResult.notice(output)
+const resultMessages = (output: Output, attached = false) => {
+  const notice =
+    output.status === "running"
+      ? attached
+        ? `${BACKGROUND_INSTRUCTION} ${ATTACHED_INSTRUCTION}`
+        : BACKGROUND_INSTRUCTION
+      : ShellResult.notice(output)
   return [...(output.output ? [output.output] : []), ...(notice ? [notice] : [])]
 }
 
-const toolResult = (output: Output) => {
+const toolResult = (output: Output, notificationID?: SessionMessage.ID) => {
   return {
     output,
-    content: resultMessages(output).map((text) => ({ type: "text" as const, text })),
+    content: resultMessages(output, notificationID !== undefined).map((text) => ({ type: "text" as const, text })),
     metadata: {
       status: output.status,
       ...ShellResult.metadata(output),
       ...(output.shellID !== undefined ? { shellID: output.shellID } : {}),
+      ...(notificationID === undefined ? {} : { attach: true, notificationID }),
     },
   }
 }
@@ -110,6 +125,7 @@ export const Plugin = {
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
+    const subagents = yield* Effect.serviceOption(SubagentJob.Service)
     const scope = yield* Scope.Scope
     const environment = yield* Environment.Service
     const access = yield* FileAccess.Service
@@ -299,6 +315,8 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
+              const attached =
+                Option.isSome(subagents) && input.attach === true && AttachedReturn.enabledIn(yield* config.entries())
               const timeout = input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
               let finalTimeout = timeout
               const info = yield* shell.create(
@@ -339,42 +357,83 @@ export const Plugin = {
                 Effect.map((output) => resultMessages(output).join("\n\n")),
                 Effect.onInterrupt(() => shell.remove(info.id).pipe(Effect.ignore)),
               )
+              const recovery = {
+                kind: "shell" as const,
+                sessionID: context.sessionID,
+                shellID: info.id,
+                command: info.command,
+                ...(attached ? { attach: true as const } : {}),
+              }
               const job = yield* jobs.start({
                 // CodeMode children share a tool-call ID, but each shell must own its job.
                 id: info.id,
                 type: name,
                 title: info.command,
                 metadata: { sessionID: context.sessionID, shellID: info.id },
-                recovery: {
-                  kind: "shell",
-                  sessionID: context.sessionID,
-                  shellID: info.id,
-                  command: info.command,
-                },
+                recovery,
                 run,
               })
 
-              if (input.background === true) {
-                yield* jobs.background(job.id)
-                yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                return backgroundResult(info.id, info.file)
-              }
-
-              const result = yield* jobs
-                .block({ id: job.id, sessionID: context.sessionID })
-                .pipe(Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)))
-              if (result?.type === "backgrounded") {
-                yield* shell.timeout(info.id, 0)
-                yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                return backgroundResult(info.id, info.file)
-              }
-              if (result?.info.status === "error")
-                return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
-              if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
-
-              return yield* Deferred.await(settled)
+              const handoff = Deferred.makeUnsafe<boolean>()
+              let inline = false
+              return yield* Effect.gen(function* () {
+                if (
+                  attached &&
+                  Option.isSome(subagents) &&
+                  !(yield* subagents.value.command({
+                    id: job.id,
+                    generation: job.generation!,
+                    recovery,
+                    handoff,
+                    notice: (current) =>
+                      Effect.gen(function* () {
+                        if (current.status === "running") return yield* Effect.die("Unsettled attached command")
+                        const output = current.status === "completed" ? yield* Deferred.await(settled) : undefined
+                        return ShellResult.notification({
+                          jobID: job.id,
+                          shellID: info.id,
+                          command: info.command,
+                          state: current.status,
+                          text: output
+                            ? resultMessages(output).join("\n\n")
+                            : current.status === "error"
+                              ? (current.error ?? "Command failed")
+                              : "Cancelled",
+                          output,
+                        })
+                      }),
+                  }))
+                ) {
+                  yield* jobs.cancel(job.id, { generation: job.generation })
+                  return yield* Effect.fail(new Error("Cannot start an attached command while its session is stopping"))
+                }
+                if (input.background === true) {
+                  const receipt = yield* jobs.background(job.id)
+                  if (!attached) yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                  return toolResult(
+                    backgroundResult(info.id, info.file),
+                    attached ? receipt?.notificationID : undefined,
+                  )
+                }
+                const result = yield* jobs
+                  .block({ id: job.id, sessionID: context.sessionID })
+                  .pipe(Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)))
+                if (result?.type === "backgrounded") {
+                  yield* shell.timeout(info.id, 0)
+                  if (!attached) yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                  return toolResult(
+                    backgroundResult(info.id, info.file),
+                    attached ? result.info.notificationID : undefined,
+                  )
+                }
+                if (result?.info.status === "error")
+                  return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
+                if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
+                const output = yield* Deferred.await(settled)
+                inline = true
+                return toolResult(output)
+              }).pipe(Effect.ensuring(Effect.suspend(() => Deferred.succeed(handoff, inline))))
             }).pipe(
-              Effect.map(toolResult),
               Effect.mapError(
                 (error) => new ToolFailure({ message: `Unable to execute command: ${input.command}`, error }),
               ),
@@ -387,6 +446,11 @@ export const Plugin = {
       Effect.gen(function* () {
         const tool = event.tools[name]
         if (!tool) return
+        if (Option.isNone(subagents) || !AttachedReturn.enabledIn(yield* config.entries())) {
+          const properties = { ...(tool.input.properties as Record<string, unknown>) }
+          delete properties.attach
+          tool.input = { ...tool.input, properties }
+        }
         tool.description = description(ShellSelect.name(yield* compatibleShell), tmp)
       })
     yield* ctx.session.hook("context", hook)

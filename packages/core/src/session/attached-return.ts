@@ -16,7 +16,7 @@ import { SubagentCompletion } from "./subagent-completion.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import type { SessionStore } from "./store.js"
 
-// CP-ocp-065 C-1: a subagent run stays open while background subagents launched from its session still owe it
+// CP-ocp-065 C-1 / CP-ocp-083: a subagent run stays open while async subagents or attached commands still owe it
 // a result. Ownership is per session and read from durable records, so recovery order and replaced registry
 // slots never hide an owed outcome.
 
@@ -85,7 +85,15 @@ export const admitted = Effect.fnUntraced(function* (
   return message !== undefined
 })
 
-/** Durable subagent records parented by the session whose notices have not been admitted there. */
+/** The session owed a result: a subagent's caller, or an explicitly attached command's session. */
+const owner = (record: Job.Background) =>
+  record.recovery.kind === "subagent"
+    ? record.recovery.parentSessionID
+    : record.recovery.attach === true
+      ? record.recovery.sessionID
+      : undefined
+
+/** Durable records owned by the session whose notices have not been admitted there. */
 export const outstanding = Effect.fnUntraced(function* (
   jobs: Pick<Job.Interface, "pendingBackground">,
   db: DatabaseService,
@@ -93,7 +101,7 @@ export const outstanding = Effect.fnUntraced(function* (
 ) {
   const result: Job.Background[] = []
   for (const record of yield* jobs.pendingBackground) {
-    if (record.recovery.kind !== "subagent" || record.recovery.parentSessionID !== sessionID) continue
+    if (owner(record) !== sessionID) continue
     if (yield* admitted(db, sessionID, record.notificationID)) continue
     result.push(record)
   }
@@ -108,7 +116,7 @@ export const owed = (
 ) =>
   outstanding(jobs, db, sessionID).pipe(Effect.map((records) => records.filter((record) => record.evidence !== true)))
 
-/** Records parented by the session whose delivery was exhausted (C-4): the session's result says so. */
+/** Owned records whose delivery was exhausted (C-4): the session's result says so. */
 export const undelivered = Effect.fnUntraced(function* (
   jobs: Pick<Job.Interface, "pendingBackground">,
   db: DatabaseService,
@@ -116,7 +124,7 @@ export const undelivered = Effect.fnUntraced(function* (
 ) {
   const result: Job.Background[] = []
   for (const record of yield* jobs.pendingBackground) {
-    if (record.recovery.kind !== "subagent" || record.recovery.parentSessionID !== sessionID) continue
+    if (owner(record) !== sessionID) continue
     if (record.exhausted !== true) continue
     if (yield* admitted(db, sessionID, record.notificationID)) continue
     result.push(record)
@@ -155,12 +163,7 @@ export const zeroEpoch = Effect.fnUntraced(function* (
   if (!attached) return false
   if ((yield* owed(input.jobs, input.db, sessionID)).length > 0) return false
   for (const record of yield* input.jobs.pendingBackground)
-    if (
-      record.recovery.kind === "subagent" &&
-      record.recovery.parentSessionID === sessionID &&
-      record.exhausted === true
-    )
-      return false
+    if (owner(record) === sessionID && record.exhausted === true) return false
   if (messages.some((message) => message.type === "synthetic" && notice(message.metadata)?.stored === true))
     return false
   return { generation: job.generation, attachment: attached.id }

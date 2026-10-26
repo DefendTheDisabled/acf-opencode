@@ -118,6 +118,14 @@ export const layer = (options?: Options) =>
                 ? (background.error ?? "Command failed")
                 : "Command cancelled"
 
+        const notice = ShellResult.notification({
+          jobID: background.id,
+          shellID: recovery.shellID,
+          command: recovery.command,
+          state,
+          text,
+        })
+        if (recovery.attach === true) return yield* subagents.recoverCommand(background, notice)
         yield* sessions
           .synthetic({
             id: background.notificationID,

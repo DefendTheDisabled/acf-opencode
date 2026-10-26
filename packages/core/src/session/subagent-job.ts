@@ -31,6 +31,7 @@ import { SubagentCompletion } from "./subagent-completion.js"
 //   stores a summary; its notices become evidence.
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
+type CommandNotice = { readonly text: string; readonly metadata: Record<string, unknown> }
 
 export class CallerStoppingError extends Schema.TaggedError<CallerStoppingError>()(
   "SubagentJob.CallerStoppingError",
@@ -86,6 +87,15 @@ export interface Interface {
   readonly recover: (background: Job.Background, recovery: Recovery) => Effect.Effect<Accepted | undefined>
   /** The shared delivery path for a settled generation's notice. */
   readonly deliver: (input: DeliverInput) => Effect.Effect<void>
+  /** CP-ocp-083: observe before background publication; the handoff reports full inline delivery on every exit. */
+  readonly command: (input: {
+    readonly id: string
+    readonly generation: number
+    readonly recovery: Extract<Job.Recovery, { kind: "shell" }>
+    readonly handoff: Deferred.Deferred<boolean>
+    readonly notice: (info: Job.Info) => Effect.Effect<CommandNotice>
+  }) => Effect.Effect<boolean>
+  readonly recoverCommand: (background: Job.Background, notice: CommandNotice) => Effect.Effect<void>
   /** A stop request (server Stop endpoint): interrupt natively and, with the switch on, stop the live branch. */
   readonly stop: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   /** Whether the session's status line reports no attached async subagents left (CP-ocp-066 C-1). */
@@ -213,12 +223,14 @@ const make = (options?: Options) =>
       readonly notice?: { readonly producer: string; readonly key: string }
       /** Whether the notice must be passive evidence: a stored notice keyed by its id (requires `id`). */
       readonly passive?: Effect.Effect<boolean>
+      readonly producer?: string
     }) {
       const attempt = lock.withPermit(
         Effect.gen(function* () {
           const evidence = input.notice !== undefined || (input.passive === undefined ? false : yield* input.passive)
           const notice =
-            input.notice ?? (evidence && input.id !== undefined ? { producer: "subagent", key: input.id } : undefined)
+            input.notice ??
+            (evidence && input.id !== undefined ? { producer: input.producer ?? "subagent", key: input.id } : undefined)
           const outcome = yield* sessions
             .synthetic({
               ...(input.id ? { id: input.id } : {}),
@@ -312,6 +324,62 @@ const make = (options?: Options) =>
       // A later replay is passive; a holding parent stops counting it and reports it in its result.
       if (id !== undefined) yield* jobs.mark({ notificationID: id }, { evidence: true, exhausted: true })
     })
+
+    // Commands use the same admission lock, dispositions, retries and wake as async subagents (CP-ocp-083).
+    const deliverCommand = Effect.fnUntraced(function* (
+      background: Job.Background,
+      notice: CommandNotice,
+      generation?: number,
+      resume = true,
+    ) {
+      const recovery = background.recovery
+      if (recovery.kind !== "shell") return
+      const id = background.notificationID
+      const owner = recovery.sessionID
+      if (yield* AttachedReturn.admitted(db, owner, id)) return yield* ack(id)
+      const passive = Effect.gen(function* () {
+        return (
+          (yield* stopped(owner, generation)) ||
+          ((yield* jobs.marks({ notificationID: id })) ?? background).evidence === true
+        )
+      })
+      const admitted = yield* admit({
+        id,
+        sessionID: owner,
+        description: recovery.command,
+        text: notice.text,
+        metadata: { ...notice.metadata, attach: true },
+        passive,
+        producer: "shell",
+      })
+      if (admitted.outcome === "admitted") {
+        yield* jobs.bump
+        if (resume && !admitted.evidence) yield* wake(owner, passive)
+      }
+      if (admitted.outcome !== "failed") return yield* ack(id)
+      yield* jobs.mark({ notificationID: id }, { evidence: true, exhausted: true })
+    })
+
+    const command: Interface["command"] = Effect.fn("SubagentJob.command")(function* (input) {
+      if ((yield* execution.isStopping(input.recovery.sessionID)) || (yield* fenced(input.recovery.sessionID))) return false
+      yield* fork(
+        Effect.gen(function* () {
+          const settled = (yield* jobs.wait({ id: input.id })).info
+          const inline = yield* Deferred.await(input.handoff)
+          const current = yield* jobs.get(input.id)
+          if (!settled || !current?.notificationID || current.generation !== input.generation) return
+          if (inline) return yield* ack(current.notificationID)
+          yield* deliverCommand(
+            { ...current, recovery: input.recovery, notificationID: current.notificationID },
+            yield* input.notice(settled),
+            input.generation,
+          )
+        }),
+      )
+      return true
+    })
+    const recoverCommand: Interface["recoverCommand"] = (background, notice) =>
+      deliverCommand(background, notice, undefined, false)
 
     // DD-2 B: a follow-up was promoted into the child; send the answer finished just before it, once, in order.
     const early = Effect.fnUntraced(function* (recovery: Recovery, generation: number, inboxID: SessionMessage.ID) {
@@ -421,7 +489,7 @@ const make = (options?: Options) =>
       const earlier: SessionMessage.Assistant[] = []
       if (on) for (const message of selected.earlier) if (!(yield* sent(message))) earlier.push(message)
       const undelivered = (yield* AttachedReturn.undelivered(jobs, db, child)).flatMap((record) =>
-        record.recovery.kind === "subagent" ? [record.recovery] : [],
+        record.recovery.kind === "subagent" || record.recovery.attach === true ? [record.recovery] : [],
       )
       const resultSent = on && selected.result !== undefined && (yield* sent(selected.result))
       const failing = SubagentCompletion.controlling(messages)
@@ -761,7 +829,15 @@ const make = (options?: Options) =>
       const notices = new Set<string>()
       const sessions = new Set<SessionSchema.ID>()
       for (const job of live) {
-        if (job.recovery.kind !== "subagent" || job.generation > intent.epoch) continue
+        if (job.generation > intent.epoch) continue
+        if (job.recovery.kind === "shell") {
+          if (job.recovery.attach !== true || job.notificationID === undefined) continue
+          const steps = yield* depth(job.recovery.sessionID)
+          if (steps === undefined) continue
+          notices.add(job.notificationID)
+          targets.push({ session: job.recovery.sessionID, depth: steps + 1, job })
+          continue
+        }
         const steps = yield* depth(job.recovery.childSessionID)
         if (steps === undefined || steps === 0) continue
         if (job.notificationID !== undefined) notices.add(job.notificationID)
@@ -794,14 +870,19 @@ const make = (options?: Options) =>
       target.job ? `${target.job.id}:${target.job.generation}` : (target.record?.notificationID ?? target.session)
 
     // Top-down by depth, then await closure; repeat while new targets appear, at most ROUNDS rounds.
-    const branch = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, intent: Intent, stoppedTargets: Target[]) {
+    const branch = Effect.fnUntraced(function* (
+      sessionID: SessionSchema.ID,
+      intent: Intent,
+      stoppedTargets: Target[],
+      own: Fiber.Fiber<void>,
+    ) {
       const done = new Set<string>()
       for (let round = 0; round < ROUNDS; round++) {
         const fresh = (yield* census(sessionID, intent)).filter((target) => !done.has(ident(target)))
-        if (fresh.length === 0) return "complete" as const
+        if (fresh.length === 0 && round > 0) return "complete" as const
         // Closure is the end of each execution this stop interrupted, not of successors started afterwards (F9): a
         // wait returns at once once the interrupted execution has settled (confirmation N3).
-        const closing: Fiber.Fiber<void>[] = []
+        const closing: Fiber.Fiber<void>[] = round === 0 ? [own] : []
         for (const target of fresh) {
           done.add(ident(target))
           // Marks are bound to the target's own notice or generation, so a replaced slot is never marked.
@@ -812,7 +893,7 @@ const make = (options?: Options) =>
           // A record's run has settled; its session's live work is its own target. Otherwise interrupt first, after
           // re-reading the slot at the seam: a session now run by a generation newer than the stop is a successor.
           // The execution's settled hook cancels only the generation it was running (audit F1).
-          if (target.record === undefined) {
+          if (target.record === undefined && target.job?.recovery.kind !== "shell") {
             const current = yield* jobs.get(target.session)
             if (!(current?.status === "running" && (current.generation ?? 0) > intent.epoch)) {
               // Captured before the interrupt, so the wait is bound to the execution this stop ends (R2).
@@ -843,8 +924,12 @@ const make = (options?: Options) =>
       status: "complete" | "incomplete" | "failed",
     ) {
       if (targets.length === 0 && status === "complete") return
+      const commands = targets.flatMap((target) =>
+        target.job?.recovery.kind === "shell" ? [{ target, recovery: target.job.recovery }] : [],
+      )
+      const subagents = targets.filter((target) => target.job?.recovery.kind !== "shell")
       const lines: string[] = []
-      for (const target of targets) {
+      for (const target of subagents) {
         const recovery = target.job?.recovery ?? target.record?.recovery
         const subagent = recovery?.kind === "subagent" ? recovery : undefined
         const state = target.outcome ?? "unknown"
@@ -861,9 +946,20 @@ const make = (options?: Options) =>
       const outcome = yield* admit({
         sessionID,
         description: "Stop request",
-        text: [`Stop request: ${targets.length} subagent session(s) under this session were stopped.`, ...lines, end].join(
-          "\n",
-        ),
+        text: [
+          `Stop request: ${subagents.length} subagent session(s) under this session were stopped.`,
+          ...lines,
+          ...(commands.length === 0
+            ? []
+            : [
+                "Attached commands cancelled (the state each reached; process exit is not confirmed here):",
+                ...commands.map(
+                  (command) =>
+                    `- \`${command.recovery.command}\` (shell ${command.recovery.shellID}, sessionID ${command.target.session}): ${command.target.outcome ?? "unknown"}`,
+                ),
+              ]),
+          end,
+        ].join("\n"),
         metadata: { source: "subagent-stop" },
         notice: { producer: "subagent-stop", key: intent.id },
       })
@@ -876,7 +972,12 @@ const make = (options?: Options) =>
         (item) =>
           item.delivery === "steer" &&
           !SessionNotice.pending(item) &&
-          !(item.type === "synthetic" && record(item.payload.metadata)?.source === "subagent"),
+          !(item.type === "synthetic" && record(item.payload.metadata)?.source === "subagent") &&
+          !(
+            item.type === "synthetic" &&
+            record(item.payload.metadata)?.source === "shell" &&
+            record(item.payload.metadata)?.attach === true
+          ),
       )
     })
 
@@ -917,7 +1018,9 @@ const make = (options?: Options) =>
         if (selected !== undefined) yield* jobs.cancel(sessionID, { generation: selected })
         const closing = yield* settles.pipe(Effect.forkChild({ startImmediately: true }))
         const targets: Target[] = []
-        const walk = yield* Effect.exit(branch(sessionID, intent, targets).pipe(Effect.ensuring(Fiber.join(closing))))
+        const walk = yield* Effect.exit(
+          branch(sessionID, intent, targets, closing).pipe(Effect.ensuring(Fiber.join(closing))),
+        )
         const status = Exit.isSuccess(walk) ? walk.value : "failed"
         yield* summarize(sessionID, intent, targets, status).pipe(
           Effect.catchCause((cause) =>
@@ -964,7 +1067,7 @@ const make = (options?: Options) =>
         ),
       )
 
-    return Service.of({ launch, observe, recover, deliver, stop, zero, exhausted })
+    return Service.of({ launch, observe, recover, deliver, command, recoverCommand, stop, zero, exhausted })
   })
 
 export const layer = (options?: Options) => Layer.effect(Service, make(options))

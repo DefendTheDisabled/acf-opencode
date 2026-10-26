@@ -6,6 +6,7 @@ import { SessionMessage } from "./message.js"
 import { SessionRecentText } from "./recent-text.js"
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
+type CommandRecovery = Extract<Job.Recovery, { kind: "shell" }>
 
 export const NO_TEXT = "Subagent completed without a text response."
 /** Result of a run with no finished reply of its own (CP-ocp-065 C-2). */
@@ -75,7 +76,9 @@ export function eligibility(
 ) {
   const receipts = new Set(
     messages.flatMap((message) =>
-      message.type === "assistant" ? message.content.flatMap((part) => launchOf(part)?.notificationID ?? []) : [],
+      message.type === "assistant"
+        ? message.content.flatMap((part) => (launchOf(part) ?? commandOf(part))?.notificationID ?? [])
+        : [],
     ),
   )
   const unseen = (launch: Launch) => launch.notificationID === undefined || !receipts.has(launch.notificationID)
@@ -88,19 +91,21 @@ export function eligibility(
     if (index === restart) pending.push(...recovered.filter(unseen))
     if (message.type === "synthetic") {
       const metadata = record(message.metadata)
-      if (metadata?.source !== "subagent" || metadata.reply !== undefined) continue
+      if (metadata?.source !== "shell" && (metadata?.source !== "subagent" || metadata.reply !== undefined)) continue
       const exact = pending.findIndex((launch) => launch.notificationID === message.id)
       const index =
         exact >= 0
           ? exact
-          : pending.findIndex((launch) => launch.notificationID === undefined && launch.childID === metadata.childID)
+          : metadata?.source === "subagent"
+            ? pending.findIndex((launch) => launch.notificationID === undefined && launch.childID === metadata.childID)
+            : -1
       if (index >= 0) pending.splice(index, 1)
       continue
     }
     if (message.type !== "assistant") continue
     if (final(message)) result.set(message.id, pending.length === 0)
     for (const part of message.content) {
-      const launch = launchOf(part)
+      const launch = launchOf(part) ?? commandOf(part)
       if (launch !== undefined) pending.push(launch)
     }
   }
@@ -117,6 +122,14 @@ export function launchOf(part: SessionMessage.Assistant["content"][number]): Lau
     ...(typeof metadata.notificationID === "string" ? { notificationID: metadata.notificationID } : {}),
     ...(typeof metadata.sessionID === "string" ? { childID: metadata.sessionID } : {}),
   }
+}
+
+/** A running attached shell receipt is launch debt too; only its exact notice can clear it (CP-ocp-083). */
+export function commandOf(part: SessionMessage.Assistant["content"][number]): Launch | undefined {
+  if (part.type !== "tool" || part.name !== "shell" || part.state.status !== "completed") return undefined
+  const metadata = record(part.state.metadata)
+  if (metadata?.status !== "running" || metadata.attach !== true || typeof metadata.notificationID !== "string") return
+  return { notificationID: metadata.notificationID }
 }
 
 /**
@@ -154,7 +167,7 @@ export function compose(input: {
   readonly result: SessionMessage.Info | undefined
   readonly sent?: boolean
   readonly earlier: ReadonlyArray<SessionMessage.Assistant>
-  readonly undelivered: ReadonlyArray<Recovery>
+  readonly undelivered: ReadonlyArray<Recovery | CommandRecovery>
   readonly sessionID: string
   /** An unclean step of this run, kept as evidence when the final reply has no text (C-5). */
   readonly failure?: SessionMessage.Assistant
@@ -279,7 +292,7 @@ export function failure(input: {
   readonly messages: ReadonlyArray<SessionMessage.Info>
   readonly answers?: ReadonlyArray<SessionMessage.Assistant>
   readonly partial?: SessionMessage.Assistant
-  readonly undelivered?: ReadonlyArray<Recovery>
+  readonly undelivered?: ReadonlyArray<Recovery | CommandRecovery>
 }) {
   const last = input.messages.findLast((message) => message.type === "assistant")
   // The last attempt when it did not finish cleanly; else the newest unclean step (a follow-up drained after the
@@ -293,7 +306,10 @@ export function failure(input: {
     ...(input.undelivered ?? []).map((recovery) => incomplete(recovery, input.sessionID)),
     ...(answers.length === 0
       ? []
-      : [EARLIER_HEADING, ...answers.map((message, index) => `${index + 1}. Message ${message.id}:\n${text(message)}`)]),
+      : [
+          EARLIER_HEADING,
+          ...answers.map((message, index) => `${index + 1}. Message ${message.id}:\n${text(message)}`),
+        ]),
     ...(input.partial === undefined ? [] : [EARLIER_WORK, clip(text(input.partial), 2_000, 1_500)]),
   ].join("\n")
 }
@@ -304,8 +320,10 @@ export function failed(sessionID: string, error: string | undefined) {
   return [failedHeader(sessionID), `Cause: ${error ?? "unknown"}`].join("\n")
 }
 
-const incomplete = (recovery: Recovery, sessionID: string) =>
-  `Incomplete: the result of async subagent ${recovery.description} (sessionID ${recovery.childSessionID}) could not be delivered to this agent. To recover it, continue this agent (sessionID ${sessionID}) and ask it to continue ${recovery.childSessionID}.`
+const incomplete = (recovery: Recovery | CommandRecovery, sessionID: string) =>
+  recovery.kind === "shell"
+    ? `Incomplete: the result of attached command \`${recovery.command}\` (shell ${recovery.shellID}) could not be delivered to this agent. To recover it, continue this agent (sessionID ${sessionID}) and ask it to check that command's outcome.`
+    : `Incomplete: the result of async subagent ${recovery.description} (sessionID ${recovery.childSessionID}) could not be delivered to this agent. To recover it, continue this agent (sessionID ${sessionID}) and ask it to continue ${recovery.childSessionID}.`
 
 /** Head and tail of `value` within `max` code points (v1 `truncate`). */
 function clip(value: string, max: number, head: number) {

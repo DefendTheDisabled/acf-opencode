@@ -15,6 +15,8 @@ const Background = Schema.Struct({
       sessionID: SessionSchema.ID,
       shellID: Schema.String,
       command: Schema.String,
+      /** CP-ocp-083: only explicitly attached commands are owed to their session. */
+      attach: Schema.optionalKey(Schema.Literal(true)),
     }),
     Schema.Struct({
       kind: Schema.Literal("subagent"),
