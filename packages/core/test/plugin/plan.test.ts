@@ -319,16 +319,15 @@ describe("plan plugin mutations", () => {
 })
 
 describe("plan reminder cache placement (ACF CP-ocp-063)", () => {
-  // The step-limit warning is request-only and comes before the context hooks, so Plan appends its
-  // reminder after it. The cache breakpoint must stay before the warning, which the next request will not repeat.
-  it.effect("a reminder appended after a request-only step-limit warning leaves the cache breakpoint before it", () =>
+  // CP-ocp-081: the warning is a user instruction. Plan inserts before it, keeping the marker on the reminder.
+  it.effect("a reminder before a user-role request-only step-limit warning keeps the cache breakpoint before it", () =>
     Effect.gen(function* () {
       const { persisted, contextHook } = yield* run()
-      const warning = Message.make({ role: "assistant", content: "MAXIMUM STEPS REACHED", requestOnly: true })
+      const warning = Message.make({ role: "user", content: "MAXIMUM STEPS REACHED", requestOnly: true })
       const messages = [Message.user("durable question"), Message.assistant("durable reply"), warning]
       yield* contextHook(request(plan, messages))
       expect(persisted).toHaveLength(1)
-      expect(messages.map((message) => message.requestOnly === true)).toEqual([false, false, true, false])
+      expect(messages.map((message) => message.requestOnly === true)).toEqual([false, false, false, true])
       const model = AnthropicMessages.route
         .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
         .model({ id: "claude-opus-5-5" })
@@ -339,7 +338,8 @@ describe("plan reminder cache placement (ACF CP-ocp-063)", () => {
       const marked = blocks.flatMap((block, index) => (block.cache_control === undefined ? [] : [index]))
       const warned = blocks.findIndex((block) => block.text === "MAXIMUM STEPS REACHED")
       expect(marked).toHaveLength(1)
-      expect(blocks[marked[0]!]?.text).toBe("durable reply")
+      expect(blocks[marked[0]!]?.text).toBe(persisted[0])
+      expect(marked[0]!).toBe(warned - 1)
       expect(marked[0]!).toBeLessThan(warned)
     }),
   )

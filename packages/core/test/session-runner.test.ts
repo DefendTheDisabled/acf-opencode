@@ -7366,9 +7366,9 @@ describe("SessionRunnerLLM", () => {
             ).toBe(true)
             expect(blocks.at(-1)).toEqual({ role: "user", text: "Plugin request-only tail", cached: false })
             if (index === 2) {
-              expect(request.messages.slice(-3).map((message) => message.role)).toEqual(["assistant", "user", "user"])
+              expect(request.messages.slice(-3).map((message) => message.role)).toEqual(["user", "user", "user"])
               expect(request.messages.slice(-3).map((message) => message.requestOnly)).toEqual([true, true, true])
-              expect(blocks.slice(-3).map((block) => block.role)).toEqual(["assistant", "user", "user"])
+              expect(blocks.slice(-3).map((block) => block.role)).toEqual(["user", "user", "user"])
             }
             if (index === 3) {
               const recovery = request.messages.findIndex((message) =>
@@ -7396,6 +7396,7 @@ describe("SessionRunnerLLM", () => {
         agent.steps = 2
       }),
     )
+    s.currentModel = AnthropicMessages.route.model({ id: "claude-opus-5-5", provider: "fake" })
     yield* s.admit("Finish at the limit")
 
     yield* s.llm.push(
@@ -7406,12 +7407,26 @@ describe("SessionRunnerLLM", () => {
     yield* s.resume
 
     expect(s.requests).toHaveLength(2)
+    // No plugin or Snapshot tail can mask an assistant prefill here. Exercise the actual native lowering.
+    for (const [index, request] of s.requests.entries()) {
+      const compiled = yield* compileRequest(request)
+      const body = yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(compiled.body)
+      const warnings = body.messages.flatMap((message) =>
+        message.content.flatMap((part) =>
+          part.type === "text" && part.text.includes("MAXIMUM STEPS REACHED") ? [part] : [],
+        ),
+      )
+      expect(warnings).toHaveLength(index)
+      if (index === 0) continue
+      expect(body.messages.filter((message) => message.role !== "system").at(-1)?.role).toBe("user")
+      expect(warnings[0]?.cache_control).toBeUndefined()
+    }
     expect(s.requests[0]?.toolChoice).toBeUndefined()
     expect(s.requests[1]?.toolChoice).toMatchObject({ type: "none" })
     // Protocols with native "none" keep these definitions for prompt caching.
     expect(s.requests[1]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[1]?.messages.at(-1)).toMatchObject({
-      role: "assistant",
+      role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     // CP-ocp-063: the warning is request-only, so cache placement skips it; the conversation before it is not.
@@ -8273,15 +8288,16 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[0]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[1]?.toolChoice).toBeUndefined()
     expect(s.requests[1]?.tools.map((tool) => tool.name)).toContain("echo")
-    expect(s.requests[1]?.messages.at(-1)).not.toMatchObject({
-      role: "assistant",
-      content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
-    })
+    expect(
+      s.requests[1]?.messages.some((message) =>
+        message.content.some((part) => part.type === "text" && part.text.includes("MAXIMUM STEPS REACHED")),
+      ),
+    ).toBe(false)
     expect(s.requests[2]?.toolChoice).toMatchObject({ type: "none" })
     // The final step keeps tool definitions to preserve provider prompt caching.
     expect(s.requests[2]?.tools.map((tool) => tool.name)).toContain("echo")
     expect(s.requests[2]?.messages.at(-1)).toMatchObject({
-      role: "assistant",
+      role: "user",
       content: [{ type: "text", text: expect.stringContaining("MAXIMUM STEPS REACHED") }],
     })
     expect(s.executions).toEqual(["recovered"])

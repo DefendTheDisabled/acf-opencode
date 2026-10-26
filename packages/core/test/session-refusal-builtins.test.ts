@@ -405,7 +405,7 @@ const fixture = Effect.fnUntraced(function* () {
             notice("max-steps:t17", MAX_STEPS_PROMPT),
             notice("attached-zero:t17", DelegationText.STATUS),
           ]
-        : [Message.make({ role: "assistant", content: MAX_STEPS_PROMPT, requestOnly: true })]),
+        : [Message.make({ role: "user", content: MAX_STEPS_PROMPT, requestOnly: true })]),
     ],
     tail: policy === "refuse" ? [] : [Message.make({ role: "user", content: snapshot, requestOnly: true })],
     tools: Object.fromEntries(
@@ -493,9 +493,9 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
           }
           expect(f.state.zero).toBe(1)
           expect(event.messages).toHaveLength(length + 1)
-          expect(JSON.stringify(event.messages.slice(0, -1))).toBe(before)
-          expect(texts(event.messages).at(-1)).toBe(f.writes[0]?.text)
-          expect(event.messages.at(-2)?.requestOnly).toBe(true)
+          expect(JSON.stringify([...event.messages.slice(0, -2), event.messages.at(-1)])).toBe(before)
+          expect(texts(event.messages).at(-2)).toBe(f.writes[0]?.text)
+          expect(event.messages.at(-1)).toMatchObject({ role: "user", requestOnly: true })
           expect(texts(event.tail ?? [])).toEqual([snapshot, DelegationText.STATUS])
           expect(event.tail?.[0]?.requestOnly).toBe(true)
         }),
@@ -523,7 +523,7 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
         expect(f.writes[1]?.resume).toBe(false)
         expect(switched.messages).toHaveLength(length + (policy === "allow" ? 1 : 0))
         if (policy === "refuse") expect(JSON.stringify(switched.messages)).toBe(before)
-        if (policy === "allow") expect(texts(switched.messages).at(-1)).toBe(leave)
+        if (policy === "allow") expect(texts(switched.messages).slice(-2)).toEqual([leave, MAX_STEPS_PROMPT])
         const settled: SessionContext = { ...f.request(cases[1], policy), agent: Agent.ID.make("build") }
         settled.messages.unshift(Message.user(enter), Message.user(leave))
         yield* f.run(settled)
