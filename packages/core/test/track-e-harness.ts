@@ -1,5 +1,6 @@
 // Track E probes (subagent lifecycle and result fidelity): shared harness. Investigation only; no product code is changed.
 // Author: Assistant-Sonnet 2026-10-22T11:20-05:00 for Partner-Opus ses_e9bcd0722ffeqvXwY7AOK4BqEr (opencode-pr v1->v2 migration).
+// Edited by: Associate-GPT 2026-10-26T18:05-05:00 — CP-ocp-083 opt-in shell/hook registration and event-driven hold witness.
 //
 // Model: each probe builds a full, credential-free app graph (real Session/Job/Bus/SessionExecution/SessionRunner/
 // SessionRestart/KV; the stock `subagent` tool plugin plus a latch tool `probe_wait`) over a scripted LLM
@@ -18,7 +19,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -43,9 +44,16 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Permission } from "@opencode/core/permission"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { Tool } from "@opencode/core/tool"
+import { ShellTool } from "@opencode/core/tool/plugin/shell"
+import { Shell } from "@opencode/core/shell"
+import { ShellSelect } from "@opencode/core/shell/select"
+import { Environment } from "@opencode/core/environment/index"
+import { FileAccess } from "@opencode/core/file-access"
+import { FSUtil } from "@opencode/util/fs-util"
+import { AcfDelegation } from "@opencode/core/acf/delegation/plugin"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Location } from "@opencode/core/location"
-import type { Instance } from "@opencode/core/instance"
+import { Instance } from "@opencode/core/instance"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
@@ -394,6 +402,9 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
   readonly steps: Record<string, readonly Responder[]>
   readonly global: Layer.Layer<Global.Service>
   readonly db?: string
+  /** CP-083: opt-in real shell and delegation hooks; historical probes retain their default tool registration. */
+  readonly shell?: boolean
+  readonly retry?: ReadonlyArray<number>
 }) {
   const scope = yield* Scope.make()
   yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
@@ -405,6 +416,16 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
         const register = (name: any, callback: any) => hooks.register("tool", name, callback)
         yield* registerToolPlugin(SubagentTool.Plugin, {}, register)
         yield* registerToolPlugin(probeWait(input.controls), {}, register)
+        if (input.shell) {
+          const overrides: Parameters<typeof registerToolPlugin>[1] = {
+            session: { hook: (name, callback) => hooks.register("session", name, callback) },
+          }
+          yield* registerToolPlugin(ShellTool.Plugin, overrides, register)
+          yield* registerToolPlugin(AcfDelegation.Plugin, { ...overrides, storage: {
+            get: () => Effect.succeed(undefined), set: () => Effect.void, remove: () => Effect.void,
+            scan: () => Effect.succeed({ entries: [] }),
+          } }, register)
+        }
       }),
     ),
     deps: [
@@ -417,6 +438,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
       SubagentJob.node,
       Tool.node,
       PluginHooks.node,
+      Shell.node, ShellSelect.node, Environment.node, FileAccess.node, FSUtil.node, Global.node, Location.node,
     ],
   })
   const llmLayer = TestLLM.testLayer({})
@@ -438,8 +460,23 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
     Global.node.replace(input.global),
     offlineModels,
     PluginSupervisor.node.replace(supervisor),
+    ...(input.shell ? [Job.node.replace(makeGlobalNode({
+      service: Job.Service,
+      layer: Layer.effect(Job.Service, Job.make.pipe(Effect.map((jobs) => ({
+        ...jobs,
+        changed: (since: number) => input.controls.hasReached("expect-hold")
+          ? input.controls.signal("coordinator-held").pipe(Effect.andThen(jobs.changed(since)))
+          : jobs.changed(since),
+      })))),
+      deps: [KV.node],
+    }))] : []),
     LayerNodePlatform.llmClient.replace(llmLayer),
     SessionRunnerModel.node.replace(modelLayer),
+    ...(input.retry === undefined ? [] : [SubagentJob.node.replace(makeGlobalNode({
+      service: SubagentJob.Service,
+      layer: SubagentJob.layer({ retry: input.retry }),
+      deps: [Session.node, Job.node, SessionExecution.node, SessionStore.node, Database.node, Bus.node, Instance.node],
+    }))]),
   ]
   const context = yield* Layer.buildWithScope(Layer.merge(llmLayer, AppNodeBuilder.build(group, replacements)), scope)
   const llm = Context.get(context, TestLLM.Test)
@@ -470,7 +507,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
   // Job registry transitions, sampled every few milliseconds for every labelled session (a short-lived state can be missed).
   const jobs = Context.get(context, Job.Service)
   const lastJob = new Map<string, string>()
-  yield* Effect.gen(function* () {
+  if (!input.shell) yield* Effect.gen(function* () {
     while (true) {
       for (const [id, label] of input.trace.labelled()) {
         const info = yield* jobs.get(id)
@@ -578,6 +615,8 @@ export const newWorld = Effect.fn("TrackE.world")(function* (input: {
   readonly dir?: string
   readonly name?: string
   readonly agents?: ReadonlyArray<AgentSpec>
+  readonly shell?: boolean
+  readonly retry?: ReadonlyArray<number>
 }) {
   const dir = input.dir ?? (yield* newDir()).path
   yield* writeConfig(dir, input.config)
@@ -589,6 +628,8 @@ export const newWorld = Effect.fn("TrackE.world")(function* (input: {
     steps: input.steps,
     global: input.global ?? tempGlobalLayer,
     db: input.db,
+    shell: input.shell,
+    retry: input.retry,
   })
   const location = locationOf(dir)
   const root = yield* rt.sessions.create({ location, agent: Agent.ID.make("build"), model: parentModel, title: "R" })
