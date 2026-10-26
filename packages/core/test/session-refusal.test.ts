@@ -8,7 +8,7 @@ import { Provider } from "@opencode/schema/provider"
 import { Session } from "@opencode/schema/session"
 import { Bus } from "@opencode/core/bus"
 import { SessionRefusal } from "@opencode/core/session/refusal"
-import { Effect, Logger } from "effect"
+import { Effect, Logger, References } from "effect"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
@@ -315,6 +315,46 @@ describe("SessionRefusal declaration barrier", () => {
         draft.messages = [row("r", "tampered"), row("other", "late declaration")]
       }, "later")
       expect(f.event.messages.map(text)).toEqual(["ICM tag", "ICM summary"])
+    }),
+  )
+
+  it.effect("T-22 cost samples exclude actual callback time and skip builtin cost slots", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture([row("r")])
+      const clock = { value: 0 }
+      const samples: number[] = []
+      const calls: string[] = []
+      const barrier = SessionRefusal.guard(f.event, ["r"], f.bus, () => {
+        samples.push(clock.value)
+        return clock.value++
+      })
+      yield* barrier.run({ id: "accounted", builtin: false }, (draft) =>
+        Effect.sync(() => {
+          expect(draft).not.toBe(f.event)
+          calls.push("external")
+          clock.value += 1000
+          Object.assign(draft.messages[0]!, { content: [Message.text("declared edit")] })
+          draft.declare!(["r"])
+        }),
+      )
+      yield* barrier.run({ id: "host", builtin: true }, (draft) =>
+        Effect.sync(() => {
+          expect(draft).toBe(f.event)
+          calls.push("builtin")
+          clock.value += 2000
+        }),
+      )
+      yield* barrier.finish.pipe(Effect.provide(f.logger), Effect.provideService(References.MinimumLogLevel, "Debug"))
+      expect(calls).toEqual(["external", "builtin"])
+      expect(f.event.messages.map(text)).toEqual(["declared edit"])
+      expect(f.reports.flat()).toContain("context hook: refusal barrier cost")
+      expect(f.reports.flat()).toContainEqual({
+        session: f.event.sessionID,
+        messages: 1,
+        plugins: [{ plugin: "accounted", copy: 1, apply: 1 }],
+      })
+      expect(samples).toEqual([0, 1, 1002, 1003])
+      expect(clock.value).toBe(3004)
     }),
   )
 

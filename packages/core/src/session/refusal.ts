@@ -61,6 +61,7 @@ export const guard = (
   event: SessionContext,
   sources: ReadonlyArray<string | undefined> | undefined,
   bus: Bus.Interface,
+  now = () => performance.now(),
 ) => {
   const membership = new Map<Message, Key>(
     event.messages.map((message, index) => [message, sources?.[index] ?? message.id ?? Symbol(index)]),
@@ -100,7 +101,7 @@ export const guard = (
   const run = (owner: PluginHooks.Owner | undefined, callback: (draft: SessionContext) => Effect.Effect<void>) => {
     if (owner?.builtin) return callback(event)
     return Effect.gen(function* () {
-      const start = performance.now()
+      const start = now()
       const canonical = event.messages
       const groups = new Map<Key, Message[]>()
       for (const message of canonical) {
@@ -132,7 +133,7 @@ export const guard = (
           if (active) values.forEach((id) => declarations.add(id))
         },
       }
-      const copied = performance.now() - start
+      const copied = now() - start
       yield* callback(draft).pipe(
         Effect.ensuring(
           Effect.sync(() => {
@@ -140,7 +141,7 @@ export const guard = (
           }),
         ),
       )
-      const applying = performance.now()
+      const applying = now()
       // Only conversation content is certified. Legitimate replacements of these other fields compose normally.
       event.system = draft.system
       event.tools = draft.tools
@@ -252,7 +253,7 @@ export const guard = (
       event.messages = result
       event.tail = []
       const plugin = owner?.id ?? "unknown plugin"
-      times.push({ plugin, copy: copied, apply: performance.now() - applying })
+      times.push({ plugin, copy: copied, apply: now() - applying })
       yield* report(plugin, counts, identities)
     })
   }
