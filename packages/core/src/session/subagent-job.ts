@@ -357,6 +357,7 @@ const make = (options?: Options) =>
         if (resume && !admitted.evidence) yield* wake(owner, passive)
       }
       if (admitted.outcome !== "failed") return yield* ack(id)
+      yield* Effect.logError("Attached command result could not be delivered", { notificationID: id, sessionID: owner })
       yield* jobs.mark({ notificationID: id }, { evidence: true, exhausted: true })
     })
 

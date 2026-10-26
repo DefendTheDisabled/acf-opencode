@@ -310,7 +310,13 @@ export function failure(input: {
           EARLIER_HEADING,
           ...answers.map((message, index) => `${index + 1}. Message ${message.id}:\n${text(message)}`),
         ]),
-    ...(input.partial === undefined ? [] : [EARLIER_WORK, clip(text(input.partial), 2_000, 1_500)]),
+    ...(input.partial === undefined
+      ? []
+      : [
+          EARLIER_WORK,
+          ...(input.undelivered?.some((recovery) => recovery.kind === "shell") ? [LAST_REPLY] : []),
+          clip(text(input.partial), 2_000, 1_500),
+        ]),
   ].join("\n")
 }
 

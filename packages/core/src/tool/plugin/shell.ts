@@ -380,29 +380,33 @@ export const Plugin = {
                 if (
                   attached &&
                   Option.isSome(subagents) &&
-                  !(yield* subagents.value.command({
-                    id: job.id,
-                    generation: job.generation!,
-                    recovery,
-                    handoff,
-                    notice: (current) =>
-                      Effect.gen(function* () {
-                        if (current.status === "running") return yield* Effect.die("Unsettled attached command")
-                        const output = current.status === "completed" ? yield* Deferred.await(settled) : undefined
-                        return ShellResult.notification({
-                          jobID: job.id,
-                          shellID: info.id,
-                          command: info.command,
-                          state: current.status,
-                          text: output
-                            ? resultMessages(output).join("\n\n")
-                            : current.status === "error"
-                              ? (current.error ?? "Command failed")
-                              : "Cancelled",
-                          output,
-                        })
-                      }),
-                  }))
+                  !(yield* subagents.value
+                    .command({
+                      id: job.id,
+                      generation: job.generation!,
+                      recovery,
+                      handoff,
+                      notice: (current) =>
+                        Effect.gen(function* () {
+                          if (current.status === "running") return yield* Effect.die("Unsettled attached command")
+                          const output = current.status === "completed" ? yield* Deferred.await(settled) : undefined
+                          return ShellResult.notification({
+                            jobID: job.id,
+                            shellID: info.id,
+                            command: info.command,
+                            state: current.status,
+                            text: output
+                              ? resultMessages(output).join("\n\n")
+                              : current.status === "error"
+                                ? (current.error ?? "Command failed")
+                                : "Cancelled",
+                            output,
+                          })
+                        }),
+                    })
+                    .pipe(
+                      Effect.onError(() => jobs.cancel(job.id, { generation: job.generation }).pipe(Effect.ignore)),
+                    ))
                 ) {
                   yield* jobs.cancel(job.id, { generation: job.generation })
                   return yield* Effect.fail(new Error("Cannot start an attached command while its session is stopping"))
