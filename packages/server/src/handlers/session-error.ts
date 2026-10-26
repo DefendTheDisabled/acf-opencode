@@ -35,7 +35,7 @@ export function failedMessageDecode(error: Session.MessageDecodeError) {
 }
 
 const isRefusal = Schema.is(SnapshotSchema.Refusal)
-const unsafePath = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+const unsafePath = /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 
 const refusalText: Partial<Record<SnapshotSchema.RefusalReason, (target: string) => string>> = {
   nested_repository_boundary: (target) => `${target} is inside a separate Git repository, which is never changed.`,

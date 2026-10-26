@@ -1545,7 +1545,8 @@ interface TreeEntry {
 
 /** Longest project-relative restore path, in Unicode code points. */
 const maximumRestorePathLength = 512
-const unsafeRestoreCharacter = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+// Joiners are ordinary filename characters in joined emoji and scripts such as Persian; other formats stay refused.
+const unsafeRestoreCharacter = /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 const treeEntryKinds = new Set(["100644 blob", "100755 blob", "120000 blob", "040000 tree", "160000 commit"])
 
 /** Restore paths match the way the host's filesystems do: case-insensitively on Windows, exactly elsewhere. */
@@ -1573,8 +1574,8 @@ const windowsDeviceName = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-
 
 /**
  * The strict worktree-relative key for a selected path, or undefined when it is not a safe descendant: absolute
- * or drive-rooted, the worktree itself, outside it, a control or format character, a `.git` component, or longer
- * than 512 code points. Windows also rejects components ending in a dot or space, which it would silently alias,
+ * or drive-rooted, the worktree itself, outside it, a control or format character other than ZWJ/ZWNJ, a `.git`
+ * component, or longer than 512 code points. Windows also rejects components ending in a dot or space, which it aliases,
  * a `:` (alternate data streams) and device names.
  */
 function restoreKey(worktree: string, file: string) {

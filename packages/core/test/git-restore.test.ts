@@ -400,6 +400,10 @@ describe("Git restore admission", () => {
         "sub/.git/config",
         windows ? ".GIT/HEAD" : "\u0000.txt",
         "bell\u0007.txt",
+        "space\u200b.txt",
+        "direction\u200e.txt",
+        "joiner\u2060.txt",
+        "bom\ufeff.txt",
         "rtl\u202e.txt",
         "line\u2028.txt",
         "a".repeat(513),
@@ -502,6 +506,29 @@ describe("Git restore admission", () => {
     }),
   )
 
+  for (const file of ["\u{1f469}\u200d\u{1f4bb}.txt", "نامه\u200cها.txt", "heart\ufe0f.txt"])
+    it.live(`restores the literal Unicode filename ${JSON.stringify(file)}`, () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture({ [file]: "before\n", "peer.txt": "kept\n" })
+        const tree = yield* fx.capture()
+        yield* Effect.promise(() => write(fx.at(file), "after\n"))
+        yield* fx.restore([[file, tree]])
+        expect(yield* contents(fx.project, [file, "peer.txt"])).toEqual({ [file]: "before\n", "peer.txt": "kept\n" })
+        expect(yield* Effect.promise(() => fs.readdir(fx.project))).toContain(file)
+      }),
+    )
+
+  for (const file of ["\u{1f469}\u200d\u{1f4bb}.txt", "نامه\u200cها.txt"])
+    it.live(`undo removes a new joiner filename ${JSON.stringify(file)}`, () =>
+      Effect.gen(function* () {
+        const fx = yield* fixture({ "peer.txt": "kept\n" })
+        const tree = yield* fx.capture()
+        yield* Effect.promise(() => write(fx.at(file), "new\n"))
+        yield* fx.restore([[file, tree]])
+        expect(yield* contents(fx.project, [file, "peer.txt"])).toEqual({ [file]: undefined, "peer.txt": "kept\n" })
+      }),
+    )
+
   // Real session history can select a path and a path beneath it that are both absent now, e.g. a file `a` created
   // then deleted, then `a/b` created then deleted with its directory. Nothing there needs to become a directory.
   it.live("restores overlapping selections whose outer path is absent from its tree", () =>
@@ -539,10 +566,15 @@ describe("Git restore admission", () => {
     ["caf\u00e9.txt", "cafe\u0301.txt"],
     ["\u03a3.txt", "\u03c2.txt"],
     ["a\u200db.txt", "ab.txt"],
+    ["ab.txt", "a\u200db.txt"],
+    ["ab.txt", "a\u200cb.txt"],
+    ["a\ufe0fb.txt", "ab.txt"],
+    ["a\u0600b.txt", "ab.txt"],
+    ["a\u200d\u0301.txt", "\u00e1.txt"],
   ] as const) {
     const live = process.platform === "darwin" ? it.live.skip : it.live
     live(
-      `refuses to remove an existing file the tree records under another spelling (${JSON.stringify(spelled)})`,
+      `refuses to remove an existing file the tree records under another spelling (${JSON.stringify(recorded)} vs ${JSON.stringify(spelled)})`,
       () =>
         Effect.gen(function* () {
           const fx = yield* fixture({ "peer.txt": "p1\n", [recorded]: "tree\n" })

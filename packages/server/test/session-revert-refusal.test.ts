@@ -172,7 +172,13 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
     expect(yield* revision()).toBeUndefined()
 
     // A path that is unsafe to show, or longer than 512 code points, is omitted, never echoed. 512 still shows.
-    for (const unsafe of ["bell\u0007.txt", "\u00e9".repeat(513)]) {
+    for (const unsafe of [
+      "bell\u0007.txt",
+      "rtl\u200e.txt",
+      "joiner\u2060.txt",
+      "bom\ufeff.txt",
+      "\u00e9".repeat(513),
+    ]) {
       outcome.next = { reason: "invalid_restore_target", path: unsafe }
       expect(yield* raw("POST", stage, { messageID: ids.user })).toEqual({
         status: 409,
@@ -187,6 +193,13 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
     }
     outcome.next = { reason: "invalid_restore_target", path: "\u00e9".repeat(512) }
     expect((yield* raw("POST", stage, { messageID: ids.user })).body).toMatchObject({ path: "\u00e9".repeat(512) })
+    for (const file of ["\u{1f469}\u200d\u{1f4bb}.txt", "نامه\u200cها.txt"]) {
+      outcome.next = { reason: "invalid_restore_target", path: file }
+      expect((yield* raw("POST", stage, { messageID: ids.user })).body).toMatchObject({
+        path: file,
+        message: expect.stringContaining(file),
+      })
+    }
 
     // Any other restore failure keeps the generic response and its log reference.
     outcome.next = "failure"
