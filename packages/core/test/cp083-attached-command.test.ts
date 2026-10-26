@@ -794,7 +794,6 @@ describe("CP-083 observer handoff", () => {
   it.live("T-8d interruption after observer fork raises its handoff and the observer exits debt-free", () =>
     Effect.gen(function* () {
       const w = yield* world()
-      yield* gateShell(w)
       const state: { handoff?: Deferred.Deferred<boolean>; id?: string } = {}
       const original = w.rt.subagents.command
       yield* replace(w.rt.subagents, "command", (input) =>
@@ -813,14 +812,18 @@ describe("CP-083 observer handoff", () => {
       yield* replace(w.rt.jobs, "get", (id) =>
         get(id).pipe(Effect.tap(() => (id === state.id ? w.controls.signal("observer-ended") : Effect.void))),
       )
-      const call = yield* invoke(w, { command, background: true, attach: true }).pipe(
+      const call = yield* invoke(w, {
+        command: process.platform === "win32" ? "Start-Sleep -Seconds 600" : "sleep 600",
+        background: true,
+        attach: true,
+      }).pipe(
         Effect.forkChild({ startImmediately: true }),
       )
       yield* w.controls.reached("registered")
       yield* Fiber.interrupt(call)
       expect(state.handoff).toBeDefined()
       expect(yield* Deferred.await(state.handoff!)).toBe(false)
-      yield* w.controls.release("shell:1")
+      expect((yield* get(state.id!))?.status).toBe("cancelled")
       yield* w.controls.reached("observer-ended")
       expect(yield* w.rt.jobs.pendingBackground).toEqual([])
     }),
