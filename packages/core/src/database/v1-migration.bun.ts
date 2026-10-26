@@ -21,6 +21,10 @@ import { PersistedRevert } from "@opencode/schema/session-revert"
 import { Project } from "../project.js"
 import { AbsolutePath } from "../schema.js"
 import { ProjectTable } from "../project/sql.js"
+import { V1Fidelity } from "./v1-fidelity.js"
+import { SessionContentFilter } from "../session/content-filter.js"
+import { DelegationProfile } from "../acf/delegation/profile.js"
+import { PluginStorageKey } from "../plugin/storage-key.js"
 
 /** v1's branch-closure record marker (CP-ocp-023), kept on import (CP-ocp-066 C-2). */
 const CLOSURE_KEY = "acf.branch_closure"
@@ -46,6 +50,7 @@ export type TransformInput = {
   readonly session: typeof SessionTable.$inferSelect
   readonly messages: ReadonlyArray<SourceMessage>
   readonly parts: ReadonlyArray<SourcePart>
+  readonly worktree?: string
 }
 
 export type Warning = {
@@ -81,6 +86,7 @@ export type TransformResult = {
   >
   readonly watermark: number
   readonly warnings: ReadonlyArray<Warning>
+  readonly report: V1Fidelity.Report
 }
 
 type Progress = {
@@ -230,6 +236,7 @@ const decodePart = Schema.decodeUnknownOption(SessionV1.Part)
 let runtimeState: RuntimeState = { status: "idle" }
 
 export function transformSession(input: TransformInput): TransformResult {
+  const accounting = V1Fidelity.accounting(input.messages.length, input.parts.length)
   const revert =
     input.session.revert === null
       ? null
@@ -244,18 +251,22 @@ export function transformSession(input: TransformInput): TransformResult {
           ? Option.getOrUndefined(decodeMessage({ ...value, id: row.id, sessionID: row.session_id }))
           : undefined
       // v1's stored-notice marker (CP-ocp-048) is not in upstream's v1 schema; keep it from the raw JSON (CP-ocp-060).
-      if (decoded)
+      if (decoded) {
+        V1Fidelity.message(accounting, row.id, value, decoded)
         return {
           row,
           value: decoded,
           notice: SessionNotice.input((value as Record<string, unknown>).notice),
+          noticePresent: (value as Record<string, unknown>).notice != null,
         }
+      }
       warnings.push({ reason: "invalid-message", sessionID: input.session.id, messageID: row.id })
       return undefined
     })
     .filter((item): item is NonNullable<typeof item> => item !== undefined)
     .sort((a, b) => a.row.time_created - b.row.time_created || a.row.id.localeCompare(b.row.id))
   const messageIDs = new Set(input.messages.map((row) => row.id))
+  const roles = new Map(messages.map((item) => [item.row.id, item.value.role]))
   const parts = input.parts
     .map((row) => {
       const value = Option.getOrUndefined(decodeJson(row.data))
@@ -276,7 +287,10 @@ export function transformSession(input: TransformInput): TransformResult {
               decodePart({ ...value, id: row.id, messageID: row.message_id, sessionID: row.session_id }),
             )
           : undefined
-      if (decoded) return { row, value: decoded }
+      if (decoded) {
+        V1Fidelity.part(accounting, row.id, value, decoded, roles.get(row.message_id) === "user")
+        return { row, value: decoded }
+      }
       warnings.push({
         reason: "invalid-part",
         sessionID: input.session.id,
@@ -289,8 +303,52 @@ export function transformSession(input: TransformInput): TransformResult {
     .filter((item): item is NonNullable<typeof item> => item !== undefined)
     .sort((a, b) => a.row.id.localeCompare(b.row.id))
   const byMessage = Map.groupBy(parts, (item) => item.row.message_id)
+  for (const warning of warnings) accounting.add(warning.reason, warning.messageID, warning.partID)
+  const recovery =
+    messages.some(
+      (item) =>
+        item.value.role === "assistant" &&
+        (item.value.finish === "content-filter" || item.value.error?.name === "ContentFilterError"),
+    ) ||
+    parts.some(
+      (item) =>
+        item.value.type === "text" &&
+        ["content_filter", "content_filter_selection", "task_model_selection", "content_filter_replay"].some(
+          (key) => item.value.type === "text" && item.value.metadata?.[key] !== undefined,
+        ),
+    )
+  const controls = recovery
+    ? new Map(
+        messages.flatMap((item) =>
+          item.value.role === "user"
+            ? [
+                [
+                  item.row.id,
+                  V1Fidelity.recovery(
+                    item.value,
+                    byMessage.get(item.row.id)?.map((part) => part.value) ?? [],
+                    item.noticePresent,
+                  ),
+                ] as const,
+              ]
+            : [],
+        ),
+      )
+    : undefined
   const paired = new Set<string>()
   const used = new Set(messages.map((item) => item.row.id))
+  const derived = new Map<string, { base: string; seq: bigint }>()
+  const syntheticID = (source: string) => {
+    const own = derived.get(source)
+    const base = own?.base ?? source
+    for (let seq = (own?.seq ?? 0n) + 1n; ; seq++) {
+      const id = `${base}_${seq}`
+      if (used.has(id)) continue
+      used.add(id)
+      derived.set(id, { base, seq })
+      return id
+    }
+  }
   const projected = messages
     .flatMap((item) => {
       if (paired.has(item.row.id)) return []
@@ -304,9 +362,15 @@ export function transformSession(input: TransformInput): TransformResult {
               candidate.value.parentID === item.row.id &&
               candidate.value.summary === true,
           )
-          if (!pairedSummary) return []
+          if (!pairedSummary) {
+            accounting.add("incomplete-compaction-not-projected", item.row.id)
+            return []
+          }
           paired.add(pairedSummary.row.id)
-          if (pairedSummary.value.error || pairedSummary.value.time.completed === undefined) return []
+          if (pairedSummary.value.error || pairedSummary.value.time.completed === undefined) {
+            accounting.add("failed-compaction-not-projected", item.row.id)
+            return []
+          }
           const summary = pairedSummary
           const summaryText = (byMessage.get(summary.row.id) ?? [])
             .map((part) => part.value)
@@ -339,15 +403,52 @@ export function transformSession(input: TransformInput): TransformResult {
         const visible = owned.filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
         const files = owned.filter((part): part is SessionV1.FilePart => part.type === "file")
         const agents = owned.filter((part): part is SessionV1.AgentPart => part.type === "agent")
-        if (subtasks.length > 0 && visible.length === 0 && files.length === 0 && agents.length === 0) return []
         const ordinary = visible.filter((part) => !part.synthetic)
         const synthetic = visible.filter((part) => part.synthetic)
-        const attachments = files.flatMap((part) => migrateFile(part))
-        const unavailable = files.flatMap((part) => (!part.url.startsWith("data:") ? [unavailableFile(part)] : []))
+        const mapped = new Map(files.map((part) => [part.id, V1Fidelity.file(part)]))
+        const attachments = files.flatMap((part) => {
+          const file = mapped.get(part.id)
+          return file ? [file] : []
+        })
+        const unavailable = files.flatMap((part) => (!mapped.get(part.id) ? [unavailableFile(part)] : []))
+        for (const part of files)
+          if (!mapped.get(part.id))
+            accounting.add(
+              part.url.startsWith("data:") ? "malformed-inline-attachment" : "external-attachment-unavailable",
+              item.row.id,
+              part.id,
+            )
+        const generated = owned.flatMap((part) =>
+          part.type === "text" && !part.ignored && part.synthetic
+            ? [part.text]
+            : part.type === "subtask"
+              ? ["The following tool was executed by the user"]
+              : [],
+        )
+        const description = subtasks.length
+          ? subtasks.map((part) => part.command ?? part.description).join("; ")
+          : undefined
+        const metadata = {
+          ...(item.notice ? { [SessionNotice.KEY]: item.notice } : {}),
+          ...(subtasks.length
+            ? {
+                v1_subtasks: {
+                  version: 1,
+                  parts: subtasks.map((part) => ({
+                    prompt: part.prompt,
+                    description: part.description,
+                    agent: part.agent,
+                    ...(part.model ? { model: part.model } : {}),
+                    ...(part.command ? { command: part.command } : {}),
+                  })),
+                },
+              }
+            : {}),
+        }
         const text = owned
           .flatMap((part) => {
             if (part.type === "text" && !part.ignored && !part.synthetic) return [part.text]
-            if (part.type === "file" && !part.url.startsWith("data:")) return [unavailableFile(part)]
+            if (part.type === "file" && !mapped.get(part.id)) return [unavailableFile(part)]
             return []
           })
           .join("\n\n")
@@ -360,23 +461,27 @@ export function transformSession(input: TransformInput): TransformResult {
         if (
           ordinary.length === 0 &&
           unavailable.length === 0 &&
-          synthetic.length > 0 &&
+          generated.length > 0 &&
           attachments.length === 0 &&
           agentAttachments.length === 0
         ) {
           // CP-ocp-066 C-2: a v1 branch-closure record stays visible as a quiet described row, with its marker.
           const closure = synthetic.find((part) => part.metadata?.[CLOSURE_KEY] !== undefined)?.metadata?.[CLOSURE_KEY]
-          const metadata = {
-            ...(item.notice ? { [SessionNotice.KEY]: item.notice } : {}),
+          const marked = {
+            ...metadata,
             ...(closure === undefined ? {} : { [CLOSURE_KEY]: closure }),
           }
           return [
             row(item.row, {
               id: item.row.id,
               type: "synthetic",
-              text: synthetic.map((part) => part.text).join("\n\n"),
-              ...(closure === undefined ? {} : { description: "Branch closure" }),
-              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+              text: generated.join("\n\n"),
+              ...(closure === undefined
+                ? description
+                  ? { description }
+                  : {}
+                : { description: synthetic.map((part) => part.text).join("\n\n") }),
+              ...(Object.keys(marked).length > 0 ? { metadata: marked } : {}),
               time: { created: item.row.time_created },
             }),
           ]
@@ -389,26 +494,21 @@ export function transformSession(input: TransformInput): TransformResult {
           ...(agentAttachments.length ? { agents: agentAttachments } : {}),
           time: { created: item.row.time_created },
         })
-        if (synthetic.length === 0) return [user]
+        if (generated.length === 0) return [user]
         return [
           user,
           row(item.row, {
-            id: syntheticID(item.row.id, used),
+            id: syntheticID(item.row.id),
             type: "synthetic",
-            text: synthetic.map((part) => part.text).join("\n\n"),
+            text: generated.join("\n\n"),
+            ...(description ? { description } : {}),
+            ...(Object.keys(metadata).length ? { metadata } : {}),
             time: { created: item.row.time_created },
           }),
         ]
       }
       if (item.value.role !== "assistant") return []
       const assistant = item.value
-      const parent = messages.find((candidate) => candidate.row.id === assistant.parentID)
-      const parentParts = parent ? (byMessage.get(parent.row.id)?.map((part) => part.value) ?? []) : []
-      if (
-        parentParts.some((part) => part.type === "subtask") &&
-        owned.some((part) => part.type === "tool" && part.tool === "task")
-      )
-        return []
       const content = owned.flatMap((part): Array<Record<string, unknown>> => {
         if (part.type === "text")
           return [{ type: "text", text: part.text, ...(part.metadata ? { native: part.metadata } : {}) }]
@@ -434,7 +534,9 @@ export function transformSession(input: TransformInput): TransformResult {
           owned.flatMap((part) => (part.type === "patch" ? [part.hash] : []))[0])
       const last = steps.at(-1)
       const end = last?.type === "step-finish" ? last.snapshot : undefined
-      const snapshotFiles = Array.from(new Set(owned.flatMap((part) => (part.type === "patch" ? part.files : []))))
+      const savedFiles = Array.from(new Set(owned.flatMap((part) => (part.type === "patch" ? part.files : []))))
+      const snapshotFiles = V1Fidelity.paths(savedFiles, input.worktree)
+      if (!snapshotFiles.resolved) accounting.add("unresolved-snapshot-paths", item.row.id)
       const finish = normalizeFinish(assistant.finish)
       return [
         row(item.row, {
@@ -448,13 +550,22 @@ export function transformSession(input: TransformInput): TransformResult {
           },
           content,
           // DD-2 keeps every imported interval unstamped; old failure/recovery evidence remains diagnostic.
-          ...(assistant.snapshotCoverage ? { metadata: { snapshotLegacy: assistant.snapshotCoverage } } : {}),
-          ...(start || end || snapshotFiles.length
+          ...(assistant.snapshotCoverage || assistant.error?.name === "MessageAbortedError"
+            ? {
+                metadata: {
+                  ...(assistant.snapshotCoverage ? { snapshotLegacy: assistant.snapshotCoverage } : {}),
+                  ...(assistant.error?.name === "MessageAbortedError"
+                    ? { v1_abort: assistant.error.data.message }
+                    : {}),
+                },
+              }
+            : {}),
+          ...(start || end || snapshotFiles.files.length
             ? {
                 snapshot: {
                   ...(start ? { start } : {}),
                   ...(end ? { end } : {}),
-                  ...(snapshotFiles.length ? { files: snapshotFiles } : {}),
+                  ...(snapshotFiles.files.length ? { files: snapshotFiles.files } : {}),
                 },
               }
             : {}),
@@ -474,7 +585,24 @@ export function transformSession(input: TransformInput): TransformResult {
         }),
       ]
     })
-    .map((item, seq) => ({ ...item, seq }))
+    .map((item, seq) => {
+      const legacy = controls?.get(item.id)
+      return {
+        ...item,
+        seq,
+        ...(legacy
+          ? {
+              data: {
+                ...item.data,
+                metadata: {
+                  ...(typeof item.data.metadata === "object" && item.data.metadata !== null ? item.data.metadata : {}),
+                  [SessionContentFilter.LEGACY_KEY]: legacy,
+                },
+              },
+            }
+          : {}),
+      }
+    })
   const last = projected.at(-1)
   const notice = last === undefined ? undefined : legacyToolNotice(projected)
   const migrated =
@@ -484,7 +612,7 @@ export function transformSession(input: TransformInput): TransformResult {
           ...projected,
           {
             ...last,
-            id: syntheticID(last.id, used),
+            id: syntheticID(last.id),
             type: "system" as const,
             seq: projected.length,
             data: {
@@ -521,11 +649,12 @@ export function transformSession(input: TransformInput): TransformResult {
       tokens_reasoning: assistants.reduce((total, item) => total + item.tokens.reasoning, 0),
       tokens_cache_read: assistants.reduce((total, item) => total + item.tokens.cache.read, 0),
       tokens_cache_write: assistants.reduce((total, item) => total + item.tokens.cache.write, 0),
-      revert,
+      revert: revert === null ? null : V1Fidelity.revert(revert, input.session.revert, input.worktree, accounting),
       time_compacting: null,
     },
     watermark: migrated.length - 1,
     warnings,
+    report: accounting.finish(migrated.length),
   }
 }
 
@@ -625,6 +754,25 @@ export function run(
           project.worktree,
         ]),
       )
+      const sourceProjects = new Map(
+        (yield* db.all<{ id: string; worktree: string; sandboxes: string }>(
+          sql`SELECT id, worktree, sandboxes FROM project`,
+        )).map((project) => {
+          const sandboxes = V1Fidelity.json(project.sandboxes)
+          return [
+            project.id,
+            [
+              project.worktree,
+              ...(Array.isArray(sandboxes)
+                ? sandboxes.filter((value): value is string => typeof value === "string")
+                : []),
+            ],
+          ] as const
+        }),
+      )
+      const profileColumn = (yield* db.all<{ name: string }>(sql`SELECT name FROM pragma_table_info('session')`)).some(
+        (column) => column.name === "task_model_profile",
+      )
       const directories = new Map<string, { project: Project.Resolved; path: string } | undefined>()
       let lookupTimedOut = false
       while (true) {
@@ -668,7 +816,7 @@ export function run(
           directories.set(directory, Option.getOrUndefined(resolved))
         }
         const owner = unowned ? directories.get(directory) : undefined
-        yield* db
+        const report = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
               yield* tx
@@ -729,7 +877,44 @@ export function run(
               const sourceParts = yield* tx.all<SourcePart>(
                 sql`SELECT id, message_id, session_id, time_created, time_updated, data FROM part WHERE session_id = ${next.id}`,
               )
-              const transformed = transformSession({ session: next, messages: sourceMessages, parts: sourceParts })
+              const transformed = transformSession({
+                session: next,
+                messages: sourceMessages,
+                parts: sourceParts,
+                worktree: V1Fidelity.root(nextID.directory, sourceProjects.get(nextID.project_id) ?? []),
+              })
+              const accounting = V1Fidelity.accounting(sourceMessages.length, sourceParts.length, transformed.report)
+              if (profileColumn) {
+                const source = yield* tx.get<{ task_model_profile: string | null; model: string | null }>(
+                  sql`SELECT task_model_profile, model FROM session WHERE id = ${next.id}`,
+                )
+                const pin = source
+                  ? V1Fidelity.pin(
+                      source.task_model_profile,
+                      { agent: transformed.session.agent, parent_id: next.parent_id, time_updated: next.time_updated },
+                      source.model,
+                      accounting,
+                    )
+                  : undefined
+                if (pin) {
+                  const key = PluginStorageKey.key(DelegationProfile.pluginID, DelegationProfile.key(next.id))
+                  const existing = yield* tx.select().from(KVTable).where(eq(KVTable.key, key)).get()
+                  if (existing) {
+                    const record = Option.getOrUndefined(
+                      Schema.decodeUnknownOption(DelegationProfile.Record)(existing.value),
+                    )
+                    if (
+                      !record ||
+                      record.alias !== pin.alias ||
+                      record.agent !== pin.agent ||
+                      record.parentID !== pin.parentID ||
+                      !DelegationProfile.same(record.model, pin.model)
+                    )
+                      accounting.add("existing-profile-conflict")
+                  }
+                  if (!existing) yield* tx.insert(KVTable).values({ key, value: pin }).run()
+                }
+              }
               yield* Effect.forEach(transformed.warnings, (warning) =>
                 Effect.logWarning("Skipped V1 migration row", warning),
               )
@@ -761,9 +946,25 @@ export function run(
                   set: { seq: transformed.watermark, owner_id: null },
                 })
                 .run()
+              const report = accounting.finish(transformed.messages.length)
+              const value = sql`${JSON.stringify(report)}`
+              yield* tx
+                .insert(KVTable)
+                .values({ key: V1Fidelity.reportKey(next.id), value })
+                .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: Date.now() } })
+                .run()
+              return report
             }),
           )
           .pipe(Effect.orDie)
+        if (report?.attention)
+          yield* Effect.logWarning("V1 conversion omissions recorded", {
+            sessionID: nextID.id,
+            key: V1Fidelity.reportKey(nextID.id),
+            counts: report.counts,
+            examples: report.examples.length,
+            truncated: report.truncated,
+          })
         if (owner && !projects.has(owner.project.id)) projects.set(owner.project.id, owner.project.canonical)
         if (runtimeState.status === "running")
           runtimeState = {
@@ -1114,7 +1315,13 @@ function migrateTool(part: typeof SessionV1.ToolPart.Type, fallback: number) {
       state: {
         status: "error",
         input: part.state.input,
-        error: { type: "tool.execution", message: part.state.error },
+        error: {
+          type:
+            part.state.metadata?.interrupted === true || (part.tool === "task" && part.state.error === "Cancelled")
+              ? "tool.interrupted"
+              : "tool.execution",
+          message: part.state.error,
+        },
         ...(typeof part.state.metadata?.output === "string"
           ? { content: [{ type: "text", text: part.state.metadata.output }] }
           : {}),
@@ -1136,11 +1343,13 @@ function migrateTool(part: typeof SessionV1.ToolPart.Type, fallback: number) {
 
 function migrateError(error: NonNullable<(typeof SessionV1.Assistant.Type)["error"]>) {
   const message =
-    "message" in error.data
-      ? error.data.message
-      : error.name === "MessageOutputLengthError"
-        ? "The model exceeded its output limit"
-        : error.name
+    error.name === "MessageAbortedError"
+      ? "Step interrupted"
+      : "message" in error.data
+        ? error.data.message
+        : error.name === "MessageOutputLengthError"
+          ? "The model exceeded its output limit"
+          : error.name
   const type =
     error.name === "SnapshotAuthorityError"
       ? "snapshot.authority"
@@ -1169,50 +1378,11 @@ function normalizeFinish(finish: string | undefined) {
   )
 }
 
-function migrateFile(part: SessionV1.FilePart) {
-  if (!part.url.startsWith("data:")) return []
-  const comma = part.url.indexOf(",")
-  if (comma < 0) return []
-  const header = part.url.slice(0, comma)
-  const payload = part.url.slice(comma + 1)
-  const data = header.endsWith(";base64")
-    ? Buffer.from(payload, "base64").toString("base64")
-    : Buffer.from(decodeURIComponent(payload)).toString("base64")
-  return [
-    {
-      data,
-      mime: part.mime,
-      source:
-        part.source?.type === "resource" ? { type: "uri" as const, uri: part.source.uri } : { type: "inline" as const },
-      ...(part.filename ? { name: part.filename } : {}),
-      ...(part.source
-        ? { mention: { text: part.source.text.value, start: part.source.text.start, end: part.source.text.end } }
-        : {}),
-    },
-  ]
-}
-
 function unavailableFile(part: SessionV1.FilePart) {
-  const label = part.filename ?? (part.source?.type === "resource" ? part.source.uri : part.url)
+  const label =
+    part.filename ??
+    (part.url.startsWith("data:") ? "inline attachment" : part.source?.type === "resource" ? part.source.uri : part.url)
   return `[Attachment unavailable after migration: ${label} (${part.mime})]`
-}
-
-function syntheticID(source: string, used: Set<string>) {
-  const prefix = source.slice(0, 16)
-  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-  for (let salt = 0; ; salt++) {
-    const hex = new Bun.CryptoHasher("sha256").update(`v1-synthetic:${source}${salt ? `:${salt}` : ""}`).digest("hex")
-    let value = BigInt(`0x${hex}`)
-    let suffix = ""
-    while (suffix.length < 14) {
-      suffix = alphabet[Number(value % 62n)] + suffix
-      value /= 62n
-    }
-    const id = prefix + suffix
-    if (used.has(id)) continue
-    used.add(id)
-    return id
-  }
 }
 
 function serializeRecent(

@@ -4,7 +4,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { ConfigExperimental } from "@opencode/schema/config/experimental"
 import type { SessionError } from "@opencode/schema/session-error"
 import { and, asc, eq, gte, ne, or, sql } from "drizzle-orm"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Option, Schema } from "effect"
 import type { Database } from "../database/database.js"
 import { State } from "../state.js"
 import { SessionInbox } from "./inbox.js"
@@ -137,6 +137,20 @@ export function configured(setting: Setting | undefined, selected: Ref): Configu
 }
 
 // ── Rows and the fold ─────────────────────────────────────────────────────
+
+// CP-080: source facts for imported v1 rows, not a cached phase or invented native selection.
+export const LEGACY_KEY = "v1_content_filter"
+export const Legacy = Schema.Struct({
+  version: Schema.Literal(1),
+  model: Schema.Struct({ providerID: Schema.String, id: Schema.String }),
+  ordinary: Schema.Boolean,
+  returnable: Schema.Boolean,
+  selection: Schema.Boolean,
+  taskSelection: Schema.Boolean,
+  action: Schema.optional(Schema.Literals(["retry", "switch"])),
+})
+export type Legacy = typeof Legacy.Type
+const decodeLegacy = Schema.decodeUnknownOption(Legacy)
 
 /** The fields of a stored row the fold reads (P-4). */
 export interface Row {
@@ -294,21 +308,32 @@ export function episode(input: {
   let last: number | null = null
   let compaction = 0
   for (const row of input.rows) {
-    if (row.type === "model-switched" && !same(row.model, M)) {
+    const legacy =
+      row.metadata?.[LEGACY_KEY] === undefined
+        ? undefined
+        : Option.getOrUndefined(decodeLegacy(row.metadata[LEGACY_KEY]))
+    if ((row.type === "model-switched" && !same(row.model, M)) || (legacy?.ordinary && !same(legacy.model, M))) {
       switches = 0
       returned = false
       floor = row.seq
     }
-    const recorded = switchRecord(row)
+    const recorded: { selected: Ref | undefined; basis: number | null } | undefined = legacy
+      ? legacy.action === "switch"
+        ? { selected: legacy.model, basis: last }
+        : undefined
+      : switchRecord(row)
     if (recorded && same(recorded.selected, M) && recorded.basis === last) {
       switches += 1
       returned = false
       floor = row.seq
-    } else if (switches >= 1 && selection(row)) {
+    } else if (
+      switches >= 1 &&
+      (legacy ? (input.child ? legacy.taskSelection : legacy.selection && same(legacy.model, M)) : selection(row))
+    ) {
       switches = 0
       returned = false
       floor = row.seq
-    } else if (switches >= 1 && returnable(row)) returned = true
+    } else if (switches >= 1 && (legacy ? legacy.returnable : returnable(row))) returned = true
     if (ended(row)) floor = row.seq
     if (row.type === "compaction" && row.status === "completed") compaction = row.seq
     if (changes(row)) last = row.seq

@@ -32,10 +32,10 @@ export function create(descending: boolean, timestamp = Date.now()) {
 }
 
 // Message and event ID shapes. Current: `ascending`'s 12-hex time field and 14 base62 characters, plus `_<seq>` on a
-// fork's copies (core/src/session/projector.ts). Legacy: January 2026 short IDs, whose first 11 hex digits are the
-// creation time in milliseconds (v1 CP-029 census: lengths 23-27).
+// fork's copies (core/src/session/projector.ts) or imported derived rows. Legacy: January 2026 short IDs, whose first
+// 11 hex digits are creation milliseconds (v1 CP-029 census: lengths 23-27), with the same optional derived suffix.
 const current = new RegExp(`^((?:[a-z]+_)?([0-9a-f]{12})[0-9A-Za-z]{${length - 12}})(?:_(\\d+))?$`)
-const legacy = /^(?:[a-z]+_)?([0-9a-f]{11})[0-9A-Za-z]{8,12}$/
+const legacy = /^((?:[a-z]+_)?([0-9a-f]{11})[0-9A-Za-z]{8,12})(?:_(\d+))?$/
 const span = 2 ** 48
 const skew = 86_400_000
 
@@ -50,14 +50,15 @@ export function compare(a: string, b: string, now = Date.now()) {
   const place = (id: string) => {
     const match = current.exec(id)
     if (match) return { time: limit - ((limit - parseInt(match[2], 16)) % span), base: match[1], seq: match[3] }
-    const field = legacy.exec(id)?.[1]
-    const time = field === undefined ? undefined : parseInt(field, 16) * 0x1000
-    return time === undefined || time > limit ? undefined : { time, base: id, seq: undefined }
+    const old = legacy.exec(id)
+    if (!old) return undefined
+    const time = parseInt(old[2], 16) * 0x1000
+    return time > limit ? undefined : { time, base: old[1], seq: old[3] }
   }
   const x = place(a)
   const y = place(b)
   if (x && y && x.time !== y.time) return x.time < y.time ? -1 : 1
-  // Only copies of the same fork: another ID can share a time field (same millisecond and counter) without being one.
+  // Only fork copies or derived rows of one source: other IDs can share a time field without sharing that source.
   if (x?.seq !== undefined && y?.seq !== undefined && x.base === y.base && Number(x.seq) !== Number(y.seq))
     return Number(x.seq) < Number(y.seq) ? -1 : 1
   return a < b ? -1 : a > b ? 1 : 0

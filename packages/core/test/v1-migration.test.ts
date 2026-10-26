@@ -416,9 +416,9 @@ describe("V1Migration.transformSession", () => {
     expect(first.messages.map((row) => row.type)).toEqual(["synthetic", "user", "synthetic", "user"])
     expect(first.messages[0].id).toBe(all.id)
     expect(first.messages[2].id).not.toBe(mixed.id)
-    expect(first.messages[2].id).toBe("msg_000000000004ST20Jh98kGJtjL")
+    expect(first.messages[2].id).toBe(`${mixed.id}_1`)
     expect(first.messages[2].id.slice(0, 16)).toBe(mixed.id.slice(0, 16))
-    expect(first.messages[2].id).toMatch(/^msg_[0-9A-Za-z]{26}$/)
+    expect(first.messages[2].id).toMatch(/^msg_[0-9A-Za-z]{26}_\d+$/)
     expect(first.messages[2].id).toBe(second.messages[2].id)
     expect(first.messages[2].data).toEqual({ text: "hidden", time: { created: 2 } })
     const collision = user(first.messages[2].id, {}, 4)
@@ -427,6 +427,7 @@ describe("V1Migration.transformSession", () => {
       [...parts, part("prt_6", collision.id, { type: "text", text: "collision" })],
     )
     expect(collided.messages[2].id).not.toBe(first.messages[2].id)
+    expect(collided.messages[2].id).toBe(`${mixed.id}_2`)
     expect(collided.messages[2].id.slice(0, 16)).toBe(mixed.id.slice(0, 16))
   })
 
@@ -484,13 +485,13 @@ describe("V1Migration.transformSession", () => {
     )
     expect(result.messages[0].data).toEqual({
       text: "Branch closed.",
-      description: "Branch closure",
+      description: "Branch closed.",
       metadata: { "acf.branch_closure": payload },
       time: { created: 1 },
     })
     expect(result.messages[1].data).toEqual({
       text: "Closed too.",
-      description: "Branch closure",
+      description: "Closed too.",
       metadata: { stored_notice: { producer: "icm", key: "status:2", kind: "event" }, "acf.branch_closure": payload },
       time: { created: 2 },
     })
@@ -772,7 +773,7 @@ describe("V1Migration.transformSession", () => {
       ["ContextOverflowError", { message: "overflow" }, "provider.invalid-request", "overflow"],
       ["StructuredOutputError", { message: "shape", retries: 2 }, "provider.invalid-output", "shape"],
       ["MessageOutputLengthError", {}, "provider.invalid-output", "The model exceeded its output limit"],
-      ["MessageAbortedError", { message: "stopped" }, "aborted", "stopped"],
+      ["MessageAbortedError", { message: "stopped" }, "aborted", "Step interrupted"],
       [
         "APIError",
         { message: "api", statusCode: 503, isRetryable: true, responseBody: "discard" },
@@ -814,7 +815,7 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages.slice(1).map((row) => row.data.finish)).toEqual([...finishes])
   })
 
-  test("filters subtasks, collapses compactions, and keeps contiguous sequences", () => {
+  test("preserves command history, collapses compactions, and keeps contiguous sequences", () => {
     const subtask = user("msg_000000000020aaaaaaaaaaaaaa", {}, 1)
     const taskAssistant = assistant("msg_000000000021aaaaaaaaaaaaaa", subtask.id, {}, 2)
     const compact = user("msg_000000000022aaaaaaaaaaaaaa", {}, 3)
@@ -844,10 +845,12 @@ describe("V1Migration.transformSession", () => {
       ],
     )
     expect(result.messages.map((row) => [row.type, row.seq])).toEqual([
-      ["compaction", 0],
+      ["synthetic", 0],
       ["assistant", 1],
+      ["compaction", 2],
+      ["assistant", 3],
     ])
-    expect(result.messages[0]).toMatchObject({
+    expect(result.messages.find((row) => row.id === compact.id)).toMatchObject({
       id: compact.id,
       time_created: 3,
       time_updated: 6,
@@ -1014,7 +1017,7 @@ describe("V1Migration.transformSession", () => {
     ])
   })
 
-  test("omits incomplete compactions and subtask assistants while retaining their aggregate usage", () => {
+  test("omits incomplete compactions while preserving command assistants and aggregate usage", () => {
     const mixed = user("msg_000000000043aaaaaaaaaaaaaa", {}, 1)
     const task = assistant(
       "msg_000000000044aaaaaaaaaaaaaa",
@@ -1044,8 +1047,10 @@ describe("V1Migration.transformSession", () => {
         part("prt_5", unfinished.id, { type: "text", text: "unfinished" }),
       ],
     )
-    expect(result.messages.map((row) => [row.id, row.type])).toEqual([[mixed.id, "user"]])
-    expect(result.watermark).toBe(0)
+    expect(result.messages.map((row) => row.type)).toEqual(["user", "synthetic", "assistant", "system"])
+    expect(result.messages[0].id).toBe(mixed.id)
+    expect(result.messages[2].id).toBe(task.id)
+    expect(result.watermark).toBe(3)
     expect(result.session).toMatchObject({
       cost: 5,
       tokens_input: 7,
@@ -1763,9 +1768,9 @@ describe("V1Migration database workflow", () => {
           { aggregate_id: "ses_empty", seq: -1 },
           { aggregate_id: "ses_malformed", seq: -1 },
           { aggregate_id: "ses_root", seq: -1 },
-          { aggregate_id: "ses_subtask", seq: -1 },
+          { aggregate_id: "ses_subtask", seq: 0 },
         ])
-        expect(yield* db.all(sql`SELECT id FROM session_message`)).toEqual([])
+        expect(yield* db.all(sql`SELECT id FROM session_message`)).toEqual([{ id: subtask.id }])
         expect(yield* V1Migration.status()).toEqual({ status: "completed" })
         expect(output.map((entry) => entry.message)).toContainEqual([
           "Skipped V1 migration row",
