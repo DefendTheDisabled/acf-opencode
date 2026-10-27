@@ -15157,6 +15157,12 @@
           "experimental": {
             "type": "object",
             "properties": {
+              "fast_models": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "portable_shell_scanner": {
                 "type": "boolean"
               },
