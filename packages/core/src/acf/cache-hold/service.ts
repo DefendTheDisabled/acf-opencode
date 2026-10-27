@@ -53,6 +53,8 @@ const hour = (value: unknown, depth = 0): boolean => {
 
 /** The owning plugin replaces its non-secret placeholder and passes other credentials through. */
 const engaged = (request: HttpClientRequest.HttpClientRequest, after: Headers) => {
+  // The plugin engages on either field; a mixed request could retain the other, real credential.
+  if (request.headers.authorization !== undefined && request.headers["x-api-key"] !== undefined) return false
   const before = request.headers.authorization ?? request.headers["x-api-key"]
   const bearer = after.get("authorization")
   return before !== undefined && bearer !== null && /^Bearer\s+\S+/i.test(bearer) && bearer !== before

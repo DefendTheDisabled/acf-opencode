@@ -206,6 +206,37 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
     )
 
   for (const fixture of [
+    { name: "single bearer placeholder", headers: { authorization: `Bearer ${placeholder}` }, eligible: true },
+    {
+      name: "mixed placeholder bearer and real key",
+      headers: { authorization: `Bearer ${placeholder}`, "x-api-key": "invented-real-key" },
+      eligible: false,
+    },
+    {
+      name: "mixed placeholder key and configured bearer",
+      headers: { authorization: "Bearer invented-real-bearer", "x-api-key": placeholder },
+      eligible: false,
+    },
+  ])
+    it.effect(`single-credential provenance (M1): ${fixture.name}`, () =>
+      Effect.gen(function* () {
+        const holds = yield* CacheHold.make(true)
+        const session = Session.ID.make("ses_hold_mixed_credentials")
+        const attempt = yield* holds.acquire(session)
+        expect(attempt).toBeDefined()
+        if (!attempt) return
+        const request = HttpClientRequest.removeHeader(raw, "x-api-key").pipe(
+          HttpClientRequest.setHeaders(fixture.headers),
+        )
+        yield* attempt.capture(request, authenticated, middleware, 0)
+        expect(holds.stats().pending).toBe(fixture.eligible ? 1 : 0)
+        expect(yield* attempt.accept(true, measured)).toBe(fixture.eligible)
+        expect(holds.get(session) !== undefined).toBe(fixture.eligible)
+        expect(JSON.stringify(yield* TestConsole.logLines)).not.toMatch(/invented-real-(?:key|bearer)/)
+      }),
+    )
+
+  for (const fixture of [
     {
       name: "accepted",
       finish: "end_turn",
