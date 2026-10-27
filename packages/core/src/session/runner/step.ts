@@ -8,6 +8,7 @@ import {
   isContextOverflowFailure,
   type ProviderErrorEvent,
   type ToolCall,
+  type Usage,
 } from "@opencode/ai"
 import type { Agent } from "@opencode/schema/agent"
 import { Cause, Clock, Data, Effect, Exit, Fiber, Option, Stream } from "effect"
@@ -147,6 +148,7 @@ export const make = Effect.gen(function* () {
     // A local execution starts only after its Tool.Called publication completes.
     let overflowFailure: ProviderErrorEvent | undefined
     const held: ToolCall[] = []
+    const measured: { usage?: Usage } = {}
     // Read to the end, not just the finish event, so the next request can reuse this response.
     const providerStream = llm.stream(input.prepared.request, input.prepared.options).pipe(
       Stream.runForEach((event) =>
@@ -163,6 +165,7 @@ export const make = Effect.gen(function* () {
             return
           }
           yield* publisher.publish(event)
+          if (event.type === "step-finish") measured.usage = event.usage
           // Local calls are held, not started: they run only once their response is accepted (CP-ocp-053 §3.1).
           if (event.type === "tool-call" && !event.providerExecuted) held.push(event)
         }),
@@ -212,6 +215,8 @@ export const make = Effect.gen(function* () {
         const admission =
           rejected === undefined ? yield* restore(Effect.void).pipe(Effect.exit) : Exit.succeed(undefined)
         if (Exit.isFailure(admission)) yield* publisher.notRun("abort")
+        if (input.prepared.cacheHold)
+          yield* input.prepared.cacheHold.accept(rejected === undefined && Exit.isSuccess(admission), measured.usage)
         if (rejected === undefined && Exit.isSuccess(admission)) {
           yield* publisher.settleMalformed()
           // Forked from this masked block, each tool body still starts interruptible.

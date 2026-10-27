@@ -40,6 +40,7 @@ import { AttachedReturn } from "../attached-return.js"
 import { DelegationText } from "../../acf/delegation/text.js"
 import { Job } from "../../job.js"
 import { Config } from "../../config.js"
+import { CacheHold } from "../../acf/cache-hold/service.js"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
@@ -63,6 +64,7 @@ const layer = Layer.effect(
     const snapshots = yield* Snapshot.Service
     const retries = yield* SessionRetrySettings.Service
     const jobs = yield* Job.Service
+    const holds = yield* CacheHold.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -180,6 +182,7 @@ const layer = Layer.effect(
                 return DrainResult.Complete()
               const ready = yield* restore(
                 Effect.gen(function* () {
+                  const attempt = yield* holds.acquire(sessionID)
                   const selected = yield* prepareContext(sessionID)
                   const promotion = yield* SessionInbox.promotion(
                     db,
@@ -188,10 +191,16 @@ const layer = Layer.effect(
                     entering && !continuing ? promotable : "steer",
                   )
                   // A control admitted during context preparation owns this boundary.
-                  if (promotion === undefined) return undefined
+                  if (promotion === undefined) {
+                    if (attempt) yield* attempt.close
+                    return undefined
+                  }
                   // Stored notices are never a turn (CP-ocp-060): a boundary that delivered only notices earns no
                   // request unless a forced resume or a continuing turn already has one. Recheck it for real input.
-                  if (promotion.counted === 0 && promotion.notices > 0 && !force && !continuing) return undefined
+                  if (promotion.counted === 0 && promotion.notices > 0 && !force && !continuing) {
+                    if (attempt) yield* attempt.close
+                    return undefined
+                  }
                   const promoted = promotion.counted
                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
@@ -201,7 +210,7 @@ const layer = Layer.effect(
                     step = 1
                     turn.first = undefined
                   }
-                  return { _tag: "Ready" as const, context: yield* context.load(selected) }
+                  return { _tag: "Ready" as const, context: yield* context.load(selected), attempt }
                 }),
               )
               if (ready) return ready
@@ -211,9 +220,12 @@ const layer = Layer.effect(
       )
 
       while (true) {
-        const next = yield* advanceToStep()
-        if (next._tag !== "Ready") return next
-        continuing = yield* runStep(next.context, step, turn)
+        const result = yield* Effect.gen(function* () {
+          const next = yield* advanceToStep()
+          if (next._tag !== "Ready") return next
+          continuing = yield* runStep(next.context, step, turn, next.attempt)
+        }).pipe(Effect.scoped)
+        if (result) return result
         step++
         force = false
         entering = false
@@ -232,6 +244,7 @@ const layer = Layer.effect(
       first: SessionContext.Loaded,
       step: number,
       turn: { first?: SessionMessage.ID },
+      firstAttempt: CacheHold.Attempt | undefined,
     ) {
       const sessionID = first.session.id
       let assistantMessageID = SessionMessage.ID.create()
@@ -245,8 +258,9 @@ const layer = Layer.effect(
         // Reuse boundary preparation once; retries refresh context without delivering more input, except stored
         // notices waiting ahead of any control, which reach the step's next request (CP-ocp-060 §3.4).
         const preparation = initial
-          ? { loaded: initial, reused: false }
+          ? { loaded: initial, reused: false, attempt: firstAttempt }
           : yield* Effect.gen(function* () {
+              const attempt = yield* holds.acquire(sessionID)
               const selection = yield* context.select(sessionID)
               const serving = yield* context.serving(selection.session)
               const reused =
@@ -261,13 +275,14 @@ const layer = Layer.effect(
                 yield* SessionInbox.promoteNotices(db, bus, sessionID)
                 yield* InstructionState.prepare(db, bus, selection.instructions, sessionID)
               }
-              return { loaded: yield* context.load(selection, serving), reused }
+              return { loaded: yield* context.load(selection, serving), reused, attempt }
             })
         const loaded = preparation.loaded
         initial = undefined
         const compacted = yield* compaction.compact({ reason: "auto", context: loaded })
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
+          if (preparation.attempt) yield* preparation.attempt.close
           assistantMessageID = SessionMessage.ID.create()
           continue
         }
@@ -319,6 +334,7 @@ const layer = Layer.effect(
         })
         const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
+          cacheHold: preparation.attempt,
           assistantMessageID,
           notices,
           reused: preparation.reused,
@@ -613,5 +629,6 @@ export const node = makeLocationNode({
     ToolOutput.node,
     Database.node,
     Job.node,
+    CacheHold.node,
   ],
 })
