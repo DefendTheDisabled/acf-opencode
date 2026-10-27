@@ -151,9 +151,17 @@ export function SubagentHeader(props: {
     if (top?.parentID && !data.session.get(top.parentID)) void data.session.sync(top.parentID).catch(() => {})
   })
   const shortID = createMemo(() => formatSessionIdShort(props.sessionID))
+  // Speed shares the breadcrumb row, never the controls' width budget. Keep FAST even at the minimum width.
+  const badge = createMemo(() => {
+    const value = speed()
+    return value ? Locale.truncateWidth(value, Math.max(4, width() - stringWidth(shortID()) - 3)) : undefined
+  })
   const crumbs = createMemo(() => {
     const items = path()
-    const fit = fitBreadcrumb(items.map(breadcrumbLabel), Math.max(1, width() - stringWidth(shortID()) - 2))
+    const fit = fitBreadcrumb(
+      items.map(breadcrumbLabel),
+      Math.max(1, width() - stringWidth(shortID()) - 2 - (badge() ? stringWidth(badge()!) + 1 : 0)),
+    )
     return fit.keep.map((index, position) => ({
       session: items[index]!,
       label: fit.labels[position] ?? "",
@@ -191,7 +199,7 @@ export function SubagentHeader(props: {
       {
         agent: agent(),
         position: position().total > 0 ? `(${position().index} of ${position().total})` : undefined,
-        usage: [speed(), usage()].filter(Boolean).join("  ") || undefined,
+        usage: usage(),
       },
       width(),
     ),
@@ -264,6 +272,12 @@ export function SubagentHeader(props: {
             )
           }}
         </Index>
+        <Show when={badge()}>
+          <text fg={theme.text.feedback.warning.base} wrapMode="none" flexShrink={0}>
+            {" "}
+            {badge()}
+          </text>
+        </Show>
         <text wrapMode="none" flexShrink={0}>
           {" "}
         </text>

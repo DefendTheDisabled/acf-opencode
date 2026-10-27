@@ -49,8 +49,10 @@ export const Plugin = define({
         const id = yield* root(event.parentID)
         const source = yield* ctx.session.get({ sessionID: id })
         const fork = yield* ctx.session.get({ sessionID: event.sessionID })
+        const speed = source.metadata?.acf_speed === "fast" ? "fast" : undefined
+        if (fork.metadata?.acf_speed === speed) return
         const metadata = { ...fork.metadata }
-        if (source.metadata?.acf_speed === "fast") metadata.acf_speed = "fast"
+        if (speed) metadata.acf_speed = speed
         else delete metadata.acf_speed
         yield* ctx.session.update({ sessionID: event.sessionID, metadata })
       }).pipe(Effect.catchCause((cause) => Effect.logWarning("Fork kept its copied Fast setting", cause))),

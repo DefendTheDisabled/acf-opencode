@@ -19,15 +19,18 @@ const info = (id: string, metadata: SessionInfo["metadata"] = {}): SessionInfo =
   metadata,
   time: { created: 0, updated: 0 },
 })
-function fixture(fast = true) {
+function fixture(fast = true, running = false) {
   const sessions = [
     info("ses_speed_root", { other: { kept: true }, ...(fast ? { acf_speed: "fast" } : {}) }),
     { ...info("ses_speed_child", { acf_speed: "stale" }), parentID: "ses_speed_root" },
   ]
   const writes: string[] = []
+  const interrupted: string[] = []
   const messages: SessionMessageInfo[] = []
   const fetch: FetchHandler = async (url, request) => {
     if (url.pathname === "/api/session") return json({ data: sessions, cursor: {} })
+    if (url.pathname === "/api/session/active")
+      return json({ data: running ? { ses_speed_child: { type: "running" } } : {} })
     if (url.pathname === "/api/agent")
       return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
     if (url.pathname === "/api/provider") return json({ location, data: [{ id: "openai", name: "OpenAI" }] })
@@ -42,9 +45,21 @@ function fixture(fast = true) {
             variants: [{ id: "max" }],
             limit: { context: 628000, input: 500000, output: 128000 },
           },
+          {
+            providerID: "anthropic",
+            id: "claude-opus-5-5",
+            modelID: "claude-opus-5-5",
+            name: "Fixture Claude",
+            variants: [{ id: "max" }],
+            limit: { context: 628000, input: 628000, output: 128000 },
+          },
         ],
       })
     const id = url.pathname.split("/")[3]
+    if (/^\/api\/session\/[^/]+\/interrupt$/.test(url.pathname) && request.method === "POST") {
+      interrupted.push(id!)
+      return json({ interrupted: true })
+    }
     if (/^\/api\/session\/[^/]+\/message$/.test(url.pathname)) return json({ data: messages.toReversed(), cursor: {} })
     if (/^\/api\/session\/[^/]+\/(inbox|permission)$/.test(url.pathname)) return json({ data: [] })
     if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
@@ -58,7 +73,7 @@ function fixture(fast = true) {
       return json({ data: session })
     }
   }
-  return { sessions, writes, messages, fetch }
+  return { sessions, writes, messages, interrupted, fetch }
 }
 
 test("two clients use root read-modify-write/read-back, preserve metadata, and idempotent forms", async () => {
@@ -93,7 +108,12 @@ test("two clients use root read-modify-write/read-back, preserve metadata, and i
 })
 
 test("a successful write without a matching read-back is not reported as success", async () => {
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => request.method === "PATCH" ? new Response(null, { status: 204 }) : json({ data: info("ses_no_change") }) })
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) =>
+      request.method === "PATCH" ? new Response(null, { status: 204 }) : json({ data: info("ses_no_change") }),
+  })
   try {
     await expect(setSpeed(OpenCode.make({ baseUrl: server.url.toString() }), "ses_no_change", "on")).rejects.toThrow(
       "did not confirm",
@@ -115,12 +135,66 @@ test("labels use stored served tier, not the requested one, and current provider
     content: [],
   }
   const input = { fast: true, model: selected, messages: [row] }
-  expect(speedLabel(input)).toBe("FAST (served: default)")
+  expect(speedLabel(input)).toBe("FAST (last served: default)")
   expect(speedLabel({ ...input, messages: [{ ...row, native: { serviceTier: "priority" } }] })).toBe("FAST")
   expect(speedLabel({ ...input, messages: [{ ...row, native: undefined }] })).toBe("FAST")
   expect(speedLabel({ ...input, model: { ...selected, providerID: "anthropic" } })).toBe("FAST (not for this model)")
   expect(speedLabel({ ...input, models: [] })).toBe("FAST (not for this model)")
   expect(speedLabel({ ...input, fast: false })).toBeUndefined()
+  const pending = { ...row, id: "msg_pending", time: { created: 3 }, finish: undefined, native: undefined }
+  expect(speedLabel({ ...input, messages: [row, pending] })).toBe("FAST (last served: default)")
+  expect(speedLabel({ ...input, messages: [{ ...row, time: { created: 1, streamed: 2 } }] })).toBe(
+    "FAST (last served: default)",
+  )
+  expect(
+    speedLabel({
+      ...input,
+      messages: [row, { ...row, model: { ...selected, id: "small" }, native: { serviceTier: "flex" } }],
+    }),
+  ).toBe("FAST (last served: default)")
+})
+
+test.each([60, 68, 120])("running Claude child keeps Interrupt with a Fast badge and usage at %s×40", async (width) => {
+  const state = fixture(true, true)
+  const child = state.sessions[1]!
+  child.agent = "partner-opus"
+  child.model = { ...selected, providerID: "anthropic", id: "claude-opus-5-5" }
+  child.cost = 1.25
+  state.messages.push({
+    type: "assistant",
+    id: "msg_usage",
+    agent: child.agent,
+    model: child.model!,
+    finish: "stop",
+    time: { created: 1, completed: 2 },
+    cost: 1.25,
+    tokens: { input: 214000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    content: [{ type: "text", text: "Fixture response with usage" }],
+  })
+  await using setup = await createAppFixture({
+    width,
+    height: 40,
+    args: { sessionID: child.id },
+    config: { animations: false, session: { subagents: "tree" } },
+    fetch: state.fetch,
+  })
+  await setup.ready
+  const frame = await setup.waitForFrame((value) => value.includes("FAST") && value.includes("214.0K"))
+  expect(frame).toContain("Interrupt")
+  const lines = frame.split("\n")
+  const row = lines.findIndex((line) => line.includes("Interrupt"))
+  await setup.mockMouse.click(lines[row]!.indexOf("Interrupt") + 1, row)
+  await setup.waitFor(() => state.interrupted.length === 1)
+  expect(state.interrupted).toEqual([child.id])
+  expect(setup.renderer.currentFocusedEditor).not.toBeInstanceOf(InputRenderable)
+  if (width !== 120) return
+  setup.mockInput.pressKey("p", { ctrl: true })
+  await setup.waitFor(() => setup.renderer.currentFocusedEditor instanceof InputRenderable)
+  await setup.mockInput.typeText("Fast for this conversation")
+  await setup.waitForFrame((value) => value.includes("Fast for this conversation"))
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame((value) => value.includes("Fast off for this"))
+  expect(state.sessions[0]?.metadata?.acf_speed).toBeUndefined()
 })
 
 test.each([120, 44])("Fast root footer and subagent header at %s×40; no child prompt/footer", async (width) => {

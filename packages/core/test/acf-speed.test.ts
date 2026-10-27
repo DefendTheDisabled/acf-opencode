@@ -4,11 +4,15 @@ import { LLMClient } from "@opencode/ai/route"
 import { OpenAIResponses } from "@opencode/ai/protocols"
 import { compileRequest } from "@opencode/ai/route/client"
 import { AcfSpeed } from "@opencode/core/acf/speed/plugin"
+import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
+import { Database } from "@opencode/core/database/database"
+import { EventTable } from "@opencode/core/event/sql"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -16,6 +20,7 @@ import { Agent } from "@opencode/schema/agent"
 import { Document } from "@opencode/schema/config"
 import { Model } from "@opencode/schema/model"
 import { Effect, Layer, Schema } from "effect"
+import { and, eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 import { dynamicResponse } from "../../ai/test/lib/http"
@@ -173,6 +178,33 @@ describe("ACF conversation speed (CP-ocp-082 A)", () => {
             ...(fast ? { acf_speed: "fast" } : {}),
           })
         }
+      }
+    }),
+  )
+
+  it.effect("stock forks and already-correct Fast forks do not write metadata or emit an update", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const hooks = yield* PluginHooks.Service
+      const database = yield* Database.Service
+      for (const fast of [false, true]) {
+        if (fast) yield* current.host.session.update({ sessionID: current.root.id, metadata: { acf_speed: "fast" } })
+        const fork = yield* current.host.session.create(fast ? { metadata: { acf_speed: "fast", other: 42 } } : {})
+        yield* hooks.trigger("session", "fork", { parentID: current.root.id, sessionID: fork.id, rows: [] })
+        expect(yield* current.host.session.get({ sessionID: fork.id })).toEqual(fork)
+        expect(
+          yield* database.db
+            .select()
+            .from(EventTable)
+            .where(
+              and(
+                eq(EventTable.aggregate_id, fork.id),
+                eq(EventTable.type, Bus.versionedType(SessionEvent.MetadataUpdated.type, 1)),
+              ),
+            )
+            .get()
+            .pipe(Effect.orDie),
+        ).toBeUndefined()
       }
     }),
   )

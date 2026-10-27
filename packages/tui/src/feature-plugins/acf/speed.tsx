@@ -7,7 +7,7 @@ import { useToast } from "../../ui/toast"
 
 const defaults = ["gpt-6.1-sol", "gpt-6-astra"]
 export const enabledMessage =
-  "Fast on for this conversation: GPT-6.1 Sol and GPT-6 Astra requests ask for priority. OpenAI advertises 2.5× plan usage for Fast."
+  "Fast on for this conversation: listed OpenAI models ask for priority (defaults: GPT-6.1 Sol and GPT-6 Astra). OpenAI advertises 2.5× plan usage for Fast."
 
 export async function setSpeed(client: OpenCodeClient, sessionID: string, command = "") {
   const mode = command.trim().toLowerCase()
@@ -35,11 +35,18 @@ export function speedLabel(input: {
   messages: readonly SessionMessageInfo[]
 }) {
   if (!input.fast) return
-  if (input.model?.providerID !== "openai" || !(input.models ?? defaults).includes(input.model.id))
-    return "FAST (not for this model)"
-  const last = input.messages.findLast((row) => row.type === "assistant" && row.model.providerID === "openai")
+  const models = input.models ?? defaults
+  if (input.model?.providerID !== "openai" || !models.includes(input.model.id)) return "FAST (not for this model)"
+  // Historical served tier, not a claim that this reply requested Fast or that a current request has finished.
+  const last = input.messages.findLast(
+    (row) =>
+      row.type === "assistant" &&
+      row.model.providerID === "openai" &&
+      models.includes(row.model.id) &&
+      (row.time.streamed !== undefined || row.time.completed !== undefined),
+  )
   const tier = last?.type === "assistant" ? last.native?.serviceTier : undefined
-  return typeof tier === "string" && tier !== "priority" ? `FAST (served: ${tier})` : "FAST"
+  return typeof tier === "string" && tier !== "priority" ? `FAST (last served: ${tier})` : "FAST"
 }
 
 export function useSpeedLabel(
