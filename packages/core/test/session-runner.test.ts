@@ -502,6 +502,7 @@ const kernel = Layer.unwrap(
     )
     const jobs = Layer.mock(Job.Service)({
       version: () => 0,
+      liveVersion: () => 0,
       get: (id) =>
         Effect.suspend(() => {
           if (id !== sessionID || !state.attachedEnabled) return Effect.undefined

@@ -126,7 +126,7 @@ const it = testEffect(
     Layer.mock(Form.Service, {}),
     Layer.mock(Formatter.Service, {}),
     Layer.mock(FSUtil.Service, { ...FileSystem.makeNoop({}), globMatch: () => unexpected() }),
-    Layer.mock(Job.Service, { version: () => 0 }),
+    Layer.mock(Job.Service, { version: () => 0, liveVersion: () => 0 }),
     Layer.mock(Permission.Service, {}),
     Layer.mock(Session.Service, {
       revert: { stage: () => unexpected(), clear: () => unexpected(), commit: () => unexpected() },

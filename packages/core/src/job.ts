@@ -120,6 +120,7 @@ type FinishResult = {
   done?: Deferred.Deferred<Info>
   scope?: Scope.Closeable
   generation?: Scope.Closeable
+  live?: boolean
 }
 
 type BackgroundResult = {
@@ -242,6 +243,9 @@ export interface Interface {
   readonly marks: (key: { readonly id: string; readonly generation?: number } | { readonly notificationID: SessionMessage.ID }) => Effect.Effect<Marks | undefined>
   /** Every recoverable generation that is running or awaits notice acknowledgement. */
   readonly live: Effect.Effect<readonly Live[]>
+  /** Recoverable registrations and terminal transitions, independent of delivery changes (CP-ocp-082). */
+  readonly liveVersion: () => number
+  readonly liveChanged: (since: number) => Effect.Effect<void>
   /** Monotonic process-local counter of background-record and delivery changes (CP-ocp-065 C-1). Synchronous. */
   readonly version: () => number
   /** Resolves once `version` exceeds `since`. */
@@ -310,6 +314,17 @@ export const make = Effect.gen(function* () {
     Effect.suspend(() =>
       counter.version > since ? Effect.void : Deferred.await(counter.signal).pipe(Effect.andThen(changed(since))),
     )
+  const liveness = { version: 0, signal: Deferred.makeUnsafe<void>() }
+  const changedLive = () => {
+    liveness.version++
+    const signal = liveness.signal
+    liveness.signal = Deferred.makeUnsafe<void>()
+    Deferred.doneUnsafe(signal, Exit.void)
+  }
+  const liveChanged = (since: number): Effect.Effect<void> =>
+    Effect.suspend(() =>
+      liveness.version > since ? Effect.void : Deferred.await(liveness.signal).pipe(Effect.andThen(liveChanged(since))),
+    )
   const gate = (ready: boolean): Gate => ({ ready, readied: Deferred.makeUnsafe<void>(), sealed: false, reservations: 0 })
   const openGate = (gate: Gate) => {
     if (gate.ready) return
@@ -377,8 +392,14 @@ export const make = Effect.gen(function* () {
         if (status !== "cancelled") yield* persistBackground(next)
         // Waiters on an unready gate retry against the settled slot (CP-ocp-065 C-2).
         openGate(job.gate)
-        return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
+        return [
+          { info: snapshot(next), done: job.done, scope: job.scope, live: job.recovery !== undefined },
+          new Map(jobs).set(id, next),
+        ]
       }),
+    ).pipe(
+      Effect.tap((result) => result.live ? Effect.sync(changedLive) : Effect.void),
+      Effect.uninterruptible,
     )
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
     if (result.scope) {
@@ -445,6 +466,8 @@ export const make = Effect.gen(function* () {
           }),
         )
         if ("joined" in result) return result
+        // Publish only after the registry mutation, and before the new generation can execute.
+        if (input.recovery) changedLive()
         if ("scope" in result)
           yield* restore(input.run).pipe(
             Effect.exit,
@@ -737,10 +760,13 @@ export const make = Effect.gen(function* () {
         yield* persistBackground(next)
         openGate(job.gate)
         return [
-          { info: snapshot(next), done: job.done, scope: job.scope, generation: job.scope },
+          { info: snapshot(next), done: job.done, scope: job.scope, generation: job.scope, live: job.recovery !== undefined },
           new Map(jobs).set(id, next),
         ]
       }),
+    ).pipe(
+      Effect.tap((result) => result.live ? Effect.sync(changedLive) : Effect.void),
+      Effect.uninterruptible,
     )
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
     if (result.scope) yield* Scope.close(result.scope, Exit.void)
@@ -800,6 +826,8 @@ export const make = Effect.gen(function* () {
     mark,
     marks: marksOf,
     live,
+    liveVersion: () => liveness.version,
+    liveChanged,
     version: () => counter.version,
     changed,
     bump,
