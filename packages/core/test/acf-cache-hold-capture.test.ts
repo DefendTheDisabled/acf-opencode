@@ -3,6 +3,7 @@ import { Message, SystemPart, ToolDefinition, Usage } from "@opencode/ai"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Auth, LLMClient, type HttpMiddleware } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
@@ -22,7 +23,7 @@ import { sseEvents } from "../../ai/test/lib/sse"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
-const it = testEffect(PluginTestLayer)
+const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
 const placeholder = "not-a-secret-plugin-placeholder"
 const credential = "invented-oauth-token"
 const measured = new Usage({ cacheReadInputTokens: 100, cacheWriteInputTokens: 20 })
@@ -67,7 +68,7 @@ const model = (route: "plugin" | "api" | "bearer" = "plugin") =>
   )
 
 const setup = Effect.gen(function* () {
-  const holds = yield* CacheHold.make(true)
+  const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
   const sessions = yield* Session.Service
   const location = yield* Location.Service
   const root = yield* sessions.create({
@@ -220,7 +221,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
   ])
     it.effect(`single-credential provenance (M1): ${fixture.name}`, () =>
       Effect.gen(function* () {
-        const holds = yield* CacheHold.make(true)
+        const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
         const session = Session.ID.make("ses_hold_mixed_credentials")
         const attempt = yield* holds.acquire(session)
         expect(attempt).toBeDefined()
@@ -354,7 +355,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
 
   it.effect("context epochs, supersession, consumed candidates, and overlapping tokens are independent", () =>
     Effect.gen(function* () {
-      const holds = yield* CacheHold.make(true)
+      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
       const session = Session.ID.make("ses_hold_tokens")
       const first = yield* holds.acquire(session)
       if (!first) return
@@ -468,7 +469,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
 
   it.effect("copies bytes independently and refuses absent/five-minute markers", () =>
     Effect.gen(function* () {
-      const holds = yield* CacheHold.make(true)
+      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
       const session = Session.ID.make("ses_hold_bytes")
       for (const control of [
         undefined,
@@ -495,7 +496,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
 
   it.effect("preparation failure before capture B releases only its own attempt", () =>
     Effect.gen(function* () {
-      const holds = yield* CacheHold.make(true)
+      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
       const session = Session.ID.make("ses_hold_prepare_failure")
       const other = yield* holds.acquire(session)
       if (!other) return

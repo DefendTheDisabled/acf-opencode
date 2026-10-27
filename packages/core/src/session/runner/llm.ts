@@ -536,7 +536,7 @@ const layer = Layer.effect(
 
     const settleStaleToolCalls = (sessionID: SessionSchema.ID) => settleStaleTools(store, bus, sessionID)
 
-    return Service.of({ drain })
+    return Service.of({ drain: (input) => drain(input).pipe(Effect.ensuring(holds.endTurn(input.sessionID))) })
   }),
 )
 

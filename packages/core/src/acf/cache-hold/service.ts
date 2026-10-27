@@ -2,10 +2,14 @@ export * as CacheHold from "./service.js"
 
 import type { Usage } from "@opencode/ai"
 import type { HttpMiddleware } from "@opencode/ai/route/executor-service"
+import { SessionEvent } from "@opencode/schema/session-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Effect, Layer, Option, Schema, type Scope } from "effect"
+import { Context, Deferred, Effect, Exit, Layer, Option, Schema, Stream, type Scope } from "effect"
 import { HttpClientRequest } from "effect/http"
-import type { SessionSchema } from "../../session/schema.js"
+import { Bus } from "../../bus.js"
+import { Job } from "../../job.js"
+import { SessionSchema } from "../../session/schema.js"
+import { CacheHoldPool } from "./pool.js"
 
 export interface Capture {
   readonly request: HttpClientRequest.HttpClientRequest
@@ -14,7 +18,17 @@ export interface Capture {
   readonly expected: number
   readonly epoch: number
   readonly bytes: number
+  readonly generation: number
 }
+
+export interface Policy {
+  readonly enabled: boolean
+  readonly interval: number
+  readonly maxHolds: number
+  readonly source: string
+}
+export const defaults: Policy = { enabled: false, interval: 3_000_000, maxHolds: 3, source: "default" }
+type Wait = { readonly id: number; holds: number; stopped: boolean }
 
 /** One real attempt, sampled before its context is selected or loaded. */
 export interface Attempt {
@@ -30,8 +44,12 @@ export interface Attempt {
 
 export interface Interface {
   readonly acquire: (sessionID: SessionSchema.ID) => Effect.Effect<Attempt | undefined, never, Scope.Scope>
-  readonly invalidate: (sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly invalidate: (sessionID: SessionSchema.ID, reason?: string) => Effect.Effect<void>
+  readonly configure: (policy: Policy) => Effect.Effect<void>
+  readonly endTurn: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly get: (sessionID: SessionSchema.ID) => Capture | undefined
+  readonly wait: (sessionID: SessionSchema.ID) => Readonly<Wait> | undefined
+  readonly status: () => { readonly generation: number; readonly circuit: boolean; readonly closed: boolean }
   readonly outstanding: (sessionID: SessionSchema.ID) => number
   readonly stats: () => { readonly captures: number; readonly pending: number }
 }
@@ -39,7 +57,13 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/CacheHold") {}
 
 type Pending = Omit<Capture, "expected">
-type Session = { epoch: number; current?: Attempt; capture?: Capture; attempts: Set<Attempt> }
+type Session = { epoch: number; current?: Attempt; capture?: Capture; attempts: Set<Attempt>; anchor: number }
+const invalidations = [
+  SessionEvent.Compaction.Started, SessionEvent.Compaction.Ended, SessionEvent.RevertEvent.Staged,
+  SessionEvent.RevertEvent.Committed, SessionEvent.RevertEvent.Cleared, SessionEvent.InstructionsUpdated,
+  SessionEvent.InstructionsRebaselined, SessionEvent.AgentSelected, SessionEvent.ModelSelected,
+  SessionEvent.Moved, SessionEvent.Deleted,
+] as const
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 const hour = (value: unknown, depth = 0): boolean => {
   if (depth > 64 || value === null || typeof value !== "object") return false
@@ -60,40 +84,103 @@ const engaged = (request: HttpClientRequest.HttpClientRequest, after: Headers) =
   return before !== undefined && bearer !== null && /^Bearer\s+\S+/i.test(bearer) && bearer !== before
 }
 
-// Step 1 is inert in the native graph. The policy owner will supply the resolved setting in step 2/5.
-export const make = (enabled = false) =>
+export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
   Effect.gen(function* () {
+    const jobs = yield* Job.Service
+    const bus = yield* Bus.Service
+    const owner = { policy: initial, generation: 0, circuit: false, closed: false, sequence: 0, signal: Deferred.makeUnsafe<void>() }
     const sessions = new Map<SessionSchema.ID, Session>()
+    const waits = new Map<SessionSchema.ID, Wait>()
     const pending = new Map<Attempt, Pending>()
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        sessions.clear()
-        pending.clear()
-      }),
-    )
+    const changed = () => {
+      const signal = owner.signal
+      owner.signal = Deferred.makeUnsafe<void>()
+      Deferred.doneUnsafe(signal, Exit.void)
+    }
+    const discard = (attempt: Attempt) => {
+      const value = pending.get(attempt)
+      if (value) pool.release(value.bytes)
+      pending.delete(attempt)
+    }
+    const release = (sessionID: SessionSchema.ID, reason: string) => Effect.gen(function* () {
+      const state = sessions.get(sessionID)
+      if (!state?.capture) return
+      pool.release(state.capture.bytes)
+      state.capture = undefined
+      changed()
+      yield* Effect.logInfo("prompt-cache-hold", { event: "disarmed", session: sessionID, reason, wait: waits.get(sessionID)?.id })
+    })
+    const refresh = Effect.gen(function* () {
+      if (sessions.size === 0) return
+      const running = new Set((yield* jobs.live).flatMap((job) =>
+        job.status === "running" && job.recovery.kind === "subagent" ? [job.recovery.parentSessionID] : [],
+      ))
+      for (const sessionID of sessions.keys()) {
+        if (running.has(sessionID)) {
+          if (!waits.has(sessionID)) {
+            waits.set(sessionID, { id: ++owner.sequence, holds: 0, stopped: false })
+            changed()
+          }
+          continue
+        }
+        if (!waits.has(sessionID)) continue
+        yield* release(sessionID, "wait-ended")
+        waits.delete(sessionID)
+        changed()
+      }
+    })
+    const invalidate: Interface["invalidate"] = (sessionID, reason = "invalidate") => Effect.gen(function* () {
+      const state = sessions.get(sessionID)
+      if (!state) return
+      state.epoch++
+      for (const attempt of state.attempts) discard(attempt)
+      yield* release(sessionID, reason)
+      if (reason === "session.deleted") {
+        sessions.delete(sessionID)
+        waits.delete(sessionID)
+      }
+      changed()
+    })
+    yield* Effect.addFinalizer(() => Effect.gen(function* () {
+      owner.closed = true
+      for (const sessionID of sessions.keys()) yield* release(sessionID, "shutdown")
+      for (const attempt of pending.keys()) discard(attempt)
+      for (const state of sessions.values()) state.attempts.clear()
+      sessions.clear()
+      waits.clear()
+      changed()
+    }))
 
     const acquire: Interface["acquire"] = (sessionID) =>
       Effect.acquireRelease(
-        Effect.sync(() => {
-          if (!enabled) return undefined
-          const state = sessions.get(sessionID) ?? { epoch: 0, attempts: new Set<Attempt>() }
+        Effect.gen(function* () {
+          if (!owner.policy.enabled || owner.closed) return undefined
+          const state = sessions.get(sessionID) ?? { epoch: 0, attempts: new Set<Attempt>(), anchor: 0 }
           sessions.set(sessionID, state)
-          state.capture = undefined
-          for (const previous of state.attempts) pending.delete(previous)
+          yield* release(sessionID, "superseded")
+          for (const previous of state.attempts) discard(previous)
           const epoch = state.epoch
+          const generation = owner.generation
           const close = Effect.sync(() => {
             state.attempts.delete(attempt)
-            pending.delete(attempt)
+            discard(attempt)
+            changed()
           })
           const attempt: Attempt = {
             close,
             capture: (request, authenticated, middleware, dispatched) =>
-              Effect.sync(() => {
+              Effect.gen(function* () {
                 // Decide provenance before retaining headers, bytes, or a replay handle.
+                if (owner.closed || owner.generation !== generation || !owner.policy.enabled || owner.circuit) return
                 if (!state.attempts.has(attempt) || state.current !== attempt || state.epoch !== epoch) return
                 if (!engaged(request, authenticated) || request.body._tag !== "Uint8Array") return
                 const parsed = decode(new TextDecoder().decode(request.body.body))
                 if (Option.isNone(parsed) || !hour(parsed.value)) return
+                discard(attempt)
+                if (!pool.take(request.body.body.byteLength)) {
+                  yield* Effect.logWarning("prompt-cache-hold", { event: "memory-ceiling", session: sessionID, bytes: request.body.body.byteLength })
+                  return
+                }
                 const body = new Uint8Array(request.body.body)
                 pending.set(attempt, {
                   request: HttpClientRequest.bodyUint8Array(request, body, request.headers["content-type"]),
@@ -101,50 +188,91 @@ export const make = (enabled = false) =>
                   dispatched,
                   epoch,
                   bytes: body.byteLength,
+                  generation,
                 })
               }),
             accept: (accepted, usage) =>
-              Effect.sync(() => {
+              Effect.gen(function* () {
+                yield* refresh
                 const candidate = pending.get(attempt)
                 const active = state.attempts.delete(attempt)
                 pending.delete(attempt)
-                if (!accepted || !active || !candidate || state.current !== attempt || state.epoch !== epoch)
-                  return false
                 const read = usage?.cacheReadInputTokens
                 const write = usage?.cacheWriteInputTokens
-                // Provider-level optional counters: absent telemetry is not a measured zero.
-                if (read === undefined || write === undefined || !Number.isFinite(read) || !Number.isFinite(write))
+                const valid = accepted && active && candidate && state.current === attempt && state.epoch === epoch &&
+                  !owner.closed && owner.generation === generation && owner.policy.enabled && !owner.circuit &&
+                  read !== undefined && write !== undefined && Number.isFinite(read) && Number.isFinite(write) &&
+                  read >= 0 && write >= 0 && read + write > 0
+                if (!valid || read === undefined || write === undefined || !candidate) {
+                  if (candidate) pool.release(candidate.bytes)
+                  changed()
                   return false
-                if (read < 0 || write < 0 || read + write <= 0) return false
+                }
+                if (waits.get(sessionID)?.stopped) {
+                  pool.release(candidate.bytes)
+                  return false
+                }
                 state.capture = { ...candidate, expected: read + write }
+                state.anchor = candidate.dispatched
+                changed()
+                yield* Effect.logInfo("prompt-cache-hold", { event: "armed", session: sessionID, expected: read + write, wait: waits.get(sessionID)?.id })
                 return true
               }),
           }
           state.current = attempt
           state.attempts.add(attempt)
+          changed()
           return attempt
         }),
         (attempt) => attempt?.close ?? Effect.void,
       )
 
-    return Service.of({
+    const service = Service.of({
       acquire,
-      invalidate: (sessionID) =>
-        Effect.sync(() => {
-          const state = sessions.get(sessionID)
-          if (!state) return
-          state.epoch++
-          state.capture = undefined
-          for (const attempt of state.attempts) pending.delete(attempt)
-        }),
+      invalidate,
+      configure: (policy) => Effect.gen(function* () {
+        const previous = owner.policy
+        if (policy.enabled === previous.enabled && policy.interval === previous.interval &&
+          policy.maxHolds === previous.maxHolds && policy.source === previous.source) return
+        owner.generation++
+        owner.policy = policy
+        owner.circuit = false
+        for (const attempt of pending.keys()) discard(attempt)
+        for (const sessionID of sessions.keys()) yield* release(sessionID, "settings")
+        changed()
+        yield* Effect.logInfo("prompt-cache-hold", { event: "activation", enabled: policy.enabled, intervalSec: policy.interval / 1000, maxHolds: policy.maxHolds, source: policy.source })
+      }),
+      endTurn: (sessionID) => Effect.gen(function* () {
+        yield* refresh
+        if (!waits.has(sessionID)) yield* release(sessionID, "no-delegation")
+      }),
       get: (sessionID) => sessions.get(sessionID)?.capture,
+      wait: (sessionID) => { const wait = waits.get(sessionID); return wait ? { ...wait } : undefined },
+      status: () => ({ generation: owner.generation, circuit: owner.circuit, closed: owner.closed }),
       outstanding: (sessionID) => sessions.get(sessionID)?.attempts.size ?? 0,
       stats: () => ({
         captures: [...sessions.values()].filter((state) => state.capture !== undefined).length,
         pending: pending.size,
       }),
     })
+    yield* Effect.forkScoped(Effect.gen(function* () {
+      while (true) {
+        const signal = owner.signal
+        if (!owner.policy.enabled) {
+          yield* Deferred.await(signal)
+          continue
+        }
+        const version = jobs.liveVersion()
+        yield* refresh
+        yield* Effect.raceFirst(jobs.liveChanged(version), Deferred.await(signal))
+      }
+    }))
+    yield* bus.subscribe(invalidations).pipe(
+      Stream.runForEach((event) => invalidate(event.data.sessionID, event.type)),
+      Effect.forkScoped,
+    )
+    return service
   })
 
 export const layer = Layer.effect(Service, make())
-export const node = makeLocationNode({ service: Service, layer, deps: [] })
+export const node = makeLocationNode({ service: Service, layer, deps: [Job.node, Bus.node] })
