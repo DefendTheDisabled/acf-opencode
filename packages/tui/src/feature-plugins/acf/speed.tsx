@@ -43,7 +43,7 @@ export function speedLabel(input: {
       row.type === "assistant" &&
       row.model.providerID === "openai" &&
       models.includes(row.model.id) &&
-      (row.time.streamed !== undefined || row.time.completed !== undefined),
+      row.time.completed !== undefined,
   )
   const tier = last?.type === "assistant" ? last.native?.serviceTier : undefined
   return typeof tier === "string" && tier !== "priority" ? `FAST (last served: ${tier})` : "FAST"

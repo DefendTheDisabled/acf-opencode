@@ -19,7 +19,7 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Agent } from "@opencode/schema/agent"
 import { Document } from "@opencode/schema/config"
 import { Model } from "@opencode/schema/model"
-import { Effect, Layer, Schema } from "effect"
+import { Effect, Exit, Layer, Schema } from "effect"
 import { and, eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
@@ -150,10 +150,11 @@ describe("ACF conversation speed (CP-ocp-082 A)", () => {
       yield* current.host.session.update({ sessionID: current.root.id, metadata: { acf_speed: "fast" } })
       for (const list of [["small"], []]) {
         yield* config.setEntries([
+          Schema.decodeUnknownSync(Document)({ type: "document", info: { experimental: { fast_models: ["wrong"] } } }),
           Schema.decodeUnknownSync(Document)({ type: "document", info: { experimental: { fast_models: list } } }),
           Schema.decodeUnknownSync(Document)({ type: "document", info: { experimental: { todo: false } } }),
         ])
-        for (const id of ["gpt-6.1-sol", "small"])
+        for (const id of ["gpt-6.1-sol", "small", "wrong"])
           expect(
             (yield* current.requests.primary(input(current.root, model("openai", id)))).event.options.serviceTier,
           ).toBe(list.includes(id) ? "priority" : undefined)
@@ -206,6 +207,23 @@ describe("ACF conversation speed (CP-ocp-082 A)", () => {
             .pipe(Effect.orDie),
         ).toBeUndefined()
       }
+    }),
+  )
+
+  it.effect("a failed fork correction logs and keeps the copy without failing the fork", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const hooks = yield* PluginHooks.Service
+      const fork = yield* current.host.session.create({ metadata: { acf_speed: "fast", other: 42 } })
+      const outcome = yield* hooks
+        .trigger("session", "fork", {
+          parentID: Session.ID.make("ses_missing_fork_source"),
+          sessionID: fork.id,
+          rows: [],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isSuccess(outcome)).toBe(true)
+      expect((yield* current.host.session.get({ sessionID: fork.id })).metadata).toEqual(fork.metadata)
     }),
   )
 

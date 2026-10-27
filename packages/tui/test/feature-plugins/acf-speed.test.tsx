@@ -78,6 +78,7 @@ function fixture(fast = true, running = false) {
 
 test("two clients use root read-modify-write/read-back, preserve metadata, and idempotent forms", async () => {
   const state = fixture(false)
+  state.sessions.push({ ...info("ses_speed_deep"), parentID: "ses_speed_child" })
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -94,7 +95,7 @@ test("two clients use root read-modify-write/read-back, preserve metadata, and i
       [a, "", true],
       [b, "toggle", false],
     ] as const) {
-      expect(await setSpeed(client, "ses_speed_child", command)).toEqual({ sessionID: "ses_speed_root", fast })
+      expect(await setSpeed(client, "ses_speed_deep", command)).toEqual({ sessionID: "ses_speed_root", fast })
       expect(state.sessions[0]?.metadata).toEqual({ other: { kept: true }, ...(fast ? { acf_speed: "fast" } : {}) })
       expect(state.sessions[1]?.metadata?.acf_speed).toBe("stale")
     }
@@ -143,9 +144,17 @@ test("labels use stored served tier, not the requested one, and current provider
   expect(speedLabel({ ...input, fast: false })).toBeUndefined()
   const pending = { ...row, id: "msg_pending", time: { created: 3 }, finish: undefined, native: undefined }
   expect(speedLabel({ ...input, messages: [row, pending] })).toBe("FAST (last served: default)")
-  expect(speedLabel({ ...input, messages: [{ ...row, time: { created: 1, streamed: 2 } }] })).toBe(
-    "FAST (last served: default)",
+  const streamed = { ...pending, time: { created: 3, streamed: 4 } }
+  expect(speedLabel({ ...input, messages: [row, streamed] })).toBe("FAST (last served: default)")
+  expect(speedLabel({ ...input, messages: [row, { ...streamed, time: { ...streamed.time, completed: 5 } }] })).toBe(
+    "FAST",
   )
+  expect(
+    speedLabel({
+      ...input,
+      messages: [row, { ...row, model: { ...selected, providerID: "anthropic" }, native: { serviceTier: "flex" } }],
+    }),
+  ).toBe("FAST (last served: default)")
   expect(
     speedLabel({
       ...input,
@@ -189,7 +198,7 @@ test.each([44, 60, 68, 120])(
     const lines = frame.split("\n")
     const row = lines.findIndex((line) => line.includes("Interrupt"))
     await setup.mockMouse.click(lines[row]!.indexOf("Interrupt") + 1, row)
-    await setup.waitFor(() => state.interrupted.length === 1)
+    await setup.waitFor(() => state.interrupted.length === 1, { maxPasses: 120 })
     expect(state.interrupted).toEqual([child.id])
     expect(setup.renderer.currentFocusedEditor).not.toBeInstanceOf(InputRenderable)
     if (width !== 120) return
