@@ -58,6 +58,20 @@ function withoutEmptyCompatibilityContainers(input: Record<string, unknown>) {
 }
 
 describe("ConfigNormalize", () => {
+  test("preserves Fast model overrides and explicit empty disable through the real config normalizer", () => {
+    for (const models of [["fixture-fast"], []]) {
+      const result = normalized({ experimental: { todo: false, fast_models: models } })
+      expect(result.diagnostics).toEqual([])
+      expect(Schema.decodeUnknownSync(Info)(result.encoded).experimental).toMatchObject({
+        todo: false,
+        fast_models: models,
+      })
+    }
+    const invalid = normalized({ experimental: { todo: false, fast_models: ["valid", 42] } })
+    expect(invalid.encoded.experimental).toEqual({ todo: false })
+    expect(invalid.diagnostics.map((item) => item.path)).toEqual([["experimental", "fast_models"]])
+  })
+
   test("accepts tool.use without losing statement order", () => {
     const policies = [
       { action: "tool.use", effect: "deny", resource: "shell:*" },

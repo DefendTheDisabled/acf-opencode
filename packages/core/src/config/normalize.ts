@@ -488,6 +488,15 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.todo = value
       }
+      if (own(experimental, "fast_models")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.fast_models,
+          experimental.fast_models,
+          ["experimental", "fast_models"],
+          diagnostics,
+        )
+        if (value !== undefined) result.fast_models = value
+      }
       if (own(experimental, "background_compaction")) {
         const value = decodeEncoded(
           ConfigExperimental.Info.fields.background_compaction,
