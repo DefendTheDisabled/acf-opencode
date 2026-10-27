@@ -154,48 +154,54 @@ test("labels use stored served tier, not the requested one, and current provider
   ).toBe("FAST (last served: default)")
 })
 
-test.each([60, 68, 120])("running Claude child keeps Interrupt with a Fast badge and usage at %s×40", async (width) => {
-  const state = fixture(true, true)
-  const child = state.sessions[1]!
-  child.agent = "partner-opus"
-  child.model = { ...selected, providerID: "anthropic", id: "claude-opus-5-5" }
-  child.cost = 1.25
-  state.messages.push({
-    type: "assistant",
-    id: "msg_usage",
-    agent: child.agent,
-    model: child.model!,
-    finish: "stop",
-    time: { created: 1, completed: 2 },
-    cost: 1.25,
-    tokens: { input: 214000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-    content: [{ type: "text", text: "Fixture response with usage" }],
-  })
-  await using setup = await createAppFixture({
-    width,
-    height: 40,
-    args: { sessionID: child.id },
-    config: { animations: false, session: { subagents: "tree" } },
-    fetch: state.fetch,
-  })
-  await setup.ready
-  const frame = await setup.waitForFrame((value) => value.includes("FAST") && value.includes("214.0K"))
-  expect(frame).toContain("Interrupt")
-  const lines = frame.split("\n")
-  const row = lines.findIndex((line) => line.includes("Interrupt"))
-  await setup.mockMouse.click(lines[row]!.indexOf("Interrupt") + 1, row)
-  await setup.waitFor(() => state.interrupted.length === 1)
-  expect(state.interrupted).toEqual([child.id])
-  expect(setup.renderer.currentFocusedEditor).not.toBeInstanceOf(InputRenderable)
-  if (width !== 120) return
-  setup.mockInput.pressKey("p", { ctrl: true })
-  await setup.waitFor(() => setup.renderer.currentFocusedEditor instanceof InputRenderable)
-  await setup.mockInput.typeText("Fast for this conversation")
-  await setup.waitForFrame((value) => value.includes("Fast for this conversation"))
-  setup.mockInput.pressEnter()
-  await setup.waitForFrame((value) => value.includes("Fast off for this"))
-  expect(state.sessions[0]?.metadata?.acf_speed).toBeUndefined()
-})
+test.each([44, 60, 68, 120])(
+  "running Claude child keeps Fast bounded and preserves controls at %s×40",
+  async (width) => {
+    const state = fixture(true, true)
+    const child = state.sessions[1]!
+    child.agent = "partner-opus"
+    child.model = { ...selected, providerID: "anthropic", id: "claude-opus-5-5" }
+    child.cost = 1.25
+    state.messages.push({
+      type: "assistant",
+      id: "msg_usage",
+      agent: child.agent,
+      model: child.model!,
+      finish: "stop",
+      time: { created: 1, completed: 2 },
+      cost: 1.25,
+      tokens: { input: 214000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      content: [{ type: "text", text: "Fixture response with usage" }],
+    })
+    await using setup = await createAppFixture({
+      width,
+      height: 40,
+      args: { sessionID: child.id },
+      config: { animations: false, session: { subagents: "tree" } },
+      fetch: state.fetch,
+    })
+    await setup.ready
+    const frame = await setup.waitForFrame((value) => value.includes("FAST") && value.includes("214.0K"))
+    expect(frame.split("\n").find((line) => line.includes("FAST"))).toContain("ses_…ed_child")
+    expect(setup.renderer.currentFocusedEditor).not.toBeInstanceOf(InputRenderable)
+    if (width === 44) return // At this width the unmodified navigation fitter already drops Interrupt.
+    expect(frame).toContain("Interrupt")
+    const lines = frame.split("\n")
+    const row = lines.findIndex((line) => line.includes("Interrupt"))
+    await setup.mockMouse.click(lines[row]!.indexOf("Interrupt") + 1, row)
+    await setup.waitFor(() => state.interrupted.length === 1)
+    expect(state.interrupted).toEqual([child.id])
+    expect(setup.renderer.currentFocusedEditor).not.toBeInstanceOf(InputRenderable)
+    if (width !== 120) return
+    setup.mockInput.pressKey("p", { ctrl: true })
+    await setup.waitFor(() => setup.renderer.currentFocusedEditor instanceof InputRenderable)
+    await setup.mockInput.typeText("Fast for this conversation")
+    await setup.waitForFrame((value) => value.includes("Fast for this conversation"))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((value) => value.includes("Fast off for this"))
+    expect(state.sessions[0]?.metadata?.acf_speed).toBeUndefined()
+  },
+)
 
 test.each([120, 44])("Fast root footer and subagent header at %s×40; no child prompt/footer", async (width) => {
   for (const child of [false, true]) {
