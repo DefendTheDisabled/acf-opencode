@@ -40,7 +40,7 @@ const transport = SessionModelTransport.Service.of({
   closeAll: Effect.void,
 })
 export const outputs = Layer.mock(ToolOutput.Service, { truncate: (result) => Effect.succeed(result) })
-export const model = (route: "plugin" | "api" | "bearer" | "foreign" = "plugin") =>
+export const model = (route: "plugin" | "api" | "bearer" | "foreign" = "plugin", id = "claude-opus-5-5") =>
   SessionRunnerModel.resolved(
     AnthropicMessages.route
       .with({
@@ -51,12 +51,37 @@ export const model = (route: "plugin" | "api" | "bearer" | "foreign" = "plugin")
             ? Auth.bearer("invented-configured-bearer")
             : Auth.header("x-api-key", route === "plugin" || route === "foreign" ? placeholder : "invented-api-key"),
       })
-      .model({ provider: route === "foreign" ? "foreign" : "anthropic", id: "claude-opus-5-5" }),
+      .model({ provider: route === "foreign" ? "foreign" : "anthropic", id }),
     {
       capabilities: { tools: true, input: ["text"], output: ["text"] },
       cost: [],
       limit: { context: 500_000, output: 10_000 },
     },
+  )
+
+export const frames = (finish: string | null, usage: Record<string, number | undefined>, tool = false, output = 1) =>
+  sseEvents(
+    {
+      type: "message_start",
+      message: { id: "msg_fixture", role: "assistant", type: "message", model: "claude-opus-5-5", content: [], usage },
+    },
+    ...(tool
+      ? [
+          {
+            type: "content_block_start",
+            index: 0,
+            content_block: { type: "tool_use", id: "call_child", name: "child", input: {} },
+          },
+          { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } },
+          { type: "content_block_stop", index: 0 },
+        ]
+      : []),
+    ...(finish === null
+      ? []
+      : [
+          { type: "message_delta", delta: { stop_reason: finish }, usage: { output_tokens: output } },
+          { type: "message_stop" },
+        ]),
   )
 
 export const setup = Effect.gen(function* () {
@@ -126,39 +151,10 @@ export const setup = Effect.gen(function* () {
     const http = handlerLayer((input) =>
       Effect.sync(() => {
         sent.push(input.text)
-        return input.respond(
-          sseEvents(
-            {
-              type: "message_start",
-              message: {
-                id: "msg_fixture",
-                role: "assistant",
-                type: "message",
-                model: "claude-opus-5-5",
-                content: [],
-                usage,
-              },
-            },
-            ...(tool
-              ? [
-                  {
-                    type: "content_block_start",
-                    index: 0,
-                    content_block: { type: "tool_use", id: "call_child", name: "child", input: {} },
-                  },
-                  { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } },
-                  { type: "content_block_stop", index: 0 },
-                ]
-              : []),
-            ...(finish === null
-              ? []
-              : [
-                  { type: "message_delta", delta: { stop_reason: finish }, usage: { output_tokens: output } },
-                  { type: "message_stop" },
-                ]),
-          ),
-          { status, headers: { "content-type": "text/event-stream" } },
-        )
+        return input.respond(frames(finish, usage, tool, output), {
+          status,
+          headers: { "content-type": "text/event-stream" },
+        })
       }),
     )
     return Layer.fresh(runtimeLayer(http).pipe(Layer.provideMerge(http)))

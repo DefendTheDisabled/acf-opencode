@@ -45,6 +45,10 @@ import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { LocationLifecycle } from "@opencode/core/location-lifecycle"
 import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionContext } from "@opencode/core/session/context"
+import { SessionContentFilter } from "@opencode/core/session/content-filter"
+import { Job } from "@opencode/core/job"
 import { Effect, Layer } from "effect"
 import { tempLocationLayer } from "../fixture/location"
 import { emptyMcpLayer } from "../fixture/mcp"
@@ -148,6 +152,10 @@ export const makePluginRunnerTestLayer = (changes: LayerNode.Replacements = []) 
       SessionModelRequest.node,
       LocationLifecycle.node,
       SessionProjector.node,
+      Job.node,
+      SessionCompaction.node,
+      SessionContext.node,
+      SessionContentFilter.node,
     ]),
     [...replacements, ...changes],
   ).pipe(Layer.provideMerge(configLayer))

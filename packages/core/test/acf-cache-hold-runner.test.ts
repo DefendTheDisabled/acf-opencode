@@ -1,0 +1,261 @@
+import { describe, expect } from "bun:test"
+import { LLMClient } from "@opencode/ai/route"
+import { Message, SystemPart } from "@opencode/ai"
+import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
+import { Job } from "@opencode/core/job"
+import { Model } from "@opencode/core/model"
+import { Session } from "@opencode/core/session"
+import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionContentFilter } from "@opencode/core/session/content-filter"
+import { SessionContext } from "@opencode/core/session/context"
+import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { Snapshot } from "@opencode/core/snapshot"
+import { Tool } from "@opencode/core/tool"
+import { ToolOutput } from "@opencode/core/tool-output"
+import { Document, Event, Info } from "@opencode/schema/config"
+import { Provider } from "@opencode/schema/provider"
+import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
+import { Context, Deferred, Effect, Fiber, Layer, Schema } from "effect"
+import { TestClock } from "effect/testing"
+import { handlerLayer } from "../../ai/test/lib/http"
+import { frames, model, outputs, setup } from "./fixture/cache-hold"
+import { testEffect } from "./lib/effect"
+import { makePluginRunnerTestLayer } from "./plugin/fixture"
+
+const selected = model()
+const fallback = model("plugin", "fallback")
+const available = [Model.Info.default(Provider.ID.make("anthropic"), Model.ID.make("fallback"))]
+const usage = { cache_read_input_tokens: 120, cache_creation_input_tokens: 0, output_tokens: 0 }
+const state = Effect.gen(function* () {
+  return {
+    retry: false,
+    refusal: false,
+    compact: false,
+    fail: false,
+    tool: false,
+    called: false,
+    calls: 0,
+    wire: [] as Array<{ model: string; ping: boolean }>,
+    inspect: (_id: Session.ID): number => 0,
+    entered: yield* Deferred.make<void>(),
+    release: yield* Deferred.make<void>(),
+    holding: yield* Deferred.make<void>(),
+    held: yield* Deferred.make<void>(),
+  }
+})
+class Run extends Context.Service<Run, Effect.Success<typeof state>>()("test/cache-hold-runner") {}
+const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const run = yield* state
+    const http = handlerLayer((input) =>
+      Effect.gen(function* () {
+        const body: {
+          model: string
+          messages: Array<{ content: Array<{ text?: string }> }>
+          tools?: Array<{ name: string }>
+        } = JSON.parse(input.text)
+        const ping =
+          body.messages.at(-1)?.content.some((part) => part.text?.includes("keepalive session cache")) ?? false
+        run.wire.push({ model: body.model, ping })
+        if (ping) {
+          yield* Deferred.succeed(run.holding, undefined)
+          yield* Deferred.await(run.held)
+        }
+        if (!ping && run.retry) {
+          run.retry = false
+          return input.respond("busy", { status: 529 })
+        }
+        if (!ping && run.refusal) {
+          run.refusal = false
+          return input.respond(frames("refusal", usage), { headers: { "content-type": "text/event-stream" } })
+        }
+        const tool =
+          !ping && run.tool && !run.called ? body.tools?.find((tool) => tool.name.includes("child"))?.name : undefined
+        if (tool) run.called = true
+        return input.respond(frames(tool ? "tool_use" : "end_turn", usage, Boolean(tool)), {
+          headers: { "content-type": "text/event-stream" },
+        })
+      }),
+    )
+    return makePluginRunnerTestLayer([
+      LayerNodePlatform.httpClient.replace(http),
+      Snapshot.node.replace(Snapshot.noopLayer),
+      ToolOutput.node.replace(outputs),
+      SessionRunnerModel.node.replace(
+        Layer.succeed(SessionRunnerModel.Service, {
+          resolve: (session) => Effect.succeed(session.model?.id === "fallback" ? fallback : selected),
+        }),
+      ),
+      Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed(available) })),
+      SessionContext.node.replace(
+        SessionContext.node.mapLayer((base) =>
+          Layer.effect(
+            SessionContext.Service,
+            Effect.map(SessionContext.Service, (context) => ({
+              ...context,
+              select: (id) =>
+                Effect.sync(() => {
+                  if (run.fail) throw new Error("injected context failure")
+                  expect(run.inspect(id)).toBe(1)
+                }).pipe(Effect.andThen(context.select(id))),
+            })),
+          ).pipe(Layer.provide(base)),
+        ),
+      ),
+      SessionCompaction.node.replace(
+        SessionCompaction.node.mapLayer((base) =>
+          Layer.effect(
+            SessionCompaction.Service,
+            Effect.map(SessionCompaction.Service, (compaction) => ({
+              ...compaction,
+              compact: (input) => {
+                if (run.compact && input.reason === "auto") {
+                  run.compact = false
+                  return Effect.succeed({ status: "completed" as const })
+                }
+                return compaction.compact(input)
+              },
+            })),
+          ).pipe(Layer.provide(base)),
+        ),
+      ),
+    ]).pipe(Layer.provideMerge(Layer.succeed(Run, run)))
+  }),
+)
+const it = testEffect(layer)
+const ready = Effect.gen(function* () {
+  const current = yield* setup
+  const run = yield* Run
+  const holds = yield* CacheHold.Service
+  run.inspect = holds.outstanding
+  const agents = yield* Agent.Service
+  yield* agents.transform((editor) =>
+    editor.update(Agent.defaultID, (agent) => {
+      agent.mode = "primary"
+    }),
+  )
+  const config = yield* Config.Test
+  yield* config.setEntries([
+    new Document({ type: "document", info: new Info({ experimental: { cache_hold: { enabled: true } } }) }),
+  ])
+  const bus = yield* Bus.Service
+  yield* bus.publish(Event.Updated, {})
+  yield* TestClock.adjust(0)
+  const sessions = yield* Session.Service
+  const runner = yield* SessionRunner.Service
+  const prompt = (text: string) =>
+    sessions
+      .prompt({ sessionID: current.root.id, text, resume: false })
+      .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id, force: false })))
+  yield* prompt("warmup")
+  const jobs = yield* Job.Service
+  const child = yield* sessions.create({ parentID: current.root.id, title: "fixture child" })
+  const tools = yield* Tool.Service
+  yield* tools.transform((editor) =>
+    editor.add({
+      name: "child",
+      description: "gated child",
+      input: Schema.Struct({}),
+      output: Schema.Struct({}),
+      options: { codemode: false },
+      execute: () =>
+        Effect.gen(function* () {
+          run.calls++
+          expect(holds.get(current.root.id)).toBeDefined()
+          expect(holds.outstanding(current.root.id)).toBe(0)
+          yield* jobs.start({
+            id: "runner-child",
+            type: "subagent",
+            recovery: {
+              kind: "subagent",
+              parentSessionID: current.root.id,
+              childSessionID: child.id,
+              agent: "build",
+              description: "gated work",
+            },
+            run: Deferred.await(run.release).pipe(Effect.as("done")),
+          })
+          const live = (yield* jobs.live).find((job) => job.id === "runner-child")!
+          yield* jobs.ready(live.id, live.generation, undefined)
+          yield* Deferred.succeed(run.entered, undefined)
+          yield* live.outcome
+          return { output: {}, content: "done" }
+        }),
+    }),
+  )
+  return { ...current, run, holds, prompt, runner }
+})
+
+describe("enabled native runner cache-hold wiring", () => {
+  for (const mode of ["initial", "retry", "fallback", "compacted"] as const)
+    it.effect(`runner ${mode} owns the held attempt and its cleanup`, () =>
+      Effect.gen(function* () {
+        const current = yield* ready
+        const run = current.run
+        run.tool = true
+        run.retry = mode === "retry" || mode === "fallback"
+        run.refusal = mode === "fallback"
+        run.compact = mode === "compacted"
+        if (mode === "fallback") {
+          const filter = yield* SessionContentFilter.Service
+          yield* filter.transform((editor) =>
+            editor.configure({ models: { "anthropic/claude-opus-5-5": "anthropic/fallback" }, repeat: 1 }),
+          )
+        }
+        const active = yield* current.prompt("delegate work").pipe(Effect.forkScoped)
+        yield* TestClock.adjust("10 seconds")
+        yield* Effect.raceFirst(
+          Deferred.await(run.entered),
+          Fiber.join(active).pipe(Effect.andThen(Effect.die("runner ended before delegation"))),
+        )
+        const capture = current.holds.get(current.root.id)
+        expect(capture?.expected).toBe(120)
+        expect(current.holds.outstanding(current.root.id)).toBe(0)
+        expect(run.wire.at(-1)?.model).toBe(mode === "fallback" ? "fallback" : "claude-opus-5-5")
+        yield* TestClock.adjust("50 minutes")
+        yield* Deferred.await(run.holding)
+        expect(current.holds.wait(current.root.id)?.holds).toBe(1)
+        if (mode === "initial") {
+          const summary = yield* current.requests.compaction({
+            session: current.root,
+            agent: Agent.defaultID,
+            model: selected,
+            system: [SystemPart.make("background summary")],
+            messages: [Message.user("summary")],
+          })
+          yield* LLMClient.generate(summary.request, summary.options).pipe(Effect.provide(current.response()))
+          expect(current.holds.get(current.root.id)).toBe(capture)
+          expect(current.holds.status().circuit).toBe(false)
+        }
+        yield* Deferred.succeed(run.held, undefined)
+        yield* TestClock.adjust(0)
+        expect(run.wire.filter((call) => call.ping)).toHaveLength(1)
+        yield* Deferred.succeed(run.release, undefined)
+        yield* Fiber.join(active)
+        expect(run.calls).toBe(1)
+        expect(current.holds.get(current.root.id)).toBeUndefined()
+        expect(current.holds.outstanding(current.root.id)).toBe(0)
+      }),
+    )
+  it.effect("runner endTurn releases a stable no-delegation capture", () =>
+    Effect.gen(function* () {
+      const current = yield* ready
+      yield* current.prompt("no delegation")
+      expect(current.run.wire).toHaveLength(2)
+      expect(current.holds.get(current.root.id)).toBeUndefined()
+      expect(current.holds.outstanding(current.root.id)).toBe(0)
+    }),
+  )
+  it.effect("runner scope closes its attempt after failed context preparation", () =>
+    Effect.gen(function* () {
+      const current = yield* ready
+      current.run.fail = true
+      expect((yield* current.prompt("fail").pipe(Effect.exit))._tag).toBe("Failure")
+      expect(current.holds.outstanding(current.root.id)).toBe(0)
+    }),
+  )
+})
