@@ -264,6 +264,12 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
       const off = yield* CacheHold.make()
       const current = yield* setup
       expect(yield* off.acquire(current.root.id)).toBeUndefined()
+      for (const name of ["generate", "compaction", "title"] as const)
+        yield* current.hooks.register("session", name, (event) =>
+          Effect.sync(() => {
+            event.options.cacheControl = { type: "ephemeral", ttl: "1h" }
+          }),
+        )
       const attempt = yield* current.holds.acquire(current.root.id)
       for (const kind of ["primary", "generate", "compaction", "title"] as const) {
         const prepared = yield* current.requests[kind]({

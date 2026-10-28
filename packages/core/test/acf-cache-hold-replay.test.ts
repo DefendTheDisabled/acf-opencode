@@ -74,6 +74,7 @@ describe("cache-hold encoded replay and classification", () => {
 
   for (const fixture of [
     { read: 120, creation: 0, output: 1, expected: "full" },
+    { read: 120, creation: 1, output: 1, expected: "partial" },
     { read: 100, creation: 20, output: 1, expected: "partial" },
     { read: 0, creation: 120, output: 1, expected: "cold" },
     { read: 119, creation: 0, output: 1, expected: "mismatch" },
@@ -149,6 +150,53 @@ describe("cache-hold encoded replay and classification", () => {
       expect(yield* token.accept(true, measured)).toBe(true)
     }),
   )
+
+  for (const status of [200, 204])
+    it.effect(`HTTP ${status} closes its response even without a consumed body`, () =>
+      Effect.gen(function* () {
+        const current = yield* cached
+        const signals: AbortSignal[] = []
+        // Keep responses alive: eventual GC must not masquerade as explicit scope closure.
+        const responses: HttpClientResponse.HttpClientResponse[] = []
+        const http = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request, _url, signal) => {
+            signals.push(signal)
+            const response = HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                status === 204
+                  ? null
+                  : sseEvents(
+                      {
+                        type: "message_start",
+                        message: {
+                          id: "msg_closed",
+                          type: "message",
+                          role: "assistant",
+                          model: "claude-opus-5-5",
+                          content: [],
+                          usage: { cache_read_input_tokens: 120, cache_creation_input_tokens: 0, output_tokens: 0 },
+                        },
+                      },
+                      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+                      { type: "message_stop" },
+                    ),
+                { status, headers: { "content-type": "text/event-stream" } },
+              ),
+            )
+            responses.push(response)
+            return Effect.succeed(response)
+          }),
+        )
+        expect(yield* CacheHoldReplay.send(current.capture).pipe(Effect.provide(http))).toMatchObject({
+          type: status === 204 ? "miss" : "full",
+        })
+        expect(signals).toHaveLength(1)
+        expect(responses).toHaveLength(1)
+        expect(signals[0].aborted).toBe(true)
+      }),
+    )
 
   for (const phase of ["headers", "body"] as const)
     it.effect(`120-second total deadline closes ${phase} resources without retry`, () =>
