@@ -25,6 +25,12 @@ export const ContentFilterFallback = Schema.Struct({
 export type ContentFilterFallback = typeof ContentFilterFallback.Type
 
 export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
+  // Unknown absorbs undefined in the decoded type and makes SDK generation require this optional key.
+  // Json still admits every config-file value; the policy owner validates its shape.
+  cache_hold: Schema.Json.pipe(optional).annotate({
+    description:
+      "Delegation cache hold: { enabled, interval_seconds, max_holds }. Defaults off, 3000 seconds and 3 holds per wait; max_holds 1–8. Invalid values disable the feature and log without rejecting config.",
+  }),
   fast_models: Schema.Array(Schema.String).pipe(optional).annotate({
     description:
       "OpenAI model IDs that ask for priority when their root conversation is Fast. Defaults to gpt-6.1-sol and gpt-6-astra. An empty list disables Fast requests.",

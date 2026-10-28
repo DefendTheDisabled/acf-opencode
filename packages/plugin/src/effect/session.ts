@@ -261,5 +261,10 @@ export type SessionDomain = Pick<
   ) => Effect.Effect<typeof SessionInput.ChangesResult.Type, unknown>
   /** ACF: durably folds admitted instructions and retires their narration; no reread, compaction or wake. */
   readonly rebaselineInstructions?: (input: typeof SessionInput.Ref.Type) => Effect.Effect<void, unknown>
+  /** Revoke a rewritten session's captured cache prefix before returning. Feature-detect on stock hosts. */
+  readonly invalidateCachePrefix?: (input: {
+    readonly sessionID: Session.ID
+    readonly reason: string
+  }) => Effect.Effect<void, unknown>
   readonly hook: ModelHooks<SessionHooks>
 }

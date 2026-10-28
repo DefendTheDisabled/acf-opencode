@@ -6,6 +6,7 @@ import { EventManifest } from "@opencode/schema/event-manifest"
 import type { Event } from "@opencode/schema/event"
 import { ServerConfig } from "@opencode/schema/mcp"
 import { App } from "../app.js"
+import { CacheHold } from "../acf/cache-hold/service.js"
 import { Effect, Schema, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { AISDK } from "../aisdk.js"
@@ -92,6 +93,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
   const permission = yield* Permission.Service
   const hooks = yield* PluginHooks.Service
   const sessions = yield* Session.Service
+  const holds = yield* CacheHold.Service
   const persistentPty = yield* PersistentPty.Service
   const locations = yield* LocationServiceMap.Service
   const worktrees = yield* Worktree.Service
@@ -570,6 +572,15 @@ export const make = Effect.fn("PluginHost.make")(function* (
       hook: (name, callback, options) => hooks.register("session", name, callback, options),
       messages: sessions.messages,
       rebaselineInstructions: sessions.rebaselineInstructions,
+      invalidateCachePrefix: (input) =>
+        Effect.gen(function* () {
+          const session = yield* sessions.get(input.sessionID)
+          if (isCurrentLocation(session.location)) return yield* holds.invalidate(input.sessionID, input.reason)
+          return yield* Effect.gen(function* () {
+            const target = yield* CacheHold.Service
+            yield* target.invalidate(input.sessionID, input.reason)
+          }).pipe(Effect.provide(locations.get(session.location)))
+        }),
       list: sessions.list,
       create: (input) =>
         sessions.create({
@@ -618,6 +629,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
 })
 
 export const requirements = LayerNode.group([
+  CacheHold.node,
   App.node,
   Agent.node,
   AISDK.node,

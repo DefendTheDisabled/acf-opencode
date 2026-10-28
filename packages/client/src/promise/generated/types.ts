@@ -2424,6 +2424,7 @@ export type ConfigEntry =
           }
         }
         experimental?: {
+          cache_hold?: JsonValue
           fast_models?: Array<string>
           portable_shell_scanner?: boolean
           todo?: boolean

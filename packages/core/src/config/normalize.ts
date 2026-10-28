@@ -467,6 +467,8 @@ function normalizeExperimental(
     if (!isRecord(input.experimental)) invalid(["experimental"], diagnostics)
     if (isRecord(input.experimental)) {
       const experimental = input.experimental
+      // Lenient by design: the cache-hold owner validates and reports invalid values without losing this config.
+      if (own(experimental, "cache_hold")) result.cache_hold = experimental.cache_hold
       unsupportedExperimental.forEach((key) =>
         unsupportedIfPresent(experimental, key, ["experimental", key], diagnostics),
       )

@@ -1,15 +1,22 @@
 export * as CacheHold from "./service.js"
+export { defaults, type Policy } from "./settings.js"
 
 import type { Usage } from "@opencode/ai"
+import type { Entry } from "@opencode/schema/config"
+import { isDeepStrictEqual } from "node:util"
 import type { HttpMiddleware } from "@opencode/ai/route/executor-service"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Deferred, Effect, Exit, Layer, Option, Schema, Stream, type Scope } from "effect"
+import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
+import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from "effect"
 import { HttpClientRequest } from "effect/http"
 import { Bus } from "../../bus.js"
+import { Config } from "../../config.js"
 import { Job } from "../../job.js"
 import { SessionSchema } from "../../session/schema.js"
 import { CacheHoldPool } from "./pool.js"
+import { CacheHoldReplay } from "./replay.js"
+import { CacheHoldSettings, defaults, type Policy } from "./settings.js"
 
 export interface Capture {
   readonly request: HttpClientRequest.HttpClientRequest
@@ -21,14 +28,9 @@ export interface Capture {
   readonly generation: number
 }
 
-export interface Policy {
-  readonly enabled: boolean
-  readonly interval: number
-  readonly maxHolds: number
-  readonly source: string
-}
-export const defaults: Policy = { enabled: false, interval: 3_000_000, maxHolds: 3, source: "default" }
 type Wait = { readonly id: number; holds: number; stopped: boolean }
+// A session may move while its children run. Only the Job registry's observed zero ends its allowance.
+const registries = new WeakMap<Job.Interface, { sequence: number; waits: Map<SessionSchema.ID, Wait> }>()
 
 /** One real attempt, sampled before its context is selected or loaded. */
 export interface Attempt {
@@ -45,7 +47,7 @@ export interface Attempt {
 export interface Interface {
   readonly acquire: (sessionID: SessionSchema.ID) => Effect.Effect<Attempt | undefined, never, Scope.Scope>
   readonly invalidate: (sessionID: SessionSchema.ID, reason?: string) => Effect.Effect<void>
-  readonly configure: (policy: Policy) => Effect.Effect<void>
+  readonly configure: (policy: Policy, reload?: boolean) => Effect.Effect<void>
   readonly endTurn: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly get: (sessionID: SessionSchema.ID) => Capture | undefined
   readonly wait: (sessionID: SessionSchema.ID) => Readonly<Wait> | undefined
@@ -57,12 +59,27 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/CacheHold") {}
 
 type Pending = Omit<Capture, "expected">
-type Session = { epoch: number; current?: Attempt; capture?: Capture; attempts: Set<Attempt>; anchor: number }
+type Flight = { readonly capture: Capture; readonly wait: Wait; fiber?: Fiber.Fiber<void> }
+type Session = {
+  epoch: number
+  current?: Attempt
+  capture?: Capture
+  attempts: Set<Attempt>
+  anchor: number
+  flight?: Flight
+}
 const invalidations = [
-  SessionEvent.Compaction.Started, SessionEvent.Compaction.Ended, SessionEvent.RevertEvent.Staged,
-  SessionEvent.RevertEvent.Committed, SessionEvent.RevertEvent.Cleared, SessionEvent.InstructionsUpdated,
-  SessionEvent.InstructionsRebaselined, SessionEvent.AgentSelected, SessionEvent.ModelSelected,
-  SessionEvent.Moved, SessionEvent.Deleted,
+  SessionEvent.Compaction.Started,
+  SessionEvent.Compaction.Ended,
+  SessionEvent.RevertEvent.Staged,
+  SessionEvent.RevertEvent.Committed,
+  SessionEvent.RevertEvent.Cleared,
+  SessionEvent.InstructionsUpdated,
+  SessionEvent.InstructionsRebaselined,
+  SessionEvent.AgentSelected,
+  SessionEvent.ModelSelected,
+  SessionEvent.Moved,
+  SessionEvent.Deleted,
 ] as const
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 const hour = (value: unknown, depth = 0): boolean => {
@@ -88,7 +105,16 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
   Effect.gen(function* () {
     const jobs = yield* Job.Service
     const bus = yield* Bus.Service
-    const owner = { policy: initial, generation: 0, circuit: false, closed: false, sequence: 0, signal: Deferred.makeUnsafe<void>() }
+    const scope = yield* Scope.Scope
+    const registry = registries.get(jobs) ?? { sequence: 0, waits: new Map<SessionSchema.ID, Wait>() }
+    registries.set(jobs, registry)
+    const owner = {
+      policy: initial,
+      generation: 0,
+      circuit: false,
+      closed: false,
+      signal: Deferred.makeUnsafe<void>(),
+    }
     const sessions = new Map<SessionSchema.ID, Session>()
     const waits = new Map<SessionSchema.ID, Wait>()
     const pending = new Map<Attempt, Pending>()
@@ -102,23 +128,51 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
       if (value) pool.release(value.bytes)
       pending.delete(attempt)
     }
-    const release = (sessionID: SessionSchema.ID, reason: string) => Effect.gen(function* () {
-      const state = sessions.get(sessionID)
-      if (!state?.capture) return
-      pool.release(state.capture.bytes)
-      state.capture = undefined
-      changed()
-      yield* Effect.logInfo("prompt-cache-hold", { event: "disarmed", session: sessionID, reason, wait: waits.get(sessionID)?.id })
-    })
+    const release = (sessionID: SessionSchema.ID, reason: string) =>
+      Effect.gen(function* () {
+        const state = sessions.get(sessionID)
+        if (!state) return
+        const flight = state.flight
+        state.flight = undefined
+        const capture = state.capture
+        if (capture) pool.release(capture.bytes)
+        state.capture = undefined
+        changed()
+        if (flight?.fiber) {
+          yield* Effect.forkIn(Fiber.interrupt(flight.fiber), scope, { startImmediately: true })
+          yield* Effect.logInfo("prompt-cache-hold", {
+            event: "preempted",
+            session: sessionID,
+            reason,
+            holds: flight.wait.holds,
+            wait: flight.wait.id,
+          })
+        }
+        if (!capture) return
+        yield* Effect.logInfo("prompt-cache-hold", {
+          event: "disarmed",
+          session: sessionID,
+          reason,
+          wait: waits.get(sessionID)?.id,
+        })
+      })
     const refresh = Effect.gen(function* () {
       if (sessions.size === 0) return
-      const running = new Set((yield* jobs.live).flatMap((job) =>
-        job.status === "running" && job.recovery.kind === "subagent" ? [job.recovery.parentSessionID] : [],
-      ))
+      const running = new Set(
+        (yield* jobs.live).flatMap((job) =>
+          job.status === "running" && job.recovery.kind === "subagent" ? [job.recovery.parentSessionID] : [],
+        ),
+      )
+      for (const sessionID of registry.waits.keys()) {
+        if (!running.has(sessionID)) registry.waits.delete(sessionID)
+      }
       for (const sessionID of sessions.keys()) {
         if (running.has(sessionID)) {
-          if (!waits.has(sessionID)) {
-            waits.set(sessionID, { id: ++owner.sequence, holds: 0, stopped: false })
+          const wait = registry.waits.get(sessionID) ?? { id: ++registry.sequence, holds: 0, stopped: false }
+          registry.waits.set(sessionID, wait)
+          if (waits.get(sessionID) !== wait) {
+            if (waits.has(sessionID)) yield* release(sessionID, "wait-ended")
+            waits.set(sessionID, wait)
             changed()
           }
           continue
@@ -129,32 +183,24 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
         changed()
       }
     })
-    const invalidate: Interface["invalidate"] = (sessionID, reason = "invalidate") => Effect.gen(function* () {
-      const state = sessions.get(sessionID)
-      if (!state) return
-      state.epoch++
-      for (const attempt of state.attempts) discard(attempt)
-      yield* release(sessionID, reason)
-      if (reason === "session.deleted") {
-        sessions.delete(sessionID)
-        waits.delete(sessionID)
-      }
-      changed()
-    })
-    yield* Effect.addFinalizer(() => Effect.gen(function* () {
-      owner.closed = true
-      for (const sessionID of sessions.keys()) yield* release(sessionID, "shutdown")
-      for (const attempt of pending.keys()) discard(attempt)
-      for (const state of sessions.values()) state.attempts.clear()
-      sessions.clear()
-      waits.clear()
-      changed()
-    }))
+    const invalidate: Interface["invalidate"] = (sessionID, reason = "invalidate") =>
+      Effect.gen(function* () {
+        const state = sessions.get(sessionID)
+        if (!state) return
+        state.epoch++
+        for (const attempt of state.attempts) discard(attempt)
+        yield* release(sessionID, reason)
+        if (reason === "session.deleted") {
+          sessions.delete(sessionID)
+          waits.delete(sessionID)
+        }
+        changed()
+      })
 
     const acquire: Interface["acquire"] = (sessionID) =>
       Effect.acquireRelease(
         Effect.gen(function* () {
-          if (!owner.policy.enabled || owner.closed) return undefined
+          if ((yield* CacheHoldReplay.Replay) || !owner.policy.enabled || owner.closed) return undefined
           const state = sessions.get(sessionID) ?? { epoch: 0, attempts: new Set<Attempt>(), anchor: 0 }
           sessions.set(sessionID, state)
           yield* release(sessionID, "superseded")
@@ -171,6 +217,7 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
             capture: (request, authenticated, middleware, dispatched) =>
               Effect.gen(function* () {
                 // Decide provenance before retaining headers, bytes, or a replay handle.
+                if (yield* CacheHoldReplay.Replay) return
                 if (owner.closed || owner.generation !== generation || !owner.policy.enabled || owner.circuit) return
                 if (!state.attempts.has(attempt) || state.current !== attempt || state.epoch !== epoch) return
                 if (!engaged(request, authenticated) || request.body._tag !== "Uint8Array") return
@@ -178,7 +225,11 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 if (Option.isNone(parsed) || !hour(parsed.value)) return
                 discard(attempt)
                 if (!pool.take(request.body.body.byteLength)) {
-                  yield* Effect.logWarning("prompt-cache-hold", { event: "memory-ceiling", session: sessionID, bytes: request.body.body.byteLength })
+                  yield* Effect.logWarning("prompt-cache-hold", {
+                    event: "memory-ceiling",
+                    session: sessionID,
+                    bytes: request.body.body.byteLength,
+                  })
                   return
                 }
                 const body = new Uint8Array(request.body.body)
@@ -199,10 +250,23 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 pending.delete(attempt)
                 const read = usage?.cacheReadInputTokens
                 const write = usage?.cacheWriteInputTokens
-                const valid = accepted && active && candidate && state.current === attempt && state.epoch === epoch &&
-                  !owner.closed && owner.generation === generation && owner.policy.enabled && !owner.circuit &&
-                  read !== undefined && write !== undefined && Number.isFinite(read) && Number.isFinite(write) &&
-                  read >= 0 && write >= 0 && read + write > 0
+                const valid =
+                  accepted &&
+                  active &&
+                  candidate &&
+                  state.current === attempt &&
+                  state.epoch === epoch &&
+                  !owner.closed &&
+                  owner.generation === generation &&
+                  owner.policy.enabled &&
+                  !owner.circuit &&
+                  read !== undefined &&
+                  write !== undefined &&
+                  Number.isFinite(read) &&
+                  Number.isFinite(write) &&
+                  read >= 0 &&
+                  write >= 0 &&
+                  read + write > 0
                 if (!valid || read === undefined || write === undefined || !candidate) {
                   if (candidate) pool.release(candidate.bytes)
                   changed()
@@ -215,7 +279,12 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 state.capture = { ...candidate, expected: read + write }
                 state.anchor = candidate.dispatched
                 changed()
-                yield* Effect.logInfo("prompt-cache-hold", { event: "armed", session: sessionID, expected: read + write, wait: waits.get(sessionID)?.id })
+                yield* Effect.logInfo("prompt-cache-hold", {
+                  event: "armed",
+                  session: sessionID,
+                  expected: read + write,
+                  wait: waits.get(sessionID)?.id,
+                })
                 return true
               }),
           }
@@ -230,24 +299,49 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
     const service = Service.of({
       acquire,
       invalidate,
-      configure: (policy) => Effect.gen(function* () {
-        const previous = owner.policy
-        if (policy.enabled === previous.enabled && policy.interval === previous.interval &&
-          policy.maxHolds === previous.maxHolds && policy.source === previous.source) return
-        owner.generation++
-        owner.policy = policy
-        owner.circuit = false
-        for (const attempt of pending.keys()) discard(attempt)
-        for (const sessionID of sessions.keys()) yield* release(sessionID, "settings")
-        changed()
-        yield* Effect.logInfo("prompt-cache-hold", { event: "activation", enabled: policy.enabled, intervalSec: policy.interval / 1000, maxHolds: policy.maxHolds, source: policy.source })
-      }),
-      endTurn: (sessionID) => Effect.gen(function* () {
-        yield* refresh
-        if (!waits.has(sessionID)) yield* release(sessionID, "no-delegation")
-      }),
+      configure: (policy, reload = false) =>
+        Effect.gen(function* () {
+          const previous = owner.policy
+          const same =
+            policy.enabled === previous.enabled &&
+            policy.interval === previous.interval &&
+            policy.maxHolds === previous.maxHolds &&
+            policy.source === previous.source
+          if (same) {
+            if (!reload) return
+            // Other model/prompt settings can change the prefix without changing cache_hold's policy.
+            for (const [sessionID, state] of sessions) {
+              state.epoch++
+              yield* release(sessionID, "settings")
+            }
+            for (const attempt of pending.keys()) discard(attempt)
+            changed()
+            return
+          }
+          owner.generation++
+          owner.policy = policy
+          owner.circuit = false
+          for (const attempt of pending.keys()) discard(attempt)
+          for (const sessionID of sessions.keys()) yield* release(sessionID, "settings")
+          changed()
+          yield* Effect.logInfo("prompt-cache-hold", {
+            event: "activation",
+            enabled: policy.enabled,
+            intervalSec: policy.interval / 1000,
+            maxHolds: policy.maxHolds,
+            source: policy.source,
+          })
+        }),
+      endTurn: (sessionID) =>
+        Effect.gen(function* () {
+          yield* refresh
+          if (!waits.has(sessionID)) yield* release(sessionID, "no-delegation")
+        }),
       get: (sessionID) => sessions.get(sessionID)?.capture,
-      wait: (sessionID) => { const wait = waits.get(sessionID); return wait ? { ...wait } : undefined },
+      wait: (sessionID) => {
+        const wait = waits.get(sessionID)
+        return wait ? { ...wait } : undefined
+      },
       status: () => ({ generation: owner.generation, circuit: owner.circuit, closed: owner.closed }),
       outstanding: (sessionID) => sessions.get(sessionID)?.attempts.size ?? 0,
       stats: () => ({
@@ -255,24 +349,182 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
         pending: pending.size,
       }),
     })
-    yield* Effect.forkScoped(Effect.gen(function* () {
-      while (true) {
-        const signal = owner.signal
-        if (!owner.policy.enabled) {
-          yield* Deferred.await(signal)
-          continue
+    yield* Effect.forkScoped(
+      Effect.gen(function* () {
+        while (true) {
+          const signal = owner.signal
+          if (!owner.policy.enabled) {
+            yield* Deferred.await(signal)
+            continue
+          }
+          const version = jobs.liveVersion()
+          yield* refresh
+          yield* Effect.raceFirst(jobs.liveChanged(version), Deferred.await(signal))
         }
-        const version = jobs.liveVersion()
-        yield* refresh
-        yield* Effect.raceFirst(jobs.liveChanged(version), Deferred.await(signal))
-      }
-    }))
+      }),
+    )
     yield* bus.subscribe(invalidations).pipe(
       Stream.runForEach((event) => invalidate(event.data.sessionID, event.type)),
       Effect.forkScoped,
     )
+    yield* Effect.forkScoped(
+      Effect.gen(function* () {
+        while (true) {
+          const signal = owner.signal
+          yield* refresh
+          const now = yield* Clock.currentTimeMillis
+          const deadlines: number[] = []
+          for (const [sessionID, state] of sessions) {
+            const capture = state.capture
+            if (!capture || state.flight) continue
+            if (
+              owner.closed ||
+              !owner.policy.enabled ||
+              owner.circuit ||
+              capture.epoch !== state.epoch ||
+              capture.generation !== owner.generation
+            ) {
+              yield* release(sessionID, "ineligible")
+              continue
+            }
+            const expires = state.anchor + 3_600_000
+            if (now < state.anchor || now >= expires) {
+              yield* release(sessionID, "retention-horizon")
+              continue
+            }
+            const wait = waits.get(sessionID)
+            if (wait?.stopped || (wait && wait.holds >= owner.policy.maxHolds)) {
+              if (wait) wait.stopped = true
+              yield* release(sessionID, "max-holds")
+              continue
+            }
+            const due = state.anchor + owner.policy.interval
+            if (!wait || state.attempts.size > 0 || now < due) {
+              deadlines.push(wait && state.attempts.size === 0 ? Math.min(due, expires) : expires)
+              continue
+            }
+            wait.holds++
+            const flight: Flight = { capture, wait }
+            state.flight = flight
+            flight.fiber = yield* Effect.forkIn(
+              Effect.gen(function* () {
+                yield* refresh
+                if (
+                  state.flight !== flight ||
+                  state.capture !== capture ||
+                  state.attempts.size > 0 ||
+                  waits.get(sessionID) !== wait
+                )
+                  return
+                yield* Effect.logInfo("prompt-cache-hold", {
+                  event: "hold",
+                  session: sessionID,
+                  holds: wait.holds,
+                  expected: capture.expected,
+                  wait: wait.id,
+                })
+                const result = yield* CacheHoldReplay.send(capture)
+                if (
+                  owner.closed ||
+                  state.flight !== flight ||
+                  state.capture !== capture ||
+                  capture.generation !== owner.generation ||
+                  capture.epoch !== state.epoch ||
+                  waits.get(sessionID) !== wait
+                )
+                  return
+                state.flight = undefined
+                if (result.type === "full") {
+                  state.anchor = result.dispatched
+                  if (result.output > 2_000 || wait.holds >= owner.policy.maxHolds) wait.stopped = true
+                }
+                if (result.type === "miss") {
+                  owner.circuit = true
+                  for (const attempt of pending.keys()) discard(attempt)
+                }
+                yield* Effect.logInfo("prompt-cache-hold", {
+                  event: result.type === "full" ? "read" : "miss",
+                  session: sessionID,
+                  holds: wait.holds,
+                  expected: capture.expected,
+                  read: result.read,
+                  creation: result.creation,
+                  output: result.output,
+                  wait: wait.id,
+                })
+                if (result.type === "miss") {
+                  yield* Effect.logWarning("prompt-cache-hold", {
+                    event: "circuit",
+                    session: sessionID,
+                    reason: result.reason,
+                  })
+                  for (const id of sessions.keys()) yield* release(id, "circuit")
+                  return
+                }
+                if (wait.stopped) {
+                  yield* release(sessionID, result.output > 2_000 ? "costly-output" : "max-holds")
+                }
+                changed()
+              }),
+              scope,
+            )
+          }
+          if (deadlines.length === 0) {
+            yield* Deferred.await(signal)
+            continue
+          }
+          yield* Effect.raceFirst(Deferred.await(signal), Effect.sleep(Math.max(0, Math.min(...deadlines) - now)))
+        }
+      }),
+    )
+    // Registered last: revoke authority before interrupting the observers/holds during scope closure.
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        owner.closed = true
+        for (const sessionID of sessions.keys()) yield* release(sessionID, "shutdown")
+        for (const attempt of pending.keys()) discard(attempt)
+        for (const state of sessions.values()) state.attempts.clear()
+        sessions.clear()
+        waits.clear()
+        changed()
+      }),
+    )
     return service
   })
 
-export const layer = Layer.effect(Service, make())
-export const node = makeLocationNode({ service: Service, layer, deps: [Job.node, Bus.node] })
+export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const config = yield* Config.Service
+    const service = yield* make()
+    const previous: { entries?: readonly Entry[] } = {}
+    const warnings = { invalid: "", warming: false }
+    const reload = Effect.gen(function* () {
+      const entries = yield* config.entries()
+      const changed = previous.entries !== undefined && !isDeepStrictEqual(previous.entries, entries)
+      previous.entries = entries
+      const settings = CacheHoldSettings.resolve(entries)
+      if (settings.invalid && warnings.invalid !== settings.policy.source)
+        yield* Effect.logWarning("prompt-cache-hold", { event: "config-invalid", source: settings.policy.source })
+      warnings.invalid = settings.invalid ? settings.policy.source : ""
+      yield* service.configure(settings.policy, changed)
+      if (settings.policy.enabled && settings.warming && !warnings.warming)
+        yield* Effect.logWarning("prompt-cache-hold", {
+          event: "warming-conflict",
+          reason: "both features send traffic on root sessions",
+        })
+      warnings.warming = settings.policy.enabled && settings.warming
+    })
+    yield* reload
+    yield* config.changes().pipe(
+      Stream.runForEach(() => reload),
+      Effect.forkScoped,
+    )
+    return service
+  }),
+)
+export const node = makeLocationNode({
+  service: Service,
+  layer,
+  deps: [Config.node, Job.node, Bus.node, LayerNodePlatform.httpClient],
+})

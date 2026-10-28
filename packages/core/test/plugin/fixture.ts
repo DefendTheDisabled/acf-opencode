@@ -1,4 +1,5 @@
 import { Agent } from "@opencode/core/agent"
+import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { AISDK } from "@opencode/core/aisdk"
 import { Command } from "@opencode/core/command"
 import { Config } from "@opencode/core/config"
@@ -77,6 +78,7 @@ const permissionLayer = Layer.succeed(
 )
 
 const nodes = [
+  CacheHold.node,
   AppProcess.node,
   FileSystem.node,
   FSUtil.node,

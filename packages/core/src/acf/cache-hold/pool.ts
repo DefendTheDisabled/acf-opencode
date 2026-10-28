@@ -14,7 +14,9 @@ export const make = (ceiling = 64 * 1024 * 1024): Pool => {
       state.bytes += bytes
       return true
     },
-    release: (bytes) => { state.bytes -= bytes },
+    release: (bytes) => {
+      state.bytes -= bytes
+    },
     used: () => state.bytes,
   }
 }
