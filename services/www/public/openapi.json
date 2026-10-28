@@ -15157,6 +15157,7 @@
           "experimental": {
             "type": "object",
             "properties": {
+              "cache_hold": {},
               "fast_models": {
                 "type": "array",
                 "items": {
