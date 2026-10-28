@@ -1,11 +1,12 @@
 import { describe, expect } from "bun:test"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { CacheHoldSettings } from "@opencode/core/acf/cache-hold/settings"
+import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
 import { Job } from "@opencode/core/job"
 import { PluginHost } from "@opencode/core/plugin/host"
-import { Document, Info } from "@opencode/schema/config"
+import { Document, Event, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Effect, Layer, Schema } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
@@ -73,10 +74,12 @@ describe("cache-hold config and optional plugin call", () => {
       Effect.gen(function* () {
         const current = yield* setup
         const config = yield* Config.Test
+        const bus = yield* Bus.Service
         const holds = yield* CacheHold.Service
         yield* TestClock.adjust(0)
         yield* config.setEntries([document({ enabled: true }, true)])
         yield* config.emitChange({ type: "update", path: "cache-hold-test.json" })
+        yield* bus.publish(Event.Updated, {})
         yield* TestClock.adjust(0)
         const host = yield* PluginHost.make({ list: () => Effect.succeed([]) })
         const first = yield* holds.acquire(current.root.id)
@@ -96,6 +99,9 @@ describe("cache-hold config and optional plugin call", () => {
         yield* config.emitChange({ type: "update", path: "not-a-semantic-config-change" })
         yield* TestClock.adjust(0)
         expect(holds.get(current.root.id)).toBe(capture)
+        yield* config.emitChange({ type: "update", path: "other-model-settings.json" })
+        yield* TestClock.adjust("100 millis")
+        expect(holds.get(current.root.id)).toBe(capture)
         yield* config.setEntries([
           new Document({
             type: "document",
@@ -105,12 +111,14 @@ describe("cache-hold config and optional plugin call", () => {
             }),
           }),
         ])
-        yield* config.emitChange({ type: "update", path: "other-model-settings.json" })
+        yield* bus.publish(Event.Updated, {})
         yield* TestClock.adjust(0)
         expect(holds.get(current.root.id)).toBeUndefined()
         expect(holds.status().circuit).toBe(false)
-        yield* config.setEntries([document({ enabled: false })])
         yield* config.emitChange({ type: "update", path: "cache-hold-test.json" })
+        yield* TestClock.adjust("100 millis")
+        yield* config.setEntries([document({ enabled: false })])
+        yield* bus.publish(Event.Updated, {})
         yield* TestClock.adjust(0)
         expect(holds.get(current.root.id)).toBeUndefined()
         expect(yield* holds.acquire(current.root.id)).toBeUndefined()

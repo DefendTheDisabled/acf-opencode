@@ -2,7 +2,7 @@ export * as CacheHold from "./service.js"
 export { defaults, type Policy } from "./settings.js"
 
 import type { Usage } from "@opencode/ai"
-import type { Entry } from "@opencode/schema/config"
+import { Event, type Entry } from "@opencode/schema/config"
 import { isDeepStrictEqual } from "node:util"
 import type { HttpMiddleware } from "@opencode/ai/route/executor-service"
 import { SessionEvent } from "@opencode/schema/session-event"
@@ -496,6 +496,7 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const config = yield* Config.Service
+    const bus = yield* Bus.Service
     const service = yield* make()
     const previous: { entries?: readonly Entry[] } = {}
     const warnings = { invalid: "", warming: false }
@@ -516,10 +517,12 @@ export const layer = Layer.effect(
       warnings.warming = settings.policy.enabled && settings.warming
     })
     yield* reload
-    yield* config.changes().pipe(
+    yield* bus.subscribe(Event.Updated).pipe(
       Stream.runForEach(() => reload),
-      Effect.forkScoped,
+      Effect.forkScoped({ startImmediately: true }),
     )
+    // Entries change after the debounced reload, not on its earlier raw filesystem notification.
+    yield* reload
     return service
   }),
 )
