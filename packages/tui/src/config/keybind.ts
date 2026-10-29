@@ -196,6 +196,7 @@ export const Definitions = {
   "session.undo": keybind("<leader>u", "Undo message"),
   "session.redo": keybind("<leader>r", "Redo message"),
   "session.toggle.thinking": keybind("none", "Toggle thinking blocks visibility"),
+  "session.toggle.notices": keybind("none", "Expand or collapse the full text of described notices"),
 
   "prompt.submit": keybind("none", "Submit prompt"),
   "prompt.queue": keybind("<leader>return", "Queue prompt"),

@@ -261,6 +261,7 @@ export function Session(props: {
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
   const thinkingMode = createMemo<ThinkingMode>(() => config.session?.thinking ?? "hide")
+  const noticesOpen = createMemo(() => config.session?.notices === "show")
   const showScrollbar = createMemo(() => config.session?.scrollbar ?? false)
   const markdownMode = createMemo(() => config.session?.markdown ?? "rendered")
   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
@@ -1267,6 +1268,20 @@ export function Session(props: {
         void configState
           .update((draft) => {
             draft.session = { ...draft.session, thinking: nextThinkingMode(thinkingMode()) }
+          })
+          .catch(toast.error)
+        dialog.clear()
+      },
+    },
+    {
+      title: noticesOpen() ? "Collapse notices" : "Expand notices",
+      id: "session.toggle.notices",
+      group: "Session",
+      palette: undefined,
+      run: () => {
+        void configState
+          .update((draft) => {
+            draft.session = { ...draft.session, notices: noticesOpen() ? "hide" : "show" }
           })
           .catch(toast.error)
         dialog.clear()
@@ -2380,6 +2395,19 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     return ""
   }
   const description = () => (source() === "shell" ? text().replace(/\s+/g, " ").trim() : text())
+  // A described synthetic whose text says more than its description is one line that opens to that text (CP-ocp-093);
+  // session.notices "show" opens every one. Completion rows keep their own click.
+  const body = () => (props.message.type === "synthetic" ? props.message.text.trim() : "")
+  const expandable = () => !completion() && body() !== "" && body() !== text().trim()
+  const [expanded, setExpanded] = createSignal(false)
+  const always = () => ctx.config.session?.notices === "show"
+  const open = () => always() || expanded()
+  const summary = () => {
+    if (always()) return text()
+    if (open()) return `- ${text()}`
+    const line = `+ ${text().replace(/\s+/g, " ").trim()}`
+    return Locale.truncateWidth(line, Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH))
+  }
   const status = () => {
     if (state() === "completed") return "finished"
     if (state() === "error") return "failed"
@@ -2397,9 +2425,36 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     <Show
       when={completion()}
       fallback={
-        <InlineToolRow icon="◈" color={theme.text.muted} pending="Notice" complete={true}>
-          {text()}
-        </InlineToolRow>
+        <Show
+          when={expandable()}
+          fallback={
+            <InlineToolRow icon="◈" color={theme.text.muted} pending="Notice" complete={true}>
+              {text()}
+            </InlineToolRow>
+          }
+        >
+          <box flexDirection="column">
+            <InlineToolRow
+              icon="◈"
+              color={hover() && !always() ? theme.text.base : theme.text.muted}
+              pending="Notice"
+              complete={true}
+              onMouseOver={() => setHover(true)}
+              onMouseOut={() => setHover(false)}
+              onMouseUp={() => {
+                if (renderer.getSelection()?.getSelectedText()) return
+                if (!always()) setExpanded((value) => !value)
+              }}
+            >
+              {summary()}
+            </InlineToolRow>
+            <Show when={open()}>
+              <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
+                <text fg={theme.text.muted}>{body()}</text>
+              </box>
+            </Show>
+          </box>
+        </Show>
       }
     >
       <box

@@ -161,6 +161,10 @@ export const Info = Schema.Struct({
       thinking: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
         description: "Show or hide model reasoning by default",
       }),
+      notices: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
+        description:
+          "Show the full text under each described notice, or keep one line that opens on click (default hide)",
+      }),
       grouping: Schema.optional(Schema.Literals(["auto", "none"])).annotate({
         description: "Group related transcript items automatically or render each item separately",
       }),
