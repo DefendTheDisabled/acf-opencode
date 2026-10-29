@@ -7,6 +7,7 @@ import { produce } from "immer"
 import { Shell } from "@opencode/schema/shell"
 import { AppProcess } from "@opencode/util/process"
 import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
+import { withoutRuntimeBunOptions } from "@opencode/util/runtime-bun-env"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Bus } from "./bus.js"
@@ -271,7 +272,10 @@ const layer = () =>
         const baseEnv =
           location.workspaceID !== undefined
             ? undefined
-            : ((Schema.is(SessionSchema.ID)(sessionID) ? yield* environments.get(sessionID) : undefined) ?? process.env)
+            : withoutRuntimeBunOptions(
+                (Schema.is(SessionSchema.ID)(sessionID) ? yield* environments.get(sessionID) : undefined) ??
+                  process.env,
+              )
         const invocation: ShellCreateBefore = {
           command: input.command,
           cwd: input.cwd ?? location.directory,

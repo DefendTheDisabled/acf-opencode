@@ -35,6 +35,7 @@ import { tempGlobalLayer } from "../fixture/global"
 import { offlineModels } from "../fixture/models"
 import { testEffect } from "../lib/effect"
 import { host } from "../plugin/host"
+import { withEnv } from "../fixture/env"
 
 const shellLayer = Layer.succeed(
   ShellSelect.Service,
@@ -90,53 +91,65 @@ describe("ConfigCommandPlugin.Plugin", () => {
       expected: "First alpha beta. Rest gamma delta.",
     },
     { template: "$ARGUMENTS / $ARGUMENTS", input: "$& $$", expected: "$& $$ / $& $$" },
+    {
+      template: `!\`cd "$TMPDIR" && "${process.execPath}" --no-env-file -e 'process.stdout.write(JSON.stringify([process.env.BUN_OPTIONS ?? null, process.env.OPENCODE_ACF_RUNTIME_BUN_OPTIONS ?? null]))'\``,
+      input: "",
+      expected: "[null,null]",
+    },
   ]) {
     it.live(`interpolates ${JSON.stringify(item.template)} with literal input ${JSON.stringify(item.input)}`, () =>
-      Effect.gen(function* () {
-        const command = yield* Command.Service
-        const prompts: { text: string; delivery?: string }[] = []
-        yield* ConfigCommandPlugin.Plugin.effect(
-          host({
-            command: {
-              list: () => Effect.die(new Error("unused command.list")),
-              transform: command.transform,
-              reload: command.reload,
-            },
-            session: {
-              prompt: (input) =>
-                Effect.sync(() => {
-                  prompts.push({ text: input.text, delivery: input.delivery })
-                  return SessionInbox.User.make({
-                    id: SessionMessage.ID.make("msg_test"),
-                    sessionID: input.sessionID,
-                    time: { created: DateTime.makeUnsafe(0) },
-                    type: "user",
-                    payload: { text: input.text },
-                    delivery: input.delivery ?? "steer",
-                  })
-                }),
-            },
-          }),
-        ).pipe(
-          Effect.provide(
-            Config.testLayer([
-              new Document({
-                type: "document",
-                info: decode({ commands: { explain: { template: item.template } } }),
+      withEnv(
+        {
+          BUN_OPTIONS: "--no-env-file --conditions=browser",
+          OPENCODE_ACF_RUNTIME_BUN_OPTIONS: "--no-env-file --conditions=browser",
+        },
+        () =>
+          Effect.gen(function* () {
+            const command = yield* Command.Service
+            const prompts: { text: string; delivery?: string }[] = []
+            yield* ConfigCommandPlugin.Plugin.effect(
+              host({
+                command: {
+                  list: () => Effect.die(new Error("unused command.list")),
+                  transform: command.transform,
+                  reload: command.reload,
+                },
+                session: {
+                  prompt: (input) =>
+                    Effect.sync(() => {
+                      prompts.push({ text: input.text, delivery: input.delivery })
+                      return SessionInbox.User.make({
+                        id: SessionMessage.ID.make("msg_test"),
+                        sessionID: input.sessionID,
+                        time: { created: DateTime.makeUnsafe(0) },
+                        type: "user",
+                        payload: { text: input.text },
+                        delivery: input.delivery ?? "steer",
+                      })
+                    }),
+                },
               }),
-            ]),
-          ),
-        )
-        yield* command.execute({
-          name: "explain",
-          invocation: {
-            sessionID: Session.ID.make("ses_test"),
-            prompt: { text: item.input },
-            delivery: "queue",
-          },
-        })
-        expect(prompts).toEqual([{ text: item.expected, delivery: "queue" }])
-      }),
+            ).pipe(
+              Effect.provide(
+                Config.testLayer([
+                  new Document({
+                    type: "document",
+                    info: decode({ commands: { explain: { template: item.template } } }),
+                  }),
+                ]),
+              ),
+            )
+            yield* command.execute({
+              name: "explain",
+              invocation: {
+                sessionID: Session.ID.make("ses_test"),
+                prompt: { text: item.input },
+                delivery: "queue",
+              },
+            })
+            expect(prompts).toEqual([{ text: item.expected, delivery: "queue" }])
+          }),
+      ),
     )
   }
 
