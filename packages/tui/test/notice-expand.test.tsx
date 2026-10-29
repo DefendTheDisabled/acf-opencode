@@ -9,8 +9,9 @@ import { tmpdir } from "./fixture/fixture"
 const description =
   "ISC notice · NEED from partner-opus@opencode-pr · stm-search-coord#12883 · Core request for the TUI"
 const body = [
-  "ISC: NEED [13041] from principal-opus@inter-coordination on state-model/stm-search-coord.",
-  "Read it with: isc read --job state-model/stm-search-coord --seq 13041-13041",
+  "  ISC: NEED [13041] from principal-opus@inter-coordination on state-model/stm-search-coord.",
+  "Read it with:",
+  "  isc read --job state-model/stm-search-coord --seq 13041-13041",
   "",
   "Then answer on the job, or dismiss it if it is not yours.",
   "Last line of the notice text.",
@@ -119,11 +120,33 @@ test("a described notice opens to its full text on click and closes again", asyn
     expect(open).toContain("for the TUI")
     for (const line of body.filter(Boolean)) expect(open).toContain(line.slice(0, 20))
     expect(open).toContain("Last line of the notice text.")
+    // The text is shown as written: indented lines, the first included, keep their indent.
+    const shown = app.lines()
+    const header = shown.find((line) => line.includes("- ISC notice"))!
+    const first = shown.find((line) => line.includes("ISC: NEED [13041]"))!
+    const indented = shown.find((line) => line.includes("isc read --job"))!
+    expect(first.indexOf("ISC: NEED")).toBe(header.indexOf("- ISC notice") + 2)
+    expect(indented.indexOf("isc read")).toBe(header.indexOf("- ISC notice") + 2)
 
     await app.click("- ISC notice", 6)
     const closed = app.setup.captureCharFrame()
     expect(closed).toContain("+ ISC notice")
     expect(closed).not.toContain("Last line of the notice text.")
+  } finally {
+    await app.stop()
+  }
+})
+
+test("with the scrollbar shown, a collapsed notice still takes one row", async () => {
+  const app = await start(60, { animations: false, tabs: { mode: "off" }, session: { scrollbar: true } })
+  try {
+    await app.setup.waitForFrame((frame) => frame.includes("After the notices"))
+    await app.setup.waitForVisualIdle()
+    const rows = app.lines()
+    const at = rows.findIndex((line) => line.includes("+ ISC notice"))
+    expect(rows[at]).toContain("…")
+    // The last columns hold the scrollbar track.
+    expect(rows[at + 1]?.slice(0, 56).trim()).toBe("")
   } finally {
     await app.stop()
   }

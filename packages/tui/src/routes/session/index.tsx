@@ -2397,8 +2397,8 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const description = () => (source() === "shell" ? text().replace(/\s+/g, " ").trim() : text())
   // A described synthetic whose text says more than its description is one line that opens to that text (CP-ocp-093);
   // session.notices "show" opens every one. Completion rows keep their own click.
-  const body = () => (props.message.type === "synthetic" ? props.message.text.trim() : "")
-  const expandable = () => !completion() && body() !== "" && body() !== text().trim()
+  const body = () => (props.message.type === "synthetic" ? props.message.text.trimEnd() : "")
+  const expandable = () => !completion() && body().trim() !== "" && body().trim() !== text().trim()
   const [expanded, setExpanded] = createSignal(false)
   const always = () => ctx.config.session?.notices === "show"
   const open = () => always() || expanded()
@@ -2406,7 +2406,9 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     if (always()) return text()
     if (open()) return `- ${text()}`
     const line = `+ ${text().replace(/\s+/g, " ").trim()}`
-    return Locale.truncateWidth(line, Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH))
+    // Row padding and icon; a visible scrollbar takes the viewport's right padding, its own left padding and its track.
+    const scrollbar = ctx.config.session?.scrollbar ? 3 : 0
+    return Locale.truncateWidth(line, Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - scrollbar))
   }
   const status = () => {
     if (state() === "completed") return "finished"

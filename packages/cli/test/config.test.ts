@@ -92,6 +92,25 @@ test("accepts session.subagents panel or tree and documents it in the schema", (
   expect(() => decode({ session: { subagents: "family" } })).toThrow()
 })
 
+// ACF CP-ocp-093: described notices open by click; session.notices "show" opens them all, toggled by an unbound key.
+test("accepts session.notices show or hide and documents it and its key in the schema", () => {
+  const document = Schema.toJsonSchemaDocument(Config.Info)
+  expect(document).toHaveProperty(
+    ["schema", "properties", "session", "anyOf", 0, "properties", "notices", "anyOf", 0],
+    { type: "string", enum: ["show", "hide"] },
+  )
+  expect(document).toHaveProperty(
+    ["schema", "properties", "keybinds", "anyOf", 0, "properties", "session.toggle.notices", "description"],
+    "Expand or collapse the full text of described notices",
+  )
+  const decode = Schema.decodeUnknownSync(Config.Info)
+  for (const notices of ["show", "hide"] as const)
+    expect(decode({ session: { notices } })).toMatchObject({ session: { notices } })
+  expect(() => decode({ session: { notices: "open" } })).toThrow()
+  expect(decode({}).session).toBeUndefined()
+  expect(decode({ session: { thinking: "show" } }).session?.notices).toBeUndefined()
+})
+
 test("includes the published schema when creating cli.json", async () => {
   await using directory = await tmpdir()
 
