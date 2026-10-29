@@ -60,6 +60,17 @@ function setup(options: { keep?: string[]; current?: string; limit?: number } = 
         setCurrent(id)
         await data.session.message.sync(id)
       },
+      // A transcript row for a session whose metadata has not arrived. A transcript read brings the Session with it,
+      // so a live event is what places a transcript first.
+      transcript(id: string) {
+        events.emit("session.synthetic", {
+          id: `evt_${id}`,
+          created: 1,
+          type: "session.synthetic",
+          durable: { aggregateID: id, seq: 1, version: 1 },
+          data: { sessionID: id, text: "Transcript", description: "Transcript" },
+        })
+      },
       cached: (id: string) => data.session.message.list(id).length > 0,
     }
   })
@@ -141,11 +152,11 @@ test("background metadata changes do not refresh view recency or repeat eviction
 test("unviewed families and newly discovered descendants are evicted", async () => {
   const scope = setup({ current: "current" })
   try {
-    await scope.data.session.message.sync("background")
+    scope.transcript("background")
     expect(scope.cached("background")).toBe(true)
     scope.remember("background")
     expect(scope.cached("background")).toBe(false)
-    await scope.data.session.message.sync("child")
+    scope.transcript("child")
     scope.remember("child", "background")
     expect(scope.cached("child")).toBe(false)
     expect(scope.evictions.filter((id) => id === "background")).toHaveLength(2)
@@ -170,7 +181,7 @@ test("current child protects late-arriving ancestry and reopening restores an ev
   const scope = setup({ current: "child" })
   try {
     scope.remember("root")
-    await scope.data.session.message.sync("child")
+    scope.transcript("child")
     scope.remember("child", "parent")
     scope.remember("parent", "root")
     scope.remember("root")

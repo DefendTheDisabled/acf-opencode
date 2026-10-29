@@ -1208,11 +1208,23 @@ test("loads older pages until the oldest exploration group is complete before re
   }
 })
 
+// An inbox item as the server lists it.
+const inboxItem = (sessionID: string, id: string) => ({
+  id,
+  sessionID,
+  type: "user",
+  delivery: "steer",
+  time: { created: 0 },
+  payload: { text: id },
+})
+
 test("removes committed revert messages from local state", async () => {
   const events = createEventStream()
   const sessionID = "session-revert"
   const calls = createFetch((url) => {
     if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: [], cursor: {} })
+    // The projector keeps the inbox item enqueued before the boundary and deletes the rest.
+    if (url.pathname === `/api/session/${sessionID}/inbox`) return json({ data: [inboxItem(sessionID, "msg_001")] })
   }, events)
   let data!: ReturnType<typeof useData>
 
@@ -1257,7 +1269,9 @@ test("removes committed revert messages from local state", async () => {
     expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual(["msg_001"])
     expect(data.session.message.get(sessionID, "msg_002")).toBeUndefined()
     expect(data.session.message.get(sessionID, "msg_003")).toBeUndefined()
-    // The projector also drops inbox items enqueued at or after the boundary, without a cancel event.
+    // The projector also drops inbox items enqueued at or after the boundary, without a cancel event, so the
+    // client reads the inbox the projector left.
+    await wait(() => data.session.pending.list(sessionID).length === 1)
     expect(data.session.pending.list(sessionID).map((item) => item.id)).toEqual(["msg_001"])
     expect(data.session.input.list(sessionID)).toEqual(["msg_001"])
     expect(data.session.input.has(sessionID, "msg_002")).toBe(false)
@@ -1276,6 +1290,7 @@ test("keeps inbox items from before the ID rollover when a revert commits after 
   const [earlier, boundary, later] = rolloverIDs()
   const calls = createFetch((url) => {
     if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: [], cursor: {} })
+    if (url.pathname === `/api/session/${sessionID}/inbox`) return json({ data: [inboxItem(sessionID, earlier)] })
   }, events)
   let data!: ReturnType<typeof useData>
 
@@ -1318,6 +1333,7 @@ test("keeps inbox items from before the ID rollover when a revert commits after 
 
     await wait(() => data.session.message.list(sessionID).length !== 3)
     expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual([earlier])
+    await wait(() => data.session.pending.list(sessionID).length === 1)
     expect(data.session.pending.list(sessionID).map((item) => item.id)).toEqual([earlier])
   } finally {
     app.renderer.destroy()
@@ -1394,6 +1410,146 @@ test("shows history from before the ID rollover while an undo after it is staged
     await wait(() => data.session.message.list(sessionID).length !== 5)
     expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual([legacy, copy, earlier])
     expect(shown()).toEqual([legacy, copy, earlier])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+// Message IDs in the current form, one per millisecond offset.
+const mint = (offset: number) => "msg_" + Identifier.create(false, 1_800_000_000_000 + offset)
+
+test.each([
+  { name: "the second of two neighbours whose IDs are exchanged", boundary: 3, shown: 3 },
+  { name: "the first of two neighbours whose IDs are exchanged", boundary: 2, shown: 2 },
+])("cuts a saved revert at $name by their stored place", async (saved) => {
+  const events = createEventStream()
+  const sessionID = "ses_revert_exchanged"
+  // Rows 2 and 3 were created within a few milliseconds and stored in that order, but row 2 has the larger ID, as in
+  // an imported history. Stored order is what the projector cuts by.
+  const ids = [mint(0), mint(1000), mint(3000), mint(2000), mint(4000)]
+  const history = ids.map((id, index) => ({ type: "user", id, text: `Row ${index}`, time: { created: index } }))
+  const calls = createFetch((url) => {
+    if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: history.toReversed(), cursor: {} })
+    if (url.pathname === `/api/session/${sessionID}/inbox`) return json({ data: [] })
+    if (url.pathname !== `/api/session/${sessionID}`) return
+    return json({
+      data: {
+        id: sessionID,
+        projectID: "proj_test",
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 0, updated: 0 },
+        title: "Exchanged IDs",
+        location: { directory },
+        revert: { messageID: ids[saved.boundary] },
+      },
+    })
+  }, events)
+  let data!: ReturnType<typeof useData>
+  let rows!: ReturnType<typeof createSessionRows>
+
+  function Probe() {
+    data = useData()
+    rows = createSessionRows(() => sessionID)
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    await wait(() => data.session.message.list(sessionID).length === 5)
+    const shown = () => rows.flatMap((row) => (row.type === "message" ? [row.messageID] : []))
+    await wait(() => shown().length > 0)
+    expect(shown()).toEqual(ids.slice(0, saved.shown))
+
+    emitEvent(events, {
+      id: Event.ID.create(),
+      created: 5,
+      type: "session.revert.committed",
+      durable: durable(sessionID, 5),
+      data: { sessionID, to: ids[saved.boundary] },
+    })
+
+    await wait(() => data.session.message.list(sessionID).length === saved.boundary)
+    expect(data.session.message.list(sessionID).map((message) => message.id)).toEqual(ids.slice(0, saved.boundary))
+    expect(shown()).toEqual(ids.slice(0, saved.shown))
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("loads back to a saved revert's message beyond the first page, so the transcript is not blank", async () => {
+  const events = createEventStream()
+  const sessionID = "ses_revert_beyond"
+  const history = Array.from({ length: 45 }, (_, index) => ({
+    type: "user",
+    id: mint(index * 1000),
+    text: `Row ${index}`,
+    time: { created: index },
+  }))
+  const calls = createFetch((url) => {
+    if (url.pathname === `/api/session/${sessionID}/message`) {
+      const cursor = url.searchParams.get("cursor")
+      const end = cursor ? Number(cursor.slice("before:".length)) : history.length
+      const start = Math.max(0, end - Number(url.searchParams.get("limit")))
+      return json({
+        data: history.slice(start, end).toReversed(),
+        cursor: start > 0 ? { next: `before:${start}` } : {},
+      })
+    }
+    if (url.pathname === `/api/session/${sessionID}/inbox`) return json({ data: [] })
+    if (url.pathname !== `/api/session/${sessionID}`) return
+    return json({
+      data: {
+        id: sessionID,
+        projectID: "proj_test",
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 0, updated: 0 },
+        title: "Boundary beyond the first page",
+        location: { directory },
+        revert: { messageID: history[5].id },
+      },
+    })
+  }, events)
+  let data!: ReturnType<typeof useData>
+  let rows!: ReturnType<typeof createSessionRows>
+
+  function Probe() {
+    data = useData()
+    rows = createSessionRows(() => sessionID)
+    return <box />
+  }
+
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+
+  try {
+    // The newest page holds rows 25-44, all after the boundary: the view shows rows 0-4 once the page behind it is in.
+    await wait(() => data.session.message.list(sessionID).length === 45)
+    const shown = () => rows.flatMap((row) => (row.type === "message" ? [row.messageID] : []))
+    await wait(() => shown().length > 0)
+    expect(shown()).toEqual(history.slice(0, 5).map((message) => message.id))
+    expect(data.session.message.more(sessionID)).toBe(false)
   } finally {
     app.renderer.destroy()
   }

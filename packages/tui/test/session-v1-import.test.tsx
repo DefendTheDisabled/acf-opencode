@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { Identifier } from "@opencode/schema/identifier"
 import { V1History } from "../../core/test/fixture/v1-history"
+import type { SessionMessageInfo } from "@opencode/client/promise"
+import { Timeline } from "../../session-ui/src/timeline/projection"
+import { createSession, sessionHistory } from "../src/mini/session.shared"
 import { createAppFixture } from "./fixture/app"
 import { directory, json } from "./fixture/tui-client"
 
@@ -49,6 +52,34 @@ function open(id: string, rows: unknown[], revert?: unknown) {
 }
 
 describe("imported v1 history in the full TUI", () => {
+  test("ignored-only source rows add no Timeline/Mini human turn or prompt-history entry", async () => {
+    const imported = V1History.transform(
+      [V1History.user("msg_typed", 1), V1History.user("msg_ignored", 2)],
+      [
+        V1History.part("typed", "msg_typed", { type: "text", text: "A typed prompt before an internal carrier" }),
+        V1History.part("ignored", "msg_ignored", { type: "text", text: "Ignored internal content", ignored: true }),
+      ],
+    )
+    // Model the typed HTTP boundary: V1History already schema-decodes every actual importer row.
+    const messages = wire(imported.messages) as SessionMessageInfo[]
+    expect(messages.map((message) => [message.id, message.type])).toEqual([
+      ["msg_typed", "user"],
+      ["msg_ignored", "synthetic"],
+    ])
+    expect(
+      Timeline.constructSessionMessageRows(messages, true, { type: "idle" }).rows.filter(
+        (row) => row._tag === "UserMessage",
+      ),
+    ).toHaveLength(1)
+    const mini = createSession(messages)
+    expect(mini.turns).toHaveLength(1)
+    expect(sessionHistory(mini)).toHaveLength(1)
+    await using setup = await open(`ses_ignored_${crypto.randomUUID()}`, messages)
+    await setup.ready
+    const frame = await setup.waitForFrame((value) => value.includes("A typed prompt before an internal carrier"))
+    expect(frame).not.toContain("Ignored internal content")
+  })
+
   test("closure and command are quiet notices; the interruption is the native footer, not an error", async () => {
     const imported = V1History.clients()
     // A real failure beside the interruption keeps "no Error line" from passing for a footer that never renders.
@@ -154,8 +185,9 @@ describe("imported v1 history in the full TUI", () => {
 })
 
 describe("imported v1 rows keep the order clients rely on", () => {
-  // The TUI (rows.ts), the shared client store and the App hide reverted rows by Identifier.compare against the revert
-  // boundary, so a row the importer derives from a message must sort after that message.
+  // The TUI (rows.ts), the shared client store and the App cut a saved revert at its message's place in the history, not
+  // by ID order. Readers that still compare IDs (the App timeline's newest-user check) need a row the importer derives
+  // from a message to sort after that message.
   test("a synthetic sibling sorts after the message it was split from", () => {
     const sources = v1IDs(48)
     const violations = sources.flatMap((source) => {

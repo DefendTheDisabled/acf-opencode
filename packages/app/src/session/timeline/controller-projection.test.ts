@@ -182,6 +182,25 @@ describe("visibleTimelineMessages", () => {
     expect(visibleTimelineMessages(messages, [], "msg_0")).toEqual([])
   })
 
+  test("cuts at the boundary's place in the history whatever the IDs say", () => {
+    // The server cuts by stored position: msg_a follows msg_c here despite its smaller ID.
+    const history = [
+      { id: "msg_c", type: "user", text: "first", time: { created: 1 } },
+      {
+        id: "msg_a",
+        type: "assistant",
+        agent: "build",
+        model: { id: "model", providerID: "provider" },
+        content: [],
+        time: { created: 2 },
+      },
+      { id: "msg_b", type: "user", text: "reverted", time: { created: 3 } },
+    ] satisfies SessionMessageInfo[]
+
+    expect(visibleTimelineMessages(history, [], "msg_a").map((message) => message.id)).toEqual(["msg_c"])
+    expect(visibleTimelineMessages(history, [], "msg_b").map((message) => message.id)).toEqual(["msg_c", "msg_a"])
+  })
+
   test("keeps messages from before the ID rollover when a revert is staged after it", () => {
     // Message IDs carry milliseconds modulo 2^36; this is the 2026-08-14 wrap.
     const wrap = Math.ceil(Date.UTC(2026, 7, 1) / 2 ** 36) * 2 ** 36

@@ -71,8 +71,9 @@ export function useSessionModel() {
   const userMessages = createMemo(() => selectSessionUserMessages(messages()), emptyUserMessages, { equals: same })
   const revertMessageID = createMemo(() => info()?.revert?.messageID)
 
+  // The cut needs every message type: a revert can name an assistant message, which the user messages alone lack.
   const visibleUserMessages = createMemo(
-    () => selectVisibleSessionUserMessages(userMessages(), revertMessageID()),
+    () => (revertMessageID() ? selectVisibleSessionUserMessages(messages(), revertMessageID()) : userMessages()),
     emptyUserMessages,
     { equals: same },
   )

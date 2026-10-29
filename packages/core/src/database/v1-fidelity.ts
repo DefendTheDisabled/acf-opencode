@@ -16,6 +16,16 @@ export const json = (value: unknown) => (typeof value === "string" ? Option.getO
 const object = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
+/** Validate raw legacy columns before migration mutates history; never include marker contents in an error. */
+export function validateReverts(rows: ReadonlyArray<{ readonly id: string; readonly revert: unknown }>) {
+  const markers = rows.map((row) => ({ id: row.id, value: json(row.revert) })).filter((row) => row.value !== null)
+  const decode = Schema.decodeUnknownOption(PersistedRevert)
+  const invalid = markers.filter((row) => Option.isNone(decode(row.value))).map((row) => row.id)
+  if (invalid.length)
+    throw new Error(`Invalid legacy revert markers in ${invalid.length} session(s): ${invalid.join(", ")}`)
+  return markers.length
+}
+
 export const reportKey = (id: string) => `migration.v1-v2.report:${id}`
 
 export interface Report {
@@ -71,6 +81,11 @@ const routine = new Set([
   "token-total-not-projected",
   "tool-title-raw-not-projected",
   "ignored-text-not-projected",
+  "ignored-only-user-converted",
+  "session-permission-rule-translated",
+  "session-permission-alias-expanded",
+  "captured-file-reference-retained",
+  "local-attachment-ingested",
   "compaction-overflow-not-projected",
   "file-source-details-not-projected",
 ])
@@ -90,7 +105,7 @@ const PARTS = {
   tool: SessionV1.ToolPart,
 }
 
-/** Account only for omissions. Arbitrary values and unknown field names never enter the report. */
+/** Count conversions, limitations and omissions. Arbitrary values and unknown field names never enter the report. */
 export function message(report: Accounting, id: string, raw: unknown, value: typeof SessionV1.Info.Type) {
   if (!object(raw)) return
   const fields = value.role === "user" ? SessionV1.User.fields : SessionV1.Assistant.fields
@@ -146,6 +161,8 @@ export function part(report: Accounting, id: string, raw: unknown, value: typeof
     report.add("compaction-overflow-not-projected", value.messageID, id)
   if (value.type === "file" && value.source && value.source.type !== "resource")
     report.add("file-source-details-not-projected", value.messageID, id)
+  if (value.type === "tool" && value.state.status === "completed" && value.state.time.compacted !== undefined)
+    value.state.attachments?.forEach(() => report.add("compacted-tool-attachment-not-projected", value.messageID, id))
 }
 
 /** Source v1 predicates, before part splitting erases their meaning (CP-049 C-1). */
@@ -320,6 +337,64 @@ function preview(value: string): ReadonlyArray<FileDiff.Info> | undefined {
         status: file.oldFileName === "/dev/null" ? "added" : file.newFileName === "/dev/null" ? "deleted" : "modified",
       }
     })
+  } catch {
+    return
+  }
+}
+
+const readCall = "Called the Read tool with the following input: "
+const readFailure = "Read tool failed to read "
+
+/** Match v1's stored Read receipt without touching today's file. It proves capture, not current-byte identity. */
+export function fileCapture(
+  file: SessionV1.FilePart,
+  parts: ReadonlyArray<typeof SessionV1.Part.Type>,
+): "captured" | "uncaptured" | "ambiguous" {
+  const calls = parts.flatMap((part, index) => {
+    if (part.type !== "text" || part.synthetic !== true || !part.text.startsWith(readCall)) return []
+    const input = json(part.text.slice(readCall.length))
+    return [
+      { index, path: object(input) && typeof input.filePath === "string" ? receiptPath(input.filePath) : undefined },
+    ]
+  })
+  if (!calls.length) return "uncaptured"
+  const target = referencePath(file.url)
+  if (!target) return "ambiguous"
+  const matched = calls.filter((call) => call.path === target)
+  const outputs = matched.map((call) =>
+    parts
+      .slice(call.index + 1)
+      .find(
+        (part): part is SessionV1.TextPart => part.type === "text" && part.synthetic === true && part.ignored !== true,
+      ),
+  )
+  if (outputs.some((next) => next && !next.text.startsWith(readCall) && !next.text.startsWith(readFailure)))
+    return "captured"
+  // A malformed or interleaved receipt is not evidence that it is safe to append current bytes.
+  if (calls.some((call) => call.path === undefined) || outputs.some((next) => next?.text.startsWith(readCall)))
+    return "ambiguous"
+  return "uncaptured"
+}
+
+function receiptPath(value: string) {
+  const fs = flavor(value)
+  if (!fs.isAbsolute(value)) return
+  const normalized = fs.normalize(value).replaceAll("\\", "/")
+  return fs === path.win32 ? normalized.toLowerCase() : normalized
+}
+
+function referencePath(value: string) {
+  try {
+    const url = new URL(value)
+    if (url.protocol !== "file:") return
+    const decoded = decodeURIComponent(url.pathname)
+    const target =
+      url.hostname && url.hostname !== "localhost"
+        ? `//${url.hostname}${decoded}`
+        : /^\/[a-z]:\//i.test(decoded)
+          ? decoded.slice(1)
+          : decoded
+    return receiptPath(target)
   } catch {
     return
   }

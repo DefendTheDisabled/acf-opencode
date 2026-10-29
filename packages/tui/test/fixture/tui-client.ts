@@ -137,6 +137,19 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
     if (url.pathname === "/api/session") return json({ data: [], cursor: {} })
     if (url.pathname === "/api/config") return json([])
     if (url.pathname === "/api/session/active") return json({ data: {} })
+    // message.sync reads the Session beside the first page, to learn a saved revert.
+    const read = request.method === "GET" ? /^\/api\/session\/([^/]+)$/.exec(url.pathname) : null
+    if (read)
+      return json({
+        data: {
+          id: decodeURIComponent(read[1]),
+          projectID: "proj_test",
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 0, updated: 0 },
+          location: { directory },
+        },
+      })
     if (request.method === "POST" && /^\/api\/session\/[^/]+\/model$/.test(url.pathname))
       return new Response(null, { status: 204 })
     if (url.pathname === "/api/permission/request")

@@ -329,7 +329,7 @@ describe("V1Migration.transformSession", () => {
       ],
     )
     expect(result.messages[0].data).toEqual({
-      text: "prompt\n\n[Attachment unavailable after migration: named.txt (text/plain)]\n\n[Attachment unavailable after migration: https://example.test/raw (application/octet-stream)]",
+      text: "prompt\n\n[Attachment unavailable after migration: file:///tmp/named.txt (text/plain)]\n\n[Attachment unavailable after migration: https://example.test/raw (application/octet-stream)]",
       files: [
         { data: "aGVsbG8gd29ybGQ=", mime: "text/plain", source: { type: "inline" }, name: "inline.txt" },
         {
@@ -975,7 +975,7 @@ describe("V1Migration.transformSession", () => {
     expect(source[0]).toBe(good)
   })
 
-  test("retains empty ordinary messages and omits failed compactions", () => {
+  test("keeps ignored-only identity outside human turns and omits failed compactions", () => {
     const empty = user("msg_000000000034aaaaaaaaaaaaaa", {}, 1)
     const assistantMessage = assistant("msg_000000000035aaaaaaaaaaaaaa", empty.id, {}, 2)
     const compact = user("msg_000000000036aaaaaaaaaaaaaa", {}, 3)
@@ -994,7 +994,7 @@ describe("V1Migration.transformSession", () => {
         part("prt_4", failed.id, { type: "text", text: "not committed" }),
       ],
     )
-    expect(result.messages.map((row) => row.type)).toEqual(["user", "assistant"])
+    expect(result.messages.map((row) => row.type)).toEqual(["synthetic", "assistant"])
     expect(result.messages[0].data).toEqual({ text: "", time: { created: 1 } })
     expect(result.messages[1].data).toMatchObject({ content: [], snapshot: { start: "standalone" } })
     expect(result.watermark).toBe(1)

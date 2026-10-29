@@ -26,9 +26,20 @@ test("selects user history strictly before the revert boundary", () => {
   const users = selectSessionUserMessages(messages)
 
   expect(users.map((message) => message.id)).toEqual(["msg_a", "msg_b", "msg_c"])
-  expect(selectVisibleSessionUserMessages(users, "msg_b").map((message) => message.id)).toEqual(["msg_a"])
-  expect(selectVisibleSessionUserMessages(users.slice(2), "msg_b")).toEqual([])
-  expect(selectVisibleSessionUserMessages(users)).toBe(users)
+  expect(selectVisibleSessionUserMessages(messages, "msg_b").map((message) => message.id)).toEqual(["msg_a"])
+  expect(selectVisibleSessionUserMessages(messages.slice(3), "msg_b")).toEqual([])
+  expect(selectVisibleSessionUserMessages(messages)).toEqual(users)
+})
+
+test("cuts at an assistant boundary and where IDs disagree with the stored order", () => {
+  // The boundary is an assistant message, so the user messages alone never contain it.
+  const messages: SessionMessageInfo[] = [user("msg_a"), assistant, user("msg_b")]
+  expect(selectVisibleSessionUserMessages(messages, assistant.id).map((message) => message.id)).toEqual(["msg_a"])
+
+  // The second user message has the smaller ID but the later place: it is the boundary, the first one stays.
+  const inverted: SessionMessageInfo[] = [user("msg_z"), user("msg_y"), user("msg_x")]
+  expect(selectVisibleSessionUserMessages(inverted, "msg_y").map((message) => message.id)).toEqual(["msg_z"])
+  expect(selectVisibleSessionUserMessages(inverted, "msg_missing")).toEqual([])
 })
 
 test("keeps user history from before the ID rollover when the revert boundary follows it", () => {

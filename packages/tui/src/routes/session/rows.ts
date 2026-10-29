@@ -1,6 +1,6 @@
 import type { SessionInboxEnqueued, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
+import { MessageOrder } from "@opencode/client/message-order"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
-import { Identifier } from "@opencode/schema/identifier"
 import { createEffect, on, onCleanup, type Accessor } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { useConfig } from "../../config"
@@ -56,20 +56,15 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
   const verbosity = () => config.data.session?.verbosity ?? defaultVerbosity
 
   function reduce() {
-    const messages = data.session.message.list(sessionID())
+    // The saved revert hides its message and all after it in the history's own order, which message IDs do not follow.
+    const messages = MessageOrder.before(data.session.message.list(sessionID()), revertBoundary())
     const inputs = new Set(data.session.input.list(sessionID()))
     const pending = data.session.pending.list(sessionID())
     const queued = new Set(
       pending.flatMap((item) => (item.type === "user" && item.delivery === "queue" ? [item.id] : [])),
     )
     const visible = queued.size === 0 ? messages : messages.filter((message) => !queued.has(message.id))
-    const boundary = revertBoundary()
-    const rows = reduceSessionRows(
-      boundary ? visible.filter((message) => Identifier.compare(message.id, boundary) < 0) : visible,
-      inputs,
-      turnTokens(),
-      verbosity(),
-    )
+    const rows = reduceSessionRows(visible, inputs, turnTokens(), verbosity())
     partitionPending(rows, pendingPermissions())
     const position = rows.findIndex((row) => row.type === "message" && inputs.has(row.messageID))
     rows.splice(

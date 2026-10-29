@@ -128,6 +128,8 @@ test("uses the configured initial window and retains normal cursor page sizes", 
     baseUrl: "http://opencode.local",
     fetch: async (input, init) => {
       const url = new URL((input instanceof Request ? input : new Request(input, init)).url)
+      // message.sync reads the Session beside the first page; the requests counted here are the pages.
+      if (url.pathname === "/api/session/ses_refresh") return Response.json({ data: session(0) })
       const cursor = url.searchParams.get("cursor")
       requests.push({ limit: url.searchParams.get("limit"), cursor })
       return Response.json({
@@ -218,6 +220,7 @@ test("keeps the previous model in a live variant notice until the projected mess
     fetch: async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init)
       const pathname = new URL(request.url).pathname
+      if (pathname === "/api/session/ses_refresh") return Response.json({ data: session(0) })
       if (pathname === "/api/session/ses_refresh/message") return Response.json({ data: [], cursor: {} })
       if (pathname === "/api/session/ses_refresh/message/msg_variant") {
         await projected.promise
@@ -279,7 +282,10 @@ test("reconciles a stale running tool when execution settles", async () => {
   let requests = 0
   const api = OpenCode.make({
     baseUrl: "http://opencode.local",
-    fetch: async () => {
+    fetch: async (input, init) => {
+      const url = new URL((input instanceof Request ? input : new Request(input, init)).url)
+      // message.sync reads the Session beside the first page; the requests counted here are the pages.
+      if (url.pathname === "/api/session/ses_refresh") return Response.json({ data: session(0) })
       requests++
       return Response.json({
         data: [
@@ -1057,6 +1063,8 @@ test("loads bounded message pages", async () => {
     fetch: async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init)
       const url = new URL(request.url)
+      // message.sync reads the Session beside the first page; the requests counted here are the pages.
+      if (url.pathname === "/api/session/ses_refresh") return Response.json({ data: session(0) })
       requests.push(url)
       return Response.json({ data: [], cursor: requests.length === 1 ? { next: "next" } : {} })
     },
@@ -1099,6 +1107,8 @@ test.each(["success", "failure", "cancel", "cancel-retry", "cancel-page", "join-
       baseUrl: "http://opencode.local",
       fetch: async (input, init) => {
         const url = new URL(input instanceof Request ? input.url : String(input))
+        // message.sync reads the Session beside the first page; the requests counted here are the pages.
+        if (url.pathname === "/api/session/ses_refresh") return Response.json({ data: session(0) })
         requests.push(url)
         const cursor = url.searchParams.get("cursor")
         if (!cursor) return Response.json({ data: [messages[2]], cursor: { next: "recent" } })

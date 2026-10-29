@@ -40,7 +40,6 @@ import type {
   WebSearchProvider,
 } from "../promise"
 import { Worktree } from "@opencode/schema/worktree"
-import { Identifier } from "@opencode/schema/identifier"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import {
@@ -85,6 +84,8 @@ export type CreateDataInput = {
 }
 
 const messagePageLimit = 20
+// Page size for reading far back through a transcript: a jump through history, or the message a saved revert names.
+const messageHistoryLimit = 200
 // Trailing window for event bursts that each ask for the same refetch.
 export const settleMs = 150
 
@@ -361,6 +362,18 @@ export function createData(config: CreateDataInput) {
   // only rolls back a session the server never acknowledged. Unlike
   // `creating`, this clears on the echo rather than request settlement.
   const sessionOutbox = new Set<string>()
+
+  // A Session read is a snapshot from before any event that arrives while it is out, and landing it replaces the whole
+  // record. The revert changes such events made are kept here, per Session, until no read is outstanding, so a
+  // snapshot cannot undo a staged revert or bring back a cleared or committed one.
+  const revertApplied = new Map<string, { epoch: number; revert: SessionInfo["revert"] }>()
+  let revertEpoch = 0
+  let sessionReads = 0
+
+  function applyRevert(sessionID: string, revert: SessionInfo["revert"]) {
+    if (sessionReads > 0) revertApplied.set(sessionID, { epoch: ++revertEpoch, revert })
+    if (store.session.info[sessionID]) setStore("session", "info", sessionID, "revert", revert)
+  }
 
   // In-flight optimistic creates by session ID. prompt() gates its POST on
   // this so a prompt sent to a still-creating session waits for the session
@@ -1149,32 +1162,55 @@ export function createData(config: CreateDataInput) {
         refresh(() => result.session.sync(event.data.sessionID))
         return
       case "session.revert.staged":
-        if (store.session.info[event.data.sessionID])
-          setStore("session", "info", event.data.sessionID, "revert", event.data.revert)
+        applyRevert(event.data.sessionID, event.data.revert)
+        // A view cuts at the revert's message, so that message has to be in the transcript. Read the transcript
+        // again, looking for it, when a page boundary hides it.
+        if (
+          sync.has(`session.message:${event.data.sessionID}`) &&
+          !messageIndex.get(event.data.sessionID)?.has(event.data.revert.messageID)
+        ) {
+          sync.invalidate(`session.message:${event.data.sessionID}`)
+          refresh(() => result.session.message.sync(event.data.sessionID))
+        }
         return
       case "session.revert.cleared":
-        if (store.session.info[event.data.sessionID])
-          setStore("session", "info", event.data.sessionID, "revert", undefined)
+        applyRevert(event.data.sessionID, undefined)
         return
-      case "session.revert.committed":
-        if (store.session.info[event.data.sessionID]) {
-          setStore("session", "info", event.data.sessionID, "revert", undefined)
-        }
-        // The projector also deletes inbox items enqueued at or after the boundary without a cancel event.
-        setStore(
-          "session",
-          "pending",
-          event.data.sessionID,
-          (store.session.pending[event.data.sessionID] ?? []).filter(
-            (item) => Identifier.compare(item.id, event.data.to) < 0,
-          ),
-        )
-        message.update(event.data.sessionID, (draft, index) => {
-          const position = draft.findIndex((item) => Identifier.compare(item.id, event.data.to) >= 0)
-          if (position === -1) return
-          for (const item of draft.splice(position)) index.delete(item.id)
-        })
+      case "session.revert.committed": {
+        const sessionID = event.data.sessionID
+        applyRevert(sessionID, undefined)
+        // The projector deletes by stored position, which message IDs do not follow: the boundary message and all
+        // after it, and the inbox items enqueued at or after it without a cancel event. Cut the transcript at the
+        // boundary's place in it, keeping rows still awaiting their echo (the server has not seen them), and read
+        // the inbox the projector left.
+        const position = messageIndex.get(sessionID)?.get(event.data.to)
+        if (position !== undefined)
+          message.update(sessionID, (draft, index) => {
+            const cut = draft.splice(position)
+            cut.forEach((item) => index.delete(item.id))
+            cut.filter((item) => outbox.has(item.id)).forEach((item) => message.append(draft, index, item))
+          })
+        const inbox = store.session.pending[sessionID] !== undefined || sync.has(`session.pending:${sessionID}`)
+        // The transcript is not current when it lacks the boundary (cut from history it never loaded), when a read that
+        // began before this commit is still out (that response returns the rows the projector deleted), or when the
+        // boundary is its oldest row with older history left: the cursor names that row, which is gone, and a
+        // load-more from it reads an empty page. Invalidating a started read queues the next one behind it; one that
+        // has not started reads fresh anyway and is joined.
+        const reread =
+          sync.pending(`session.message:${sessionID}`) ||
+          (position === undefined && store.session.message[sessionID] !== undefined) ||
+          (position === 0 && store.session.messageCursor[sessionID] !== undefined)
+        if (inbox) sync.invalidate(`session.pending:${sessionID}`)
+        if (inbox || reread)
+          refresh(async () => {
+            // The transcript read keeps the rows of inbox items the inbox still lists, so it comes second.
+            if (inbox) await result.session.pending.sync(sessionID)
+            if (!reread) return
+            sync.invalidate(`session.message:${sessionID}`)
+            await result.session.message.sync(sessionID)
+          })
         return
+      }
       case "session.compaction.delta":
         message.update(event.data.sessionID, (draft) => {
           const current = message.compaction(draft)
@@ -1697,24 +1733,34 @@ export function createData(config: CreateDataInput) {
       },
       sync(sessionID: string, options?: { children?: boolean }) {
         return sync.run(options?.children ? `session.family:${sessionID}` : `session:${sessionID}`, async () => {
-          const [info, children] = await Promise.all([
-            api().session.get({ sessionID }),
-            options?.children ? listChildren({ parentID: sessionID, order: "desc", limit: CHILD_PAGE }) : [],
-          ])
-          const sessions = [info, ...children]
-          batch(() => {
-            setStore(
-              "session",
-              "info",
-              produce((draft) => {
-                for (const session of sessions) draft[session.id] = session
-              }),
-            )
-            for (const session of sessions) {
-              sync.complete(`session:${session.id}`)
-              registerSession(session.id)
-            }
-          })
+          const since = revertEpoch
+          sessionReads++
+          try {
+            const [info, children] = await Promise.all([
+              api().session.get({ sessionID }),
+              options?.children ? listChildren({ parentID: sessionID, order: "desc", limit: CHILD_PAGE }) : [],
+            ])
+            // A revert event that arrived since this read began is newer than the snapshot it returned.
+            const sessions = [info, ...children].map((session) => {
+              const applied = revertApplied.get(session.id)
+              return applied && applied.epoch > since ? { ...session, revert: applied.revert } : session
+            })
+            batch(() => {
+              setStore(
+                "session",
+                "info",
+                produce((draft) => {
+                  for (const session of sessions) draft[session.id] = session
+                }),
+              )
+              for (const session of sessions) {
+                sync.complete(`session:${session.id}`)
+                registerSession(session.id)
+              }
+            })
+          } finally {
+            if (--sessionReads === 0) revertApplied.clear()
+          }
         })
       },
       invalidate(sessionID: string) {
@@ -1731,12 +1777,26 @@ export function createData(config: CreateDataInput) {
         },
         sync(sessionID: string) {
           return sync.run(`session.message:${sessionID}`, async () => {
-            const response = await api().message.list({
-              sessionID,
-              limit: config.initialMessageLimit?.() ?? messagePageLimit,
-              order: "desc",
-            })
-            const fetched = response.data.toReversed()
+            // A saved revert hides its message and everything after it, so a view can cut only once that message is
+            // loaded. Reading the Session alongside (no request while its copy is current) names the message; older
+            // pages are read only until it arrives, and everything publishes together.
+            const [first] = await Promise.all([
+              api().message.list({
+                sessionID,
+                limit: config.initialMessageLimit?.() ?? messagePageLimit,
+                order: "desc",
+              }),
+              result.session.sync(sessionID),
+            ])
+            const boundary = store.session.info[sessionID]?.revert?.messageID
+            const pages = [first.data]
+            let next = first.cursor.next ?? undefined
+            while (boundary && next && !pages.at(-1)?.some((item) => item.id === boundary)) {
+              const older = await api().message.list({ sessionID, limit: messageHistoryLimit, cursor: next })
+              pages.push(older.data)
+              next = older.cursor.next ?? undefined
+            }
+            const fetched = pages.flat().toReversed()
             // Same protection as the pending sync: a re-fetch racing an
             // admission must not wipe its local transcript row.
             const ids = new Set(fetched.map((item) => item.id))
@@ -1752,7 +1812,7 @@ export function createData(config: CreateDataInput) {
             batch(() => {
               messageIndex.set(sessionID, new Map(messages.map((message, index) => [message.id, index])))
               setStore("session", "message", sessionID, reconcile(messages))
-              setStore("session", "messageCursor", sessionID, response.cursor.next ?? undefined)
+              setStore("session", "messageCursor", sessionID, next)
             })
           })
         },
@@ -1798,7 +1858,7 @@ export function createData(config: CreateDataInput) {
               const response = await api().message.list(
                 {
                   sessionID,
-                  limit: options?.all ? 200 : messagePageLimit,
+                  limit: options?.all ? messageHistoryLimit : messagePageLimit,
                   cursor: next,
                 },
                 { signal },
@@ -1808,6 +1868,11 @@ export function createData(config: CreateDataInput) {
               next = response.cursor.next ?? undefined
               if (!options?.all) break
             } while (next)
+            // These pages continue the cursor the transcript had when they were asked for. If a transcript read has
+            // published since (after a commit, say), they would land beside rows from another read, as a gap or as rows
+            // a commit deleted, and an empty page read from a deleted row would clear the new cursor. Drop them: the
+            // next load-more continues from the cursor the transcript has now.
+            if (store.session.messageCursor[sessionID] !== cursor) return
             // A jump through history publishes once, not once per page of offscreen messages.
             const existing = store.session.message[sessionID] ?? []
             const ids = new Set(existing.map((item) => item.id))

@@ -22,6 +22,8 @@ import { Project } from "../project.js"
 import { AbsolutePath } from "../schema.js"
 import { ProjectTable } from "../project/sql.js"
 import { V1Fidelity } from "./v1-fidelity.js"
+import { V1Permission } from "./v1-permission.js"
+import { V1Attachment } from "./v1-attachment.js"
 import { SessionContentFilter } from "../session/content-filter.js"
 import { DelegationProfile } from "../acf/delegation/profile.js"
 import { PluginStorageKey } from "../plugin/storage-key.js"
@@ -51,6 +53,8 @@ export type TransformInput = {
   readonly messages: ReadonlyArray<SourceMessage>
   readonly parts: ReadonlyArray<SourcePart>
   readonly worktree?: string
+  /** Precomputed current copies/refusals for uncaptured local references; the transform itself never does I/O. */
+  readonly attachments?: ReadonlyMap<string, V1Attachment.Acquisition>
 }
 
 export type Warning = {
@@ -106,6 +110,8 @@ type RunResult = {
 
 type Options = {
   readonly nextDatabasePath?: string
+  /** Optional acquisition authority boundary, also checked before filesystem inspection. No product root is hardcoded. */
+  readonly attachmentRoots?: ReadonlyArray<string>
 }
 
 type MigrationState = { readonly phase: "sessions"; readonly cursor?: string } | { readonly phase: "completed" }
@@ -367,6 +373,9 @@ export function transformSession(input: TransformInput): TransformResult {
             return []
           }
           paired.add(pairedSummary.row.id)
+          for (const part of byMessage.get(pairedSummary.row.id) ?? [])
+            if (part.value.type === "reasoning")
+              accounting.add("compaction-summary-reasoning-not-projected", pairedSummary.row.id, part.row.id)
           if (pairedSummary.value.error || pairedSummary.value.time.completed === undefined) {
             accounting.add("failed-compaction-not-projected", item.row.id)
             return []
@@ -405,19 +414,53 @@ export function transformSession(input: TransformInput): TransformResult {
         const agents = owned.filter((part): part is SessionV1.AgentPart => part.type === "agent")
         const ordinary = visible.filter((part) => !part.synthetic)
         const synthetic = visible.filter((part) => part.synthetic)
-        const mapped = new Map(files.map((part) => [part.id, V1Fidelity.file(part)]))
+        const captures = new Map(
+          files
+            .filter((part) => part.url.startsWith("file:"))
+            .map((part) => [part.id, V1Fidelity.fileCapture(part, owned)]),
+        )
+        const mapped = new Map(
+          files.map((part) => {
+            const acquired = input.attachments?.get(part.id)
+            return [
+              part.id,
+              V1Fidelity.file(part) ??
+                (captures.get(part.id) === "uncaptured" && acquired?.status === "attached"
+                  ? acquired.attachment
+                  : undefined),
+            ]
+          }),
+        )
         const attachments = files.flatMap((part) => {
           const file = mapped.get(part.id)
           return file ? [file] : []
         })
-        const unavailable = files.flatMap((part) => (!mapped.get(part.id) ? [unavailableFile(part)] : []))
-        for (const part of files)
+        const unavailable = files.flatMap((part) =>
+          !mapped.get(part.id) ? [fileReference(part, captures.get(part.id) === "captured")] : [],
+        )
+        for (const part of files) {
+          const acquired = input.attachments?.get(part.id)
+          if (mapped.get(part.id) && captures.get(part.id) === "uncaptured" && acquired?.status === "attached") {
+            accounting.add("local-attachment-ingested", item.row.id, part.id)
+            if (acquired.mimeChanged) accounting.add("local-attachment-mime-changed", item.row.id, part.id)
+            if (acquired.range === "not-applied")
+              accounting.add("local-attachment-range-not-applied", item.row.id, part.id)
+          }
           if (!mapped.get(part.id))
             accounting.add(
-              part.url.startsWith("data:") ? "malformed-inline-attachment" : "external-attachment-unavailable",
+              captures.get(part.id) === "captured"
+                ? "captured-file-reference-retained"
+                : captures.get(part.id) === "ambiguous"
+                  ? "local-attachment-capture-ambiguous"
+                  : captures.get(part.id) === "uncaptured" && acquired && acquired.status !== "attached"
+                    ? `local-attachment-${acquired.status}`
+                    : part.url.startsWith("data:")
+                      ? "malformed-inline-attachment"
+                      : "external-attachment-unavailable",
               item.row.id,
               part.id,
             )
+        }
         const generated = owned.flatMap((part) =>
           part.type === "text" && !part.ignored && part.synthetic
             ? [part.text]
@@ -448,8 +491,15 @@ export function transformSession(input: TransformInput): TransformResult {
         const text = owned
           .flatMap((part) => {
             if (part.type === "text" && !part.ignored && !part.synthetic) return [part.text]
-            if (part.type === "file" && !mapped.get(part.id)) return [unavailableFile(part)]
-            return []
+            if (part.type !== "file") return []
+            if (!mapped.get(part.id)) return [fileReference(part, captures.get(part.id) === "captured")]
+            const acquired = input.attachments?.get(part.id)
+            // Keep the reference and current-copy provenance visible even when this MIME is stored but not lowered.
+            return captures.get(part.id) === "uncaptured" && acquired?.status === "attached"
+              ? [
+                  `[Local file reference: ${part.url}. ${acquired.attachment.description ?? "Current-file copy read at migration; it may differ from the original file."}]`,
+                ]
+              : []
           })
           .join("\n\n")
         const agentAttachments = agents.map((part) => ({
@@ -482,6 +532,19 @@ export function transformSession(input: TransformInput): TransformResult {
                   : {}
                 : { description: synthetic.map((part) => part.text).join("\n\n") }),
               ...(Object.keys(marked).length > 0 ? { metadata: marked } : {}),
+              time: { created: item.row.time_created },
+            }),
+          ]
+        }
+        if (owned.length > 0 && owned.every((part) => part.type === "text" && part.ignored === true)) {
+          // Preserve marker/recovery identity without turning ignored internal text into a human prompt.
+          accounting.add("ignored-only-user-converted", item.row.id)
+          return [
+            row(item.row, {
+              id: item.row.id,
+              type: "synthetic",
+              text: "",
+              ...(Object.keys(metadata).length ? { metadata } : {}),
               time: { created: item.row.time_created },
             }),
           ]
@@ -630,6 +693,8 @@ export function transformSession(input: TransformInput): TransformResult {
     if (owned.some((part) => part.value.type === "compaction")) return false
     return !owned.some((part) => part.value.type === "subtask") || !owned.every((part) => part.value.type === "subtask")
   })
+  if (revert !== null && !migrated.some((item) => item.id === revert.messageID))
+    accounting.add("revert-boundary-not-projected")
   return {
     messages: migrated,
     session: {
@@ -672,7 +737,7 @@ export function status(): Effect.Effect<Status, never, Database.Service> {
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
-    runtimeState = { status: "running", progress: { label: "Clearing old events" } }
+    runtimeState = { status: "running", progress: { label: "Checking V1 history" } }
     yield* run().pipe(
       Effect.matchCauseEffect({
         onFailure: (cause) =>
@@ -688,6 +753,71 @@ export const layer = Layer.effectDiscard(
     )
   }),
 )
+
+type LocalFile = {
+  readonly sessionID: string
+  readonly capture: ReturnType<typeof V1Fidelity.fileCapture>
+  readonly candidate: V1Attachment.Candidate
+}
+
+/** Only decoded user/file rows can authorize acquisition. Receipt text stays transient and is never logged. */
+const localFiles = Effect.fnUntraced(function* (db: Database.Interface["db"]) {
+  const owners = yield* db.all<{ message_id: string; session_id: string }>(sql`
+    SELECT DISTINCT message_id, session_id FROM part
+    WHERE (message_id, session_id) IN (
+      SELECT id, session_id FROM message
+      WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'user'
+    )
+      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.type') END = 'file'
+      AND CASE WHEN json_valid(data) THEN substr(json_extract(data, '$.url'), 1, 5) END = 'file:'
+  `)
+  const result: LocalFile[] = []
+  for (const owner of owners) {
+    const source = yield* db.get<SourceMessage>(sql`
+      SELECT id, session_id, time_created, time_updated, data FROM message
+      WHERE id = ${owner.message_id} AND session_id = ${owner.session_id}
+    `)
+    const raw = source ? V1Fidelity.json(source.data) : undefined
+    const message =
+      source && raw && typeof raw === "object"
+        ? Option.getOrUndefined(decodeMessage({ ...raw, id: source.id, sessionID: source.session_id }))
+        : undefined
+    if (message?.role !== "user") continue
+    const rows = yield* db.all<SourcePart>(sql`
+      SELECT id, message_id, session_id, time_created, time_updated, data FROM part
+      WHERE message_id = ${owner.message_id} AND session_id = ${owner.session_id}
+    `)
+    const parts = rows
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .flatMap((row) => {
+        const raw = V1Fidelity.json(row.data)
+        const part =
+          raw && typeof raw === "object"
+            ? Option.getOrUndefined(
+                decodePart({ ...raw, id: row.id, messageID: row.message_id, sessionID: row.session_id }),
+              )
+            : undefined
+        return part ? [part] : []
+      })
+    for (const part of parts) {
+      if (part.type !== "file" || !part.url.startsWith("file:")) continue
+      result.push({
+        sessionID: owner.session_id,
+        capture: V1Fidelity.fileCapture(part, parts),
+        candidate: {
+          id: part.id,
+          uri: part.url,
+          mime: part.mime,
+          ...(part.filename ? { name: part.filename } : {}),
+          ...(part.source
+            ? { mention: { text: part.source.text.value, start: part.source.text.start, end: part.source.text.end } }
+            : {}),
+        },
+      })
+    }
+  }
+  return result
+})
 
 function errorText(input: unknown): string {
   if (!(input instanceof Error)) return String(input)
@@ -709,6 +839,61 @@ export function run(
       const state = yield* readState(db)
       if (state?.phase === "completed") return { status: "completed" as const }
       if (!(yield* hasLegacySessions(db))) return { status: "completed" as const }
+      updateProgress({ label: "Validating saved revert markers" })
+      const markers = yield* db.all<{ id: string; revert: unknown }>(
+        sql`SELECT id, revert FROM session WHERE revert IS NOT NULL`,
+      )
+      const validated = V1Fidelity.validateReverts(markers)
+      yield* Effect.logInfo("V1 saved revert preflight completed", { markers: validated })
+      updateProgress({ label: "Validating V1 session permissions" })
+      const policies = new Map<string, V1Permission.Translated>()
+      const refused: Array<{ sessionID: string; reason: V1Permission.Reason; index?: number }> = []
+      for (const source of yield* db.all<{ id: string; permission: unknown }>(
+        sql`SELECT id, permission FROM session`,
+      )) {
+        const result = V1Permission.translate(source.permission)
+        if (result.type === "translated") policies.set(source.id, result)
+        if (result.type === "refused")
+          for (const refusal of result.refusals) refused.push({ sessionID: source.id, ...refusal })
+      }
+      if (refused.length) {
+        const sessions = new Set(refused.map((item) => item.sessionID)).size
+        const counts = Object.fromEntries(
+          Object.entries(Object.groupBy(refused, (item) => item.reason)).map((entry) => [
+            entry[0],
+            entry[1]?.length ?? 0,
+          ]),
+        )
+        yield* Effect.logWarning("V1 permission preflight refused", { sessions, refusals: refused.length, counts })
+        return yield* Effect.die(
+          new Error(
+            `Unsupported legacy session permissions: ${refused.length} refusal(s) in ${sessions} session(s): ${refused.map((item) => `${item.sessionID}${item.index === undefined ? "" : `[${item.index}]`}:${item.reason}`).join(", ")}`,
+          ),
+        )
+      }
+      updateProgress({ label: "Checking local attachment references" })
+      const local = yield* localFiles(db)
+      const uncaptured = local.filter((file) => file.capture === "uncaptured")
+      const assetOptions = { roots: options.attachmentRoots }
+      const preflight = yield* V1Attachment.preflight(
+        uncaptured.map((file) => file.candidate),
+        assetOptions,
+      )
+      const inspected = new Map(preflight.results.map((result) => [result.id, result]))
+      const localBySession = new Map<string, LocalFile[]>()
+      for (const file of uncaptured) {
+        const previous = localBySession.get(file.sessionID) ?? []
+        previous.push(file)
+        localBySession.set(file.sessionID, previous)
+      }
+      yield* Effect.logInfo("V1 local attachment preflight completed", {
+        references: local.length,
+        captured: local.filter((file) => file.capture === "captured").length,
+        ambiguous: local.filter((file) => file.capture === "ambiguous").length,
+        inspected: preflight.results.length,
+        counts: preflight.counts,
+        bytes: preflight.bytes,
+      })
       const now = Date.now()
       yield* db.run(sql`
           INSERT OR IGNORE INTO project (id, worktree, time_created, time_updated, time_active, sandboxes)
@@ -794,6 +979,9 @@ export function run(
           ORDER BY id DESC LIMIT 1
         `)
         if (!nextID) break
+        const permission = policies.get(nextID.id)
+        if (!permission)
+          return yield* Effect.die(new Error(`Legacy session changed after permission preflight: ${nextID.id}`))
         const projectID = projects.has(nextID.project_id) ? nextID.project_id : Project.ID.global
         // Legacy ACP sessions can store a cwd relative to an unknown process directory.
         // Use the project worktree instead, and leave the original V1 row intact.
@@ -816,6 +1004,23 @@ export function run(
           directories.set(directory, Option.getOrUndefined(resolved))
         }
         const owner = unowned ? directories.get(directory) : undefined
+        // File handles are opened/closed before the SQL transaction; stored Read receipts never reach this path.
+        const attachments = new Map<string, V1Attachment.Acquisition>()
+        for (const file of localBySession.get(nextID.id) ?? []) {
+          const inspection = inspected.get(file.candidate.id)
+          if (!inspection)
+            return yield* Effect.die(new Error(`Missing local attachment preflight: ${file.candidate.id}`))
+          attachments.set(
+            file.candidate.id,
+            inspection.status === "eligible"
+              ? yield* V1Attachment.acquire(file.candidate, assetOptions)
+              : {
+                  id: file.candidate.id,
+                  status: inspection.status,
+                  ...(inspection.size === undefined ? {} : { size: inspection.size }),
+                },
+          )
+        }
         const report = yield* db
           .transaction((tx) =>
             Effect.gen(function* () {
@@ -871,6 +1076,19 @@ export function run(
                 .where(eq(SessionTable.id, SessionSchema.ID.make(nextID.id)))
                 .get()
               if (!next) return yield* Effect.die(new Error(`Failed to copy V1 session ${nextID.id}`))
+              if (
+                next.permission !== null &&
+                (next.permission.length !== (permission.permissions?.length ?? 0) ||
+                  next.permission.some((rule, index) => {
+                    const source = permission.permissions?.[index]
+                    return (
+                      rule.action !== source?.action ||
+                      rule.resource !== source?.resource ||
+                      rule.effect !== source?.effect
+                    )
+                  }))
+              )
+                return yield* Effect.die(new Error(`Conflicting native permissions for legacy session: ${nextID.id}`))
               const sourceMessages = yield* tx.all<SourceMessage>(
                 sql`SELECT id, session_id, time_created, time_updated, data FROM message WHERE session_id = ${next.id}`,
               )
@@ -882,8 +1100,21 @@ export function run(
                 messages: sourceMessages,
                 parts: sourceParts,
                 worktree: V1Fidelity.root(nextID.directory, sourceProjects.get(nextID.project_id) ?? []),
+                attachments,
               })
               const accounting = V1Fidelity.accounting(sourceMessages.length, sourceParts.length, transformed.report)
+              Array.from({ length: permission.source }).forEach(() =>
+                accounting.add("session-permission-rule-translated"),
+              )
+              Array.from({ length: permission.expanded }).forEach(() =>
+                accounting.add("session-permission-alias-expanded"),
+              )
+              Array.from({ length: permission.unverified }).forEach(() =>
+                accounting.add("session-permission-action-unverified"),
+              )
+              Array.from({ length: permission.omitted }).forEach(() =>
+                accounting.add("session-permission-field-not-projected"),
+              )
               if (profileColumn) {
                 const source = yield* tx.get<{ task_model_profile: string | null; model: string | null }>(
                   sql`SELECT task_model_profile, model FROM session WHERE id = ${next.id}`,
@@ -935,7 +1166,12 @@ export function run(
               )
               yield* tx
                 .update(SessionTable)
-                .set({ ...transformed.session, time_updated: next.time_updated })
+                // The validated native policy commits with history/report/cursor; never copy the raw V1 shape.
+                .set({
+                  ...transformed.session,
+                  permission: next.permission ?? permission.permissions,
+                  time_updated: next.time_updated,
+                })
                 .where(eq(SessionTable.id, next.id))
                 .run()
               yield* tx
@@ -958,7 +1194,7 @@ export function run(
           )
           .pipe(Effect.orDie)
         if (report?.attention)
-          yield* Effect.logWarning("V1 conversion omissions recorded", {
+          yield* Effect.logWarning("V1 conversion findings require attention", {
             sessionID: nextID.id,
             key: V1Fidelity.reportKey(nextID.id),
             counts: report.counts,
@@ -1378,10 +1614,13 @@ function normalizeFinish(finish: string | undefined) {
   )
 }
 
-function unavailableFile(part: SessionV1.FilePart) {
+function fileReference(part: SessionV1.FilePart, captured = false) {
   const label =
+    (part.url.startsWith("file:") ? part.url : undefined) ??
     part.filename ??
     (part.url.startsWith("data:") ? "inline attachment" : part.source?.type === "resource" ? part.source.uri : part.url)
+  if (captured)
+    return `[Local file reference: ${label} (${part.mime}). Historical Read output is retained in this conversation.]`
   return `[Attachment unavailable after migration: ${label} (${part.mime})]`
 }
 

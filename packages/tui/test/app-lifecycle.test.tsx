@@ -139,7 +139,8 @@ test.each(["dismissed", "refreshing"])(
             ? json({ data: [cached], cursor: {} })
             : refresh.promise.then((response) => response.clone())
         }
-        if (url.pathname === `/api/session/${cached.id}`) return metadata.promise
+        // Each read of the held metadata needs its own body: the dialog's and the transcript's both ask.
+        if (url.pathname === `/api/session/${cached.id}`) return metadata.promise.then((response) => response.clone())
         if (url.pathname === `/api/session/${cached.id}/message`) return json({ data: [], cursor: {} })
         if (
           url.pathname === `/api/session/${cached.id}/inbox` ||
