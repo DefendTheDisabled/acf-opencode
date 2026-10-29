@@ -22,7 +22,12 @@ import { model, setup } from "./fixture/cache-hold"
 const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
 const policy = { ...CacheHold.defaults, enabled: true }
 const session = SessionSchema.ID.make("ses_hold_owner")
-const body = new TextEncoder().encode(JSON.stringify({ cache_control: { type: "ephemeral", ttl: "1h" }, messages: [] }))
+const body = new TextEncoder().encode(
+  JSON.stringify({
+    system: [{ type: "text", text: "prefix", cache_control: { type: "ephemeral", ttl: "1h" } }],
+    messages: [],
+  }),
+)
 const request = HttpClientRequest.post("https://anthropic.test/messages").pipe(
   HttpClientRequest.setHeader("x-api-key", "placeholder"),
   HttpClientRequest.bodyUint8Array(body, "application/json"),
@@ -51,6 +56,35 @@ const child = (id: string) => ({
 })
 
 describe("cache-hold ownership and independent lifetimes", () => {
+  for (const fixture of [
+    { name: "initial baseline", initial: true, text: undefined, accepted: true },
+    { name: "textless ordinary update", initial: undefined, text: undefined, accepted: false },
+    { name: "false initial", initial: false, text: undefined, accepted: false },
+    { name: "string initial", initial: "true", text: undefined, accepted: false },
+    { name: "numeric initial", initial: 1, text: undefined, accepted: false },
+    { name: "ordinary update", initial: undefined, text: "Chronological instruction update", accepted: false },
+  ])
+    it.effect(`only strict initial instruction admission preserves an attempt: ${fixture.name}`, () =>
+      Effect.gen(function* () {
+        const current = yield* setup
+        const holds = current.holds
+        const bus = yield* Bus.Service
+        const attempt = yield* holds.acquire(current.root.id)
+        if (!attempt) return yield* Effect.die("missing attempt")
+        yield* attempt.capture(request, authenticated, middleware, 0)
+        expect(holds.stats().pending).toBe(1)
+        yield* bus.publish(
+          SessionEvent.InstructionsUpdated,
+          { sessionID: current.root.id, delta: {}, ...(fixture.text === undefined ? {} : { text: fixture.text }) },
+          fixture.initial === undefined ? undefined : { metadata: { instructions: { initial: fixture.initial } } },
+        )
+        yield* TestClock.adjust(0)
+        expect(yield* attempt.accept(true, usage)).toBe(fixture.accepted)
+        expect(holds.get(current.root.id) !== undefined).toBe(fixture.accepted)
+        expect(holds.status().circuit).toBe(false)
+      }),
+    )
+
   it.effect("every native prefix invalidation releases, but a title event does not", () =>
     Effect.gen(function* () {
       const current = yield* setup

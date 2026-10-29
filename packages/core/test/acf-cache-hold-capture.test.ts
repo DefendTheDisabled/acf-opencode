@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Message, SystemPart } from "@opencode/ai"
+import { Message, SystemPart, ToolDefinition } from "@opencode/ai"
 import { LLMClient } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { Job } from "@opencode/core/job"
@@ -28,6 +28,33 @@ import { PluginTestLayer } from "./plugin/fixture"
 const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
 
 describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
+  for (const automatic of [false, true])
+    it.effect(`explicit-hour body is capturable only without root automatic caching: ${automatic}`, () =>
+      Effect.gen(function* () {
+        const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
+        const session = Session.ID.make("ses_hold_automatic")
+        const control = { type: "ephemeral", ttl: "1h" }
+        const bytes = new TextEncoder().encode(
+          JSON.stringify({
+            messages: [{ role: "user", content: [{ type: "text", text: "prefix", cache_control: control }] }],
+            ...(automatic ? { cache_control: control } : {}),
+          }),
+        )
+        const attempt = yield* holds.acquire(session)
+        if (!attempt) return yield* Effect.die("missing attempt")
+        yield* attempt.capture(
+          HttpClientRequest.bodyUint8Array(raw, bytes, "application/json"),
+          authenticated,
+          middleware,
+          0,
+        )
+        expect(holds.stats().pending).toBe(automatic ? 0 : 1)
+        expect(yield* attempt.accept(true, measured)).toBe(!automatic)
+        expect(holds.get(session) !== undefined).toBe(!automatic)
+        expect(holds.status().circuit).toBe(false)
+      }),
+    )
+
   it.effect("a changed credential must become a bearer, never an absent or Basic credential", () =>
     Effect.gen(function* () {
       const current = yield* setup
@@ -276,8 +303,14 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
           session: current.root,
           agent: Agent.ID.make("build"),
           model: model(),
-          system: [SystemPart.make("stable")],
+          system: [SystemPart.make("stable agent"), SystemPart.make("stable project")],
           messages: [Message.user("first user")],
+          tools: {
+            definitions: [
+              new ToolDefinition({ name: "child", description: "fixture", inputSchema: { type: "object" } }),
+            ],
+            execute: () => Effect.succeed({ content: [] }),
+          },
           notices: kind === "primary" ? { requestOnly: "refuse", source: "user" } : undefined,
           cacheHold: attempt,
         })

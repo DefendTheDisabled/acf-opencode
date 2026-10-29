@@ -122,7 +122,7 @@ export const setup = Effect.gen(function* () {
       session: target,
       agent: Agent.ID.make("build"),
       model: selected,
-      system: [SystemPart.make("stable instructions")],
+      system: [SystemPart.make("stable agent"), SystemPart.make("stable instructions")],
       messages: [Message.user("first user")],
       cacheHold: attempt,
       tools: {

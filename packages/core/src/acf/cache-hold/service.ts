@@ -81,6 +81,7 @@ const invalidations = [
   SessionEvent.Moved,
   SessionEvent.Deleted,
 ] as const
+const baseline = Schema.is(Schema.Struct({ initial: Schema.Literal(true) }))
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 const hour = (value: unknown, depth = 0): boolean => {
   if (depth > 64 || value === null || typeof value !== "object") return false
@@ -223,6 +224,8 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 if (!engaged(request, authenticated) || request.body._tag !== "Uint8Array") return
                 const parsed = decode(new TextDecoder().decode(request.body.body))
                 if (Option.isNone(parsed) || !hour(parsed.value)) return
+                // Automatic caching would move onto the appended ping and write a new suffix.
+                if (parsed.value !== null && typeof parsed.value === "object" && "cache_control" in parsed.value) return
                 discard(attempt)
                 if (!pool.take(request.body.body.byteLength)) {
                   yield* Effect.logWarning("prompt-cache-hold", {
@@ -364,7 +367,12 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
       }),
     )
     yield* bus.subscribe(invalidations).pipe(
-      Stream.runForEach((event) => invalidate(event.data.sessionID, event.type)),
+      // Initial admission belongs to this request, not an older cached prefix.
+      Stream.runForEach((event) =>
+        event.type === SessionEvent.InstructionsUpdated.type && baseline(event.metadata?.instructions)
+          ? Effect.void
+          : invalidate(event.data.sessionID, event.type),
+      ),
       Effect.forkScoped,
     )
     yield* Effect.forkScoped(

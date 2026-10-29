@@ -20,7 +20,7 @@ import { Document, Event, Info } from "@opencode/schema/config"
 import { Provider } from "@opencode/schema/provider"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { Context, Deferred, Effect, Fiber, Layer, Schema } from "effect"
-import { TestClock } from "effect/testing"
+import { TestClock, TestConsole } from "effect/testing"
 import { handlerLayer } from "../../ai/test/lib/http"
 import { frames, model, outputs, setup } from "./fixture/cache-hold"
 import { testEffect } from "./lib/effect"
@@ -36,6 +36,7 @@ const state = Effect.gen(function* () {
     refusal: false,
     compact: false,
     fail: false,
+    cold: false,
     tool: false,
     called: false,
     calls: 0,
@@ -76,7 +77,9 @@ const layer = Layer.unwrap(
         const tool =
           !ping && run.tool && !run.called ? body.tools?.find((tool) => tool.name.includes("child"))?.name : undefined
         if (tool) run.called = true
-        return input.respond(frames(tool ? "tool_use" : "end_turn", usage, Boolean(tool)), {
+        const measured =
+          run.cold && !ping ? { ...usage, cache_read_input_tokens: 0, cache_creation_input_tokens: 120 } : usage
+        return input.respond(frames(tool ? "tool_use" : "end_turn", measured, Boolean(tool)), {
           headers: { "content-type": "text/event-stream" },
         })
       }),
@@ -127,7 +130,7 @@ const layer = Layer.unwrap(
   }),
 )
 const it = testEffect(layer)
-const ready = Effect.gen(function* () {
+const ready = Effect.fnUntraced(function* (warmup = true) {
   const current = yield* setup
   const run = yield* Run
   const holds = yield* CacheHold.Service
@@ -151,7 +154,7 @@ const ready = Effect.gen(function* () {
     sessions
       .prompt({ sessionID: current.root.id, text, resume: false })
       .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id, force: false })))
-  yield* prompt("warmup")
+  if (warmup) yield* prompt("warmup")
   const jobs = yield* Job.Service
   const child = yield* sessions.create({ parentID: current.root.id, title: "fixture child" })
   const tools = yield* Tool.Service
@@ -191,11 +194,12 @@ const ready = Effect.gen(function* () {
 })
 
 describe("enabled native runner cache-hold wiring", () => {
-  for (const mode of ["initial", "retry", "fallback", "compacted"] as const)
+  for (const mode of ["fresh", "initial", "retry", "fallback", "compacted"] as const)
     it.effect(`runner ${mode} owns the held attempt and its cleanup`, () =>
       Effect.gen(function* () {
-        const current = yield* ready
+        const current = yield* ready(mode !== "fresh")
         const run = current.run
+        run.cold = mode === "fresh"
         run.tool = true
         run.retry = mode === "retry" || mode === "fallback"
         run.refusal = mode === "fallback"
@@ -233,6 +237,11 @@ describe("enabled native runner cache-hold wiring", () => {
         }
         yield* Deferred.succeed(run.held, undefined)
         yield* TestClock.adjust(0)
+        if (mode === "fresh") {
+          expect(JSON.stringify(yield* TestConsole.logLines)).toContain('"event":"armed"')
+          expect(JSON.stringify(yield* TestConsole.logLines)).toContain('"event":"read"')
+          expect(current.holds.status().circuit).toBe(false)
+        }
         expect(run.wire.filter((call) => call.ping)).toHaveLength(1)
         yield* Deferred.succeed(run.release, undefined)
         yield* Fiber.join(active)
@@ -243,7 +252,7 @@ describe("enabled native runner cache-hold wiring", () => {
     )
   it.effect("runner endTurn releases a stable no-delegation capture", () =>
     Effect.gen(function* () {
-      const current = yield* ready
+      const current = yield* ready()
       yield* current.prompt("no delegation")
       expect(current.run.wire).toHaveLength(2)
       expect(current.holds.get(current.root.id)).toBeUndefined()
@@ -252,7 +261,7 @@ describe("enabled native runner cache-hold wiring", () => {
   )
   it.effect("runner scope closes its attempt after failed context preparation", () =>
     Effect.gen(function* () {
-      const current = yield* ready
+      const current = yield* ready()
       current.run.fail = true
       expect((yield* current.prompt("fail").pipe(Effect.exit))._tag).toBe("Failure")
       expect(current.holds.outstanding(current.root.id)).toBe(0)
