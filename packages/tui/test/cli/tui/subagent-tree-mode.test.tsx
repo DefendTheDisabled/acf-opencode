@@ -160,11 +160,67 @@ function settleClock() {
     },
   }
 }
+// CP-ocp-095 folds the root's idle branches (Review, Find, Plan) into one row; a click on it shows them again and
+// leaves that row selected.
+async function unfold(app: Awaited<ReturnType<typeof createAppFixture>>) {
+  const lines = (await app.waitForFrame((frame) => frame.includes("inactive subagents"))).split("\n")
+  const row = lines.findIndex((line) => line.includes("▸"))
+  await app.mockMouse.click(lines[row]!.indexOf("▸") + 2, row)
+  return app.waitForFrame((frame) => frame.includes("▾") && frame.includes("ses_…EEEEEEEE"))
+}
 async function showTree(app: Awaited<ReturnType<typeof createAppFixture>>) {
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
-  return app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("ses_…EEEEEEEE"))
+  await app.waitForFrame((frame) => frame.includes("Session Tree"))
+  return unfold(app)
 }
+
+test("CP-ocp-095 idle branches fold into one row; Right, Left and Enter open and close it; its row has no ID actions", async () => {
+  const { app, copy, interrupted } = await open(ids.root, { ...tree, clock: "24h" })
+  await app.waitForFrame((frame) => frame.includes("1 subagent"))
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
+  const folded = await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("inactive"))
+  const line = (frame: string, text: string) => frame.split("\n").find((row) => row.includes(text)) ?? ""
+  // Running Draft stays; idle Review (with Find) and Plan fold, stamped with their latest update (Find's, 30).
+  expect(line(folded, "General: Draft test plan")).toContain("├─ ")
+  expect(line(folded, "inactive")).toContain("└─ ▸ 3 inactive subagents")
+  expect(line(folded, "inactive")).toContain(treeStamp(30))
+  expect(folded).not.toContain("Plan rollout")
+  // On the fold row, copy and stop do nothing.
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressKey("y", { ctrl: true })
+  app.mockInput.pressKey("d", { ctrl: true })
+  app.mockInput.pressArrow("right")
+  const open1 = await app.waitForFrame((frame) => frame.includes("▾ 3 inactive subagents"))
+  expect(copy.mock.calls).toHaveLength(0)
+  expect(interrupted).toEqual([])
+  expect(line(open1, "Review caching plan")).toContain("   ├─ General: Review caching plan")
+  expect(line(open1, "Find call sites")).toContain("   │  └─ General: Find call sites")
+  expect(line(open1, "Plan rollout")).toContain("   └─ General: Plan rollout")
+  // Left on Find closes its fold and selects the fold row, so Enter opens it again rather than a session.
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("left")
+  await app.waitForFrame((frame) => frame.includes("▸ 3 inactive subagents") && !frame.includes("Plan rollout"))
+  app.mockInput.pressEnter()
+  await app.waitForFrame((frame) => frame.includes("▾ 3 inactive subagents"))
+  app.mockInput.pressEnter()
+  await app.waitForFrame((frame) => frame.includes("▸ 3 inactive subagents"))
+  app.mockInput.pressArrow("right")
+  await app.waitForFrame((frame) => frame.includes("▾ 3 inactive subagents"))
+  app.mockInput.pressArrow("left")
+  await app.waitForFrame((frame) => frame.includes("▸ 3 inactive subagents"))
+  expect(header(app.captureCharFrame())).toBe("")
+  // Folds are not kept: the tree reopens folded.
+  app.mockInput.pressArrow("right")
+  await app.waitForFrame((frame) => frame.includes("▾ 3 inactive subagents"))
+  app.mockInput.pressEscape()
+  await app.waitForFrame((frame) => !frame.includes("Session Tree"))
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
+  await app.waitForFrame((frame) => frame.includes("▸ 3 inactive subagents"))
+})
 
 test("CP-ocp-077 tall family centers the held subagent at settle", async () => {
   const records = [
@@ -242,6 +298,8 @@ test("CP-ocp-077 settled activity order survives starts, finishes and refreshed 
   const { app, records, read, copy } = await open(ids.root, { ...tree, clock: "24h" })
   await app.waitForFrame((frame) => frame.includes("1 subagent"))
   const first = await showTree(app)
+  // Back from the fold row to Draft, the settled start.
+  app.mockInput.pressArrow("up")
   expect(order(first)).toEqual(["AAAAAAAA", "CCCCCCCC", "BBBBBBBB", "DDDDDDDD", "EEEEEEEE"])
   const plan = records.find((item) => item.id === ids.plan)!
   plan.time.updated = new Date(2026, 9, 25, 15, 2).getTime()
@@ -356,6 +414,10 @@ test("CP-ocp-077 slow settle: no rows at 399 ms; rows at 400; late branch activi
     await app.renderOnce()
     expect(app.captureCharFrame()).not.toContain("ses_…CCCCCCCC")
     clock.advance(1)
+    await app.renderOnce()
+    // Nothing runs, so the three subagents fold and the start row is the fold; Right shows them.
+    expect(app.captureCharFrame()).toContain("▸ 3 inactive subagents")
+    app.mockInput.pressArrow("right")
     await app.renderOnce()
     const first = app.captureCharFrame()
     expect(order(first)).toEqual(["AAAAAAAA", "CCCCCCCC", "EEEEEEEE", "BBBBBBBB"])
@@ -478,8 +540,11 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   await app.waitFor(() => interrupted.length === 1)
   expect(interrupted).toEqual([ids.draft])
 
-  // Clicking a row's short ID copies that session's full ID without opening it.
-  const lines = app.captureCharFrame().split("\n")
+  // Clicking a row's short ID copies that session's full ID without opening it. Review is in the fold below Draft
+  // (CP-ocp-095); Down and Right show it.
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("right")
+  const lines = (await app.waitForFrame((frame) => frame.includes("ses_…BBBBBBBB"))).split("\n")
   const row = lines.findIndex((line) => line.includes("ses_…BBBBBBBB"))
   expect(row).toBeGreaterThanOrEqual(0)
   await app.mockMouse.click(lines[row]!.indexOf("ses_…BBBBBBBB") + 4, row)
@@ -517,7 +582,7 @@ test("tree mode: the root keeps its prompt; Down opens the tree only from an emp
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => !frame.includes("Session Tree"))
   app.mockInput.pressArrow("down")
-  await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("General: Find call sites"))
+  await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("▸ 3 inactive subagents"))
   app.mockInput.pressEnter()
   await app.waitForFrame((frame) => header(frame).includes("Root work › Draft test plan"))
   // Up goes to the parent.
@@ -590,7 +655,7 @@ test("tree mode: ● marks the session on screen even while it runs; a moved sel
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
   const opened = await app.waitForFrame(
-    (frame) => frame.includes("Session Tree") && frame.includes("General: Plan rollout"),
+    (frame) => frame.includes("Session Tree") && frame.includes("▸ 2 inactive subagents"),
   )
   expect(opened).not.toContain("Find call sites")
   const row = (frame: string, title: string) =>
@@ -608,6 +673,9 @@ test("tree mode: ● marks the session on screen even while it runs; a moved sel
   await app.renderOnce()
   expect(copy.mock.calls).toHaveLength(1)
   expect(copy.mock.calls[0]?.[0]).toBe(ids.draft)
+  // Down reaches the fold of idle Plan and Review (CP-ocp-095); Right shows them, Plan first.
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("right")
   app.mockInput.pressArrow("down")
   await app.renderOnce()
   app.mockInput.pressKey("y", { ctrl: true })
@@ -654,9 +722,7 @@ test("tree mode: a row keeps its click while sessions outside the family arrive"
   const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
   const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
   await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
-  const opened = await app.waitForFrame(
-    (frame) => frame.includes("Session Tree") && frame.includes("General: Find call sites"),
-  )
+  const opened = await unfold(app)
   const lines = opened.split("\n")
   const row = lines.findIndex((line) => line.includes("General: Plan rollout"))
   const x = lines[row]!.indexOf("Plan rollout") + 1
@@ -682,8 +748,9 @@ test("CP-ocp-077 tree mode: without moving, the settled start survives a later s
   const start = await app.waitForFrame((frame) => frame.includes("1 subagent"))
   const footer = start.split("\n").findIndex((line) => line.includes("1 subagent"))
   await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 subagent") + 1, footer)
-  await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("General: Find call sites"))
-  // Opened on running Draft. A newer subagent must not take the selection, even before any move.
+  await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("▸ 3 inactive subagents"))
+  // Opened on running Draft. A newer subagent must not take the selection, even before any move. (It is idle, so it
+  // joins the fold, CP-ocp-095.)
   app.events.emit({
     id: "evt_newest_created",
     created: 40,
@@ -691,7 +758,7 @@ test("CP-ocp-077 tree mode: without moving, the settled start survives a later s
     durable: { aggregateID: ids.newest, seq: 1, version: 1 },
     data: { sessionID: ids.newest },
   } as never)
-  await app.waitForFrame((frame) => frame.includes("General: Newest work"))
+  await app.waitForFrame((frame) => frame.includes("▸ 4 inactive subagents"))
   await Bun.sleep(100)
   app.mockInput.pressKey("y", { ctrl: true })
   await app.waitFor(() => copy.mock.calls.length === 1)

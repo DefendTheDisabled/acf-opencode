@@ -64,12 +64,8 @@ export function rankFamily(
   family.forEach(rank)
 }
 
-/** Root first, then depth-first; newest rank first, creation and wrap-safe ID as tie-breaks. */
-export function sessionTreeRows(
-  sessions: readonly SessionInfo[],
-  rootID: string,
-  rank = (session: SessionInfo) => session.time.created,
-): SessionTreeRow[] {
+/** Each session's children, newest rank first, creation and wrap-safe ID as tie-breaks. */
+function childrenOf(sessions: readonly SessionInfo[], rank: (session: SessionInfo) => number) {
   const byParent = new Map<string, SessionInfo[]>()
   for (const session of sessions) {
     if (!session.parentID) continue
@@ -77,6 +73,19 @@ export function sessionTreeRows(
     list.push(session)
     byParent.set(session.parentID, list)
   }
+  return (id: string) =>
+    (byParent.get(id) ?? []).toSorted(
+      (a, b) => rank(b) - rank(a) || b.time.created - a.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+}
+
+/** Root first, then depth-first. */
+export function sessionTreeRows(
+  sessions: readonly SessionInfo[],
+  rootID: string,
+  rank = (session: SessionInfo) => session.time.created,
+): SessionTreeRow[] {
+  const children = childrenOf(sessions, rank)
   const root = sessions.find((session) => session.id === rootID)
   if (!root) return []
   const rows: SessionTreeRow[] = []
@@ -85,14 +94,86 @@ export function sessionTreeRows(
     if (seen.has(session.id)) return
     seen.add(session.id)
     rows.push({ session, depth, prefix: depth === 0 ? "" : indent + (last ? "└─ " : "├─ ") })
-    const children = (byParent.get(session.id) ?? []).toSorted(
-      (a, b) => rank(b) - rank(a) || b.time.created - a.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-    )
     const next = depth === 0 ? "" : indent + (last ? "   " : "│  ")
-    children.forEach((child, index) => visit(child, depth + 1, next, index === children.length - 1))
+    const list = children(session.id)
+    list.forEach((child, index) => visit(child, depth + 1, next, index === list.length - 1))
   }
   visit(root, 0, "", true)
   return rows
+}
+
+// ACF CP-ocp-095: fold each parent's fully idle subagent branches into one row after its active ones.
+const FOLD = "fold:"
+export type TreeFold = { key: string; count: number; last: number; open: boolean }
+export type FoldedTreeRow =
+  | (SessionTreeRow & { fold?: undefined; group?: string })
+  | { fold: TreeFold; depth: number; prefix: string; session?: undefined; group?: undefined }
+
+/**
+ * A branch is active while any session in it is (`active`) or while it holds the session on screen (`keep`). A fold
+ * row's `key` is its parent's ID; `open` lists the expanded ones, whose branches then show beneath it unfolded, each
+ * row carrying that key as its `group`. `count` is every session in the folded branches; `last`, their latest update.
+ * A lone idle session with no subagents is shown as itself.
+ */
+export function foldTreeRows(
+  sessions: readonly SessionInfo[],
+  rootID: string,
+  rank: (session: SessionInfo) => number,
+  active: (session: SessionInfo) => boolean,
+  open: ReadonlySet<string>,
+  keep?: string,
+): FoldedTreeRow[] {
+  const children = childrenOf(sessions, rank)
+  const root = sessions.find((session) => session.id === rootID)
+  if (!root) return []
+  const busy = new Map<string, boolean>()
+  const isBusy = (session: SessionInfo): boolean => {
+    const known = busy.get(session.id)
+    if (known !== undefined) return known
+    busy.set(session.id, false)
+    const value = session.id === keep || active(session) || children(session.id).some(isBusy)
+    busy.set(session.id, value)
+    return value
+  }
+  const rows: FoldedTreeRow[] = []
+  const seen = new Set<string>()
+  const visit = (session: SessionInfo, depth: number, indent: string, last: boolean, group?: string) => {
+    if (seen.has(session.id)) return
+    seen.add(session.id)
+    rows.push({ session, depth, prefix: depth === 0 ? "" : indent + (last ? "└─ " : "├─ "), group })
+    const next = depth === 0 ? "" : indent + (last ? "   " : "│  ")
+    const list = children(session.id)
+    let idle = group ? [] : list.filter((child) => !isBusy(child))
+    const members = new Map<string, SessionInfo>()
+    const collect = (item: SessionInfo) => {
+      if (members.has(item.id)) return
+      members.set(item.id, item)
+      children(item.id).forEach(collect)
+    }
+    idle.forEach(collect)
+    // A fold of one session would save no row and hide its title.
+    if (members.size < 2) idle = []
+    const shown = idle.length === 0 ? list : list.filter(isBusy)
+    shown.forEach((child, index) =>
+      visit(child, depth + 1, next, index === shown.length - 1 && idle.length === 0, group),
+    )
+    if (idle.length === 0) return
+    const expanded = open.has(session.id)
+    const latest = Math.max(...[...members.values()].map((item) => item.time.updated))
+    rows.push({
+      fold: { key: session.id, count: members.size, last: latest, open: expanded },
+      depth: depth + 1,
+      prefix: next + "└─ ",
+    })
+    if (expanded)
+      idle.forEach((child, index) => visit(child, depth + 2, next + "   ", index === idle.length - 1, session.id))
+  }
+  visit(root, 0, "", true)
+  return rows
+}
+
+export function foldTitle(fold: TreeFold) {
+  return `${fold.open ? "▾" : "▸"} ${fold.count} inactive subagent${fold.count === 1 ? "" : "s"}`
 }
 
 /** Root rows keep their title; descendants read `Agent: title`, as v2's subagent panel names them. */
@@ -201,6 +282,43 @@ export function DialogSessionTree() {
         ? ("question" as const)
         : (false as const)
   const ranks = new Map<string, number>()
+  // CP-ocp-095: each session's activity when first seen, held like its rank so rows do not move while the tree is
+  // open; the expanded folds; and the fold each shown row belongs to.
+  const active = new Map<string, boolean>()
+  const [unfolded, setUnfolded] = createSignal<ReadonlySet<string>>(new Set())
+  let groups = new Map<string, string>()
+  const treeRows = () => {
+    const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
+    const now = Date.now()
+    rankFamily(family, ranks, (session) => (data.session.status(session.id) === "running" ? now : session.time.updated))
+    for (const session of family)
+      if (!active.has(session.id))
+        active.set(session.id, data.session.status(session.id) === "running" || attention(session.id) !== false)
+    return foldTreeRows(
+      family,
+      rootID(),
+      (session) => ranks.get(session.id) ?? session.time.updated,
+      (session) => active.get(session.id) === true,
+      unfolded(),
+      current.sessionID,
+    )
+  }
+  const rowValue = (row: FoldedTreeRow) => (row.fold ? FOLD + row.fold.key : row.session.id)
+  const toggle = (key: string, expand = !unfolded().has(key)) => {
+    if (unfolded().has(key) === expand) return
+    const next = new Set(unfolded())
+    if (expand) next.add(key)
+    else next.delete(key)
+    setUnfolded(next)
+    if (!expand) selection?.moveTo(FOLD + key)
+  }
+  // Right expands the selected fold; Left closes the selected fold or the one the selected row is in.
+  const arrow = (expand: boolean) => {
+    const value = selection?.selected?.value
+    if (!value) return
+    const key = value.startsWith(FOLD) ? value.slice(FOLD.length) : expand ? undefined : groups.get(value)
+    if (key) toggle(key, expand)
+  }
   const [settled, setSettled] = createSignal(false)
   const [target, setTarget] = createSignal<string>()
   // A locale's morning day-period label can be wider than its evening one. This depends only on the clock setting.
@@ -213,19 +331,36 @@ export function DialogSessionTree() {
   let previous: { key: string; options: DialogSelectOption<string>[] } | undefined
   const options = createMemo(() => {
     if (!settled()) return []
-    const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
-    const now = Date.now()
-    rankFamily(family, ranks, (session) => (data.session.status(session.id) === "running" ? now : session.time.updated))
-    const rows = sessionTreeRows(family, rootID(), (session) => ranks.get(session.id) ?? session.time.updated)
+    const rows = treeRows()
+    groups = new Map(rows.flatMap((row) => (row.group && row.session ? [[row.session.id, row.group] as const] : [])))
     // Dialog width less row chrome (12), stamp gap (1), short ID (13) and the widest clock stamp.
     const titleWidth = Math.max(
       16,
       Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - 13 - stampWidth(),
     )
-    const titles = rows.map((row) => row.prefix + sessionTreeTitle(row.session, row.depth))
-    const key = [titleWidth, ...rows.map((row, index) => `${row.session.id} ${titles[index]}`)].join("\n")
+    const titles = rows.map(
+      (row) => row.prefix + (row.fold ? foldTitle(row.fold) : sessionTreeTitle(row.session, row.depth)),
+    )
+    const key = [
+      titleWidth,
+      ...rows.map((row, index) => `${rowValue(row)} ${row.fold?.last ?? ""} ${titles[index]}`),
+    ].join("\n")
     if (previous?.key === key) return previous.options
     const list = rows.map((row, index): DialogSelectOption<string> => {
+      if (row.fold) {
+        const stamp = treeStamp(row.fold.last)
+        return {
+          title: titles[index]!,
+          value: FOLD + row.fold.key,
+          titleWidth,
+          footerView: (color: () => RGBA) => (
+            <text fg={color()} wrapMode="none">
+              {stamp}
+            </text>
+          ),
+          gutter: () => <text> </text>,
+        }
+      }
       const id = row.session.id
       return {
         title: titles[index]!,
@@ -275,15 +410,14 @@ export function DialogSessionTree() {
     const settle = () => {
       if (!open() || settled()) return
       clearTimeout(timer)
-      const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
-      const now = Date.now()
-      rankFamily(family, ranks, (session) =>
-        data.session.status(session.id) === "running" ? now : session.time.updated,
-      )
-      const rows = sessionTreeRows(family, rootID(), (session) => ranks.get(session.id) ?? session.time.updated)
+      const rows = treeRows()
       setSettled(true)
       setTarget(
-        data.session.get(current.sessionID)?.parentID ? current.sessionID : (rows[1]?.session.id ?? current.sessionID),
+        data.session.get(current.sessionID)?.parentID
+          ? current.sessionID
+          : rows[1]
+            ? rowValue(rows[1])
+            : current.sessionID,
       )
     }
     const timer = setTimeout(settle, 400)
@@ -324,19 +458,29 @@ export function DialogSessionTree() {
       onSelect={(option) => {
         const sessionID = pressed ?? option.value
         pressed = undefined
+        if (sessionID.startsWith(FOLD)) return toggle(sessionID.slice(FOLD.length))
         route.navigate({ type: "session", sessionID })
         dialog.clear()
       }}
+      bindings={[
+        { bind: "right", title: "Expand inactive subagents", group: "Dialog", run: () => arrow(true) },
+        { bind: "left", title: "Collapse inactive subagents", group: "Dialog", run: () => arrow(false) },
+      ]}
       actions={[
         {
           command: "session.copy.id",
           title: "copy ID",
+          disabled: (option) => !option || option.value.startsWith(FOLD),
           onTrigger: (option) => copy(option.value),
         },
         {
           command: "session.tree.interrupt",
           title: "stop",
-          disabled: (option) => !option || option.value === rootID() || data.session.status(option.value) !== "running",
+          disabled: (option) =>
+            !option ||
+            option.value.startsWith(FOLD) ||
+            option.value === rootID() ||
+            data.session.status(option.value) !== "running",
           onTrigger: (option) => {
             if (option.value === rootID() || data.session.status(option.value) !== "running") return
             // A failed stop is shown rather than left looking successful (CP-ocp-066 C-2).
@@ -355,7 +499,7 @@ export function DialogSessionTree() {
       ...binding,
       cmd: () => {
         const id = selection?.selected?.value
-        if (id) copy(id)
+        if (id && !id.startsWith(FOLD)) copy(id)
       },
     })),
   }))
