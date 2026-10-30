@@ -1234,6 +1234,16 @@ export type SessionInstructionsRebaselined = {
   data: { sessionID: SessionID }
 }
 
+export type SessionInstructionsRefreshed = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.instructions.refreshed"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: { sessionID: SessionID }
+}
+
 export type SessionSynthetic = {
   id: EventID
   created: number
@@ -2643,6 +2653,7 @@ export type SessionEventDurable =
   | SessionExecutionInterrupted
   | SessionInstructionsUpdated
   | SessionInstructionsRebaselined
+  | SessionInstructionsRefreshed
   | SessionSynthetic
   | SessionSkillActivated
   | SessionShellStarted
@@ -2712,6 +2723,7 @@ export type V2Event =
   | SessionExecutionInterrupted
   | SessionInstructionsUpdated
   | SessionInstructionsRebaselined
+  | SessionInstructionsRefreshed
   | SessionSynthetic
   | SessionSkillActivated
   | SessionShellStarted

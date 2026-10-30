@@ -1,5 +1,5 @@
 import { castDraft, produce, type WritableDraft } from "immer"
-import { DateTime, Effect, Match, pipe, Schema } from "effect"
+import { DateTime, Effect, Match, pipe, Schema, Struct } from "effect"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 
@@ -160,7 +160,12 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
             type: "system",
             text: event.data.text,
             description: `Instructions updated: ${Object.keys(event.data.delta).join(", ")}`,
-            metadata: { ...event.metadata, notice: "instructions", instructionSources: Object.keys(event.data.delta) },
+            // `instructions` is publication-only (initial admission, CP-ocp-094): replayed rows never carry it.
+            metadata: {
+              ...Struct.omit(event.metadata ?? {}, ["instructions"]),
+              notice: "instructions",
+              instructionSources: Object.keys(event.data.delta),
+            },
             time: { created },
           }),
         )
@@ -499,6 +504,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent) {
           yield* adapter.appendMessage(failed)
         }),
       "session.instructions.rebaselined": () => Effect.void,
+      "session.instructions.refreshed": () => Effect.void,
       "session.revert.staged": () => Effect.void,
       "session.revert.cleared": () => Effect.void,
       "session.revert.committed": () => Effect.void,

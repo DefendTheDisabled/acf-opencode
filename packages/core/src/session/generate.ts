@@ -54,7 +54,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       // (CP-ocp-063). The pending instruction update is not flagged: the next turn stores it as a durable row.
       messages: [
         ...transcript.messages,
-        ...(history.instructionUpdate ? [Message.system(history.instructionUpdate)] : []),
+        ...history.instructionUpdates.map((text) => Message.system(text)),
         Message.make({ role: "user", content: input.prompt, requestOnly: true }),
       ],
     })

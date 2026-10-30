@@ -113,6 +113,7 @@ describe("cache-hold ownership and independent lifetimes", () => {
         [SessionEvent.RevertEvent.Cleared, { sessionID: session }],
         [SessionEvent.InstructionsUpdated, { sessionID: session, delta: {} }],
         [SessionEvent.InstructionsRebaselined, { sessionID: session }],
+        [SessionEvent.InstructionsRefreshed, { sessionID: session }],
         [SessionEvent.AgentSelected, { sessionID: session, agent: Agent.ID.make("build") }],
         [SessionEvent.ModelSelected, { sessionID: session, model: ref }],
         [

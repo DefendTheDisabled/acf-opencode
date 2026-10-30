@@ -158,10 +158,16 @@ export function diff(observed: ReadResult, previous?: Values): Effect.Effect<Adm
   return Effect.succeed({ delta, blobs })
 }
 
-export function renderInitial(value: List, values: Readonly<Record<string, Schema.Json>>) {
+/** `replace` supplies the text for a source whose value is present but whose front line comes from elsewhere. */
+export function renderInitial(
+  value: List,
+  values: Readonly<Record<string, Schema.Json>>,
+  replace: Readonly<Record<string, string>> = {},
+) {
   return render(
     value.flatMap((source) => {
       if (!Object.hasOwn(values, source.key)) return []
+      if (Object.hasOwn(replace, source.key)) return [replace[source.key]]
       const text = source.initial(values[source.key])
       return text === undefined ? [] : [text]
     }),

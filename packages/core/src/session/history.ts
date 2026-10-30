@@ -229,11 +229,23 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
           (entry) => entry.message.type === "assistant" && entry.message.time.completed === undefined,
         )
         const settled = unsettled === -1 ? messages : messages.slice(0, unsettled)
-        const assembled = yield* InstructionState.preview(db, sessionID, instructions, observed)
+        // Without instruction state the next preparation is a baseline, which retires these updates (CP-ocp-094).
+        const ready = (yield* InstructionState.current(db, sessionID)) !== undefined
+        const kept = settled
+          .map((entry) => entry.message)
+          .filter((message) => !retired(message) && (ready || InstructionState.kind(message) !== "update"))
+        const assembled = yield* InstructionState.preview(
+          db,
+          sessionID,
+          instructions,
+          observed,
+          InstructionState.dateTextsOf(kept),
+        )
         return {
           initial: assembled.initial,
-          messages: settled.map((entry) => entry.message).filter((message) => !retired(message)),
-          instructionUpdate: assembled.update,
+          messages: kept,
+          // Each pending text becomes its own row at the next preparation; date lines first.
+          instructionUpdates: assembled.updates,
         }
       }),
     )

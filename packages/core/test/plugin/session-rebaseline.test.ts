@@ -13,7 +13,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Agent } from "@opencode/schema/agent"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { testEffect } from "../lib/effect"
 import { makePluginTestLayer } from "./fixture"
 
@@ -42,7 +42,7 @@ const it = testEffect(
   ]),
 )
 
-it.live("CP-074 S2 Effect and Promise methods reject missing/not-ready sessions, then resolve without waking", () =>
+it.live("CP-ocp-094 Effect and Promise refreshInstructions: missing/not-ready, unchanged, refreshed, no wake", () =>
   Effect.gen(function* () {
     calls.wake = 0
     calls.resume = 0
@@ -50,25 +50,50 @@ it.live("CP-074 S2 Effect and Promise methods reject missing/not-ready sessions,
     const context = yield* PluginHost.make(plugins)
     const bus = yield* Bus.Service
     const database = yield* Database.Service
-    const session = yield* context.session.create({ title: "Rebaseline API" })
-    const read = context.session.rebaselineInstructions!
-    expect(typeof read).toBe("function")
-    expect(yield* read({ sessionID: session.id }).pipe(Effect.flip)).toBeInstanceOf(Session.InstructionsNotReadyError)
-    expect(yield* read({ sessionID: Session.ID.make("ses_missing") }).pipe(Effect.flip)).toBeInstanceOf(
+    const session = yield* context.session.create({ title: "Refresh API" })
+    const refresh = context.session.refreshInstructions!
+    expect(typeof refresh).toBe("function")
+    expect(context.session).not.toHaveProperty("rebaselineInstructions")
+    expect(yield* refresh({ sessionID: session.id }).pipe(Effect.flip)).toBeInstanceOf(
+      Session.InstructionsNotReadyError,
+    )
+    expect(yield* refresh({ sessionID: Session.ID.make("ses_missing") }).pipe(Effect.flip)).toBeInstanceOf(
       Session.NotFoundError,
     )
-    yield* InstructionState.prepare(database.db, bus, Instructions.empty, session.id)
-    yield* read({ sessionID: session.id })
+    const value = { current: "first" }
+    const list = Instructions.make({
+      key: Instructions.Key.make("test/api"),
+      codec: Schema.toCodecJson(Schema.String),
+      read: Effect.sync(() => value.current),
+      render: { initial: String, changed: (_previous, current) => current },
+    })
+    yield* InstructionState.prepare(database.db, bus, list, session.id)
+    expect(yield* refresh({ sessionID: session.id })).toEqual({ status: "unchanged" })
+    value.current = "second"
+    yield* InstructionState.prepare(database.db, bus, list, session.id)
+    expect(yield* refresh({ sessionID: session.id })).toEqual({ status: "refreshed", retired: 1 })
+    value.current = "third"
+    yield* InstructionState.prepare(database.db, bus, list, session.id)
     yield* PluginPromise.fromPromise({
-      id: "test.cp074-rebaseline",
+      id: "test.cp094-refresh",
       async setup(ctx) {
-        expect(typeof ctx.session.rebaselineInstructions).toBe("function")
-        await ctx.session.rebaselineInstructions!({ sessionID: session.id })
-        await expect(ctx.session.rebaselineInstructions!({ sessionID: "ses_missing" })).rejects.toThrow()
+        expect(ctx.session).not.toHaveProperty("rebaselineInstructions")
+        expect(await ctx.session.refreshInstructions!({ sessionID: session.id })).toEqual({
+          status: "refreshed",
+          retired: 1,
+        })
+        expect(await ctx.session.refreshInstructions!({ sessionID: session.id })).toEqual({ status: "unchanged" })
+        await expect(ctx.session.refreshInstructions!({ sessionID: "ses_missing" })).rejects.toThrow()
       },
     }).effect(context)
+    // A host without the capability offers no Promise method, so a plugin can detect it.
+    yield* PluginPromise.fromPromise({
+      id: "test.cp094-absent",
+      async setup(ctx) {
+        expect(ctx.session.refreshInstructions).toBeUndefined()
+      },
+    }).effect({ ...context, session: { ...context.session, refreshInstructions: undefined } })
     expect(calls).toEqual({ wake: 0, resume: 0 })
-    expect(yield* context.session.context({ sessionID: session.id })).toEqual([])
   }),
 )
 
@@ -101,7 +126,7 @@ it.live("T14.11 S14 Effect decoded / Promise encoded snapshots and malformed-cur
     }).effect(context)
     yield* InstructionState.prepare((yield* Database.Service).db, bus, Instructions.empty, session.id)
     const before = yield* context.session.changes!({ sessionID: session.id })
-    yield* context.session.rebaselineInstructions!({ sessionID: session.id })
+    yield* context.session.refreshInstructions!({ sessionID: session.id })
     const after = yield* context.session.changes!({ sessionID: session.id, after: before.revision })
     expect(after.reset).toBe(false)
   }),

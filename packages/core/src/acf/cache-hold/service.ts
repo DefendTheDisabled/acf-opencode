@@ -76,6 +76,7 @@ const invalidations = [
   SessionEvent.RevertEvent.Cleared,
   SessionEvent.InstructionsUpdated,
   SessionEvent.InstructionsRebaselined,
+  SessionEvent.InstructionsRefreshed,
   SessionEvent.AgentSelected,
   SessionEvent.ModelSelected,
   SessionEvent.Moved,

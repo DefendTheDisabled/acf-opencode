@@ -172,6 +172,7 @@ describe("S14 changes", () => {
         ],
         [SessionEvent.InstructionsUpdated, { sessionID: id, delta: {}, text: "instructions", metadata: {} }],
         [SessionEvent.InstructionsRebaselined, { sessionID: id }],
+        [SessionEvent.InstructionsRefreshed, { sessionID: id }],
         [SessionEvent.AgentSelected, { sessionID: id, agent }],
         [SessionEvent.ModelSelected, { sessionID: id, model }],
         [SessionEvent.Moved, { sessionID: id, location: { directory }, projectID: Project.ID.global }],
@@ -248,6 +249,12 @@ describe("S14 changes", () => {
         if (definition === SessionEvent.Tool.Success)
           expect(JSON.stringify(replica.rows.get(assistantMessageID))).toContain("late result")
       }
+      yield* bus.publish(SessionEvent.InstructionsUpdated, { sessionID: id, delta: {}, text: "refresh retires this" })
+      const refreshed = (yield* check(replica)).entries[0].message.id
+      yield* bus.publish(SessionEvent.InstructionsRefreshed, { sessionID: id })
+      expect(
+        (yield* check(replica)).entries.find((row) => row.message.id === refreshed)?.message.metadata,
+      ).toHaveProperty("instructionsRebaselined")
       yield* bus.publish(SessionEvent.InstructionsUpdated, { sessionID: id, delta: {}, text: "undo this marker" })
       const instruction = (yield* check(replica)).entries[0].message.id
       yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "revert boundary" })

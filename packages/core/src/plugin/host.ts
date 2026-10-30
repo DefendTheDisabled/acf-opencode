@@ -571,7 +571,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
       changes: sessions.changes,
       hook: (name, callback, options) => hooks.register("session", name, callback, options),
       messages: sessions.messages,
-      rebaselineInstructions: sessions.rebaselineInstructions,
+      refreshInstructions: sessions.refreshInstructions,
       invalidateCachePrefix: (input) =>
         Effect.gen(function* () {
           const session = yield* sessions.get(input.sessionID)

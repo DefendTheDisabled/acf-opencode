@@ -288,6 +288,17 @@ export const InstructionsRebaselined = Event.durable({
 })
 export type InstructionsRebaselined = typeof InstructionsRebaselined.Type
 
+/**
+ * ACF (CP-ocp-094): a plugin asked for the current instruction values to replace the copy at the start of requests.
+ * Earlier non-date instruction updates are retired from the model's view; the rows themselves are kept.
+ */
+export const InstructionsRefreshed = Event.durable({
+  type: "session.instructions.refreshed",
+  durable: { aggregate: "sessionID", version: 1 },
+  schema: { ...Base },
+})
+export type InstructionsRefreshed = typeof InstructionsRefreshed.Type
+
 export const Synthetic = Event.durable({
   type: "session.synthetic",
   ...options,
@@ -700,6 +711,7 @@ export const Definitions = Event.inventory(
   Execution.Interrupted,
   InstructionsUpdated,
   InstructionsRebaselined,
+  InstructionsRefreshed,
   Synthetic,
   Skill.Activated,
   Shell.Started,

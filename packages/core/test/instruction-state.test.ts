@@ -75,7 +75,7 @@ const instructionEvents = (db: Database.Interface["db"], sessionID: SessionSchem
 
 const preview = (db: Database.Interface["db"], sessionID: SessionSchema.ID, instructions: Instructions.List) =>
   Instructions.read(instructions).pipe(
-    Effect.flatMap((observed) => InstructionState.preview(db, sessionID, instructions, observed)),
+    Effect.flatMap((observed) => InstructionState.preview(db, sessionID, instructions, observed, [])),
   )
 
 describe("InstructionState", () => {
@@ -274,7 +274,7 @@ describe("InstructionState", () => {
 
       const assembled = yield* preview(db, sessionID, instructions)
 
-      expect(assembled).toEqual({ initial: "Changed context", update: "" })
+      expect(assembled).toEqual({ initial: "Changed context", updates: [] })
       expect(yield* instructionEvents(db, sessionID)).toEqual(beforeEvents)
       expect(yield* db.select().from(InstructionBlobTable).all().pipe(Effect.orDie)).toEqual(beforeBlobs)
       expect(
@@ -315,7 +315,7 @@ describe("InstructionState", () => {
       const assembled = yield* preview(db, sessionID, instructions)
 
       expect(assembled.initial).toBe("Initial context")
-      expect(assembled.update).toBe("Private update")
+      expect(assembled.updates).toEqual(["Private update"])
       expect(yield* instructionEvents(db, sessionID)).toEqual(beforeEvents)
       expect(yield* db.select().from(InstructionBlobTable).all().pipe(Effect.orDie)).toEqual(beforeBlobs)
       expect(yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie)).toEqual(beforeState)
@@ -346,8 +346,8 @@ describe("InstructionState", () => {
 
       expect(assembled.initial).toContain("Initial context")
       expect(assembled.initial).toContain("Retired context")
-      expect(assembled.update).toContain("Changed context")
-      expect(assembled.update).toContain("Removed Retired context")
+      expect(assembled.updates.join("\n\n")).toContain("Changed context")
+      expect(assembled.updates.join("\n\n")).toContain("Removed Retired context")
     }),
   )
 
@@ -394,7 +394,7 @@ describe("InstructionState", () => {
 
       expect(yield* preview(db, sessionID, instructions)).toEqual({
         initial: "Initial context",
-        update: "",
+        updates: [],
       })
       expect(yield* instructionEvents(db, sessionID)).toEqual([])
       expect(yield* db.select().from(InstructionBlobTable).all().pipe(Effect.orDie)).toEqual([])
@@ -419,7 +419,7 @@ describe("InstructionState", () => {
 
       expect(yield* preview(db, sessionID, instructions)).toEqual({
         initial: "Committed context",
-        update: "",
+        updates: [],
       })
       expect(yield* instructionEvents(db, sessionID)).toEqual(beforeEvents)
       expect(yield* db.select().from(InstructionBlobTable).all().pipe(Effect.orDie)).toEqual(beforeBlobs)

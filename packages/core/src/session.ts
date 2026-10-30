@@ -190,9 +190,10 @@ export interface Interface {
   readonly switchAgent: (input: { sessionID: SessionSchema.ID; agent: Agent.ID }) => Effect.Effect<void, NotFoundError>
   readonly switchModel: (input: { sessionID: SessionSchema.ID; model: Model.Ref }) => Effect.Effect<void, NotFoundError>
   readonly rename: (input: { sessionID: SessionSchema.ID; title: string }) => Effect.Effect<void, NotFoundError>
-  readonly rebaselineInstructions: (input: {
+  /** ACF CP-ocp-094: the current instruction values replace the start copy; earlier non-date updates leave view. */
+  readonly refreshInstructions: (input: {
     sessionID: SessionSchema.ID
-  }) => Effect.Effect<void, NotFoundError | InstructionsNotReadyError>
+  }) => Effect.Effect<InstructionState.Refreshed, NotFoundError | InstructionsNotReadyError>
   readonly archive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly unarchive: (sessionID: SessionSchema.ID) => Effect.Effect<void, NotFoundError>
   readonly setMetadata: (input: {
@@ -463,11 +464,11 @@ const layer = Layer.effect(
         yield* result.get(input.sessionID)
         return yield* store.messages(input)
       }),
-      rebaselineInstructions: Effect.fn("Session.rebaselineInstructions")(function* (input) {
+      refreshInstructions: Effect.fn("Session.refreshInstructions")(function* (input) {
         yield* result.get(input.sessionID)
         if ((yield* InstructionState.current(db, input.sessionID)) === undefined)
           return yield* new InstructionsNotReadyError({ sessionID: input.sessionID })
-        yield* bus.publish(SessionEvent.InstructionsRebaselined, input)
+        return yield* InstructionState.refresh(db, bus, input.sessionID)
       }),
       message: (input) => sessions.forSession(input.sessionID).message(input.messageID),
       context: Effect.fn("Session.context")(function* (sessionID) {

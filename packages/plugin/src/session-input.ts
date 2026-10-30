@@ -24,3 +24,8 @@ export const ChangesResult = Schema.Struct({
   reset: Schema.Boolean,
   entries: Schema.Array(Schema.Struct({ seq: Schema.Int, message: SessionMessage.Info })),
 })
+/** ACF (CP-ocp-094): `retired` counts the instruction updates taken out of the model's current view. */
+export const RefreshInstructionsResult = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("refreshed"), retired: Schema.Int }),
+  Schema.Struct({ status: Schema.Literal("unchanged") }),
+])

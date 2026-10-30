@@ -259,7 +259,10 @@ export type SessionDomain = Pick<
   /** ACF S14: atomic whole-history baseline or changed rows in stored seq order. Feature-detect on stock hosts.
    * Opaque revisions are session/life/server scoped. Apply reset before reuse; incomplete imports always reset. */
   readonly changes?: (input: typeof SessionInput.Changes.Encoded) => Promise<typeof SessionInput.ChangesResult.Encoded>
-  /** ACF: durably folds admitted instructions and retires their narration; no reread, compaction or wake. */
-  readonly rebaselineInstructions?: (input: typeof SessionInput.Ref.Encoded) => Promise<void>
+  /** ACF: the current instruction values replace the copy at the start of requests, and earlier non-date updates leave
+   * the model's view (rows kept). No reread, compaction, inbox item or wake. Feature-detect on stock hosts. */
+  readonly refreshInstructions?: (
+    input: typeof SessionInput.Ref.Encoded,
+  ) => Promise<typeof SessionInput.RefreshInstructionsResult.Encoded>
   readonly hook: ModelHooks<SessionHooks>
 }

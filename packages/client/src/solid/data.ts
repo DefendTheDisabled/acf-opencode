@@ -860,6 +860,7 @@ export function createData(config: CreateDataInput) {
         return
       }
       case "session.instructions.rebaselined":
+      case "session.instructions.refreshed":
         return
       case "session.instructions.updated":
         // Mirror the projector: the initial baseline and empty-rendering deltas carry no text
@@ -871,7 +872,10 @@ export function createData(config: CreateDataInput) {
           type: "system",
           text: updateText,
           description: `Instructions updated: ${Object.keys(event.data.delta).join(", ")}`,
-          metadata: event.metadata,
+          // `instructions` is publication-only (initial admission, CP-ocp-094); stored rows never carry it.
+          metadata:
+            event.metadata &&
+            Object.fromEntries(Object.entries(event.metadata).filter(([key]) => key !== "instructions")),
           time: { created: event.created },
         })
         return

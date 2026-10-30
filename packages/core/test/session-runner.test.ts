@@ -70,7 +70,6 @@ import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { SessionUsage } from "@opencode/core/session/usage"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Plugin } from "@opencode/core/plugin"
@@ -2453,69 +2452,66 @@ const watchRename = Effect.fnUntraced(function* (sessionID: Session.ID) {
 })
 
 describe("SessionRunnerLLM", () => {
-  scenario(
-    "CP-074 S2 durably rebaselines admitted instructions without a message, compaction, inbox or model call",
-    function* (s) {
-      yield* s.runPrompt("First")
-      const legacy = yield* legacyInstructionNotice(s)
-      s.systemBaseline = "Changed context"
-      yield* s.runPrompt("Second")
-      const before = yield* s.messages
-      const requests = s.requests.length
-      expect(instructionRows(before)).toHaveLength(1)
-      const events: string[] = []
-      const stop = yield* s.bus.listen((event) => Effect.sync(() => void events.push(event.type)))
-      yield* s.session.rebaselineInstructions({ sessionID })
-      yield* stop
-      expect(events).toEqual(["session.instructions.rebaselined"])
-      expect(s.requests).toHaveLength(requests)
-      expect(yield* s.inbox).toEqual([])
-      const stored = yield* s.db
-        .select()
-        .from(EventTable)
-        .where(and(eq(EventTable.aggregate_id, sessionID), eq(EventTable.type, "session.instructions.rebaselined.1")))
-        .all()
-      expect(stored).toHaveLength(1)
-      expect(
-        yield* s.db.select().from(InstructionStateTable).where(eq(InstructionStateTable.session_id, sessionID)).get(),
-      ).toMatchObject({
-        epoch_start: stored[0]!.seq,
-        through_seq: stored[0]!.seq,
-        initial_values: { "test/context": Instructions.hash("Changed context") },
-        current_values: { "test/context": Instructions.hash("Changed context") },
-      })
-      const after = yield* s.messages
-      expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id))
-      expect(instructionRows(after)[0]).toMatchObject({
-        text: instructionRows(before)[0]!.text,
-        metadata: { instructionsRebaselined: { by: sessionID, seq: stored[0]!.seq } },
-      })
-      expect(after.find((row) => row.id === legacy)?.metadata).toEqual({ notice: "legacy-tool" })
-      expect((yield* SessionHistory.load(s.db, sessionID, "latest")).map((row) => row.id)).toEqual(
-        after.toReversed().map((row) => row.id),
-      )
-      expect(
-        instructionRows(
-          (yield* SessionHistory.entriesForRunner(s.db, sessionID, rebaselineSources(s), "latest")).entries.map(
-            (entry) => entry.message,
-          ),
+  scenario("CP-ocp-094 refresh is durable without a message, compaction, inbox or model call", function* (s) {
+    yield* s.runPrompt("First")
+    const legacy = yield* legacyInstructionNotice(s)
+    s.systemBaseline = "Changed context"
+    yield* s.runPrompt("Second")
+    const before = yield* s.messages
+    const requests = s.requests.length
+    expect(instructionRows(before)).toHaveLength(1)
+    const events: string[] = []
+    const stop = yield* s.bus.listen((event) => Effect.sync(() => void events.push(event.type)))
+    expect(yield* s.session.refreshInstructions({ sessionID })).toEqual({ status: "refreshed", retired: 1 })
+    yield* stop
+    expect(events).toEqual(["session.instructions.refreshed"])
+    expect(s.requests).toHaveLength(requests)
+    expect(yield* s.inbox).toEqual([])
+    const stored = yield* s.db
+      .select()
+      .from(EventTable)
+      .where(and(eq(EventTable.aggregate_id, sessionID), eq(EventTable.type, "session.instructions.refreshed.1")))
+      .all()
+    expect(stored).toHaveLength(1)
+    expect(
+      yield* s.db.select().from(InstructionStateTable).where(eq(InstructionStateTable.session_id, sessionID)).get(),
+    ).toMatchObject({
+      epoch_start: stored[0]!.seq,
+      through_seq: stored[0]!.seq,
+      initial_values: { "test/context": Instructions.hash("Changed context") },
+      current_values: { "test/context": Instructions.hash("Changed context") },
+    })
+    const after = yield* s.messages
+    expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id))
+    expect(instructionRows(after)[0]).toMatchObject({
+      text: instructionRows(before)[0]!.text,
+      metadata: { instructionsRebaselined: { by: sessionID, seq: stored[0]!.seq } },
+    })
+    expect(after.find((row) => row.id === legacy)?.metadata).toEqual({ notice: "legacy-tool" })
+    expect((yield* SessionHistory.load(s.db, sessionID, "latest")).map((row) => row.id)).toEqual(
+      after.toReversed().map((row) => row.id),
+    )
+    expect(
+      instructionRows(
+        (yield* SessionHistory.entriesForRunner(s.db, sessionID, rebaselineSources(s), "latest")).entries.map(
+          (entry) => entry.message,
         ),
-      ).toEqual([])
-      expect(
-        instructionRows((yield* SessionHistory.preview(s.db, sessionID, rebaselineSources(s), "latest")).messages),
-      ).toEqual([])
-    },
-  )
+      ),
+    ).toEqual([])
+    expect(
+      instructionRows((yield* SessionHistory.preview(s.db, sessionID, rebaselineSources(s), "latest")).messages),
+    ).toEqual([])
+  })
 
   scenario(
-    "CP-074 S2 next request uses the new baseline, retires old narration, and narrates a later change once",
+    "CP-ocp-094 next request uses the refreshed front, retires old narration, and narrates a later change once",
     function* (s) {
       s.currentModel = AnthropicMessages.route.model({ id: "claude-sonnet-4-5", provider: "fake" })
       yield* s.runPrompt("First")
       s.systemBaseline = "Changed context"
       yield* s.runPrompt("Second")
       const retired = instructionRows(yield* s.messages)[0]!.text
-      yield* s.session.rebaselineInstructions({ sessionID })
+      yield* s.session.refreshInstructions({ sessionID })
       yield* s.runPrompt("Third")
       expect(
         s.requests
@@ -2545,12 +2541,12 @@ describe("SessionRunnerLLM", () => {
     },
   )
 
-  scenario("CP-074 S2 manual compaction preview omits retired narration but keeps the baseline", function* (s) {
+  scenario("CP-ocp-094 manual compaction preview omits retired narration but keeps the front", function* (s) {
     yield* s.runPrompt("First")
     s.systemBaseline = "Changed context"
     yield* s.runPrompt("Second")
     const text = instructionRows(yield* s.messages)[0]!.text
-    yield* s.session.rebaselineInstructions({ sessionID })
+    yield* s.session.refreshInstructions({ sessionID })
     const hooks = yield* PluginHooks.Service
     const seen: SessionHooks["compaction"][] = []
     yield* hooks.register("session", "compaction", (event) =>
@@ -2572,7 +2568,7 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario(
-    "CP-074 S2 is legal inside a running tool and leaves that tool's unadmitted edit to narrate once",
+    "CP-ocp-094 refresh is legal inside a running tool and leaves that tool's unadmitted edit to narrate once",
     function* (s) {
       yield* s.runPrompt("First")
       s.systemBaseline = "Admitted context"
@@ -2580,9 +2576,9 @@ describe("SessionRunnerLLM", () => {
       const tools = yield* Tool.Service
       const observed: string[] = []
       yield* transformTools(tools, {
-        rebaseline: {
-          name: "rebaseline",
-          description: "Test rebaseline",
+        refresh: {
+          name: "refresh",
+          description: "Test refresh",
           options: { codemode: false },
           input: Schema.Struct({}),
           output: Schema.Struct({}),
@@ -2591,18 +2587,21 @@ describe("SessionRunnerLLM", () => {
               observed.push("entered")
               s.systemBaseline = "Unadmitted tool edit"
               const requests = s.requests.length
-              yield* s.session.rebaselineInstructions({ sessionID }).pipe(Effect.orDie)
-              observed.push("rebaselined")
+              expect(yield* s.session.refreshInstructions({ sessionID }).pipe(Effect.orDie)).toEqual({
+                status: "refreshed",
+                retired: 1,
+              })
+              observed.push("refreshed")
               expect(s.requests).toHaveLength(requests)
               expect(yield* s.inbox.pipe(Effect.orDie)).toEqual([])
               return { output: {}, content: "management complete" }
             }),
         },
       })
-      yield* s.llm.push(TestLLM.tool("cp074-rebaseline", "rebaseline", {}), TestLLM.text("Done", "cp074-done"))
+      yield* s.llm.push(TestLLM.tool("cp094-refresh", "refresh", {}), TestLLM.text("Done", "cp094-done"))
       const requests = s.requests.length
       yield* s.runPrompt("Manage while running")
-      expect(observed).toEqual(["entered", "rebaselined"])
+      expect(observed).toEqual(["entered", "refreshed"])
       expect(s.requests).toHaveLength(requests + 2)
       expect(instructionRows(yield* s.messages).filter((row) => !row.metadata?.instructionsRebaselined)).toHaveLength(1)
       expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("Unadmitted tool edit")
@@ -2616,54 +2615,69 @@ describe("SessionRunnerLLM", () => {
     },
   )
 
-  scenario("CP-074 S2 first marks win and a later revert preserves an earlier rebaseline", function* (s) {
-    yield* s.runPrompt("First")
-    s.systemBaseline = "First admitted change"
-    yield* s.runPrompt("Second")
-    yield* s.session.rebaselineInstructions({ sessionID })
-    const first = instructionRows(yield* s.messages)[0]!
-    const marker = Schema.decodeUnknownSync(Schema.Struct({ by: Session.ID, seq: Schema.Number }))(
-      first.metadata?.instructionsRebaselined,
-    )
-    s.systemBaseline = "Second admitted change"
-    const boundary = yield* s.runPrompt("Later undo boundary")
-    yield* s.session.rebaselineInstructions({ sessionID })
-    expect(
-      instructionRows(yield* s.messages).find((row) => row.id === first.id)!.metadata?.instructionsRebaselined,
-    ).toEqual(marker)
-    yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: boundary.id })
-    const after = instructionRows(yield* s.messages)
-    expect(after.find((row) => row.id === first.id)!.metadata?.instructionsRebaselined).toEqual(marker)
-    expect(after.find((row) => row.id !== first.id)!.metadata?.instructionsRebaselined).toBeUndefined()
-    expect(
-      yield* s.db.select().from(InstructionStateTable).where(eq(InstructionStateTable.session_id, sessionID)).get(),
-    ).toBeUndefined()
-    const shown = instructionRows(
-      (yield* SessionHistory.preview(s.db, sessionID, rebaselineSources(s), "latest")).messages,
-    )
-    expect(shown.map((row) => row.text)).toEqual([after.find((row) => row.id !== first.id)!.text])
-  })
+  scenario(
+    "CP-ocp-094 first marks win, a later revert keeps an earlier refresh, and re-initialisation folds the rest",
+    function* (s) {
+      yield* s.runPrompt("First")
+      s.systemBaseline = "First admitted change"
+      yield* s.runPrompt("Second")
+      yield* s.session.refreshInstructions({ sessionID })
+      const first = instructionRows(yield* s.messages)[0]!
+      const marker = Schema.decodeUnknownSync(Schema.Struct({ by: Session.ID, seq: Schema.Number }))(
+        first.metadata?.instructionsRebaselined,
+      )
+      s.systemBaseline = "Second admitted change"
+      const boundary = yield* s.runPrompt("Later undo boundary")
+      yield* s.session.refreshInstructions({ sessionID })
+      expect(
+        instructionRows(yield* s.messages).find((row) => row.id === first.id)!.metadata?.instructionsRebaselined,
+      ).toEqual(marker)
+      yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: boundary.id })
+      const after = instructionRows(yield* s.messages)
+      expect(after.find((row) => row.id === first.id)!.metadata?.instructionsRebaselined).toEqual(marker)
+      expect(after.find((row) => row.id !== first.id)!.metadata?.instructionsRebaselined).toBeUndefined()
+      expect(
+        yield* s.db.select().from(InstructionStateTable).where(eq(InstructionStateTable.session_id, sessionID)).get(),
+      ).toBeUndefined()
+      // P-4: without state the next preparation is a baseline, so the preview already folds the unmarked update.
+      expect(
+        instructionRows((yield* SessionHistory.preview(s.db, sessionID, rebaselineSources(s), "latest")).messages),
+      ).toEqual([])
+    },
+  )
 
-  scenario("CP-074 S2 revert across rebaseline unmarks surviving instruction deltas", function* (s) {
+  scenario(
+    "CP-ocp-094 revert across a refresh unmarks the update, then re-initialisation folds it into the front",
+    function* (s) {
+      yield* s.runPrompt("First")
+      s.systemBaseline = "Changed context"
+      yield* s.runPrompt("Second")
+      const boundary = yield* s.runPrompt("Boundary")
+      yield* s.session.refreshInstructions({ sessionID })
+      yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: boundary.id })
+      const delta = instructionRows(yield* s.messages)[0]!
+      expect(delta.metadata?.instructionsRebaselined).toBeUndefined()
+      yield* s.runPrompt("After revert")
+      expect(JSON.stringify(s.requests.at(-1)!.messages)).not.toContain(delta.text)
+      expect(
+        s.requests
+          .at(-1)!
+          .system.map((part) => part.text)
+          .join("\n"),
+      ).toContain("Changed context")
+      expect(instructionRows(yield* s.messages)[0]!.metadata?.instructionsRebaselined).toBeDefined()
+    },
+  )
+
+  scenario("CP-ocp-094 fork through an earlier point keeps parent marks across a child revert", function* (s) {
     yield* s.runPrompt("First")
     s.systemBaseline = "Changed context"
     yield* s.runPrompt("Second")
-    const boundary = yield* s.runPrompt("Boundary")
-    yield* s.session.rebaselineInstructions({ sessionID })
-    yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: boundary.id })
-    const delta = instructionRows(yield* s.messages)[0]!
-    expect(delta.metadata?.instructionsRebaselined).toBeUndefined()
-    yield* s.runPrompt("After revert")
-    expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain(delta.text)
-  })
-
-  scenario("CP-074 S2 fork through an earlier point keeps parent marks across a child revert", function* (s) {
-    yield* s.runPrompt("First")
-    s.systemBaseline = "Changed context"
-    yield* s.runPrompt("Second")
-    yield* s.session.rebaselineInstructions({ sessionID })
+    yield* s.session.refreshInstructions({ sessionID })
     const before = yield* s.runPrompt("Fork boundary")
     const fork = yield* s.session.fork({ sessionID, before: before.id })
+    // T10: the copied rows carry the parent's marks, which never count as the child's.
+    expect(yield* s.session.refreshInstructions({ sessionID: fork.id })).toEqual({ status: "unchanged" })
     const rows = yield* s.session.messages({ sessionID: fork.id, order: "asc" })
     const delta = instructionRows(rows)[0]!
     const marker = Schema.decodeUnknownSync(Schema.Struct({ by: Session.ID, seq: Schema.Number }))(
@@ -2687,7 +2701,7 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario(
-    "CP-074 S2 never-rebaselined sessions preserve both readers byte-for-byte after a fold reset",
+    "CP-ocp-094 a revert past an instruction change folds the stale update at re-initialisation; both readers agree",
     function* (s) {
       yield* s.runPrompt("First")
       const legacy = yield* legacyInstructionNotice(s)
@@ -2700,7 +2714,10 @@ describe("SessionRunnerLLM", () => {
       yield* s.runPrompt("Fresh fold")
       const raw = yield* SessionHistory.load(s.db, sessionID, "latest")
       expect(raw.some((row) => row.id === legacy)).toBe(true)
-      expect(instructionRows(raw)).toHaveLength(1)
+      const stale = instructionRows(raw)
+      expect(stale).toHaveLength(1)
+      expect(stale[0]!.metadata?.instructionsRebaselined).toBeDefined()
+      const kept = raw.filter((row) => row.id !== stale[0]!.id)
       const entries = (yield* SessionHistory.entriesForRunner(
         s.db,
         sessionID,
@@ -2708,55 +2725,46 @@ describe("SessionRunnerLLM", () => {
         "latest",
       )).entries.map((entry) => entry.message)
       const preview = (yield* SessionHistory.preview(s.db, sessionID, rebaselineSources(s), "latest")).messages
-      expect(entries).toEqual(raw)
-      expect(preview).toEqual(raw)
-      const ref = Model.Ref.make({ id: Model.ID.make("fake-model"), providerID: Provider.ID.make("fake") })
-      expect(JSON.stringify(toLLMMessages(entries, ref, "fake"))).toBe(JSON.stringify(toLLMMessages(raw, ref, "fake")))
-      expect(JSON.stringify(toLLMMessages(preview, ref, "fake"))).toBe(JSON.stringify(toLLMMessages(raw, ref, "fake")))
+      expect(entries).toEqual(kept)
+      expect(preview).toEqual(kept)
     },
   )
 
-  scenario(
-    "CP-074 S2 import clears foreign marks and a new baseline may supersede an absent historical source",
-    function* (s) {
-      yield* s.runPrompt("First")
-      s.systemBaseline = "Historical context"
-      yield* s.runPrompt("Second")
-      yield* s.session.rebaselineInstructions({ sessionID })
-      const transfer = yield* SessionTransfer.Service
-      const data = yield* transfer.export({ sessionID })
-      expect(instructionRows(data.messages)[0]!.metadata?.instructionsRebaselined).toBeDefined()
-      const importedID = Session.ID.make("ses_cp074_imported")
-      const imported = {
-        ...data,
-        info: { ...data.info, id: importedID },
-        messages: data.messages.map((message) => ({ ...message, id: SessionMessage.ID.create() })),
-      }
-      s.systemRemoved = true
-      s.skillBaselines.set(Agent.ID.make("build"), "Destination guidance")
-      yield* transfer.import({
-        data: imported,
-        location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
-      })
-      expect(
-        instructionRows(yield* s.session.messages({ sessionID: importedID }))[0]!.metadata?.instructionsRebaselined,
-      ).toBeUndefined()
-      expect(instructionRows(data.messages)[0]!.metadata?.instructionsRebaselined).toBeDefined()
-      yield* s.session.prompt({ sessionID: importedID, text: "Imported view", resume: false })
-      yield* s.session.resume(importedID)
-      expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("Historical context")
-      yield* s.session.rebaselineInstructions({ sessionID: importedID })
-      yield* s.session.prompt({ sessionID: importedID, text: "Rebaselined import", resume: false })
-      yield* s.session.resume(importedID)
-      expect(JSON.stringify(s.requests.at(-1)!.messages)).not.toContain("Historical context")
-      expect(
-        s.requests
-          .at(-1)!
-          .system.map((part) => part.text)
-          .join("\n"),
-      ).toContain("Destination guidance")
-    },
-  )
+  scenario("CP-ocp-094 R-9: import strips foreign marks and its first baseline folds the stale update", function* (s) {
+    yield* s.runPrompt("First")
+    s.systemBaseline = "Historical context"
+    yield* s.runPrompt("Second")
+    yield* s.session.refreshInstructions({ sessionID })
+    const transfer = yield* SessionTransfer.Service
+    const data = yield* transfer.export({ sessionID })
+    expect(instructionRows(data.messages)[0]!.metadata?.instructionsRebaselined).toBeDefined()
+    const importedID = Session.ID.make("ses_cp074_imported")
+    const imported = {
+      ...data,
+      info: { ...data.info, id: importedID },
+      messages: data.messages.map((message) => ({ ...message, id: SessionMessage.ID.create() })),
+    }
+    s.systemRemoved = true
+    s.skillBaselines.set(Agent.ID.make("build"), "Destination guidance")
+    yield* transfer.import({
+      data: imported,
+      location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
+    })
+    expect(
+      instructionRows(yield* s.session.messages({ sessionID: importedID }))[0]!.metadata?.instructionsRebaselined,
+    ).toBeUndefined()
+    expect(instructionRows(data.messages)[0]!.metadata?.instructionsRebaselined).toBeDefined()
+    yield* s.session.prompt({ sessionID: importedID, text: "Imported view", resume: false })
+    yield* s.session.resume(importedID)
+    expect(JSON.stringify(s.requests.at(-1)!.messages)).not.toContain("Historical context")
+    expect(yield* s.session.refreshInstructions({ sessionID: importedID })).toEqual({ status: "unchanged" })
+    expect(
+      s.requests
+        .at(-1)!
+        .system.map((part) => part.text)
+        .join("\n"),
+    ).toContain("Destination guidance")
+  })
 
   scenario("CP-074 S10 keeps preparation identity on plain Retry and changes it after compaction", function* (s) {
     const hooks = yield* PluginHooks.Service

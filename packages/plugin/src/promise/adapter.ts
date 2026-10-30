@@ -625,12 +625,15 @@ export function fromPromise(plugin: Plugin) {
                     ),
                   )
               : undefined,
-            rebaselineInstructions: (input) =>
-              run(
-                Schema.decodeUnknownEffect(SessionInput.Ref)(input).pipe(
-                  Effect.flatMap(host.session.rebaselineInstructions!),
-                ),
-              ),
+            refreshInstructions: host.session.refreshInstructions
+              ? (input) =>
+                  run(
+                    Schema.decodeUnknownEffect(SessionInput.Ref)(input).pipe(
+                      Effect.flatMap(host.session.refreshInstructions!),
+                      Effect.flatMap(Schema.encodeEffect(SessionInput.RefreshInstructionsResult)),
+                    ),
+                  )
+              : undefined,
             messages: (input) =>
               run(
                 Schema.decodeUnknownEffect(SessionInput.Messages)(input).pipe(

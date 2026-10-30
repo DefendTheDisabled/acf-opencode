@@ -12,6 +12,11 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/InstructionBuiltIns") {}
 
+/** ACF (CP-ocp-094): the date source's key and v1's wording. The front's date line is the session's start. */
+export const dateKey = Instructions.Key.make("core/date")
+export const started = (date: string) => `Session started: ${date}`
+export const dated = (date: string) => `Date is now: ${date}`
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -22,12 +27,12 @@ const layer = Layer.effect(
         Effect.succeed(
           Instructions.combine([
             Instructions.make({
-              key: Instructions.Key.make("core/date"),
+              key: dateKey,
               codec: Schema.toCodecJson(Schema.String),
               read: DateTime.nowAsDate.pipe(Effect.map((date) => date.toDateString())),
               render: {
-                initial: (date) => `Today's date: ${date}`,
-                changed: (_previous, date) => `Today's date is now: ${date}`,
+                initial: started,
+                changed: (_previous, date) => dated(date),
               },
             }),
             Instructions.make({
