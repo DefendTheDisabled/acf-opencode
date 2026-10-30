@@ -22,7 +22,13 @@ describe("selfCommand", () => {
   test("a Bun run from source forwards its start folder and env-file/install flags", () => {
     const flags = ["--cwd", folder, "--no-env-file", "--no-install", "--smol", "--conditions=browser"]
     expect(run(flags)).toEqual([process.execPath, "--cwd", folder, "--no-env-file", "--no-install", fixture])
-    expect(run([`--cwd=${folder}`, "--no-env-file"])).toEqual([process.execPath, "--cwd", folder, "--no-env-file", fixture])
+    expect(run([`--cwd=${folder}`, "--no-env-file"])).toEqual([
+      process.execPath,
+      "--cwd",
+      folder,
+      "--no-env-file",
+      fixture,
+    ])
   })
 
   test("a plain Bun run forwards nothing", () => {
