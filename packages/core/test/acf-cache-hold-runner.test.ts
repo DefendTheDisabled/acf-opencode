@@ -212,6 +212,14 @@ describe("enabled native runner cache-hold wiring", () => {
         }
         const active = yield* current.prompt("delegate work").pipe(Effect.forkScoped)
         yield* TestClock.adjust("10 seconds")
+        // A retry schedules its backoff only once the failed request returns, which can follow any single clock
+        // adjustment; keep advancing until the child starts (CP-ocp-094 preparation reads a little more first).
+        for (const _ of Array.from({ length: 60 })) {
+          if (yield* Deferred.isDone(run.entered)) break
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)))
+          if (yield* Deferred.isDone(run.entered)) break
+          yield* TestClock.adjust("1 second")
+        }
         yield* Effect.raceFirst(
           Deferred.await(run.entered),
           Fiber.join(active).pipe(Effect.andThen(Effect.die("runner ended before delegation"))),

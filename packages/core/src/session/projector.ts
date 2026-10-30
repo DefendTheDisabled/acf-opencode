@@ -712,8 +712,7 @@ const layer = Layer.effectDiscard(
         // ACF CP-ocp-094 R-9: with no state this event is a baseline, which rebuilds the front from current values,
         // so earlier non-date updates leave the model's view. Durable state decides, so replay agrees.
         if ((yield* InstructionState.current(db, event.data.sessionID)) === undefined) {
-          const retired = yield* InstructionState.retire(db, event.data.sessionID, event.durable.seq)
-          yield* SessionChangeLog.updated(db, event.data.sessionID, retired, event.durable.seq)
+          yield* InstructionState.retire(db, event.data.sessionID, event.durable.seq)
         }
         yield* run(db, event)
         yield* InstructionState.apply(db, event.data.sessionID, event.durable.seq, event.data.delta)
@@ -722,8 +721,7 @@ const layer = Layer.effectDiscard(
     // ACF CP-ocp-094: a plugin-requested refresh. Marks as S2 does, except rows carrying a date line.
     yield* bus.project(SessionEvent.InstructionsRefreshed, (event) =>
       Effect.gen(function* () {
-        const retired = yield* InstructionState.retire(db, event.data.sessionID, event.durable.seq)
-        yield* SessionChangeLog.updated(db, event.data.sessionID, retired, event.durable.seq)
+        yield* InstructionState.retire(db, event.data.sessionID, event.durable.seq)
         yield* InstructionState.advanceEpoch(db, event.data.sessionID, event.durable.seq)
       }),
     )

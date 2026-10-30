@@ -408,7 +408,56 @@ describe("CP-ocp-094 instruction refresh", () => {
   )
 })
 
+describe("CP-ocp-094 retirement edges", () => {
+  it.live("a date change needing no line is stored silently, so the other change stays retirable", () =>
+    Effect.gen(function* () {
+      const id = SessionSchema.ID.make("ses_refresh_silent")
+      const s = yield* setup(id, at(20))
+      yield* s.prepare
+      // A copied row already shows the 27th, while the stored date state is still the 26th.
+      yield* insertRow(id, Date.now(), {
+        text: InstructionBuiltIns.dated(day(27)),
+        metadata: { notice: "instructions", instructionSources: [dateKey] },
+      })
+      s.world.today = day(27)
+      s.world.agents = "A2"
+      yield* s.prepare
+      const last = instruction(yield* s.rows).at(-1)!
+      expect([last.text, last.metadata?.instructionSources]).toEqual(["AGENTS now A2", [agentsKey]])
+      expect(Object.keys((yield* InstructionState.current(s.db, id)) ?? {}).sort()).toEqual([agentsKey, dateKey].sort())
+      expect(yield* s.refresh).toEqual({ status: "refreshed", retired: 1 })
+    }),
+  )
+
+  it.live("a large refresh retires every update in bounded statements", () =>
+    Effect.gen(function* () {
+      const id = SessionSchema.ID.make("ses_refresh_large")
+      const s = yield* setup(id, at(20))
+      yield* s.prepare
+      for (const index of Array.from({ length: 1200 }, (_, index) => index))
+        yield* insertRow(id, Date.now(), {
+          text: `AGENTS now copy ${index}`,
+          metadata: { notice: "instructions", instructionSources: [agentsKey] },
+        })
+      expect(yield* s.refresh).toEqual({ status: "refreshed", retired: 1200 })
+      expect(texts(instruction(yield* s.rows).filter((row) => !marked(row)))).toEqual([
+        InstructionBuiltIns.dated(day(26)),
+      ])
+    }),
+  )
+})
+
 describe("CP-ocp-094 date lines", () => {
+  it.live("a session started today gets no date line", () =>
+    Effect.gen(function* () {
+      const id = SessionSchema.ID.make("ses_dates_today")
+      const s = yield* setup(id, at(26))
+      yield* s.prepare
+      expect(instruction(yield* s.rows)).toEqual([])
+      expect(yield* s.front).toContain(InstructionBuiltIns.started(day(26)))
+    }),
+  )
+
   it.live(
     "D2/D4/D10/D11: one line for an earlier start, a day change before the other change, the clock moved back",
     () =>

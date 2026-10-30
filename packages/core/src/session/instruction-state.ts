@@ -6,6 +6,7 @@ import type { Database } from "../database/database.js"
 import type { Bus } from "../bus.js"
 import { Instructions } from "../instructions/index.js"
 import { InstructionBuiltIns } from "../instructions/builtins.js"
+import { SessionChangeLog } from "./change-log.js"
 import { SessionEvent } from "./event.js"
 import { SessionSchema } from "./schema.js"
 import { InstructionBlobTable, InstructionStateTable, SessionMessageTable, SessionTable } from "./sql.js"
@@ -54,8 +55,8 @@ export const commit = Effect.fn("InstructionState.commit")(function* (
   instructions: Instructions.List,
   observation: Observation,
 ) {
-  // ACF CP-ocp-094: one observation publishes, in one batch, the baseline (first: it seeds the front), a date line of
-  // its own when the latest date in view is not today, and every other change rendered without the date.
+  // ACF CP-ocp-094: one observation publishes, in one batch, the baseline (first: it seeds the front), the date state
+  // (a line of its own when the latest date in view is not today, else silent), and every other change without it.
   const hash = observation.current[dateKey]
   const date =
     observation.today === undefined || hash === undefined
@@ -64,18 +65,21 @@ export const commit = Effect.fn("InstructionState.commit")(function* (
           latestDate(yield* dateTexts(db, observation.sessionID), yield* start(db, observation.sessionID))
         ? undefined
         : observation.today
+  const moved = observation.initial ? undefined : observation.delta[dateKey]
   const rest = Object.fromEntries(
-    Object.entries(observation.delta).filter(([key]) => !observation.initial && !(date && key === dateKey)),
+    Object.entries(observation.delta).filter(([key]) => !observation.initial && key !== dateKey),
   )
   // The rendered text is frozen into the durable event because re-rendering it
   // later would require the original Location-scoped instruction sources.
   const text =
-    Object.keys(rest).length === 0
-      ? ""
-      : yield* renderUpdateText(db, instructions, { ...observation, delta: omit(rest, dateKey) })
+    Object.keys(rest).length === 0 ? "" : yield* renderUpdateText(db, instructions, { ...observation, delta: rest })
   const items: ReadonlyArray<{ readonly delta: Instructions.Delta; readonly text?: string }> = [
     ...(observation.initial ? [{ delta: observation.delta }] : []),
-    ...(date && hash ? [{ delta: { [dateKey]: hash }, text: InstructionBuiltIns.dated(date) }] : []),
+    ...(date && hash
+      ? [{ delta: { [dateKey]: hash }, text: InstructionBuiltIns.dated(date) }]
+      : moved !== undefined
+        ? [{ delta: { [dateKey]: moved } }]
+        : []),
     ...(Object.keys(rest).length > 0 ? [{ delta: rest, ...(text.length > 0 ? { text } : {}) }] : []),
   ]
   const inputs = items.map(
@@ -92,6 +96,7 @@ export const commit = Effect.fn("InstructionState.commit")(function* (
   )
   const first = inputs[0]
   if (!first) return
+  if (inputs.length === 1) return yield* bus.publish(first[0], first[1], first[2])
   yield* bus.publishAll([first, ...inputs.slice(1)])
 })
 
@@ -147,20 +152,24 @@ const viewStart = Effect.fnUntraced(function* (db: DatabaseService, sessionID: S
   return row ? gte(SessionMessageTable.seq, row.seq) : undefined
 })
 
-/** Marks every earlier unretired non-date update with S2's mark; returns the marked row IDs. */
+/** Marks every earlier unretired non-date update with S2's mark and records the change; returns how many. */
 export const retire = Effect.fnUntraced(function* (db: DatabaseService, sessionID: SessionSchema.ID, seq: number) {
   const rows = yield* systemRows(db, sessionID, lt(SessionMessageTable.seq, seq))
   const ids = rows.filter((row) => kind(row) === "update").map((row) => row.id)
-  if (ids.length === 0) return ids
-  yield* db
-    .update(SessionMessageTable)
-    .set({
-      data: sql`json_set(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined', json_object('by', ${sessionID}, 'seq', ${seq}))`,
-    })
-    .where(inArray(SessionMessageTable.id, ids))
-    .run()
-    .pipe(Effect.orDie)
-  return ids
+  // Batches keep each statement within SQLite's bound-parameter limit.
+  for (const offset of Array.from({ length: Math.ceil(ids.length / 500) }, (_, index) => index * 500)) {
+    const batch = ids.slice(offset, offset + 500)
+    yield* db
+      .update(SessionMessageTable)
+      .set({
+        data: sql`json_set(${SessionMessageTable.data}, '$.metadata.instructionsRebaselined', json_object('by', ${sessionID}, 'seq', ${seq}))`,
+      })
+      .where(inArray(SessionMessageTable.id, batch))
+      .run()
+      .pipe(Effect.orDie)
+    yield* SessionChangeLog.updated(db, sessionID, batch, seq)
+  }
+  return ids.length
 })
 
 class Unchanged extends Error {}

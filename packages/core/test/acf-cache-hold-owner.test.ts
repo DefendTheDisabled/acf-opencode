@@ -58,6 +58,8 @@ const child = (id: string) => ({
 describe("cache-hold ownership and independent lifetimes", () => {
   for (const fixture of [
     { name: "initial baseline", initial: true, text: undefined, accepted: true },
+    // CP-ocp-094 D10: the initial batch's own date line belongs to the same admission.
+    { name: "initial date line", initial: true, text: "Date is now: Thu Oct 29 2026", accepted: true },
     { name: "textless ordinary update", initial: undefined, text: undefined, accepted: false },
     { name: "false initial", initial: false, text: undefined, accepted: false },
     { name: "string initial", initial: "true", text: undefined, accepted: false },

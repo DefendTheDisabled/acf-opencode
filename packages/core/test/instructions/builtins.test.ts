@@ -42,7 +42,7 @@ describe("InstructionBuiltIns", () => {
 
       expect(initialized.text).toBe(
         [
-          `Today's date: ${localDate(timestamp)}`,
+          `Session started: ${localDate(timestamp)}`,
           "",
           "Here is some useful information about the environment you are running in:",
           "<env>",
@@ -66,7 +66,7 @@ describe("InstructionBuiltIns", () => {
       yield* TestClock.setTime(timestamp + 24 * 60 * 60 * 1000)
       const refreshed = yield* readUpdate(yield* context.load(), initialized)
 
-      expect(refreshed.text).toBe(`Today's date is now: ${localDate(timestamp + 24 * 60 * 60 * 1000)}`)
+      expect(refreshed.text).toBe(`Date is now: ${localDate(timestamp + 24 * 60 * 60 * 1000)}`)
     }),
   )
 
