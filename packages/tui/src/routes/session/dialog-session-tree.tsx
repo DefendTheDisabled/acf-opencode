@@ -10,6 +10,7 @@ import { useRoute, useRouteData } from "../../context/route"
 import { useData } from "../../context/data"
 import { useClient } from "../../context/client"
 import { useClipboard } from "../../context/clipboard"
+import { useStorage } from "../../context/storage"
 import { useTheme } from "../../context/theme"
 import { useToast } from "../../ui/toast"
 import { useConfig } from "../../config"
@@ -104,15 +105,16 @@ export function sessionTreeRows(
 
 // ACF CP-ocp-095: fold each parent's fully idle subagent branches into one row after its active ones.
 const FOLD = "fold:"
-export type TreeFold = { key: string; count: number; last: number; open: boolean }
+export type TreeFold = { key: string; members: string[]; last: number; open: boolean }
 export type FoldedTreeRow =
   | (SessionTreeRow & { fold?: undefined; group?: string })
   | { fold: TreeFold; depth: number; prefix: string; session?: undefined; group?: undefined }
 
 /**
  * A branch is active while any session in it is (`active`) or while it holds the session on screen (`keep`). A fold
- * row's `key` is its parent's ID; `open` lists the expanded ones, whose branches then show beneath it unfolded, each
- * row carrying that key as its `group`. `count` is every session in the folded branches; `last`, their latest update.
+ * is a filter, not a level: its row stands at the depth of the branches it hides, and an open one (its `key`, the
+ * parent's ID, in `open`) shows them after it with the depth and connectors they have without a fold, each row
+ * carrying that key as its `group`. `members` is every session in the folded branches; `last`, their latest update.
  * A lone idle session with no subagents is shown as itself.
  */
 export function foldTreeRows(
@@ -161,19 +163,19 @@ export function foldTreeRows(
     const expanded = open.has(session.id)
     const latest = Math.max(...[...members.values()].map((item) => item.time.updated))
     rows.push({
-      fold: { key: session.id, count: members.size, last: latest, open: expanded },
+      fold: { key: session.id, members: [...members.keys()], last: latest, open: expanded },
       depth: depth + 1,
-      prefix: next + "└─ ",
+      prefix: next + (expanded ? "├─ " : "└─ "),
     })
-    if (expanded)
-      idle.forEach((child, index) => visit(child, depth + 2, next + "   ", index === idle.length - 1, session.id))
+    if (expanded) idle.forEach((child, index) => visit(child, depth + 1, next, index === idle.length - 1, session.id))
   }
   visit(root, 0, "", true)
   return rows
 }
 
 export function foldTitle(fold: TreeFold) {
-  return `${fold.open ? "▾" : "▸"} ${fold.count} inactive subagent${fold.count === 1 ? "" : "s"}`
+  const count = fold.members.length
+  return `${fold.open ? "▾" : "▸"} ${count} inactive subagent${count === 1 ? "" : "s"}`
 }
 
 /** Root rows keep their title; descendants read `Agent: title`, as v2's subagent panel names them. */
@@ -283,10 +285,14 @@ export function DialogSessionTree() {
         : (false as const)
   const ranks = new Map<string, number>()
   // CP-ocp-095: each session's activity when first seen, held like its rank so shown rows do not move while the tree
-  // is open; the expanded folds; and the fold each shown row belongs to.
+  // is open; the expanded folds; the fold each shown row belongs to and each fold's sessions. ctrl+a shows every
+  // branch, or folds them again, as it toggles v2's subagent panel; like that panel's filter, the choice lasts for
+  // this window.
   const active = new Map<string, boolean>()
   const [unfolded, setUnfolded] = createSignal<ReadonlySet<string>>(new Set())
+  const [filter, updateFilter] = useStorage().memory("session-tree-fold", { initial: { all: false } })
   let groups = new Map<string, string>()
+  let folds = new Map<string, string[]>()
   const live = (session: SessionInfo) =>
     data.session.status(session.id) === "running" || attention(session.id) !== false
   const treeRows = () => {
@@ -299,7 +305,7 @@ export function DialogSessionTree() {
         family,
         rootID(),
         (session) => ranks.get(session.id) ?? session.time.updated,
-        (session) => active.get(session.id) === true,
+        (session) => filter.all || active.get(session.id) === true,
         unfolded(),
         current.sessionID,
       )
@@ -327,6 +333,18 @@ export function DialogSessionTree() {
     const key = value.startsWith(FOLD) ? value.slice(FOLD.length) : expand ? undefined : groups.get(value)
     if (key) toggle(key, expand)
   }
+  // Every fold closes. The selected session stays selected; a fold's row gives way to its first session, and a session
+  // that folds away to its fold's row.
+  const showAll = () => {
+    const value = selection?.selected?.value
+    const first = value?.startsWith(FOLD) ? folds.get(value.slice(FOLD.length))?.[0] : undefined
+    updateFilter((draft) => (draft.all = !draft.all))
+    setUnfolded(new Set<string>())
+    options()
+    const fold = value && !first ? [...folds].find(([, members]) => members.includes(value))?.[0] : undefined
+    const next = first ?? (fold === undefined ? undefined : FOLD + fold)
+    if (next) selection?.moveTo(next)
+  }
   const [settled, setSettled] = createSignal(false)
   const [target, setTarget] = createSignal<string>()
   // A locale's morning day-period label can be wider than its evening one. This depends only on the clock setting.
@@ -341,6 +359,7 @@ export function DialogSessionTree() {
     if (!settled()) return []
     const rows = treeRows()
     groups = new Map(rows.flatMap((row) => (row.group && row.session ? [[row.session.id, row.group] as const] : [])))
+    folds = new Map(rows.flatMap((row) => (row.fold ? [[row.fold.key, row.fold.members] as const] : [])))
     // Dialog width less row chrome (12), stamp gap (1), short ID (13) and the widest clock stamp.
     const titleWidth = Math.max(
       16,
@@ -497,6 +516,13 @@ export function DialogSessionTree() {
               .interrupt({ sessionID: option.value })
               .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
           },
+        },
+        {
+          command: "session.tree.toggle-activity",
+          title: () => (filter.all ? "fold inactive" : "show all"),
+          bind: "ctrl+a",
+          selection: "none",
+          onTrigger: showAll,
         },
       ]}
     />

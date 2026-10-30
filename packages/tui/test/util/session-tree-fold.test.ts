@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test"
 import type { SessionInfo } from "@opencode/client"
-import { foldTitle, foldTreeRows, type FoldedTreeRow } from "../../src/routes/session/dialog-session-tree"
+import {
+  foldTitle,
+  foldTreeRows,
+  sessionTreeRows,
+  type FoldedTreeRow,
+} from "../../src/routes/session/dialog-session-tree"
 
 // ACF CP-ocp-095: which branches fold, what a fold row says, and what opening one shows.
 
@@ -49,20 +54,30 @@ test("idle branches fold after the active ones, at every level, counting every s
     "└─ ▸ 3 inactive subagents",
   ])
   const fold = rows().at(-1)!.fold!
-  expect(fold).toEqual({ key: "root", count: 3, last: 45, open: false })
+  expect(fold).toEqual({ key: "root", members: ["quiet", "quiet.child", "alone"], last: 45, open: false })
 })
 
-test("an open fold shows its branches beneath it in rank order, each row naming its fold", () => {
+test("an open fold shows its branches after it at their own depth, in rank order, each row naming its fold", () => {
   expect(show(rows(["root"]))).toEqual([
     "root",
     "├─ busy",
     "│  ├─ busy.run",
     "│  └─ ▸ 2 inactive subagents",
-    "└─ ▾ 3 inactive subagents",
-    "   ├─ quiet [root]",
-    "   │  └─ quiet.child [root]",
-    "   └─ alone [root]",
+    "├─ ▾ 3 inactive subagents",
+    "├─ quiet [root]",
+    "│  └─ quiet.child [root]",
+    "└─ alone [root]",
   ])
+})
+
+test("a fold is a filter: open folds, or every branch shown, give the plain tree's rows", () => {
+  const plain = sessionTreeRows(family, "root", rank).map((row) => `${row.depth} ${row.prefix}${row.session.id}`)
+  const open = rows(["root", "busy"]).flatMap((row) =>
+    row.fold ? [] : [`${row.depth} ${row.prefix}${row.session.id}`],
+  )
+  expect(open).toEqual(plain)
+  const all = rows([], undefined, new Set(family.map((session) => session.id)))
+  expect(all.map((row) => (row.fold ? "fold" : `${row.depth} ${row.prefix}${row.session.id}`))).toEqual(plain)
 })
 
 test("a running descendant keeps its whole branch, and the session on screen keeps its own", () => {
@@ -93,5 +108,5 @@ test("a lone idle session is shown as itself, not as a fold of one", () => {
     "│  └─ busy.idle1",
     "└─ alone",
   ])
-  expect(foldTitle({ key: "root", count: 1, last: 0, open: false })).toBe("▸ 1 inactive subagent")
+  expect(foldTitle({ key: "root", members: ["alone"], last: 0, open: false })).toBe("▸ 1 inactive subagent")
 })

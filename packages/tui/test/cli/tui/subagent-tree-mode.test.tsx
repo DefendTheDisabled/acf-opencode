@@ -202,9 +202,13 @@ test("CP-ocp-095 idle branches fold into one row; Right, Left and Enter open and
   const open1 = await app.waitForFrame((frame) => frame.includes("▾ 3 inactive subagents"))
   expect(copy.mock.calls).toHaveLength(0)
   expect(interrupted).toEqual([])
-  expect(line(open1, "Review caching plan")).toContain("   ├─ General: Review caching plan")
-  expect(line(open1, "Find call sites")).toContain("   │  └─ General: Find call sites")
-  expect(line(open1, "Plan rollout")).toContain("   └─ General: Plan rollout")
+  // Opened, the branches keep their own depth and connectors: they line up with Draft, after the fold row.
+  const column = (frame: string, text: string) => line(frame, text).indexOf(text)
+  const draft = column(open1, "├─ General: Draft test plan")
+  expect(column(open1, "├─ ▾ 3 inactive subagents")).toBe(draft)
+  expect(column(open1, "├─ General: Review caching plan")).toBe(draft)
+  expect(column(open1, "│  └─ General: Find call sites")).toBe(draft)
+  expect(column(open1, "└─ General: Plan rollout")).toBe(draft)
   // The same action on a session row copies its ID.
   app.mockInput.pressArrow("up")
   await clickAction(app, "copy ID")
@@ -233,6 +237,55 @@ test("CP-ocp-095 idle branches fold into one row; Right, Left and Enter open and
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
   await app.waitForFrame((frame) => frame.includes("▸ 3 inactive subagents"))
+})
+
+test("CP-ocp-095 ctrl+a shows every branch or folds them all again, for this window; the footer names it", async () => {
+  // Draft runs with two idle subagents of its own: a fold under Draft above the root's fold of Review, Find and Plan.
+  const records = [
+    ...structuredClone(family),
+    info("ses_drafta00IIIIIIII", "Draft step one", 21, ids.draft),
+    info("ses_draftb00JJJJJJJJ", "Draft step two", 22, ids.draft),
+  ]
+  const { app } = await open(ids.root, tree, undefined, {}, { records })
+  await app.waitForFrame((frame) => frame.includes("ctrl+p commands"))
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
+  const folded = (frame: string) =>
+    frame.includes("▸ 2 inactive subagents") && frame.includes("▸ 3 inactive subagents") && !frame.includes("▾")
+  await app.waitForFrame((frame) => folded(frame) && frame.includes("show all ctrl+a"))
+  // Rows: Root, Draft (the start), Draft's fold, the root's fold. On the root's fold, ctrl+a shows every branch and
+  // selects the fold's first session, Review; Up from there is Draft step one.
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressKey("a", { ctrl: true })
+  const all = await app.waitForFrame(
+    (frame) => frame.includes("Plan rollout") && frame.includes("fold inactive ctrl+a"),
+  )
+  expect(all).not.toContain("inactive subagents")
+  app.mockInput.pressArrow("up")
+  // Folding hides Draft step one, so its fold's row is selected, not the root's fold that takes its place: Enter
+  // opens Draft's fold.
+  app.mockInput.pressKey("a", { ctrl: true })
+  await app.waitForFrame((frame) => folded(frame) && frame.includes("show all ctrl+a"))
+  app.mockInput.pressEnter()
+  await app.waitForFrame((frame) => frame.includes("▾ 2 inactive subagents") && frame.includes("Draft step one"))
+  // Shown and folded again, every fold is closed.
+  app.mockInput.pressKey("a", { ctrl: true })
+  await app.waitForFrame((frame) => frame.includes("fold inactive ctrl+a"))
+  app.mockInput.pressKey("a", { ctrl: true })
+  await app.waitForFrame(folded)
+  // From the root's fold once more, Enter opens Review.
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressKey("a", { ctrl: true })
+  await app.waitForFrame((frame) => frame.includes("fold inactive ctrl+a"))
+  app.mockInput.pressEnter()
+  await app.waitForFrame((frame) => !frame.includes("Session Tree") && header(frame).includes("Review caching plan"))
+  // The choice lasts for the window: the tree reopens showing every branch.
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
+  const again = await app.waitForFrame((frame) => frame.includes("Session Tree") && frame.includes("Plan rollout"))
+  expect(again).toContain("fold inactive ctrl+a")
+  expect(again).not.toContain("inactive subagents")
 })
 
 test("CP-ocp-095 a folded session that starts leaves the fold; the idle rest stays folded", async () => {
