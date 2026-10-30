@@ -348,7 +348,8 @@ export function DialogSessionTree() {
     if (previous?.key === key) return previous.options
     const list = rows.map((row, index): DialogSelectOption<string> => {
       if (row.fold) {
-        const stamp = treeStamp(row.fold.last)
+        // Padded by a short ID's width so the stamp lines up with the session rows' stamps.
+        const stamp = treeStamp(row.fold.last) + " ".repeat(1 + stringWidth(formatSessionIdShort(row.fold.key)))
         return {
           title: titles[index]!,
           value: FOLD + row.fold.key,
