@@ -1532,7 +1532,10 @@ scenario("T-5 refusing attempts reuse the loaded snapshot window without a secon
   expect((yield* store.messages({ sessionID, order: "asc" })).length).toBeGreaterThan(0)
   expect(reads).toEqual([{ sessionID, order: "asc" }])
   reads.length = 0
-  yield* s.llm.push(TestLLM.text("Second answer", "read-count-second"), TestLLM.text("Third answer", "read-count-third"))
+  yield* s.llm.push(
+    TestLLM.text("Second answer", "read-count-second"),
+    TestLLM.text("Third answer", "read-count-third"),
+  )
   yield* s.runPrompt("Second question")
   yield* s.runPrompt("Third question")
   expect(s.requests).toHaveLength(3)
