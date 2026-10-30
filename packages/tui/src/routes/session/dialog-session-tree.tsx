@@ -282,26 +282,34 @@ export function DialogSessionTree() {
         ? ("question" as const)
         : (false as const)
   const ranks = new Map<string, number>()
-  // CP-ocp-095: each session's activity when first seen, held like its rank so rows do not move while the tree is
-  // open; the expanded folds; and the fold each shown row belongs to.
+  // CP-ocp-095: each session's activity when first seen, held like its rank so shown rows do not move while the tree
+  // is open; the expanded folds; and the fold each shown row belongs to.
   const active = new Map<string, boolean>()
   const [unfolded, setUnfolded] = createSignal<ReadonlySet<string>>(new Set())
   let groups = new Map<string, string>()
+  const live = (session: SessionInfo) =>
+    data.session.status(session.id) === "running" || attention(session.id) !== false
   const treeRows = () => {
     const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
     const now = Date.now()
     rankFamily(family, ranks, (session) => (data.session.status(session.id) === "running" ? now : session.time.updated))
-    for (const session of family)
-      if (!active.has(session.id))
-        active.set(session.id, data.session.status(session.id) === "running" || attention(session.id) !== false)
-    return foldTreeRows(
-      family,
-      rootID(),
-      (session) => ranks.get(session.id) ?? session.time.updated,
-      (session) => active.get(session.id) === true,
-      unfolded(),
-      current.sessionID,
-    )
+    for (const session of family) if (!active.has(session.id)) active.set(session.id, live(session))
+    const build = () =>
+      foldTreeRows(
+        family,
+        rootID(),
+        (session) => ranks.get(session.id) ?? session.time.updated,
+        (session) => active.get(session.id) === true,
+        unfolded(),
+        current.sessionID,
+      )
+    const rows = build()
+    // A session that is active now never stays hidden in a fold of inactive ones; a shown one keeps its place.
+    const shown = new Set(rows.flatMap((row) => (row.session ? [row.session.id] : [])))
+    const woke = family.filter((session) => !shown.has(session.id) && !active.get(session.id) && live(session))
+    if (woke.length === 0) return rows
+    for (const session of woke) active.set(session.id, true)
+    return build()
   }
   const rowValue = (row: FoldedTreeRow) => (row.fold ? FOLD + row.fold.key : row.session.id)
   const toggle = (key: string, expand = !unfolded().has(key)) => {
