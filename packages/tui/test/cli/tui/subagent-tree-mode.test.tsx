@@ -205,6 +205,7 @@ test("CP-ocp-095 idle branches fold into one row; Right, Left and Enter open and
   // Opened, the branches keep their own depth and connectors: they line up with Draft, after the fold row.
   const column = (frame: string, text: string) => line(frame, text).indexOf(text)
   const draft = column(open1, "├─ General: Draft test plan")
+  expect(draft).toBeGreaterThan(0)
   expect(column(open1, "├─ ▾ 3 inactive subagents")).toBe(draft)
   expect(column(open1, "├─ General: Review caching plan")).toBe(draft)
   expect(column(open1, "│  └─ General: Find call sites")).toBe(draft)

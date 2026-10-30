@@ -113,8 +113,9 @@ export type FoldedTreeRow =
 /**
  * A branch is active while any session in it is (`active`) or while it holds the session on screen (`keep`). A fold
  * is a filter, not a level: its row stands at the depth of the branches it hides, and an open one (its `key`, the
- * parent's ID, in `open`) shows them after it with the depth and connectors they have without a fold, each row
- * carrying that key as its `group`. `members` is every session in the folded branches; `last`, their latest update.
+ * parent's ID, in `open`) shows them after it at the depth they have without a fold, connected in the order shown,
+ * each row carrying that key as its `group`. Active and kept branches still come first, so only showing every branch
+ * is sure to give the plain tree. `members` is every session in the folded branches; `last`, their latest update.
  * A lone idle session with no subagents is shown as itself.
  */
 export function foldTreeRows(

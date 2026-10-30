@@ -70,14 +70,25 @@ test("an open fold shows its branches after it at their own depth, in rank order
   ])
 })
 
-test("a fold is a filter: open folds, or every branch shown, give the plain tree's rows", () => {
+test("a fold is a filter: open folds keep each row's depth, and showing every branch gives the plain tree", () => {
+  const line = (row: FoldedTreeRow) => (row.fold ? "fold" : `${row.depth} ${row.prefix}${row.session.id}`)
   const plain = sessionTreeRows(family, "root", rank).map((row) => `${row.depth} ${row.prefix}${row.session.id}`)
-  const open = rows(["root", "busy"]).flatMap((row) =>
-    row.fold ? [] : [`${row.depth} ${row.prefix}${row.session.id}`],
-  )
-  expect(open).toEqual(plain)
-  const all = rows([], undefined, new Set(family.map((session) => session.id)))
-  expect(all.map((row) => (row.fold ? "fold" : `${row.depth} ${row.prefix}${row.session.id}`))).toEqual(plain)
+  const everyone = new Set(family.map((session) => session.id))
+  expect(rows([], undefined, everyone).map(line)).toEqual(plain)
+  expect(rows([], "alone", everyone).map(line)).toEqual(plain)
+  // Here the active branches already lead the held order, so opening every fold gives the same rows.
+  expect(rows(["root", "busy"]).flatMap((row) => (row.fold ? [] : [line(row)]))).toEqual(plain)
+  // A low-ranked session kept on screen stays ahead of the open fold; connectors follow the rows as shown.
+  expect(show(rows(["root"], "alone"))).toEqual([
+    "root",
+    "├─ busy",
+    "│  ├─ busy.run",
+    "│  └─ ▸ 2 inactive subagents",
+    "├─ alone",
+    "├─ ▾ 2 inactive subagents",
+    "└─ quiet [root]",
+    "   └─ quiet.child [root]",
+  ])
 })
 
 test("a running descendant keeps its whole branch, and the session on screen keeps its own", () => {
