@@ -297,7 +297,6 @@ export const layer = Layer.effect(
       ]
       const base = LLM.request({
         model: model.model,
-        ...(refusing ? { metadata: { "opencode.notices.requestOnly": "refuse" } } : {}),
         http: {
           headers: {
             "x-opencode-session-id": session.id,

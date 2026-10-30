@@ -345,7 +345,6 @@ describe("CP-ocp-075 hook fixtures: owners, provider-filtered callbacks, cost li
         ])
         expect(anthropic.prepared.request.messages.some((message) => message.requestOnly === true)).toBe(false)
         expect(wireTexts(anthropic.body).join("\n")).toContain("[icm-like tag]")
-        expect(JSON.stringify(anthropic.body)).not.toContain("opencode.notices.requestOnly")
         const generic = yield* run("acme-gateway")
         expect(generic.ran).toEqual(["unfiltered-control"])
         expect(generic.seen["unfiltered-control"]).toEqual({

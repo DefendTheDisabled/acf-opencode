@@ -992,7 +992,6 @@ const t20hooks = (s: Scenario) =>
 const t20print = (request: LLMRequest, trace: T20Trace) =>
   Effect.gen(function* () {
     expect(trace.order).toEqual(["filter", "unknown", "builtin"])
-    expect(request.metadata?.["opencode.notices.requestOnly"]).toBe("refuse")
     expect(request.messages.every((message) => message.requestOnly !== true)).toBe(true)
     expect(trace.shared?.tail ?? []).toHaveLength(0)
     const compiled = yield* compileRequest(request)
@@ -10329,7 +10328,6 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     expect(requestTexts(s.requests[1])).toContain("Notice waiting at content-filter recovery")
     expect(requestTexts(s.requests[1])).toContain("Instruction changed at content-filter recovery")
     expect(requestTexts(s.requests[1])).not.toContain("Refused text")
-    expect(s.requests[1]!.metadata?.["opencode.notices.requestOnly"]).toBe("refuse")
   })
 
   for (const [selected, served] of [
@@ -10358,10 +10356,6 @@ describe("content-filter recovery (CP-ocp-053)", () => {
       expect(s.requests.map((request) => request.messages.some((message) => message.requestOnly === true))).toEqual([
         selected === "allow",
         served === "allow",
-      ])
-      expect(s.requests.map((request) => request.metadata?.["opencode.notices.requestOnly"])).toEqual([
-        selected === "refuse" ? "refuse" : undefined,
-        served === "refuse" ? "refuse" : undefined,
       ])
     })
 

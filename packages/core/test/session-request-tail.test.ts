@@ -95,9 +95,6 @@ describe("SessionModelRequest request tail (CP-ocp-063)", () => {
         })
         expect(prepared.request.messages).toHaveLength(kind === "primary" ? 3 : 5)
         expect(prepared.request.messages.at(-1)?.requestOnly).toBe(kind === "primary" ? undefined : true)
-        expect(prepared.request.metadata?.["opencode.notices.requestOnly"]).toBe(
-          kind === "primary" ? "refuse" : undefined,
-        )
       }
       expect(seen).toEqual([
         ["context", { requestOnly: "refuse", source: "plugin" }, "function"],
@@ -108,51 +105,64 @@ describe("SessionModelRequest request tail (CP-ocp-063)", () => {
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 
-  it.effect("CP-075 T-25 refusing Claude instruction updates lower in place; allow keeps native hold", () =>
-    Effect.gen(function* () {
-      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
-      const serving = SessionRunnerModel.resolved(
-        AnthropicMessages.route.model({ id: "claude-opus-5-5", provider: "anthropic" }),
-        {
-          capabilities: { tools: true, input: ["text"], output: ["text"] },
-          cost: [],
-          limit: { context: 200_000, output: 32_000 },
-        },
-      )
-      for (const refusing of [false, true]) {
-        const bodies: string[] = []
-        for (const retry of [false, true]) {
-          const messages = [
-            Message.user("before"),
-            Message.system("stored instruction update"),
-            Message.user("later input"),
-            ...(retry ? [Message.user("stored recovery notice")] : []),
-          ]
+  it.effect(
+    "CP-075 T-25 (DD-1 A) refusing Claude holds updates natively; from the first kept reply on, every request places them identically",
+    () =>
+      Effect.gen(function* () {
+        const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+        const serving = SessionRunnerModel.resolved(
+          AnthropicMessages.route.model({ id: "claude-opus-5-5", provider: "anthropic" }),
+          {
+            capabilities: { tools: true, input: ["text"], output: ["text"] },
+            cost: [],
+            limit: { context: 200_000, output: 32_000 },
+          },
+        )
+        // An update stored before the user's message; the first reply is refused and not kept, and its recovery
+        // notice is stored; the retry's reply is kept; then two more requests.
+        const first = [Message.user("before"), Message.system("stored instruction update"), Message.user("later input")]
+        const retry = [...first, Message.user("stored recovery notice")]
+        const kept = [
+          ...retry,
+          Message.make({ id: "msg_kept", role: "assistant", content: "kept reply" }),
+          Message.user("next"),
+        ]
+        const later = [
+          ...kept,
+          Message.make({ id: "msg_more", role: "assistant", content: "more" }),
+          Message.user("again"),
+        ]
+        const lowered: Block[][] = []
+        for (const messages of [first, retry, kept, later]) {
           const prepared = yield* requests.primary({
             ...input(messages),
-            model: { ...serving, notices: { default: refusing ? "refuse" : "allow" } },
+            model: { ...serving, notices: { default: "refuse" } },
           })
-          const compiled = yield* compileRequest(prepared.request)
-          expect(JSON.stringify(compiled.body)).not.toContain("opencode.notices.requestOnly")
-          bodies.push(
-            blocks(compiled.body)
-              .map((block) => block.text ?? "")
-              .join("\n"),
+          lowered.push(blocks((yield* compileRequest(prepared.request)).body))
+        }
+        const at = (body: Block[], text: string) =>
+          body.findIndex((block) => typeof block.text === "string" && block.text.includes(text))
+        for (const body of lowered) {
+          const updates = body.filter(
+            (block) => typeof block.text === "string" && block.text.includes("stored instruction update"),
           )
+          // A native system message, never text wrapped into a user turn.
+          expect(updates.map((block) => block.role)).toEqual(["system"])
         }
-        for (const body of bodies) {
-          const update = body.indexOf("stored instruction update")
-          const later = body.indexOf("later input")
-          expect(update).toBeGreaterThanOrEqual(0)
-          expect(later).toBeGreaterThanOrEqual(0)
-          expect(refusing ? update < later : update > later).toBe(true)
-        }
-        const update = bodies[1]!.indexOf("stored instruction update")
-        const recovery = bodies[1]!.indexOf("stored recovery notice")
-        expect(recovery).toBeGreaterThanOrEqual(0)
-        expect(refusing ? update < recovery : update > recovery).toBe(true)
-      }
-    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+        // Before a kept reply exists the update follows the latest user-side input, so the retry moves it past the
+        // recovery notice stored later (the accepted deviation).
+        expect(at(lowered[0]!, "stored instruction update")).toBeGreaterThan(at(lowered[0]!, "later input"))
+        expect(at(lowered[1]!, "stored instruction update")).toBeGreaterThan(at(lowered[1]!, "stored recovery notice"))
+        // From the first kept reply on, every request has the same blocks through the update.
+        const through = (body: Block[]) =>
+          JSON.stringify(
+            body
+              .slice(0, at(body, "stored instruction update") + 1)
+              .map((block) => ({ role: block.role, text: block.text })),
+          )
+        expect(through(lowered[2]!)).toBe(through(lowered[1]!))
+        expect(through(lowered[3]!)).toBe(through(lowered[2]!))
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 
   it.effect("T-9a every request hook sees an empty tail array", () =>
