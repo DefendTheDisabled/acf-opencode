@@ -170,11 +170,6 @@ const layer = Layer.effect(
       const cwd = input.cwd || location.directory
       const env = {
         ...process.env,
-        // bun-pty overlays inherited variables; omission cannot clear the launcher's runtime flags.
-        ...(process.env.OPENCODE_ACF_RUNTIME_BUN_OPTIONS !== undefined &&
-        process.env.BUN_OPTIONS === process.env.OPENCODE_ACF_RUNTIME_BUN_OPTIONS
-          ? { BUN_OPTIONS: "", OPENCODE_ACF_RUNTIME_BUN_OPTIONS: "" }
-          : {}),
         ...input.env,
         TERM: "xterm-256color",
         OPENCODE_TERMINAL: "1",

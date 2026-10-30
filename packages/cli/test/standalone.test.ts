@@ -2,32 +2,6 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { isolatedEnv } from "./fixture/environment"
-import { Effect } from "effect"
-import { Standalone } from "../src/services/standalone"
-import { withEnv } from "../../core/test/fixture/env"
-
-test("C6 standalone explicitly retains runtime Bun flags and marker", async () => {
-  await using root = await tmpdir("opencode-cli-c6-")
-  const file = path.join(root.path, "flags.json")
-  const flags = "--no-env-file --conditions=browser"
-  await Effect.runPromise(
-    withEnv({ BUN_OPTIONS: flags, OPENCODE_ACF_RUNTIME_BUN_OPTIONS: flags }, () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          yield* Standalone.start({
-            command: [
-              process.execPath,
-              "--no-env-file",
-              "-e",
-              `require("node:fs").writeFileSync(${JSON.stringify(file)}, JSON.stringify([process.env.BUN_OPTIONS, process.env.OPENCODE_ACF_RUNTIME_BUN_OPTIONS])); console.log(JSON.stringify({url:"http://127.0.0.1:1"})); process.stdin.resume()`,
-            ],
-          })
-          expect(yield* Effect.promise(() => Bun.file(file).json())).toEqual([flags, flags])
-        }),
-      ),
-    ),
-  )
-})
 
 test("standalone server exits when its owner is killed", async () => {
   // Windows can hold the server's files briefly after it exits; the fixture retries removal on EBUSY.

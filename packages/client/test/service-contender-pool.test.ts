@@ -6,25 +6,8 @@ import {
   spawnServiceContender,
 } from "../src/service-contender"
 import { defaultEnsureTiming } from "../src/service-timing"
-import { Effect } from "effect"
-import { withEnv } from "../../core/test/fixture/env"
 
 const spawned: ServiceContender[] = []
-
-test("C6 service respawn keeps inherited runtime Bun flags and marker", async () => {
-  const flags = "--no-env-file --conditions=browser"
-  await Effect.runPromise(
-    withEnv({ BUN_OPTIONS: flags, OPENCODE_ACF_RUNTIME_BUN_OPTIONS: flags }, () =>
-      Effect.promise(async () => {
-        const contender = spawn(
-          "console.error(JSON.stringify([process.env.BUN_OPTIONS, process.env.OPENCODE_ACF_RUNTIME_BUN_OPTIONS]))",
-        )
-        await finished(contender)
-        expect(JSON.parse(contender.stderr())).toEqual([flags, flags])
-      }),
-    ),
-  )
-})
 afterEach(() => {
   spawned.splice(0).forEach((contender) => {
     contender.release()

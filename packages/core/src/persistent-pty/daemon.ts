@@ -5,7 +5,6 @@ import path from "node:path"
 import { Cause, Data, Duration, Effect, Schema, Semaphore } from "effect"
 import type { Handoff } from "@opencode/schema/persistent-pty"
 import { Session } from "@opencode/schema/session"
-import { withoutRuntimeBunOptions } from "@opencode/util/runtime-bun-env"
 
 const ProtocolVersion = 7
 const MaxFrameBytes = 8 * 1024 * 1024
@@ -232,12 +231,11 @@ export const makeDaemonTransport = Effect.fn("PersistentPty.makeDaemonTransport"
     const child = yield* Effect.tryPromise({
       try: () =>
         new Promise<ReturnType<typeof spawn>>((resolve, reject) => {
-          const child = spawn(executable, ["daemon", "--runtime-dir", root, "--name", id], {
-            detached: true,
-            windowsHide: true,
-            stdio: "ignore",
-            env: withoutRuntimeBunOptions(process.env),
-          })
+          const child = spawn(
+            executable,
+            ["daemon", "--runtime-dir", root, "--name", id],
+            { detached: true, windowsHide: true, stdio: "ignore" },
+          )
           child.once("spawn", () => {
             child.unref()
             resolve(child)
