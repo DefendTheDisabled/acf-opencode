@@ -310,7 +310,7 @@ const layer = Layer.effect(
             )
             if (stored.status === "stored") rows.push(stored.row)
           })
-          const warning = SessionSnapshot.due(yield* store.messages({ sessionID, order: "asc" }).pipe(Effect.orDie))
+          const warning = SessionSnapshot.due(rows)
           if (warning) yield* add(warning.key, warning.text)
           if (stepLimitReached) yield* add(`max-steps:${turn.first}`, MAX_STEPS_PROMPT)
           const entries = yield* Effect.serviceOption(Config.Service).pipe(

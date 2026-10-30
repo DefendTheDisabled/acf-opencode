@@ -1510,6 +1510,59 @@ if (!t5input)
       180_000,
     )
 
+scenario("T-5 refusing attempts reuse the loaded snapshot window without a second history read", function* (s) {
+  s.notices = { default: "refuse" }
+  const failed = yield* t5turn(s, sessionID, "read-count-first")
+  const store = yield* SessionStore.Service
+  const reads: SessionStore.MessagesInput[] = []
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      const original = store.messages
+      Object.assign(store, {
+        messages: (input: SessionStore.MessagesInput) => {
+          reads.push(input)
+          return original(input)
+        },
+      })
+      return original
+    }),
+    (original) => Effect.sync(() => Object.assign(store, { messages: original })),
+  )
+  // The same instance must observe a real full-history read before its absence can mean anything.
+  expect((yield* store.messages({ sessionID, order: "asc" })).length).toBeGreaterThan(0)
+  expect(reads).toEqual([{ sessionID, order: "asc" }])
+  reads.length = 0
+  yield* s.llm.push(TestLLM.text("Second answer", "read-count-second"), TestLLM.text("Third answer", "read-count-third"))
+  yield* s.runPrompt("Second question")
+  yield* s.runPrompt("Third question")
+  expect(s.requests).toHaveLength(3)
+  expect(reads).toEqual([])
+  expect(snapshotWarnings(yield* t5rows(s)).map((row) => SessionNotice.marker(row.metadata)?.key)).toEqual([
+    `snapshot:${failed.id}`,
+  ])
+  expect(requestText(s.requests[1]!)).toContain("[Snapshot] Capture is failing")
+})
+
+scenario("T-5 a completed compaction starts snapshot cadence from the model's loaded window", function* (s) {
+  s.notices = { default: "refuse" }
+  yield* t5turn(s, sessionID, "before-compaction-1")
+  yield* t5turn(s, sessionID, "before-compaction-2")
+  const previous = snapshotWarnings(yield* t5rows(s))
+  expect(previous).toHaveLength(1)
+  yield* s.bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual" })
+  yield* s.bus.publish(SessionEvent.Compaction.Ended, { sessionID, reason: "manual", text: "Compacted history" })
+  const failed = yield* t5turn(s, sessionID, "after-compaction-1")
+  // The old warning would suppress this same-condition failure if cadence still scanned the whole session.
+  expect(SessionSnapshot.due(yield* t5rows(s))).toBeUndefined()
+  expect(snapshotWarnings(yield* t5rows(s))).toHaveLength(1)
+  yield* t5turn(s, sessionID, "after-compaction-2")
+  expect(snapshotWarnings(yield* t5rows(s)).map((row) => SessionNotice.marker(row.metadata)?.key)).toEqual([
+    SessionNotice.marker(previous[0]!.metadata)!.key,
+    `snapshot:${failed.id}`,
+  ])
+  expect(requestText(s.requests.at(-1)!)).toContain("[Snapshot] Capture is failing")
+})
+
 scenario("T-5 another session's success does not reset A before a new same-condition failure", function* (s) {
   s.notices = { default: "refuse" }
   yield* insertSession(otherSessionID)
