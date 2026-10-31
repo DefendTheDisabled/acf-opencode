@@ -1,16 +1,18 @@
 import { expect } from "bun:test"
 import { DateTime, Effect } from "effect"
+import type { SQL } from "drizzle-orm"
+import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { StoredRow } from "@opencode/plugin/effect/acf-context"
 import { ContextKept } from "@opencode/core/acf/context/kept"
 import { SessionHistory } from "@opencode/core/session/history"
 import { testEffect } from "../../lib/effect"
-import { append, graph, project, seed } from "./real-fixture"
+import { append, graph, observe, project, seed } from "./real-fixture"
 import { fixtureRows } from "./suite"
 
-// Q4 diagnostic: no production change and no simulated commit/compaction policy.
-// The pinned checkpoint insertion exercises the actual later kept-reader, not a native writer.
+// Q4 acceptance: metadata-only validity, then the actual later kept-reader.
+// The pinned checkpoint insertion is not a simulation of a native writer.
 const it = testEffect(graph)
 const user = (id: string, seq: number, text: string): StoredRow => ({
   seq,
@@ -20,8 +22,9 @@ const anchor = SessionMessage.ID.make("msg_q4_anchor")
 const consumer = SessionMessage.ID.make("msg_q4_consumer")
 const keep = SessionMessage.ID.make("msg_q4_keep")
 const omitted = "Q4 deliberately omitted original"
+const dialect = new SQLiteDialect()
 
-for (const mode of ["visible", "hidden", "retired", "consumed"] as const)
+for (const mode of ["visible", "hidden", "retired", "consumed", "consumed-crossing"] as const)
   it.effect(`Q4 D26 cut resolves and kept text never revives omitted rows (${mode})`, () =>
     Effect.gen(function* () {
       const raw = fixtureRows()
@@ -30,6 +33,7 @@ for (const mode of ["visible", "hidden", "retired", "consumed"] as const)
         user("msg_q4_before", 1, "old prefix"),
         user(anchor, 10, "omitted anchor"),
         user(consumer, 12, "omitted consumer anchor"),
+        user("msg_q4_crossing", 14, "omitted unrelated anchor"),
         user(keep, 15, "retained request"),
         user("msg_q4_omitted", 16, omitted),
         { seq: 30, message: { ...assistant.message, id: SessionMessage.ID.make("msg_q4_author") } },
@@ -64,12 +68,26 @@ for (const mode of ["visible", "hidden", "retired", "consumed"] as const)
             retire: ["p"],
           })).rejected,
         ).toEqual([])
-      if (mode === "consumed")
+      if (mode === "consumed" || mode === "consumed-crossing")
         expect(
           (yield* project(host, {
             author: { kind: "operator" },
             records: [{ kind: "carrier", id: "u", anchor: consumer, text: "consuming summary" }],
             supersede: [{ by: "u", ids: ["p"] }],
+          })).rejected,
+        ).toEqual([])
+      if (mode === "consumed-crossing")
+        expect(
+          (yield* project(host, {
+            author: { kind: "operator" },
+            records: [
+              {
+                kind: "carrier",
+                id: "q",
+                anchor: SessionMessage.ID.make("msg_q4_crossing"),
+                text: "unrelated summary",
+              },
+            ],
           })).rejected,
         ).toEqual([])
 
@@ -79,7 +97,23 @@ for (const mode of ["visible", "hidden", "retired", "consumed"] as const)
         (yield* SessionHistory.load(host.db, host.sessionID, "local")).some((row) => row.id === "msg_q4_omitted"),
       ).toBe(true)
       const first = loaded.entries.find((row) => row.message.id === keep)!.message
-      const cut = ContextKept.cut(first, loaded.presentation?.kept)
+      const queries: SQL[] = []
+      const cut = yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, loaded.presentation?.kept)
+      expect(queries).toHaveLength(mode === "retired" ? 1 : 0)
+      for (const query of queries) {
+        const statement = dialect.sqlToQuery(query).sql
+        expect(statement).toMatch(/^select "id" from "session_message"/)
+        expect(statement).not.toMatch(/\b(data|body|session_part)\b/)
+      }
+      expect(cut.candidates).toBe(mode === "consumed-crossing" ? 3 : 2)
+      expect(cut.keepID).toBe(mode === "consumed" || mode === "consumed-crossing" ? consumer : anchor)
+      expect(cut.cutID).toBe(
+        mode === "hidden" || mode === "retired"
+          ? keep
+          : mode === "consumed" || mode === "consumed-crossing"
+            ? "ctx_u"
+            : "ctx_p",
+      )
       // Visible p is the confusable positive. A hidden product must not create an unresolvable request cut.
       expect(loaded.entries.some((row) => row.message.id === cut.cutID)).toBe(true)
       const checkpoint = raw.find((row) => row.message.id === "msg_summary")!.message

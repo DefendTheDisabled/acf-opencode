@@ -467,7 +467,13 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
-      const split = splitConversation(messages, keep, background ? undefined : context.presentation?.kept)
+      const split = yield* splitConversation(
+        db,
+        context.session.id,
+        messages,
+        keep,
+        background ? undefined : context.presentation?.kept,
+      )
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -1104,7 +1110,13 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Pres
  * The newest messages within `keep` tokens, from `keepID` on, are kept verbatim beside the summary.
  * Undefined when there is nothing to compact.
  */
-const splitConversation = (messages: ReadonlyArray<PresentedMessage>, keep: number, facts?: ContextKept.Facts) => {
+const splitConversation = Effect.fnUntraced(function* (
+  db: Database.Interface["db"],
+  sessionID: SessionContext.Loaded["session"]["id"],
+  messages: ReadonlyArray<PresentedMessage>,
+  keep: number,
+  facts?: ContextKept.Facts,
+) {
   const entries = messages.flatMap((message) => {
     const text = SessionRecentText.messageToText(message)
     return text ? [{ message, text }] : []
@@ -1112,8 +1124,8 @@ const splitConversation = (messages: ReadonlyArray<PresentedMessage>, keep: numb
   if (entries.length === 0) return undefined
 
   const first = entries[recentStart(entries, keep, previousCompaction(messages))]
-  return ContextKept.cut(first?.message, facts)
-}
+  return yield* ContextKept.cut(db, sessionID, first?.message, facts)
+})
 
 /** The request without the retained tail, which starts at the message with ID `from`. */
 const withoutTail = (request: LLMRequest, from: PresentedMessage["id"] | undefined) => {

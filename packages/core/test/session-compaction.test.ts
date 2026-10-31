@@ -871,6 +871,87 @@ for (const carrier of [false, true])
     }),
   )
 
+for (const mode of ["hidden", "retired", "consumed"] as const)
+  it.effect(`D26 Q4 summary cut and kept load honor metadata when p is ${mode}`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const db = (yield* Database.Service).db
+      const bus = yield* Bus.Service
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) => editor.configure({ keep: 1_000 }))
+      const id = Session.ID.make(`ses_d26_q4_${mode}`)
+      const session = yield* insertSession(id)
+      const first = textUser("older exchange")
+      const anchor = textUser("omitted p anchor")
+      const consumer = textUser("omitted u anchor")
+      const kept = textUser(`retained Q4 request ${"x".repeat(760_000)}`)
+      const omitted = textUser("Q4 original must stay omitted")
+      const answer = measured("retained Q4 answer", 0)
+      yield* storeMessages(id, [first, anchor, consumer, kept, omitted, answer])
+      yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
+      const host = { db, bus, sessionID: id, rows: [] }
+      expect((yield* projectContext(host, { author: { kind: "operator" }, records: [
+        { kind: "carrier", id: "p", anchor: anchor.id, text: "old p summary" },
+        { kind: "omit", id: "po", intervals: [{ lo: 2, hi: 5 }], keep: [kept.id], unit: "p" },
+      ] })).rejected).toEqual([])
+      expect((yield* projectContext(host, mode === "hidden" ? {
+        author: { kind: "operator" }, records: [{ kind: "hideCarrier", id: "h", carrier: "p" }],
+      } : mode === "retired" ? {
+        author: { kind: "operator" }, records: [], retire: ["p"],
+      } : {
+        author: { kind: "operator" }, records: [{ kind: "carrier", id: "u", anchor: consumer.id, text: "new u summary" }],
+        supersede: [{ by: "u", ids: ["p"] }],
+      })).rejected).toEqual([])
+      const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
+      const context: SessionContext.Loaded = {
+        ...loaded(session, shown.entries.map((entry) => entry.message)), presentation: shown.presentation,
+      }
+      const inputID = SessionMessage.ID.create()
+      yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
+      expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(1)
+      expect(JSON.stringify(requests[0]!.messages)).not.toContain("retained Q4 request")
+      expect(JSON.stringify(requests[0]!.messages)).not.toContain("new u summary")
+      const raw = yield* SessionHistory.load(db, id, "latest")
+      expect(raw[0]?.metadata?.keepID).toBe(mode === "consumed" ? consumer.id : anchor.id)
+      const rebuilt = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
+      expect(rebuilt.presentation?.population.kept?.from).toBe(mode === "consumed" ? 3 : 2)
+      expect(rebuilt.entries[0]?.message.metadata?.recent).toContain("retained Q4 request")
+      expect(rebuilt.entries[0]?.message.metadata?.recent).not.toContain("Q4 original must stay omitted")
+    }),
+  )
+
+it.effect("D26 Q4 no-cut keeps no tail and summarizes the whole shown exchange", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const bus = yield* Bus.Service
+    const compaction = yield* SessionCompaction.Service
+    const id = Session.ID.make("ses_d26_q4_no_cut")
+    const session = yield* insertSession(id)
+    const anchor = textUser("omitted anchor")
+    const kept = textUser("whole shown exchange")
+    const answer = measured("whole shown answer", 0)
+    yield* storeMessages(id, [anchor, kept, answer])
+    yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
+    expect((yield* projectContext({ db, bus, sessionID: id, rows: [] }, { author: { kind: "operator" }, records: [
+      { kind: "carrier", id: "p", anchor: anchor.id, text: "hidden summary" },
+      { kind: "omit", id: "po", intervals: [{ lo: 1, hi: 2 }], keep: [kept.id], unit: "p" },
+      { kind: "hideCarrier", id: "h", carrier: "p" },
+    ] })).rejected).toEqual([])
+    const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
+    const context: SessionContext.Loaded = {
+      ...loaded(session, shown.entries.map((entry) => entry.message)), presentation: shown.presentation,
+    }
+    const inputID = SessionMessage.ID.create()
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
+    expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+    expect(JSON.stringify(requests[0]!.messages)).toContain("whole shown exchange")
+    expect(JSON.stringify(requests[0]!.messages)).toContain("whole shown answer")
+    expect((yield* SessionHistory.load(db, id, "latest"))[0]?.metadata?.keepID).toBeUndefined()
+  }),
+)
+
 it.effect("summary compaction past the ceiling keeps the conversation unchanged while the window fits", () =>
   Effect.gen(function* () {
     requests = []

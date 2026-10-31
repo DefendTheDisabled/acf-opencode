@@ -9,7 +9,7 @@ import type { Database } from "../../database/database.js"
 import type { SessionStored } from "../../session/stored.js"
 import type { ItemPositions } from "./identity.js"
 import type { LabelPlan } from "./labels.js"
-import { ContextKept } from "./kept.js"
+import type { ContextKept } from "./kept.js"
 import type { LabelTemplate } from "@opencode/plugin/effect/acf-context"
 import type { RecordEntry } from "./validate.js"
 import { lineage, type Lineage } from "./present.js"
@@ -184,7 +184,7 @@ export const build = Effect.fn("ContextLoad.build")(function* (
         watermark,
         labels: plan(shown, ordinals, state.template),
         items: ContextIdentity.items(rows.map((row) => row.message)),
-        kept: ContextKept.facts(shown, entries),
+        kept: { records, seqs: new Map(shown.map((row) => [row.message.id, row.seq])), windows, newest: watermark },
       } satisfies Presentation,
     }
   })
