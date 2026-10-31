@@ -105,7 +105,7 @@ export function present(
           return {
             ...message,
             content: message.content.map((item, index) =>
-              item.type === "text" && index === (record.target.ordinal ?? 0) ? { type: "text", text } : item,
+              item.type === "text" && index === record.target.ordinal ? { type: "text", text } : item,
             ),
           }
         if ("text" in message) return { ...message, text }

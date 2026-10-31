@@ -1,7 +1,7 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.6 (96ba97a8)",
+    "contract": "CP-ocp-097 v0.7 (7854115a)",
     "schema": "packages/schema/src/session-message.ts:304",
     "producers": ["packages/core/src/session/message-updater.ts", "packages/core/src/session/projector.ts:314"],
     "note": "Synthetic data in real encoded storage shapes. No production session or credentials. time fields are epoch milliseconds, decoded by the real schema before any test. Tool outputs are Content arrays; executed:true denotes hosted tools."
@@ -349,6 +349,28 @@
         "text": "The following shell command was executed by the user:\n<shell id=\"sh_fixture\" state=\"completed\" command=\"echo hi\">\nhi\n</shell>",
         "metadata": { "source": "shell", "shellID": "sh_fixture", "state": "completed", "truncated": false, "exit": 0 },
         "time": { "created": 26 }
+      }
+    },
+    {
+      "seq": 27,
+      "message": {
+        "id": "msg_multi_text",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          { "type": "reasoning", "text": "reason|", "native": { "signature": "reason" } },
+          { "type": "text", "text": "first|", "native": { "signature": "first" } },
+          {
+            "type": "tool",
+            "id": "multi",
+            "name": "read",
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "tool" }] },
+            "time": { "created": 27, "completed": 28 }
+          },
+          { "type": "text", "text": "last", "native": { "signature": "last" } }
+        ],
+        "time": { "created": 27, "completed": 28 }
       }
     },
     {
@@ -1420,6 +1442,156 @@
               ]
             }
           }
+        }
+      ]
+    },
+    {
+      "name": "assistant-text-ordinal-required",
+      "slice": "M1a",
+      "rows": ["msg_multi_text"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "missing",
+                "target": { "messageID": "msg_multi_text" },
+                "field": "text",
+                "value": "missing ordinal"
+              }
+            ]
+          },
+          "expectCodes": ["schema"]
+        }
+      ]
+    },
+    {
+      "name": "assistant-text-reasoning-ordinal-invalid",
+      "slice": "M1a",
+      "rows": ["msg_multi_text"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "reasoning",
+                "target": { "messageID": "msg_multi_text", "ordinal": 0 },
+                "field": "text",
+                "value": "not text"
+              }
+            ]
+          },
+          "expectCodes": ["unknown-target"]
+        }
+      ]
+    },
+    {
+      "name": "assistant-text-tool-ordinal-invalid",
+      "slice": "M1a",
+      "rows": ["msg_multi_text"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "tool",
+                "target": { "messageID": "msg_multi_text", "ordinal": 2 },
+                "field": "text",
+                "value": "not text"
+              }
+            ]
+          },
+          "expectCodes": ["unknown-target"]
+        }
+      ]
+    },
+    {
+      "name": "assistant-text-siblings-by-ordinal",
+      "slice": "M1a",
+      "rows": ["msg_multi_text"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "first",
+                "target": { "messageID": "msg_multi_text", "ordinal": 1 },
+                "field": "text",
+                "value": "A|"
+              },
+              {
+                "kind": "replace",
+                "id": "second",
+                "target": { "messageID": "msg_multi_text", "ordinal": 3 },
+                "field": "text",
+                "value": "B"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": { "rows": [{ "id": "msg_multi_text", "text": "reason|A|B", "proof": [null, null] }] }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "third",
+                "target": { "messageID": "msg_multi_text", "ordinal": 1 },
+                "field": "text",
+                "value": "C|"
+              }
+            ]
+          },
+          "expectCodes": ["duplicate-sibling"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "third",
+                "target": { "messageID": "msg_multi_text", "ordinal": 1 },
+                "field": "text",
+                "value": "C|"
+              }
+            ],
+            "supersede": [{ "by": "third", "ids": ["first"] }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "view",
+          "expect": {
+            "records": [
+              { "id": "first", "masked": true },
+              { "id": "second", "masked": false },
+              { "id": "third", "masked": false }
+            ]
+          }
+        },
+        {
+          "op": "present",
+          "expect": { "rows": [{ "id": "msg_multi_text", "text": "reason|C|B", "proof": [null, null] }] }
         }
       ]
     }

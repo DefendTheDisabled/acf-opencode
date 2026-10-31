@@ -306,14 +306,14 @@ export function validate(input: CommitInput, context: ValidationInput) {
           item.target.ordinal !== undefined
         )
           add("schema", item.id, "single-text row has no ordinal")
-        if (
-          item.field === "text" &&
-          (!message ||
-            (!("text" in message) &&
-              (message.type !== "assistant" ||
-                !message.content.some((part, index) => part.type === "text" && index === (item.target.ordinal ?? 0)))))
-        )
-          add("unknown-target", item.id)
+        if (item.field === "text") {
+          if (message?.type === "assistant") {
+            if (item.target.ordinal === undefined) add("schema", item.id, "assistant text requires an absolute ordinal")
+            if (item.target.ordinal !== undefined && message.content[item.target.ordinal]?.type !== "text")
+              add("unknown-target", item.id)
+          }
+          if (!message || (message.type !== "assistant" && !("text" in message))) add("unknown-target", item.id)
+        }
         if (item.field === "shell.output" && message?.type !== "shell") add("unknown-target", item.id)
         if (
           item.field === "tool.input"
@@ -353,11 +353,18 @@ export function validate(input: CommitInput, context: ValidationInput) {
   for (const entry of candidates) {
     const item = entry.record
     if (item.kind !== "replace" && item.kind !== "dropItem") continue
-    const key = `${item.target.messageID}:${item.target.callID ?? ("ordinal" in item.target ? item.target.ordinal : undefined) ?? 0}`
+    const message = byid.get(item.target.messageID)?.message
+    const target =
+      item.kind === "dropItem" || item.field.startsWith("tool.")
+        ? ["call", item.target.callID]
+        : item.field === "text" && message?.type === "assistant"
+          ? ["ordinal", item.target.ordinal]
+          : ["row"]
     const fields = item.kind === "dropItem" ? ["tool.input", "tool.output"] : [item.field]
     for (const field of fields) {
-      if (siblings.has(`${key}:${field}`)) add("duplicate-sibling", item.id)
-      siblings.add(`${key}:${field}`)
+      const key = JSON.stringify([item.target.messageID, target, field])
+      if (siblings.has(key)) add("duplicate-sibling", item.id)
+      siblings.add(key)
     }
   }
   const map = new Set<string>()

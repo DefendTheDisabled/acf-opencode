@@ -33,6 +33,7 @@ export interface LabelTemplate {
 export interface Target {
   readonly messageID: SessionMessage.ID
   readonly callID?: string
+  /** Required absolute content index for assistant text; absent on single-text rows. No default. */
   readonly ordinal?: number
 }
 interface RecordBase {
