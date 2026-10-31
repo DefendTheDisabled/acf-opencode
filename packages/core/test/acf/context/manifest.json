@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.20 (e6c946a8), plus Core lead U-1/M-1 ruling: consumed-unit lineage, atomic fork and Core-initiated retirement; follows b84b9ac57c",
+  "contract": "CP-ocp-097 v0.21 (4856d581): shared applicability runtime functions and native R-C4 fixture bindings; follows accepted 63b48a0eb2",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -17,6 +17,9 @@
   "native_fixture_fidelity": "The fake has a small structural window predicate, not an AI implementation. The outer native-fidelity.ts instrument compares it against the real upstream AI codec on every fixture native window, including malformed controls. No upstream AI source is exported; real Core uses upstream replayable().",
   "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
   "unit_applicability": "omit/non-recoverable replace/dropItem may link to a same-commit, same-author/group carrier. Stored anchorSeq remains original. Masks are structural; an unmasked linked record follows unmasked live presenting carriers through masked carrier superseders. With none reached it keeps its own anchor test. lineage(allUnretiredMetadata, population) takes flat id/kind/anchorSeq/supersedes/retired facts, including masked records, and reduces the DAG in O(records + edges). Live edges retain results keyed by absent retired carrier IDs; no retired history/body read is needed. applies(entry, population, index) is the shared unit gate; carriers also retain their own anchor bounds. In-force bodies must pass the same index as PresentOptions.lineage. Main and kept calls are separate; unlinked records, hideCarrier and owner retirement are unchanged.",
+  "applicability_runtime": "contains, lineage, applies and Lineage/LineageEntry live in plugin/src/effect/acf-context.ts with no runtime imports. The Promise SDK and existing Core module paths re-export the same function objects; metadata() remains Core-only. applies takes structural unit?/anchorSeq? facts, not RecordEntry. No export paths are added or removed.",
+  "applicability_build": "A one-file plugin tsconfig.context.json declaration project is referenced by Core source and package-build configs; the Core build script builds it before tsc -p. Core's existing rootDir/output layout is unchanged. shared-runtime.types.ts outside this export checks Core-path type equality plus wrong-value controls. These three build configs, build.ts and the compile-only guard are not portable-runtime inputs.",
+  "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq row other than an assistant without time.completed. The old completed-tail override is a negative control through the actual dispatcher. A native in-progress row after the binding necessarily also fails settledness: its omit reports after-author and not-settled. A separate omit reaching into an empty seq gap isolates after-author alone, with no production validation change.",
   "retirement_plan": "validate().retire includes explicit roots and all reached consumers, including already-retired ones, for earlier-author attribution. validate().closure and CommitResult.closure report only newly retired consumers. Apply the internal retire plan, not the public closure report. Permanent released/content-changed stamps are unchanged.",
   "core_retirement": "Only Core-initiated content-change retirement calls closure(entries, roots, {units:true}): expand every reached unit and continue through consumers transitively. Apply roots plus the returned IDs, upgrading owner/closure stamps to permanent content-changed, preserving existing permanent stamps; lifecycle IDs list only changed stamps. Owner retirement uses the default per-record closure.",
   "fork_units": "The carrier, every linked record and the carrier anchor as a target are copied whole or not at all. Per-record author/target eligibility is computed first, then any ineligible unit member excludes the entire unit. The test-only reopen driver models time.completed being cleared by reused session.step.started, not a full event replay.",
@@ -49,15 +52,15 @@
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
-      "sha256": "4bc8c6724643003efc64c41f8f5ad45947d7f692b80d0c5ce8f3542eeebe68ad"
+      "sha256": "cc5fbd9cb358bcb1f38e58a0abe50a4994ac0a9292a362556bd48dffe1db9e06"
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "4dad5e783a81f3e423cbaa116c7192eafc2d6c442303d9f900ed57dd56d5a635"
+      "sha256": "f6c5b62739ee2210aaeee0945a2069e258cee828b0ca9ec623449d21fed5fbb4"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
-      "sha256": "5b8cb1b5e67bbe57dcf82924ce931013e7f0144fba50f7f609897519b2ad695f"
+      "sha256": "20be5ed59b05c1c8a14d9a9d68fcc1de62ca7d299fcd9efa391d2aa9fdba06a1"
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
@@ -65,7 +68,7 @@
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
-      "sha256": "3a14489574515e4323f4b081fb59862d1b30a3d4660f93db49e640d4a848f515"
+      "sha256": "26784d826896104a5d44540c1d5c98a8a641b89d0aa7ff9e05cbe0b584af2d6d"
     },
     {
       "path": "packages/core/src/acf/context/labels.ts",
@@ -93,15 +96,15 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "4a50ea3780eb2fc231208f70ad0dcf976b3cc607b24c23b0ef3e8c08b44be712"
+      "sha256": "b02f85afa76123c3191cd070e1084af3b22d9e21cb34a3b2a75c8308448afdc1"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "a9554279d220672112afd8907310888ed03a418fc75f3a8ce400066121dde7c2"
+      "sha256": "9c2db18d09b53da15c0e83438f57bf06b2a22335930cc1aa07b9739445364ad3"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
-      "sha256": "c8cd28a99f5a973fc3409c34cd519f1cd11541518894528fa40e1defe2bf1eba"
+      "sha256": "d5a9924266464ba9d3d484ccce9df9451cae6cf71c72e7cddd457e9f8d15da76"
     },
     {
       "path": "packages/core/test/acf/context/audit-fixtures.json",

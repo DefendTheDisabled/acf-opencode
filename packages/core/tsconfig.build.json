@@ -7,5 +7,6 @@
     "outDir": "dist/types",
     "tsBuildInfoFile": null
   },
-  "include": ["src"]
+  "include": ["src"],
+  "references": [{ "path": "../plugin/tsconfig.context.json" }]
 }

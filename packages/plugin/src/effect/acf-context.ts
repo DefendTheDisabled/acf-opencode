@@ -1,5 +1,56 @@
+import type { RecordView, SeqInterval } from "./acf-context-types.js"
+
 export type * from "./acf-context-types.js"
 
 /** ACF context contract, independent of the OpenCode base version. */
 export const CONTEXT_API_VERSION = 1
 export const HOOK_BUDGETS = { preRender: 50, project: 100, floor: 100, prepared: 25, lifecycle: 1000 } as const
+
+export const contains = (intervals: readonly SeqInterval[], seq: number) =>
+  intervals.some((item) => item.lo <= seq && seq <= item.hi)
+
+/** Population-bound carrier applicability. Build once from all UNRETIRED metadata, including masked carriers.
+ * The validated supersede DAG is reduced in O(records + edges), without materializing transitive root sets.
+ * A missing key means no presenting carrier was reached, so a linked record keeps its own anchor test. */
+export type Lineage = ReadonlyMap<string, boolean>
+export type LineageEntry = Pick<RecordView, "id" | "kind" | "anchorSeq" | "supersedes" | "retired">
+export function lineage(records: readonly LineageEntry[], population: SeqInterval): Lineage {
+  const surviving = records.filter((entry) => !entry.retired)
+  const carriers = new Map(surviving.filter((entry) => entry.kind === "carrier").map((entry) => [entry.id, entry]))
+  const masked = new Set(surviving.flatMap((entry) => entry.supersedes))
+  const pending = new Map([...carriers.keys()].map((id) => [id, 0]))
+  // Keep target IDs even when their retired carrier is absent from this metadata read. They receive
+  // a presenting result, but cannot propagate any retired supersede edges of their own.
+  for (const entry of carriers.values())
+    for (const id of new Set(entry.supersedes)) pending.set(id, (pending.get(id) ?? 0) + 1)
+  const reached = new Map<string, { readonly found: boolean; readonly applicable: boolean }>()
+  const ready = [...pending.keys()].filter((id) => pending.get(id) === 0)
+  for (const id of ready) {
+    const entry = carriers.get(id)
+    const result =
+      entry && !masked.has(id)
+        ? { found: true, applicable: entry.anchorSeq !== undefined && contains([population], entry.anchorSeq) }
+        : (reached.get(id) ?? { found: false, applicable: false })
+    reached.set(id, result)
+    if (!entry) continue
+    for (const target of new Set(entry.supersedes)) {
+      const previous = reached.get(target)
+      reached.set(target, {
+        found: (previous?.found ?? false) || result.found,
+        applicable: (previous?.applicable ?? false) || result.applicable,
+      })
+      pending.set(target, pending.get(target)! - 1)
+      if (pending.get(target) === 0) ready.push(target)
+    }
+  }
+  return new Map([...reached].flatMap((entry) => (entry[1].found ? [[entry[0], entry[1].applicable] as const] : [])))
+}
+/** Unit gate for structurally live/unmasked records; use an index from the same snapshot and population.
+ * Unlinked records pass through. Carrier products also keep their separate own-anchor population bound. */
+export const applies = (
+  entry: { readonly unit?: string; readonly anchorSeq?: number },
+  population: SeqInterval,
+  lineage: Lineage,
+) =>
+  entry.unit === undefined ||
+  (lineage.get(entry.unit) ?? (entry.anchorSeq !== undefined && contains([population], entry.anchorSeq)))
