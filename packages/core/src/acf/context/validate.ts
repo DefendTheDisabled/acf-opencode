@@ -20,7 +20,7 @@ export interface RecordEntry {
   readonly authorSeq: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
-  /** Carrier anchor, also resolved onto linked records at commit; independent of the carrier's later liveness. */
+  /** Original carrier anchor resolved at commit; lineage changes applicability, never this stored seq. */
   readonly anchorSeq?: number
   readonly unit?: string
   readonly anchorTime?: SessionMessage.Info["time"]["created"]
@@ -56,11 +56,11 @@ const target = Schema.Struct({
 })
 const base = { id: Schema.NonEmptyString, meta: Schema.optional(Schema.Unknown) }
 // Kind, type and same-batch carrier identity are checked together below; this is not an opaque meta field.
-const unit = { unit: Schema.optional(Schema.Unknown) }
+const link = { unit: Schema.optional(Schema.Unknown) }
 const record = Schema.Union([
   Schema.Struct({
     ...base,
-    ...unit,
+    ...link,
     kind: Schema.Literal("omit"),
     intervals: Schema.Array(interval),
     keep: Schema.optional(Schema.Array(id)),
@@ -68,7 +68,7 @@ const record = Schema.Union([
   Schema.Struct({ ...base, kind: Schema.Literal("carrier"), anchor: id, text: Schema.String }),
   Schema.Struct({
     ...base,
-    ...unit,
+    ...link,
     kind: Schema.Literal("replace"),
     target,
     field: Schema.Literals(["text", "tool.input", "tool.output"]),
@@ -77,7 +77,7 @@ const record = Schema.Union([
   }),
   Schema.Struct({
     ...base,
-    ...unit,
+    ...link,
     kind: Schema.Literal("dropItem"),
     target: Schema.Struct({ messageID: id, callID: Schema.String }),
   }),
@@ -172,16 +172,35 @@ export const live = (entries: readonly RecordEntry[]) => {
   return entries.filter((item) => !item.retired && !masked.has(item.record.id))
 }
 
+/** Carrier plus every linked record, including retired members. IDs remain record IDs on fork. */
+export const unit = (entry: RecordEntry) =>
+  entry.unit ?? (entry.record.kind === "carrier" ? entry.record.id : undefined)
+
 /** All reached consumers, including already-retired ones, excluding the explicit roots.
+ * Core content-change retirement additionally expands every reached unit; owner retirement must not.
  * This is an attribution walk; validate().closure separately reports only newly retired records. */
-export function closure(entries: readonly RecordEntry[], ids: readonly string[]): string[] {
+export function closure(
+  entries: readonly RecordEntry[],
+  ids: readonly string[],
+  options: { readonly units?: boolean } = {},
+): string[] {
   const closed = new Set(ids)
+  const groups = new Map<string, string[]>()
+  if (options.units)
+    for (const entry of entries) {
+      const id = unit(entry)
+      if (id === undefined) continue
+      const members = groups.get(id) ?? []
+      members.push(entry.record.id)
+      groups.set(id, members)
+    }
+  const expanded = new Set<string>()
   for (;;) {
     const before = closed.size
     for (const entry of entries) {
       if (entry.supersedes.some((id) => closed.has(id))) closed.add(entry.record.id)
-      if (entry.effective.kind !== "carrier") continue
       if (
+        entry.effective.kind === "carrier" &&
         entries.some(
           (parent) =>
             closed.has(parent.record.id) &&
@@ -191,6 +210,11 @@ export function closure(entries: readonly RecordEntry[], ids: readonly string[])
         )
       )
         closed.add(entry.record.id)
+      const id = options.units && closed.has(entry.record.id) ? unit(entry) : undefined
+      if (id !== undefined && !expanded.has(id)) {
+        expanded.add(id)
+        for (const member of groups.get(id) ?? []) closed.add(member)
+      }
     }
     if (before === closed.size) return [...closed].filter((id) => !ids.includes(id))
   }

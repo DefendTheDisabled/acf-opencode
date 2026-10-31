@@ -24,7 +24,7 @@ import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { complement, contains, omitted } from "../../../src/acf/context/intervals.js"
 import { ordinals, plan } from "../../../src/acf/context/labels.js"
-import { applies, present, type PresentOptions } from "../../../src/acf/context/present.js"
+import { applies, lineage, metadata, present, type PresentOptions } from "../../../src/acf/context/present.js"
 import { closure, goals, keepOnly, live, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
 import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
@@ -386,10 +386,11 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const owner = active()
       const population = select(state.rows, input.boundary)
       const range = { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER }
+      const resolved = lineage(state.entries.map(metadata), range)
       const seqs = new Map(state.rows.map((row) => [row.message.id, row.seq]))
       const omissions = omitted(
         live(state.entries)
-          .filter((entry) => applies(entry, range))
+          .filter((entry) => applies(entry, range, resolved))
           .flatMap((entry) =>
             entry.effective.kind === "omit"
               ? [
@@ -449,7 +450,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     /** Models a target-content mismatch detected by Core, not an owner retirement. */
     async retire(ids: readonly string[]) {
-      const reached = new Set([...ids, ...closure(state.entries, ids)])
+      const reached = new Set([...ids, ...closure(state.entries, ids, { units: true })])
       const retired = new Set(
         state.entries
           .filter(
@@ -475,6 +476,17 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     append(row: StoredRow) {
       state.rows = [...state.rows, row].sort((a, b) => a.seq - b.seq)
       state.clock = Math.max(state.clock, row.seq)
+    },
+    /** Relevant stored-state projection of reused session.step.started (message-updater.ts:217-236).
+     * No body changes: this exercises the fork's non-monotone assistant settledness, not event replay. */
+    reopen(id: SessionMessage.ID) {
+      if (!state.rows.some((row) => row.message.id === id && row.message.type === "assistant"))
+        throw new Error("Reopening requires an existing assistant row")
+      state.rows = state.rows.map((row) =>
+        row.message.id === id && row.message.type === "assistant"
+          ? { ...row, message: { ...row.message, time: { ...row.message.time, completed: undefined } } }
+          : row,
+      )
     },
     reading(reading: Omit<Reading, "revision" | "attempt" | "seq">) {
       const row = state.rows.find(

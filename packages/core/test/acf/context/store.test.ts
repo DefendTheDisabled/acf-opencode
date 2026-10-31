@@ -28,7 +28,7 @@ import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextStaleBase } from "@opencode/core/acf/context/projector"
 import { ContextRecords } from "@opencode/core/acf/context/records"
 import { goals, validate } from "@opencode/core/acf/context/validate"
-import { applies } from "@opencode/core/acf/context/present"
+import { applies, lineage } from "@opencode/core/acf/context/present"
 import {
   ContextCommitTable,
   ContextLabelTable,
@@ -824,18 +824,21 @@ it.effect(
       expect(selected.map((entry) => [entry.unit, entry.anchorSeq, entry.record])).toEqual(
         records.slice(0, 2).map((record) => ["carrier", fixture.author.seq, record]),
       )
-      expect(applies(selected[0]!, { lo: fixture.author.seq + 1, hi: Number.MAX_SAFE_INTEGER })).toBe(false)
-      expect(applies(selected[0]!, { lo: fixture.author.seq, hi: Number.MAX_SAFE_INTEGER })).toBe(true)
-      yield* fixture.bus.publish(AcfContextEvent.Retired, {
-        sessionID: id,
-        ids: ["carrier"],
-        reason: "content-changed",
+      const outside = { lo: fixture.author.seq + 1, hi: Number.MAX_SAFE_INTEGER }
+      const inside = { lo: fixture.author.seq, hi: Number.MAX_SAFE_INTEGER }
+      expect(applies(selected[0]!, outside, lineage(selections, outside))).toBe(false)
+      expect(applies(selected[0]!, inside, lineage(selections, inside))).toBe(true)
+      // Owner retirement is per-record. Core content-change retirement instead expands the whole unit.
+      yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input((yield* fixture.store.session(id))!.revision, fixture.author),
+        retire: ["carrier"],
       })
       const surviving = yield* fixture.store.entries(id, ["linked"])
       expect(surviving[0]?.unit).toBe("carrier")
       expect(surviving[0]?.anchorSeq).toBe(fixture.author.seq)
-      expect(applies(surviving[0]!, { lo: 0, hi: Number.MAX_SAFE_INTEGER })).toBe(true)
       const light = yield* fixture.store.selections(id)
+      const whole = { lo: 0, hi: Number.MAX_SAFE_INTEGER }
+      expect(applies(surviving[0]!, whole, lineage(light, whole))).toBe(true)
       expect(light.some((entry) => entry.id === "carrier")).toBe(false)
       // Same real JSON-decoding path, opposite results: view reads these fields; per-load selection must not.
       yield* fixture.db
