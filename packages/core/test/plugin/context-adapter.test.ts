@@ -77,7 +77,7 @@ it.live("Promise context forwards all methods and hook values by reference and r
       async setup(context) {
         captured.api = context.context
         if (!context.context) throw new Error("Missing Promise context")
-        captured.registration = await context.context.register({
+        const registration: Parameters<PromiseDomain["register"]>[0] = {
           owner: "logical-icm",
           api: 1,
           owns: async (...args) => {
@@ -103,7 +103,13 @@ it.live("Promise context forwards all methods and hook values by reference and r
               hooks.push(["lifecycle", input])
             },
           },
+        }
+        // Plain JS can bypass the Promise-only type. Match the other SDK adapters without widening that type.
+        Reflect.set(registration, "owns", (...args: Parameters<typeof registration.owns>) => {
+          hooks.push(["owns", ...args])
+          return true
         })
+        captured.registration = await context.context.register(registration)
       },
     })
       .effect({ ...host, context: domain })
