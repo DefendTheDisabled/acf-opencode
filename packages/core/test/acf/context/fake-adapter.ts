@@ -1,0 +1,65 @@
+import type { StoredRow } from "../../../../plugin/src/promise/acf-context.js"
+import type { FloorResult, LifecycleEvent } from "../../../../plugin/src/promise/acf-context.js"
+import type { Session } from "@opencode/schema/session"
+import type { ForkInput } from "./fork.js"
+import { createFake } from "./fake.js"
+import { scripted } from "./fake-owner.js"
+import { facts, SESSION, template, type ContractAdapter, type Harness } from "./suite.js"
+
+export function fakeAdapter(): ContractAdapter {
+  const hosts = new WeakMap<Harness, ReturnType<typeof createFake>>()
+  const create = async (
+    rows: readonly StoredRow[],
+    enroll: boolean,
+    snapshot?: ReturnType<typeof createFake>["drive"] extends { snapshot(): infer T } ? T : never,
+    sessionID: Session.ID = SESSION,
+    fail = false,
+  ): Promise<Harness> => {
+    const observed = { invalidations: 0 }
+    const host = createFake(rows, {
+      sessionID,
+      snapshot,
+      invalidate: async () => {
+        observed.invalidations++
+      },
+    })
+    const script = { floor: {} as FloorResult }
+    const owner = scripted(fail ? { lifecycle: [{ kind: "throw" }] } : {})
+    await host.domain.register({
+      ...owner.registration,
+      labels: template,
+      hooks: { ...owner.registration.hooks, floor: async () => script.floor },
+    })
+    if (enroll) await host.drive.enroll(facts(0, sessionID))
+    const harness: Harness = {
+      ...host,
+      sessionID,
+      notices: () => owner.notices,
+      events: () =>
+        owner.calls.filter((entry) => entry.hook === "lifecycle").map((entry) => entry.input as LifecycleEvent),
+      drive: {
+        ...host.drive,
+        fork: async (input: ForkInput) => {
+          const copy = host.drive.fork(input)
+          const child = await create([], false, copy.snapshot, input.sessionID, input.failCallback)
+          await hosts.get(child)!.drive.lifecycle(copy.event)
+          return child
+        },
+      },
+      invalidations: () => observed.invalidations,
+      scriptFloor: (value: FloorResult) => {
+        script.floor = value
+      },
+    }
+    hosts.set(harness, host)
+    return harness
+  }
+  return {
+    create,
+    restart: async (host) => {
+      const original = hosts.get(host)
+      if (!original) throw new Error("not this adapter's host")
+      return create([], false, original.drive.snapshot(), host.sessionID)
+    },
+  }
+}
