@@ -194,6 +194,7 @@ export const messageEntries = Effect.fnUntraced(function* (
   MessageDecodeError
 > {
   const compaction = yield* latestCompaction(db, sessionID, boundary, before)
+  // Lazy; not executed when a source supplies rows.
   const read = db
     .select()
     .from(SessionMessageTable)

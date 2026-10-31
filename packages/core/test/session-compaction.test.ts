@@ -887,12 +887,15 @@ for (const mode of ["hidden", "retired", "consumed"] as const)
       const kept = textUser(`retained Q4 request ${"x".repeat(760_000)}`)
       const omitted = textUser("Q4 original must stay omitted")
       const answer = measured("retained Q4 answer", 0)
-      yield* storeMessages(id, [first, anchor, consumer, kept, omitted, answer])
+      const notice = SessionMessage.System.make({
+        id: SessionMessage.ID.create(), type: "system", text: "Q4 kept system notice", time: { created: DateTime.makeUnsafe(0) },
+      })
+      yield* storeMessages(id, [first, anchor, consumer, notice, kept, omitted, answer])
       yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
       const host = { db, bus, sessionID: id, rows: [] }
       expect((yield* projectContext(host, { author: { kind: "operator" }, records: [
         { kind: "carrier", id: "p", anchor: anchor.id, text: "old p summary" },
-        { kind: "omit", id: "po", intervals: [{ lo: 2, hi: 5 }], keep: [kept.id], unit: "p" },
+        { kind: "omit", id: "po", intervals: [{ lo: 2, hi: 6 }], keep: [kept.id], unit: "p" },
       ] })).rejected).toEqual([])
       expect((yield* projectContext(host, mode === "hidden" ? {
         author: { kind: "operator" }, records: [{ kind: "hideCarrier", id: "h", carrier: "p" }],
@@ -951,6 +954,47 @@ it.effect("D26 Q4 no-cut keeps no tail and summarizes the whole shown exchange",
     expect((yield* SessionHistory.load(db, id, "latest"))[0]?.metadata?.keepID).toBeUndefined()
   }),
 )
+
+for (const mode of ["keep-all", "flatten"] as const)
+  it.effect(`a carrier on the boundary checkpoint preserves previous-summary handling (${mode})`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const db = (yield* Database.Service).db
+      const bus = yield* Bus.Service
+      const compaction = yield* SessionCompaction.Service
+      const id = Session.ID.make(`ses_boundary_carrier_${mode}`)
+      const session = yield* insertSession(id)
+      const checkpoint = SessionMessage.CompactionCompleted.make({
+        id: SessionMessage.ID.create(), type: "compaction", status: "completed", reason: "manual",
+        summary: "PREVIOUS COVERAGE must remain the lead", metadata: { recent: "old verbatim" },
+        time: { created: DateTime.makeUnsafe(0) },
+      })
+      const messages = [checkpoint, textUser("covered old input"), ...(mode === "keep-all"
+        ? [measured("retained answer", 0)]
+        : [textUser(`older ${"o".repeat(900_000)}`), textUser(`newest ${"n".repeat(800_000)}`), measured("answer", 0)])]
+      yield* storeMessages(id, messages)
+      yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
+      expect((yield* projectContext({ db, bus, sessionID: id, rows: [] }, { author: { kind: "operator" }, records: [
+        { kind: "carrier", id: "c", anchor: checkpoint.id, text: "boundary block" },
+        { kind: "omit", id: "o", intervals: [{ lo: 1, hi: 2 }], unit: "c" },
+      ] })).rejected).toEqual([])
+      const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
+      expect(shown.entries.slice(0, 2).map((row) => row.message.id)).toEqual(["ctx_c", checkpoint.id])
+      const context: SessionContext.Loaded = { ...loaded(session, shown.entries.map((row) => row.message)), presentation: shown.presentation }
+      const inputID = SessionMessage.ID.create()
+      yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
+      expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(1)
+      if (mode === "keep-all") {
+        expect((yield* SessionHistory.load(db, id, "latest"))[0]?.metadata?.keepID).toBe(checkpoint.id)
+        return
+      }
+      expect(requests[0]!.messages[0]?.id).toBe(checkpoint.id)
+      expect(JSON.stringify(requests[0]!.messages[0])).toContain(checkpoint.summary)
+      expect(JSON.stringify(requests[0]!.messages[0])).not.toContain("old verbatim")
+      expect(requests[0]!.messages[1]?.id).toBeUndefined()
+    }),
+  )
 
 it.effect("summary compaction past the ceiling keeps the conversation unchanged while the window fits", () =>
   Effect.gen(function* () {
@@ -1846,6 +1890,34 @@ it.effect("automatic compaction swaps in the background summary without another 
       ].toSorted(),
     )
   }),
+)
+
+it.effect("a held summary is rejected when a new unit makes its kept start invalid", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const bus = yield* Bus.Service
+    const compaction = yield* enablePrecompute
+    const session = yield* insertSession(Session.ID.make("ses_precompute_unit_crosses_anchor"))
+    const history = precomputeHistory()
+    yield* storeMessages(session.id, history.due)
+    const started = yield* Deferred.make<void>()
+    beforeResponse = Deferred.succeed(started, undefined)
+    yield* compaction.precompute(Effect.succeed(loaded(session, history.near)))
+    yield* Deferred.await(started)
+    beforeResponse = Effect.void
+    yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: session.id, owner: "icm", api: 1, template: null })
+    expect((yield* projectContext({ db, bus, sessionID: session.id, rows: [] }, { author: { kind: "operator" }, records: [
+      { kind: "carrier", id: "p", anchor: history.near[2]!.id, text: "operator summary" },
+      { kind: "replace", id: "r", target: { messageID: history.anchor.id, ordinal: 0 }, field: "text", value: "pruned anchor text", unit: "p" },
+    ] })).rejected).toEqual([])
+    const shown = yield* SessionHistory.loadPresentedEntries(db, session.id, "latest")
+    const context: SessionContext.Loaded = { ...loaded(session, shown.entries.map((row) => row.message)), presentation: shown.presentation }
+    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(2)
+    expect(JSON.stringify(requests[1]!.messages)).toContain("Third answer")
+    expect((yield* SessionHistory.load(db, session.id, "latest"))[0]?.metadata?.keepID).not.toBe(history.anchor.id)
+  }).pipe(Effect.ensuring(Effect.sync(() => (beforeResponse = Effect.void)))),
 )
 
 it.effect("automatic compaction waits for a background summary still being written", () =>

@@ -21,7 +21,8 @@ const user = (id: string, seq: number): StoredRow => ({
   seq,
   message: { id: SessionMessage.ID.make(id), type: "user", text: id, time: { created: DateTime.makeUnsafe(0) } },
 })
-const setup = Effect.fn(function* (linked = true) {
+const ids = (shown: SessionHistory.Presented) => shown.entries.map((row) => row.message.id)
+const setup = Effect.fn(function* (linked = true, hi = 20) {
   const host = yield* seed([
     user("msg_before", 1),
     user(anchor, 10),
@@ -35,7 +36,13 @@ const setup = Effect.fn(function* (linked = true) {
       author: { kind: "operator" },
       records: [
         { kind: "carrier", id: "c", anchor, text: "summary" },
-        { kind: "omit", id: "o", intervals: [{ lo: 10, hi: 20 }], keep: [kept], ...(linked ? { unit: "c" } : {}) },
+        {
+          kind: "omit",
+          id: "o",
+          intervals: [{ lo: 10, hi }],
+          keep: hi >= 25 ? [kept, later] : [kept],
+          ...(linked ? { unit: "c" } : {}),
+        },
       ],
     })).rejected,
   ).toEqual([])
@@ -49,14 +56,16 @@ for (const carrier of [true, false])
       const host = yield* setup()
       const first = host.shown.entries.find((row) => row.message.id === (carrier ? "ctx_c" : kept))!.message
       const queries: SQL[] = []
-      expect(yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, host.facts)).toEqual({
+      expect(
+        yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, ids(host.shown), host.facts),
+      ).toEqual({
         keepID: anchor,
         cutID: "ctx_c",
         candidates: carrier ? 1 : 2,
       })
       expect(queries).toEqual([])
       if (carrier) return
-      expect(yield* ContextKept.cut(host.db, host.sessionID, first)).toEqual({
+      expect(yield* ContextKept.cut(host.db, host.sessionID, first, ids(host.shown))).toEqual({
         keepID: kept,
         cutID: kept,
         candidates: 0,
@@ -69,7 +78,9 @@ it.effect("D26 k0 already valid builds only the first candidate and never moves 
     const host = yield* setup()
     const first = host.shown.entries.find((row) => row.message.id === later)!.message
     const queries: SQL[] = []
-    expect(yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, host.facts)).toEqual({
+    expect(
+      yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, ids(host.shown), host.facts),
+    ).toEqual({
       keepID: later,
       cutID: later,
       candidates: 1,
@@ -83,7 +94,9 @@ it.effect("D26 no unit-linked records pays no lineage builds or metadata lookups
     const host = yield* setup(false)
     const first = host.shown.entries.find((row) => row.message.id === kept)!.message
     const queries: SQL[] = []
-    expect(yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, host.facts)).toEqual({
+    expect(
+      yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, ids(host.shown), host.facts),
+    ).toEqual({
       keepID: kept,
       cutID: kept,
       candidates: 0,
@@ -96,7 +109,9 @@ it.effect("D26 no chosen kept tail takes the whole request without a lineage bui
   Effect.gen(function* () {
     const host = yield* setup()
     const queries: SQL[] = []
-    expect(yield* ContextKept.cut(observe(host.db, queries), host.sessionID, undefined, host.facts)).toEqual({
+    expect(
+      yield* ContextKept.cut(observe(host.db, queries), host.sessionID, undefined, ids(host.shown), host.facts),
+    ).toEqual({
       keepID: undefined,
       cutID: undefined,
       candidates: 0,
@@ -110,7 +125,7 @@ it.effect("D26 chosen stored anchor with no remaining presented tail returns no 
     const host = yield* setup()
     const first = host.shown.entries.find((row) => row.message.id === "ctx_c")!.message
     expect(
-      yield* ContextKept.cut(host.db, host.sessionID, first, {
+      yield* ContextKept.cut(host.db, host.sessionID, first, ids(host.shown), {
         ...host.facts,
         seqs: new Map([...host.facts.seqs].filter((row) => row[1] < 10)),
       }),
@@ -118,10 +133,10 @@ it.effect("D26 chosen stored anchor with no remaining presented tail returns no 
   }),
 )
 
-it.effect("D26 checks the original kept population's index, not only the main index", () =>
+it.effect("D26 never descends below the main boundary for a unit active only in the old kept population", () =>
   Effect.gen(function* () {
-    const host = yield* setup()
-    const first = host.shown.entries.find((row) => row.message.id === kept)!.message
+    const host = yield* setup(true, 25)
+    const first = host.shown.entries.find((row) => row.message.id === later)!.message
     const main = { lo: 21, hi: Number.MAX_SAFE_INTEGER }
     const range = { lo: 10, hi: 20 }
     const facts = {
@@ -131,11 +146,13 @@ it.effect("D26 checks the original kept population's index, not only the main in
         kept: { population: range, index: lineage(host.facts.records, range) },
       },
     }
-    expect(yield* ContextKept.cut(host.db, host.sessionID, first, facts)).toEqual({
-      keepID: anchor,
-      cutID: "ctx_c",
-      candidates: 2,
+    const queries: SQL[] = []
+    expect(yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, ids(host.shown), facts)).toEqual({
+      keepID: undefined,
+      cutID: undefined,
+      candidates: 1,
     })
+    expect(queries).toEqual([])
   }),
 )
 
@@ -158,7 +175,7 @@ for (const first of ["z", "a"] as const)
       }
       const shown = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
       const message = shown.entries.find((row) => row.message.id === kept)!.message
-      expect(yield* ContextKept.cut(host.db, host.sessionID, message, shown.presentation!.kept)).toEqual({
+      expect(yield* ContextKept.cut(host.db, host.sessionID, message, ids(shown), shown.presentation!.kept)).toEqual({
         keepID: anchor,
         cutID: `ctx_${first}`,
         candidates: 2,
@@ -207,7 +224,13 @@ for (const kind of ["replace", "dropItem"] as const)
       const queries: SQL[] = []
       const message = shown.entries.find((row) => row.message.id === kept)!.message
       expect(
-        yield* ContextKept.cut(observe(host.db, queries), host.sessionID, message, shown.presentation!.kept),
+        yield* ContextKept.cut(
+          observe(host.db, queries),
+          host.sessionID,
+          message,
+          ids(shown),
+          shown.presentation!.kept,
+        ),
       ).toEqual({
         keepID: anchor,
         cutID: "ctx_c",
@@ -218,3 +241,26 @@ for (const kind of ["replace", "dropItem"] as const)
       expect(dialect.sqlToQuery(queries[0]!).sql).not.toMatch(/\b(data|body|session_part)\b/)
     }),
   )
+
+it.effect("D26 missing stored anchors fall back to a whole-request summary instead of dying", () =>
+  Effect.gen(function* () {
+    const host = yield* setup()
+    const first = {
+      id: "ctx_missing" as const,
+      type: "synthetic" as const,
+      text: "missing",
+      time: { created: DateTime.makeUnsafe(0) },
+    }
+    const queries: SQL[] = []
+    expect(
+      yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, [first.id], {
+        ...host.facts,
+        records: [],
+        seqs: new Map([[first.id, 99]]),
+        newest: 99,
+      }),
+    ).toEqual({ keepID: undefined, cutID: undefined, candidates: 0 })
+    expect(queries).toHaveLength(1)
+    expect(dialect.sqlToQuery(queries[0]!).sql).toMatch(/^select "id" from "session_message"/)
+  }),
+)

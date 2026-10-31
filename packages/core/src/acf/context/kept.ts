@@ -28,18 +28,24 @@ export const cut = Effect.fn("ContextKept.cut")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
   first: PresentedMessage | undefined,
+  carried: readonly PresentedMessage["id"][],
   facts?: Facts,
 ) {
-  if (!first) return { keepID: undefined, cutID: undefined, candidates: 0 }
+  const none = (candidates = 0) => ({ keepID: undefined, cutID: undefined, candidates })
+  if (!first) return none()
   const stored = Schema.is(SessionMessage.ID)(first.id) ? first.id : undefined
-  if (!facts) return { keepID: stored, cutID: stored, candidates: 0 }
+  if (!facts) return { keepID: stored, cutID: stored && carried.includes(stored) ? stored : undefined, candidates: 0 }
   const start =
     facts.seqs.get(first.id) ??
     facts.records.find((record) => record.kind === "carrier" && `ctx_${record.id}` === first.id)?.anchorSeq
-  if (start === undefined) return { keepID: stored, cutID: stored, candidates: 0 }
+  const boundary = facts.windows.main?.population.lo ?? 0
+  if (start === undefined || start < boundary) return none()
 
   const finish = Effect.fnUntraced(function* (seq: number, candidates: number) {
-    const shown = [...facts.seqs].find((row) => row[1] >= seq && row[1] <= facts.newest)
+    const shown = carried.find((id) => {
+      const rank = facts.seqs.get(id)
+      return rank !== undefined && rank >= seq && rank <= facts.newest
+    })
     const raw =
       seq === start && stored
         ? stored
@@ -55,8 +61,8 @@ export const cut = Effect.fn("ContextKept.cut")(function* (
           .get()
           .pipe(Effect.orDie)
     const keepID = known ?? row?.id
-    if (!keepID) return yield* Effect.die(new Error(`Missing stored kept anchor: ${sessionID}/${seq}`))
-    return { keepID, cutID: shown?.[0], candidates }
+    if (!keepID) return none(candidates)
+    return { keepID, cutID: shown, candidates }
   })
 
   const linked = facts.records.filter((record) => !record.masked && record.unit !== undefined)
@@ -87,6 +93,7 @@ export const cut = Effect.fn("ContextKept.cut")(function* (
       facts.records.flatMap((record) =>
         (record.kind === "carrier" || record.unit !== undefined) &&
         record.anchorSeq !== undefined &&
+        record.anchorSeq >= boundary &&
         record.anchorSeq < start
           ? [record.anchorSeq]
           : [],
@@ -107,5 +114,5 @@ export const cut = Effect.fn("ContextKept.cut")(function* (
     })
     if (valid) return yield* finish(seq, offset + 1)
   }
-  return yield* Effect.die(new Error(`No valid stored kept anchor: ${sessionID}/${start}`))
+  return none(anchors.length + 1)
 })

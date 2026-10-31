@@ -25,6 +25,10 @@ it.effect("population: actual upstream selector and predicate follow the named s
     ]
     for (const [boundary, seq, skipped] of choices) {
       const selected = yield* ContextPopulation.select(fixture.db, fixture.sessionID, boundary)
+      const supplied = fixture.rows
+        .map((row) => ({ id: row.message.id, type: row.message.type, seq: row.seq }))
+        .sort((left, right) => left.seq - right.seq)
+      expect(yield* ContextPopulation.select(fixture.db, fixture.sessionID, boundary, supplied)).toEqual(selected)
       expect(selected.population.boundary).toBe(seq)
       expect(selected.population.skipped).toEqual(skipped)
       expect(selected.population.kept).toEqual(seq === 40 ? { from: 35, to: 40 } : undefined)
@@ -46,6 +50,16 @@ it.effect("population: malformed native window recurses to the effective boundar
     ]
     const fixture = yield* seed(fixtureRows().filter((row) => ids.includes(row.message.id)))
     const selected = yield* ContextPopulation.select(fixture.db, fixture.sessionID, a)
+    expect(
+      yield* ContextPopulation.select(
+        fixture.db,
+        fixture.sessionID,
+        a,
+        fixture.rows
+          .map((row) => ({ id: row.message.id, type: row.message.type, seq: row.seq }))
+          .sort((left, right) => left.seq - right.seq),
+      ),
+    ).toEqual(selected)
     expect(selected.population).toEqual({ boundary: 90, skipped: [92, 95] })
     const latest = yield* ContextPopulation.select(fixture.db, fixture.sessionID, "latest")
     expect(latest.population).toEqual({ boundary: 95, skipped: [] })

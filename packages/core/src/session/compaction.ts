@@ -416,7 +416,11 @@ export const layer = Layer.effect(
         context.model.compaction?.type !== "native" &&
         index >= 0 &&
         tailTokens(context, index) <= tailLimit(settings.keep, budget)
-      if (!usable) {
+      const retained =
+        usable && context.presentation
+          ? yield* ContextKept.cut(db, context.session.id, context.messages[index], [], context.presentation.kept)
+          : undefined
+      if (!usable || (retained && retained.keepID !== held.keepID)) {
         yield* Fiber.interrupt(held.fiber)
         return undefined
       }
@@ -1089,9 +1093,9 @@ const tailTokens = (context: SessionContext.Loaded, index: number) =>
 const tailLimit = (keep: number, budget: number) =>
   Math.min(Math.max(keep * 2, PRECOMPUTED_TAIL_MIN), Math.floor(budget * PRECOMPUTED_TAIL_SHARE))
 
-/** History loads from the latest completed compaction, so a previous one is always the first message. */
+/** History loads from the latest completed compaction, so a previous one is always the first stored message. */
 const previousCompaction = (messages: ReadonlyArray<PresentedMessage>) => {
-  const [first] = messages
+  const first = messages.find((message) => !message.id.startsWith("ctx_"))
   return first?.type === "compaction" && first.status === "completed" ? first : undefined
 }
 
@@ -1124,7 +1128,7 @@ const splitConversation = Effect.fnUntraced(function* (
   if (entries.length === 0) return undefined
 
   const first = entries[recentStart(entries, keep, previousCompaction(messages))]
-  return yield* ContextKept.cut(db, sessionID, first?.message, facts)
+  return yield* ContextKept.cut(db, sessionID, first?.message, entries.map((entry) => entry.message.id), facts)
 })
 
 /** The request without the retained tail, which starts at the message with ID `from`. */

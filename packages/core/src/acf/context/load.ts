@@ -47,6 +47,7 @@ export interface Snapshot {
   readonly state: ContextStore.SessionState | undefined
   readonly records: readonly Metadata[]
   readonly entries?: readonly RecordEntry[]
+  readonly ordinals?: ReadonlyMap<StoredRow["message"]["id"], number | undefined>
 }
 interface Window {
   readonly population: SeqInterval
@@ -70,7 +71,7 @@ export const open = Effect.fn("ContextLoad.open")(function* (
   if (state?.owner === undefined || state.releasedSeq !== undefined) return
   const records = snapshot?.records ?? metadata(yield* ContextStore.selections(db, sessionID))
   if (!state.template && !records.some((record) => !record.masked)) return
-  return yield* build(db, sessionID, state, records, snapshot?.entries)
+  return yield* build(db, sessionID, state, records, snapshot?.entries, snapshot?.ordinals)
 })
 
 /** Caller supplies the one lean metadata read; no covered-ID arrays or historical bodies enter this path. */
@@ -80,24 +81,31 @@ export const build = Effect.fn("ContextLoad.build")(function* (
   state: ContextStore.SessionState,
   records: readonly Metadata[],
   supplied?: readonly RecordEntry[],
+  numbering?: Snapshot["ordinals"],
 ) {
   const tail = yield* db
     .select({
       seq: SessionMessageTable.seq,
-      type: SessionMessageTable.type,
-      completed: sql<unknown>`CASE WHEN ${SessionMessageTable.type}='assistant' THEN json_extract(${SessionMessageTable.data}, '$.time.completed') END`,
+      settled: sql<number | null>`(SELECT m.seq FROM session_message AS m
+        WHERE m.session_id=${sessionID} AND (m.type<>'assistant' OR json_extract(m.data,'$.time.completed') IS NOT NULL)
+        ORDER BY m.seq DESC LIMIT 1)`,
     })
     .from(SessionMessageTable)
     .where(eq(SessionMessageTable.session_id, sessionID))
     .orderBy(desc(SessionMessageTable.seq))
-    .limit(2)
-    .all()
+    .limit(1)
+    .get()
     .pipe(Effect.orDie)
-  const watermark = tail[0]?.seq ?? 0
-  const tailSeq = tail.find((row) => row.type !== "assistant" || row.completed !== null)?.seq ?? 0
-  const clock: { population: Population; intervals: readonly SeqInterval[] } = {
+  const watermark = tail?.seq ?? 0
+  const tailSeq = tail?.settled ?? 0
+  const clock: {
+    population: Population
+    intervals: readonly SeqInterval[]
+    skipped: readonly Pick<ContextOrdinals.RowKey, "seq" | "type">[]
+  } = {
     population: { boundary: 0, skipped: [] },
     intervals: [],
+    skipped: [],
   }
   // Recursion replaces the main slot; kept text has its own population-bound index. Neither is a body cache.
   const windows: { main?: Window; kept?: Window } = {}
@@ -149,10 +157,12 @@ export const build = Effect.fn("ContextLoad.build")(function* (
       }),
     observe: (boundary, rows, shown) => {
       const seqs = new Set(shown.map((row) => row.seq))
+      const skipped = rows.filter((row) => !seqs.has(row.seq))
+      clock.skipped = skipped.map((row) => ({ seq: row.seq, type: row.message.type }))
       clock.population = {
         ...clock.population,
         boundary,
-        skipped: rows.filter((row) => !seqs.has(row.seq)).map((row) => row.seq),
+        skipped: skipped.map((row) => row.seq),
       }
       const population = { lo: boundary, hi: Number.MAX_SAFE_INTEGER }
       clock.intervals = ContextSelection.intervals(records, population, index(population, "main"), watermark)
@@ -168,11 +178,13 @@ export const build = Effect.fn("ContextLoad.build")(function* (
       template: state.template,
     })
     const ordinals = state.template?.emit
-      ? yield* ContextOrdinals.resolve(
+      ? (numbering ??
+        (yield* ContextOrdinals.resolve(
           db,
           sessionID,
           rows.map((row) => ({ id: row.message.id, type: row.message.type, seq: row.seq })),
-        )
+          { intervals: clock.intervals, skipped: clock.skipped },
+        )))
       : new Map<StoredRow["message"]["id"], number | undefined>()
     return {
       entries: shown,

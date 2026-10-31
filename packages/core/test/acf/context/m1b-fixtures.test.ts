@@ -146,6 +146,7 @@ for (const fixture of cases.filter((fixture) => fixture.slice === "M1b")) {
                     host.db,
                     host.sessionID,
                     raw.map((row) => ({ id: row.message.id, seq: row.seq, type: row.message.type })),
+                    { intervals: [{ lo: 0, hi: raw.at(-1)?.seq ?? 0 }] },
                   ),
                   options: step.population ? { population: step.population } : {},
                 })

@@ -473,9 +473,7 @@ const layer = Layer.effect(
                     ...loaded,
                     messages: history.entries.map((entry) => entry.message),
                     presentation: history.presentation,
-                    watermark:
-                      history.presentation?.watermark ??
-                      history.entries.reduce((high, entry) => Math.max(high, entry.seq), 0),
+                    ...(history.presentation ? { watermark: history.presentation.watermark } : {}),
                   })),
                 ),
               )

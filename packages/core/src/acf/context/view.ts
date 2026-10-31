@@ -97,10 +97,13 @@ export const view = Effect.fn("ContextView.view")(function* (
         const state = yield* ContextStore.session(db, sessionID)
         const records = yield* ContextStore.records(db, sessionID, { bodies: options.bodies })
         const raw = yield* keys(db, sessionID)
-        const ordinals = yield* ContextOrdinals.resolve(db, sessionID, raw)
+        const ordinals = yield* ContextOrdinals.resolve(db, sessionID, raw, {
+          intervals: [{ lo: 0, hi: raw.at(-1)?.seq ?? 0 }],
+        })
         const described = describe(raw, ordinals)
         const snapshot: ContextLoad.Snapshot = {
           state,
+          ordinals,
           records: ContextLoad.metadata(
             records.filter((row) => !row.retired).map((row) => ({ ...row, target: row.targets[0] })),
           ),
@@ -127,7 +130,7 @@ export const view = Effect.fn("ContextView.view")(function* (
         const population =
           options.boundary === undefined
             ? undefined
-            : (yield* ContextPopulation.select(db, sessionID, options.boundary)).population
+            : (yield* ContextPopulation.select(db, sessionID, options.boundary, raw)).population
         return {
           revision: state?.revision ?? 0,
           ...(state?.owner ? { owner: state.owner } : {}),

@@ -7,6 +7,10 @@ import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { StoredRow } from "@opencode/plugin/effect/acf-context"
 import { ContextKept } from "@opencode/core/acf/context/kept"
 import { SessionHistory } from "@opencode/core/session/history"
+import { SessionRecentText } from "@opencode/core/session/recent-text"
+import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { testEffect } from "../../lib/effect"
 import { append, graph, observe, project, seed } from "./real-fixture"
 import { fixtureRows } from "./suite"
@@ -32,6 +36,15 @@ for (const mode of ["visible", "hidden", "retired", "consumed", "consumed-crossi
       const host = yield* seed([
         user("msg_q4_before", 1, "old prefix"),
         user(anchor, 10, "omitted anchor"),
+        {
+          seq: 11,
+          message: {
+            id: SessionMessage.ID.make("msg_q4_notice"),
+            type: "system",
+            text: "kept notice has no request ID",
+            time: { created: DateTime.makeUnsafe(0) },
+          },
+        },
         user(consumer, 12, "omitted consumer anchor"),
         user("msg_q4_crossing", 14, "omitted unrelated anchor"),
         user(keep, 15, "retained request"),
@@ -98,7 +111,16 @@ for (const mode of ["visible", "hidden", "retired", "consumed", "consumed-crossi
       ).toBe(true)
       const first = loaded.entries.find((row) => row.message.id === keep)!.message
       const queries: SQL[] = []
-      const cut = yield* ContextKept.cut(observe(host.db, queries), host.sessionID, first, loaded.presentation?.kept)
+      const carried = loaded.entries
+        .filter((row) => SessionRecentText.messageToText(row.message))
+        .map((row) => row.message.id)
+      const cut = yield* ContextKept.cut(
+        observe(host.db, queries),
+        host.sessionID,
+        first,
+        carried,
+        loaded.presentation?.kept,
+      )
       expect(queries).toHaveLength(mode === "retired" ? 1 : 0)
       for (const query of queries) {
         const statement = dialect.sqlToQuery(query).sql
@@ -116,6 +138,13 @@ for (const mode of ["visible", "hidden", "retired", "consumed", "consumed-crossi
       )
       // Visible p is the confusable positive. A hidden product must not create an unresolvable request cut.
       expect(loaded.entries.some((row) => row.message.id === cut.cutID)).toBe(true)
+      expect(loaded.entries.some((row) => row.message.id === "msg_q4_notice")).toBe(true)
+      const request = toLLMMessages(
+        loaded.entries.map((row) => row.message),
+        Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("q4") }),
+      )
+      expect(request.some((message) => message.id === cut.cutID)).toBe(true)
+      expect(request.some((message) => message.id === "msg_q4_notice")).toBe(false)
       const checkpoint = raw.find((row) => row.message.id === "msg_summary")!.message
       if (checkpoint.type !== "compaction" || checkpoint.status !== "completed") throw new Error("fixture checkpoint")
       yield* append(host, {

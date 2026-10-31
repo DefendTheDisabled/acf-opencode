@@ -4,6 +4,7 @@ import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
+import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { ContextRecord } from "@opencode/plugin/effect/acf-context"
 import { ContextLoad } from "@opencode/core/acf/context/load"
@@ -174,5 +175,58 @@ it.effect("stored watermark includes the in-flight assistant, while the author t
     const result = yield* built.render(selected)
     expect(result.presentation.watermark).toBe(rows.find((row) => row.message.id === "msg_tail")!.seq)
     expect(result.presentation.tailSeq).toBe(rows.find((row) => row.message.id === "msg_tools")!.seq)
+  }),
+)
+
+it.effect("binding scans back past a crashed assistant under a newer unsettled step", () =>
+  Effect.gen(function* () {
+    const source = fixtureRows().filter((row) => ["msg_tools", "msg_tail"].includes(row.message.id))
+    const tail = source.find((row) => row.message.id === "msg_tail")!
+    const rows = [
+      source.find((row) => row.message.id === "msg_tools")!,
+      ...[100, 101, 102].map((seq) => ({
+        seq,
+        message: {
+          ...tail.message,
+          id: SessionMessage.ID.make(`msg_unsettled_${seq}`),
+          time: { created: tail.message.time.created },
+        },
+      })),
+    ]
+    const host = yield* seed(rows)
+    yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
+    const shown = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "latest")
+    expect(shown.presentation?.watermark).toBe(102)
+    expect(shown.presentation?.tailSeq).toBe(source.find((row) => row.message.id === "msg_tools")!.seq)
+  }),
+)
+
+it.effect("messageEntries explicitly restores seq order when the optional row source returns reversed rows", () =>
+  Effect.gen(function* () {
+    const rows = fixtureRows().filter((row) =>
+      ["msg_user", "msg_text", "msg_tools", "msg_tail"].includes(row.message.id),
+    )
+    const host = yield* seed(rows)
+    yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
+    yield* commit(host, [{ kind: "carrier", id: "c", anchor: rows[0]!.message.id, text: "summary" }])
+    const state = (yield* ContextStore.session(host.db, host.sessionID))!
+    const built = yield* ContextLoad.build(host.db, host.sessionID, state, yield* metadata(host))
+    const supplied = { seqs: [] as number[] }
+    const source: ContextLoad.Source = {
+      ...built.source,
+      rows: (lo, hi) =>
+        built.source.rows!(lo, hi).pipe(
+          Effect.map((rows) => {
+            const reversed = rows.toReversed()
+            supplied.seqs = reversed.map((row) => row.seq)
+            return reversed
+          }),
+        ),
+    }
+    const selected = yield* SessionHistory.messageEntries(host.db, host.sessionID, "latest", undefined, source)
+    const expected = yield* SessionHistory.messageEntries(host.db, host.sessionID, "latest")
+    expect(supplied.seqs).toEqual([...supplied.seqs].sort((left, right) => right - left))
+    expect(supplied.seqs).not.toEqual(expected.map((row) => row.seq))
+    expect(selected).toEqual(expected)
   }),
 )

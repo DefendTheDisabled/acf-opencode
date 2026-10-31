@@ -16,11 +16,12 @@ export interface Selected {
   readonly rows: readonly RowKey[]
 }
 
-/** View uses the same selector and replay test as history. Only compaction bodies are decoded. */
+/** View supplies its full ordered key snapshot; selector/replay stay upstream's, with only compaction bodies decoded. */
 export const select = Effect.fn("ContextPopulation.select")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
   boundary: Boundary,
+  supplied?: readonly RowKey[],
   before?: number,
 ): Effect.fn.Return<Selected, MessageDecodeError> {
   const latest = yield* SessionHistory.latestCompaction(db, sessionID, boundary, before)
@@ -42,8 +43,8 @@ export const select = Effect.fn("ContextPopulation.select")(function* (
   )
   const first = decoded.find((row) => row.seq === latest?.seq)
   if (latest && first && !SessionHistory.replayable(first.message, boundary))
-    return yield* select(db, sessionID, boundary, latest.seq)
-  const rows = yield* db
+    return yield* select(db, sessionID, boundary, supplied, latest.seq)
+  const read = db
     .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq, type: SessionMessageTable.type })
     .from(SessionMessageTable)
     .where(
@@ -52,17 +53,20 @@ export const select = Effect.fn("ContextPopulation.select")(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
+  const rows = supplied ? supplied.filter((row) => row.seq >= (latest?.seq ?? 0)) : yield* read
   const native = decoded.findLast((row) => SessionHistory.isNativeCompaction(row.message))?.seq
   const replay = new Map(decoded.map((row) => [row.seq, SessionHistory.replayable(row.message, boundary)]))
   const keepID = first?.message.metadata?.keepID
   const keep =
     first && Schema.is(SessionMessage.ID)(keepID)
-      ? yield* db
-          .select({ seq: SessionMessageTable.seq })
-          .from(SessionMessageTable)
-          .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
-          .get()
-          .pipe(Effect.orDie)
+      ? supplied
+        ? supplied.find((row) => row.id === keepID)
+        : yield* db
+            .select({ seq: SessionMessageTable.seq })
+            .from(SessionMessageTable)
+            .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
+            .get()
+            .pipe(Effect.orDie)
       : undefined
   return {
     rows,
