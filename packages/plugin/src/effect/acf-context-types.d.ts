@@ -53,25 +53,27 @@ interface RecordBase {
   readonly id: string
   readonly meta?: unknown
 }
+/** A target-lifetime withholding cannot share a carrier's author lifetime. */
+type ReplacementLifetime =
+  | { readonly recoverable?: false; readonly unit?: string }
+  | { readonly recoverable: true; readonly unit?: never }
 export type ContextRecord = RecordBase &
   (
     | {
         readonly kind: "omit"
         readonly intervals: readonly SeqInterval[]
         readonly keep?: readonly SessionMessage.ID[]
-        /** Carrier record new in this commit; its stored anchor controls this record's load applicability. */
+        /** Carrier new in this commit, with the same author (and import group); its anchor controls applicability. */
         readonly unit?: string
       }
     | { readonly kind: "carrier"; readonly anchor: SessionMessage.ID; readonly text: string }
-    | {
+    | ({
         readonly kind: "replace"
         readonly target: ToolTarget
         readonly field: "tool.output"
         /** Model-visible text; file items kept (completed); error: whole result. */
         readonly value: string
-        readonly recoverable?: boolean
-        readonly unit?: string
-      }
+      } & ReplacementLifetime)
     | {
         readonly kind: "replace"
         readonly target: ToolTarget
@@ -80,14 +82,12 @@ export type ContextRecord = RecordBase &
         readonly recoverable?: never
         readonly unit?: string
       }
-    | {
+    | ({
         readonly kind: "replace"
         readonly target: TextTarget | RowTarget
         readonly field: "text"
         readonly value: string
-        readonly recoverable?: boolean
-        readonly unit?: string
-      }
+      } & ReplacementLifetime)
     | {
         readonly kind: "dropItem"
         readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
@@ -175,7 +175,7 @@ export interface RecordView {
   readonly supersedes: readonly string[]
   /** Carriers, and linked records taking their unit carrier's anchor at commit. */
   readonly anchorSeq?: number
-  /** Carrier record ID, copied verbatim. It may name an absent carrier after a target-lifetime withholding survives a cut. */
+  /** Carrier record ID, copied verbatim; the linked record shares its author/group and is never recoverable. */
   readonly unit?: string
   readonly masked: boolean
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: Revision }

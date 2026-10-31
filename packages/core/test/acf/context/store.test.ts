@@ -453,13 +453,13 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const fixture = yield* enrolled()
-      const normal: ContextRecord = {
+      const normal = {
         kind: "replace",
         id: "ordinary",
         target: { messageID: fixture.target.id },
         field: "text",
         value: "ordinary",
-      }
+      } satisfies ContextRecord
       const withholding: ContextRecord = { ...normal, id: "withholding", recoverable: true }
       yield* fixture.bus.publish(
         AcfContextEvent.Committed,
