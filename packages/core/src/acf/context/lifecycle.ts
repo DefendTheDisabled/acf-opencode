@@ -33,7 +33,7 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
   const state = yield* ContextStore.session(db, event.data.parentID)
   if (!state) return
   const rows = yield* db
-    .select()
+    .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
     .where(eq(SessionMessageTable.session_id, event.data.sessionID))
     .orderBy(asc(SessionMessageTable.seq))
@@ -125,10 +125,6 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
       )
       .run()
       .pipe(Effect.orDie)
-  // IDs and media references are stored representations: hash the child's native rows, not the parent's ID or hydrated bytes.
-  // Upstream copies child parts inline. Untargeted rows need no decode and cannot introduce a new fork failure.
-  const hashed = new Set(selected.flatMap((row) => row.content_hash?.map((item) => remap(item.target.messageID)) ?? []))
-  const decoded = new Map(rows.filter((row) => hashed.has(row.id)).map((row) => [row.id, ContextContent.decode(row)]))
   for (const chunk of Array.chunksOf(selected, 100))
     yield* db
       .insert(ContextRecordTable)
@@ -152,10 +148,11 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
             },
             retired_rev: retained ? row.retired_rev : null,
             retired_reason: retained ? row.retired_reason : null,
-            content_hash: row.content_hash?.map((item) => {
-              const target = { ...item.target, messageID: remap(item.target.messageID) }
-              return { target, hash: ContextContent.hash(decoded.get(target.messageID)!, target)! }
-            }),
+            // Content hashes exclude row IDs and selection metadata. Do not refresh a retired record's stale hash.
+            content_hash: row.content_hash?.map((item) => ({
+              ...item,
+              target: { ...item.target, messageID: remap(item.target.messageID) },
+            })),
           }
         }),
       )

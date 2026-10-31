@@ -671,17 +671,23 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     if (step.op === "reopen") {
       const row = (yield* rows(host)).find((row) => row.message.id === step.id)
       if (row?.message.type !== "assistant") throw new Error(`${name}: missing assistant`)
-      // Frozen fork-driver arrangement, like lifecycle.test.ts:298-303: only clear stored settledness.
-      // Step.Started additionally resets timestamps and invokes updateMessage's whole-row hash guard, which is
-      // NOT C0's metadata-only reopen stimulus. Do not conflate that additional runtime behavior with fork proof.
-      yield* host.db
-        .update(SessionMessageTable)
-        .set({ data: sql`json_remove(${SessionMessageTable.data}, '$.time.completed')` })
-        .where(eq(SessionMessageTable.id, row.message.id))
-        .run()
+      // v0.22 hashes content, not the envelope. Exercise the real reused-step producer and M1c's live guard.
+      const records = yield* host.store.records(host.id, { bodies: true })
+      const revision = (yield* host.store.session(host.id))!.revision
+      const event = yield* host.bus.publish(SessionEvent.Step.Started, {
+        sessionID: host.id,
+        assistantMessageID: row.message.id,
+        agent: ContextFixture.agent,
+        model: ContextFixture.model,
+        started: 1000,
+      })
       const updated = (yield* host.raw.message(row.message.id))?.message
       if (updated?.type !== "assistant") throw new Error("Expected reopened native assistant")
-      equal(updated.time.completed, undefined, "stored reopen arrangement clears completed")
+      equal(updated.time.completed, undefined, "native reopen clears completed")
+      equal(updated.content, row.message.content, "native reopen preserves model-visible content")
+      equal(ContextLifecycle.fact(event), undefined, "envelope-only reopen does not retire records")
+      equal(yield* host.store.records(host.id, { bodies: true }), records, "native reopen preserves records")
+      equal((yield* host.store.session(host.id))!.revision, revision, "native reopen preserves context revision")
       continue
     }
     if (step.op === "release") {
