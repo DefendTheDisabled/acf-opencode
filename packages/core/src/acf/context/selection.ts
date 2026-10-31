@@ -28,7 +28,7 @@ export const applicable = (record: Record, window: SeqInterval) =>
   (record.kind !== "carrier" && record.unit === undefined) ||
   (record.anchorSeq !== undefined && contains([window], record.anchorSeq))
 
-export const active = (records: readonly Record[], window: SeqInterval) =>
+export const active = <T extends Record>(records: readonly T[], window: SeqInterval): T[] =>
   records.filter((record) => !record.masked && applicable(record, window))
 
 export const intervals = (records: readonly Record[], window: SeqInterval) =>

@@ -14,6 +14,7 @@ import { SessionRecentText } from "./recent-text.js"
 import { SessionMessageTable, SessionPartTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import type { ContextLoad } from "../acf/context/load.js"
 
 type DatabaseService = Database.Interface["db"]
 
@@ -181,44 +182,52 @@ export const decodeMessageRowsWithRefs = Effect.fnUntraced(function* (
   )
 })
 
-const messageEntries = Effect.fnUntraced(function* (
+export const messageEntries = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
   before?: number,
+  source?: ContextLoad.Source,
 ): Effect.fn.Return<
   ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
   MessageDecodeError
 > {
   const compaction = yield* latestCompaction(db, sessionID, boundary, before)
-  const rows = yield* db
-    .select()
-    .from(SessionMessageTable)
-    .where(
-      and(
-        eq(SessionMessageTable.session_id, sessionID),
-        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
-      ),
-    )
-    .orderBy(asc(SessionMessageTable.seq))
-    .all()
-    .pipe(Effect.orDie)
+  const rows = source?.rows
+    ? yield* source.rows(compaction?.seq ?? 0)
+    : yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+          ),
+        )
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+        .pipe(Effect.orDie)
   const decoded = yield* Effect.forEach(
     yield* SessionBlob.hydrate(db, yield* withParts(db, rows)),
     (row) => decodeMessageRow(row).pipe(Effect.map((message) => ({ seq: row.seq, message }))),
     { concurrency: 1 },
   )
+  if (source?.rows) decoded.sort((a, b) => a.seq - b.seq)
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
   const start = decoded[0]
   if (compaction && start && !replayable(start.message, boundary))
-    return yield* messageEntries(db, sessionID, boundary, compaction.seq)
-  const entries = compaction ? yield* withRecentText(db, sessionID, decoded) : decoded
+    return yield* messageEntries(db, sessionID, boundary, compaction.seq, source)
+  const entries = compaction ? yield* withRecentText(db, sessionID, decoded, source) : decoded
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline
   // at sequence 0 but retain parent sequences, so the copied checkpoint still retires them.
   const native = entries.findLast((entry) => isNativeCompaction(entry.message))
   // Skipped native checkpoints are not textual summaries. Their original transcript remains available.
-  return entries.filter((entry) => included(entry.message.type, entry.seq, native?.seq, replayable(entry.message, boundary)))
+  const shown = entries.filter((entry) =>
+    included(entry.message.type, entry.seq, native?.seq, replayable(entry.message, boundary)),
+  )
+  source?.observe(compaction?.seq ?? 0, entries, shown)
+  return shown
 })
 
 /** Upstream's post-selection predicate, shared with metadata-only population reads. */
@@ -234,6 +243,7 @@ const withRecentText = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   entries: ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
+  source?: ContextLoad.Source,
 ) {
   const first = entries[0]
   const compaction = first?.message
@@ -247,22 +257,31 @@ const withRecentText = Effect.fnUntraced(function* (
     .get()
     .pipe(Effect.orDie)
   if (!start) return entries
-  const rows = yield* db
-    .select()
-    .from(SessionMessageTable)
-    .where(
-      and(
-        eq(SessionMessageTable.session_id, sessionID),
-        gte(SessionMessageTable.seq, start.seq),
-        lt(SessionMessageTable.seq, first.seq),
-      ),
-    )
-    .orderBy(asc(SessionMessageTable.seq))
-    .all()
-    .pipe(Effect.orDie)
+  const rows = source?.rows
+    ? yield* source.rows(start.seq, first.seq - 1)
+    : yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            gte(SessionMessageTable.seq, start.seq),
+            lt(SessionMessageTable.seq, first.seq),
+          ),
+        )
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+        .pipe(Effect.orDie)
   // The recent text names attachments by mime and name only, so their bytes are never read.
-  const kept = yield* Effect.forEach(yield* withParts(db, rows), decodeStoredRow, { concurrency: 1 })
-  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
+  const ordered = source?.rows ? [...rows].sort((a, b) => a.seq - b.seq) : rows
+  const kept = yield* Effect.forEach(yield* withParts(db, ordered), decodeStoredRow, { concurrency: 1 })
+  const rendered = source
+    ? yield* source.recent(
+        kept.map((message, index) => ({ seq: ordered[index]!.seq, message })),
+        { lo: start.seq, hi: first.seq - 1 },
+      )
+    : kept
+  const recent = rendered.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
   return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
 })
 
