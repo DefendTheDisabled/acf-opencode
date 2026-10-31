@@ -21,11 +21,13 @@ import { AgentNotFoundError } from "./error.js"
 import { SessionContentFilter } from "./content-filter.js"
 import { SessionHistory } from "./history.js"
 import { InstructionEntry } from "./instruction-entry.js"
-import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import type { ContextLoad } from "../acf/context/load.js"
+import { ContextOwners } from "../acf/context/owners.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
@@ -54,10 +56,11 @@ export interface Loaded {
   readonly selected?: SessionRunnerModel.Resolved
   /** The selected model's content-filter plan, when configured. */
   readonly plan?: FilterPlan
-  /** The highest `seq` among the history entries this request consumes. */
+  /** Stored tail seq, including a row hidden by context records. */
   readonly watermark?: number
   readonly initial: ReadonlyArray<Instructions.Rendered>
-  readonly messages: ReadonlyArray<SessionMessage.Info>
+  readonly messages: ReadonlyArray<PresentedMessage>
+  readonly presentation?: ContextLoad.Presentation
   readonly tools: Tool.Snapshot
 }
 
@@ -114,6 +117,7 @@ const layer = Layer.effect(
     const store = yield* SessionStore.Service
     const registry = yield* Tool.Service
     const filter = yield* SessionContentFilter.Service
+    const owners = yield* ContextOwners.Service
 
     const resolveModel = (session: SessionSchema.Info) => models.resolve(session, model.available)
 
@@ -249,6 +253,11 @@ const layer = Layer.effect(
 
     const load = Effect.fn("SessionContext.load")(function* (selection: Selection, prepared?: Serving) {
       const resolved = prepared ?? (yield* serving(selection.session))
+      yield* owners.enroll({
+        sessionID: selection.session.id,
+        agent: selection.agent.id,
+        model: resolved.served.ref,
+      })
       const history = yield* SessionHistory.entriesForRunner(
         db,
         selection.session.id,
@@ -261,9 +270,11 @@ const layer = Layer.effect(
         model: resolved.served,
         selected: resolved.selected,
         plan: resolved.plan,
-        watermark: history.entries.reduce((high, entry) => Math.max(high, entry.seq), 0),
+        watermark:
+          history.presentation?.watermark ?? history.entries.reduce((high, entry) => Math.max(high, entry.seq), 0),
         initial: history.initial,
         messages: history.entries.map((entry) => entry.message),
+        ...(history.presentation ? { presentation: history.presentation } : {}),
         tools: selection.tools,
       }
     })
@@ -294,6 +305,7 @@ export const node = makeLocationNode({
     Agent.node,
     Model.node,
     Database.node,
+    ContextOwners.node,
     InstructionBuiltIns.node,
     InstructionDiscovery.node,
     InstructionEntry.node,

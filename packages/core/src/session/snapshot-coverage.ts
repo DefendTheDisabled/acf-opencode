@@ -4,7 +4,7 @@ import { Message } from "@opencode/ai"
 import { Effect } from "effect"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Snapshot } from "../snapshot.js"
-import type { SessionMessage } from "./message.js"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { SessionNotice } from "./notice.js"
 
 type Failure = {
@@ -149,7 +149,7 @@ export const tail = (snapshots: Snapshot.Interface): Message[] => {
 }
 
 /** ACF CP-ocp-075: session-local, restart/fork-stable cadence. Keys are opaque; the warned condition is positional. */
-export const due = (rows: ReadonlyArray<SessionMessage.Info>) => {
+export const due = (rows: ReadonlyArray<PresentedMessage>) => {
   const warning = rows.findLastIndex(
     (row) =>
       SessionNotice.is(row) &&

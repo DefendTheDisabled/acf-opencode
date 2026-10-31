@@ -11,7 +11,7 @@ import { testEffect } from "../../lib/effect"
 
 const it = testEffect(ContextFixture.layer)
 
-it.effect("unenrolled no-owner path is exactly one session lookup and preserves raw history", () =>
+it.effect("an empty owner registry performs no session lookup; a history load supplies the stock lookup", () =>
   Effect.gen(function* () {
     const fixture = yield* ContextFixture.seed()
     const reads = { count: 0 }
@@ -22,7 +22,7 @@ it.effect("unenrolled no-owner path is exactly one session lookup and preserves 
     const owners = yield* ContextOwners.make().pipe(Effect.provideService(ContextStore.Service, store))
     const before = yield* fixture.raw.context(fixture.id)
     expect(yield* owners.enroll(fixture.input)).toBeUndefined()
-    expect(reads.count).toBe(1)
+    expect(reads.count).toBe(0)
     expect(yield* fixture.raw.context(fixture.id)).toEqual(before)
     yield* owners.register("plugin", ContextFixture.registration())
     reads.count = 0

@@ -15,6 +15,8 @@ import { SessionHistory } from "../history.js"
 import { SessionRecentText } from "../recent-text.js"
 import type { FileAttachment } from "@opencode/schema/prompt"
 import { SessionSnapshot } from "../snapshot-coverage.js"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { ContextIdentity } from "../../acf/context/identity.js"
 
 const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
 
@@ -325,19 +327,35 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
 
 /** Translate projected Session history into canonical @opencode/ai context. */
 export const toLLMMessages = (
-  messages: readonly SessionMessage.Info[],
+  messages: readonly PresentedMessage[],
   model: Model.Ref,
   providerMetadataKey: string = model.providerID,
-) => messages.flatMap((message) => toLLMMessage(message, model, providerMetadataKey))
+) => messages.flatMap((message) => converted(message, model, providerMetadataKey))
+
+// The one carrier cast: Message.id is an opaque string and conversion does not validate SessionMessage IDs.
+const converted = (message: PresentedMessage, model: Model.Ref, providerMetadataKey: string) =>
+  toLLMMessage(message as SessionMessage.Info, model, providerMetadataKey)
 
 /** ACF CP-ocp-075: every derived message, including ID-less tool/recovery/native items, keeps its source row. */
 export const toLLMMessagesWithSources = (
-  messages: readonly SessionMessage.Info[],
+  messages: readonly PresentedMessage[],
   model: Model.Ref,
   providerMetadataKey: string = model.providerID,
+  identities = true,
+  positions?: ContextIdentity.ItemPositions,
 ) => {
   const entries = messages.flatMap((row) =>
-    toLLMMessage(row, model, providerMetadataKey).map((message) => ({ message, source: row.id })),
+    converted(row, model, providerMetadataKey).map((message) => ({
+      message,
+      source: row.id,
+      identity: identities ? ContextIdentity.source(row, message, positions) : undefined,
+    })),
   )
-  return { messages: entries.map((entry) => entry.message), sources: entries.map((entry) => entry.source) }
+  return {
+    messages: entries.map((entry) => entry.message),
+    sources: entries.map((entry) => entry.source),
+    identities: identities
+      ? new Map(entries.flatMap((entry) => (entry.identity ? [[entry.message, entry.identity] as const] : [])))
+      : new Map(),
+  }
 }

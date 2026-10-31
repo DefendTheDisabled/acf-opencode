@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util"
 import { TuiEvent } from "@opencode/schema/tui-event"
 import type { Bus } from "../bus.js"
 import type { PluginHooks } from "../plugin/hooks.js"
+import type { Sources } from "@opencode/plugin/effect/acf-context"
 
 export class CopyError extends Schema.TaggedError<CopyError>()("SessionRefusal.CopyError", {
   message: Schema.String,
@@ -62,7 +63,9 @@ export const guard = (
   sources: ReadonlyArray<string | undefined> | undefined,
   bus: Bus.Interface,
   now = () => performance.now(),
+  identities?: Sources,
 ) => {
+  const provenance = new Map(identities)
   const membership = new Map<Message, Key>(
     event.messages.map((message, index) => [message, sources?.[index] ?? message.id ?? Symbol(index)]),
   )
@@ -206,6 +209,12 @@ export const guard = (
           continue
         }
         const accepted = duplicated ? undefined : detach(messages).messages
+        if (provenance.size)
+          accepted?.forEach((message, index) => {
+            const original = entries[index]?.original
+            const source = original && provenance.get(original)
+            if (source) provenance.set(message, source)
+          })
         if (!duplicated && accepted === undefined) mark("undetachable", key)
         kept.set(key, accepted ?? original)
       }
@@ -269,6 +278,7 @@ export const guard = (
       messages: event.messages.length,
       plugins: times,
     })
+    return provenance
   })
   return { run, finish }
 }

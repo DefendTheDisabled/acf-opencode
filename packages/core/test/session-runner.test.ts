@@ -31,6 +31,11 @@ import { AnthropicMessages, OpenAIResponses } from "@opencode/ai/protocols"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { RequestExecutor } from "@opencode/ai/route"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextStore } from "@opencode/core/acf/context/store"
+import { ContextFixture } from "./acf/context/fixture"
+import { template as contextTemplate } from "./acf/context/suite"
 import { Database } from "@opencode/core/database/database"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -52,6 +57,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { StepFailedError } from "@opencode/core/session/error"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionHistory } from "@opencode/core/session/history"
+import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionNotice } from "@opencode/core/session/notice"
@@ -706,6 +712,7 @@ const kernel = Layer.unwrap(
         Session.node,
         SessionTransfer.node,
         SessionContext.node,
+        ContextOwners.node,
         KV.node,
         Global.node,
       ]),
@@ -824,7 +831,7 @@ const rebaselineSources = (s: Scenario) =>
     read: Effect.sync(() => s.systemBaseline),
     render: { initial: String, changed: (_previous, current) => current, removed: () => "removed" },
   })
-const instructionRows = (messages: ReadonlyArray<SessionMessage.Info>) =>
+const instructionRows = (messages: ReadonlyArray<PresentedMessage>) =>
   messages.filter(
     (message): message is SessionMessage.System =>
       message.type === "system" && message.metadata?.notice === "instructions",
@@ -10849,6 +10856,33 @@ describe("content-filter recovery (CP-ocp-053)", () => {
   const requestedModels = (s: Scenario) => s.requests.map((request) => String(request.model.id))
   const requestTexts = (request: LLMRequest | undefined) => JSON.stringify(request?.messages ?? [])
 
+  scenario("CP097 M1b: the actual owners node enrolls on the serving fallback rather than the selected model", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    const owners = yield* ContextOwners.Service
+    const seen: Array<{ sessionID: Session.ID; agent: Agent.ID; model: Model.Ref }> = []
+    yield* owners.register("m1b", ContextFixture.registration({
+      labels: contextTemplate,
+      owns: (id, agent, model) => Effect.sync(() => {
+        seen.push({ sessionID: id, agent, model })
+        return model.id === "replacement"
+      }),
+    }))
+    const selected = (yield* s.session.get(sessionID))?.model
+    yield* s.admit("CP097 enroll only when the fallback actually serves")
+    yield* s.llm.push(refusal(), TestLLM.text("Recovered through the actual owner node", "cp097-owner"))
+    yield* s.resume
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement"])
+    expect(seen.map((entry) => String(entry.model.id))).toEqual(["fake-model", "replacement"])
+    expect(seen.every((entry) => entry.sessionID === sessionID && entry.agent === "build")).toBe(true)
+    expect((yield* s.session.get(sessionID))?.model).toEqual(selected)
+    const state = yield* ContextStore.session(s.db, sessionID)
+    expect(state?.owner).toBe("icm")
+    expect(state?.template).toEqual(contextTemplate)
+    const tag = contextTemplate.open + contextTemplate.prefix
+    expect(requestTexts(s.requests[0]).includes(tag)).toBe(false)
+    expect(requestTexts(s.requests[1]).includes(tag)).toBe(true)
+  })
+
   scenario("T-23 content-filter recovery's new response admits waiting notices under refuse", function* (s) {
     yield* configure({ ...PAIR, repeat: 1 })
     s.notices = { default: "refuse" }
@@ -11649,3 +11683,50 @@ describe("content-filter recovery (CP-ocp-053)", () => {
       },
     )
 })
+
+for (const probe of ["control", "read", "write"] as const)
+  it.live(`CP097 M1 audit: enrollment permits a root-fiber ${probe} before the history transaction`, () =>
+    Effect.gen(function* () {
+      const s = yield* setup
+      const context = yield* SessionContext.Service
+      const owners = yield* ContextOwners.Service
+      const captured = yield* Effect.context<never>()
+      const started = yield* Deferred.make<void>()
+      const attempted = yield* Deferred.make<void>()
+      const writer = probe === "write"
+        ? yield* Effect.gen(function* () {
+            yield* Deferred.await(started)
+            yield* Deferred.succeed(attempted, undefined)
+            yield* s.bus.publish(SessionEvent.Renamed, { sessionID, title: "write during owns" })
+          }).pipe(Effect.forkChild)
+        : undefined
+      const registration = yield* owners.register("m1b-audit", ContextFixture.registration({
+        labels: contextTemplate,
+        owns: () => Effect.gen(function* () {
+          if (probe === "read")
+            yield* Effect.promise(() => Effect.runPromiseWith(captured)(ContextStore.session(s.db, sessionID)))
+          if (probe === "write") {
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(attempted)
+            // Let the concurrent publish acquire its session lock before owns returns.
+            yield* Effect.sleep("25 millis")
+          }
+          return true
+        }),
+      }))
+      const selection = yield* context.select(sessionID)
+      yield* InstructionState.prepare(s.db, s.bus, selection.instructions, sessionID)
+      const loaded = yield* context.load(selection).pipe(Effect.timeoutOption("2 seconds"))
+      if (writer) yield* Fiber.join(writer)
+      expect(Option.isSome(loaded)).toBe(true)
+      if (Option.isNone(loaded)) return
+      expect(loaded.value.presentation?.revision).toBe((yield* ContextStore.session(s.db, sessionID))?.revision)
+      expect((yield* ContextStore.session(s.db, sessionID))?.owner).toBe("icm")
+      if (probe === "write") expect((yield* s.session.get(sessionID))?.title).toBe("write during owns")
+      if (probe === "control") {
+        yield* registration.dispose()
+        const absent = yield* context.load(selection)
+        expect(absent.presentation?.revision).toBe(loaded.value.presentation?.revision)
+      }
+    }),
+  )

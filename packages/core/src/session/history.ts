@@ -13,6 +13,9 @@ import { SessionBlob } from "./blob.js"
 import { SessionRecentText } from "./recent-text.js"
 import { SessionMessageTable, SessionPartTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { ContextLoad } from "../acf/context/load.js"
+import type { PresentedRow } from "@opencode/plugin/effect/acf-context"
 
 type DatabaseService = Database.Interface["db"]
 
@@ -33,7 +36,7 @@ export type Boundary = "latest" | "local" | Model.Ref
 
 /** A completed provider compaction, which replays `native.messages` instead of a summary. */
 export const isNativeCompaction = (
-  message: SessionMessage.Info,
+  message: PresentedMessage,
 ): message is SessionMessage.CompactionCompleted & { readonly native: { readonly messages: unknown } } =>
   message.type === "compaction" && message.status === "completed" && message.native?.messages !== undefined
 
@@ -44,7 +47,7 @@ const decodesWindow = (messages: unknown) => Option.isSome(decodeNativeWindow(me
 
 // Like other native data, a window only replays on the model that made it. One that no longer decodes, for example
 // a malformed one from a compaction hook, is skipped the same way instead of failing the session.
-const replayable = (message: SessionMessage.Info, boundary: Boundary) =>
+export const replayable = (message: SessionMessage.Info, boundary: Boundary) =>
   !isNativeCompaction(message) ||
   boundary === "latest" ||
   (boundary !== "local" &&
@@ -52,7 +55,7 @@ const replayable = (message: SessionMessage.Info, boundary: Boundary) =>
     message.model.id === boundary.id &&
     decodesWindow(message.native.messages))
 
-const latestCompaction = Effect.fnUntraced(function* (
+export const latestCompaction = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
@@ -180,17 +183,19 @@ export const decodeMessageRowsWithRefs = Effect.fnUntraced(function* (
   )
 })
 
-const messageEntries = Effect.fnUntraced(function* (
+export const messageEntries = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
   before?: number,
+  source?: ContextLoad.Source,
 ): Effect.fn.Return<
   ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
   MessageDecodeError
 > {
   const compaction = yield* latestCompaction(db, sessionID, boundary, before)
-  const rows = yield* db
+  // Lazy; not executed when a source supplies rows.
+  const read = db
     .select()
     .from(SessionMessageTable)
     .where(
@@ -202,26 +207,33 @@ const messageEntries = Effect.fnUntraced(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
+  const rows = yield* source?.rows ? source.rows(compaction?.seq ?? 0) : read
   const decoded = yield* Effect.forEach(
     yield* SessionBlob.hydrate(db, yield* withParts(db, rows)),
     (row) => decodeMessageRow(row).pipe(Effect.map((message) => ({ seq: row.seq, message }))),
     { concurrency: 1 },
   )
+  if (source?.rows) decoded.sort((a, b) => a.seq - b.seq)
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
   const start = decoded[0]
   if (compaction && start && !replayable(start.message, boundary))
-    return yield* messageEntries(db, sessionID, boundary, compaction.seq)
-  const entries = compaction ? yield* withRecentText(db, sessionID, decoded) : decoded
+    return yield* messageEntries(db, sessionID, boundary, compaction.seq, source)
+  const entries = compaction ? yield* withRecentText(db, sessionID, decoded, source) : decoded
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline
   // at sequence 0 but retain parent sequences, so the copied checkpoint still retires them.
   const native = entries.findLast((entry) => isNativeCompaction(entry.message))
   // Skipped native checkpoints are not textual summaries. Their original transcript remains available.
-  return entries.filter(
-    (entry) =>
-      !(entry.message.type === "system" && native && entry.seq < native.seq) && replayable(entry.message, boundary),
+  const shown = entries.filter((entry) =>
+    included(entry.message.type, entry.seq, native?.seq, replayable(entry.message, boundary)),
   )
+  source?.observe(compaction?.seq ?? 0, entries, shown)
+  return shown
 })
+
+/** Upstream's post-selection predicate, shared with metadata-only population reads. */
+export const included = (type: SessionMessage.Type, seq: number, native: number | undefined, replays: boolean) =>
+  !(type === "system" && native !== undefined && seq < native) && replays
 
 /**
  * A summary compaction references its kept messages by `metadata.keepID` instead of storing them, so
@@ -232,6 +244,7 @@ const withRecentText = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   entries: ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
+  source?: ContextLoad.Source,
 ) {
   const first = entries[0]
   const compaction = first?.message
@@ -245,7 +258,7 @@ const withRecentText = Effect.fnUntraced(function* (
     .get()
     .pipe(Effect.orDie)
   if (!start) return entries
-  const rows = yield* db
+  const read = db
     .select()
     .from(SessionMessageTable)
     .where(
@@ -258,9 +271,17 @@ const withRecentText = Effect.fnUntraced(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
+  const rows = yield* source?.rows ? source.rows(start.seq, first.seq - 1) : read
   // The recent text names attachments by mime and name only, so their bytes are never read.
-  const kept = yield* Effect.forEach(yield* withParts(db, rows), decodeStoredRow, { concurrency: 1 })
-  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
+  const ordered = source?.rows ? [...rows].sort((a, b) => a.seq - b.seq) : rows
+  const kept = yield* Effect.forEach(yield* withParts(db, ordered), decodeStoredRow, { concurrency: 1 })
+  const rendered = source
+    ? yield* source.recent(
+        kept.map((message, index) => ({ seq: ordered[index]!.seq, message })),
+        { lo: start.seq, hi: first.seq - 1 },
+      )
+    : kept
+  const recent = rendered.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
   return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
 })
 
@@ -272,7 +293,37 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
 })
 
-const retired = (message: SessionMessage.Info) =>
+export interface Presented {
+  readonly entries: readonly PresentedRow[]
+  readonly presentation?: ContextLoad.Presentation
+}
+
+export const presentedEntries = Effect.fn("SessionHistory.presentedEntries")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  boundary: Boundary,
+  snapshot?: ContextLoad.Snapshot,
+): Effect.fn.Return<Presented, MessageDecodeError> {
+  const source = yield* ContextLoad.open(db, sessionID, snapshot)
+  const entries = yield* messageEntries(db, sessionID, boundary, undefined, source?.source)
+  return source ? yield* source.render(entries) : { entries }
+})
+
+/** Bundled form keeps labels and provenance from the same read as the messages. */
+export const loadPresentedEntries = Effect.fn("SessionHistory.loadPresentedEntries")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  boundary: Boundary,
+) {
+  return yield* db.transaction(() => presentedEntries(db, sessionID, boundary)).pipe(Effect.orDie)
+})
+
+export const loadPresented = (db: DatabaseService, sessionID: SessionSchema.ID, boundary: Boundary) =>
+  loadPresentedEntries(db, sessionID, boundary).pipe(
+    Effect.map((result) => result.entries.map((entry) => entry.message)),
+  )
+
+const retired = (message: PresentedMessage) =>
   message.type === "system" &&
   message.metadata?.notice === "instructions" &&
   Boolean(message.metadata.instructionsRebaselined)
@@ -286,10 +337,11 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
+        const shown = yield* presentedEntries(db, sessionID, boundary)
         return {
           initial: yield* InstructionState.initial(db, sessionID, instructions),
-          entries: messages.filter((entry) => !retired(entry.message)),
+          entries: shown.entries.filter((entry) => !retired(entry.message)),
+          ...(shown.presentation ? { presentation: shown.presentation } : {}),
         }
       }),
     )
@@ -306,7 +358,8 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
+        const shown = yield* presentedEntries(db, sessionID, boundary)
+        const messages = shown.entries
         // An active assistant may contain an unresolved tool call, so only preview the settled prefix.
         const unsettled = messages.findIndex(
           (entry) => entry.message.type === "assistant" && entry.message.time.completed === undefined,
@@ -329,6 +382,7 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
           messages: kept,
           // Each pending text becomes its own row at the next preparation; date lines first.
           instructionUpdates: assembled.updates,
+          ...(shown.presentation ? { presentation: shown.presentation } : {}),
         }
       }),
     )
