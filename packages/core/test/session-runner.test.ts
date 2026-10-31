@@ -32,6 +32,10 @@ import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { RequestExecutor } from "@opencode/ai/route"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextStore } from "@opencode/core/acf/context/store"
+import { ContextFixture } from "./acf/context/fixture"
+import { template as contextTemplate } from "./acf/context/suite"
 import { Database } from "@opencode/core/database/database"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -707,6 +711,7 @@ const kernel = Layer.unwrap(
         Session.node,
         SessionTransfer.node,
         SessionContext.node,
+        ContextOwners.node,
         KV.node,
         Global.node,
       ]),
@@ -10849,6 +10854,33 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     )
   const requestedModels = (s: Scenario) => s.requests.map((request) => String(request.model.id))
   const requestTexts = (request: LLMRequest | undefined) => JSON.stringify(request?.messages ?? [])
+
+  scenario("CP097 M1b: the actual owners node enrolls on the serving fallback rather than the selected model", function* (s) {
+    yield* configure({ ...PAIR, repeat: 1 })
+    const owners = yield* ContextOwners.Service
+    const seen: Array<{ sessionID: Session.ID; agent: Agent.ID; model: Model.Ref }> = []
+    yield* owners.register("m1b", ContextFixture.registration({
+      labels: contextTemplate,
+      owns: (id, agent, model) => Effect.sync(() => {
+        seen.push({ sessionID: id, agent, model })
+        return model.id === "replacement"
+      }),
+    }))
+    const selected = (yield* s.session.get(sessionID))?.model
+    yield* s.admit("CP097 enroll only when the fallback actually serves")
+    yield* s.llm.push(refusal(), TestLLM.text("Recovered through the actual owner node", "cp097-owner"))
+    yield* s.resume
+    expect(requestedModels(s)).toEqual(["fake-model", "replacement"])
+    expect(seen.map((entry) => String(entry.model.id))).toEqual(["fake-model", "replacement"])
+    expect(seen.every((entry) => entry.sessionID === sessionID && entry.agent === "build")).toBe(true)
+    expect((yield* s.session.get(sessionID))?.model).toEqual(selected)
+    const state = yield* ContextStore.session(s.db, sessionID)
+    expect(state?.owner).toBe("icm")
+    expect(state?.template).toEqual(contextTemplate)
+    const tag = contextTemplate.open + contextTemplate.prefix
+    expect(requestTexts(s.requests[0]).includes(tag)).toBe(false)
+    expect(requestTexts(s.requests[1]).includes(tag)).toBe(true)
+  })
 
   scenario("T-23 content-filter recovery's new response admits waiting notices under refuse", function* (s) {
     yield* configure({ ...PAIR, repeat: 1 })

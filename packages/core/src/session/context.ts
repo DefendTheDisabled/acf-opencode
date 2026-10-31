@@ -26,8 +26,8 @@ import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
-import { ContextLoad } from "../acf/context/load.js"
-import { ContextStore } from "../acf/context/store.js"
+import type { ContextLoad } from "../acf/context/load.js"
+import { ContextOwners } from "../acf/context/owners.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
@@ -117,6 +117,7 @@ const layer = Layer.effect(
     const store = yield* SessionStore.Service
     const registry = yield* Tool.Service
     const filter = yield* SessionContentFilter.Service
+    const owners = yield* ContextOwners.Service
 
     const resolveModel = (session: SessionSchema.Info) => models.resolve(session, model.available)
 
@@ -257,7 +258,7 @@ const layer = Layer.effect(
         selection.session.id,
         selection.instructions,
         resolved.served.ref,
-        ContextLoad.enroll(db, {
+        owners.enroll({
           sessionID: selection.session.id,
           agent: selection.agent.id,
           model: resolved.served.ref,
@@ -304,7 +305,7 @@ export const node = makeLocationNode({
     Agent.node,
     Model.node,
     Database.node,
-    ContextStore.node,
+    ContextOwners.node,
     InstructionBuiltIns.node,
     InstructionDiscovery.node,
     InstructionEntry.node,

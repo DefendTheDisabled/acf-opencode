@@ -18,7 +18,6 @@ import { ContextSelection } from "./selection.js"
 import { ContextOrdinals } from "./ordinals.js"
 import { ContextIdentity } from "./identity.js"
 import { plan } from "./labels.js"
-import { ContextOwners } from "./owners.js"
 
 export type RecentRow = { readonly seq: number; readonly message: StoredRow["message"] | SessionStored.User }
 export interface Presentation {
@@ -54,15 +53,6 @@ export const metadata = (records: readonly ContextStore.SelectionRecord[]): Meta
     if (!record.omission) throw new Error(`Missing context omission geometry: ${record.id}`)
     return { ...record, kind: "omit", omission: record.omission }
   })
-
-/** Phase B supplies the owner service. An absent runtime owner never disables durable presentation. */
-export const enroll = Effect.fn("ContextLoad.enroll")(function* (
-  db: Database.Interface["db"],
-  input: ContextOwners.EnrollmentInput,
-) {
-  const owners = yield* Effect.serviceOption(ContextOwners.Service)
-  return owners._tag === "Some" ? yield* owners.value.enroll(input) : yield* ContextStore.session(db, input.sessionID)
-})
 
 /** All reads run in the caller's history transaction, including an optional enrollment call. */
 export const open = Effect.fn("ContextLoad.open")(function* (

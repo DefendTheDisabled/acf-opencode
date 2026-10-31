@@ -2,14 +2,11 @@ import { expect } from "bun:test"
 import { DateTime, Effect } from "effect"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import type { SQL } from "drizzle-orm"
-import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { ContextRecord, StoredRow } from "@opencode/plugin/effect/acf-context"
-import { ContextLoad } from "@opencode/core/acf/context/load"
-import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextView } from "@opencode/core/acf/context/view"
 import { Instructions } from "@opencode/core/instructions/index"
@@ -268,14 +265,16 @@ it.effect("selected-body loads include hideCarrier; owner hiding leaves the link
   }),
 )
 
-it.effect("the enrollment call receives the serving ref once and its returned state avoids a second PK lookup", () =>
+it.effect("a supplied enrollment result is consumed once without a second PK lookup", () =>
   Effect.gen(function* () {
     const host = yield* seed(rows())
     yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
     const state = (yield* ContextStore.session(host.db, host.sessionID))!
-    const owners = yield* ContextOwners.make()
-    const calls: ContextOwners.EnrollmentInput[] = []
-    const input = { sessionID: host.sessionID, agent: Agent.ID.make("build"), model: b }
+    const calls = { count: 0 }
+    const enrollment = Effect.sync(() => {
+      calls.count++
+      return state
+    })
     const captured: SQL[] = []
     const db = observe(host.db, captured)
     const shown = yield* SessionHistory.entriesForRunner(
@@ -283,37 +282,13 @@ it.effect("the enrollment call receives the serving ref once and its returned st
       host.sessionID,
       instructions,
       b,
-      ContextLoad.enroll(db, input),
-    ).pipe(
-      Effect.provideService(ContextOwners.Service, {
-        ...owners,
-        enroll: (request) =>
-          Effect.sync(() => {
-            calls.push(request)
-            return state
-          }),
-      }),
+      enrollment,
     )
-    expect(calls).toEqual([input])
+    expect(calls.count).toBe(1)
     expect(shown.presentation?.revision).toBe(state.revision)
     expect(queries(captured).some((query) => query.sql.includes('from "_acf_context_session"'))).toBe(false)
-    yield* SessionHistory.entriesForRunner(
-      db,
-      host.sessionID,
-      instructions,
-      a,
-      ContextLoad.enroll(db, { ...input, model: a }),
-    ).pipe(
-      Effect.provideService(ContextOwners.Service, {
-        ...owners,
-        enroll: (request) =>
-          Effect.sync(() => {
-            calls.push(request)
-            return state
-          }),
-      }),
-    )
-    expect(calls.map((call) => call.model)).toEqual([b, a])
+    yield* SessionHistory.entriesForRunner(db, host.sessionID, instructions, a, enrollment)
+    expect(calls.count).toBe(2)
   }),
 )
 
