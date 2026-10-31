@@ -47,6 +47,9 @@ import { SessionNotice } from "./notice.js"
 import { SessionRefusal } from "./refusal.js"
 import type { SessionMessage } from "./message.js"
 import type { CacheHold } from "../acf/cache-hold/service.js"
+import type { PresentedMessage, Source, Sources } from "@opencode/plugin/effect/acf-context"
+import type { LabelPlan } from "../acf/context/labels.js"
+import { ContextIdentity } from "../acf/context/identity.js"
 
 const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
 const IMAGE_BYTES_TARGET = 15 * 1024 * 1024 // 15 MiB
@@ -75,6 +78,7 @@ export interface Prepared<Event = SessionRequest> {
   readonly options: StreamOptions
   readonly retry: (event: PluginHooks.Domains["session"]["retry"]) => Effect.Effect<void>
   readonly cacheHold?: CacheHold.Attempt
+  readonly sources?: Sources
   /** Runs a tool call against the tools this request advertised. */
   readonly executeTool: (
     input: Parameters<Tool.Snapshot["execute"]>[0],
@@ -99,6 +103,8 @@ export interface Input {
   readonly assistantMessageID?: SessionMessage.ID
   readonly summary?: SessionCompactionSummary
   readonly sources?: ReadonlyArray<string | undefined>
+  readonly identities?: Sources
+  readonly labels?: readonly LabelPlan[]
   readonly notices?: NoticePolicy
   readonly reused?: boolean
   readonly cacheHold?: CacheHold.Attempt
@@ -120,7 +126,9 @@ export const baseTranscript = (input: {
   readonly model: SessionRunnerModel.Resolved
   readonly tools: Tool.Snapshot
   readonly initial: ReadonlyArray<Instructions.Rendered>
-  readonly messages: ReadonlyArray<SessionMessage.Info>
+  readonly messages: ReadonlyArray<PresentedMessage>
+  readonly identities?: boolean
+  readonly items?: ContextIdentity.ItemPositions
 }) => {
   const providerMetadataKey = input.model.model.route.providerMetadataKey ?? input.model.model.provider
   return {
@@ -136,7 +144,13 @@ export const baseTranscript = (input: {
         metadata: { experimental: { instructions: input.initial } },
       },
     ].filter((part) => part.text.length > 0),
-    ...toLLMMessagesWithSources(input.messages, input.model.ref, providerMetadataKey),
+    ...toLLMMessagesWithSources(
+      input.messages,
+      input.model.ref,
+      providerMetadataKey,
+      input.identities ?? false,
+      input.items,
+    ),
   }
 }
 
@@ -179,6 +193,7 @@ const mediaBytes = (media: Media.Asset) => {
 const replaceMedia = (
   messages: LLMRequest["messages"],
   replace: (media: { mime: string; name: string | undefined; bytes: () => number }) => string | undefined,
+  sources?: Map<Message, Source>,
 ) =>
   messages.map((message) => {
     const content = message.content.map((part) => {
@@ -197,18 +212,21 @@ const replaceMedia = (
         ? part
         : { ...part, result: { ...result, value } }
     })
-    return content.every((part, index) => part === message.content[index])
-      ? message
-      : new Message({ ...message, content })
+    if (content.every((part, index) => part === message.content[index])) return message
+    const result = new Message({ ...message, content })
+    const source = sources?.get(message)
+    if (source) sources?.set(result, source)
+    return result
   })
 
 export const unsupportedParts = (
   messages: LLMRequest["messages"],
   capabilities: Model.Capabilities,
   provider?: string,
-) => replaceMedia(messages, (media) => unsupportedMedia(media.mime, media.name, capabilities, provider))
+  sources?: Map<Message, Source>,
+) => replaceMedia(messages, (media) => unsupportedMedia(media.mime, media.name, capabilities, provider), sources)
 
-export const boundImages = (messages: LLMRequest["messages"]) => {
+export const boundImages = (messages: LLMRequest["messages"], sources?: Map<Message, Source>) => {
   const isImage = (mime: string) => mime.toLowerCase().startsWith("image/")
   const sizes = messages.flatMap((message) =>
     message.content.flatMap((part) => {
@@ -232,10 +250,14 @@ export const boundImages = (messages: LLMRequest["messages"]) => {
   if (cut === 0) return messages
 
   let index = 0
-  return replaceMedia(messages, (media) => {
-    if (!isImage(media.mime)) return
-    return index++ < cut ? IMAGE_REMOVED : undefined
-  })
+  return replaceMedia(
+    messages,
+    (media) => {
+      if (!isImage(media.mime)) return
+      return index++ < cut ? IMAGE_REMOVED : undefined
+    },
+    sources,
+  )
 }
 
 type Definitions = PluginHooks.Domains["session"]["context"]["tools"]
@@ -259,11 +281,16 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
       S extends SessionRequest & { tools?: Definitions },
-    >(kind: SessionRequestKind, input: Input, shape: (draft: SessionRequest, tools: Definitions) => Effect.Effect<S>) {
+    >(
+      kind: SessionRequestKind,
+      input: Input,
+      shape: (draft: SessionRequest, tools: Definitions, identities: Map<Message, Source>) => Effect.Effect<S>,
+    ) {
       const session = input.session
       const model = input.model
       const refusing = kind === "primary" && (input.notices ?? SessionNotice.policy(model)).requestOnly === "refuse"
       const scope = { sessionID: session.id, agent: input.agent, model: model.ref, kind }
+      const identities = new Map(input.identities)
       const tools = input.tools ?? {
         definitions: [],
         execute: () => new Tool.Error({ message: "Tools are not available for this request" }),
@@ -294,6 +321,7 @@ export const layer = Layer.effect(
                 : {},
         },
         Object.fromEntries(Array.from(given, ([d, t]) => [t.name, d])),
+        identities,
       )
       // Match by identity first, then by key. Entries matching neither were invented by a
       // hook and are dropped. `t.name` stays the real name so execution can map renames back.
@@ -310,10 +338,14 @@ export const layer = Layer.effect(
       const affinity = SessionAffinity.get(session)
       // Plugins' request-only messages go last, after every hook, flagged so automatic cache placement skips them
       // and the conversation's cached prefix keeps advancing (CP-ocp-063).
-      const messages = [
-        ...shaped.messages,
-        ...(shaped.tail ?? []).map((message) => new Message({ ...Message.make(message), requestOnly: true })),
-      ]
+      const messages = ContextIdentity.apply(
+        [
+          ...shaped.messages,
+          ...(shaped.tail ?? []).map((message) => new Message({ ...Message.make(message), requestOnly: true })),
+        ],
+        input.labels ?? [],
+        identities,
+      )
       const base = ai.request({
         model: model.model,
         http: {
@@ -333,7 +365,10 @@ export const layer = Layer.effect(
         promptCacheKey: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,
         cache: model.cache?.ttl === undefined ? undefined : { ttl: model.cache.ttl },
         system: shaped.system,
-        messages: boundImages(unsupportedParts(messages, model.capabilities, model.model.provider)),
+        messages: boundImages(
+          unsupportedParts(messages, model.capabilities, model.model.provider, identities),
+          identities,
+        ),
         tools: Array.from(hooked, ([name, t]) => ({ ...t, name })),
         toolChoice: input.toolChoice,
         generation: Object.keys(generation).length === 0 ? undefined : generation,
@@ -440,6 +475,7 @@ export const layer = Layer.effect(
         event: shaped,
         request,
         cacheHold: input.cacheHold,
+        sources: ContextIdentity.current(request.messages, identities),
         options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
         retry: (event: Parameters<Prepared["retry"]>[0]) =>
           hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
@@ -480,7 +516,8 @@ export const layer = Layer.effect(
     })
 
     const agentHook =
-      (name: "context" | "compaction" | "generate", input: Input) => (draft: SessionRequest, tools: Definitions) =>
+      (name: "context" | "compaction" | "generate", input: Input) =>
+      (draft: SessionRequest, tools: Definitions, identities: Map<Message, Source>) =>
         Effect.gen(function* () {
           const event = {
             ...draft,
@@ -499,9 +536,10 @@ export const layer = Layer.effect(
           }
           if (name !== "context" || event.notices?.requestOnly !== "refuse")
             return yield* hooks.trigger("session", name, event)
-          const barrier = SessionRefusal.guard(event, input.sources, bus)
+          const barrier = SessionRefusal.guard(event, input.sources, bus, undefined, identities)
           yield* hooks.triggerGuarded("session", "context", event, barrier.run)
-          yield* barrier.finish
+          const sources = yield* barrier.finish
+          for (const [message, source] of sources) identities.set(message, source)
           return event
         })
 

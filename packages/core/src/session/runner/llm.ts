@@ -354,6 +354,8 @@ const layer = Layer.effect(
           tools: loaded.tools,
           initial: loaded.initial,
           messages: rows,
+          identities: loaded.labels !== undefined,
+          items: loaded.items,
         })
         const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
@@ -362,6 +364,8 @@ const layer = Layer.effect(
           notices,
           reused: preparation.reused,
           sources: transcript.sources,
+          identities: transcript.identities,
+          labels: loaded.labels,
           session: loaded.session,
           agent: loaded.agent.id,
           model: loaded.model,

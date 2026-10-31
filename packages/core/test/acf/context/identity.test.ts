@@ -1,0 +1,203 @@
+import { expect, test } from "bun:test"
+import { Message } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/protocols"
+import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
+import { Money } from "@opencode/schema/money"
+import { Session } from "@opencode/schema/session"
+import { Project } from "@opencode/schema/project"
+import type { PresentedMessage, Source } from "@opencode/plugin/effect/acf-context"
+import { DateTime, Effect } from "effect"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Location } from "@opencode/core/location"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { SessionModelTransport } from "@opencode/core/session/model-transport"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { toLLMMessagesWithSources } from "@opencode/core/session/runner/to-llm-message"
+import { ContextIdentity } from "@opencode/core/acf/context/identity"
+import { ordinals, plan } from "@opencode/core/acf/context/labels"
+import { present } from "@opencode/core/acf/context/present"
+import { fixtureRows, template } from "./suite"
+import { PluginTestLayer } from "../../plugin/fixture"
+import { testEffect } from "../../lib/effect"
+
+const it = testEffect(PluginTestLayer)
+const ref = Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("model") })
+const rows = () => fixtureRows().filter((row) => ["msg_user", "msg_tools", "msg_reasoning"].includes(row.message.id))
+const carrier: PresentedMessage = {
+  id: "ctx_block",
+  type: "synthetic",
+  text: "Summary\n<icm-id>b1</icm-id>",
+  time: { created: DateTime.makeUnsafe(123) },
+}
+
+test("N-2: every real-converter carrier message is sourced to ctx_ itself, without an item", () => {
+  const converted = toLLMMessagesWithSources([carrier], ref)
+  expect(converted.messages).toHaveLength(1)
+  expect(converted.sources).toEqual(["ctx_block"])
+  for (const message of converted.messages) expect(converted.identities.get(message)).toEqual({ row: "ctx_block" })
+})
+
+test("real converter records absolute tool item identity, row identity for aggregates", () => {
+  const selected = rows()
+  const converted = toLLMMessagesWithSources(
+    selected.map((row) => row.message),
+    ref,
+  )
+  for (const message of converted.messages) {
+    const source = converted.identities.get(message)!
+    expect(source).toBeDefined()
+    if (message.role !== "tool") {
+      expect(source.item).toBeUndefined()
+      continue
+    }
+    const row = selected.find((row) => row.message.id === source.row)!
+    expect(row.message.type).toBe("assistant")
+    if (row.message.type !== "assistant") throw new Error("wrong fixture")
+    const item = row.message.content[source.item!]!
+    expect(item.type).toBe("tool")
+    expect(message.content[0]!.type).toBe("tool-result")
+    if (item.type === "tool" && message.content[0]!.type === "tool-result") expect(item.id).toBe(message.content[0]!.id)
+  }
+})
+
+test("identity application never labels an inserted or same-ID replacement object", () => {
+  const selected = rows()
+  const converted = toLLMMessagesWithSources(
+    selected.map((row) => row.message),
+    ref,
+  )
+  const labels = plan(selected, ordinals(selected), template)
+  const original = converted.messages[0]!
+  const replaced = new Message({ ...original, content: [Message.text("replacement")] })
+  const inserted = Message.user("inserted")
+  const messages = ContextIdentity.apply(
+    [inserted, replaced, ...converted.messages.slice(1)],
+    labels,
+    converted.identities,
+  )
+  expect(messages[0]).toBe(inserted)
+  expect(messages[1]).toBe(replaced)
+  expect(JSON.stringify(messages.slice(2))).toContain("<icm-id>msg")
+})
+
+test("tool-result sources keep stored ordinals when dropItem removes an earlier item", () => {
+  const raw = rows().filter((row) => row.message.id === "msg_tools")
+  const row = raw[0]!
+  if (row.message.type !== "assistant") throw new Error("wrong fixture")
+  const target = row.message.content.findIndex((item) => item.type === "tool" && item.id === "c2")
+  const record = { id: "drop", kind: "dropItem" as const, target: { messageID: row.message.id, callID: "c1" } }
+  const presented = present(raw, [
+    {
+      record,
+      effective: record,
+      owner: "icm",
+      authorMessageID: row.message.id,
+      authorSeq: 100,
+      createdSeq: 101,
+      supersedes: [],
+    },
+  ])
+  const convert = (positions?: ContextIdentity.ItemPositions) =>
+    toLLMMessagesWithSources(
+      presented.map((row) => row.message),
+      ref,
+      undefined,
+      true,
+      positions,
+    )
+  const tracked = convert(ContextIdentity.items(raw.map((row) => row.message)))
+  const found = tracked.messages.find((message) => message.role === "tool")!
+  expect(tracked.identities.get(found)).toEqual({ row: row.message.id, item: target })
+  const local = convert()
+  expect(local.identities.get(local.messages.find((message) => message.role === "tool")!)?.item).not.toBe(target)
+})
+
+test("unmanaged conversion leaves object identities untracked and messages byte-equal", () => {
+  const raw = rows().map((row) => row.message)
+  const tracked = toLLMMessagesWithSources(raw, ref)
+  const plain = toLLMMessagesWithSources(raw, ref, undefined, false)
+  expect(plain.messages).toEqual(tracked.messages)
+  expect(plain.sources).toEqual(tracked.sources)
+  expect(plain.identities.size).toBe(0)
+})
+
+const session = Session.Info.make({
+  id: Session.ID.make("ses_context_identity"),
+  projectID: Project.ID.global,
+  cost: Money.USD.zero,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
+  location: Location.Ref.make({ directory: AbsolutePath.make("/fixture") }),
+})
+const model = SessionRunnerModel.resolved(OpenAIChat.route.model({ id: "model", provider: "test" }), {
+  capabilities: { tools: true, input: ["text"], output: ["text"] },
+  cost: [],
+  limit: { context: 100000, output: 10000 },
+})
+const transport = SessionModelTransport.Service.of({
+  bind: () => ({ execute: () => Effect.die("unused") }),
+  close: () => Effect.void,
+  closeAll: Effect.void,
+})
+
+for (const policy of ["allow", "refuse"] as const)
+  it.effect(`labels follow real context hooks under ${policy}, never mid-list position`, () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          const first = event.messages[0]!
+          event.messages[0] = new Message({ ...first, content: [Message.text("replaced by hook")] })
+          event.messages.splice(1, 0, Message.user("inserted by hook"))
+          event.tail = [Message.user("tail")]
+          // Under refuse the certified replacement gets the original source; additions remain unsourced.
+          event.declare?.(["msg_user"])
+        }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const selected = rows()
+      const presented = [...selected.map((row) => row.message), carrier]
+      const converted = toLLMMessagesWithSources(presented, ref)
+      const prepared = yield* requests.primary({
+        session,
+        agent: Agent.ID.make("build"),
+        model,
+        system: [],
+        ...converted,
+        labels: plan(selected, ordinals(selected), template),
+        notices: { requestOnly: policy, source: "user" },
+      })
+      const text = (message: Message) =>
+        message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+      const first = prepared.request.messages[0]!
+      expect(text(first)).toContain("replaced by hook")
+      expect(text(first).includes("<icm-id>msg")).toBe(policy === "refuse")
+      expect(prepared.request.messages.some((message) => text(message) === "inserted by hook")).toBe(policy === "allow")
+      for (const message of prepared.request.messages) {
+        if (text(message).includes("inserted by hook") || text(message) === "tail")
+          expect(prepared.sources?.has(message)).toBe(false)
+        if (text(message).includes("Summary")) {
+          expect(prepared.sources?.get(message)).toEqual({ row: "ctx_block" })
+          expect(text(message)).not.toContain("<icm-id>msg")
+        }
+      }
+      const tool = prepared.request.messages.find((message) =>
+        message.content.some(
+          (part) => part.type === "tool-result" && JSON.stringify(part.result).includes("<icm-id>msg"),
+        ),
+      )
+      expect(tool).toBeDefined()
+      expect(prepared.sources?.get(tool!)?.item).toBeNumber()
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
+test("Core media rewrites carry identity without reassigning hook-created messages", () => {
+  const before = Message.user("ordinary")
+  const sources = new Map<Message, Source>([[before, { row: rows()[0]!.message.id }]])
+  const after = SessionModelRequest.unsupportedParts([before], model.capabilities, "test", sources)
+  expect(ContextIdentity.current(after, sources).get(before)).toEqual(sources.get(before))
+  expect(ContextIdentity.current([Message.user("new")], sources).size).toBe(0)
+})

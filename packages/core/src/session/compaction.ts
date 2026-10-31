@@ -41,6 +41,8 @@ import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { ContextKept } from "../acf/context/kept.js"
 
 export type Settings = {
   auto: boolean
@@ -110,13 +112,13 @@ type Streamed = {
 
 /** A summary run off the critical path: it covers only `messages`, streams no deltas, and bills into `usage`. */
 type Background = {
-  readonly messages: ReadonlyArray<SessionMessage.Info>
+  readonly messages: ReadonlyArray<PresentedMessage>
   readonly usage: (usage: SessionUsage.Recorded) => void
 }
 
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
 type Precomputed = {
-  readonly firstID: SessionMessage.ID | undefined
+  readonly firstID: PresentedMessage["id"] | undefined
   readonly keepID: SessionMessage.ID
   readonly model: SessionContext.Loaded["model"]["ref"]
   readonly initial: string
@@ -465,7 +467,7 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
-      const split = splitConversation(messages, keep)
+      const split = splitConversation(messages, keep, background ? undefined : context.kept)
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -566,7 +568,7 @@ export const layer = Layer.effect(
         prepared,
         budget - overhead,
         send,
-        { fit: fit - overhead, history: withoutTail(prepared.request, keepID), measured },
+        { fit: fit - overhead, history: withoutTail(prepared.request, background ? undefined : split.cutID), measured },
         () => Ref.get(started),
         background,
       )
@@ -923,7 +925,7 @@ export const layer = Layer.effect(
      */
     const prepare = Effect.fnUntraced(function* (
       context: SessionContext.Loaded,
-      messages: ReadonlyArray<SessionMessage.Info>,
+      messages: ReadonlyArray<PresentedMessage>,
       budget: number,
       webSocket?: "session",
       summary = false,
@@ -1079,12 +1081,12 @@ const tailLimit = (keep: number, budget: number) =>
   Math.min(Math.max(keep * 2, PRECOMPUTED_TAIL_MIN), Math.floor(budget * PRECOMPUTED_TAIL_SHARE))
 
 /** History loads from the latest completed compaction, so a previous one is always the first message. */
-const previousCompaction = (messages: ReadonlyArray<SessionMessage.Info>) => {
+const previousCompaction = (messages: ReadonlyArray<PresentedMessage>) => {
   const [first] = messages
   return first?.type === "compaction" && first.status === "completed" ? first : undefined
 }
 
-const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<SessionMessage.Info>) =>
+const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<PresentedMessage>) =>
   SessionModelRequest.baseTranscript({
     agent: context.agent.info,
     model: context.model,
@@ -1097,7 +1099,7 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Sess
  * The newest messages within `keep` tokens, from `keepID` on, are kept verbatim beside the summary.
  * Undefined when there is nothing to compact.
  */
-const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: number) => {
+const splitConversation = (messages: ReadonlyArray<PresentedMessage>, keep: number, facts?: ContextKept.Facts) => {
   const entries = messages.flatMap((message) => {
     const text = SessionRecentText.messageToText(message)
     return text ? [{ message, text }] : []
@@ -1105,20 +1107,18 @@ const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: n
   if (entries.length === 0) return undefined
 
   const first = entries[recentStart(entries, keep, previousCompaction(messages))]
-  return {
-    keepID: first?.message.id,
-  }
+  return ContextKept.cut(first?.message, facts)
 }
 
 /** The request without the retained tail, which starts at the message with ID `from`. */
-const withoutTail = (request: LLMRequest, from: SessionMessage.ID | undefined) => {
+const withoutTail = (request: LLMRequest, from: PresentedMessage["id"] | undefined) => {
   const index = from === undefined ? -1 : request.messages.findIndex((message) => message.id === from)
   if (index < 0) return request
   return LLMRequest.update(request, { messages: request.messages.slice(0, index) })
 }
 
 const recentStart = (
-  entries: ReadonlyArray<{ readonly message: SessionMessage.Info; readonly text: string }>,
+  entries: ReadonlyArray<{ readonly message: PresentedMessage; readonly text: string }>,
   keep: number,
   previous: SessionMessage.CompactionCompleted | undefined,
 ) => {
@@ -1203,7 +1203,7 @@ const clip = (value: string) => {
 
 /** The newest whole, real user messages within `keep` tokens: no synthetic guidance, no half of an attachment. */
 export const recentUserMessages = (
-  messages: ReadonlyArray<SessionMessage.Info>,
+  messages: ReadonlyArray<PresentedMessage>,
   model: Pick<SessionContext.Loaded["model"], "ref" | "capabilities">,
   keep: number,
 ) => {
@@ -1286,7 +1286,7 @@ const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
  * Another provider's count may describe a native window this model cannot replay. History then holds the original
  * messages that window stood for, which the count leaves out, so only the current provider's counts are trusted.
  */
-const hasMeasuredPrompt = (message: SessionMessage.Info, model: SessionContext.Loaded["model"]["ref"]) =>
+const hasMeasuredPrompt = (message: PresentedMessage, model: SessionContext.Loaded["model"]["ref"]) =>
   message.type === "assistant" &&
   message.model.providerID === model.providerID &&
   !message.error &&

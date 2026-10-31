@@ -1,0 +1,117 @@
+import { asc, eq, type SQL } from "drizzle-orm"
+import { DateTime, Effect, Schema } from "effect"
+import { Session } from "@opencode/schema/session"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { SessionEvent } from "@opencode/schema/session-event"
+import { Project } from "@opencode/schema/project"
+import { AbsolutePath } from "@opencode/schema/schema"
+import type { StoredRow } from "@opencode/plugin/effect/acf-context"
+import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { SessionHistory } from "@opencode/core/session/history"
+import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionStore } from "@opencode/core/session/store"
+import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { ProjectTable } from "@opencode/core/project/sql"
+import { EventSequenceTable } from "@opencode/core/event/sql"
+import { ContextStore } from "@opencode/core/acf/context/store"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Global } from "@opencode/util/global"
+import { equal } from "./suite"
+
+export const graph = AppNodeBuilder.build(
+  LayerNode.group([Global.node, Database.node, Bus.node, SessionProjector.node, SessionStore.node, ContextStore.node]),
+)
+
+/** Match the projector's encoding, including empty assistant envelopes backed by session_part. */
+export const seed = Effect.fn(function* (rows: readonly StoredRow[], sessionID = Session.ID.make("ses_presented")) {
+  const db = (yield* Database.Service).db
+  const bus = yield* Bus.Service
+  const directory = AbsolutePath.make("C:/cp097-m1b")
+  yield* db
+    .insert(ProjectTable)
+    .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
+    .onConflictDoNothing()
+    .run()
+  yield* bus.publish(SessionEvent.Created, {
+    sessionID,
+    projectID: Project.ID.global,
+    location: { directory },
+    slug: "fixture",
+    version: "fixture",
+  })
+  for (const row of rows) {
+    const encoded = Schema.encodeSync(SessionMessage.Info)(row.message)
+    const { id: _id, type, ...data } = encoded
+    yield* db
+      .insert(SessionMessageTable)
+      .values({
+        id: row.message.id,
+        session_id: sessionID,
+        type,
+        seq: row.seq,
+        time_created: DateTime.toEpochMillis(row.message.time.created),
+        data: type === "assistant" && "content" in data ? { ...data, content: [] } : data,
+      })
+      .run()
+    if (type === "assistant" && "content" in data)
+      for (const [ordinal, item] of data.content.entries())
+        yield* db
+          .insert(SessionPartTable)
+          .values({
+            message_id: row.message.id,
+            session_id: sessionID,
+            ordinal,
+            type: item.type,
+            call_id: item.type === "tool" ? item.id : null,
+            data: item,
+            time_created: DateTime.toEpochMillis(row.message.time.created),
+          })
+          .run()
+  }
+  yield* db
+    .update(EventSequenceTable)
+    .set({ seq: Math.max(1, ...rows.map((row) => row.seq)) })
+    .where(eq(EventSequenceTable.aggregate_id, sessionID))
+    .run()
+  const stored = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(eq(SessionMessageTable.session_id, sessionID))
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+  const decoded = yield* SessionHistory.decodeMessageRows(db, stored)
+  equal(
+    decoded,
+    [...rows].sort((a, b) => a.seq - b.seq).map((row) => row.message),
+    "real fixture seed fidelity",
+  )
+  return { db, bus, sessionID, rows }
+})
+
+/** Observe both the Drizzle terminal reads and the raw-SQL path used by interval/count statements. */
+export const observe = <T extends object>(value: T, queries: SQL[]): T =>
+  new Proxy(value, {
+    get(target, key) {
+      const method = Reflect.get(target, key, target)
+      if (typeof method !== "function") return method
+      return (...args: unknown[]) => {
+        const result = Reflect.apply(method, target, args)
+        if (key === "get" || key === "all")
+          return Effect.sync(() => {
+            const getSQL = Reflect.get(target, "getSQL")
+            const query = args[0]
+            if (typeof getSQL === "function") queries.push(Reflect.apply(getSQL, target, []))
+            else if (query && typeof query === "object" && "getSQL" in query && typeof query.getSQL === "function")
+              queries.push(query.getSQL())
+          }).pipe(Effect.andThen(result))
+        // A transaction callback must receive the instrumented handle, not the closed-over raw DB.
+        return result &&
+          typeof result === "object" &&
+          (typeof result.all === "function" || typeof result.from === "function")
+          ? observe(result, queries)
+          : result
+      }
+    },
+  })

@@ -21,11 +21,14 @@ import { AgentNotFoundError } from "./error.js"
 import { SessionContentFilter } from "./content-filter.js"
 import { SessionHistory } from "./history.js"
 import { InstructionEntry } from "./instruction-entry.js"
-import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import type { LabelPlan } from "../acf/context/labels.js"
+import type { ItemPositions } from "../acf/context/identity.js"
+import type { ContextKept } from "../acf/context/kept.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
@@ -57,7 +60,10 @@ export interface Loaded {
   /** The highest `seq` among the history entries this request consumes. */
   readonly watermark?: number
   readonly initial: ReadonlyArray<Instructions.Rendered>
-  readonly messages: ReadonlyArray<SessionMessage.Info>
+  readonly messages: ReadonlyArray<PresentedMessage>
+  readonly labels?: readonly LabelPlan[]
+  readonly items?: ItemPositions
+  readonly kept?: ContextKept.Facts
   readonly tools: Tool.Snapshot
 }
 
