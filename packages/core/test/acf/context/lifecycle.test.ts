@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { eq, sql, type SQL } from "drizzle-orm"
+import { and, eq, sql, type SQL } from "drizzle-orm"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Option, Schema } from "effect"
 import { TestClock } from "effect/testing"
@@ -26,7 +26,8 @@ import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextReadings } from "@opencode/core/acf/context/readings"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextReadingTable, ContextLabelTable, ContextRecordTable } from "@opencode/core/acf/context/sql"
-import { SessionMessageTable } from "@opencode/core/session/sql"
+import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { SessionHistory } from "@opencode/core/session/history"
 import { ContextFixture } from "./fixture"
 import { equal, fixtureRows } from "./suite"
 import { advance, drain } from "../../lib/clock"
@@ -1015,5 +1016,41 @@ it.effect("fork copies a retired record's digest verbatim, so a child revert can
     expect(ContextLifecycle.fact(checked)).toMatchObject({ type: "retired", sessionID: child, ids: ["c"] })
     expect((yield* f.store.records(child))[0]?.retired?.reason).toBe("content-changed")
     expect((yield* f.store.records(f.id))[0]?.retired?.reason).toBe("owner")
+  }),
+)
+
+it.effect("fork preserves an active parent's stale digest when test-local setup bypasses the update hook", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const row = assistant()
+    yield* ContextFixture.rows(f.id, [row])
+    yield* f.commit({
+      records: [{ id: "c", kind: "carrier", anchor: row.message.id, text: "decision on old content" }],
+    })
+    const saved = (yield* f.db.select().from(ContextRecordTable).where(eq(ContextRecordTable.session_id, f.id)).get())!
+      .content_hash!
+    // Test-only stale-parent arrangement: bypass updateMessage/retirement, changing the real split stored text.
+    yield* f.db
+      .update(SessionPartTable)
+      .set({ data: sql`json_set(${SessionPartTable.data}, '$.text', 'test-local changed parent content')` })
+      .where(and(eq(SessionPartTable.message_id, row.message.id), eq(SessionPartTable.type, "text")))
+      .run()
+    expect((yield* f.store.records(f.id))[0]?.retired).toBeUndefined()
+    const event = yield* fork(f, row.message.id)
+    const child = event.data.sessionID
+    const target = SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${row.seq}`)
+    const record = (yield* f.db
+      .select()
+      .from(ContextRecordTable)
+      .where(eq(ContextRecordTable.session_id, child))
+      .get())!
+    const stored = (yield* f.db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, target)).get())!
+    const [parts] = yield* SessionHistory.withParts(f.db, [stored])
+    const message = ContextContent.decode(parts!)
+    expect(record.retired_reason).toBeNull()
+    expect(record.content_hash).toEqual(
+      saved.map((item) => ({ ...item, target: { ...item.target, messageID: target } })),
+    )
+    expect(record.content_hash![0]!.hash).not.toBe(ContextContent.hash(message, record.content_hash![0]!.target))
   }),
 )
