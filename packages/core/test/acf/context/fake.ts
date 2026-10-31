@@ -112,11 +112,15 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     if (boundary === undefined) return present(state.rows, state.entries, { ...settings, template: state.template })
     const population = select(state.rows, boundary)
     const skipped = new Set(population.skipped)
-    return present(state.rows, state.entries, {
-      ...settings,
-      population: { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER },
-      template: state.template,
-    }).filter((row) => !skipped.has(row.seq))
+    return present(
+      state.rows.filter((row) => !skipped.has(row.seq)),
+      state.entries,
+      {
+        ...settings,
+        population: { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER },
+        template: state.template,
+      },
+    )
   }
   const domainFor = (caller: string): ContextDomain => ({
     async register(input) {
@@ -225,7 +229,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const author = state.rows.find((row) => row.message.id === authorID)!
       state.owner = caller
       state.revision = revision
-      const retired = new Set([...(input.retire ?? []), ...result.closure])
+      const retired = new Set(result.retire)
       const authors = new Map(state.commits.map((commit) => [commit.revision, commit.authorSeq]))
       state.entries = [...state.entries, ...result.records.map((entry) => ({ ...entry, createdSeq: revision }))].map(
         (entry) => {
@@ -445,7 +449,15 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     /** Models a target-content mismatch detected by Core, not an owner retirement. */
     async retire(ids: readonly string[]) {
-      const retired = new Set([...ids, ...closure(state.entries, ids)])
+      const reached = new Set([...ids, ...closure(state.entries, ids)])
+      const retired = new Set(
+        state.entries
+          .filter(
+            (entry) =>
+              reached.has(entry.record.id) && !["released", "content-changed"].includes(entry.retired?.reason ?? ""),
+          )
+          .map((entry) => entry.record.id),
+      )
       state.revision = next()
       state.entries = state.entries.map((entry) =>
         retired.has(entry.record.id)

@@ -11,14 +11,13 @@ import { numbered } from "./labels.js"
 import { live, type RecordEntry } from "./validate.js"
 
 export interface PresentOptions {
-  /** Render/applicability interval: main [effective boundary, MAX_SAFE_INTEGER], or kept [keepSeq, compactionSeq-1].
-   * Do not cap main applicability at newest: target-lifetime withholdings can retain a later anchor after a cut. */
+  /** Render/applicability interval: main [effective boundary, MAX_SAFE_INTEGER], or kept [keepSeq, compactionSeq-1]. */
   readonly population?: SeqInterval
   readonly template?: LabelTemplate | null
   /** Conversion knows which rows render reasoning as text; raw schema metadata does not encode this decision. */
   readonly reasoningAsText?: ReadonlySet<SessionMessage.ID>
 }
-/** Metadata only: a linked record never depends on whether its carrier is live, masked, retired or absent. */
+/** Metadata only: a linked record never depends on whether its carrier is live, masked or retired. */
 export const applies = (entry: RecordEntry, population: SeqInterval) =>
   entry.unit === undefined || (entry.anchorSeq !== undefined && contains([population], entry.anchorSeq))
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
