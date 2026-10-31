@@ -85,11 +85,11 @@ export const admitted = Effect.fnUntraced(function* (
   return message !== undefined
 })
 
-/** The session owed a result: a subagent's caller, or an explicitly attached command's session. */
+/** The session owed a result: a subagent's caller, or an explicitly attached command's session (never an image). */
 const owner = (record: Job.Background) =>
   record.recovery.kind === "subagent"
     ? record.recovery.parentSessionID
-    : record.recovery.attach === true
+    : record.recovery.kind === "shell" && record.recovery.attach === true
       ? record.recovery.sessionID
       : undefined
 

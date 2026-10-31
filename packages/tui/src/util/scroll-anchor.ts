@@ -1,4 +1,4 @@
-import { BoxRenderable, type Renderable, type RootRenderable, type ScrollBoxRenderable } from "@opentui/core"
+import { BoxRenderable, type Renderable, type ScrollBoxRenderable } from "@opentui/core"
 
 /**
  * Scroll anchoring for a bottom-sticky transcript (the TUI analogue of CSS `overflow-anchor`).
@@ -10,57 +10,52 @@ import { BoxRenderable, type Renderable, type RootRenderable, type ScrollBoxRend
  * The anchor is the first readable row reaching below the viewport top, descending into a row that straddles the top
  * so a change inside a tall message, above its visible part, is still compensated. The rows it descended through are
  * kept too: when the innermost one is replaced or hidden, the nearest enclosing row still in place stands in for it.
- * Any scroll re-selects the anchor, except the helper's own corrections and the scroll box's own range update.
+ * Any scroll re-selects the anchor.
  *
- * Corrections land inside the layout pass, before rows take their screen positions, so no shifted frame is drawn.
- * Renderable positions are stale at that point, so every position is read from the computed layout. Two points:
- * - The root's `layout-changed` runs while the scroll range is still the old one. Correcting here matters when content
- *   above shrinks: the range update would otherwise clamp the position. A target at or past the old range end is left
- *   for the content resize.
- * - The content `resize` fires after the range update, so a correction past the old range end is not clamped. The range
- *   update can also re-engage bottom following when the position is within one row of the new end; that change happens
- *   synchronously between the two points, so it is recognised and, if content above the anchored row moved in this
- *   pass, undone here before the frame is drawn. When only content below changed, upstream's near-bottom following
- *   stands.
+ * Opentui 0.8's `ScrollBoxRenderable.anchor()` holds the innermost row: native layout sets the offset from that row's
+ * new position before the frame paints, over sticky follow and within the new range. A box has one anchor, so another
+ * owner's (a disclosure's) supersedes this one; `paused` keeps this helper from taking it back until `reselect()`. The
+ * enclosing-row fallback runs in the box's scroll and content-size notifications, which also come before the paint.
  *
- * Re-derived from v1's helper (acf-main 59a3033282) for opentui 0.6.8, which has no layout-node accessor and whose
- * transcript route turns following off itself (paging, message navigation): v1 retired at the bottom, this retires only
- * while the scroll box is following.
+ * Re-derived from v1's helper (acf-main 59a3033282) for opentui 0.8, whose transcript route turns following off
+ * itself (paging, message navigation): v1 retired at the bottom, this retires only while the scroll box is following.
  */
-export function anchorScroll(
-  scroll: ScrollBoxRenderable,
-  root: RootRenderable,
-  options: { paused?: () => boolean } = {},
-) {
+export function anchorScroll(scroll: ScrollBoxRenderable, options: { paused?: () => boolean } = {}) {
   // Outermost row first; offsets are from the viewport top.
   let anchor: { node: Renderable; offset: number }[] = []
-  let holding = false
+  let hold: (() => void) | undefined
   let queued = false
-  // One layout pass within one synchronous turn: from the root hook until the turn's microtasks run.
-  let pass: { moved: boolean; snapped: boolean } | undefined
 
   const following = () => scroll.stickyScroll && scroll.scrollTop >= scroll.scrollHeight - scroll.viewport.height
   const paused = () => options.paused?.() ?? false
-  // The root's layout-changed fires for every pass anywhere in the app; in a pass that did not lay this transcript out
-  // its computed layout reads as zero, which is no information about where its rows are.
-  const laidOut = () => scroll.content.getComputedLayout().height > 0
+
+  const drop = () => {
+    anchor = []
+    // A no-op once a later anchor superseded this one.
+    hold?.()
+    hold = undefined
+  }
 
   const pick = () => {
     queued = false
-    anchor = []
-    if (scroll.isDestroyed || following() || !laidOut()) return
+    if (scroll.isDestroyed || paused()) return
+    drop()
+    // A transcript that is not laid out (before its first frame, or in a hidden tab) has no rows to read.
+    if (following() || !(scroll.getComputedLayout().height > 0)) return
     const view = scroll.scrollTop
-    let parent: Renderable = scroll.content
+    let parent: Renderable = scroll
     let base = 0
     while (true) {
       const row = parent.getChildren().find((child) => readable(child) && base + bottom(child) > view)
-      if (!row) return
+      if (!row) break
       const top = base + row.getComputedLayout().top
       anchor.push({ node: row, offset: top - view })
-      if (top >= view) return
+      if (top >= view) break
       parent = row
       base = top
     }
+    const inner = anchor.at(-1)
+    if (inner) hold = scroll.anchor(inner.node)
   }
 
   // Scroll changes fire synchronously, often several per input event; one re-selection after them suffices, and the
@@ -70,91 +65,33 @@ export function anchorScroll(
     queued = true
     queueMicrotask(pick)
   }
+
+  // The native hold ends when its row leaves the box, and a hidden row reads at its parent's top: either way the
+  // enclosing row still in place puts the view back before the paint, and a fresh inner row is picked afterwards.
+  const check = () => {
+    if (scroll.isDestroyed || paused() || !anchor.length) return
+    if (contentTop(scroll, anchor.at(-1)!.node) !== undefined) return
+    const item = anchor.findLast((entry) => contentTop(scroll, entry.node) !== undefined)
+    const top = item && contentTop(scroll, item.node)
+    drop()
+    if (item && top !== undefined) scroll.scrollTop = top - item.offset
+    refresh()
+  }
   const changed = () => {
-    if (holding) return
-    // Between the root hook and the content resize of one pass: the scroll box's own range update (the resize decides).
-    if (pass && !paused()) {
-      pass.snapped = true
-      return
-    }
-    anchor = []
+    check()
     refresh()
   }
 
-  const target = () => {
-    const index = anchor.findLastIndex((item) => contentTop(scroll, item.node) !== undefined)
-    const item = anchor[index]
-    const top = item && contentTop(scroll, item.node)
-    if (!item || top === undefined) return
-    if (index < anchor.length - 1) {
-      // An inner row was replaced or hidden: hold by the enclosing row now, and pick a fresh inner row afterwards.
-      anchor = anchor.slice(0, index + 1)
-      refresh()
-    }
-    return top - item.offset
-  }
-  const move = (value: number) => {
-    if (value === scroll.scrollTop) return
-    holding = true
-    scroll.scrollTop = value
-    holding = false
-  }
-
-  const relayout = () => {
-    if (scroll.isDestroyed) return
-    const current = { moved: false, snapped: false }
-    pass = current
-    queueMicrotask(() => {
-      if (pass !== current) return
-      pass = undefined
-      // A change in this pass that no resize claimed was not the range update.
-      if (current.snapped) {
-        anchor = []
-        pick()
-      }
-    })
-    if (!anchor.length || paused() || !laidOut()) return
-    // Following: the transcript follows its end, and reaching it moves nothing when the view is already there (End at
-    // the bottom), so no scroll event would otherwise retire the anchor.
-    if (following()) return reselect()
-    const value = target()
-    if (value === undefined) return reselect()
-    current.moved = value !== scroll.scrollTop
-    const unchanged = scroll.content.getComputedLayout().height === scroll.scrollHeight
-    if (!unchanged && value >= scroll.scrollHeight - scroll.viewport.height) return
-    move(value)
-  }
-  const resized = () => {
-    if (scroll.isDestroyed) return
-    const current = pass
-    const snapped = Boolean(current?.snapped)
-    if (current) current.snapped = false
-    if (!anchor.length || paused() || !laidOut()) return
-    if (snapped && !current?.moved) return reselect()
-    if (!snapped && following()) return reselect()
-    const value = target()
-    if (value === undefined) return reselect()
-    move(value)
-  }
-
-  function reselect() {
-    anchor = []
-    pick()
-  }
-
   scroll.verticalScrollBar.on("change", changed)
-  scroll.content.on("resize", resized)
-  root.on("layout-changed", relayout)
+  scroll.content.on("resize", check)
   pick()
 
   return {
-    reselect,
+    reselect: pick,
     release() {
-      anchor = []
-      pass = undefined
+      drop()
       scroll.verticalScrollBar.off("change", changed)
-      scroll.content.off("resize", resized)
-      root.off("layout-changed", relayout)
+      scroll.content.off("resize", check)
     },
   }
 }
@@ -173,15 +110,16 @@ function bottom(node: Renderable) {
   return layout.top + layout.height
 }
 
-/** Offset of `node` from the top of the scroll content, or undefined when it is gone, hidden or no longer inside it. */
+/** Offset of `node` from the top of the scroll content, or undefined when it is gone, hidden or no longer inside it.
+ * The box's own children are its scrolled content; their layout is relative to it. */
 function contentTop(scroll: ScrollBoxRenderable, node: Renderable) {
   let top = 0
   let current: Renderable | null = node
-  while (current && current !== scroll.content) {
+  while (current && current !== scroll) {
     if (current.isDestroyed || !current.visible) return
     top += current.getComputedLayout().top
     current = current.parent
   }
-  if (current !== scroll.content) return
+  if (current !== scroll) return
   return top
 }

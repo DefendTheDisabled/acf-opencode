@@ -1,6 +1,6 @@
 export * as AcfDelegation from "./plugin.js"
 
-import { Message, ToolFailure } from "@opencode/ai"
+import { Message, ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Context as EffectContext, Effect, Predicate, Schema } from "effect"

@@ -12,7 +12,7 @@ import { MessageDecodeError } from "@opencode/core/session/error"
 import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { Money } from "@opencode/schema/money"
 import { testEffect } from "./lib/effect"
-import { Controls, gatedSay, newWorld, parentModel, probe, quiesce, say, until, type WorldType } from "./track-e-harness"
+import { Controls, gatedSay, newWorld, parentModel, probe, quiesce, say, seedJob, until, type WorldType } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
 const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
@@ -72,7 +72,7 @@ describe("aud3 C-5 exhausted recovery", () => {
     yield* w.rt.store.claim(child.id)
     for (let i = 0; i < 10; i++) yield* w.rt.store.countResume(child.id)
     const notificationID = SessionMessage.ID.create()
-    yield* w.rt.kv.set(`job.background/${notificationID}`, { id: child.id, notificationID, status: "running", recovery: { kind: "subagent", childSessionID: child.id, parentSessionID: w.root.id, agent: "reviewer", description: "C", since: -1, debt: [], recovered: [] } })
+    yield* seedJob(w.rt.database, { id: child.id, notificationID, status: "running", recovery: { kind: "subagent", childSessionID: child.id, parentSessionID: w.root.id, agent: "reviewer", description: "C", since: -1, debt: [], recovered: [] } })
     yield* w.rt.restart.resumeSuspendedSessions
     const result = yield* errorNotice(w)
     expect(result.text).toContain("the server restarted repeatedly")

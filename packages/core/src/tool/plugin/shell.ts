@@ -1,6 +1,6 @@
 export * as ShellTool from "./shell.js"
 
-import { ToolFailure } from "@opencode/ai"
+import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
@@ -19,7 +19,6 @@ import { SessionMessage } from "../../session/message.js"
 import { AttachedReturn } from "../../session/attached-return.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { Shell } from "../../shell.js"
-import { shellParserWasm } from "#shell-parser-wasm"
 import { ShellParse } from "../../shell/parse.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
@@ -148,12 +147,11 @@ export const Plugin = {
       const target = yield* access.resolve({ path: invocation.cwd, kind: "directory" })
       invocation.cwd = target.absolute
       const timeout = invocation.timeout
-      const portable =
-        Config.latest(yield* config.entries(), "experimental")?.portable_shell_scanner ??
-        (shellParserWasm.bash === "" || ctx.app.channel === "local" || ctx.app.channel === "dev")
+      // CP-ocp-062: scan with the post-hook environment, so $env: paths resolve to what the command will see, and
+      // receive filesystem operands as exact named paths (DD-1), resolved below.
       const parsed = yield* ShellParse.scan(invocation.command, invocation.shell, target.absolute, {
-        portable,
         env: invocation.env,
+        paths: true,
       })
       const directories = yield* Effect.forEach(parsed.directories, (directory) =>
         access.resolve({

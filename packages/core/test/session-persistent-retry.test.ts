@@ -9,8 +9,7 @@ import {
   RateLimitError,
   TransportError,
 } from "@opencode/ai"
-import { classifyProviderFailure } from "@opencode/ai/provider-error"
-import { RequestExecutor } from "@opencode/ai/route/executor"
+import { classifyProviderFailure, RequestExecutor } from "@opencode/ai/route"
 import { ModelRetry } from "@opencode/core/model-retry"
 import type { PluginHooks } from "@opencode/core/plugin/hooks"
 import { SessionRetrySettings } from "@opencode/core/session/retry-settings"

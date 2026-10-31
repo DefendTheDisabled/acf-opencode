@@ -1,10 +1,10 @@
 export * as CacheHold from "./service.js"
 export { defaults, type Policy } from "./settings.js"
 
-import type { Usage } from "@opencode/ai"
+import type { Usage } from "@opencode/ai/effect"
 import { Event, type Entry } from "@opencode/schema/config"
 import { isDeepStrictEqual } from "node:util"
-import type { HttpMiddleware } from "@opencode/ai/route/executor-service"
+import type { HttpMiddleware } from "@opencode/ai/route"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"

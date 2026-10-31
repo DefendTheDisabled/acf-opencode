@@ -1,8 +1,8 @@
 import { describe, expect } from "bun:test"
-import { LLM, Message, ToolFailure } from "@opencode/ai"
+import { ai, Message, ToolFailure } from "@opencode/ai/effect"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Auth } from "@opencode/ai/route"
-import { compileRequest } from "@opencode/ai/route/client"
+import { compileRequest } from "@opencode/ai/testing"
 import { DateTime, Effect, Option, Stream, Types } from "effect"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { ToolHooks } from "@opencode/plugin/effect/tool"
@@ -331,7 +331,7 @@ describe("plan reminder cache placement (ACF CP-ocp-063)", () => {
       const model = AnthropicMessages.route
         .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
         .model({ id: "claude-opus-5-5" })
-      const compiled = yield* compileRequest(LLM.request({ model, system: "Base agent", messages }))
+      const compiled = yield* compileRequest(ai.request({ model, system: "Base agent", messages }))
       const blocks = (
         compiled.body as { messages: Array<{ content: Array<{ text?: string; cache_control?: unknown }> }> }
       ).messages.flatMap((message) => message.content)

@@ -1,10 +1,12 @@
 import { Agent } from "@opencode/core/agent"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { Artifact } from "@opencode/core/artifact"
 import { AISDK } from "@opencode/core/aisdk"
 import { Command } from "@opencode/core/command"
 import { Config } from "@opencode/core/config"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
+import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { AppProcess } from "@opencode/util/process"
@@ -12,12 +14,13 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { FileSystem } from "@opencode/core/filesystem"
 import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
 import { Form } from "@opencode/core/form"
 import { Generate } from "@opencode/core/generate"
 import { Integration } from "@opencode/core/integration"
+import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { Location } from "@opencode/core/location"
-import { ManagedPolicy } from "@opencode/core/managed-policy"
 import { Mcp } from "@opencode/core/mcp/index"
 import { Model } from "@opencode/core/model"
 import { Npm } from "@opencode/util/npm"
@@ -25,6 +28,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
 import { Session } from "@opencode/core/session"
+import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -37,7 +41,6 @@ import { SkillDiscovery } from "@opencode/core/skill/discovery"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Tool } from "@opencode/core/tool"
 import { Vcs } from "@opencode/core/vcs"
-import { Voice } from "@opencode/core/voice"
 import { WebSearch } from "@opencode/core/websearch"
 import { Worktree } from "@opencode/core/worktree"
 import { WorktreeStrategies } from "@opencode/core/worktree/strategies"
@@ -48,10 +51,10 @@ import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContext } from "@opencode/core/session/context"
 import { SessionContentFilter } from "@opencode/core/session/content-filter"
-import { Job } from "@opencode/core/job"
 import { Effect, Layer } from "effect"
 import { tempLocationLayer } from "../fixture/location"
 import { emptyMcpLayer } from "../fixture/mcp"
+import { offlineModels } from "../fixture/models"
 
 const npmLayer = Layer.succeed(
   Npm.Service,
@@ -64,7 +67,14 @@ const npmLayer = Layer.succeed(
   }),
 )
 
-const generateLayer = Layer.succeed(Generate.Service, Generate.Service.of({ text: () => Effect.succeed("") }))
+const generateLayer = Layer.succeed(
+  Generate.Service,
+  Generate.Service.of({
+    text: () => Effect.succeed(""),
+    image: () => Effect.die("unused"),
+    decisions: () => Effect.die("unused"),
+  }),
+)
 
 const configLayer = Config.testLayer()
 
@@ -74,6 +84,8 @@ const permissionLayer = Layer.succeed(
     close: Effect.void,
     ask: (input) => Effect.succeed({ id: input.id ?? Permission.ID.create(), effect: "ask" }),
     assert: () => Effect.void,
+    assertNotDenied: () => Effect.void,
+    allows: () => Effect.succeed(false),
     reply: () => Effect.void,
     get: () => Effect.succeed(undefined),
     forSession: () => Effect.succeed([]),
@@ -91,22 +103,26 @@ const nodes = [
   Credential.node,
   Config.node,
   Database.node,
+  Environment.node,
   FileAccess.node,
+  Global.node,
   Bus.node,
   Form.node,
   Generate.node,
   LayerNodePlatform.httpClient,
   Plugin.node,
   Agent.node,
+  Artifact.node,
   AISDK.node,
   Provider.node,
   Model.node,
   Command.node,
   Integration.node,
+  Job.node,
   KV.node,
-  ManagedPolicy.node,
   Mcp.node,
   Session.node,
+  InstructionEntry.node,
   PersistentPty.node,
   LocationServiceMap.node,
   Permission.node,
@@ -118,7 +134,6 @@ const nodes = [
   SkillDiscovery.node,
   Tool.node,
   Vcs.node,
-  Voice.node,
   Watcher.node,
   WebSearch.node,
   Worktree.node,
@@ -131,16 +146,22 @@ const replacements = [
   Config.node.replace(configLayer),
   Mcp.node.replace(emptyMcpLayer),
   Generate.node.replace(generateLayer),
+  offlineModels,
 ] as const
+
+// ACF callers pass replacement lists here; native callers pass their generation layer.
+const isReplacements = (
+  input: LayerNode.Replacements | Layer.Layer<Generate.Service>,
+): input is LayerNode.Replacements => Array.isArray(input)
 
 export const makePluginTestLayer = (
   permission: Layer.Layer<Permission.Service> | null = permissionLayer,
-  changes: LayerNode.Replacements = [],
+  input: LayerNode.Replacements | Layer.Layer<Generate.Service> = [],
 ) =>
   AppNodeBuilder.build(LayerNode.group(nodes), [
     ...replacements,
     ...(permission === null ? [] : [Permission.node.replace(permission)]),
-    ...changes,
+    ...(isReplacements(input) ? input : [Generate.node.replace(input)]),
   ]).pipe(Layer.provideMerge(configLayer))
 
 // Keep the extra native runner tags explicit: an optional spread loses their output types.
@@ -152,7 +173,6 @@ export const makePluginRunnerTestLayer = (changes: LayerNode.Replacements = []) 
       SessionModelRequest.node,
       LocationLifecycle.node,
       SessionProjector.node,
-      Job.node,
       SessionCompaction.node,
       SessionContext.node,
       SessionContentFilter.node,

@@ -238,7 +238,7 @@ function node(prompt: Mounted, id: string) {
   return found
 }
 
-function descendants(root: Renderable): Renderable[] {
+function descendants(root: Pick<Renderable, "getChildren">): Renderable[] {
   return root.getChildren().flatMap((child) => [child, ...descendants(child)])
 }
 
@@ -306,7 +306,7 @@ function boxRows(prompt: Mounted) {
     .map(rowText)
 }
 
-function textsIn(root: Renderable) {
+function textsIn(root: Pick<Renderable, "getChildren">) {
   return descendants(root).filter((item): item is TextRenderable => item instanceof TextRenderable)
 }
 

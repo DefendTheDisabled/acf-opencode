@@ -4,7 +4,7 @@ import { expect } from "bun:test"
 import { Effect, Fiber, Layer } from "effect"
 import { SessionNotice } from "@opencode/core/session/notice"
 import { testEffect } from "./lib/effect"
-import { Controls, buildRuntime, callTool, gatedSay, globalAt, newDir, newWorld, probe, quiesce, ready, say, sayWithHook, starts, textsOf, until, vacuumInto } from "./track-e-harness"
+import { Controls, buildRuntime, callTool, gatedSay, globalAt, interceptJobWrites, newDir, newWorld, probe, quiesce, ready, say, sayWithHook, seedJob, starts, textsOf, until, vacuumInto } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
 const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
@@ -110,7 +110,7 @@ for (const race of [false, true])
       const original = w.rt.store.countResume
       if (race) {
         yield* w.rt.store.claim(child.id)
-        yield* w.rt.kv.set("job.background/msg_audit_old", { id: child.id, notificationID: "msg_audit_old", recovery: recoveryOf(w.root.id, child.id), status: "running" })
+        yield* seedJob(w.rt.database, { id: child.id, notificationID: "msg_audit_old" as never, recovery: recoveryOf(w.root.id, child.id), status: "running" })
         ;(w.rt.store as any).countResume = (id: any) => id === child.id
           ? controls.signal("prepare").pipe(Effect.andThen(controls.hold("prepare")), Effect.andThen(original(id)))
           : original(id)
@@ -318,17 +318,19 @@ for (const when of ["attach", "admit", "publication"] as const)
       const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
       const latch = controls.signal("critical").pipe(Effect.andThen(controls.hold("critical")))
       const attach = w.rt.jobs.attach
-      const set = w.rt.kv.set
-      yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.jobs as any).attach = attach; (w.rt.kv as any).set = set }))
+      yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.jobs as any).attach = attach }))
       if (when === "attach")
         (w.rt.jobs as any).attach = (input: any) => attach(input).pipe(Effect.tap((accepted: any) => input.id === child.id && accepted.type === "started" ? latch : Effect.void))
       let held = false
-      if (when === "publication")
-        (w.rt.kv as any).set = (key: string, value: any) => set(key, value).pipe(Effect.tap(() => {
-          if (held || !key.startsWith("job.background/") || value.id !== child.id) return Effect.void
+      // Publication: the latch follows the child's first successful record write (its readiness), inside `ready`.
+      const writes = when !== "publication" ? undefined : yield* interceptJobWrites(
+        w.rt.database,
+        (write) => !held && write.params.includes(child.id),
+        (statement) => statement.pipe(Effect.tap(() => Effect.suspend(() => {
           held = true
           return latch
-        }))
+        }))),
+      )
       const prompt = w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] actual prompt", resume: false })
       const launch = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
         admit: when === "admit" ? latch.pipe(Effect.andThen(prompt)) : prompt,
@@ -347,6 +349,8 @@ for (const when of ["attach", "admit", "publication"] as const)
         return
       }
       expect(job?.status).toBe("running")
+      expect(held).toBe(true)
+      expect(writes?.seen.map((write) => write.sql.slice(0, 17))).toEqual(['insert into "job"'])
       yield* controls.release("c")
       yield* until("C's notice reached R", () => Effect.gen(function* () {
         const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]

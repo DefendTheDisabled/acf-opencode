@@ -9,7 +9,7 @@ import {
   type ProviderErrorEvent,
   type ToolCall,
   type Usage,
-} from "@opencode/ai"
+} from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
 import { Cause, Clock, Data, Effect, Exit, Fiber, Option, Stream } from "effect"
 import { SessionError } from "@opencode/schema/session-error"
@@ -375,9 +375,7 @@ export const make = Effect.gen(function* () {
                   ? "covered"
                   : "uncovered",
           }
-          const usage = record.finish
-            ? { cost: SessionUsage.calculateCost(input.model.cost, record.finish.tokens), tokens: record.finish.tokens }
-            : undefined
+          const usage = record.finish ? SessionUsage.record(record.finish.usage, input.model.cost) : undefined
           const assistantMessageID = yield* publisher.startAssistant()
           yield* SessionSnapshot.publish(
             snapshots.scopeKey,

@@ -165,25 +165,30 @@ export const make = Effect.fn("Session.make")(function* () {
             type: "user",
             delivery: input.delivery ?? "steer",
           })
-          const item = existing
-            ? undefined
-            : yield* restore(
-                SessionPrompt.prepare({ session, messageID, input }).pipe(
-                  Effect.provideService(Instance.Service, instances),
-                  Effect.provideService(FSUtil.Service, fs),
-                ),
-              )
-          return yield* SessionInbox.serialized(
-            sessionID,
-            Effect.gen(function* () {
-              const fresh = yield* get(sessionID)
-              if (item)
-                yield* SessionRevert.commitUnlocked(bus, fresh).pipe(Effect.provideService(Database.Service, database))
-              const admitted = item ? yield* admission.admit({ id: messageID, sessionID, item }) : existing
-              if (input.resume !== false && (item || !fresh.revert)) yield* execution.wake(sessionID)
-              if (!admitted) return yield* new PromptConflictError({ sessionID, messageID })
-              return admitted
-            }),
+          const record = (item?: Extract<SessionInbox.Item, { readonly type: "user" }>) =>
+            SessionInbox.serialized(
+              sessionID,
+              Effect.gen(function* () {
+                const fresh = yield* get(sessionID)
+                if (item)
+                  yield* SessionRevert.commitUnlocked(bus, fresh).pipe(Effect.provideService(Database.Service, database))
+                const admitted = item ? yield* admission.admit({ id: messageID, sessionID, item }) : existing
+                if (input.resume !== false && (item || !fresh.revert)) yield* execution.wake(sessionID)
+                if (!admitted) return yield* new PromptConflictError({ sessionID, messageID })
+                return admitted
+              }),
+            )
+          // Reconciled retries need no location acquisition, but still obey the fresh locked wake fence.
+          if (existing) return yield* record()
+          // Preparation, the staged revert commit and admission share one acquisition of the session's location
+          // services, so projections see its config whoever called prompt.
+          return yield* Effect.gen(function* () {
+            const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
+            return yield* record(item)
+          }).pipe(
+            instances.provide(session),
+            Effect.provideService(Database.Service, database),
+            Effect.provideService(FSUtil.Service, fs),
           )
         }).pipe(
           Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),

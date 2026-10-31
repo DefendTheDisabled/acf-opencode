@@ -1,6 +1,6 @@
 export * as McpTool from "./mcp.js"
 
-import { ToolFailure } from "@opencode/ai"
+import { ToolFailure } from "@opencode/ai/effect"
 import { McpEvent } from "@opencode/schema/mcp-event"
 import { Context, Effect, Fiber, type JsonSchema, Layer, Option, PubSub, Schema, Semaphore, Stream } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -107,11 +107,11 @@ export const layer = Layer.effect(
                   }).pipe(
                     Effect.mapError((error) => {
                       if (error instanceof ToolFailure) return error
-                      // A reject with feedback is the user's answer, and the model continues with it (tool/AGENTS.md):
-                      // keep it rather than the generic failure, as plugin tools do (plugin/host.ts). ACF CP-ocp-059.
+                      if (error instanceof Permission.BlockedError)
+                        return new ToolFailure({ message: error.message, error })
                       if (error instanceof Permission.CorrectedError)
                         return new ToolFailure({ message: error.feedback, error })
-                      return new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}` })
+                      return new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}`, error })
                     }),
                   ),
               })

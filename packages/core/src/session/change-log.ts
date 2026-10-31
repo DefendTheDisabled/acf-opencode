@@ -9,6 +9,8 @@ import { V1Migration } from "../database/v1-migration.js"
 import { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "./message.js"
 import { SessionMessageTable, SessionTable } from "./sql.js"
+import { SessionHistory } from "./history.js"
+import { SessionBlob } from "./blob.js"
 
 type DB = Database.Interface["db"]
 const Update = sqliteTable("_acf_message_update", {
@@ -170,7 +172,9 @@ export const read = Effect.fn("SessionChangeLog.read")(function* (db: DB, sessio
         const rows = Array.from(new Map([...inserted, ...updated].map((row) => [row.id, row])).values()).sort(
           (a, b) => a.seq - b.seq,
         )
-        return { revision: JSON.stringify(token), reset, rows }
+        // Copy parts and blobs under the same SQLite snapshot as the revision, then decode outside it as before.
+        const hydrated = yield* SessionBlob.hydrate(db, yield* SessionHistory.withParts(db, rows))
+        return { revision: JSON.stringify(token), reset, rows: hydrated }
       }),
     )
     .pipe(Effect.orDie)

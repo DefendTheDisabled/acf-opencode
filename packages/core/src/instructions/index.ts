@@ -158,20 +158,29 @@ export function diff(observed: ReadResult, previous?: Values): Effect.Effect<Adm
   return Effect.succeed({ delta, blobs })
 }
 
-/** `replace` supplies the text for a source whose value is present but whose front line comes from elsewhere. */
+/** One source's rendered text, keyed so consumers can tell the sources apart. */
+export interface Rendered {
+  readonly key: Key
+  readonly text: string
+}
+
+/** `replace` supplies the text for a present source whose front line comes from elsewhere (CP-ocp-094). */
 export function renderInitial(
   value: List,
   values: Readonly<Record<string, Schema.Json>>,
   replace: Readonly<Record<string, string>> = {},
-) {
-  return render(
-    value.flatMap((source) => {
-      if (!Object.hasOwn(values, source.key)) return []
-      if (Object.hasOwn(replace, source.key)) return [replace[source.key]]
-      const text = source.initial(values[source.key])
-      return text === undefined ? [] : [text]
-    }),
-  )
+): ReadonlyArray<Rendered> {
+  return value.flatMap((source) => {
+    if (!Object.hasOwn(values, source.key)) return []
+    if (Object.hasOwn(replace, source.key)) return [{ key: source.key, text: replace[source.key] }]
+    const text = source.initial(values[source.key])
+    return text === undefined ? [] : [{ key: source.key, text }]
+  })
+}
+
+/** The text models see for rendered sources. */
+export function join(rendered: ReadonlyArray<Rendered>) {
+  return render(rendered.map((part) => part.text))
 }
 
 export function renderUpdate(

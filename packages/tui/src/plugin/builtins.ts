@@ -4,6 +4,7 @@ import PromptFooter from "../feature-plugins/prompt/footer"
 import Speed from "../feature-plugins/acf/speed"
 import SidebarContext from "../feature-plugins/sidebar/context"
 import SidebarFooter from "../feature-plugins/sidebar/footer"
+import SidebarLimit from "../feature-plugins/sidebar/limit"
 import SidebarMcp from "../feature-plugins/sidebar/mcp"
 import SidebarTodo from "../feature-plugins/sidebar/todo"
 import DiffViewer from "../feature-plugins/system/diff-viewer"
@@ -20,6 +21,7 @@ export const builtins = [
   PromptBtw,
   Speed,
   SidebarContext,
+  SidebarLimit,
   SidebarMcp,
   SidebarTodo,
   SidebarFooter,

@@ -137,6 +137,12 @@ describe("script Git child environment", () => {
     expect(unsafe('exec(["git", "--exec-path"])')).toEqual([])
     expect(unsafe('exec(["git", "status"])')).toHaveLength(1)
     expect(unsafe('const value = <number>1; Bun.spawnSync(["git", "status"]);', "sample.ts")).toHaveLength(1)
+    expect(unsafe('ChildProcess.make(gitExecutable(), ["status"], { env: process.env })')).toHaveLength(1)
+    expect(
+      unsafe(
+        'ChildProcess.make(gitExecutable(), ["status"], { env: GitEnvironment.gitEnvironment(process.env), extendEnv: false })',
+      ),
+    ).toEqual([])
     expect(
       unsafe(
         'const value = <number>1; Bun.spawnSync(["git", "status"], { env: gitEnvironment(process.env) });',
@@ -208,7 +214,13 @@ function unsafe(source: string, filename = "census.ts") {
       const first = node.arguments[0]
       const command = first && ts.isArrayLiteralExpression(first) ? first.elements[0] : first
       const literal = command && ts.isStringLiteral(command) && command.text === "git"
-      const resolved = command && ts.isIdentifier(command) && command.text === "gitExecutable"
+      const resolved =
+        command &&
+        ((ts.isIdentifier(command) && command.text === "gitExecutable") ||
+          (ts.isCallExpression(command) &&
+            ts.isIdentifier(command.expression) &&
+            command.expression.text === "gitExecutable" &&
+            command.arguments.length === 0))
       const name = node.expression.getText(file)
       const effect = name === "ChildProcess.make"
       // The CLI updater only locates Git Bash; this exact query never opens a repository/index/object store.

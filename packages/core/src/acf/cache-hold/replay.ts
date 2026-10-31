@@ -1,6 +1,6 @@
 export * as CacheHoldReplay from "./replay.js"
 
-import { LLMRequest, type Usage } from "@opencode/ai"
+import { LLMRequest, type Usage } from "@opencode/ai/effect"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { RequestExecutor } from "@opencode/ai/route"
 import { Clock, Context, Effect, Layer, Option, Schema, Scope, Stream } from "effect"

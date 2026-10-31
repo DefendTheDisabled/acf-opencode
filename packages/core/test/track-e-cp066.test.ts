@@ -35,6 +35,7 @@ import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { testEffect } from "./lib/effect"
 import { executeTool, toolDefinitions } from "./lib/tool"
+import { seedJob } from "./track-e-harness"
 
 const ref = (input: string) => Model.Ref.parse(input)
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
@@ -150,12 +151,12 @@ const runningChild = Effect.fn("Cp066Test.runningChild")(function* (setup: Setup
   })
   return child.id
 })
-const record = (parent: Session.ID, notificationID: string, extra: Record<string, unknown> = {}) =>
-  KV.Service.use((kv) =>
-    kv.set(`job.background/${notificationID}`, {
+const record = (parent: Session.ID, notificationID: string, extra: Partial<Job.Marks> = {}) =>
+  Database.Service.use((database) =>
+    seedJob(database, {
       id: `ses_g${notificationID.slice(-6)}`,
-      notificationID,
-      recovery: { kind: "subagent", parentSessionID: parent, childSessionID: `ses_g${notificationID.slice(-6)}`, agent: "plain", description: "G" },
+      notificationID: SessionMessage.ID.make(notificationID),
+      recovery: { kind: "subagent", parentSessionID: parent, childSessionID: Session.ID.make(`ses_g${notificationID.slice(-6)}`), agent: "plain", description: "G" },
       status: "running",
       ...extra,
     }),

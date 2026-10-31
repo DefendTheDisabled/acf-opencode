@@ -74,4 +74,29 @@ describe("cache-hold Job liveness (CP-ocp-082 B)", () => {
       expect(jobs.version()).toBeGreaterThan(0)
     }),
   )
+
+  // M0: delivery changes on the job table (a mark, an acknowledgement) are not liveness transitions.
+  it.effect("delivery marks and acknowledgement advance only the delivery version", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const started = yield* jobs.start({
+        id: "child",
+        type: "subagent",
+        recovery,
+        background: true,
+        run: Effect.succeed("done"),
+      })
+      yield* jobs.wait({ id: "child" })
+      const notificationID = started.notificationID
+      if (notificationID === undefined) return yield* Effect.die("background record missing")
+      const version = jobs.liveVersion()
+      const delivery = jobs.version()
+      yield* jobs.mark({ notificationID }, { evidence: true })
+      expect(jobs.version()).toBe(delivery + 1)
+      yield* jobs.completeBackground(notificationID)
+      expect(jobs.version()).toBe(delivery + 2)
+      expect(jobs.liveVersion()).toBe(version)
+      expect(yield* jobs.pendingBackground).toEqual([])
+    }),
+  )
 })

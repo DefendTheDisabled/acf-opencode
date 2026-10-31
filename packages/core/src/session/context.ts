@@ -56,7 +56,7 @@ export interface Loaded {
   readonly plan?: FilterPlan
   /** The highest `seq` among the history entries this request consumes. */
   readonly watermark?: number
-  readonly initial: string
+  readonly initial: ReadonlyArray<Instructions.Rendered>
   readonly messages: ReadonlyArray<SessionMessage.Info>
   readonly tools: Tool.Snapshot
 }

@@ -600,10 +600,11 @@ describe("beforeCreate while plugins are still starting", () => {
     state: { status: "active" },
     features: { server: true },
   }
-  // The fixture plugin as a server lists a combined plugin whose package the server installed late.
+  // The fixture plugin as a server lists a combined plugin whose package the server installed late. The server lists a
+  // local plugin by its directory, where clients resolve their own part (core plugin/module.ts since v2.2.5).
   const discovered = {
     id: "fixture.session-steps",
-    source: { type: "local", path: path.join(fixturePlugin, "tui.tsx") },
+    source: { type: "local", path: fixturePlugin },
     state: { status: "active" },
     features: { server: true, tui: true },
   }

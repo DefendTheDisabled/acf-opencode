@@ -287,20 +287,25 @@ test("a long status stays one row, cut in the middle", async () => {
   expect(frame.split("\n")[at + 2]?.includes("bun test")).toBe(false)
 })
 
-test("panel mode keeps upstream's one-line card and makes no subagent request", async () => {
-  const { app, requests, infos } = await open({
-    config: panel,
-    rootMessages: [user("msg_root_u", 1), card("running")],
-    childMessages: [user("msg_child_u", 3), assistant("msg_child_a", [tool("t1", "read", { path: "a" }, 4)], 4)],
-    running: true,
+// The card runs by its call either way. When the server also reports the subagent running, upstream's client reads that
+// session's info once if it never saw it created (registering running sessions missed before connecting), in either
+// mode. ACF's tree-mode loads always read the subagent's messages too, so no message read means none of them ran.
+for (const running of [false, true]) {
+  test(`panel mode keeps upstream's one-line card and makes no subagent request (server running: ${running})`, async () => {
+    const { app, requests, infos } = await open({
+      config: panel,
+      rootMessages: [user("msg_root_u", 1), card("running")],
+      childMessages: [user("msg_child_u", 3), assistant("msg_child_a", [tool("t1", "read", { path: "a" }, 4)], 4)],
+      running,
+    })
+    const frame = await app.waitForFrame((frame) => frame.includes("Inspect the cache"))
+    await Bun.sleep(200)
+    expect(rows(app.captureCharFrame()).status).not.toContain("↳")
+    expect(requests).toHaveLength(0)
+    expect(infos.length).toBeLessThanOrEqual(running ? 1 : 0)
+    expect(rows(frame).title).toContain("General Subagent")
   })
-  const frame = await app.waitForFrame((frame) => frame.includes("Inspect the cache"))
-  await Bun.sleep(200)
-  expect(rows(app.captureCharFrame()).status).not.toContain("↳")
-  expect(requests).toHaveLength(0)
-  expect(infos).toHaveLength(0)
-  expect(rows(frame).title).toContain("General Subagent")
-})
+}
 
 for (const key of ["async", "background"] as const) {
   test(`a call that asked to run async (${key}) shows the Async badge before it returns`, async () => {

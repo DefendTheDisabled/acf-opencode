@@ -1,7 +1,7 @@
 export * as SessionRunnerRetry from "./retry.js"
 
-import { AIError, isRetryable } from "@opencode/ai"
-import { RequestExecutor } from "@opencode/ai/route/executor"
+import { AIError, isRetryable } from "@opencode/ai/effect"
+import { RequestExecutor } from "@opencode/ai/route"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { SessionError } from "@opencode/schema/session-error"

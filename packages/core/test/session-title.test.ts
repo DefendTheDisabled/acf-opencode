@@ -1,5 +1,6 @@
 import { beforeEach, expect } from "bun:test"
 import {
+  ai,
   AIError,
   LLMClient,
   LLMEvent,
@@ -8,11 +9,10 @@ import {
   SystemPart,
   TransportError,
   type LLMRequest,
-} from "@opencode/ai"
+} from "@opencode/ai/effect"
 import { AnthropicMessages, OpenAIChat } from "@opencode/ai/protocols"
-import { LLM } from "@opencode/ai"
 import { Auth } from "@opencode/ai/route"
-import { compileRequest } from "@opencode/ai/route/client"
+import { compileRequest } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -266,7 +266,7 @@ it.effect("frames an instruction-shaped first message as text to name, on the An
       .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
       .model({ id: "claude-haiku-5-5" })
     const compiled = yield* compileRequest(
-      LLM.request({ model: anthropic, system: request.system, messages: request.messages, cache: "none" }),
+      ai.request({ model: anthropic, system: request.system, messages: request.messages, cache: "none" }),
     )
     expect(compiled.body).toMatchObject({
       system: [{ type: "text", text: "You are a title generator." }],

@@ -16,6 +16,7 @@ import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
 import { Effect, Layer } from "effect"
+import { JobTable } from "@opencode/core/job/sql"
 import { testEffect } from "./lib/effect"
 import {
   Controls,
@@ -108,7 +109,8 @@ const coldState = (rt: Runtime, location: ReturnType<typeof locationOf>, labels:
       tree: yield* treeOf(rt),
       active: [...(yield* rt.sessions.active)].map((id) => t.lab(id)),
       claims: yield* claims(rt),
-      kvBackgroundMarkers: (yield* rt.kv.scan({ prefix: "job.background/" })).entries.map((entry) => t.compact(entry.value)),
+      // The durable background records are `job` table rows since v2.2.5; an empty legacy KV namespace proves nothing.
+      jobRows: (yield* rt.database.db.select().from(JobTable).all().pipe(Effect.orDie)).map((row) => t.compact(row)),
       pendingBackground: (yield* rt.jobs.pendingBackground).map((record: any) => ({
         status: record.status,
         child: t.lab(record.recovery.childSessionID),
@@ -340,7 +342,7 @@ describe("Track E P3 (U-11) and P4 (U-15)", () => {
             // Common to both crash kinds: a foreground child is NOT resumed independently, its claim is cleared, the
             // parent is resumed with the restart note, and the child has no durable background record.
             expect(plain.cold.active).toEqual([])
-            expect(plain.cold.kvBackgroundMarkers).toEqual([])
+            expect(plain.cold.jobRows).toEqual([])
             expect(plain.cold.pendingBackground).toEqual([])
             expect(plain.cold.claims.R?.claimed).toBe(true)
             expect(plain.rExecutionStarts).toBe(1)
@@ -386,8 +388,8 @@ describe("Track E P3 (U-11) and P4 (U-15)", () => {
             const facts = yield* backgroundRestart(t, crashed.r, crashed.image, mode)
             // The durable background record survives with status running, the claim is kept as recoverable, the child is
             // resumed with the restart note, and its answer is delivered to the parent exactly once.
-            expect(facts.cold.kvBackgroundMarkers).toHaveLength(1)
-            expect((facts.cold.kvBackgroundMarkers[0] as any).status).toBe("running")
+            expect(facts.cold.jobRows).toHaveLength(1)
+            expect((facts.cold.jobRows[0] as any).status).toBe("running")
             expect(facts.cold.pendingBackground).toMatchObject([{ status: "running", child: "C", parent: "R" }])
             expect(facts.cold.claims.C?.claimed).toBe(true)
             expect(facts.cold.claims.R?.claimed).toBe(false)
@@ -521,7 +523,7 @@ describe("Track E P3 (U-11) and P4 (U-15)", () => {
           expect(cold.active).toEqual([])
           expect(cold.claims).toMatchObject({ R: { claimed: true }, C: { claimed: true }, G: { claimed: true } })
           expect(cold.inboxes).toEqual({ R: [], C: [], G: [] })
-          expect(cold.kvBackgroundMarkers).toEqual([])
+          expect(cold.jobRows).toEqual([])
           expect(cold.pendingPermissions).toEqual([])
           expect(coldInterrupts).toEqual({ interruptG: false, interruptC: false, interruptR: false })
           expect(facts.rExecutionStarts).toBe(1)

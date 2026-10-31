@@ -2,7 +2,7 @@
 import { describe, expect } from "bun:test"
 import { Message } from "@opencode/ai"
 import { Auth } from "@opencode/ai/route"
-import { compileRequest } from "@opencode/ai/route/client"
+import { compileRequest } from "@opencode/ai/testing"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"

@@ -1,6 +1,7 @@
-import type { SessionApi } from "@opencode/client/promise/api"
-import type { GenerationOptionsFields, Message, SystemPart } from "@opencode/ai"
+import type { ExperimentalSessionApi, SessionApi } from "@opencode/client/promise/api"
+import type { GenerationOptionsFields, Message, SystemPart } from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
+import type { ConfigCompaction } from "@opencode/schema/config/compaction"
 import type { Model } from "@opencode/schema/model"
 import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { Session } from "@opencode/schema/session"
@@ -50,6 +51,10 @@ export type SessionRequestOptions = Types.DeepMutable<GenerationOptionsFields> &
 export interface SessionRequest {
   readonly sessionID: Session.ID
   readonly model: Model.Ref
+  /**
+   * The instructions part keeps each source's text in `metadata.experimental.instructions` as `{ key, text }`. It is
+   * not updated when a hook edits `text`. Experimental.
+   */
   system: Array<SystemPart>
   messages: Array<Message>
   /**
@@ -80,8 +85,13 @@ export interface SessionContext extends SessionRequest {
   readonly declare?: (ids: ReadonlyArray<string>) => void
   readonly agent: Agent.ID
   /** ACF context hooks only, absent on stock hosts. `auto: false` disables overflow compaction too.
-   * `buffer: 0` is meaningful; `ceiling` is the host trigger size (not a reserve), undefined for unknown windows. */
-  readonly compaction?: { readonly auto: boolean; readonly buffer?: number; readonly ceiling?: number }
+   * `buffer` is the configured token count (including 0) or percentage, unchanged; `ceiling` is the numeric trigger
+   * size in tokens (not a reserve), undefined for unknown windows. */
+  readonly compaction?: {
+    readonly auto: boolean
+    readonly buffer?: ConfigCompaction.Info["buffer"]
+    readonly ceiling?: number
+  }
   /** ACF context preparation identity, not evidence of a sent request; absent on stock hosts. */
   readonly assistantMessageID?: SessionMessage.ID
   /** Provider API model ID, which may differ from `model.id`. */
@@ -216,6 +226,48 @@ export interface SessionTextCompleted {
   text: string
 }
 
+/**
+ * Background work still running for the idle Session or one of its descendants. `sessionID` is
+ * the Session that owns the job: the idle Session itself, or a descendant such as a subagent child.
+ */
+export type SessionIdleBackground =
+  | {
+      readonly kind: "shell"
+      readonly sessionID: Session.ID
+      readonly shellID: string
+      readonly command: string
+    }
+  | {
+      readonly kind: "subagent"
+      readonly sessionID: Session.ID
+      readonly childSessionID: Session.ID
+      readonly agent: string
+      readonly description: string
+    }
+  | {
+      readonly kind: "image"
+      readonly sessionID: Session.ID
+      readonly path: string
+      readonly model: string
+    }
+
+/**
+ * Runs when a Session finishes model work and has no pending input, just before it goes idle.
+ * It does not run after interruption, failure, or control-only work such as a manual compaction.
+ * Input admitted by the hook, such as a synthetic message, runs in the same execution instead
+ * of the Session going idle.
+ *
+ * `background` lists work that is still running. When the Session's own shell or subagent finishes,
+ * its notice wakes the Session and the hook runs again, so a plugin that waits for that work can
+ * simply return. Work a descendant owns, such as a shell a subagent left running, wakes that
+ * descendant instead, so it is listed for information only. Notices admitted with `resume: false`,
+ * such as those recovered after a restart, wait for the next wake. Experimental.
+ */
+export interface SessionIdle {
+  readonly sessionID: Session.ID
+  readonly background: ReadonlyArray<SessionIdleBackground>
+}
+
 export interface SessionHooks {
   readonly fork: SessionFork
   readonly "text.completed": SessionTextCompleted
@@ -231,6 +283,7 @@ export interface SessionHooks {
   readonly "experimental.ws.send": SessionWebSocketSend
   readonly "experimental.ws.receive": SessionWebSocketReceive
   readonly retry: SessionRetry
+  readonly "experimental.idle": SessionIdle
 }
 
 export type SessionDomain = Pick<
@@ -249,9 +302,8 @@ export type SessionDomain = Pick<
   | "interrupt"
   | "update"
   | "move"
-  | "wait"
   | "context"
-> & {
+> & Pick<ExperimentalSessionApi, "wait" | "instructions"> & {
   /** ACF: all stored rows (encoded), with no implicit limit; default order is descending. Absent on stock hosts. */
   readonly messages?: (
     input: typeof SessionInput.Messages.Encoded,
@@ -264,5 +316,7 @@ export type SessionDomain = Pick<
   readonly refreshInstructions?: (
     input: typeof SessionInput.Ref.Encoded,
   ) => Promise<typeof SessionInput.RefreshInstructionsResult.Encoded>
+  /** Revoke a rewritten session's captured cache prefix before returning. Feature-detect on stock hosts. */
+  readonly invalidateCachePrefix?: (input: { readonly sessionID: Session.ID; readonly reason: string }) => Promise<void>
   readonly hook: ModelHooks<SessionHooks>
 }

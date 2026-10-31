@@ -30,7 +30,11 @@ async function render(tree: boolean, running: boolean) {
           id === "session.child.first" ? ["↓"] : id === "command.palette.show" ? ["ctrl+p"] : [],
         dispatch: (id: string) => dispatched.push(id),
       },
+      // Upstream's footer reads the session's goal through the goal plugin's RPC and refetches on reconnect; a real
+      // Plugin.Context always carries both. No goal is set, so the footer shows only the counts.
+      client: { rpc: () => ({ get: () => Promise.resolve(null), events: { on: () => () => {} } }) },
       data: {
+        on: () => () => {},
         session: {
           family: () => ["session", "child"],
           status: (id: string) => (id === "child" && running ? "running" : "idle"),

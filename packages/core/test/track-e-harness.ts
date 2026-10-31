@@ -1,6 +1,8 @@
 // Track E probes (subagent lifecycle and result fidelity): shared harness. Investigation only; no product code is changed.
 // Author: Assistant-Sonnet 2026-10-22T11:20-05:00 for Partner-Opus ses_e9bcd0722ffeqvXwY7AOK4BqEr (opencode-pr v1->v2 migration).
 // Edited by: Associate-GPT 2026-10-26T18:05-05:00 — CP-ocp-083 opt-in shell/hook registration and event-driven hold witness.
+// Edited by: Associate-Opus 2026-10-30T21:38:14-05:00 — M0 v2.2.5: Job records are `job` table rows; row seeding and
+// job-write SQL interception replace the old KV fixtures and hooks.
 //
 // Model: each probe builds a full, credential-free app graph (real Session/Job/Bus/SessionExecution/SessionRunner/
 // SessionRestart/KV; the stock `subagent` tool plugin plus a latch tool `probe_wait`) over a scripted LLM
@@ -27,6 +29,7 @@ import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { Agent } from "@opencode/core/agent"
 import { Job } from "@opencode/core/job"
+import { JobTable } from "@opencode/core/job/sql"
 import { KV } from "@opencode/core/kv"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
@@ -206,7 +209,8 @@ const unique = (prefix: string) => `${prefix}-${counter++}`
 export const say = (text: string): TestLLM.Response => TestLLM.text(text, unique("text"))
 
 /** A response whose only content is one tool call (finish: tool-calls). */
-export const callTool = (name: string, input: unknown): TestLLM.Response => TestLLM.tool(unique("call"), name, input)
+export const callTool = (name: string, input: unknown): TestLLM.Response =>
+  TestLLM.toolCall(unique("call"), name, input)
 
 /** Signals `name`, blocks until released, then answers `text`. */
 export const gatedSay = (controls: Controls, name: string, text: string): TestLLM.Response =>
@@ -469,7 +473,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
           ? input.controls.signal("coordinator-held").pipe(Effect.andThen(jobs.changed(since)))
           : jobs.changed(since),
       })))),
-      deps: [KV.node],
+      deps: [Database.node],
     }))] : []),
     LayerNodePlatform.llmClient.replace(llmLayer),
     SessionRunnerModel.node.replace(modelLayer),
@@ -542,6 +546,74 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
   }
   return runtime
 })
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Durable Job records (M0): since v2.2.5 the registry's records are rows of the `job` table, not KV entries
+// ---------------------------------------------------------------------------------------------------------------------
+/** Writes a public Job record as the registry stores it (delivery marks in `recovery._acf`), for restart fixtures. */
+export const seedJob = (database: Database.Interface, record: Job.Background) =>
+  Effect.gen(function* () {
+    const recovery = record.recovery
+    const acf = Object.fromEntries(Object.entries(Job.recordMarks(record)).filter(([, value]) => value !== undefined))
+    const now = Date.now()
+    yield* database.db
+      .insert(JobTable)
+      .values({
+        notification_id: record.notificationID,
+        id: record.id,
+        session_id: recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID,
+        child_session_id: recovery.kind === "subagent" ? recovery.childSessionID : null,
+        kind: recovery.kind,
+        title:
+          recovery.kind === "shell" ? recovery.command : recovery.kind === "subagent" ? recovery.description : recovery.path,
+        status: record.status,
+        output: record.output ?? null,
+        error: record.error ?? null,
+        recovery: Object.keys(acf).length === 0 ? recovery : { ...recovery, _acf: acf },
+        time_created: now,
+        time_updated: now,
+      })
+      .run()
+      .pipe(Effect.orDie)
+    return record
+  })
+
+export type JobWrite = { readonly sql: string; readonly params: ReadonlyArray<unknown> }
+
+/**
+ * Test seam: the registry's durable writes are SQL statements on the database client. A statement that writes the
+ * `job` table and satisfies `select` runs as `around(statement)`; all other SQL passes through untouched. `seen` lists
+ * the statements taken; `restore` (also run when the scope closes) reinstates the client.
+ */
+export const interceptJobWrites = (
+  database: Database.Interface,
+  select: (write: JobWrite) => boolean,
+  around: (statement: Effect.Effect<unknown, unknown>, write: JobWrite) => Effect.Effect<unknown, unknown>,
+) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const client = database.db.$client as any
+      const unsafe = client.unsafe
+      const seen: JobWrite[] = []
+      client.unsafe = (text: string, params?: ReadonlyArray<unknown>) => {
+        const statement = unsafe.call(client, text, params)
+        const write = { sql: text, params: params ?? [] }
+        if (!/^(insert into|update|delete from) "job"[ (]/i.test(text) || !select(write)) return statement
+        seen.push(write)
+        // The drizzle session runs exactly one of these per statement.
+        return {
+          get withoutTransform() {
+            return around(statement.withoutTransform, write)
+          },
+          get values() {
+            return around(statement.values, write)
+          },
+        }
+      }
+      return { seen, restore: Effect.sync(() => void (client.unsafe = unsafe)) }
+    }),
+    (handle) => handle.restore,
+  )
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Worlds: a location with config, a root session R, and the registered subagent tool

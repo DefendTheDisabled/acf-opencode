@@ -193,9 +193,10 @@ describe("CP-ocp-094 instruction refresh", () => {
       expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id))
       expect(instruction(after).map(marked)).toEqual([false, true, true])
       const front = yield* s.front
-      expect(front).toContain(InstructionBuiltIns.started(day(20)))
-      expect(front).toContain("AGENTS A3")
-      expect(front).not.toContain(day(26))
+      const frontText = Instructions.join(front)
+      expect(frontText).toContain(InstructionBuiltIns.started(day(20)))
+      expect(frontText).toContain("AGENTS A3")
+      expect(frontText).not.toContain(day(26))
       expect(yield* s.refresh).toEqual({ status: "unchanged" })
       yield* s.prepare
       expect(yield* s.rows).toHaveLength(after.length)
@@ -206,7 +207,7 @@ describe("CP-ocp-094 instruction refresh", () => {
         InstructionBuiltIns.dated(day(26)),
         "AGENTS now A4",
       ])
-      expect(runner.initial).toBe(front)
+      expect(runner.initial).toEqual(front)
     }),
   )
 
@@ -229,7 +230,7 @@ describe("CP-ocp-094 instruction refresh", () => {
       expect(texts(instruction(yield* s.rows)).at(-1)).toBe("AGENTS now A3")
       expect(yield* s.refresh).toEqual({ status: "refreshed", retired: 1 })
       expect(instruction(yield* s.rows).map(marked)).toEqual([false, false, true])
-      expect(yield* s.front).toContain(InstructionBuiltIns.started(day(20)))
+      expect(Instructions.join(yield* s.front)).toContain(InstructionBuiltIns.started(day(20)))
     }),
   )
 
@@ -269,7 +270,7 @@ describe("CP-ocp-094 instruction refresh", () => {
       yield* s.prepare
       expect(texts((yield* s.rows).slice(before))).toEqual([...preview.instructionUpdates])
       const runner = yield* SessionHistory.entriesForRunner(s.db, id, sources(s.world), "latest")
-      expect(runner.initial).toBe(preview.initial)
+      expect(runner.initial).toEqual(preview.initial)
       expect(runner.entries.slice(0, preview.messages.length).map((entry) => entry.message.id)).toEqual(
         preview.messages.map((message) => message.id),
       )
@@ -289,7 +290,7 @@ describe("CP-ocp-094 instruction refresh", () => {
       const preview = yield* SessionHistory.preview(s.db, id, sources(s.world), "latest")
       expect(texts(instruction(preview.messages))).toEqual([])
       expect(preview.instructionUpdates).toEqual([InstructionBuiltIns.dated(day(26))])
-      expect(preview.initial).toContain(InstructionBuiltIns.started(day(20)))
+      expect(Instructions.join(preview.initial)).toContain(InstructionBuiltIns.started(day(20)))
       const before = (yield* s.rows).length
       yield* s.prepare
       const rows = yield* s.rows
@@ -297,7 +298,7 @@ describe("CP-ocp-094 instruction refresh", () => {
       expect(rows[0]!.metadata).toEqual({ notice: "legacy-tool" })
       expect(instruction(rows).map(marked)).toEqual([true, false])
       const runner = yield* SessionHistory.entriesForRunner(s.db, id, sources(s.world), "latest")
-      expect(runner.initial).toBe(preview.initial)
+      expect(runner.initial).toEqual(preview.initial)
       expect(runner.entries.slice(0, preview.messages.length).map((entry) => entry.message.id)).toEqual(
         preview.messages.map((message) => message.id),
       )
@@ -454,7 +455,7 @@ describe("CP-ocp-094 date lines", () => {
       const s = yield* setup(id, at(26))
       yield* s.prepare
       expect(instruction(yield* s.rows)).toEqual([])
-      expect(yield* s.front).toContain(InstructionBuiltIns.started(day(26)))
+      expect(Instructions.join(yield* s.front)).toContain(InstructionBuiltIns.started(day(26)))
     }),
   )
 

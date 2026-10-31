@@ -2,11 +2,11 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createSignal, For, Index, Show } from "solid-js"
 import type { ScrollBoxRenderable } from "@opentui/core"
-import { testRender, useRenderer } from "@opentui/solid"
+import { testRender } from "@opentui/solid"
 import { anchorScroll } from "../../src/util/scroll-anchor"
 
-// Ported from v1's tests (acf-main 59a3033282, packages/tui/test/util/scroll-anchor.test.tsx) for opentui 0.6.8, with
-// v2's additions: holding at the bottom while following is off, the range update's one-row re-engagement, pausing.
+// Ported from v1's tests (acf-main 59a3033282, packages/tui/test/util/scroll-anchor.test.tsx), with v2's additions:
+// holding at the bottom while following is off, the near-end cases, pausing under another owner's anchor (opentui 0.8).
 
 let testSetup: Awaited<ReturnType<typeof testRender>> | undefined
 
@@ -22,13 +22,12 @@ async function mount(heights: number[], options: { anchored?: boolean; paused?: 
   const [rows, setRows] = createSignal(heights)
   const state: { scroll?: ScrollBoxRenderable; anchor?: ReturnType<typeof anchorScroll> } = {}
   function Transcript() {
-    const renderer = useRenderer()
     return (
       <scrollbox
         ref={(r: ScrollBoxRenderable) => {
           state.scroll = r
           if (options.anchored === false) return
-          state.anchor = anchorScroll(r, renderer.root, { paused: options.paused })
+          state.anchor = anchorScroll(r, { paused: options.paused })
         }}
         stickyScroll={true}
         stickyStart="bottom"
@@ -174,17 +173,21 @@ describe("TUI scroll anchoring", () => {
     expect(t.scroll.scrollTop).toBe(max - 4)
   })
 
-  test("one row above the end: a change only below keeps upstream's near-end following", async () => {
-    const t = await mount([...rows(19), 3])
-    const max = t.scroll.scrollHeight - t.scroll.viewport.height
-    t.scroll.scrollTo(max - 2)
-    await frame()
+  for (const anchored of [false, true]) {
+    test(`one row above the end: a change only below keeps upstream's behaviour (anchored ${anchored})`, async () => {
+      // opentui 0.8 sticks only at the end itself or in a range of at most one row; 0.6.8 also re-engaged within one
+      // row of the new end. Either way the anchored transcript leaves a change below to upstream.
+      const t = await mount([...rows(19), 3], { anchored })
+      const max = t.scroll.scrollHeight - t.scroll.viewport.height
+      t.scroll.scrollTo(max - 2)
+      await frame()
 
-    // The last row shrinks by one: the position is now one row above the new end, and nothing above it moved.
-    t.resize(19, 2)
-    await frame()
-    expect(t.scroll.scrollTop).toBe(t.scroll.scrollHeight - VIEWPORT)
-  })
+      // The last row shrinks by one: the position is now one row above the new end, and nothing above it moved.
+      t.resize(19, 2)
+      await frame()
+      expect(t.scroll.scrollTop).toBe(t.scroll.scrollHeight - VIEWPORT - 1)
+    })
+  }
 
   test("at the bottom the transcript keeps following instead of anchoring", async () => {
     const t = await mount(rows(20))
@@ -336,16 +339,33 @@ describe("TUI scroll anchoring", () => {
     t.scroll.scrollTo(10)
     await frame()
 
+    // Like a toggled disclosure: the other owner holds row 12, two rows below the reader's row 10.
     setPaused(true)
-    t.resize(3, 4)
+    const other = t.scroll.anchor(t.scroll.getChildren()[12]!)
+    t.anchor!.reselect()
+    t.resize(11, 3)
     await frame()
-    expect(t.scroll.scrollTop).toBe(10)
+    // Row 12 kept its place, so the growth between the two rows moved the view; holding row 10 would have kept 10.
+    expect(t.scroll.scrollTop).toBe(12)
 
+    other()
     setPaused(false)
     t.anchor!.reselect()
     const before = await frame()
     t.resize(4, 3)
     expect(await frame()).toBe(before)
+    expect(t.scroll.scrollTop).toBe(14)
+  })
+
+  test("releasing a superseded anchor leaves the newer owner's hold in place", async () => {
+    const t = await mount(rows(20))
+    t.scroll.scrollTo(10)
+    await frame()
+
+    t.scroll.anchor(t.scroll.getChildren()[12]!)
+    t.anchor!.release()
+    t.resize(11, 3)
+    await frame()
     expect(t.scroll.scrollTop).toBe(12)
   })
 
@@ -374,12 +394,11 @@ async function mountMessages(count: number) {
   const [items, setItems] = createSignal(Array.from({ length: count }, (_, id) => ({ id })))
   const state: { scroll?: ScrollBoxRenderable } = {}
   function Fixture() {
-    const renderer = useRenderer()
     return (
       <scrollbox
         ref={(r: ScrollBoxRenderable) => {
           state.scroll = r
-          anchorScroll(r, renderer.root)
+          anchorScroll(r)
         }}
         stickyScroll={true}
         stickyStart="bottom"
@@ -439,12 +458,11 @@ describe("TUI scroll anchoring of separator rows", () => {
     const [extra, setExtra] = createSignal(false)
     const state: { scroll?: ScrollBoxRenderable } = {}
     function Fixture() {
-      const renderer = useRenderer()
       return (
         <scrollbox
           ref={(r: ScrollBoxRenderable) => {
             state.scroll = r
-            anchorScroll(r, renderer.root)
+            anchorScroll(r)
           }}
           stickyScroll={true}
           stickyStart="bottom"
@@ -484,12 +502,11 @@ describe("TUI scroll anchoring when the anchored row is replaced or hidden", () 
       const [head, setHead] = createSignal("head")
       const state: { scroll?: ScrollBoxRenderable } = {}
       function Fixture() {
-        const renderer = useRenderer()
         return (
           <scrollbox
             ref={(r: ScrollBoxRenderable) => {
               state.scroll = r
-              anchorScroll(r, renderer.root)
+              anchorScroll(r)
             }}
             stickyScroll={true}
             stickyStart="bottom"
@@ -552,12 +569,11 @@ describe("TUI scroll anchoring inside a straddling message", () => {
     const [extra, setExtra] = createSignal(false)
     let scroll: ScrollBoxRenderable | undefined
     function Fixture() {
-      const renderer = useRenderer()
       return (
         <scrollbox
           ref={(r: ScrollBoxRenderable) => {
             scroll = r
-            anchorScroll(r, renderer.root)
+            anchorScroll(r)
           }}
           stickyScroll={true}
           stickyStart="bottom"

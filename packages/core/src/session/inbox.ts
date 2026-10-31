@@ -9,6 +9,9 @@ import {
   Delivery,
   Info,
   Item,
+  MediaInfo,
+  MediaUser,
+  MediaUserPayload,
   Move,
   MovePayload,
   Synthetic,
@@ -20,8 +23,10 @@ import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { SessionEvent } from "./event.js"
+import { SessionBlob } from "./blob.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
+import { SessionStored } from "./stored.js"
 import { SessionInboxTable, SessionMessageTable } from "./sql.js"
 import { SessionHistory } from "./history.js"
 import { SessionNotice } from "./notice.js"
@@ -34,6 +39,9 @@ export {
   Delivery,
   Info,
   Item,
+  MediaInfo,
+  MediaUser,
+  MediaUserPayload,
   Move,
   MovePayload,
   Synthetic,
@@ -50,7 +58,9 @@ export {
 export type Promotable = "input" | "steer"
 
 const decodeUser = Schema.decodeUnknownSync(UserPayload)
-const encodeUser = Schema.encodeSync(UserPayload)
+const decodeMediaUser = Schema.decodeUnknownSync(MediaUserPayload)
+const decodeStoredUser = Schema.decodeUnknownSync(SessionStored.UserPayload)
+const encodeStoredUser = Schema.encodeSync(SessionStored.UserPayload)
 const decodeSynthetic = Schema.decodeUnknownSync(SyntheticPayload)
 const encodeSynthetic = Schema.encodeSync(SyntheticPayload)
 const decodeCompaction = Schema.decodeUnknownSync(CompactionPayload)
@@ -108,7 +118,9 @@ const fromRow = (row: typeof SessionInboxTable.$inferSelect): Info => {
 
 export const find = Effect.fn("SessionInbox.find")(function* (db: DatabaseService, id: SessionMessage.ID) {
   const row = yield* db.select().from(SessionInboxTable).where(eq(SessionInboxTable.id, id)).get().pipe(Effect.orDie)
-  return row === undefined ? undefined : fromRow(row)
+  if (row === undefined) return undefined
+  const [hydrated] = yield* SessionBlob.hydrateInbox(db, [row])
+  return hydrated && fromRow(hydrated)
 })
 
 const promotedFromMessage = Effect.fn("SessionInbox.promotedFromMessage")(function* (
@@ -126,7 +138,8 @@ const promotedFromMessage = Effect.fn("SessionInbox.promotedFromMessage")(functi
   if (row === undefined) return undefined
   if (row.session_id !== sessionID || (row.type !== "user" && row.type !== "synthetic"))
     return yield* new LifecycleConflict({ id })
-  const message = SessionHistory.decodeMessageRowSync(row)
+  const [message] = yield* SessionHistory.decodeMessageRows(db, [row]).pipe(Effect.orDie)
+  if (!message) return undefined
   const base = { id, sessionID, time: { created: message.time.created }, delivery }
   if (message.type === "user")
     return User.make({
@@ -305,20 +318,21 @@ export const projectAdmitted = Effect.fn("SessionInbox.projectAdmitted")(functio
     .get()
     .pipe(Effect.orDie)
   if (message !== undefined) return yield* Effect.die(new LifecycleConflict({ id: request.id }))
+  const payload =
+    request.item.type === "user"
+      ? encodeStoredUser(yield* SessionBlob.externalizePayload(db, request.item.payload))
+      : request.item.type === "synthetic"
+        ? encodeSynthetic(request.item.payload)
+        : request.item.type === "compaction"
+          ? encodeCompaction(request.item.payload)
+          : encodeMove(request.item.payload)
   const stored = yield* db
     .insert(SessionInboxTable)
     .values({
       id: request.id,
       session_id: request.sessionID,
       type: request.item.type,
-      payload:
-        request.item.type === "user"
-          ? encodeUser(request.item.payload)
-          : request.item.type === "synthetic"
-            ? encodeSynthetic(request.item.payload)
-            : request.item.type === "compaction"
-              ? encodeCompaction(request.item.payload)
-              : encodeMove(request.item.payload),
+      payload,
       delivery: request.item.delivery,
       enqueued_seq: request.enqueuedSeq,
       time_created: request.timeCreated,
@@ -328,6 +342,11 @@ export const projectAdmitted = Effect.fn("SessionInbox.projectAdmitted")(functio
     .get()
     .pipe(Effect.orDie)
   if (!stored) return yield* Effect.die(new LifecycleConflict({ id: request.id }))
+  yield* SessionBlob.recordRefs(
+    db,
+    { sessionID: request.sessionID, messageID: request.id, seq: request.enqueuedSeq },
+    payload,
+  )
 })
 
 /**
@@ -346,8 +365,20 @@ export const projectDelivered = Effect.fn("SessionInbox.projectDelivered")(funct
     .get()
     .pipe(Effect.orDie)
   if (!deleted) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
-  return fromRow(deleted)
+  return delivered(deleted)
 })
+
+/** A consumed row with its payload as stored, so user file refs reach the message without their blobs. */
+export type Delivered =
+  | { readonly id: SessionMessage.ID; readonly type: "user"; readonly payload: SessionStored.UserPayload }
+  | { readonly id: SessionMessage.ID; readonly type: "synthetic"; readonly payload: SyntheticPayload }
+  | { readonly id: SessionMessage.ID; readonly type: "compaction" | "move" }
+
+const delivered = (row: typeof SessionInboxTable.$inferSelect): Delivered => {
+  if (row.type === "user") return { id: row.id, type: "user", payload: decodeStoredUser(row.payload) }
+  if (row.type === "synthetic") return { id: row.id, type: "synthetic", payload: decodeSynthetic(row.payload) }
+  return { id: row.id, type: row.type }
+}
 
 export const projectCancelled = Effect.fn("SessionInbox.projectCancelled")(function* (
   db: DatabaseService,
@@ -366,6 +397,7 @@ export const projectCancelled = Effect.fn("SessionInbox.projectCancelled")(funct
     .get()
     .pipe(Effect.orDie)
   if (!deleted) return yield* Effect.die(new LifecycleConflict({ id: input.id }))
+  yield* SessionBlob.releaseMessage(db, input.sessionID, input.id)
 })
 
 const projectDelivery = Effect.fn("SessionInbox.projectDelivery")(function* (
@@ -397,15 +429,37 @@ export const projectDeliveryChanged = Effect.fn("SessionInbox.projectDeliveryCha
     }),
 )
 
-export const list = Effect.fn("SessionInbox.list")(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
-  const rows = yield* db
+const listRows = (db: DatabaseService, sessionID: SessionSchema.ID) =>
+  db
     .select()
     .from(SessionInboxTable)
     .where(eq(SessionInboxTable.session_id, sessionID))
     .orderBy(asc(SessionInboxTable.enqueued_seq))
     .all()
     .pipe(Effect.orDie)
-  return rows.map(fromRow)
+
+export const list = Effect.fn("SessionInbox.list")(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
+  return (yield* SessionBlob.hydrateInbox(db, yield* listRows(db, sessionID))).map(fromRow)
+})
+
+/** {@link list} for clients that fetch media themselves: files stored in `blob` stay `media:` refs. */
+export const listWithRefs = Effect.fn("SessionInbox.listWithRefs")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  const kept = yield* SessionBlob.keepInboxRefs(db, yield* listRows(db, sessionID))
+  return kept.rows.map((row): MediaInfo => {
+    if (row.type !== "user") return fromRow(row)
+    const payload = decodeMediaUser(row.payload)
+    return MediaUser.make({
+      id: row.id,
+      sessionID: row.session_id,
+      time: { created: DateTime.makeUnsafe(row.time_created) },
+      type: "user",
+      payload: payload.files ? { ...payload, files: SessionBlob.describe(payload.files, kept.meta) } : payload,
+      delivery: row.delivery,
+    })
+  })
 })
 
 export const moveIDs = Effect.fn("SessionInbox.moveIDs")(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
@@ -424,8 +478,8 @@ export const nextPromotable = Effect.fn("SessionInbox.nextPromotable")(function*
   promotable: Promotable,
 ) {
   // A waiting stored notice is never work by itself (CP-ocp-060): it is delivered with the next real input.
-  const steer = (yield* pendingSteers(db, sessionID)).map(fromRow).find((item) => !SessionNotice.pending(item))
-  if (steer) return steer
+  const steer = (yield* pendingSteers(db, sessionID)).find((row) => storedNotice(row) === undefined)
+  if (steer) return toPromotion(steer)
   if (promotable !== "input") return undefined
   const queued = yield* db
     .select()
@@ -434,8 +488,28 @@ export const nextPromotable = Effect.fn("SessionInbox.nextPromotable")(function*
     .orderBy(asc(SessionInboxTable.enqueued_seq))
     .all()
     .pipe(Effect.orDie)
-  return queued.map(fromRow).find((item) => !SessionNotice.pending(item))
+  const row = queued.find((row) => storedNotice(row) === undefined)
+  return row ? toPromotion(row) : undefined
 })
+
+/** What a boundary decides on: prompts are promoted by id, so only a move's payload is read. */
+export type Promotion =
+  | { readonly id: SessionMessage.ID; readonly type: "user" | "synthetic" | "compaction"; readonly delivery: Delivery }
+  | {
+      readonly id: SessionMessage.ID
+      readonly type: "move"
+      readonly delivery: Delivery
+      readonly payload: MovePayload
+    }
+
+const toPromotion = (row: typeof SessionInboxTable.$inferSelect): Promotion =>
+  row.type === "move"
+    ? { id: row.id, type: "move", delivery: row.delivery, payload: decodeMove(row.payload) }
+    : { id: row.id, type: row.type, delivery: row.delivery }
+
+/** Only synthetic payloads can be notices; a user row may contain unhydrated media refs. */
+const storedNotice = (row: typeof SessionInboxTable.$inferSelect) =>
+  row.type === "synthetic" ? SessionNotice.marker(decodeSynthetic(row.payload).metadata) : undefined
 
 /** Which pending rows count: "input" means any item in either delivery mode. */
 export type Scope = "input" | Delivery
@@ -484,18 +558,20 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
 ) {
   const results = yield* Effect.forEach(rows, (row) =>
     Effect.gen(function* () {
-      const entry = fromRow(row)
-      if (entry.type === "compaction") return yield* Effect.die(new LifecycleConflict({ id: entry.id }))
-      const notice = entry.type === "synthetic" ? SessionNotice.marker(entry.payload.metadata) : undefined
+      if (row.type === "compaction") return yield* Effect.die(new LifecycleConflict({ id: row.id }))
+      const notice = storedNotice(row)
       if (notice !== undefined && (yield* SessionNotice.stored(db, sessionID, notice))) {
-        yield* bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: entry.id }).pipe(
+        yield* bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: row.id }).pipe(
           // Already gone (a revert can delete waiting rows): nothing to cancel.
           Effect.catchDefect((defect) => (defect instanceof LifecycleConflict ? Effect.void : Effect.die(defect))),
         )
         return { counted: 0, notices: 1 }
       }
-      const attached = entry.type === "user" ? yield* admissionNotices(db, sessionID, entry.payload.metadata) : []
-      const delivered: Bus.PublishInput = [SessionEvent.InboxDelivered, { sessionID, inboxID: entry.id }]
+      const attached =
+        row.type === "user"
+          ? yield* admissionNotices(db, sessionID, "metadata" in row.payload ? row.payload.metadata : undefined)
+          : []
+      const delivered: Bus.PublishInput = [SessionEvent.InboxDelivered, { sessionID, inboxID: row.id }]
       yield* bus
         .publishAll([
           ...attached.map(
@@ -524,12 +600,12 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
 })
 
 /** What one promotion delivered: rows that count as new input, and stored notices handled. */
-export interface Promotion {
+export interface Promoted {
   readonly counted: number
   readonly notices: number
 }
 
-const sum = (results: ReadonlyArray<Promotion>): Promotion => ({
+const sum = (results: ReadonlyArray<Promoted>): Promoted => ({
   counted: results.reduce((total, item) => total + item.counted, 0),
   notices: results.reduce((total, item) => total + item.notices, 0),
 })
@@ -566,9 +642,7 @@ export const promoteNotices = Effect.fn("SessionInbox.promoteNotices")(function*
     Effect.gen(function* () {
       const steers = yield* pendingSteers(db, sessionID)
       const control = steers.findIndex((row) => row.type === "compaction" || row.type === "move")
-      const notices = (control === -1 ? steers : steers.slice(0, control)).filter((row) =>
-        SessionNotice.pending(fromRow(row)),
-      )
+      const notices = (control === -1 ? steers : steers.slice(0, control)).filter((row) => storedNotice(row) !== undefined)
       if (notices.length > 0) yield* publish(db, bus, sessionID, notices)
     }),
   )

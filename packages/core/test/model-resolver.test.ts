@@ -1,8 +1,7 @@
 import { describe, expect } from "bun:test"
-import { CacheHint, LLM, LanguageModel, Message } from "@opencode/ai"
-import { OpenAIChat } from "@opencode/ai/protocols"
-import { AnthropicMessagesBody } from "@opencode/ai/protocols/anthropic-messages"
-import { compileRequest } from "@opencode/ai/route/client"
+import { ai, CacheHint, LanguageModel, Message } from "@opencode/ai/effect"
+import { AnthropicMessages, OpenAIChat } from "@opencode/ai/protocols"
+import { compileRequest } from "@opencode/ai/testing"
 import { LLMClient, RequestExecutor } from "@opencode/ai/route"
 import { Agent } from "@opencode/schema/agent"
 import { Document, Info as ConfigInfo } from "@opencode/schema/config"
@@ -33,7 +32,7 @@ import { PluginTestLayer } from "./plugin/fixture"
 
 const context = testEffect(PluginTestLayer)
 
-const controls = (body: AnthropicMessagesBody) =>
+const controls = (body: AnthropicMessages.AnthropicMessagesBody) =>
   [
     ...(body.tools ?? []).map((tool) => tool.cache_control),
     ...(body.system ?? []).map((part) => part.cache_control),
@@ -121,10 +120,10 @@ describe("ModelResolver", () => {
           Credential.Key.make({ type: "key", key: "fixture" }),
         )
         const prepared = yield* compileRequest(
-          LLM.request({
+          ai.request({
             model: selected,
             system: [
-              { type: "text", text: "agent", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+              { type: "text", text: "agent", cache: new CacheHint({ type: "ephemeral", ttl: "1h" }) },
               { type: "text", text: "baseline" },
             ],
             tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
@@ -132,7 +131,7 @@ describe("ModelResolver", () => {
           }),
         )
         const control = { type: "ephemeral", ...(ttl === "1h" ? { ttl } : {}) } as const
-        const body = yield* Schema.decodeUnknownEffect(AnthropicMessagesBody)(prepared.body)
+        const body = yield* Schema.decodeUnknownEffect(AnthropicMessages.AnthropicMessagesBody)(prepared.body)
         expect(controls(body)).toEqual(Array.from({ length: 4 }, () => control))
         expect(body.cache_control).toBeUndefined()
       }
@@ -156,6 +155,8 @@ describe("ModelResolver", () => {
                       apiKey: "fixture",
                       baseURL: "https://api.anthropic.test/v1/",
                       cacheControl: { type: "ephemeral", ttl: "1h" },
+                      cache: { ttl: "30m" },
+                      notices: { requestOnly: "allow" },
                     },
                     models: {
                       "claude-sonnet-4-5": {
@@ -170,6 +171,11 @@ describe("ModelResolver", () => {
           ]),
         ),
       )
+      yield* host.model.transform((editor) =>
+        editor.update("cache-ttl", "claude-sonnet-4-5", (model) => {
+          model.notices = { default: "refuse" }
+        }),
+      )
       const info = yield* Model.Service.use((models) =>
         models.get(Provider.ID.make("cache-ttl"), Model.ID.make("claude-sonnet-4-5")),
       )
@@ -178,6 +184,8 @@ describe("ModelResolver", () => {
       const selected = yield* ModelResolver.Service.use((resolver) => resolver.resolveModel(info)).pipe(
         Effect.provide(ModelResolver.layer),
       )
+      expect(selected.cache).toEqual({ ttl: "30m" })
+      expect(selected.notices).toEqual({ requestOnly: "allow", default: "refuse" })
       const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
       const input = {
         session: Session.Info.make({
@@ -191,19 +199,20 @@ describe("ModelResolver", () => {
         agent: Agent.ID.make("build"),
         model: selected,
         system: [
-          { type: "text" as const, text: "manual", cache: new CacheHint({ type: "ephemeral", ttlSeconds: 3600 }) },
+          { type: "text" as const, text: "manual", cache: new CacheHint({ type: "ephemeral", ttl: "1h" }) },
           { type: "text" as const, text: "baseline" },
         ],
         messages: [Message.user("hello")],
       }
-      const sent: Array<{ body: AnthropicMessagesBody; headers: Readonly<Record<string, string>> }> = []
+      const sent: Array<{ body: AnthropicMessages.AnthropicMessagesBody; headers: Readonly<Record<string, string>> }> =
+        []
       const http = HttpClient.make((request) =>
         Effect.gen(function* () {
           const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie)
           const text = yield* Effect.promise(() => web.text())
-          const body = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(AnthropicMessagesBody))(text).pipe(
-            Effect.orDie,
-          )
+          const body = yield* Schema.decodeUnknownEffect(
+            Schema.fromJsonString(AnthropicMessages.AnthropicMessagesBody),
+          )(text).pipe(Effect.orDie)
           sent.push({ body, headers: request.headers })
           return HttpClientResponse.fromWeb(
             request,
@@ -335,7 +344,7 @@ describe("ModelResolver", () => {
         expect(String(selected.provider)).toBe(providerID)
         expect(selected.route.id).toBe(route)
         expect(selected.route.endpoint.baseURL).toBe("https://provider.example/v1/openai")
-        const prepared = yield* compileRequest(LLM.request({ model: selected, prompt: "Hello" }))
+        const prepared = yield* compileRequest(ai.request({ model: selected, prompt: "Hello" }))
         expect(prepared.body.messages).toEqual([{ role: "user", content: "Hello" }])
         expect(prepared.body).not.toHaveProperty("apiKey")
       }
@@ -411,6 +420,24 @@ describe("ModelResolver", () => {
     ),
   )
 
+  it.effect("fills Mantle catalog URLs from the provider region", () =>
+    withEnv({ AWS_REGION: undefined, AWS_DEFAULT_REGION: undefined }, () =>
+      Effect.gen(function* () {
+        const catalog = model(Provider.aisdk("@ai-sdk/amazon-bedrock/mantle"), {
+          providerID: Provider.ID.amazonBedrock,
+          modelID: "openai.gpt-5.5",
+          settings: { baseURL: "https://bedrock-mantle.${AWS_REGION}.api.aws/openai/v1" },
+        })
+        const resolved = yield* ModelResolver.fromCatalogModel({
+          ...catalog,
+          settings: Provider.mergeOverlay({ region: "us-west-2" }, catalog.settings),
+        })
+
+        expect(resolved.route.endpoint.baseURL).toBe("https://bedrock-mantle.us-west-2.api.aws/openai/v1")
+      }),
+    ),
+  )
+
   it.effect("prefers the configured Mantle region over the environment", () =>
     withEnv({ AWS_REGION: "us-east-1" }, () =>
       Effect.gen(function* () {
@@ -451,7 +478,7 @@ describe("ModelResolver", () => {
           http: { body: { custom_extension: { enabled: true } } },
         },
       })
-      const prepared = yield* compileRequest(LLM.request({ model: resolved, prompt: "Hello" }))
+      const prepared = yield* compileRequest(ai.request({ model: resolved, prompt: "Hello" }))
       expect(prepared.body.max_output_tokens).toBeUndefined()
       expect(JSON.stringify(prepared.body)).not.toContain("max_output_tokens")
     }),
@@ -464,7 +491,7 @@ describe("ModelResolver", () => {
           settings: { apiKey: "secret", baseURL: "https://openai.example/v1" },
         }),
       )
-      const prepared = yield* compileRequest(LLM.request({ model: resolved, prompt: "Hello" }))
+      const prepared = yield* compileRequest(ai.request({ model: resolved, prompt: "Hello" }))
 
       expect(JSON.stringify(prepared.body)).not.toContain("apiKey")
       expect(JSON.stringify(prepared.body)).not.toContain("secret")
@@ -480,7 +507,7 @@ describe("ModelResolver", () => {
           }),
         )
         const headers = yield* resolved.route.auth.apply({
-          request: LLM.request({ model: resolved, prompt: "Hello" }),
+          request: ai.request({ model: resolved, prompt: "Hello" }),
           method: "POST",
           url: "https://openai.example/v1/responses",
           body: "{}",
@@ -580,7 +607,7 @@ describe("ModelResolver", () => {
           Effect.gen(function* () {
             const resolved = yield* resolver.resolveModel(selection)
             const headers = yield* resolved.model.route.auth.apply({
-              request: LLM.request({ model: resolved.model, prompt: "Hello" }),
+              request: ai.request({ model: resolved.model, prompt: "Hello" }),
               method: "POST",
               url: resolved.model.route.endpoint.baseURL ?? "",
               body: "{}",
@@ -609,7 +636,7 @@ describe("ModelResolver", () => {
         )
         const exit = yield* Effect.exit(
           resolved.route.auth.apply({
-            request: LLM.request({ model: resolved, prompt: "Hello" }),
+            request: ai.request({ model: resolved, prompt: "Hello" }),
             method: "POST",
             url: "https://google.example.com/v1",
             body: "{}",
@@ -643,7 +670,7 @@ describe("ModelResolver", () => {
           body: {},
         }),
       )
-      const request = LLM.request({ model: resolved, prompt: "Hello", generation: { maxTokens: 10 } })
+      const request = ai.request({ model: resolved, prompt: "Hello", generation: { maxTokens: 10 } })
       const prepared = yield* compileRequest(request)
       const headers = yield* resolved.route.auth.apply({
         request,
@@ -745,7 +772,7 @@ describe("ModelResolver", () => {
         reasoningSummary: "auto",
         include: ["reasoning.encrypted_content"],
       })
-      const prepared = yield* compileRequest(LLM.request({ model: resolved, prompt: "Hello" }))
+      const prepared = yield* compileRequest(ai.request({ model: resolved, prompt: "Hello" }))
       expect(prepared.body).toMatchObject({
         include: ["reasoning.encrypted_content"],
         reasoning: { effort: "xhigh", summary: "auto" },
@@ -765,7 +792,7 @@ describe("ModelResolver", () => {
         VariantID.make("high"),
         Credential.Key.make({ type: "key", key: "secret" }),
       )
-      const prepared = yield* compileRequest(LLM.request({ model: resolved, prompt: "Hello" }))
+      const prepared = yield* compileRequest(ai.request({ model: resolved, prompt: "Hello" }))
 
       expect(resolved.route.id).toBe("xai-responses")
       expect(prepared.body).toMatchObject({
@@ -866,7 +893,7 @@ describe("ModelResolver", () => {
         }),
         Credential.Key.make({ type: "key", key: "secret" }),
       )
-      const request = LLM.request({ model: resolved, prompt: "Hello" })
+      const request = ai.request({ model: resolved, prompt: "Hello" })
       const headers = yield* resolved.route.auth.apply({
         request,
         method: "POST",
@@ -891,7 +918,7 @@ describe("ModelResolver", () => {
         credential,
       )
       const headers = yield* resolved.route.auth.apply({
-        request: LLM.request({ model: resolved, prompt: "Hello" }),
+        request: ai.request({ model: resolved, prompt: "Hello" }),
         method: "POST",
         url: "https://openai.example/v1/responses",
         body: "{}",
@@ -910,8 +937,14 @@ describe("ModelResolver", () => {
           methodID: Integration.MethodID.make("azure-cli"),
           metadata: { resourceName: "cli-resource" },
         })
+        // The Azure plugin projects the credential's resource into provider settings.
         const azure = yield* ModelResolver.fromCatalogModel(
-          model(Provider.aisdk("@ai-sdk/azure"), { providerID: Provider.ID.azure, headers: {}, body: {} }),
+          model(Provider.aisdk("@ai-sdk/azure"), {
+            providerID: Provider.ID.azure,
+            settings: { resourceName: "cli-resource" },
+            headers: {},
+            body: {},
+          }),
           credential,
         )
         const foundry = yield* ModelResolver.fromCatalogModel(
@@ -925,7 +958,7 @@ describe("ModelResolver", () => {
         )
         const authorize = (resolved: LanguageModel) =>
           resolved.route.auth.apply({
-            request: LLM.request({ model: resolved, prompt: "Hello" }),
+            request: ai.request({ model: resolved, prompt: "Hello" }),
             method: "POST",
             url: "https://cli-resource.openai.azure.com/openai/v1/responses",
             body: "{}",
@@ -939,10 +972,10 @@ describe("ModelResolver", () => {
     ),
   )
 
-  it.effect("does not project API key metadata into the request body", () =>
+  it.effect("does not project API key metadata into settings or the request body", () =>
     Effect.gen(function* () {
       // V1 auth.json stored connect-form answers as API key metadata, and the legacy import preserves them there.
-      const resolved = yield* ModelResolver.fromCatalogModel(
+      const failure = yield* ModelResolver.fromCatalogModel(
         model(Provider.aisdk("@ai-sdk/azure"), {
           providerID: Provider.ID.azure,
           modelID: "responses-deployment",
@@ -951,9 +984,20 @@ describe("ModelResolver", () => {
           body: {},
         }),
         Credential.Key.make({ type: "key", key: "secret", metadata: { resourceName: "migrated-resource" } }),
+      ).pipe(Effect.flip)
+      const resolved = yield* ModelResolver.fromCatalogModel(
+        model(Provider.aisdk("@ai-sdk/azure"), {
+          providerID: Provider.ID.azure,
+          modelID: "responses-deployment",
+          settings: { apiVersion: "2025-01-01-preview", resourceName: "configured-resource" },
+          headers: {},
+          body: {},
+        }),
+        Credential.Key.make({ type: "key", key: "secret", metadata: { resourceName: "migrated-resource" } }),
       )
 
-      expect(resolved.route.endpoint.baseURL).toBe("https://migrated-resource.openai.azure.com/openai/v1")
+      expect(failure).toBeInstanceOf(ModelResolver.ModelConfigurationError)
+      expect(resolved.route.endpoint.baseURL).toBe("https://configured-resource.openai.azure.com/openai/v1")
       expect(resolved.route.defaults.http?.body).toEqual({})
     }),
   )
@@ -997,7 +1041,7 @@ describe("ModelResolver", () => {
           metadata: { accountID: "acct_123" },
         }),
       )
-      const request = LLM.request({
+      const request = ai.request({
         model: resolved,
         system: [
           { type: "text", text: "Base instructions." },
@@ -1083,7 +1127,7 @@ describe("ModelResolver", () => {
           metadata: { accountID: "acct_123" },
         }),
       )
-      const request = LLM.request({ model: resolved, prompt: "Hello" })
+      const request = ai.request({ model: resolved, prompt: "Hello" })
       const headers = yield* resolved.route.auth.apply({
         request,
         method: "POST",
@@ -1134,7 +1178,7 @@ describe("ModelResolver", () => {
     }),
   )
 
-  it.effect("maps OAuth credentials to native provider auth settings", () =>
+  it.effect("maps OAuth credentials to native provider auth settings without their metadata", () =>
     Effect.gen(function* () {
       const native = yield* ModelResolver.fromCatalogModel(
         model(Provider.aisdk("@ai-sdk/openai"), {
@@ -1147,6 +1191,7 @@ describe("ModelResolver", () => {
         access: "oauth-token",
         refresh: "refresh",
         expires: Date.now() + 60_000,
+        metadata: { server: "https://console.example", orgID: "org_123", orgName: "Acme" },
       })
       const packages = [
         ["@opencode/ai/providers/google-vertex", "accessToken"],
@@ -1166,6 +1211,9 @@ describe("ModelResolver", () => {
               model: (modelID, settings) => {
                 expect(settings).toMatchObject({ [key]: "oauth-token" })
                 expect(settings).not.toHaveProperty("apiKey")
+                expect(settings).not.toHaveProperty("server")
+                expect(settings).not.toHaveProperty("orgID")
+                expect(settings).not.toHaveProperty("orgName")
                 return LanguageModel.make({ id: modelID, provider: "package-provider", route: native.route })
               },
             }),
@@ -1502,12 +1550,9 @@ describe("ModelResolver", () => {
       const workers = yield* ModelResolver.fromCatalogModel(
         model("@opencode/ai/providers/cloudflare-workers-ai", {
           modelID: "@cf/meta/llama-3.1-8b-instruct",
+          settings: { accountId: "account" },
         }),
-        Credential.Key.make({
-          type: "key",
-          key: "workers-secret",
-          metadata: { accountId: "account" },
-        }),
+        Credential.Key.make({ type: "key", key: "workers-secret" }),
       )
 
       expect(google.route.id).toBe("gemini")
@@ -1577,10 +1622,11 @@ describe("ModelResolver", () => {
                 modelID: "perplexity-api-model",
                 providerID: "test-provider",
                 package: Provider.aisdk("@ai-sdk/perplexity"),
-                settings: { project: "test", apiKey: "fallback-secret", accountId: "account" },
+                settings: { project: "test", apiKey: "fallback-secret" },
                 headers: { "x-aisdk": "header" },
                 body: { custom: true },
               })
+              expect(runtime.settings).not.toHaveProperty("accountId")
               return LanguageModel.make({
                 id: runtime.modelID ?? runtime.id,
                 provider: runtime.providerID,

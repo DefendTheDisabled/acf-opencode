@@ -1,7 +1,7 @@
 // ACF CP-ocp-063: automatic cache placement never chooses a request-only message.
 import { describe, expect } from "bun:test"
 import { Effect } from "effect"
-import { CacheHint, LLM, Message, ToolCallPart, ToolResultPart } from "../src/index.js"
+import { CacheHint, ai, Message, ToolCallPart, ToolResultPart } from "../src/effect.js"
 import { Auth } from "../src/route.js"
 import { compileRequest } from "../src/route/client.js"
 import * as AnthropicMessages from "../src/protocols/anthropic-messages.js"
@@ -26,8 +26,8 @@ const only = (role: "user" | "assistant", text: string) => Message.make({ role, 
 const marked = (request: { readonly messages: ReadonlyArray<Message> }) =>
   request.messages.map((message) => message.content.some((part) => "cache" in part && part.cache !== undefined))
 
-const request = (messages: ReadonlyArray<Message>, cache?: Parameters<typeof LLM.request>[0]["cache"]) =>
-  LLM.request({ model, system, tools: [tool], messages: [...messages], ...(cache === undefined ? {} : { cache }) })
+const request = (messages: ReadonlyArray<Message>, cache?: Parameters<typeof ai.request>[0]["cache"]) =>
+  ai.request({ model, system, tools: [tool], messages: [...messages], ...(cache === undefined ? {} : { cache }) })
 
 describe("cache policy: request-only messages", () => {
   it.effect("T-1 the tail boundary lands on the last durable message", () =>
@@ -216,7 +216,7 @@ describe("cache policy: request-only messages", () => {
         .with({ endpoint: { baseURL: "https://api.openai.test/v1/" }, auth: Auth.bearer("test") })
         .model({ id: "gpt-4o-mini" })
       const compiled = yield* compileRequest(
-        LLM.request({ model: chat, system, messages: [Message.user("durable user"), only("user", "notice")] }),
+        ai.request({ model: chat, system, messages: [Message.user("durable user"), only("user", "notice")] }),
       )
       const body = JSON.stringify(compiled.body)
       expect(body).toContain("notice")
@@ -229,7 +229,7 @@ describe("cache policy: request-only messages", () => {
   // update into the preceding user turn instead. On both, the wire breakpoint must precede the request-only text.
   const wire = (id: string, messages: ReadonlyArray<Message>) =>
     Effect.gen(function* () {
-      const compiled = yield* compileRequest(LLM.request({ model: anthropic(id), system, messages: [...messages] }))
+      const compiled = yield* compileRequest(ai.request({ model: anthropic(id), system, messages: [...messages] }))
       const body = compiled.body as { messages: Array<{ role: string; content: Array<Record<string, unknown>> }> }
       const blocks = body.messages.flatMap((message) =>
         message.content.map((part) => ({ role: message.role, text: String(part.text), cached: !!part.cache_control })),

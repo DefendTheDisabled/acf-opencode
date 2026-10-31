@@ -3,16 +3,17 @@
 import { describe, expect } from "bun:test"
 import { DateTime, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { Database } from "@opencode/core/database/database"
 import { Job } from "@opencode/core/job"
-import { KV } from "@opencode/core/kv"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { testEffect } from "./lib/effect"
+import { interceptJobWrites } from "./track-e-harness"
 
-const jobsIt = testEffect(AppNodeBuilder.build(LayerNode.group([Job.node, KV.node])))
+const jobsIt = testEffect(AppNodeBuilder.build(LayerNode.group([Job.node, Database.node])))
 const it = testEffect(Layer.empty)
 
 // Minimal transcript rows (only the fields the selection reads).
@@ -205,17 +206,20 @@ describe("CP-ocp-065 Job launch gate and generations", () => {
   jobsIt.live("a failed readiness write leaves the launch gate closed (N1)", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service
-      const kv = yield* KV.Service
+      const database = yield* Database.Service
       const hold = yield* Deferred.make<void>()
       const first = yield* jobs.attach({ id: "ses_n1", type: "subagent", recovery: recovery("ses_n1"), background: true, run: Deferred.await(hold).pipe(Effect.as("n1")) })
       if (first.type !== "started") return yield* Effect.die("expected start")
       const second = yield* jobs.attach({ id: "ses_n1", type: "subagent", recovery: recovery("ses_n1"), run: Effect.succeed("never") })
       if (second.type !== "wait") return yield* Effect.die("expected wait")
       const waiting = yield* second.until.pipe(Effect.forkChild({ startImmediately: true }))
-      const set = kv.set
-      ;(kv as any).set = () => Effect.die(new Error("injected readiness write failure"))
-      const exit = yield* jobs.ready("ses_n1", first.generation, 3).pipe(Effect.exit, Effect.ensuring(Effect.sync(() => { (kv as any).set = set })))
+      const failing = yield* interceptJobWrites(database, (write) => write.params.includes("ses_n1"), () =>
+        Effect.die(new Error("injected readiness write failure")),
+      )
+      const exit = yield* jobs.ready("ses_n1", first.generation, 3).pipe(Effect.exit, Effect.ensuring(failing.restore))
       expect(exit._tag).toBe("Failure")
+      // The failure was injected at the readiness record's own write, and nothing else was taken.
+      expect(failing.seen.map((write) => write.sql.slice(0, 17))).toEqual(['insert into "job"'])
       yield* Effect.yieldNow
       expect(waiting.pollUnsafe()).toBeUndefined()
       expect((yield* jobs.attach({ id: "ses_n1", type: "subagent", recovery: recovery("ses_n1"), run: Effect.succeed("never") })).type).toBe("wait")

@@ -213,8 +213,10 @@ test("walk 2: scrolled up, older rows mounting above the view leave the read tex
   recording.stop()
 
   // From where the reader was straight to a page above it; without anchoring a frame shows the first mounted older row.
+  // OpenTUI 0.8 mounts the rows, holds the anchor and applies the page movement in one layout before painting, so the
+  // first frame may already be the page above; any frame before it still shows where the reader was.
   const tops = [...new Set(recording.frames.map(topMessage).filter(Boolean))]
-  expect(tops[0]).toBe(start)
+  expect(tops.slice(0, -1).every((top) => top === start)).toBe(true)
   expect(tops.length).toBeLessThanOrEqual(2)
   expect(Number(tops.at(-1))).toBeLessThan(Number(start))
   expect(Number(tops.at(-1))).toBeGreaterThan(Number(start) - 6)
@@ -238,8 +240,9 @@ for (const variant of ["page", "two page keys", "End while loading"] as const) {
     if (variant === "End while loading") t.app.mockInput.pressKey("F9")
     await frames(t.app, 2)
     gate.resolve()
-    await t.app.waitForFrame(
-      (frame) => frame.includes("History message 0061") || frame.includes("History message 0080"),
+    // End waits for the newest row, the card: index 80 is the card, so "History message 0080" never shows.
+    await t.app.waitForFrame((frame) =>
+      variant === "End while loading" ? frame.includes("Inspect the cache") : frame.includes("History message 0061"),
     )
     await frames(t.app)
     recording.stop()

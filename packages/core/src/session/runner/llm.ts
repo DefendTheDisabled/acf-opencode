@@ -1,6 +1,6 @@
 export * as SessionRunnerLLM from "./llm.js"
 
-import { Message } from "@opencode/ai"
+import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Clock, Effect, Exit, FiberMap, Layer, Option } from "effect"
 import { Database } from "../../database/database.js"
@@ -13,6 +13,8 @@ import { SessionContentFilter } from "../content-filter.js"
 import { TuiEvent } from "@opencode/schema/tui-event"
 import { SessionEvent } from "../event.js"
 import { SessionInbox } from "../inbox.js"
+import { SessionBackground } from "../background.js"
+import { Job } from "../../job.js"
 import { SessionHistory } from "../history.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
@@ -38,7 +40,6 @@ import { SessionSnapshot } from "../snapshot-coverage.js"
 import { SessionNotice } from "../notice.js"
 import { AttachedReturn } from "../attached-return.js"
 import { DelegationText } from "../../acf/delegation/text.js"
-import { Job } from "../../job.js"
 import { Config } from "../../config.js"
 import { CacheHold } from "../../acf/cache-hold/service.js"
 
@@ -59,11 +60,12 @@ const layer = Layer.effect(
     const db = (yield* Database.Service).db
     const compaction = yield* SessionCompaction.Service
     const plugins = yield* Plugin.Service
+    const hooks = yield* PluginHooks.Service
+    const jobs = yield* Job.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
     const snapshots = yield* Snapshot.Service
     const retries = yield* SessionRetrySettings.Service
-    const jobs = yield* Job.Service
     const holds = yield* CacheHold.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
@@ -75,8 +77,9 @@ const layer = Layer.effect(
       let step = input.continuation?.step ?? 1
       const turn: { first?: SessionMessage.ID } = { first: input.continuation?.first }
       let entering = true
+      let stepped = input.stepped ?? false
       const promotable = input.promotable ?? "input"
-      if (!force && !continuing) {
+      if (!force && !continuing && !stepped) {
         const pending = yield* SessionInbox.nextPromotable(db, sessionID, "input")
         if (!pending) return DrainResult.Complete()
         const control = pending.type === "compaction" || pending.type === "move"
@@ -95,6 +98,7 @@ const layer = Layer.effect(
                 return DrainResult.Reloaded({
                   force,
                   continuation: continuing ? { step, first: turn.first } : undefined,
+                  stepped: !continuing && stepped ? true : undefined,
                 })
               }
               // Location entry and idle boundaries allow queued controls, not necessarily queued prompts.
@@ -132,10 +136,14 @@ const layer = Layer.effect(
                 turn.first = undefined
               }
               if (pending?.type === "move")
-                return DrainResult.Moved({ continuation: continuing ? { step, first: turn.first } : undefined })
+                return DrainResult.Moved({
+                  continuation: continuing ? { step, first: turn.first } : undefined,
+                  stepped: !continuing && stepped ? true : undefined,
+                })
               if (pending?.type === "compaction") {
                 const compacted = yield* restore(
                   Effect.gen(function* () {
+                    yield* plugins.awaitActivation
                     const selected = yield* context.select(sessionID)
                     // While a content-filter fallback serves, the compaction sizes and writes on it (CP-ocp-053 DD-1).
                     const model = yield* context.resolveServing(selected.session)
@@ -178,8 +186,18 @@ const layer = Layer.effect(
                 force = false
                 continue
               }
-              if (!force && !continuing && (!pending || (pending.delivery === "queue" && promotable === "steer")))
-                return DrainResult.Complete()
+              if (!force && !continuing && (!pending || (pending.delivery === "queue" && promotable === "steer"))) {
+                // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
+                if (pending || !stepped) return DrainResult.Complete()
+                // The Session would go idle; a plugin may admit input to keep this execution working.
+                yield* restore(
+                  SessionBackground.outstanding(jobs, store, sessionID).pipe(
+                    Effect.flatMap((background) => hooks.trigger("session", "experimental.idle", { sessionID, background })),
+                  ),
+                )
+                if ((yield* SessionInbox.nextPromotable(db, sessionID, "input")) === undefined) return DrainResult.Complete()
+                continue
+              }
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const attempt = yield* holds.acquire(sessionID)
@@ -226,6 +244,7 @@ const layer = Layer.effect(
           continuing = yield* runStep(next.context, step, turn, next.attempt)
         }).pipe(Effect.scoped)
         if (result) return result
+        stepped = true
         step++
         force = false
         entering = false
@@ -233,6 +252,8 @@ const layer = Layer.effect(
     })
 
     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (sessionID: SessionSchema.ID) {
+      // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
+      yield* plugins.awaitActivation
       const selected = yield* context.select(sessionID)
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
@@ -260,6 +281,7 @@ const layer = Layer.effect(
         const preparation = initial
           ? { loaded: initial, reused: false, attempt: firstAttempt }
           : yield* Effect.gen(function* () {
+              yield* plugins.awaitActivation
               const attempt = yield* holds.acquire(sessionID)
               const selection = yield* context.select(sessionID)
               const serving = yield* context.serving(selection.session)
@@ -279,14 +301,15 @@ const layer = Layer.effect(
             })
         const loaded = preparation.loaded
         initial = undefined
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded })
+        const estimate = SessionCompaction.estimatePrompt(loaded)
+        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
         if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
         if (compacted.status === "completed") {
           if (preparation.attempt) yield* preparation.attempt.close
           assistantMessageID = SessionMessage.ID.create()
           continue
         }
-        yield* compaction.precompute(Effect.succeed(loaded))
+        yield* compaction.precompute(Effect.succeed(loaded), estimate)
         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
         turn.first ??= assistantMessageID
         const notices = SessionNotice.policy(loaded.model)
@@ -360,7 +383,18 @@ const layer = Layer.effect(
             buffer: settings.buffer,
             ceiling: SessionCompaction.ceiling(loaded.model.limit, settings.buffer),
           },
-        })
+        }).pipe(
+            // The hook event holds every message from before images are bounded, screenshots included, and is a separate
+            // copy once a plugin hook has rewritten it. The step and its tool callbacks live as long as the slowest tool,
+            // so they keep only what they use.
+            Effect.map((prepared) => ({
+              request: prepared.request,
+              options: prepared.options,
+              retry: prepared.retry,
+              executeTool: prepared.executeTool,
+              cacheHold: prepared.cacheHold,
+            })),
+          )
         let refused: SessionContentFilter.Decision | undefined
         const outcome = yield* steps.attempt({
           isLocationClosed: lifecycle.isClosed,
@@ -372,7 +406,11 @@ const layer = Layer.effect(
           ),
           agent: loaded.agent.id,
           model: loaded.model,
-          prepared,
+          prepared: {
+            ...prepared,
+            // A tool call can arrive during a reload; its permission check reads the session's agent.
+            executeTool: (call) => plugins.awaitActivation.pipe(Effect.andThen(prepared.executeTool(call))),
+          },
           retry: (cause, error, proposed, started) =>
             retry.decide({
               cause,
@@ -415,7 +453,7 @@ const layer = Layer.effect(
           recoverOverflow: Effect.suspend(() =>
             recoverOverflow
               ? compaction
-                  .compact({ reason: "overflow", context: loaded })
+                  .compact({ reason: "overflow", context: loaded, estimate })
                   .pipe(Effect.map((result) => result.status === "completed"))
               : Effect.succeed(false),
           ),
@@ -446,8 +484,11 @@ const layer = Layer.effect(
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
             // The current response is included. User input or any other finish breaks the streak.
-            const rows = yield* db
-              .select()
+            const recent = yield* db
+              .select({
+                type: SessionMessageTable.type,
+                finish: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.finish')`,
+              })
               .from(SessionMessageTable)
               .where(
                 and(
@@ -459,10 +500,8 @@ const layer = Layer.effect(
               .limit(3)
               .all()
               .pipe(Effect.orDie)
-            const recent = yield* Effect.forEach(rows, SessionHistory.decodeMessageRow)
             const exhausted =
-              recent.length === 3 &&
-              recent.every((message) => message.type === "assistant" && message.finish === "length")
+              recent.length === 3 && recent.every((row) => row.type === "assistant" && row.finish === "length")
             if (exhausted)
               return yield* new StepFailedError({
                 error: {

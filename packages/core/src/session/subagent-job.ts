@@ -490,7 +490,9 @@ const make = (options?: Options) =>
       const earlier: SessionMessage.Assistant[] = []
       if (on) for (const message of selected.earlier) if (!(yield* sent(message))) earlier.push(message)
       const undelivered = (yield* AttachedReturn.undelivered(jobs, db, child)).flatMap((record) =>
-        record.recovery.kind === "subagent" || record.recovery.attach === true ? [record.recovery] : [],
+        record.recovery.kind === "subagent" || (record.recovery.kind === "shell" && record.recovery.attach === true)
+          ? [record.recovery]
+          : [],
       )
       const resultSent = on && selected.result !== undefined && (yield* sent(selected.result))
       const failing = SubagentCompletion.controlling(messages)
@@ -831,8 +833,10 @@ const make = (options?: Options) =>
       const sessions = new Set<SessionSchema.ID>()
       for (const job of live) {
         if (job.generation > intent.epoch) continue
-        if (job.recovery.kind === "shell") {
-          if (job.recovery.attach !== true || job.notificationID === undefined) continue
+        // Only an attached command joins a branch; an unattached command or a native image never does.
+        if (job.recovery.kind !== "subagent") {
+          if (job.recovery.kind !== "shell" || job.recovery.attach !== true || job.notificationID === undefined)
+            continue
           const steps = yield* depth(job.recovery.sessionID)
           if (steps === undefined) continue
           notices.add(job.notificationID)

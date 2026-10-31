@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { LanguageModel, LLM, LLMEvent } from "@opencode/ai"
+import { ai, LanguageModel, LLMEvent } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import type { SessionTextCompleted } from "@opencode/plugin/effect/session"
@@ -89,7 +89,7 @@ const fixture = Effect.gen(function* () {
     model,
     prepared: {
       retry: () => Effect.void,
-      request: LLM.request({ model: model.model, prompt: "fixture" }),
+      request: ai.request({ model: model.model, prompt: "fixture" }),
       options: {},
       executeTool: () =>
         Effect.sync(() => {

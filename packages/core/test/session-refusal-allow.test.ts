@@ -5,11 +5,9 @@ import { expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { LanguageModel, LLMRequest, Message, SystemPart, ToolDefinition } from "@opencode/ai"
-import { Auth } from "@opencode/ai/route"
-import { compileRequest } from "@opencode/ai/route/client"
-import { Endpoint } from "@opencode/ai/route/endpoint"
+import { Auth, Endpoint } from "@opencode/ai/route"
+import { compileRequest } from "@opencode/ai/testing"
 import { AnthropicMessages } from "@opencode/ai/protocols"
-import { AnthropicMessagesBody } from "@opencode/ai/protocols/anthropic-messages"
 import { App } from "@opencode/core/app"
 import { Bus } from "@opencode/core/bus"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -201,7 +199,7 @@ const run = (sample: (typeof samples)[number], mutant: boolean) =>
         "msg_plugin_tail",
       ])
       const compiled = yield* compileRequest(prepared.request)
-      const body = Schema.decodeUnknownSync(AnthropicMessagesBody)(compiled.body)
+      const body = Schema.decodeUnknownSync(AnthropicMessages.AnthropicMessagesBody)(compiled.body)
       if (sample.user) expect(body.messages.at(-1)?.role).toBe("system")
       return { prepared: stringify(projection(prepared.request, compiled.body)), body: stringify(compiled.body) }
     }),

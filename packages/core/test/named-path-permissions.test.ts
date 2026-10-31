@@ -140,7 +140,6 @@ const withSession = <A, E, R>(directory: string, body: (registry: Tool.Interface
 
 // active: the project and working directory. outside: beyond the project. outside/repo: a real external repository.
 const withFixture = <A, E, R>(
-  portable: boolean,
   body: (registry: Tool.Interface, fixture: Fixture) => Effect.Effect<A, E, R>,
   shell = pwsh ?? "pwsh",
   name = "active",
@@ -174,10 +173,6 @@ const withFixture = <A, E, R>(
           for (const name of ["a[1]", "a1", "b"]) await Bun.write(path.join(fixture.repo, name, "f.txt"), name)
           await Bun.write(path.join(fixture.repo, "a1", "f.pdf"), "outside the literal bracket folder")
           await $`git init --quiet ${fixture.repo}`.quiet()
-          await Bun.write(
-            path.join(fixture.active, "opencode.json"),
-            JSON.stringify({ experimental: { portable_shell_scanner: portable } }),
-          )
         })
         return yield* withSession(fixture.active, (registry) =>
           Effect.gen(function* () {
@@ -374,404 +369,395 @@ const rows: ReadonlyArray<Row> = [
 ]
 
 describe("CP062 DD-1 named paths through the shell authorization", () => {
-  for (const portable of [false, true]) {
-    const scanner = portable ? "native" : "legacy"
-
-    powershell(`${scanner}: every named expression reaches the Permission request complete and unrewritten`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const actual = yield* Effect.forEach(rows, (row) =>
-            drive(registry, fixture, script(fixture, ...row.statements(fixture)), ["reject"]).pipe(
-              Effect.map((result) => {
-                const request = result.requests[0]
-                return request === undefined
-                  ? { name: row.name, ended: ended(result.exit) }
-                  : { name: row.name, ...shape(request), declined: declined(result.exit) }
-              }),
-            ),
-          )
-          expect(actual).toEqual(
-            rows.map((row) => {
-              const expected = row.expected(fixture)
-              return { name: row.name, ...expected, patterns: expected.patterns, declined: true }
+  powershell("every named expression reaches the Permission request complete and unrewritten", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const actual = yield* Effect.forEach(rows, (row) =>
+          drive(registry, fixture, script(fixture, ...row.statements(fixture)), ["reject"]).pipe(
+            Effect.map((result) => {
+              const request = result.requests[0]
+              return request === undefined
+                ? { name: row.name, ended: ended(result.exit) }
+                : { name: row.name, ...shape(request), declined: declined(result.exit) }
             }),
-          )
-        }),
-      ),
-    )
-
-    powershell(`${scanner}: a pattern inside the project raises no external request`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const result = yield* drive(registry, fixture, script(fixture, listing("Artifacts_*")), [])
-          expect(result.requests).toEqual([])
-          expect(result.exit).toMatchObject(completed)
-          expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
-        }),
-      ),
-    )
-
-    powershell(`${scanner}: relative globs keep the bracket-named cwd literal and remain internal`, () =>
-      withFixture(
-        portable,
-        (registry, fixture) =>
-          Effect.gen(function* () {
-            const internal = yield* drive(
-              registry,
-              fixture,
-              script(fixture, `${listing("Artifacts_*")} -ErrorAction Stop`),
-              [],
-            )
-            expect(internal.requests).toEqual([])
-            expect(internal.exit).toMatchObject(completed)
-            expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
-            const parent = yield* drive(registry, fixture, script(fixture, listing("../outside/Art*")), ["reject"])
-            const resource = at(fixture.outside, "Art*")
-            expect(parent.requests.map(shape)).toEqual([named(resource)])
-            expect(declined(parent.exit)).toBe(true)
+          ),
+        )
+        expect(actual).toEqual(
+          rows.map((row) => {
+            const expected = row.expected(fixture)
+            return { name: row.name, ...expected, patterns: expected.patterns, declined: true }
           }),
-        pwsh ?? "pwsh",
-        "active[2024]",
-      ),
-    )
+        )
+      }),
+    ),
+  )
 
-    powershell(`${scanner}: climbing out and re-typing a bracketed cwd is not an inherited literal prefix`, () =>
-      withFixture(
-        portable,
-        (registry, fixture) =>
-          Effect.gen(function* () {
-            const resource = at(path.dirname(fixture.active), "active[2024]", "Art*")
-            const result = yield* drive(registry, fixture, script(fixture, listing("../active[2024]/Art*")), ["reject"])
-            expect(result.requests.map(shape)).toEqual([{ resources: [resource], save: [], patterns: [resource] }])
-            expect(declined(result.exit)).toBe(true)
-          }),
-        pwsh ?? "pwsh",
-        "active[2024]",
-      ),
-    )
+  powershell("a pattern inside the project raises no external request", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const result = yield* drive(registry, fixture, script(fixture, listing("Artifacts_*")), [])
+        expect(result.requests).toEqual([])
+        expect(result.exit).toMatchObject(completed)
+        expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
+      }),
+    ),
+  )
 
-    powershell(`${scanner}: an external cwd's literal Allow does not cover a re-typed class sibling`, () =>
-      withFixture(portable, (registry, fixture) =>
+  powershell("relative globs keep the bracket-named cwd literal and remain internal", () =>
+    withFixture(
+      (registry, fixture) =>
         Effect.gen(function* () {
-          const folder = at(fixture.repo, "a[1]", "*")
-          const resource = at(fixture.repo, "a[1]", "*.pdf")
-          yield* configure([...allowShell, { action: "external_directory", resource: folder, effect: "allow" }])
-          const result = yield* drive(
+          const internal = yield* drive(
             registry,
             fixture,
-            script(fixture, listing("../a[1]/*.pdf")),
-            ["reject"],
-            path.join(fixture.repo, "a[1]"),
-          )
-          expect(result.requests.map(shape)).toEqual([
-            { resources: [folder, resource], save: [], patterns: [resource] },
-          ])
-          expect(declined(result.exit)).toBe(true)
-        }),
-      ),
-    )
-
-    powershell(`${scanner}: an Always for a bracket LiteralPath saves its own folder, not the repository`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const saved = yield* PermissionSaved.Service
-          const persisted = saved.list().pipe(Effect.map((items) => items.map((item) => [item.action, item.resource])))
-          const folder = at(fixture.repo, "a[1]", "*")
-          const command = script(fixture, `Get-Content -LiteralPath '${at(fixture.repo, "a[1]", "f.txt")}'`)
-
-          const first = yield* drive(registry, fixture, command, ["always"])
-          expect(first.requests.map(shape)).toEqual([{ resources: [folder], save: [folder], patterns: undefined }])
-          expect(first.exit).toMatchObject(completed)
-          expect(yield* persisted).toEqual([["external_directory", folder]])
-
-          const again = yield* drive(registry, fixture, command, [])
-          expect(again.requests).toEqual([])
-          expect(again.exit).toMatchObject(completed)
-          expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
-
-          // The saved brackets are literal characters, not a class: the sibling a class would match still asks.
-          const sibling = yield* drive(
-            registry,
-            fixture,
-            script(fixture, `Get-Content -LiteralPath '${at(fixture.repo, "a1", "f.txt")}'`),
-            ["reject"],
-          )
-          expect(sibling.requests.map(shape)).toEqual([
-            { resources: [at(fixture.repo, "a1", "*")], save: [at(fixture.repo, "*")], patterns: undefined },
-          ])
-          expect(declined(sibling.exit)).toBe(true)
-          expect(yield* persisted).toEqual([["external_directory", folder]])
-        }),
-      ),
-    )
-
-    powershell(`${scanner}: an Always for a bracket class persists nothing and the next run asks again`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const saved = yield* PermissionSaved.Service
-          const bracketed = at(fixture.repo, "a[12]")
-          const command = script(fixture, listing(bracketed))
-
-          const first = yield* drive(registry, fixture, command, ["always"])
-          expect(first.requests.map(shape)).toEqual([{ resources: [bracketed], save: [], patterns: [bracketed] }])
-          expect(first.exit).toMatchObject(completed)
-          expect(yield* saved.list()).toEqual([])
-
-          const again = yield* drive(registry, fixture, command, ["reject"])
-          expect(again.requests.map(shape)).toEqual([{ resources: [bracketed], save: [], patterns: [bracketed] }])
-          expect(declined(again.exit)).toBe(true)
-        }),
-      ),
-    )
-
-    // `?` and `*` are adjacent here on purpose: a naive rule match lets one question mark cover the star's text.
-    powershell(`${scanner}: a saved narrow question mark is reused as written but does not admit a broader star`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const saved = yield* PermissionSaved.Service
-          const persisted = saved.list().pipe(Effect.map((items) => items.map((item) => [item.action, item.resource])))
-          const question = at(fixture.outside, "Artifacts_?")
-          const star = at(fixture.outside, "Artifacts_*")
-
-          const first = yield* drive(registry, fixture, script(fixture, listing(question)), ["always"])
-          expect(first.requests.map(shape)).toEqual([{ resources: [question], save: [question], patterns: [question] }])
-          expect(first.exit).toMatchObject(completed)
-          expect(yield* persisted).toEqual([["external_directory", question]])
-
-          const repeat = yield* drive(registry, fixture, script(fixture, listing(question)), [])
-          expect(repeat.requests).toEqual([])
-          expect(repeat.exit).toMatchObject(completed)
-
-          const broader = yield* drive(registry, fixture, script(fixture, listing(star)), ["reject"])
-          expect(broader.requests.map(shape)).toEqual([{ resources: [star], save: [star], patterns: [star] }])
-          expect(declined(broader.exit)).toBe(true)
-          expect(yield* persisted).toEqual([["external_directory", question]])
-        }),
-      ),
-    )
-
-    powershell(`${scanner}: an Allow spelled like a bracket class does not admit the class expression`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const bracketed = at(fixture.repo, "a[12]")
-          yield* configure([...allowShell, { action: "external_directory", resource: bracketed, effect: "allow" }])
-          const result = yield* drive(registry, fixture, script(fixture, listing(bracketed)), ["reject"])
-          expect(result.requests.map(shape)).toEqual([{ resources: [bracketed], save: [], patterns: [bracketed] }])
-          expect(declined(result.exit)).toBe(true)
-        }),
-      ),
-    )
-
-    powershell(`${scanner}: equal-looking literal and pattern scopes stay unsavable in either batch order`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const literal = `Get-ChildItem -LiteralPath '${at(fixture.repo, "a[12]")}' -Name`
-          const pattern = listing(at(fixture.repo, "a[12]", "*"))
-          const resource = at(fixture.repo, "a[12]", "*")
-          yield* configure([
-            ...allowShell,
-            { action: "external_directory", resource: at(fixture.repo, "a?", "*"), effect: "allow" },
-          ])
-          for (const statements of [
-            [literal, pattern],
-            [pattern, literal],
-          ]) {
-            const result = yield* drive(registry, fixture, script(fixture, ...statements), ["reject"])
-            expect(result.requests.map(shape)).toEqual([{ resources: [resource], save: [], patterns: [resource] }])
-            expect(declined(result.exit)).toBe(true)
-          }
-        }),
-      ),
-    )
-
-    powershell(`${scanner}: a configured root Allow still admits patterns beneath it`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          yield* configure([
-            ...allowShell,
-            { action: "external_directory", resource: at(fixture.outside, "*"), effect: "allow" },
-          ])
-          const result = yield* drive(
-            registry,
-            fixture,
-            script(fixture, listing(at(fixture.outside, "Artifacts_*")), listing(at(fixture.repo, "a[12]"))),
+            script(fixture, `${listing("Artifacts_*")} -ErrorAction Stop`),
             [],
           )
-          expect(result.requests).toEqual([])
-          expect(result.exit).toMatchObject(completed)
+          expect(internal.requests).toEqual([])
+          expect(internal.exit).toMatchObject(completed)
           expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
+          const parent = yield* drive(registry, fixture, script(fixture, listing("../outside/Art*")), ["reject"])
+          const resource = at(fixture.outside, "Art*")
+          expect(parent.requests.map(shape)).toEqual([named(resource)])
+          expect(declined(parent.exit)).toBe(true)
         }),
-      ),
-    )
+      pwsh ?? "pwsh",
+      "active[2024]",
+    ),
+  )
 
-    powershell(`${scanner}: an explicit deny, broad or narrower than the star, blocks before any process starts`, () =>
-      withFixture(portable, (registry, fixture) =>
+  powershell("climbing out and re-typing a bracketed cwd is not an inherited literal prefix", () =>
+    withFixture(
+      (registry, fixture) =>
         Effect.gen(function* () {
-          for (const resource of [at(fixture.outside, "*"), at(fixture.outside, "Artifacts_?")]) {
-            yield* configure([...allowShell, { action: "external_directory", resource, effect: "deny" }])
-            const result = yield* drive(
-              registry,
-              fixture,
-              script(fixture, listing(at(fixture.outside, "Artifacts_*"))),
-              [],
-            )
-            expect(result.requests, resource).toEqual([])
-            expect(result.exit, resource).toMatchObject({
-              _tag: "Success",
-              value: {
-                status: "error",
-                error: { message: expect.stringContaining("Permission denied: external_directory") },
-              },
-            })
-            expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists()), resource).toBe(false)
-          }
+          const resource = at(path.dirname(fixture.active), "active[2024]", "Art*")
+          const result = yield* drive(registry, fixture, script(fixture, listing("../active[2024]/Art*")), ["reject"])
+          expect(result.requests.map(shape)).toEqual([{ resources: [resource], save: [], patterns: [resource] }])
+          expect(declined(result.exit)).toBe(true)
         }),
-      ),
-    )
+      pwsh ?? "pwsh",
+      "active[2024]",
+    ),
+  )
 
-    // The final star of an ordinary directory request stands for the folder, not one filename character (ISC 5344).
-    // A narrow configured question-mark rule therefore no longer approves it; native public evaluation is unchanged.
-    powershell(`${scanner}: an ordinary directory request is not approved by a configured question-mark rule`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const folder = at(fixture.outside, "Artifacts_1")
-          yield* configure([...allowShell, { action: "external_directory", resource: `${folder}/?`, effect: "allow" }])
+  powershell("an external cwd's literal Allow does not cover a re-typed class sibling", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const folder = at(fixture.repo, "a[1]", "*")
+        const resource = at(fixture.repo, "a[1]", "*.pdf")
+        yield* configure([...allowShell, { action: "external_directory", resource: folder, effect: "allow" }])
+        const result = yield* drive(
+          registry,
+          fixture,
+          script(fixture, listing("../a[1]/*.pdf")),
+          ["reject"],
+          path.join(fixture.repo, "a[1]"),
+        )
+        expect(result.requests.map(shape)).toEqual([
+          { resources: [folder, resource], save: [], patterns: [resource] },
+        ])
+        expect(declined(result.exit)).toBe(true)
+      }),
+    ),
+  )
+
+  powershell("an Always for a bracket LiteralPath saves its own folder, not the repository", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const saved = yield* PermissionSaved.Service
+        const persisted = saved.list().pipe(Effect.map((items) => items.map((item) => [item.action, item.resource])))
+        const folder = at(fixture.repo, "a[1]", "*")
+        const command = script(fixture, `Get-Content -LiteralPath '${at(fixture.repo, "a[1]", "f.txt")}'`)
+
+        const first = yield* drive(registry, fixture, command, ["always"])
+        expect(first.requests.map(shape)).toEqual([{ resources: [folder], save: [folder], patterns: undefined }])
+        expect(first.exit).toMatchObject(completed)
+        expect(yield* persisted).toEqual([["external_directory", folder]])
+
+        const again = yield* drive(registry, fixture, command, [])
+        expect(again.requests).toEqual([])
+        expect(again.exit).toMatchObject(completed)
+        expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
+
+        // The saved brackets are literal characters, not a class: the sibling a class would match still asks.
+        const sibling = yield* drive(
+          registry,
+          fixture,
+          script(fixture, `Get-Content -LiteralPath '${at(fixture.repo, "a1", "f.txt")}'`),
+          ["reject"],
+        )
+        expect(sibling.requests.map(shape)).toEqual([
+          { resources: [at(fixture.repo, "a1", "*")], save: [at(fixture.repo, "*")], patterns: undefined },
+        ])
+        expect(declined(sibling.exit)).toBe(true)
+        expect(yield* persisted).toEqual([["external_directory", folder]])
+      }),
+    ),
+  )
+
+  powershell("an Always for a bracket class persists nothing and the next run asks again", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const saved = yield* PermissionSaved.Service
+        const bracketed = at(fixture.repo, "a[12]")
+        const command = script(fixture, listing(bracketed))
+
+        const first = yield* drive(registry, fixture, command, ["always"])
+        expect(first.requests.map(shape)).toEqual([{ resources: [bracketed], save: [], patterns: [bracketed] }])
+        expect(first.exit).toMatchObject(completed)
+        expect(yield* saved.list()).toEqual([])
+
+        const again = yield* drive(registry, fixture, command, ["reject"])
+        expect(again.requests.map(shape)).toEqual([{ resources: [bracketed], save: [], patterns: [bracketed] }])
+        expect(declined(again.exit)).toBe(true)
+      }),
+    ),
+  )
+
+  // `?` and `*` are adjacent here on purpose: a naive rule match lets one question mark cover the star's text.
+  powershell("a saved narrow question mark is reused as written but does not admit a broader star", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const saved = yield* PermissionSaved.Service
+        const persisted = saved.list().pipe(Effect.map((items) => items.map((item) => [item.action, item.resource])))
+        const question = at(fixture.outside, "Artifacts_?")
+        const star = at(fixture.outside, "Artifacts_*")
+
+        const first = yield* drive(registry, fixture, script(fixture, listing(question)), ["always"])
+        expect(first.requests.map(shape)).toEqual([{ resources: [question], save: [question], patterns: [question] }])
+        expect(first.exit).toMatchObject(completed)
+        expect(yield* persisted).toEqual([["external_directory", question]])
+
+        const repeat = yield* drive(registry, fixture, script(fixture, listing(question)), [])
+        expect(repeat.requests).toEqual([])
+        expect(repeat.exit).toMatchObject(completed)
+
+        const broader = yield* drive(registry, fixture, script(fixture, listing(star)), ["reject"])
+        expect(broader.requests.map(shape)).toEqual([{ resources: [star], save: [star], patterns: [star] }])
+        expect(declined(broader.exit)).toBe(true)
+        expect(yield* persisted).toEqual([["external_directory", question]])
+      }),
+    ),
+  )
+
+  powershell("an Allow spelled like a bracket class does not admit the class expression", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const bracketed = at(fixture.repo, "a[12]")
+        yield* configure([...allowShell, { action: "external_directory", resource: bracketed, effect: "allow" }])
+        const result = yield* drive(registry, fixture, script(fixture, listing(bracketed)), ["reject"])
+        expect(result.requests.map(shape)).toEqual([{ resources: [bracketed], save: [], patterns: [bracketed] }])
+        expect(declined(result.exit)).toBe(true)
+      }),
+    ),
+  )
+
+  powershell("equal-looking literal and pattern scopes stay unsavable in either batch order", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const literal = `Get-ChildItem -LiteralPath '${at(fixture.repo, "a[12]")}' -Name`
+        const pattern = listing(at(fixture.repo, "a[12]", "*"))
+        const resource = at(fixture.repo, "a[12]", "*")
+        yield* configure([
+          ...allowShell,
+          { action: "external_directory", resource: at(fixture.repo, "a?", "*"), effect: "allow" },
+        ])
+        for (const statements of [
+          [literal, pattern],
+          [pattern, literal],
+        ]) {
+          const result = yield* drive(registry, fixture, script(fixture, ...statements), ["reject"])
+          expect(result.requests.map(shape)).toEqual([{ resources: [resource], save: [], patterns: [resource] }])
+          expect(declined(result.exit)).toBe(true)
+        }
+      }),
+    ),
+  )
+
+  powershell("a configured root Allow still admits patterns beneath it", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        yield* configure([
+          ...allowShell,
+          { action: "external_directory", resource: at(fixture.outside, "*"), effect: "allow" },
+        ])
+        const result = yield* drive(
+          registry,
+          fixture,
+          script(fixture, listing(at(fixture.outside, "Artifacts_*")), listing(at(fixture.repo, "a[12]"))),
+          [],
+        )
+        expect(result.requests).toEqual([])
+        expect(result.exit).toMatchObject(completed)
+        expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(true)
+      }),
+    ),
+  )
+
+  powershell("an explicit deny, broad or narrower than the star, blocks before any process starts", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        for (const resource of [at(fixture.outside, "*"), at(fixture.outside, "Artifacts_?")]) {
+          yield* configure([...allowShell, { action: "external_directory", resource, effect: "deny" }])
           const result = yield* drive(
             registry,
             fixture,
-            script(fixture, `Get-ChildItem -LiteralPath '${folder}' -Name`),
-            ["reject"],
+            script(fixture, listing(at(fixture.outside, "Artifacts_*"))),
+            [],
           )
-          expect(result.requests.map(shape)).toEqual([
-            { resources: [`${folder}/*`], save: [`${folder}/*`], patterns: undefined },
-          ])
-          expect(declined(result.exit)).toBe(true)
-          expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(false)
-        }),
-      ),
-    )
-
-    // ISC 5344: an Always for the narrow `?` expression is not the folder approval that an ordinary literal path
-    // or the ordinary read seam asks for. Both carry no pattern hint and ask for the folder as `dir/*`.
-    powershell(`${scanner}: a saved narrow question mark does not approve an ordinary folder request`, () =>
-      withFixture(portable, (registry, fixture) =>
-        Effect.gen(function* () {
-          const saved = yield* PermissionSaved.Service
-          const persisted = saved.list().pipe(Effect.map((items) => items.map((item) => [item.action, item.resource])))
-          const folder = at(fixture.outside, "Artifacts_1")
-          const question = `${folder}/?`
-
-          const first = yield* drive(registry, fixture, script(fixture, listing(question)), ["always"])
-          expect(first.requests.map(shape)).toEqual([{ resources: [question], save: [question], patterns: [question] }])
-          expect(first.exit).toMatchObject(completed)
-          expect(yield* persisted).toEqual([["external_directory", question]])
-
-          // The scope it was saved for is still answered without asking.
-          const repeat = yield* drive(registry, fixture, script(fixture, listing(question)), [])
-          expect(repeat.requests).toEqual([])
-          expect(repeat.exit).toMatchObject(completed)
-
-          const literal = yield* drive(
-            registry,
-            fixture,
-            script(fixture, `Get-ChildItem -LiteralPath '${folder}' -Name`),
-            ["reject"],
-          )
-          expect(literal.requests.map(shape)).toEqual([
-            { resources: [`${folder}/*`], save: [`${folder}/*`], patterns: undefined },
-          ])
-          expect(declined(literal.exit)).toBe(true)
-
-          // The read seam asks for the same folder before the file's own read rule is consulted.
-          const reading = yield* Effect.gen(function* () {
-            const access = yield* FileAccess.Service
-            const permission = yield* Permission.Service
-            const bus = yield* Bus.Service
-            const file = path.join(fixture.outside, "Artifacts_1", "note.txt")
-            yield* Effect.promise(() => Bun.write(file, "note"))
-            const asked = yield* Queue.unbounded<Permission.Request>()
-            yield* bus.subscribe(Permission.Event.Asked).pipe(
-              Stream.runForEach((event) => Queue.offer(asked, event.data)),
-              Effect.forkScoped({ startImmediately: true }),
-            )
-            const read = yield* access
-              .authorizeRead(file, { ...toolIdentity, sessionID, id: Tool.CallID.make("call-read-folder") })
-              .pipe(Effect.forkScoped)
-            const request = yield* Effect.raceFirst(Queue.take(asked), Fiber.await(read).pipe(Effect.as(undefined)))
-            if (request !== undefined) yield* permission.reply({ requestID: request.id, reply: "reject" })
-            return { request, exit: yield* Fiber.await(read) }
-          }).pipe(Effect.scoped, Effect.timeout(Duration.seconds(15)))
-          expect(reading.request && { action: reading.request.action, resources: reading.request.resources }).toEqual({
-            action: "external_directory",
-            resources: [`${folder}/*`],
+          expect(result.requests, resource).toEqual([])
+          expect(result.exit, resource).toMatchObject({
+            _tag: "Success",
+            value: {
+              status: "error",
+              error: { message: expect.stringContaining("Permission denied: external_directory") },
+            },
           })
-          expect(declined(reading.exit)).toBe(true)
-          expect(yield* persisted).toEqual([["external_directory", question]])
-        }),
-      ),
-    )
+          expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists()), resource).toBe(false)
+        }
+      }),
+    ),
+  )
 
-    posix(`${scanner}: quoted shell metacharacters are shown but cannot be saved; unquoted ones can`, () =>
-      withFixture(
-        portable,
-        (registry, fixture) =>
-          Effect.gen(function* () {
-            const star = `${slash(fixture.outside)}/Artifacts_*`
-            const touch = `touch '${slash(fixture.marker)}'`
-            const actual = yield* Effect.forEach(
-              [
-                { name: "quoted", command: `cat '${star}'; ${touch}` },
-                { name: "unquoted", command: `cat ${star}; ${touch}` },
-              ],
-              (row) =>
-                drive(registry, fixture, row.command, ["reject"]).pipe(
-                  Effect.map((result) => ({
-                    name: row.name,
-                    requests: result.requests.map(shape),
-                    declined: declined(result.exit),
-                  })),
-                ),
-            )
-            expect(actual).toEqual([
-              { name: "quoted", requests: [{ resources: [star], save: [], patterns: [star] }], declined: true },
-              { name: "unquoted", requests: [{ resources: [star], save: [star], patterns: [star] }], declined: true },
-            ])
-          }),
-        "sh",
-      ),
-    )
-  }
+  // The final star of an ordinary directory request stands for the folder, not one filename character (ISC 5344).
+  // A narrow configured question-mark rule therefore no longer approves it; native public evaluation is unchanged.
+  powershell("an ordinary directory request is not approved by a configured question-mark rule", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const folder = at(fixture.outside, "Artifacts_1")
+        yield* configure([...allowShell, { action: "external_directory", resource: `${folder}/?`, effect: "allow" }])
+        const result = yield* drive(
+          registry,
+          fixture,
+          script(fixture, `Get-ChildItem -LiteralPath '${folder}' -Name`),
+          ["reject"],
+        )
+        expect(result.requests.map(shape)).toEqual([
+          { resources: [`${folder}/*`], save: [`${folder}/*`], patterns: undefined },
+        ])
+        expect(declined(result.exit)).toBe(true)
+        expect(yield* Effect.promise(() => Bun.file(fixture.marker).exists())).toBe(false)
+      }),
+    ),
+  )
+
+  // ISC 5344: an Always for the narrow `?` expression is not the folder approval that an ordinary literal path
+  // or the ordinary read seam asks for. Both carry no pattern hint and ask for the folder as `dir/*`.
+  powershell("a saved narrow question mark does not approve an ordinary folder request", () =>
+    withFixture((registry, fixture) =>
+      Effect.gen(function* () {
+        const saved = yield* PermissionSaved.Service
+        const persisted = saved.list().pipe(Effect.map((items) => items.map((item) => [item.action, item.resource])))
+        const folder = at(fixture.outside, "Artifacts_1")
+        const question = `${folder}/?`
+
+        const first = yield* drive(registry, fixture, script(fixture, listing(question)), ["always"])
+        expect(first.requests.map(shape)).toEqual([{ resources: [question], save: [question], patterns: [question] }])
+        expect(first.exit).toMatchObject(completed)
+        expect(yield* persisted).toEqual([["external_directory", question]])
+
+        // The scope it was saved for is still answered without asking.
+        const repeat = yield* drive(registry, fixture, script(fixture, listing(question)), [])
+        expect(repeat.requests).toEqual([])
+        expect(repeat.exit).toMatchObject(completed)
+
+        const literal = yield* drive(
+          registry,
+          fixture,
+          script(fixture, `Get-ChildItem -LiteralPath '${folder}' -Name`),
+          ["reject"],
+        )
+        expect(literal.requests.map(shape)).toEqual([
+          { resources: [`${folder}/*`], save: [`${folder}/*`], patterns: undefined },
+        ])
+        expect(declined(literal.exit)).toBe(true)
+
+        // The read seam asks for the same folder before the file's own read rule is consulted.
+        const reading = yield* Effect.gen(function* () {
+          const access = yield* FileAccess.Service
+          const permission = yield* Permission.Service
+          const bus = yield* Bus.Service
+          const file = path.join(fixture.outside, "Artifacts_1", "note.txt")
+          yield* Effect.promise(() => Bun.write(file, "note"))
+          const asked = yield* Queue.unbounded<Permission.Request>()
+          yield* bus.subscribe(Permission.Event.Asked).pipe(
+            Stream.runForEach((event) => Queue.offer(asked, event.data)),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          const read = yield* access
+            .authorizeRead(file, { ...toolIdentity, sessionID, id: Tool.CallID.make("call-read-folder") })
+            .pipe(Effect.forkScoped)
+          const request = yield* Effect.raceFirst(Queue.take(asked), Fiber.await(read).pipe(Effect.as(undefined)))
+          if (request !== undefined) yield* permission.reply({ requestID: request.id, reply: "reject" })
+          return { request, exit: yield* Fiber.await(read) }
+        }).pipe(Effect.scoped, Effect.timeout(Duration.seconds(15)))
+        expect(reading.request && { action: reading.request.action, resources: reading.request.resources }).toEqual({
+          action: "external_directory",
+          resources: [`${folder}/*`],
+        })
+        expect(declined(reading.exit)).toBe(true)
+        expect(yield* persisted).toEqual([["external_directory", question]])
+      }),
+    ),
+  )
+
+  posix("quoted shell metacharacters are shown but cannot be saved; unquoted ones can", () =>
+    withFixture(
+      (registry, fixture) =>
+        Effect.gen(function* () {
+          const star = `${slash(fixture.outside)}/Artifacts_*`
+          const touch = `touch '${slash(fixture.marker)}'`
+          const actual = yield* Effect.forEach(
+            [
+              { name: "quoted", command: `cat '${star}'; ${touch}` },
+              { name: "unquoted", command: `cat ${star}; ${touch}` },
+            ],
+            (row) =>
+              drive(registry, fixture, row.command, ["reject"]).pipe(
+                Effect.map((result) => ({
+                  name: row.name,
+                  requests: result.requests.map(shape),
+                  declined: declined(result.exit),
+                })),
+              ),
+          )
+          expect(actual).toEqual([
+            { name: "quoted", requests: [{ resources: [star], save: [], patterns: [star] }], declined: true },
+            { name: "unquoted", requests: [{ resources: [star], save: [star], patterns: [star] }], declined: true },
+          ])
+        }),
+      "sh",
+    ),
+  )
 })
 
 describe("CP062 DD-1 operand classification controls", () => {
-  for (const portable of [false, true]) {
-    const scanner = portable ? "native" : "legacy"
-    const scan = (command: string) => Effect.runPromise(ShellParse.scan(command, "pwsh", "C:/workspace", { portable }))
+  const scan = (command: string) =>
+    Effect.runPromise(ShellParse.scan(command, "pwsh", "C:/workspace", { paths: true }))
 
-    // The old trim turned this into the whole drive.
-    test(`${scanner}: a root-level file keeps its complete name and an ordinary one stays plain`, async () => {
-      expect((await scan("Get-Content -LiteralPath 'C:/f[1].txt'")).paths).toEqual([
-        { path: "C:/f[1].txt", literal: true },
-      ])
-      expect((await scan("Get-Content -LiteralPath 'C:/readme.txt'")).paths).toEqual([{ path: "C:/readme.txt" }])
-    })
+  // The old trim turned this into the whole drive.
+  test("a root-level file keeps its complete name and an ordinary one stays plain", async () => {
+    expect((await scan("Get-Content -LiteralPath 'C:/f[1].txt'")).paths).toEqual([
+      { path: "C:/f[1].txt", literal: true },
+    ])
+    expect((await scan("Get-Content -LiteralPath 'C:/readme.txt'")).paths).toEqual([{ path: "C:/readme.txt" }])
+  })
 
-    // A leading wildcard has no static prefix, so the old scanner dropped the operand entirely.
-    test(`${scanner}: a bare quoted star is a literal name under -LiteralPath and a pattern under -Path`, async () => {
-      expect((await scan("Get-ChildItem -LiteralPath '*'")).paths).toEqual([{ path: "*", literal: true }])
-      expect((await scan("Get-ChildItem -Path '*'")).paths).toEqual([{ path: "*", kind: "pattern" }])
-    })
+  // A leading wildcard has no static prefix, so the old scanner dropped the operand entirely.
+  test("a bare quoted star is a literal name under -LiteralPath and a pattern under -Path", async () => {
+    expect((await scan("Get-ChildItem -LiteralPath '*'")).paths).toEqual([{ path: "*", literal: true }])
+    expect((await scan("Get-ChildItem -Path '*'")).paths).toEqual([{ path: "*", kind: "pattern" }])
+  })
 
-    test(`${scanner}: -PSPath and -Destination are literal while positional and -Path text is a pattern`, async () => {
-      expect((await scan("Get-Content -PSPath 'C:/a[1]/f.txt'")).paths).toEqual([
-        { path: "C:/a[1]/f.txt", literal: true },
-      ])
-      expect((await scan("Copy-Item -Path 'C:/a.txt' -Destination 'C:/b[1]/c.txt'")).paths).toEqual([
-        { path: "C:/a.txt" },
-        { path: "C:/b[1]/c.txt", literal: true },
-      ])
-      expect((await scan("Get-ChildItem 'C:/a[1]'")).paths).toEqual([{ path: "C:/a[1]", kind: "pattern" }])
-      expect((await scan("Get-ChildItem -Path 'C:/a[1]'")).paths).toEqual([{ path: "C:/a[1]", kind: "pattern" }])
-    })
-  }
+  test("-PSPath and -Destination are literal while positional and -Path text is a pattern", async () => {
+    expect((await scan("Get-Content -PSPath 'C:/a[1]/f.txt'")).paths).toEqual([
+      { path: "C:/a[1]/f.txt", literal: true },
+    ])
+    expect((await scan("Copy-Item -Path 'C:/a.txt' -Destination 'C:/b[1]/c.txt'")).paths).toEqual([
+      { path: "C:/a.txt" },
+      { path: "C:/b[1]/c.txt", literal: true },
+    ])
+    expect((await scan("Get-ChildItem 'C:/a[1]'")).paths).toEqual([{ path: "C:/a[1]", kind: "pattern" }])
+    expect((await scan("Get-ChildItem -Path 'C:/a[1]'")).paths).toEqual([{ path: "C:/a[1]", kind: "pattern" }])
+  })
 })

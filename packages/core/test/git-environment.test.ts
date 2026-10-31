@@ -389,7 +389,7 @@ async function repositories(root: string) {
 
 function expectEnvironment(command: ChildProcess.Command, cwd: string) {
   if (!ChildProcess.isStandardCommand(command)) throw new Error("Expected a standard Git command")
-  expect(command.command).toBe(gitExecutable)
+  expect(command.command).toBe(gitExecutable())
   expect(command.options.cwd).toBe(cwd)
   expect(command.options.env).toEqual(GitEnvironment.gitEnvironment(process.env))
   expect(command.options.extendEnv).toBe(false)

@@ -4,7 +4,7 @@
 import { expect } from "bun:test"
 import { Effect, Fiber, Layer, Stream } from "effect"
 import { testEffect } from "./lib/effect"
-import { Controls, buildRuntime, callTool, gatedSay, globalAt, newDir, newWorld, probe, quiesce, ready, say, sayWithHook, textsOf, until, vacuumInto } from "./track-e-harness"
+import { Controls, buildRuntime, callTool, gatedSay, globalAt, interceptJobWrites, newDir, newWorld, probe, quiesce, ready, say, sayWithHook, textsOf, until, vacuumInto } from "./track-e-harness"
 import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SessionEvent } from "@opencode/core/session/event"
 
@@ -35,19 +35,20 @@ it.effect("confirmation recovered in-run debt must not retroactively disqualify 
 it.live("confirmation readiness write failure releases the admitted signal", () => probe("cf-ready-failure", (t) => Effect.gen(function* () {
   const w = yield* newWorld({ trace: t, config: ON, rootPrompt: "[[R]] parent", steps: { C: [() => say("C-answer")] } })
   const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
-  const original = w.rt.kv.set
   let failed = false
-  ;(w.rt.kv as any).set = (key: string, value: any) => {
-    if (failed || !key.startsWith("job.background/") || value.id !== child.id) return original(key, value)
-    failed = true
-    return Effect.die(new Error("one injected readiness write failure"))
-  }
-  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.kv as any).set = original }))
+  // The child's first record write (its readiness) fails once; every other statement runs.
+  const writes = yield* interceptJobWrites(w.rt.database, (write) => !failed && write.params.includes(child.id), () =>
+    Effect.suspend(() => {
+      failed = true
+      return Effect.die(new Error("one injected readiness write failure"))
+    }),
+  )
   yield* Effect.addFinalizer(() => w.rt.jobs.cancel(child.id).pipe(Effect.asVoid))
   const exit = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
     admit: w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] actual task", resume: false }),
   }).pipe(Effect.exit)
   expect(failed).toBe(true)
+  expect(writes.seen.map((write) => write.sql.slice(0, 17))).toEqual(['insert into "job"'])
   expect(exit._tag).toBe("Failure")
   yield* Effect.sleep(30)
   const job = yield* w.rt.jobs.get(child.id)
@@ -143,16 +144,17 @@ it.live("confirmation a starter waiting through a failed readiness write starts 
   const controls = new Controls()
   const w = yield* newWorld({ trace: t, controls, config: ON, rootPrompt: "[[R]] parent", steps: { C: [() => say("P2-ANSWER")] } })
   const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
-  const set = w.rt.kv.set
   const attach = w.rt.jobs.attach
   let failed = false
-  ;(w.rt.kv as any).set = (key: string, value: any) => {
-    if (failed || !key.startsWith("job.background/") || value.id !== child.id) return set(key, value)
-    failed = true
-    return Effect.die(new Error("injected readiness write failure"))
-  }
   ;(w.rt.jobs as any).attach = (input: any) => attach(input).pipe(Effect.tap((attached: any) => input.id === child.id && attached.type === "wait" ? controls.signal("p2-waiting") : Effect.void))
-  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.kv as any).set = set; (w.rt.jobs as any).attach = attach }).pipe(Effect.andThen(controls.release("first"))))
+  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.jobs as any).attach = attach }).pipe(Effect.andThen(controls.release("first"))))
+  // P1's readiness write is the child's first record write; it fails once and P2's own writes run.
+  const writes = yield* interceptJobWrites(w.rt.database, (write) => !failed && write.params.includes(child.id), () =>
+    Effect.suspend(() => {
+      failed = true
+      return Effect.die(new Error("injected readiness write failure"))
+    }),
+  )
   const first = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
     // P1 is held in its admission so that P2 waits on the unready gate before P1's readiness write fails.
     admit: controls.signal("first").pipe(Effect.andThen(controls.hold("first")), Effect.andThen(w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] P1", resume: false }))),
@@ -162,6 +164,7 @@ it.live("confirmation a starter waiting through a failed readiness write starts 
   yield* controls.reached("p2-waiting")
   yield* controls.release("first")
   expect((yield* Fiber.join(first))._tag).toBe("Failure")
+  expect(writes.seen.map((write) => write.sql.slice(0, 17))).toEqual(['insert into "job"'])
   const join = yield* Fiber.join(call)
   yield* until("P2's answer reached R", () => Effect.gen(function* () {
     const rows: any[] = [...(yield* w.rt.sessions.inbox(w.root.id)), ...(yield* w.rt.store.messages({ sessionID: w.root.id, order: "asc" }))]

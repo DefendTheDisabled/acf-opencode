@@ -183,7 +183,7 @@ it.effect("native runner control executes an accepted tool and persists its resu
       }),
     )
     const scripted = yield* TestLLM.Test
-    yield* scripted.push(TestLLM.tool("control", "probe", {}), TestLLM.text("Done", "done"))
+    yield* scripted.push(TestLLM.toolCall("control", "probe", {}), TestLLM.text("Done", "done"))
     const result = yield* current.runner.drain({ sessionID, force: true })
     expect(result._tag).toBe("Complete")
     expect(effects).toBe(1)
@@ -267,7 +267,7 @@ for (const mode of ["effect", "promise", "before", "after"] as const) {
       }
       const asked = yield* requestFor(`call_${mode}`)
       const scripted = yield* TestLLM.Test
-      yield* scripted.push(TestLLM.tool(`call_${mode}`, "guarded", {}), TestLLM.text("Continue", "done"))
+      yield* scripted.push(TestLLM.toolCall(`call_${mode}`, "guarded", {}), TestLLM.text("Continue", "done"))
       const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
       const request = yield* Effect.race(
         asked,
@@ -344,7 +344,7 @@ for (const codemode of [false, true]) {
           const asked = yield* requestFor("mcp_timed")
           const scripted = yield* TestLLM.Test
           yield* scripted.push(
-            TestLLM.tool(
+            TestLLM.toolCall(
               "mcp_timed",
               codemode ? "execute" : "fixture_probe",
               codemode ? { code: "return await tools.fixture.probe({})" } : {},
@@ -446,7 +446,7 @@ for (const codemode of [false, true]) {
       const asked = yield* requestFor("mcp_reason")
       const scripted = yield* TestLLM.Test
       yield* scripted.push(
-        TestLLM.tool(
+        TestLLM.toolCall(
           "mcp_reason",
           codemode ? "execute" : "fixture_probe",
           codemode ? { code: "return await tools.fixture.probe({})" } : {},
@@ -504,7 +504,7 @@ for (const mode of ["before", "after"] as const) {
         }).effect(current.host)
         const scripted = yield* TestLLM.Test
         const asked = yield* requestFor("hook_cancel")
-        yield* scripted.push(TestLLM.tool("hook_cancel", "hook_guarded", {}))
+        yield* scripted.push(TestLLM.toolCall("hook_cancel", "hook_guarded", {}))
         const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
         const request = yield* asked
         yield* Fiber.interrupt(running)
@@ -554,7 +554,7 @@ for (const continued of [false, true]) {
       )
       const asked = yield* requestFor("human_reject")
       const scripted = yield* TestLLM.Test
-      yield* scripted.push(TestLLM.tool("human_reject", "guarded", {}), TestLLM.text("Continue", "done"))
+      yield* scripted.push(TestLLM.toolCall("human_reject", "guarded", {}), TestLLM.text("Continue", "done"))
       const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
       const request = yield* asked
       yield* current.permission.reply({ requestID: request.id, reply: "reject" })
@@ -579,7 +579,7 @@ it.effect("actual runner converts a native reply-publication defect to truthful 
     yield* guarded(effects)
     const asked = yield* requestFor("response_failure")
     const scripted = yield* TestLLM.Test
-    yield* scripted.push(TestLLM.tool("response_failure", "guarded", {}), TestLLM.text("Continue", "done"))
+    yield* scripted.push(TestLLM.toolCall("response_failure", "guarded", {}), TestLLM.text("Continue", "done"))
     const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
     const request = yield* asked
     const bus = yield* Bus.Service
@@ -622,7 +622,7 @@ it.effect("Location closing during the actual DD2 callback keeps shutdown text a
     )
     const asked = yield* requestFor("closing_decision")
     const scripted = yield* TestLLM.Test
-    yield* scripted.push(TestLLM.tool("closing_decision", "guarded", {}))
+    yield* scripted.push(TestLLM.toolCall("closing_decision", "guarded", {}))
     const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
     const request = yield* asked
     yield* current.permission.reply({ requestID: request.id, reply: "reject" })
@@ -654,7 +654,7 @@ it.effect("actual Question form closure with DD2 on stays a native shutdown, not
     yield* Effect.addFinalizer(() => stop)
     const scripted = yield* TestLLM.Test
     yield* scripted.push(
-      TestLLM.tool("closing_question", "question", {
+      TestLLM.toolCall("closing_question", "question", {
         questions: [
           {
             header: "Fixture",
@@ -718,7 +718,7 @@ it.effect(
       }).effect(current.host)
       const scripted = yield* TestLLM.Test
       const firstAsked = yield* requestFor("run_first")
-      yield* scripted.push(TestLLM.tool("run_first", "promise_wait", {}))
+      yield* scripted.push(TestLLM.toolCall("run_first", "promise_wait", {}))
       const first = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
       const firstRequest = yield* firstAsked
       const secondID = Session.ID.make("ses_permission_runner_control")
@@ -739,7 +739,7 @@ it.effect(
         .pipe(Effect.orDie)
       yield* current.service.prompt({ sessionID: secondID, text: "Concurrent control", resume: false })
       const secondAsked = yield* requestFor("run_second")
-      yield* scripted.push(TestLLM.tool("run_second", "promise_wait", {}))
+      yield* scripted.push(TestLLM.toolCall("run_second", "promise_wait", {}))
       const second = yield* current.runner.drain({ sessionID: secondID, force: true }).pipe(Effect.forkScoped)
       const secondRequest = yield* secondAsked
       expect(firstRequest.resources).toEqual(["run_first"])
@@ -783,7 +783,7 @@ it.effect("the actual native Question tool's permission times out before a form 
     const asked = yield* requestFor("question_permission")
     const scripted = yield* TestLLM.Test
     yield* scripted.push(
-      TestLLM.tool("question_permission", "question", {
+      TestLLM.toolCall("question_permission", "question", {
         questions: [
           {
             header: "Fixture",
@@ -828,7 +828,7 @@ for (const continued of [false, true]) {
           yield* Effect.addFinalizer(() => stop)
           const scripted = yield* TestLLM.Test
           yield* scripted.push(
-            TestLLM.tool("native_question", "question", {
+            TestLLM.toolCall("native_question", "question", {
               questions: [
                 {
                   header: "Fixture",
@@ -900,7 +900,7 @@ it.effect("actual runner stores full NoReply and sends it to its next model requ
     )
     yield* Effect.addFinalizer(() => stop)
     const scripted = yield* TestLLM.Test
-    yield* scripted.push(TestLLM.tool("timed", "probe", {}), TestLLM.text("Continued after no reply", "continued"))
+    yield* scripted.push(TestLLM.toolCall("timed", "probe", {}), TestLLM.text("Continued after no reply", "continued"))
     const run = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
     const request = yield* Deferred.await(ready)
     yield* TestClock.adjust(60_000)

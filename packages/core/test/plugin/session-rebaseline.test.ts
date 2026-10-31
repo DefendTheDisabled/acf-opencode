@@ -13,7 +13,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Agent } from "@opencode/schema/agent"
-import { Effect, Layer, Schema } from "effect"
+import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { testEffect } from "../lib/effect"
 import { makePluginTestLayer } from "./fixture"
 
@@ -94,6 +94,50 @@ it.live("CP-ocp-094 Effect and Promise refreshInstructions: missing/not-ready, u
       },
     }).effect({ ...context, session: { ...context.session, refreshInstructions: undefined } })
     expect(calls).toEqual({ wake: 0, resume: 0 })
+  }),
+)
+
+it.live("Promise cache invalidation is optional, forwards decoded input and awaits the host", () =>
+  Effect.gen(function* () {
+    const context = yield* PluginHost.make(yield* Plugin.Service)
+    const started = yield* Deferred.make<void>()
+    const released = yield* Deferred.make<void>()
+    const seen: Array<{ sessionID: Session.ID; reason: string }> = []
+    const completion = { settled: false }
+    const input = { sessionID: Session.ID.make("ses_cache_invalidate"), reason: "context rewrite" }
+    const fiber = yield* PluginPromise.fromPromise({
+      id: "test.cache-invalidation",
+      async setup(ctx) {
+        expect(typeof ctx.session.invalidateCachePrefix).toBe("function")
+        await ctx.session.invalidateCachePrefix!(input)
+        completion.settled = true
+      },
+    })
+      .effect({
+        ...context,
+        session: {
+          ...context.session,
+          invalidateCachePrefix: (value) =>
+            Effect.gen(function* () {
+              seen.push(value)
+              yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(released)
+            }),
+        },
+      })
+      .pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    expect(seen).toEqual([input])
+    expect(completion.settled).toBe(false)
+    yield* Deferred.succeed(released, undefined)
+    yield* Fiber.join(fiber)
+    expect(completion.settled).toBe(true)
+    yield* PluginPromise.fromPromise({
+      id: "test.cache-invalidation-absent",
+      async setup(ctx) {
+        expect(ctx.session.invalidateCachePrefix).toBeUndefined()
+      },
+    }).effect({ ...context, session: { ...context.session, invalidateCachePrefix: undefined } })
   }),
 )
 

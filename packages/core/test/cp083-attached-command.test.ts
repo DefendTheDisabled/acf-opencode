@@ -27,10 +27,12 @@ import {
   callTool,
   childOf,
   gatedSay,
+  interceptJobWrites,
   makeTrace,
   newWorld,
   parentModel,
   say,
+  seedJob,
   type Responder,
   type WorldType,
 } from "./track-e-harness"
@@ -702,20 +704,14 @@ describe("CP-083 Stop", () => {
         yield* blocked(w)
         const ack = yield* acknowledgements(w)
         const log = yield* wakes(w)
-        const kvset = w.rt.kv.set
-        yield* replace(w.rt.kv, "set", (key, value) =>
-          key.startsWith("job.background/") &&
-          typeof value === "object" &&
-          value !== null &&
-          "recovery" in value &&
-          typeof value.recovery === "object" &&
-          value.recovery !== null &&
-          "kind" in value.recovery &&
-          value.recovery.kind === "shell"
-            ? w.controls
-                .signal("publication")
-                .pipe(Effect.andThen(w.controls.hold("publication")), Effect.andThen(kvset(key, value)))
-            : kvset(key, value),
+        // T-7c holds every shell record's write before it commits (an upsert whose `kind` value is "shell").
+        const publication = yield* interceptJobWrites(
+          w.rt.database,
+          (write) => write.sql.startsWith('insert into "job"') && write.params.includes("shell"),
+          (statement) =>
+            w.controls
+              .signal("publication")
+              .pipe(Effect.andThen(w.controls.hold("publication")), Effect.andThen(statement)),
         )
         const waiting = w.rt.jobs.wait
         yield* replace(w.rt.jobs, "wait", (input) =>
@@ -738,6 +734,8 @@ describe("CP-083 Stop", () => {
         yield* w.controls.release("publication")
         const promoted = yield* Fiber.join(promotion)
         expect(promoted).toHaveLength(1)
+        // The held write was this command's own publication.
+        expect(publication.seen[0]?.params).toContain(promoted[0]!.notificationID)
         yield* Fiber.join(stopping)
         log.length = 0
         yield* w.controls.release("observer")
@@ -920,8 +918,7 @@ const saved = (w: WorldType, owner: Session.ID, extra: Partial<Job.Background> =
       },
       ...extra,
     }
-    yield* w.rt.kv.set(`job.background/${id}`, record)
-    return record
+    return yield* seedJob(w.rt.database, record)
   })
 
 describe("CP-083 raw-history consumers", () => {
@@ -1286,7 +1283,7 @@ describe("CP-083 recovery, termination and exhaustion", () => {
         const shell = yield* saved(w, c.id)
         if (async) {
           const id = SessionMessage.ID.create()
-          yield* w.rt.kv.set(`job.background/${id}`, {
+          yield* seedJob(w.rt.database, {
             id: c.id,
             notificationID: id,
             status: "running",

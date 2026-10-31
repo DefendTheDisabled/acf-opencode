@@ -4,9 +4,9 @@
 import { describe, expect } from "bun:test"
 import path from "path"
 import { Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
-import { LLM } from "@opencode/ai"
+import { ai } from "@opencode/ai/effect"
 import { AnthropicMessages, Gemini, OpenAIResponses } from "@opencode/ai/protocols"
-import { compileRequest } from "@opencode/ai/route/client"
+import { compileRequest } from "@opencode/ai/testing"
 import { Money } from "@opencode/schema/money"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -296,7 +296,7 @@ describe("ACF delegation governance", () => {
           OpenAIResponses.route.model({ id: "gpt-test" }),
           Gemini.route.model({ id: "gemini-test" }),
         ]) {
-          const prepared = yield* compileRequest(LLM.request({ model, prompt: "Delegate.", tools: [definition] }))
+          const prepared = yield* compileRequest(ai.request({ model, prompt: "Delegate.", tools: [definition] }))
           const body = JSON.stringify(prepared.body)
           for (const field of [
             '"model_profile"',

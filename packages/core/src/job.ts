@@ -1,8 +1,10 @@
 export * as Job from "./job.js"
 
+import { asc, eq, or, sql } from "drizzle-orm"
 import { Array, Cause, Clock, Context, Deferred, Effect, Exit, Layer, Result, Schema, Scope, SynchronizedRef } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import { KV } from "./kv.js"
+import { Database } from "./database/database.js"
+import { JobTable } from "./job/sql.js"
 import { SessionMessage } from "./session/message.js"
 import { SessionSchema } from "./session/schema.js"
 
@@ -34,6 +36,12 @@ const Background = Schema.Struct({
        */
       recovered: Schema.optionalKey(Schema.Array(Schema.String)),
     }),
+    Schema.Struct({
+      kind: Schema.Literal("image"),
+      sessionID: SessionSchema.ID,
+      path: Schema.String,
+      model: Schema.String,
+    }),
   ]),
   status: Schema.Literals(["running", "completed", "error", "cancelled"]),
   output: Schema.optionalKey(Schema.String),
@@ -63,7 +71,6 @@ export const recordMarks = (record: Background): Marks => ({
 })
 
 const decodeBackground = Schema.decodeUnknownResult(Background)
-const backgroundPrefix = "job.background/"
 const COMPLETED_LIMIT = 25
 
 export type Info = {
@@ -218,6 +225,7 @@ export interface Interface {
   readonly backgroundAll: (input: BackgroundAllInput) => Effect.Effect<Info[]>
   /** Cancels the running generation; with `generation`, only that generation (a replaced slot is untouched). */
   readonly cancel: (id: string, options?: { readonly generation?: number }) => Effect.Effect<Info | undefined>
+  readonly cancelSession: (sessionID: SessionSchema.ID) => Effect.Effect<Info[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly completeBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
@@ -265,6 +273,53 @@ function snapshot(job: Active): Info {
   }
 }
 
+function ownerSessionID(recovery: Recovery): SessionSchema.ID {
+  return recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID
+}
+
+function recoveryTitle(job: Active, recovery: Recovery): string | null {
+  if (job.info.title !== undefined) return job.info.title
+  if (recovery.kind === "shell") return recovery.command
+  if (recovery.kind === "subagent") return recovery.description
+  return recovery.path
+}
+
+/**
+ * A record's stored recipe (M0): the job table is the only durable authority, so ACF's delivery marks ride in
+ * `recovery._acf`, present keys only; `false` is kept and absence is never written.
+ */
+function stored(recovery: Recovery, marks: Marks) {
+  const acf: Marks = {
+    ...(marks.evidence !== undefined ? { evidence: marks.evidence } : {}),
+    ...(marks.exhausted !== undefined ? { exhausted: marks.exhausted } : {}),
+    ...(marks.abandoned !== undefined ? { abandoned: marks.abandoned } : {}),
+    ...(marks.cause !== undefined ? { cause: marks.cause } : {}),
+  }
+  return Object.keys(acf).length === 0 ? recovery : { ...recovery, _acf: acf }
+}
+
+/** A stored row's public record: its `_acf` marks return to their outer fields, and decoding drops `_acf`. */
+function decodeRow(row: typeof JobTable.$inferSelect) {
+  return decodeBackground({
+    id: row.id,
+    notificationID: row.notification_id,
+    recovery: row.recovery,
+    status: row.status,
+    ...(row.output !== null ? { output: row.output } : {}),
+    ...(row.error !== null ? { error: row.error } : {}),
+    ...row.recovery._acf,
+  })
+}
+
+function matchesSession(job: Active, sessionID: SessionSchema.ID) {
+  if (job.info.metadata?.sessionID === sessionID) return true
+  if (job.blockingSessions.has(sessionID)) return true
+  if (!job.recovery) return false
+  if (job.recovery.kind === "subagent")
+    return job.recovery.parentSessionID === sessionID || job.recovery.childSessionID === sessionID
+  return job.recovery.sessionID === sessionID
+}
+
 function errorText(cause: Cause.Cause<unknown>) {
   const render = (error: Error): string => {
     const message = error.message || error.name || "Unknown error"
@@ -289,14 +344,11 @@ function decrementSession(input: Map<SessionSchema.ID, number>, sessionID: Sessi
 }
 
 /**
- * Makes one scoped, process-local registry. Explicitly recoverable background
- * work also owns a durable notification marker until its notification is admitted.
- * Unconsumed results survive the start-to-wait handoff. Foreground block/cancel
- * and non-recoverable wait results enter a 25-entry consumed history. Recoverable
- * wait results stay available for background registration and acknowledgment.
+ * Makes one scoped, process-local registry backed by the durable SQLite `job` table for
+ * backgrounded work until its completion notification is admitted.
  */
 export const make = Effect.gen(function* () {
-  const kv = yield* KV.Service
+  const db = (yield* Database.Service).db
   const state: State = {
     jobs: yield* SynchronizedRef.make(new Map()),
     scope: yield* Scope.Scope,
@@ -349,18 +401,36 @@ export const make = Effect.gen(function* () {
   // must never run a task that was never admitted (CP-ocp-065 audit F11). `ready` writes the record.
   const persistBackground = Effect.fnUntraced(function* (job: Active, opening = false) {
     if (!job.recovery || !job.info.notificationID || !(job.gate.ready || opening)) return
-    yield* kv.set(`${backgroundPrefix}${job.info.notificationID}`, {
+    const now = yield* Clock.currentTimeMillis
+    const values = {
+      notification_id: job.info.notificationID,
       id: job.info.id,
-      notificationID: job.info.notificationID,
-      recovery: job.recovery,
+      session_id: ownerSessionID(job.recovery),
+      child_session_id: job.recovery.kind === "subagent" ? job.recovery.childSessionID : null,
+      kind: job.recovery.kind,
+      title: recoveryTitle(job, job.recovery),
       status: job.info.status,
-      ...(job.info.output !== undefined ? { output: job.info.output } : {}),
-      ...(job.info.error !== undefined ? { error: job.info.error } : {}),
-      ...(job.marks.evidence !== undefined ? { evidence: job.marks.evidence } : {}),
-      ...(job.marks.exhausted !== undefined ? { exhausted: job.marks.exhausted } : {}),
-      ...(job.marks.abandoned !== undefined ? { abandoned: job.marks.abandoned } : {}),
-      ...(job.marks.cause !== undefined ? { cause: job.marks.cause } : {}),
-    })
+      output: job.info.output ?? null,
+      error: job.info.error ?? null,
+      recovery: stored(job.recovery, job.marks),
+      time_created: job.info.started_at,
+      time_updated: now,
+    }
+    yield* db
+      .insert(JobTable)
+      .values(values)
+      .onConflictDoUpdate({
+        target: JobTable.notification_id,
+        set: {
+          status: values.status,
+          output: values.output,
+          error: values.error,
+          recovery: values.recovery,
+          time_updated: now,
+        },
+      })
+      .run()
+      .pipe(Effect.orDie)
     bumpUnsafe()
   })
 
@@ -570,37 +640,50 @@ export const make = Effect.gen(function* () {
   }
 
   const mark: Interface["mark"] = Effect.fn("Job.mark")(function* (key, marks) {
-    const updated = yield* SynchronizedRef.modifyEffect(
+    yield* SynchronizedRef.updateEffect(
       state.jobs,
-      Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [boolean, Map<string, Active>]> {
+      Effect.fnUntraced(function* (jobs) {
         const job = keyed(jobs, key)
-        if (!job) return [false, jobs]
-        const next = {
-          ...job,
-          marks: { ...job.marks, ...marks },
-          info: { ...job.info, ...(marks.cause !== undefined ? { cause: marks.cause } : {}) },
+        if (job) {
+          const next = {
+            ...job,
+            marks: { ...job.marks, ...marks },
+            info: { ...job.info, ...(marks.cause !== undefined ? { cause: marks.cause } : {}) },
+          }
+          yield* persistBackground(next)
+          return new Map(jobs).set(job.info.id, next)
         }
-        yield* persistBackground(next)
-        return [true, new Map(jobs).set(job.info.id, next)]
+        if ("id" in key) return jobs
+        // A record recovered from an earlier process may have no entry here: merge the marks into its row alone,
+        // within this critical section. Status, output and recipe are not rewritten; an acknowledged row stays gone.
+        const merged = yield* db
+          .update(JobTable)
+          .set({
+            recovery: sql`json_set(${JobTable.recovery}, '$._acf', json_patch(coalesce(json_extract(${JobTable.recovery}, '$._acf'), '{}'), json(${JSON.stringify(marks)})))`,
+            time_updated: yield* Clock.currentTimeMillis,
+          })
+          .where(eq(JobTable.notification_id, key.notificationID))
+          .returning({ notificationID: JobTable.notification_id })
+          .get()
+          .pipe(Effect.orDie)
+        if (merged !== undefined) bumpUnsafe()
+        return jobs
       }),
     )
-    if (updated || "id" in key) return
-    // A record recovered from an earlier process may have no entry here: mark the durable record alone.
-    const stored = yield* kv.get(`${backgroundPrefix}${key.notificationID}`)
-    if (stored === undefined) return
-    const decoded = decodeBackground(stored)
-    if (!Result.isSuccess(decoded)) return
-    yield* kv.set(`${backgroundPrefix}${key.notificationID}`, { ...decoded.success, ...marks })
-    bumpUnsafe()
   })
 
   const marksOf: Interface["marks"] = Effect.fn("Job.marks")(function* (key) {
     const entry = keyed(yield* SynchronizedRef.get(state.jobs), key)
     if (entry !== undefined || "id" in key) return entry?.marks
     // A record recovered from an earlier process has no entry here: its durable marks.
-    const stored = yield* kv.get(`${backgroundPrefix}${key.notificationID}`)
-    if (stored === undefined) return undefined
-    const decoded = decodeBackground(stored)
+    const row = yield* db
+      .select()
+      .from(JobTable)
+      .where(eq(JobTable.notification_id, key.notificationID))
+      .get()
+      .pipe(Effect.orDie)
+    if (row === undefined) return undefined
+    const decoded = decodeRow(row)
     if (!Result.isSuccess(decoded)) return undefined
     return recordMarks(decoded.success)
   })
@@ -638,7 +721,7 @@ export const make = Effect.gen(function* () {
     }).pipe(
       // Recoverable wait -> background is a supported handoff, even after failure.
       Effect.tap((result) =>
-        result.info.status === "running" || job.recovery ? Effect.void : consume(input.id, job.scope),
+        result.info?.status === "running" || job.recovery ? Effect.void : consume(input.id, job.scope),
       ),
     )
   })
@@ -739,7 +822,12 @@ export const make = Effect.gen(function* () {
     return result.map((item) => item.info)
   })
 
-  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")(function* (id, options) {
+  // Shared by generation-aware `cancel` and session deletion, which persists nothing (its rows are being deleted).
+  const cancelInternal = Effect.fnUntraced(function* (
+    id: string,
+    options?: { readonly generation?: number },
+    persist = true,
+  ) {
     const completed_at = yield* Clock.currentTimeMillis
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
@@ -757,7 +845,7 @@ export const make = Effect.gen(function* () {
             completed_at,
           },
         }
-        yield* persistBackground(next)
+        if (persist) yield* persistBackground(next)
         openGate(job.gate)
         return [
           { info: snapshot(next), done: job.done, scope: job.scope, generation: job.scope, live: job.recovery !== undefined },
@@ -774,15 +862,39 @@ export const make = Effect.gen(function* () {
     return result.info
   })
 
+  const cancel: Interface["cancel"] = Effect.fn("Job.cancel")((id, options) => cancelInternal(id, options))
+
+  const cancelSession: Interface["cancelSession"] = Effect.fn("Job.cancelSession")(function* (sessionID) {
+    const ids = [...(yield* SynchronizedRef.get(state.jobs)).values()]
+      .filter((job) => job.info.status === "running" && matchesSession(job, sessionID))
+      .map((job) => job.info.id)
+    const cancelled = yield* Effect.forEach(ids, (id) => cancelInternal(id, undefined, false))
+    const removed = yield* db
+      .delete(JobTable)
+      .where(or(eq(JobTable.session_id, sessionID), eq(JobTable.child_session_id, sessionID)))
+      .returning({ notificationID: JobTable.notification_id })
+      .all()
+      .pipe(Effect.orDie)
+    // Removed records are a delivery change: a hold waiting on an owed result re-reads (CP-ocp-065 C-1).
+    if (removed.length > 0) bumpUnsafe()
+    yield* SynchronizedRef.update(state.jobs, (jobs) => {
+      const next = new Map(jobs)
+      for (const [id, job] of jobs) {
+        if (matchesSession(job, sessionID)) next.delete(id)
+      }
+      return next
+    })
+    return cancelled.filter((info): info is Info => info !== undefined)
+  })
+
   const pendingBackground: Interface["pendingBackground"] = Effect.gen(function* () {
-    const recovered: Background[] = []
-    let after: string | undefined
-    do {
-      const page = yield* kv.scan({ prefix: backgroundPrefix, after })
-      recovered.push(...Array.filterMap(page.entries, (entry) => decodeBackground(entry.value)))
-      after = page.next
-    } while (after)
-    return recovered
+    const rows = yield* db
+      .select()
+      .from(JobTable)
+      .orderBy(asc(JobTable.time_created), asc(JobTable.notification_id))
+      .all()
+      .pipe(Effect.orDie)
+    return Array.filterMap(rows, decodeRow)
   }).pipe(Effect.withSpan("Job.pendingBackground"))
 
   const runningBackground: Interface["runningBackground"] = SynchronizedRef.get(state.jobs).pipe(
@@ -797,7 +909,7 @@ export const make = Effect.gen(function* () {
   const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")((notificationID) =>
     SynchronizedRef.updateEffect(state.jobs, (jobs) =>
       Effect.gen(function* () {
-        yield* kv.remove(`${backgroundPrefix}${notificationID}`)
+        yield* db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run().pipe(Effect.orDie)
         bumpUnsafe()
         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
         if (!entry || entry[1].info.status === "running") return jobs
@@ -816,6 +928,7 @@ export const make = Effect.gen(function* () {
     background,
     backgroundAll,
     cancel,
+    cancelSession,
     pendingBackground,
     runningBackground,
     completeBackground,
@@ -837,4 +950,4 @@ export const make = Effect.gen(function* () {
 
 const layer = Layer.effect(Service, make)
 
-export const node = makeGlobalNode({ service: Service, layer, deps: [KV.node] })
+export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node] })

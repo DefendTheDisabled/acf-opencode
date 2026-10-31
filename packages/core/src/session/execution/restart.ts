@@ -10,6 +10,7 @@ import { SessionExecution } from "../execution.js"
 import { SessionRunnerLLM } from "../runner/llm.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
+import { ImageNotice } from "../../image/notice.js"
 import { ShellResult } from "../../shell/result.js"
 import { SubagentJob } from "../subagent-job.js"
 
@@ -104,32 +105,21 @@ export const layer = (options?: Options) =>
         return true
       })
 
-      const recoverShell = Effect.fnUntraced(function* (
+      const restartMessage = (
         background: Job.Background,
-        recovery: Extract<Job.Recovery, { kind: "shell" }>,
-      ) {
+        recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
+      ) => {
         const state = background.status === "running" ? "cancelled" : background.status
-        const text =
-          background.status === "running"
-            ? "Command cancelled because the server restarted"
-            : state === "completed"
-              ? (background.output ?? "Command completed")
-              : state === "error"
-                ? (background.error ?? "Command failed")
-                : "Command cancelled"
-
-        const notice = ShellResult.notification({
-          jobID: background.id,
-          shellID: recovery.shellID,
-          command: recovery.command,
-          state,
-          text,
-        })
-        if (recovery.attach === true) return yield* subagents.recoverCommand(background, notice)
-        yield* sessions
-          .synthetic({
-            id: background.notificationID,
-            sessionID: recovery.sessionID,
+        if (recovery.kind === "shell") {
+          const text =
+            background.status === "running"
+              ? "Command cancelled because the server restarted"
+              : state === "completed"
+                ? (background.output ?? "Command completed")
+                : state === "error"
+                  ? (background.error ?? "Command failed")
+                  : "Command cancelled"
+          return {
             description: recovery.command,
             ...ShellResult.notification({
               jobID: background.id,
@@ -138,7 +128,42 @@ export const layer = (options?: Options) =>
               state,
               text,
             }),
-            // Restart notices must not revive idle owners of long-lived shells.
+          }
+        }
+        const body =
+          background.status === "running"
+            ? `Image request for ${recovery.path} was cancelled because the server restarted.`
+            : state === "completed"
+              ? (background.output ?? `Image request finished. Saved image: ${recovery.path} (${recovery.model}).`)
+              : state === "error"
+                ? (background.error ?? `Image request failed for ${recovery.path}.`)
+                : `Image request for ${recovery.path} was cancelled.`
+        return {
+          description: "Image generation",
+          text: ImageNotice.text({ id: background.id, state, body }),
+          metadata: {
+            source: "experimental_image_generate",
+            jobID: background.id,
+            state,
+            path: recovery.path,
+          },
+        }
+      }
+
+      const recoverToolJob = Effect.fnUntraced(function* (
+        background: Job.Background,
+        recovery: Exclude<Job.Recovery, { kind: "subagent" }>,
+      ) {
+        const message = restartMessage(background, recovery)
+        // CP-ocp-083: an attached command's outcome takes the shared delivery path; it is never rerun.
+        if (recovery.kind === "shell" && recovery.attach === true)
+          return yield* subagents.recoverCommand(background, message)
+        yield* sessions
+          .synthetic({
+            id: background.notificationID,
+            sessionID: recovery.sessionID,
+            ...message,
+            // Restart notices must not revive idle owners of long-lived background tools.
             // Interrupted executions resume separately after their notices are admitted.
             resume: false,
           })
@@ -254,12 +279,11 @@ export const layer = (options?: Options) =>
               // A subagent record of other work than the running slot is still this sweep's to settle (audit F5).
               if (
                 current?.status === "running" &&
-                (recovery.kind === "shell" || current.notificationID === background.notificationID)
+                (recovery.kind !== "subagent" || current.notificationID === background.notificationID)
               )
                 return
-              yield* recovery.kind === "shell"
-                ? recoverShell(background, recovery)
-                : recoverSubagent(background, recovery, suspended)
+              if (recovery.kind !== "subagent") return yield* recoverToolJob(background, recovery)
+              yield* recoverSubagent(background, recovery, suspended)
             }),
             { discard: true },
           )
