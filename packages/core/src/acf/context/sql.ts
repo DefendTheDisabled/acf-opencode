@@ -1,7 +1,7 @@
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
-import type { ContextRecord, LabelTemplate, Normalized, Target } from "@opencode/plugin/effect/acf-context"
+import type { ContextRecord, LabelTemplate, Normalized, SeqInterval, Target } from "@opencode/plugin/effect/acf-context"
 import { SessionMessageTable, SessionTable } from "../../session/sql.js"
 
 export interface RecordBody {
@@ -14,6 +14,11 @@ export interface RecordBody {
 export interface TargetHash {
   readonly target: Target
   readonly hash: string
+}
+/** Load-facing omission geometry. Both intervals and effective keeps are stored seqs, unchanged by fork. */
+export interface Omission {
+  readonly intervals: readonly SeqInterval[]
+  readonly keep: readonly number[]
 }
 export type Retirement = "owner" | "closure" | "released" | "content-changed"
 const session = () =>
@@ -33,6 +38,9 @@ export const ContextSessionTable = sqliteTable("_acf_context_session", {
   template: text({ mode: "json" }).$type<LabelTemplate>(),
   released_seq: integer(),
   enrolled_seq: integer().notNull(),
+  // A child's durable provenance survives removal of its parent; deliberately not a parent-session FK.
+  fork_parent: text().$type<Session.ID>(),
+  fork_through: integer(),
 })
 export const ContextRecordTable = sqliteTable(
   "_acf_context_record",
@@ -43,6 +51,7 @@ export const ContextRecordTable = sqliteTable(
     kind: text().$type<ContextRecord["kind"]>().notNull(),
     targets: text({ mode: "json" }).$type<readonly SessionMessage.ID[]>().notNull(),
     body: text({ mode: "json" }).$type<RecordBody>().notNull(),
+    omission: text({ mode: "json" }).$type<Omission>(),
     author_message_id: text()
       .$type<SessionMessage.ID>()
       .references(() => SessionMessageTable.id, { onDelete: "cascade" }),
@@ -52,6 +61,7 @@ export const ContextRecordTable = sqliteTable(
     ordinal: integer().notNull(),
     anchor_seq: integer(),
     anchor_time: integer(),
+    unit: text(),
     supersedes: text({ mode: "json" }).$type<readonly string[]>().notNull(),
     target_message_id: text()
       .$type<SessionMessage.ID>()

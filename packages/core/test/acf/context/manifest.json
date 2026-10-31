@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 C0 freeze delta Q-U/Q-V/N-1, lead's post-b610 request and uncommitted CP sections 3.3/3.6",
+  "contract": "CP-ocp-097 v0.18 (15befbcf): shared unit lifetime, closure through retired consumers and keep-only carrier anchors; follows 6f6c0fec7b",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -16,6 +16,8 @@
   "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
   "native_fixture_fidelity": "The fake has a small structural window predicate, not an AI implementation. The outer native-fidelity.ts instrument compares it against the real upstream AI codec on every fixture native window, including malformed controls. No upstream AI source is exported; real Core uses upstream replayable().",
   "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
+  "unit_applicability": "omit/non-recoverable replace/dropItem may link to a carrier new in the same commit with the same author and, for imports, the same group. Its anchorSeq is stored on the linked record. Each presentation call uses its own population (main or kept), after deriving record liveness and without consulting carrier liveness; records without unit are unchanged. Unit IDs are record IDs, copied verbatim on fork.",
+  "retirement_plan": "validate().retire includes explicit roots and all reached consumers, including already-retired ones, for earlier-author attribution. validate().closure and CommitResult.closure report only newly retired consumers. Apply the internal retire plan, not the public closure report. Permanent released/content-changed stamps are unchanged.",
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
     "packages/plugin/src/effect/acf-context.ts",
@@ -41,7 +43,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "4ce634f9aee2ed0206628917b1dc522739f2216a605abf6efb403ccaa1b8fb86"
+      "sha256": "72d5783de9808eeb1470addef34bbb4b94bdd508d9afae9c2e6cacca431ceb08"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -57,11 +59,11 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "1d27a87210773730e00433749a97d2d51dff873794247d00b00a127bdece4106"
+      "sha256": "7f63346cd4e859fc801fba3e9bb62cbde758bd08c78a093e45c71741feb75429"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
-      "sha256": "2ef0deb52569ebcba6ac00cea5f158563cfbfca4663ff5067843337ec3a2e115"
+      "sha256": "14aff183288e333e57f5b04a1100a375293574350d848cd7750e9e246cee5d74"
     },
     {
       "path": "packages/core/src/acf/context/labels.ts",
@@ -69,7 +71,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "5a7d7a273234cf9db9b3f97d4873585d08cdac4cf4358e1f036894c8f2e7eace"
+      "sha256": "c255ceb101dd46a9cbd052f624152f6cf74f9f2d809bcffe419c07a72ddf02d5"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -81,7 +83,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fork.ts",
-      "sha256": "9409d336bfea7675eeac80a12d4dde6211e63e904653e23bf1b78c1d0932e4a3"
+      "sha256": "f110c8a38d40ead0451453371c519f3dc7551bbee14ee6a753ad32ed26eff250"
     },
     {
       "path": "packages/core/test/acf/context/population.ts",
@@ -89,7 +91,7 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "83dbb28469c9e2aaeded03abb3083e315b4eb01def1644a3944810e6f1e22e46"
+      "sha256": "cdc370e216047945c119da72158dfc29a414e5a7ae1b5a5ec433c38974ca5dd3"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
@@ -109,7 +111,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "660c3da3b847919e0d98cc0e8df057e49befde0271797cf5f44310c3c3cf0af8"
+      "sha256": "f85fc425cd3fde8297faf4dd70b6e35b48ea820e79bedb19f9db5f15b40d1eb6"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

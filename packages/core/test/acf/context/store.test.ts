@@ -11,7 +11,10 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Project } from "@opencode/schema/project"
 import { AbsolutePath } from "@opencode/schema/schema"
-import type { ContextRecord, LabelTemplate } from "@opencode/plugin/effect/acf-context"
+import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
+import type { ContextRecord, LabelTemplate, StoredRow } from "@opencode/plugin/effect/acf-context"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { DatabaseMigration } from "@opencode/core/database/migration"
@@ -23,11 +26,15 @@ import { ProjectTable } from "@opencode/core/project/sql"
 import { EventTable } from "@opencode/core/event/sql"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextStaleBase } from "@opencode/core/acf/context/projector"
+import { ContextRecords } from "@opencode/core/acf/context/records"
+import { goals, validate } from "@opencode/core/acf/context/validate"
+import { applies } from "@opencode/core/acf/context/present"
 import {
   ContextCommitTable,
   ContextLabelTable,
   ContextReadingTable,
   ContextRecordTable,
+  ContextSessionTable,
 } from "@opencode/core/acf/context/sql"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -139,6 +146,29 @@ const observe = <T extends object>(value: T, queries: SQL[]): T =>
       }
     },
   })
+
+// Test-only suffix undo of dangling reversible attribution. M1c owns the production unretirement splice.
+// Deliberately do not search for another retirement: the projector must have retained the right one already.
+const undo = (db: Database.Interface["db"]) =>
+  db.run(sql`
+    UPDATE _acf_context_record SET retired_rev=NULL, retired_reason=NULL
+    WHERE session_id=${id} AND retired_reason IN ('owner','closure')
+      AND NOT EXISTS (SELECT 1 FROM _acf_context_commit AS committing
+        WHERE committing.session_id=_acf_context_record.session_id
+          AND committing.revision=_acf_context_record.retired_rev)
+  `)
+
+const fixtureRows = Effect.fn(function* (db: Database.Interface["db"], raw: SessionStore.Interface) {
+  const positions = yield* db
+    .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+    .from(SessionMessageTable)
+    .where(eq(SessionMessageTable.session_id, id))
+    .all()
+  const seqs = new Map(positions.map((row) => [row.id, row.seq]))
+  return (yield* raw.messages({ sessionID: id, order: "asc" })).map(
+    (message): StoredRow => ({ message, seq: seqs.get(message.id)! }),
+  )
+})
 
 standalone.effect("context store layer independently ensures all five tables and foreign keys", () =>
   Effect.gen(function* () {
@@ -423,13 +453,13 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const fixture = yield* enrolled()
-      const normal: ContextRecord = {
+      const normal = {
         kind: "replace",
         id: "ordinary",
         target: { messageID: fixture.target.id },
         field: "text",
         value: "ordinary",
-      }
+      } satisfies ContextRecord
       const withholding: ContextRecord = { ...normal, id: "withholding", recoverable: true }
       yield* fixture.bus.publish(
         AcfContextEvent.Committed,
@@ -617,6 +647,11 @@ it.effect("later owner and closure retirements never downgrade released or conte
       ids: ["released-a", "released-b"],
       reason: "owner",
     })
+    yield* fixture.bus.publish(AcfContextEvent.Retired, {
+      sessionID: id,
+      ids: ["released-a", "released-b"],
+      reason: "content-changed",
+    })
     expect(
       (yield* fixture.store.records(id)).every(
         (row) => row.retired?.reason === "released" && row.retired.rev === released.durable.seq,
@@ -624,6 +659,486 @@ it.effect("later owner and closure retirements never downgrade released or conte
     ).toBe(true)
   }),
 )
+
+it.effect("omit metadata returns committed intervals and normalized keep seqs in the existing body-free read", () =>
+  Effect.gen(function* () {
+    const fixture = yield* enrolled()
+    const goal = yield* fixture.bus.publish(SessionEvent.Synthetic, {
+      sessionID: id,
+      text: "keep the goal",
+      metadata: { source: "goal", goalID: "g" },
+    })
+    const goalID = SessionMessage.ID.fromEvent(goal.id)
+    const positions = yield* fixture.db
+      .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.session_id, id))
+      .all()
+    const seqs = new Map(positions.map((row) => [row.id, row.seq]))
+    const rows = (yield* fixture.raw.messages({ sessionID: id, order: "asc" })).map(
+      (message): StoredRow => ({ message, seq: seqs.get(message.id)! }),
+    )
+    const record: ContextRecord = {
+      id: "span",
+      kind: "omit",
+      intervals: [{ lo: fixture.target.seq, hi: goal.durable.seq }],
+      keep: [fixture.target.id],
+    }
+    const result = validate(
+      { base: fixture.revision, author: { kind: "operator" }, records: [record] },
+      {
+        rows,
+        entries: [],
+        owner: "icm",
+        newest: goal.durable.seq,
+        bound: rows.find((row) => row.message.id === goalID),
+        goals: goals(rows),
+        commits: 0,
+      },
+    )
+    expect(result.rejected).toEqual([])
+    const resolved = ContextRecords.resolve(result.records, rows)
+    const expected = { intervals: record.intervals, keep: [fixture.target.seq, goal.durable.seq] }
+    expect(resolved[0]?.omission).toEqual(expected)
+    expect(resolved[0]?.targets).toEqual([fixture.author.id])
+    yield* fixture.bus.publish(AcfContextEvent.Committed, {
+      ...input(fixture.revision, { id: goalID, seq: goal.durable.seq }),
+      records: resolved,
+      normalized: result.normalized,
+    })
+    const queries: SQL[] = []
+    const metadata = yield* ContextStore.records(observe(fixture.db, queries), id, { unretired: true })
+    expect(metadata[0]?.omission).toEqual(expected)
+    expect(metadata[0]?.record).toBeUndefined()
+    expect(queries).toHaveLength(1)
+    const query = new SQLiteDialect().sqlToQuery(queries[0]!).sql
+    expect(query).toContain('"omission"')
+    expect(query).not.toContain('"body"')
+    expect(query).not.toContain('"content_hash"')
+    const bodies = yield* fixture.store.records(id, { bodies: true })
+    expect(bodies[0]?.record).toEqual(record)
+    expect(bodies[0]?.entry?.effective).toEqual({ ...record, keep: [fixture.target.id, goalID] })
+  }),
+)
+
+it.effect("session readback preserves nullable fork facts, including zero and the empty-fork sentinel", () =>
+  Effect.gen(function* () {
+    const fixture = yield* enrolled()
+    expect((yield* fixture.store.session(id))?.fork).toBeUndefined()
+    const parent = Session.ID.make("ses_deleted_parent")
+    for (const through of [0, -1, 7]) {
+      yield* fixture.db
+        .update(ContextSessionTable)
+        .set({ fork_parent: parent, fork_through: through })
+        .where(eq(ContextSessionTable.session_id, id))
+        .run()
+      const queries: SQL[] = []
+      expect((yield* ContextStore.session(observe(fixture.db, queries), id))?.fork).toEqual({ parent, through })
+      expect(queries).toHaveLength(1)
+    }
+    yield* fixture.bus.publish(AcfContextEvent.Released, { sessionID: id, owner: "icm" })
+    yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: id, owner: "icm" })
+    yield* fixture.bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template })
+    expect((yield* fixture.store.session(id))?.fork).toEqual({ parent, through: 7 })
+    expect(yield* fixture.db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+  }),
+)
+
+it.effect(
+  "unit metadata resolves from a later carrier and round-trips linked and unlinked records without bodies",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* enrolled()
+      const rows = yield* fixtureRows(fixture.db, fixture.raw)
+      const records: ContextRecord[] = [
+        {
+          id: "linked",
+          kind: "omit",
+          unit: "carrier",
+          intervals: [{ lo: fixture.target.seq, hi: fixture.author.seq }],
+        },
+        {
+          id: "replacement",
+          kind: "replace",
+          unit: "carrier",
+          target: { messageID: fixture.target.id },
+          field: "text",
+          value: "shorter",
+        },
+        { id: "carrier", kind: "carrier", anchor: fixture.author.id, text: "summary" },
+        { id: "unlinked", kind: "omit", intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }] },
+      ]
+      const result = validate(
+        { base: fixture.revision, author: { kind: "operator" }, records },
+        {
+          rows,
+          entries: [],
+          owner: "icm",
+          newest: fixture.author.seq,
+          bound: rows.find((row) => row.message.id === fixture.author.id),
+          goals: [],
+          commits: 0,
+        },
+      )
+      expect(result.rejected).toEqual([])
+      // Prove the post-validation service resolution, rather than relying on C0's current derived link value.
+      const resolved = ContextRecords.resolve(
+        result.records.map((entry) => (entry.unit ? { ...entry, anchorSeq: undefined } : entry)),
+        rows,
+      )
+      expect(resolved.map((entry) => [entry.id, entry.unit, entry.anchorSeq])).toEqual([
+        ["linked", "carrier", fixture.author.seq],
+        ["replacement", "carrier", fixture.author.seq],
+        ["carrier", undefined, fixture.author.seq],
+        ["unlinked", undefined, undefined],
+      ])
+      yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(fixture.revision, fixture.author),
+        records: resolved,
+      })
+      const metadata = yield* fixture.store.records(id, { unretired: true })
+      expect(metadata.map((entry) => [entry.id, entry.unit, entry.anchorSeq])).toEqual(
+        resolved.map((entry) => [entry.id, entry.unit, entry.anchorSeq]),
+      )
+      expect(metadata.every((entry) => entry.record === undefined && entry.entry === undefined)).toBe(true)
+      const queries: SQL[] = []
+      const selections = yield* ContextStore.selections(observe(fixture.db, queries), id)
+      expect(selections.map((entry) => [entry.id, entry.unit, entry.anchorSeq, entry.masked, entry.omission])).toEqual(
+        metadata.map((entry) => [entry.id, entry.unit, entry.anchorSeq, entry.masked, entry.omission]),
+      )
+      expect(selections.find((entry) => entry.id === "replacement")?.target).toBe(fixture.target.id)
+      expect(queries).toHaveLength(1)
+      const query = new SQLiteDialect().sqlToQuery(queries[0]!).sql
+      for (const name of ['"targets"', '"meta"', '"body"', '"content_hash"']) expect(query).not.toContain(name)
+      expect(query).toContain('"target_message_id"')
+      expect(query).toContain('"omission"')
+      expect(metadata[0]?.omission).toEqual({
+        intervals: [{ lo: fixture.target.seq, hi: fixture.author.seq }],
+        keep: [],
+      })
+      expect(metadata[3]?.omission).toEqual({
+        intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }],
+        keep: [],
+      })
+      const selected = yield* fixture.store.entries(id, ["linked", "replacement"])
+      expect(selected.map((entry) => [entry.unit, entry.anchorSeq, entry.record])).toEqual(
+        records.slice(0, 2).map((record) => ["carrier", fixture.author.seq, record]),
+      )
+      expect(applies(selected[0]!, { lo: fixture.author.seq + 1, hi: Number.MAX_SAFE_INTEGER })).toBe(false)
+      expect(applies(selected[0]!, { lo: fixture.author.seq, hi: Number.MAX_SAFE_INTEGER })).toBe(true)
+      yield* fixture.bus.publish(AcfContextEvent.Retired, {
+        sessionID: id,
+        ids: ["carrier"],
+        reason: "content-changed",
+      })
+      const surviving = yield* fixture.store.entries(id, ["linked"])
+      expect(surviving[0]?.unit).toBe("carrier")
+      expect(surviving[0]?.anchorSeq).toBe(fixture.author.seq)
+      expect(applies(surviving[0]!, { lo: 0, hi: Number.MAX_SAFE_INTEGER })).toBe(true)
+      const light = yield* fixture.store.selections(id)
+      expect(light.some((entry) => entry.id === "carrier")).toBe(false)
+      // Same real JSON-decoding path, opposite results: view reads these fields; per-load selection must not.
+      yield* fixture.db
+        .update(ContextRecordTable)
+        .set({
+          body: sql`'not-json'`,
+          targets: sql`'not-json'`,
+          meta: sql`'not-json'`,
+          content_hash: sql`'not-json'`,
+        })
+        .where(eq(ContextRecordTable.id, "linked"))
+        .run()
+      expect(Exit.isFailure(yield* fixture.store.records(id, { bodies: true }).pipe(Effect.exit))).toBe(true)
+      expect(yield* fixture.store.selections(id)).toEqual(light)
+    }),
+)
+
+it.effect("dropItem takes its unit anchor metadata without changing its own target and author", () =>
+  Effect.gen(function* () {
+    const fixture = yield* enrolled()
+    const assistant = SessionMessage.ID.make("msg_linked_tool")
+    const started = yield* fixture.bus.publish(SessionEvent.Step.Started, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      agent: Agent.ID.make("build"),
+      model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
+      started: 0,
+    })
+    yield* fixture.bus.publish(SessionEvent.Tool.Input.Started, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      id: "tool",
+      name: "read",
+    })
+    yield* fixture.bus.publish(SessionEvent.Tool.Called, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      id: "tool",
+      input: {},
+      executed: false,
+    })
+    yield* fixture.bus.publish(SessionEvent.Tool.Success, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      id: "tool",
+      content: [{ type: "text", text: "output" }],
+      executed: false,
+    })
+    yield* fixture.bus.publish(SessionEvent.Step.Failed, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      error: { type: "unknown", message: "fixture" },
+    })
+    const rows = yield* fixtureRows(fixture.db, fixture.raw)
+    const record: ContextRecord = {
+      id: "drop",
+      kind: "dropItem",
+      unit: "c",
+      target: { messageID: assistant, callID: "tool" },
+    }
+    const result = validate(
+      {
+        base: fixture.revision,
+        author: { kind: "operator" },
+        records: [record, { id: "c", kind: "carrier", anchor: fixture.target.id, text: "summary" }],
+      },
+      {
+        rows,
+        entries: [],
+        owner: "icm",
+        newest: started.durable.seq,
+        bound: rows.find((row) => row.message.id === assistant),
+        goals: [],
+        commits: 0,
+      },
+    )
+    expect(result.rejected).toEqual([])
+    yield* fixture.bus.publish(AcfContextEvent.Committed, {
+      ...input(fixture.revision, { id: assistant, seq: started.durable.seq }),
+      records: ContextRecords.resolve(result.records, rows),
+    })
+    expect((yield* fixture.store.records(id))[0]).toMatchObject({
+      id: "drop",
+      unit: "c",
+      anchorSeq: fixture.target.seq,
+      targets: [assistant],
+      authorMessageID: assistant,
+      authorSeq: started.durable.seq,
+    })
+    expect((yield* fixture.store.records(id, { bodies: true }))[0]?.record).toEqual(record)
+  }),
+)
+
+it.effect("a released record stays released after a later author's redundant retirement and suffix undo", () =>
+  Effect.gen(function* () {
+    const fixture = yield* enrolled()
+    const record: ContextRecord = {
+      kind: "omit",
+      id: "old",
+      intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }],
+    }
+    yield* fixture.bus.publish(AcfContextEvent.Committed, input(fixture.revision, fixture.target, [{ record }]))
+    const released = yield* fixture.bus.publish(AcfContextEvent.Released, { sessionID: id, owner: "icm" })
+    yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: id, owner: "icm" })
+    const activation = yield* fixture.bus.publish(AcfContextEvent.Enrolled, {
+      sessionID: id,
+      owner: "icm",
+      api: 1,
+      template,
+    })
+    const late = yield* fixture.bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "later author" })
+    const author = { id: SessionMessage.ID.fromEvent(late.id), seq: late.durable.seq }
+    yield* fixture.bus.publish(AcfContextEvent.Committed, { ...input(activation.durable.seq, author), retire: ["old"] })
+    yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: author.id })
+    yield* undo(fixture.db)
+    expect((yield* fixture.store.records(id))[0]?.retired).toEqual({ reason: "released", rev: released.durable.seq })
+  }),
+)
+
+it.effect("monotone retiring authors keep the first attribution across a revert between them", () =>
+  Effect.gen(function* () {
+    const fixture = yield* enrolled()
+    const original = yield* fixture.bus.publish(
+      AcfContextEvent.Committed,
+      input(fixture.revision, fixture.target, [
+        { record: { kind: "omit", id: "old", intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }] } },
+      ]),
+    )
+    const first = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+      ...input(original.durable.seq, fixture.author),
+      retire: ["old"],
+    })
+    const late = yield* fixture.bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "later author" })
+    const author = { id: SessionMessage.ID.fromEvent(late.id), seq: late.durable.seq }
+    yield* fixture.bus.publish(AcfContextEvent.Committed, { ...input(first.durable.seq, author), retire: ["old"] })
+    yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: author.id })
+    yield* undo(fixture.db)
+    expect((yield* fixture.store.records(id))[0]?.retired).toEqual({ reason: "owner", rev: first.durable.seq })
+  }),
+)
+
+it.effect("an older operator binding replaces a tool-call retirement and survives exactly its author suffix", () =>
+  Effect.gen(function* () {
+    const fixture = yield* enrolled()
+    const original = yield* fixture.bus.publish(
+      AcfContextEvent.Committed,
+      input(fixture.revision, fixture.target, [
+        { record: { kind: "omit", id: "old", intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }] } },
+      ]),
+    )
+    const assistant = SessionMessage.ID.make("msg_inflight_retirer")
+    const tool = yield* fixture.bus.publish(SessionEvent.Step.Started, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      agent: Agent.ID.make("build"),
+      model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
+      started: 0,
+    })
+    yield* fixture.bus.publish(SessionEvent.Tool.Input.Started, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      id: "retire",
+      name: "compress",
+    })
+    yield* fixture.bus.publish(SessionEvent.Tool.Called, {
+      sessionID: id,
+      assistantMessageID: assistant,
+      id: "retire",
+      input: {},
+      executed: false,
+    })
+    const newer = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+      ...input(original.durable.seq, { id: assistant, seq: tool.durable.seq }),
+      author: { kind: "tool-call", messageID: assistant, seq: tool.durable.seq },
+      retire: ["old"],
+    })
+    const older = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+      ...input(newer.durable.seq, fixture.author),
+      retire: ["old"],
+    })
+    expect((yield* fixture.store.records(id))[0]?.retired).toEqual({ reason: "owner", rev: older.durable.seq })
+    yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: assistant })
+    yield* undo(fixture.db)
+    expect((yield* fixture.store.records(id))[0]?.retired).toEqual({ reason: "owner", rev: older.durable.seq })
+    yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: fixture.author.id })
+    yield* undo(fixture.db)
+    expect((yield* fixture.store.records(id))[0]?.retired).toBeUndefined()
+  }),
+)
+
+for (const complete of [true, false])
+  it.effect(`the complete retirement plan survives a suffix cut; legacy-plan control ${!complete}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* enrolled()
+      // Historical row-authored records survive deletion of the later operator and in-flight authors.
+      const original = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(fixture.revision, fixture.target, [
+          { record: { kind: "omit", id: "a", intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }] } },
+          {
+            record: { kind: "carrier", id: "b", anchor: fixture.target.id, text: "summary" },
+            anchorSeq: fixture.target.seq,
+          },
+        ]),
+        author: { kind: "import", messageID: fixture.target.id, seq: fixture.target.seq },
+        supersede: [{ by: "b", ids: ["a"] }],
+      })
+      const assistant = SessionMessage.ID.make("msg_plan_retirer")
+      const started = yield* fixture.bus.publish(SessionEvent.Step.Started, {
+        sessionID: id,
+        assistantMessageID: assistant,
+        agent: Agent.ID.make("build"),
+        model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
+        started: 0,
+      })
+      yield* fixture.bus.publish(SessionEvent.Tool.Input.Started, {
+        sessionID: id,
+        assistantMessageID: assistant,
+        id: "retire",
+        name: "compress",
+      })
+      yield* fixture.bus.publish(SessionEvent.Tool.Called, {
+        sessionID: id,
+        assistantMessageID: assistant,
+        id: "retire",
+        input: {},
+        executed: false,
+      })
+      const newer = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(original.durable.seq, { id: assistant, seq: started.durable.seq }),
+        author: { kind: "tool-call", messageID: assistant, seq: started.durable.seq },
+        retire: ["b"],
+      })
+      const seqs = new Map([
+        [fixture.target.id, fixture.target.seq],
+        [fixture.author.id, fixture.author.seq],
+        [assistant, started.durable.seq],
+      ])
+      const rows = (yield* fixture.raw.messages({ sessionID: id, order: "asc" })).map((message) => ({
+        message,
+        seq: seqs.get(message.id)!,
+      }))
+      const request = { base: newer.durable.seq, author: { kind: "operator" }, records: [], retire: ["a"] } as const
+      const result = validate(request, {
+        rows,
+        entries: (yield* fixture.store.records(id, { bodies: true })).map((record) => record.entry!),
+        owner: "icm",
+        newest: started.durable.seq,
+        bound: rows.find((row) => row.message.id === fixture.author.id),
+        goals: [],
+        commits: 2,
+      })
+      expect(result.rejected).toEqual([])
+      expect(result.retire).toEqual(["a", "b"])
+      expect(result.closure).toEqual([]) // b is already retired, but its stamp must still be reached.
+      const plan = complete ? result : { retire: [...request.retire, ...result.closure] }
+      const older = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(newer.durable.seq, fixture.author),
+        ...ContextRecords.retire(request, plan),
+      })
+      yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: assistant })
+      yield* undo(fixture.db)
+      const records = yield* fixture.store.records(id)
+      expect(records.find((record) => record.id === "a")!.retired).toEqual({ reason: "owner", rev: older.durable.seq })
+      const consumer = records.find((record) => record.id === "b")!
+      expect(consumer.retired).toEqual(complete ? { reason: "closure", rev: older.durable.seq } : undefined)
+      if (!complete) return
+      // M1c owns computing the content-change walk; the writer must permanently upgrade every reached stamp.
+      const changed = yield* fixture.bus.publish(AcfContextEvent.Retired, {
+        sessionID: id,
+        ids: ["a", "b"],
+        reason: "content-changed",
+      })
+      yield* fixture.bus.publish(AcfContextEvent.Retired, { sessionID: id, ids: ["a", "b"], reason: "content-changed" })
+      yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: fixture.author.id })
+      yield* undo(fixture.db)
+      expect((yield* fixture.store.records(id)).map((record) => record.retired)).toEqual([
+        { reason: "content-changed", rev: changed.durable.seq },
+        { reason: "content-changed", rev: changed.durable.seq },
+      ])
+    }),
+  )
+
+for (const reason of ["owner", "closure"] as const)
+  it.effect(`equal retiring authors retain the existing ${reason} reason and revision`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* enrolled()
+      const original = yield* fixture.bus.publish(
+        AcfContextEvent.Committed,
+        input(fixture.revision, fixture.target, [
+          { record: { kind: "omit", id: "old", intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }] } },
+        ]),
+      )
+      const first = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(original.durable.seq, fixture.author),
+        ...(reason === "owner" ? { retire: ["old"] } : { closure: ["old"] }),
+      })
+      yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(first.durable.seq, fixture.author),
+        ...(reason === "owner" ? { closure: ["old"] } : { retire: ["old"] }),
+      })
+      expect((yield* fixture.store.records(id))[0]?.retired).toEqual({ reason, rev: first.durable.seq })
+    }),
+  )
 
 it.effect("every message child-key lookup uses its leading index and the scan control fails the same check", () =>
   Effect.gen(function* () {
@@ -694,6 +1209,10 @@ it.effect("load APIs read unretired metadata and only selected body entries with
       ["old", true],
       ["new", false],
     ])
+    expect((yield* fixture.store.selections(id)).map((row) => [row.id, row.masked])).toEqual([
+      ["old", true],
+      ["new", false],
+    ])
     expect(queries).toHaveLength(1)
     const rendered = new SQLiteDialect().sqlToQuery(queries[0]!).sql
     expect(rendered).not.toContain('"body"')
@@ -748,12 +1267,36 @@ test("context state, exact bodies and label map survive an actual cold database 
       text: "summary",
       meta: { cold: true },
     }
+    const omit: ContextRecord = {
+      kind: "omit",
+      id: "cold-omit",
+      unit: "cold",
+      intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }],
+    }
+    const rows = yield* fixtureRows(fixture.db, fixture.raw)
+    const result = validate(
+      { base: fixture.revision, author: { kind: "operator" }, records: [omit, record] },
+      {
+        rows,
+        entries: [],
+        owner: "icm",
+        newest: fixture.author.seq,
+        bound: rows.find((row) => row.message.id === fixture.author.id),
+        goals: [],
+        commits: 0,
+      },
+    )
+    expect(result.rejected).toEqual([])
     yield* fixture.bus.publish(AcfContextEvent.Committed, {
-      ...input(fixture.revision, fixture.author, [
-        { record, anchorSeq: fixture.target.seq, anchorTime: DateTime.makeUnsafe(7) },
-      ]),
+      ...input(fixture.revision, fixture.author),
+      records: ContextRecords.resolve(result.records, rows),
       state: { version: 3, blob: { restored: true } },
     })
+    yield* fixture.db
+      .update(ContextSessionTable)
+      .set({ fork_parent: Session.ID.make("ses_cold_parent"), fork_through: -1 })
+      .where(eq(ContextSessionTable.session_id, id))
+      .run()
     yield* fixture.db
       .insert(ContextLabelTable)
       .values({ session_id: id, message_id: fixture.target.id, ordinal: 92 })
@@ -773,7 +1316,10 @@ test("context state, exact bodies and label map survive an actual cold database 
     }
   }).pipe(Effect.scoped, Effect.provide(graph), Effect.runPromise)
   expect(second).toEqual(first)
-  const record = second.records[0]!.record
+  const record = second.records.find((entry) => entry.id === "cold")?.record
   if (record?.kind !== "carrier") throw new Error("Missing cold carrier body")
   expect(second.labels).toEqual([{ messageID: record.anchor, ordinal: 92 }])
+  expect(second.session?.fork).toEqual({ parent: Session.ID.make("ses_cold_parent"), through: -1 })
+  expect(second.records[0]?.unit).toBe("cold")
+  expect(second.records[0]?.omission?.keep).toEqual([])
 })

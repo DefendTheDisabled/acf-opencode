@@ -61,6 +61,7 @@ export const registerIntegrationPolicy = Effect.fn(function* (input: {
         reload: () => input.skill?.reload() ?? Effect.void,
       },
       permission: {
+        defaults: () => Effect.die("unused permission.defaults"),
         hook: () => Effect.succeed({ dispose: Effect.void }),
         list: () => Effect.die("unused permission.list"),
         get: () => Effect.die("unused permission.get"),

@@ -24,7 +24,7 @@ import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { complement, contains, omitted } from "../../../src/acf/context/intervals.js"
 import { ordinals, plan } from "../../../src/acf/context/labels.js"
-import { present, type PresentOptions } from "../../../src/acf/context/present.js"
+import { applies, present, type PresentOptions } from "../../../src/acf/context/present.js"
 import { closure, goals, keepOnly, live, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
 import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
@@ -37,6 +37,7 @@ export interface Snapshot {
   released: boolean
   template: LabelTemplate | null
   state?: OwnerState
+  fork?: View["fork"]
   entries: readonly RecordEntry[]
   commits: readonly CommitView[]
   imported: readonly LabelOrdinal[]
@@ -111,11 +112,15 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     if (boundary === undefined) return present(state.rows, state.entries, { ...settings, template: state.template })
     const population = select(state.rows, boundary)
     const skipped = new Set(population.skipped)
-    return present(state.rows, state.entries, {
-      ...settings,
-      population: { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER },
-      template: state.template,
-    }).filter((row) => !skipped.has(row.seq))
+    return present(
+      state.rows.filter((row) => !skipped.has(row.seq)),
+      state.entries,
+      {
+        ...settings,
+        population: { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER },
+        template: state.template,
+      },
+    )
   }
   const domainFor = (caller: string): ContextDomain => ({
     async register(input) {
@@ -146,6 +151,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         revision: state.revision,
         ...(state.owner ? { owner: state.owner } : {}),
         released: state.released,
+        ...(state.fork ? { fork: state.fork } : {}),
         ...(settings.boundary === undefined ? {} : { population: select(state.rows, settings.boundary) }),
         rows: rows.map((row) => {
           const id = row.message.id
@@ -172,6 +178,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           supersedes: entry.supersedes,
           masked: masked.has(entry.record.id),
           ...(entry.anchorSeq === undefined ? {} : { anchorSeq: entry.anchorSeq }),
+          ...(entry.unit === undefined ? {} : { unit: entry.unit }),
           ...(entry.retired ? { retired: entry.retired } : {}),
           ...(entry.record.meta === undefined ? {} : { meta: entry.record.meta }),
           ...(settings.bodies ? { record: entry.record } : {}),
@@ -222,18 +229,22 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const author = state.rows.find((row) => row.message.id === authorID)!
       state.owner = caller
       state.revision = revision
-      const retired = new Set([...(input.retire ?? []), ...result.closure])
+      const retired = new Set(result.retire)
+      const authors = new Map(state.commits.map((commit) => [commit.revision, commit.authorSeq]))
       state.entries = [...state.entries, ...result.records.map((entry) => ({ ...entry, createdSeq: revision }))].map(
-        (entry) =>
-          retired.has(entry.record.id)
-            ? {
-                ...entry,
-                retired: {
-                  rev: revision,
-                  reason: input.retire?.includes(entry.record.id) ? ("owner" as const) : ("closure" as const),
-                },
-              }
-            : entry,
+        (entry) => {
+          if (!retired.has(entry.record.id)) return entry
+          if (entry.retired && ["released", "content-changed"].includes(entry.retired.reason)) return entry
+          // Owner/closure stamps name surviving commits; compare author order, not event/revision order.
+          if (entry.retired && authors.get(entry.retired.rev)! <= author.seq) return entry
+          return {
+            ...entry,
+            retired: {
+              rev: revision,
+              reason: input.retire?.includes(entry.record.id) ? ("owner" as const) : ("closure" as const),
+            },
+          }
+        },
       )
       if (input.state !== undefined) state.state = input.state
       if (input.labels !== undefined) state.template = input.labels
@@ -374,18 +385,21 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       ]
       const owner = active()
       const population = select(state.rows, input.boundary)
+      const range = { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER }
       const seqs = new Map(state.rows.map((row) => [row.message.id, row.seq]))
       const omissions = omitted(
-        live(state.entries).flatMap((entry) =>
-          entry.effective.kind === "omit"
-            ? [
-                {
-                  intervals: entry.effective.intervals,
-                  keep: (entry.effective.keep ?? []).flatMap((id) => (seqs.has(id) ? [seqs.get(id)!] : [])),
-                },
-              ]
-            : [],
-        ),
+        live(state.entries)
+          .filter((entry) => applies(entry, range))
+          .flatMap((entry) =>
+            entry.effective.kind === "omit"
+              ? [
+                  {
+                    intervals: entry.effective.intervals,
+                    keep: (entry.effective.keep ?? []).flatMap((id) => (seqs.has(id) ? [seqs.get(id)!] : [])),
+                  },
+                ]
+              : [],
+          ),
       )
       const prepared: PreparedInput = {
         ...input,
@@ -435,7 +449,15 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     /** Models a target-content mismatch detected by Core, not an owner retirement. */
     async retire(ids: readonly string[]) {
-      const retired = new Set([...ids, ...closure(state.entries, ids)])
+      const reached = new Set([...ids, ...closure(state.entries, ids)])
+      const retired = new Set(
+        state.entries
+          .filter(
+            (entry) =>
+              reached.has(entry.record.id) && !["released", "content-changed"].includes(entry.retired?.reason ?? ""),
+          )
+          .map((entry) => entry.record.id),
+      )
       state.revision = next()
       state.entries = state.entries.map((entry) =>
         retired.has(entry.record.id)

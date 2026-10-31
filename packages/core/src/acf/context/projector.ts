@@ -1,6 +1,6 @@
 export * as ContextProjector from "./projector.js"
 
-import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm"
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm"
 import { Array, DateTime, Effect, Schema } from "effect"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { ContextRecord } from "@opencode/plugin/effect/acf-context"
@@ -78,6 +78,7 @@ export const register = Effect.fn("ContextProjector.register")(function* (
           owner: data.owner,
           kind: item.kind,
           targets: item.targets,
+          omission: item.omission,
           body: {
             record,
             ...(keep ? { keep } : {}),
@@ -90,6 +91,7 @@ export const register = Effect.fn("ContextProjector.register")(function* (
           ordinal,
           anchor_seq: item.anchorSeq,
           anchor_time: item.anchorTime === undefined ? undefined : DateTime.toEpochMillis(item.anchorTime),
+          unit: item.unit,
           supersedes: supersedes.get(item.id) ?? [],
           target_message_id: withholding ? record.target.messageID : item.targets.length === 1 ? item.targets[0] : null,
           content_hash: item.contentHash,
@@ -98,16 +100,30 @@ export const register = Effect.fn("ContextProjector.register")(function* (
       })
       for (const chunk of Array.chunksOf(rows, 500))
         yield* db.insert(ContextRecordTable).values(chunk).run().pipe(Effect.orDie)
+      // No new attribution column: the existing composite commit PK resolves the prior retiring author.
+      // Strictly earlier wins; equal authors leave the existing reason/revision untouched.
+      const earlier = or(
+        isNull(ContextRecordTable.retired_rev),
+        sql`(SELECT author_seq FROM _acf_context_commit AS retiring
+          WHERE retiring.session_id = ${ContextRecordTable.session_id}
+            AND retiring.revision = ${ContextRecordTable.retired_rev}) > ${data.author.seq}`,
+      )
+      const retiring = new Set(data.retire)
       for (const [ids, reason] of [
         [data.retire, "owner"],
-        [data.closure.filter((id) => !data.retire.includes(id)), "closure"],
+        [data.closure.filter((id) => !retiring.has(id)), "closure"],
       ] as const) {
         for (const chunk of Array.chunksOf(ids, 500))
           yield* db
             .update(ContextRecordTable)
             .set({ retired_rev: revision, retired_reason: reason })
             .where(
-              and(eq(ContextRecordTable.session_id, data.sessionID), inArray(ContextRecordTable.id, chunk), reversible),
+              and(
+                eq(ContextRecordTable.session_id, data.sessionID),
+                inArray(ContextRecordTable.id, chunk),
+                reversible,
+                earlier,
+              ),
             )
             .run()
             .pipe(Effect.orDie)
@@ -139,6 +155,8 @@ export const register = Effect.fn("ContextProjector.register")(function* (
     }),
   )
 
+  // Reversible owner/closure attribution belongs to Committed, whose revision names an author-bearing commit.
+  // The standalone lifecycle path is for content-changed retirement; retain the CP's wider internal reason schema.
   yield* bus.project(AcfContextEvent.Retired, (event) =>
     Effect.gen(function* () {
       for (const chunk of Array.chunksOf(event.data.ids, 500))
@@ -149,7 +167,7 @@ export const register = Effect.fn("ContextProjector.register")(function* (
             and(
               eq(ContextRecordTable.session_id, event.data.sessionID),
               inArray(ContextRecordTable.id, chunk),
-              event.data.reason === "owner" || event.data.reason === "closure" ? reversible : undefined,
+              reversible,
             ),
           )
           .run()

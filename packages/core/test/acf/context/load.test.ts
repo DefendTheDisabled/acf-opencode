@@ -23,7 +23,7 @@ const b = Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.ma
 const metadata = Effect.fn(function* (host: Effect.Success<ReturnType<typeof seed>>) {
   const records = yield* ContextStore.records(host.db, host.sessionID, { bodies: true, unretired: true })
   return records.map((entry): ContextLoad.Metadata => {
-    if (entry.kind !== "omit") return { ...entry, kind: entry.kind }
+    if (entry.kind !== "omit") return { ...entry, kind: entry.kind, omission: undefined }
     if (entry.entry?.effective.kind !== "omit") throw new Error("missing fixture omit")
     return {
       ...entry,

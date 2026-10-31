@@ -20,7 +20,9 @@ export interface RecordEntry {
   readonly authorSeq: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
+  /** Carrier anchor, also resolved onto linked records at commit; independent of the carrier's later liveness. */
   readonly anchorSeq?: number
+  readonly unit?: string
   readonly anchorTime?: SessionMessage.Info["time"]["created"]
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: number }
 }
@@ -53,9 +55,12 @@ const target = Schema.Struct({
   ordinal: Schema.optional(Schema.Number),
 })
 const base = { id: Schema.NonEmptyString, meta: Schema.optional(Schema.Unknown) }
+// Kind, type and same-batch carrier identity are checked together below; this is not an opaque meta field.
+const unit = { unit: Schema.optional(Schema.Unknown) }
 const record = Schema.Union([
   Schema.Struct({
     ...base,
+    ...unit,
     kind: Schema.Literal("omit"),
     intervals: Schema.Array(interval),
     keep: Schema.optional(Schema.Array(id)),
@@ -63,6 +68,7 @@ const record = Schema.Union([
   Schema.Struct({ ...base, kind: Schema.Literal("carrier"), anchor: id, text: Schema.String }),
   Schema.Struct({
     ...base,
+    ...unit,
     kind: Schema.Literal("replace"),
     target,
     field: Schema.Literals(["text", "tool.input", "tool.output"]),
@@ -71,6 +77,7 @@ const record = Schema.Union([
   }),
   Schema.Struct({
     ...base,
+    ...unit,
     kind: Schema.Literal("dropItem"),
     target: Schema.Struct({ messageID: id, callID: Schema.String }),
   }),
@@ -165,11 +172,13 @@ export const live = (entries: readonly RecordEntry[]) => {
   return entries.filter((item) => !item.retired && !masked.has(item.record.id))
 }
 
+/** All reached consumers, including already-retired ones, excluding the explicit roots.
+ * This is an attribution walk; validate().closure separately reports only newly retired records. */
 export function closure(entries: readonly RecordEntry[], ids: readonly string[]): string[] {
   const closed = new Set(ids)
   for (;;) {
     const before = closed.size
-    for (const entry of entries.filter((entry) => !entry.retired)) {
+    for (const entry of entries) {
       if (entry.supersedes.some((id) => closed.has(id))) closed.add(entry.record.id)
       if (entry.effective.kind !== "carrier") continue
       if (
@@ -202,6 +211,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       rejected: [{ code: "schema" } satisfies Rejection],
       normalized,
       records: [] as RecordEntry[],
+      retire: [] as string[],
       closure: [] as string[],
     }
   const byid = new Map(context.rows.map((row) => [row.message.id, row]))
@@ -209,8 +219,8 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
   const importing = input.author.kind === "import" ? (input as ImportCommitInput) : undefined
   if (importing && !Array.isArray(importing.groups)) add("schema", undefined, "import requires groups")
   const submitted = new Map(input.records.map((item) => [item?.id, item]))
-  const historical = new Map<string, { author: ImportAuthor; anchors: readonly SessionMessage.ID[] }[]>()
-  for (const group of importing?.groups ?? []) {
+  const historical = new Map<string, { author: ImportAuthor; anchors: readonly SessionMessage.ID[]; group: number }[]>()
+  for (const [index, group] of (importing?.groups ?? []).entries()) {
     const anchors = [
       ...new Set(
         group.records.flatMap((id) => {
@@ -221,7 +231,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     ]
     for (const id of group.records) {
       const entries = historical.get(id) ?? []
-      entries.push({ author: group.author, anchors })
+      entries.push({ author: group.author, anchors, group: index })
       historical.set(id, entries)
     }
   }
@@ -283,6 +293,16 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     }
     if (ids.has(item.id) || known.has(item.id)) add("duplicate-id", item.id)
     ids.add(item.id)
+    const supplied = item as { readonly unit?: unknown }
+    const linked = typeof supplied.unit === "string" ? submitted.get(supplied.unit) : undefined
+    if ("unit" in supplied && item.kind !== "omit" && item.kind !== "replace" && item.kind !== "dropItem")
+      add("schema", item.id, "unit is only valid on omit, replace and dropItem")
+    if (supplied.unit !== undefined && (!linked || linked.kind !== "carrier"))
+      add("schema", item.id, "unit must name a carrier new in this commit")
+    if (supplied.unit !== undefined && item.kind === "replace" && item.recoverable)
+      add("schema", item.id, "a recoverable replacement cannot belong to a unit")
+    // All new records acquire context.owner below; a unit cannot cross owners. A self-reference on an
+    // allowed kind necessarily names a non-carrier, while a carrier's own unit field is forbidden above.
     const groups = historical.get(item.id) ?? []
     if (input.author.kind === "import" && groups.length !== 1)
       add("unknown-author", item.id, "one historical group required")
@@ -364,7 +384,8 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       if (!settled(row.message)) add("not-settled", item.id)
       if (!range && bound && (bound.strict ? row.seq >= bound.row.seq : row.seq > bound.row.seq))
         add("after-author", item.id)
-      if (item.kind !== "omit" && protecteds.has(row.message.id)) add("keep-only-target", item.id)
+      if ((item.kind === "replace" || item.kind === "dropItem") && protecteds.has(row.message.id))
+        add("keep-only-target", item.id)
     }
     if (item.kind === "dropItem" || item.kind === "replace") {
       const message = targets[0]?.message
@@ -428,8 +449,22 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
         supersedes: input.supersede?.filter((entry) => entry.by === item.id).flatMap((entry) => entry.ids) ?? [],
         ...(item.kind === "carrier"
           ? { anchorSeq: targets[0]?.seq, anchorTime: targets[0]?.message.time.created }
-          : {}),
+          : (item.kind === "omit" || item.kind === "replace" || item.kind === "dropItem") &&
+              typeof supplied.unit === "string"
+            ? { unit: supplied.unit, anchorSeq: linked?.kind === "carrier" ? byid.get(linked.anchor)?.seq : undefined }
+            : {}),
       })
+  }
+  const created = new Map(records.map((entry) => [entry.record.id, entry]))
+  for (const entry of records) {
+    if (entry.unit === undefined) continue
+    const carrier = created.get(entry.unit)
+    if (
+      !carrier ||
+      entry.authorMessageID !== carrier.authorMessageID ||
+      (importing && historical.get(entry.record.id)?.[0]?.group !== historical.get(entry.unit)?.[0]?.group)
+    )
+      add("schema", entry.record.id, "a unit shares its carrier's author and import group")
   }
   for (const group of importing?.groups ?? [])
     for (const id of group.records) if (!submitted.has(id)) add("unknown-target", id, "import group")
@@ -483,5 +518,15 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     map.add(label.messageID)
     ordinals.add(label.ordinal)
   }
-  return { rejected, normalized, records, closure: closure([...context.entries, ...records], retire) }
+  const entries = [...context.entries, ...records]
+  const reached = closure(entries, retire)
+  const previous = new Set(entries.filter((entry) => entry.retired).map((entry) => entry.record.id))
+  return {
+    rejected,
+    normalized,
+    records,
+    /** Apply every reached stamp, including earlier-author re-attribution of an already-retired consumer. */
+    retire: [...new Set([...retire, ...reached])],
+    closure: reached.filter((id) => !previous.has(id)),
+  }
 }

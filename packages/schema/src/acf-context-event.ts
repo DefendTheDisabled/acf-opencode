@@ -45,10 +45,17 @@ export const Committed = Event.durable({
         kind: Schema.Literals(["omit", "carrier", "replace", "dropItem", "hideCarrier"]),
         body: Schema.Unknown,
         targets: Schema.Array(SessionMessage.ID),
+        omission: optional(
+          Schema.Struct({
+            intervals: Schema.Array(Schema.Struct({ lo: Schema.Int, hi: Schema.Int })),
+            keep: Schema.Array(Schema.Int),
+          }),
+        ),
         authorMessageID: SessionMessage.ID,
         authorSeq: Schema.Int,
         anchorSeq: optional(Schema.Int),
         anchorTime: optional(DateTimeUtcFromMillis),
+        unit: optional(Schema.String),
         contentHash: optional(
           Schema.Array(
             Schema.Struct({
@@ -64,6 +71,7 @@ export const Committed = Event.durable({
       }),
     ),
     retire: Schema.Array(Schema.String),
+    // Complete derived stamp plan, including retired consumers; not CommitResult's newly-retired report.
     closure: Schema.Array(Schema.String),
     supersede: Schema.Array(Schema.Struct({ by: Schema.String, ids: Schema.Array(Schema.String) })),
     normalized: Schema.Array(Schema.Struct({ record: Schema.String, kept: Schema.Array(SessionMessage.ID) })),

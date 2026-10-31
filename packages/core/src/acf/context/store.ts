@@ -3,6 +3,7 @@ export * as ContextStore from "./store.js"
 import { and, asc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm"
 import { Context, DateTime, Effect, Layer } from "effect"
 import type { Session } from "@opencode/schema/session"
+import type { SessionMessage } from "@opencode/schema/session-message"
 import type {
   CommitView,
   LabelOrdinal,
@@ -12,7 +13,7 @@ import type {
 } from "@opencode/plugin/effect/acf-context"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Database } from "../../database/database.js"
-import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
+import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable, type Omission } from "./sql.js"
 import type { RecordEntry } from "./validate.js"
 
 type DB = Database.Interface["db"]
@@ -22,8 +23,8 @@ export const CONTEXT_SCHEMA_VERSION = 1
 export const ensure = (db: DB) =>
   Effect.forEach(
     [
-      "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS _acf_context_record (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, id TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, targets TEXT NOT NULL, body TEXT NOT NULL, author_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, created_seq INTEGER NOT NULL, commit_rev INTEGER NOT NULL, ordinal INTEGER NOT NULL, anchor_seq INTEGER, anchor_time INTEGER, supersedes TEXT NOT NULL, target_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, retired_rev INTEGER, retired_reason TEXT, content_hash TEXT, meta TEXT, PRIMARY KEY(session_id, id))",
+      "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
+      "CREATE TABLE IF NOT EXISTS _acf_context_record (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, id TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, targets TEXT NOT NULL, body TEXT NOT NULL, omission TEXT, author_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, created_seq INTEGER NOT NULL, commit_rev INTEGER NOT NULL, ordinal INTEGER NOT NULL, anchor_seq INTEGER, anchor_time INTEGER, unit TEXT, supersedes TEXT NOT NULL, target_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, retired_rev INTEGER, retired_reason TEXT, content_hash TEXT, meta TEXT, PRIMARY KEY(session_id, id))",
       "CREATE INDEX IF NOT EXISTS _acf_context_record_author_idx ON _acf_context_record(session_id, author_seq)",
       "CREATE INDEX IF NOT EXISTS _acf_context_record_target_idx ON _acf_context_record(session_id, target_message_id)",
       "CREATE INDEX IF NOT EXISTS _acf_context_record_author_message_idx ON _acf_context_record(author_message_id)",
@@ -48,15 +49,41 @@ export interface SessionState {
   readonly template: LabelTemplate | null
   readonly releasedSeq?: number
   readonly enrolledSeq: number
+  readonly fork?: { readonly parent: Session.ID; readonly through: number }
 }
 export interface StoredRecord extends RecordView {
   readonly owner: string
   readonly commitRev: number
   readonly commitOrdinal: number
   readonly anchorTime?: DateTime.Utc
+  /** Present for omit records; feed directly to intervals.omitted without loading a body or resolving row IDs. */
+  readonly omission?: Omission
   /** Only with bodies:true. Input for the frozen present/validate functions. */
   readonly entry?: RecordEntry
 }
+/** Unretired load inputs, including masked records. No covered-ID list, opaque meta or product bodies. */
+export type SelectionRecord = Omit<StoredRecord, "targets" | "meta" | "record" | "entry"> & {
+  /** Single-row target of any kind (carrier anchor, or a one-row omit too); inspect kind for body selection. */
+  readonly target?: SessionMessage.ID
+}
+
+type MetadataRow = Omit<typeof ContextRecordTable.$inferSelect, "targets" | "meta" | "body" | "content_hash">
+const describe = (row: MetadataRow, masked: ReadonlySet<string>): Omit<SelectionRecord, "target"> => ({
+  id: row.id,
+  kind: row.kind,
+  owner: row.owner,
+  ...(row.omission === null ? {} : { omission: row.omission }),
+  ...(row.author_message_id === null ? {} : { authorMessageID: row.author_message_id, authorSeq: row.author_seq }),
+  createdSeq: row.created_seq,
+  commitRev: row.commit_rev,
+  commitOrdinal: row.ordinal,
+  supersedes: row.supersedes,
+  masked: masked.has(row.id),
+  ...(row.anchor_seq === null ? {} : { anchorSeq: row.anchor_seq }),
+  ...(row.unit === null ? {} : { unit: row.unit }),
+  ...(row.anchor_time === null ? {} : { anchorTime: DateTime.makeUnsafe(row.anchor_time) }),
+  ...(row.retired_rev === null ? {} : { retired: { reason: row.retired_reason!, rev: row.retired_rev } }),
+})
 
 type EntryRow = Pick<
   typeof ContextRecordTable.$inferSelect,
@@ -68,6 +95,7 @@ type EntryRow = Pick<
   | "supersedes"
   | "anchor_seq"
   | "anchor_time"
+  | "unit"
   | "retired_rev"
   | "retired_reason"
 >
@@ -81,6 +109,7 @@ const entry = (row: EntryRow): RecordEntry => ({
   createdSeq: row.created_seq,
   supersedes: row.supersedes,
   ...(row.anchor_seq === null ? {} : { anchorSeq: row.anchor_seq }),
+  ...(row.unit === null ? {} : { unit: row.unit }),
   ...(row.anchor_time === null ? {} : { anchorTime: DateTime.makeUnsafe(row.anchor_time) }),
   ...(row.retired_rev === null ? {} : { retired: { reason: row.retired_reason!, rev: row.retired_rev } }),
 })
@@ -104,6 +133,9 @@ export const session = Effect.fn("ContextStore.session")(function* (db: DB, sess
     template: row.template,
     ...(row.released_seq === null ? {} : { releasedSeq: row.released_seq }),
     enrolledSeq: row.enrolled_seq,
+    ...(row.fork_parent === null || row.fork_through === null
+      ? {}
+      : { fork: { parent: row.fork_parent, through: row.fork_through } }),
   } satisfies SessionState
 })
 
@@ -132,24 +164,9 @@ export const records = Effect.fn("ContextStore.records")(function* (
     .map((row): StoredRecord => {
       const payload = row.body
       const record = payload?.record
-      const anchorTime = row.anchor_time === null ? undefined : DateTime.makeUnsafe(row.anchor_time)
-      const retired = row.retired_rev === null ? undefined : { reason: row.retired_reason!, rev: row.retired_rev }
       return {
-        id: row.id,
-        kind: row.kind,
-        owner: row.owner,
+        ...describe(row, masked),
         targets: row.targets,
-        ...(row.author_message_id === null
-          ? {}
-          : { authorMessageID: row.author_message_id, authorSeq: row.author_seq }),
-        createdSeq: row.created_seq,
-        commitRev: row.commit_rev,
-        commitOrdinal: row.ordinal,
-        supersedes: row.supersedes,
-        masked: masked.has(row.id),
-        ...(row.anchor_seq === null ? {} : { anchorSeq: row.anchor_seq }),
-        ...(anchorTime === undefined ? {} : { anchorTime }),
-        ...(retired ? { retired } : {}),
         ...(row.meta === null ? {} : { meta: row.meta.value }),
         ...(record && payload
           ? {
@@ -159,6 +176,32 @@ export const records = Effect.fn("ContextStore.records")(function* (
           : {}),
       }
     })
+})
+
+/** One indexed load read. Omitted populations can be large; do not parse their full covered-ID arrays per request. */
+export const selections = Effect.fn("ContextStore.selections")(function* (db: DB, sessionID: Session.ID) {
+  const {
+    body: _body,
+    content_hash: _hash,
+    targets: _targets,
+    meta: _meta,
+    ...columns
+  } = getTableColumns(ContextRecordTable)
+  const rows = yield* db
+    .select(columns)
+    .from(ContextRecordTable)
+    .where(and(eq(ContextRecordTable.session_id, sessionID), isNull(ContextRecordTable.retired_rev)))
+    .all()
+    .pipe(Effect.orDie)
+  const masked = new Set(rows.flatMap((row) => row.supersedes))
+  return rows
+    .sort((a, b) => a.created_seq - b.created_seq || a.ordinal - b.ordinal)
+    .map(
+      (row): SelectionRecord => ({
+        ...describe(row, masked),
+        ...(row.target_message_id === null ? {} : { target: row.target_message_id }),
+      }),
+    )
 })
 
 /** Selected bodies after live metadata/boundary filtering; empty selection performs no query. */
@@ -179,6 +222,7 @@ export const entries = (
           supersedes: ContextRecordTable.supersedes,
           anchor_seq: ContextRecordTable.anchor_seq,
           anchor_time: ContextRecordTable.anchor_time,
+          unit: ContextRecordTable.unit,
           retired_rev: ContextRecordTable.retired_rev,
           retired_reason: ContextRecordTable.retired_reason,
         })
@@ -223,6 +267,7 @@ export const commits = (db: DB, sessionID: Session.ID): Effect.Effect<readonly C
 
 export interface Interface {
   readonly session: (sessionID: Session.ID) => Effect.Effect<SessionState | undefined>
+  readonly selections: (sessionID: Session.ID) => Effect.Effect<readonly SelectionRecord[]>
   readonly records: (
     sessionID: Session.ID,
     options?: { readonly bodies?: boolean; readonly unretired?: boolean },
@@ -242,6 +287,7 @@ export const node = makeGlobalNode({
       yield* ensure(db)
       return {
         session: (id) => session(db, id),
+        selections: (id) => selections(db, id),
         records: (id, options) => records(db, id, options),
         entries: (id, ids) => entries(db, id, ids),
         labels: (id) => labels(db, id),
