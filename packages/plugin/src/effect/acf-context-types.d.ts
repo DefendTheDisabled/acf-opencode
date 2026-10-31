@@ -1,0 +1,294 @@
+import type { LLMRequest, Message } from "@opencode/ai/effect"
+import type { Agent } from "@opencode/schema/agent"
+import type { Model } from "@opencode/schema/model"
+import type { Session } from "@opencode/schema/session"
+import type { SessionMessage } from "@opencode/schema/session-message"
+import type { Effect, Scope } from "effect"
+
+export type Revision = number
+export interface SeqInterval {
+  readonly lo: number
+  readonly hi: number
+}
+export interface StoredRow {
+  readonly seq: number
+  readonly message: SessionMessage.Info
+}
+/** Presentation-only products are not stored SessionMessage rows (whose IDs must start with msg_). */
+export type CarrierMessage = Omit<SessionMessage.Synthetic, "id"> & { readonly id: `ctx_${string}` }
+export type PresentedMessage = SessionMessage.Info | CarrierMessage
+export interface PresentedRow {
+  readonly seq: number
+  readonly message: PresentedMessage
+}
+export interface LabelTemplate {
+  readonly emit: boolean
+  readonly separator: string
+  readonly open: string
+  readonly prefix: string
+  readonly blockPrefix: string
+  readonly minDigits: number
+  readonly close: string
+}
+export interface Target {
+  readonly messageID: SessionMessage.ID
+  readonly callID?: string
+  readonly ordinal?: number
+}
+interface RecordBase {
+  readonly id: string
+  readonly meta?: unknown
+}
+export type ContextRecord = RecordBase &
+  (
+    | {
+        readonly kind: "omit"
+        readonly intervals: readonly SeqInterval[]
+        readonly keep?: readonly SessionMessage.ID[]
+      }
+    | { readonly kind: "carrier"; readonly anchor: SessionMessage.ID; readonly text: string }
+    | {
+        readonly kind: "replace"
+        readonly target: Target
+        readonly field: "tool.output" | "tool.input" | "text" | "shell.output"
+        readonly value: string | Readonly<Record<string, unknown>>
+        readonly recoverable?: boolean
+      }
+    | { readonly kind: "dropItem"; readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string } }
+    | { readonly kind: "hideCarrier"; readonly carrier: string }
+  )
+export type Author =
+  | { readonly kind: "tool-call"; readonly messageID: SessionMessage.ID; readonly callID: string }
+  | { readonly kind: "preparation" }
+  | { readonly kind: "operator" }
+  | { readonly kind: "import"; readonly anchor: SessionMessage.ID }
+export type ImportAuthor =
+  | { readonly messageID: SessionMessage.ID; readonly callID: string }
+  | { readonly messageID: SessionMessage.ID }
+  | { readonly legacy: "own-row" }
+export interface OwnerState {
+  readonly version: number
+  readonly blob: unknown
+}
+export interface LabelOrdinal {
+  readonly messageID: SessionMessage.ID
+  readonly ordinal: number
+}
+export interface CommitInput {
+  readonly base: Revision
+  readonly author: Author
+  readonly records: readonly ContextRecord[]
+  readonly retire?: readonly string[]
+  readonly supersede?: readonly { readonly by: string; readonly ids: readonly string[] }[]
+  readonly state?: OwnerState
+  readonly delta?: unknown
+  readonly labels?: LabelTemplate | null
+  readonly groups?: readonly { readonly author: ImportAuthor; readonly records: readonly string[] }[]
+  readonly labelMap?: readonly LabelOrdinal[]
+  readonly dryRun?: boolean
+}
+export type RejectionCode =
+  | "stale-base"
+  | "released"
+  | "not-owner"
+  | "unknown-author"
+  | "unknown-target"
+  | "not-settled"
+  | "after-author"
+  | "keep-only-target"
+  | "not-local-terminal"
+  | "split-row"
+  | "duplicate-id"
+  | "duplicate-sibling"
+  | "anchor-absent"
+  | "empty-carrier"
+  | "import-not-empty"
+  | "schema"
+export interface Rejection {
+  readonly code: RejectionCode
+  readonly record?: string
+  readonly detail?: string
+}
+export interface Normalized {
+  readonly record: string
+  readonly kept: readonly SessionMessage.ID[]
+}
+export type CommitResult =
+  | {
+      readonly ok: true
+      readonly revision: Revision
+      readonly normalized?: readonly Normalized[]
+      readonly closure?: readonly string[]
+    }
+  | { readonly ok: false; readonly rejected: readonly Rejection[] }
+export interface RecordView {
+  readonly id: string
+  readonly kind: ContextRecord["kind"]
+  readonly targets: readonly SessionMessage.ID[]
+  readonly authorMessageID: SessionMessage.ID
+  readonly authorSeq: number
+  readonly createdSeq: number
+  readonly supersedes: readonly string[]
+  readonly anchorSeq?: number
+  readonly masked: boolean
+  readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: Revision }
+  readonly meta?: unknown
+  /** Present only with bodies:true; the exact submitted value, not its normalized working copy. */
+  readonly record?: ContextRecord
+}
+export interface CommitView {
+  readonly revision: Revision
+  readonly authorKind: Author["kind"]
+  readonly authorMessageID: SessionMessage.ID
+  readonly authorSeq: number
+  readonly delta?: unknown
+  readonly deltaStale: boolean
+  readonly normalized?: readonly Normalized[]
+}
+export interface ViewRow {
+  readonly seq: number
+  readonly id: SessionMessage.ID | `ctx_${string}`
+  readonly type: SessionMessage.Type
+  readonly keepOnly: boolean
+  readonly ordinal?: number
+}
+export interface View {
+  readonly revision: Revision
+  readonly owner?: string
+  readonly released: boolean
+  readonly rows: readonly ViewRow[]
+  readonly records: readonly RecordView[]
+  readonly commits: readonly CommitView[]
+  readonly template: LabelTemplate | null
+  readonly state?: OwnerState
+}
+export interface Reading {
+  readonly assistantMessageID: SessionMessage.ID
+  readonly revision?: Revision
+  readonly attempt?: number
+  readonly seq: number
+  readonly tokens: unknown
+}
+export interface PreRenderFacts {
+  readonly sessionID: Session.ID
+  readonly agent: Agent.ID
+  readonly model: Model.Ref
+  readonly apiModelID: string
+  readonly revision: Revision
+  readonly capacity: {
+    readonly context: number
+    readonly input: number
+    readonly output: number
+    readonly auto: boolean
+    readonly buffer: number
+    readonly ceiling: number
+  }
+  readonly reading?: Reading
+}
+export interface Source {
+  readonly row: SessionMessage.ID
+  readonly item?: number
+}
+/** Runtime identity, not parallel-array position. Includes sourced messages edited by hooks. */
+export type Sources = ReadonlyMap<Message, Source>
+export interface ProjectInput extends PreRenderFacts {
+  readonly assistantMessageID: SessionMessage.ID
+  readonly attempt: number
+  readonly request: LLMRequest
+  readonly sources: Sources
+}
+export interface Projection {
+  readonly figure: number
+  readonly overTrigger: boolean
+}
+export type FloorBatch = Omit<CommitInput, "author" | "groups" | "labelMap" | "dryRun">
+export type FloorInput = {
+  readonly sessionID: Session.ID
+  readonly revision: Revision
+  readonly projected: number
+  readonly tailSeq: number
+} & (
+  | { readonly mode: "prepare" }
+  | {
+      readonly mode: "late"
+      readonly target: number
+      readonly rejected: unknown
+      readonly counts?: { readonly input: number; readonly limit: number; readonly unit: "tokens" }
+    }
+)
+export interface FloorResult {
+  readonly commit?: FloorBatch
+  readonly fallback?: FloorBatch
+}
+export interface FloorOutcome {
+  readonly mode: "prepare" | "late"
+  readonly accepted: "commit" | "fallback" | "none"
+  readonly rejected?: readonly { readonly batch: "commit" | "fallback"; readonly rejections: readonly Rejection[] }[]
+}
+export interface PreparedInput {
+  readonly floor?: FloorOutcome
+  readonly sessionID: Session.ID
+  readonly assistantMessageID: SessionMessage.ID
+  readonly attempt: number
+  readonly revision: Revision
+  readonly intervals: readonly SeqInterval[]
+  readonly request: LLMRequest
+}
+export type LifecycleEvent =
+  | {
+      readonly type: "fork"
+      readonly sessionID: Session.ID
+      readonly parentID: Session.ID
+      readonly rows: ReadonlyArray<readonly [SessionMessage.ID, SessionMessage.ID]>
+    }
+  | {
+      readonly type: "revert"
+      readonly sessionID: Session.ID
+      readonly boundary: number
+      readonly deletedAssistantIDs: readonly SessionMessage.ID[]
+    }
+  | {
+      readonly type: "compaction" | "retired" | "release" | "import" | "reconcile"
+      readonly sessionID: Session.ID
+      readonly detail?: unknown
+    }
+export interface OwnerHooks {
+  readonly preRender: (facts: PreRenderFacts) => Effect.Effect<void>
+  readonly project: (input: ProjectInput) => Effect.Effect<Projection>
+  readonly floor: (input: FloorInput) => Effect.Effect<FloorResult>
+  readonly prepared: (input: PreparedInput) => Effect.Effect<void>
+  readonly lifecycle: (event: LifecycleEvent) => Effect.Effect<void>
+}
+export interface Registration {
+  readonly dispose: () => Effect.Effect<void>
+}
+export interface ContextApiIncompatible {
+  readonly _tag: "ContextApiIncompatible"
+  readonly core: number
+  readonly plugin: number
+}
+export interface RegisterInput {
+  readonly owner: string
+  readonly api: number
+  readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Effect.Effect<boolean>
+  readonly labels?: LabelTemplate | null
+  readonly hooks: OwnerHooks
+}
+export interface ContextDomain {
+  readonly register: (input: RegisterInput) => Effect.Effect<Registration, ContextApiIncompatible, Scope.Scope>
+  readonly view: (
+    sessionID: Session.ID,
+    options: { readonly presented: boolean; readonly since?: Revision; readonly bodies?: boolean },
+  ) => Effect.Effect<View>
+  readonly bodies: (
+    sessionID: Session.ID,
+    ids: readonly SessionMessage.ID[] | undefined,
+    options: { readonly presented: boolean },
+  ) => Effect.Effect<readonly PresentedMessage[]>
+  readonly commit: (sessionID: Session.ID, input: CommitInput) => Effect.Effect<CommitResult>
+  readonly readings: (sessionID: Session.ID, options: { readonly since?: number }) => Effect.Effect<readonly Reading[]>
+  readonly release: (sessionID: Session.ID) => Effect.Effect<void>
+  readonly reenroll: (
+    sessionID: Session.ID,
+  ) => Effect.Effect<{ readonly ok: true } | { readonly ok: false; readonly reason: "not-released" }>
+}

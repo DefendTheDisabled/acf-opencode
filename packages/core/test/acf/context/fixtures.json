@@ -1,0 +1,1427 @@
+{
+  "source": {
+    "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
+    "contract": "CP-ocp-097 v0.6 (96ba97a8)",
+    "schema": "packages/schema/src/session-message.ts:304",
+    "producers": ["packages/core/src/session/message-updater.ts", "packages/core/src/session/projector.ts:314"],
+    "note": "Synthetic data in real encoded storage shapes. No production session or credentials. time fields are epoch milliseconds, decoded by the real schema before any test. Tool outputs are Content arrays; executed:true denotes hosted tools."
+  },
+  "template": {
+    "emit": true,
+    "separator": "\n",
+    "open": "<icm-id>",
+    "prefix": "msg",
+    "blockPrefix": "b",
+    "minDigits": 4,
+    "close": "</icm-id>"
+  },
+  "rows": [
+    {
+      "seq": 0,
+      "message": {
+        "id": "msg_system",
+        "type": "system",
+        "text": "Instructions\n<icm-id>msg0000</icm-id>",
+        "time": { "created": 0 }
+      }
+    },
+    {
+      "seq": 1,
+      "message": {
+        "id": "msg_user",
+        "type": "user",
+        "text": "Hello\n<icm-id>msg0000</icm-id> inline <icm-id>msg10000</icm-id>!<icm-id>b1</icm-id>",
+        "files": [{ "data": "aGk=", "mime": "text/plain", "source": { "type": "inline" } }],
+        "time": { "created": 1 }
+      }
+    },
+    {
+      "seq": 2,
+      "message": {
+        "id": "msg_text",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [{ "type": "text", "text": "Answer\n<icm-id>msg0001</icm-id>", "native": { "signature": "proof" } }],
+        "time": { "created": 2, "completed": 3 }
+      }
+    },
+    {
+      "seq": 3,
+      "message": {
+        "id": "msg_tools",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          { "type": "text", "text": "Using tools" },
+          {
+            "type": "tool",
+            "id": "c1",
+            "name": "read",
+            "state": {
+              "status": "completed",
+              "input": { "path": "a" },
+              "content": [{ "type": "text", "text": "Output\n<icm-id>msg10000</icm-id>" }]
+            },
+            "time": { "created": 3, "completed": 4 }
+          },
+          {
+            "type": "tool",
+            "id": "c2",
+            "name": "read",
+            "state": {
+              "status": "completed",
+              "input": { "path": "b" },
+              "content": [
+                { "type": "text", "text": "B" },
+                { "type": "file", "uri": "media:fixture", "mime": "text/plain" }
+              ]
+            },
+            "time": { "created": 3, "completed": 4 }
+          }
+        ],
+        "time": { "created": 3, "completed": 4 }
+      }
+    },
+    {
+      "seq": 4,
+      "message": {
+        "id": "msg_shell",
+        "type": "shell",
+        "shellID": "sh_fixture",
+        "command": "echo hi",
+        "status": "exited",
+        "output": { "output": "hi", "cursor": 2, "size": 2, "truncated": false },
+        "time": { "created": 4, "completed": 5 }
+      }
+    },
+    { "seq": 5, "message": { "id": "msg_notice", "type": "synthetic", "text": "Notice", "time": { "created": 5 } } },
+    {
+      "seq": 6,
+      "message": {
+        "id": "msg_skill",
+        "type": "skill",
+        "skill": "skill_fixture",
+        "name": "fixture",
+        "text": "Skill",
+        "time": { "created": 6 }
+      }
+    },
+    {
+      "seq": 7,
+      "message": {
+        "id": "msg_location",
+        "type": "location-switched",
+        "location": { "directory": "C:/fixture" },
+        "time": { "created": 7 }
+      }
+    },
+    {
+      "seq": 8,
+      "message": {
+        "id": "msg_compaction",
+        "type": "compaction",
+        "status": "completed",
+        "reason": "manual",
+        "summary": "Checkpoint\n<icm-id>msg0000</icm-id>",
+        "time": { "created": 8 }
+      }
+    },
+    {
+      "seq": 9,
+      "message": { "id": "msg_agent", "type": "agent-switched", "agent": "build", "time": { "created": 9 } }
+    },
+    {
+      "seq": 10,
+      "message": {
+        "id": "msg_model",
+        "type": "model-switched",
+        "model": { "id": "model", "providerID": "test" },
+        "time": { "created": 10 }
+      }
+    },
+    { "seq": 11, "message": { "id": "msg_idle", "type": "idle", "outcome": "succeeded", "time": { "created": 11 } } },
+    {
+      "seq": 12,
+      "message": {
+        "id": "msg_background",
+        "type": "shell",
+        "shellID": "sh_background",
+        "command": "sleep",
+        "status": "exited",
+        "metadata": { "background": true },
+        "time": { "created": 12, "completed": 13 }
+      }
+    },
+    {
+      "seq": 13,
+      "message": {
+        "id": "msg_compacting",
+        "type": "compaction",
+        "status": "running",
+        "reason": "auto",
+        "summary": "",
+        "time": { "created": 13 }
+      }
+    },
+    {
+      "seq": 14,
+      "message": {
+        "id": "msg_reasoning",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [{ "type": "reasoning", "text": "Reason <icm-id>b1</icm-id>", "native": { "signature": "reason" } }],
+        "time": { "created": 14, "completed": 15 }
+      }
+    },
+    {
+      "seq": 15,
+      "message": {
+        "id": "msg_hosted",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "host",
+            "name": "search",
+            "executed": true,
+            "native": { "host": "result" },
+            "state": {
+              "status": "completed",
+              "input": {},
+              "content": [{ "type": "text", "text": "Hosted <icm-id>b1</icm-id>" }]
+            },
+            "time": { "created": 15, "completed": 16 }
+          }
+        ],
+        "time": { "created": 15, "completed": 16 }
+      }
+    },
+    {
+      "seq": 16,
+      "message": {
+        "id": "msg_error",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "bad",
+            "name": "read",
+            "state": { "status": "error", "input": {}, "error": { "type": "ToolError", "message": "error" } },
+            "time": { "created": 16, "completed": 17 }
+          }
+        ],
+        "time": { "created": 16, "completed": 17 }
+      }
+    },
+    {
+      "seq": 17,
+      "message": {
+        "id": "msg_mixed",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "local",
+            "name": "read",
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "Local" }] },
+            "time": { "created": 17, "completed": 18 }
+          },
+          {
+            "type": "tool",
+            "id": "host2",
+            "name": "search",
+            "executed": true,
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "Hosted" }] },
+            "time": { "created": 17, "completed": 18 }
+          }
+        ],
+        "time": { "created": 17, "completed": 18 }
+      }
+    },
+    {
+      "seq": 18,
+      "message": {
+        "id": "msg_unsettled",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "pending",
+            "name": "read",
+            "state": { "status": "running", "input": {}, "metadata": {} },
+            "time": { "created": 18 }
+          }
+        ],
+        "time": { "created": 18 }
+      }
+    },
+    { "seq": 19, "message": { "id": "msg_empty", "type": "user", "text": "", "time": { "created": 19 } } },
+    {
+      "seq": 20,
+      "message": {
+        "id": "msg_ignored",
+        "type": "synthetic",
+        "text": "Ignore",
+        "metadata": { "ignored": true },
+        "time": { "created": 20 }
+      }
+    },
+    {
+      "seq": 21,
+      "message": {
+        "id": "msg_goal_first",
+        "type": "synthetic",
+        "text": "Kickoff",
+        "metadata": { "source": "goal", "goalID": "g" },
+        "time": { "created": 21 }
+      }
+    },
+    {
+      "seq": 22,
+      "message": {
+        "id": "msg_goal_old",
+        "type": "synthetic",
+        "text": "Old goal",
+        "metadata": { "source": "goal", "goalID": "g" },
+        "time": { "created": 22 }
+      }
+    },
+    {
+      "seq": 23,
+      "message": {
+        "id": "msg_goal_new",
+        "type": "user",
+        "text": "New goal",
+        "metadata": { "source": "goal", "goalID": "g" },
+        "time": { "created": 23 }
+      }
+    },
+    {
+      "seq": 24,
+      "message": {
+        "id": "msg_tail",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [{ "type": "text", "text": "tail" }],
+        "time": { "created": 24, "completed": 25 }
+      }
+    },
+    {
+      "seq": 25,
+      "message": {
+        "id": "msg_author",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "execute",
+            "name": "execute-management",
+            "state": { "status": "running", "input": {}, "metadata": {} },
+            "time": { "created": 25 }
+          }
+        ],
+        "time": { "created": 25 }
+      }
+    },
+    {
+      "seq": 100,
+      "message": { "id": "msg_appended", "type": "synthetic", "text": "Appended later", "time": { "created": 100 } }
+    },
+    {
+      "seq": 26,
+      "message": {
+        "id": "msg_shell_result",
+        "type": "synthetic",
+        "text": "The following shell command was executed by the user:\n<shell id=\"sh_fixture\" state=\"completed\" command=\"echo hi\">\nhi\n</shell>",
+        "metadata": { "source": "shell", "shellID": "sh_fixture", "state": "completed", "truncated": false, "exit": 0 },
+        "time": { "created": 26 }
+      }
+    },
+    {
+      "seq": 101,
+      "message": {
+        "id": "msg_short_label",
+        "type": "user",
+        "text": "<icm-id>msg123</icm-id>\n<icm-id>msg0000</icm-id>",
+        "time": { "created": 101 }
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "all-record-kinds-and-strip-before-products",
+      "slice": "M1b",
+      "rows": ["msg_system", "msg_user", "msg_text", "msg_tools", "msg_shell", "msg_notice", "msg_author"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "tool-call", "messageID": "msg_author", "callID": "execute" },
+            "records": [
+              { "kind": "omit", "id": "o", "intervals": [{ "lo": 0, "hi": 1 }] },
+              { "kind": "carrier", "id": "b", "anchor": "msg_user", "text": "Summary\n<icm-id>b1</icm-id>" },
+              {
+                "kind": "replace",
+                "id": "t",
+                "target": { "messageID": "msg_text", "ordinal": 0 },
+                "field": "text",
+                "value": "Replacement <icm-id>msg0000</icm-id>"
+              },
+              {
+                "kind": "replace",
+                "id": "out",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.output",
+                "value": "Distilled <icm-id>b1</icm-id>"
+              },
+              {
+                "kind": "replace",
+                "id": "in",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.input",
+                "value": { "path": "redacted" }
+              },
+              { "kind": "dropItem", "id": "d", "target": { "messageID": "msg_tools", "callID": "c2" } },
+              {
+                "kind": "replace",
+                "id": "s",
+                "target": { "messageID": "msg_shell" },
+                "field": "shell.output",
+                "value": "short"
+              }
+            ]
+          },
+          "expect": { "ok": true, "normalized": [{ "record": "o", "kept": ["msg_system"] }], "closure": [] }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              { "id": "msg_system", "text": "Instructions\n<icm-id>msg0000</icm-id>" },
+              { "id": "ctx_b", "text": "Summary\n<icm-id>b1</icm-id>" },
+              { "id": "msg_text", "text": "Replacement <icm-id>msg0000</icm-id>", "proof": [null] },
+              {
+                "id": "msg_tools",
+                "tools": [
+                  {
+                    "id": "c1",
+                    "input": { "path": "redacted" },
+                    "content": [{ "type": "text", "text": "Distilled <icm-id>b1</icm-id>" }]
+                  }
+                ]
+              },
+              { "id": "msg_shell", "text": "short" },
+              { "id": "msg_notice", "text": "Notice" },
+              { "id": "msg_author" }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "tool-call", "messageID": "msg_author", "callID": "execute" },
+            "records": [{ "kind": "hideCarrier", "id": "h", "carrier": "b" }]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "present", "ids": ["msg_user", "ctx_b"], "expect": { "rows": [] } }
+      ]
+    },
+    {
+      "name": "every-echo-shape-and-proof",
+      "slice": "M1b",
+      "rows": ["msg_user", "msg_text", "msg_tools", "msg_reasoning", "msg_hosted"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "text": "Hello\n inline !" },
+              { "id": "msg_text", "text": "Answer\n", "proof": [null] },
+              {
+                "id": "msg_tools",
+                "tools": [
+                  { "id": "c1", "content": [{ "type": "text", "text": "Output\n" }] },
+                  {
+                    "id": "c2",
+                    "content": [
+                      { "type": "text", "text": "B" },
+                      { "type": "file", "uri": "media:fixture", "mime": "text/plain" }
+                    ]
+                  }
+                ]
+              },
+              { "id": "msg_reasoning", "text": "Reason <icm-id>b1</icm-id>" },
+              {
+                "id": "msg_hosted",
+                "tools": [{ "id": "host", "content": [{ "type": "text", "text": "Hosted <icm-id>b1</icm-id>" }] }]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "keep-only-goal-narrowing",
+      "slice": "M1a",
+      "rows": ["msg_goal_first", "msg_goal_old", "msg_goal_new", "msg_author"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "tool-call", "messageID": "msg_author", "callID": "execute" },
+            "records": [{ "kind": "omit", "id": "o", "intervals": [{ "lo": 21, "hi": 23 }] }],
+            "delta": { "saved": 10 }
+          },
+          "expect": { "ok": true, "normalized": [{ "record": "o", "kept": ["msg_goal_first", "msg_goal_new"] }] }
+        },
+        { "op": "view", "expect": { "commits": [{ "deltaStale": true }] } }
+      ]
+    },
+    {
+      "name": "operator-own-row",
+      "slice": "M1a",
+      "rows": ["msg_tools"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.output",
+                "value": "own"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        }
+      ]
+    },
+    {
+      "name": "operator-after-row",
+      "slice": "M1a",
+      "rows": ["msg_text", "msg_tools"],
+      "steps": [
+        { "op": "bind", "id": "msg_text" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.output",
+                "value": "after"
+              }
+            ]
+          },
+          "expectCodes": ["after-author"]
+        }
+      ]
+    },
+    {
+      "name": "tool-own-row",
+      "slice": "M1a",
+      "rows": ["msg_tools"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "tool-call", "messageID": "msg_tools", "callID": "c1" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.output",
+                "value": "own"
+              }
+            ]
+          },
+          "expectCodes": ["after-author"]
+        }
+      ]
+    },
+    {
+      "name": "stale-base",
+      "slice": "M1a",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "commit",
+          "base": -1,
+          "input": { "author": { "kind": "operator" }, "records": [], "state": { "version": 1, "blob": {} } },
+          "expectCodes": ["stale-base"]
+        }
+      ]
+    },
+    {
+      "name": "not-owner",
+      "slice": "M1a",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "commit",
+          "caller": "other",
+          "input": { "author": { "kind": "operator" }, "records": [] },
+          "expectCodes": ["not-owner"]
+        }
+      ]
+    },
+    {
+      "name": "unknown-author",
+      "slice": "M1a",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "tool-call", "messageID": "msg_user", "callID": "none" }, "records": [] },
+          "expectCodes": ["unknown-author"]
+        }
+      ]
+    },
+    {
+      "name": "unknown-target",
+      "slice": "M1a",
+      "rows": ["msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "replace", "id": "r", "target": { "messageID": "msg_missing" }, "field": "text", "value": "x" }
+            ]
+          },
+          "expectCodes": ["unknown-target"]
+        }
+      ]
+    },
+    {
+      "name": "not-settled-not-local",
+      "slice": "M1a",
+      "rows": ["msg_unsettled", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_unsettled", "callID": "pending" },
+                "field": "tool.output",
+                "value": "x"
+              }
+            ]
+          },
+          "expectCodes": ["not-settled", "not-local-terminal"]
+        }
+      ]
+    },
+    {
+      "name": "keep-only-target",
+      "slice": "M1a",
+      "rows": ["msg_system", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "replace", "id": "r", "target": { "messageID": "msg_system" }, "field": "text", "value": "x" }
+            ]
+          },
+          "expectCodes": ["keep-only-target"]
+        }
+      ]
+    },
+    {
+      "name": "hosted-not-local",
+      "slice": "M1a",
+      "rows": ["msg_hosted", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "dropItem", "id": "d", "target": { "messageID": "msg_hosted", "callID": "host" } }]
+          },
+          "expectCodes": ["not-local-terminal"]
+        }
+      ]
+    },
+    {
+      "name": "split-row",
+      "slice": "M1a",
+      "rows": ["msg_user", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "o", "intervals": [{ "lo": 0.5, "hi": 1.5 }] }]
+          },
+          "expectCodes": ["split-row"]
+        }
+      ]
+    },
+    {
+      "name": "duplicate-id",
+      "slice": "M1a",
+      "rows": ["msg_user", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "omit", "id": "o", "intervals": [{ "lo": 1, "hi": 1 }] },
+              { "kind": "omit", "id": "o", "intervals": [{ "lo": 1, "hi": 1 }] }
+            ]
+          },
+          "expectCodes": ["duplicate-id"]
+        }
+      ]
+    },
+    {
+      "name": "duplicate-sibling",
+      "slice": "M1a",
+      "rows": ["msg_tools", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "a",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.output",
+                "value": "a"
+              },
+              {
+                "kind": "replace",
+                "id": "b",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.output",
+                "value": "b"
+              }
+            ]
+          },
+          "expectCodes": ["duplicate-sibling"]
+        }
+      ]
+    },
+    {
+      "name": "anchor-absent-empty-carrier",
+      "slice": "M1a",
+      "rows": ["msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "c", "anchor": "msg_missing", "text": "" }]
+          },
+          "expectCodes": ["anchor-absent", "empty-carrier"]
+        }
+      ]
+    },
+    {
+      "name": "schema-rejection",
+      "slice": "M1a",
+      "rows": ["msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "replace", "id": "r", "target": { "messageID": "msg_tail" }, "field": "text", "value": 42 }
+            ]
+          },
+          "expectCodes": ["schema"]
+        }
+      ]
+    },
+    {
+      "name": "normalization-closure-and-derived-mask",
+      "slice": "M1a",
+      "rows": ["msg_user", "msg_text", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "omit", "id": "o", "intervals": [{ "lo": 1, "hi": 2 }] },
+              { "kind": "carrier", "id": "b", "anchor": "msg_user", "text": "b" }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "c", "anchor": "msg_user", "text": "c" }],
+            "supersede": [{ "by": "c", "ids": ["b"] }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "view",
+          "expect": {
+            "records": [
+              { "id": "o", "masked": false },
+              { "id": "b", "masked": true },
+              { "id": "c", "masked": false }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["o"] },
+          "expect": { "ok": true, "closure": ["b", "c"] }
+        }
+      ]
+    },
+    {
+      "name": "same-anchor-order",
+      "slice": "M1b",
+      "rows": ["msg_user", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "z", "anchor": "msg_user", "text": "z" },
+              { "kind": "carrier", "id": "a", "anchor": "msg_user", "text": "a" }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "later", "anchor": "msg_user", "text": "later" }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["ctx_a", "ctx_z", "ctx_later"],
+          "expect": { "rows": [{ "id": "ctx_a" }, { "id": "ctx_z" }, { "id": "ctx_later" }] }
+        }
+      ]
+    },
+    {
+      "name": "carrier-effective-window-fallback-and-kept-slice",
+      "slice": "M1b",
+      "rows": ["msg_user", "msg_text", "msg_notice", "msg_compaction", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "omit", "id": "o", "intervals": [{ "lo": 1, "hi": 5 }] },
+              { "kind": "carrier", "id": "old", "anchor": "msg_user", "text": "older" },
+              { "kind": "carrier", "id": "inside", "anchor": "msg_notice", "text": "inside" }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "population": { "lo": 5, "hi": 24 },
+          "ids": ["ctx_old", "ctx_inside"],
+          "expect": { "rows": [{ "id": "ctx_inside" }] }
+        },
+        {
+          "op": "present",
+          "population": { "lo": 1, "hi": 24 },
+          "description": "effective boundary after native-checkpoint fallback",
+          "ids": ["ctx_old", "ctx_inside"],
+          "expect": { "rows": [{ "id": "ctx_old" }, { "id": "ctx_inside" }] }
+        },
+        {
+          "op": "present",
+          "population": { "lo": 2, "hi": 7 },
+          "description": "kept slice [2,8)",
+          "ids": ["ctx_old", "ctx_inside"],
+          "expect": { "rows": [{ "id": "ctx_inside" }] }
+        }
+      ]
+    },
+    {
+      "name": "cold-reader-bodies-and-imported-continuation",
+      "slice": "M3",
+      "enroll": false,
+      "rows": ["msg_user", "msg_text", "msg_notice", "msg_agent", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "distill",
+                "target": { "messageID": "msg_text", "ordinal": 0 },
+                "field": "text",
+                "value": "old distillation"
+              },
+              { "kind": "carrier", "id": "summary", "anchor": "msg_user", "text": "old summary" },
+              {
+                "kind": "replace",
+                "id": "retired",
+                "target": { "messageID": "msg_notice" },
+                "field": "text",
+                "value": "retired value"
+              }
+            ],
+            "groups": [{ "author": { "messageID": "msg_tail" }, "records": ["distill", "summary", "retired"] }],
+            "labelMap": [
+              { "messageID": "msg_user", "ordinal": 40 },
+              { "messageID": "msg_text", "ordinal": 60 },
+              { "messageID": "msg_notice", "ordinal": 90 }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "new-distill",
+                "target": { "messageID": "msg_text", "ordinal": 0 },
+                "field": "text",
+                "value": "new distillation"
+              },
+              { "kind": "carrier", "id": "new-summary", "anchor": "msg_user", "text": "new summary" }
+            ],
+            "retire": ["retired"],
+            "supersede": [
+              { "by": "new-distill", "ids": ["distill"] },
+              { "by": "new-summary", "ids": ["summary"] }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "restart" },
+        { "op": "append", "id": "msg_appended" },
+        {
+          "op": "view",
+          "bodies": true,
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 40 },
+              { "id": "msg_text", "ordinal": 60 },
+              { "id": "msg_notice", "ordinal": 90 },
+              { "id": "msg_agent", "ordinal": "absent" },
+              { "id": "msg_tail", "ordinal": 91 },
+              { "id": "msg_appended", "ordinal": 92 }
+            ],
+            "records": [
+              { "id": "distill", "masked": true, "record": { "value": "old distillation" } },
+              { "id": "summary", "masked": true, "record": { "text": "old summary" } },
+              { "id": "retired", "retired": { "reason": "owner" }, "record": { "value": "retired value" } },
+              { "id": "new-distill" },
+              { "id": "new-summary" }
+            ]
+          }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_tail"],
+          "expect": { "labels": [{ "messageID": "msg_tail", "text": "\n<icm-id>msg0091</icm-id>" }] }
+        }
+      ]
+    },
+    {
+      "name": "import-own-row-lifetimes-and-outer-anchor",
+      "slice": "M3",
+      "enroll": false,
+      "rows": ["msg_user", "msg_notice", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [
+              { "kind": "carrier", "id": "a", "anchor": "msg_user", "text": "first" },
+              { "kind": "carrier", "id": "b", "anchor": "msg_notice", "text": "second" }
+            ],
+            "groups": [{ "author": { "legacy": "own-row" }, "records": ["a", "b"] }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "view",
+          "expect": {
+            "records": [
+              { "id": "a", "authorMessageID": "msg_user", "authorSeq": 1 },
+              { "id": "b", "authorMessageID": "msg_notice", "authorSeq": 5 }
+            ]
+          }
+        },
+        { "op": "revert", "boundary": 5 },
+        { "op": "view", "expect": { "records": [{ "id": "a" }] } }
+      ]
+    },
+    {
+      "name": "import-row-own-row",
+      "slice": "M3",
+      "enroll": false,
+      "rows": ["msg_text", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_text", "ordinal": 0 },
+                "field": "text",
+                "value": "own"
+              }
+            ],
+            "groups": [{ "author": { "messageID": "msg_text" }, "records": ["r"] }]
+          },
+          "expect": { "ok": true }
+        }
+      ]
+    },
+    {
+      "name": "import-row-after-author",
+      "slice": "M3",
+      "enroll": false,
+      "rows": ["msg_user", "msg_text", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_text", "ordinal": 0 },
+                "field": "text",
+                "value": "after"
+              }
+            ],
+            "groups": [{ "author": { "messageID": "msg_user" }, "records": ["r"] }]
+          },
+          "expectCodes": ["after-author"]
+        }
+      ]
+    },
+    {
+      "name": "import-bad-call-never-downgrades",
+      "slice": "M3",
+      "enroll": false,
+      "rows": ["msg_user", "msg_text", "msg_tools", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_text", "ordinal": 0 },
+                "field": "text",
+                "value": "x"
+              }
+            ],
+            "groups": [{ "author": { "messageID": "msg_tools", "callID": "invalid" }, "records": ["r"] }]
+          },
+          "expectCodes": ["unknown-author"]
+        }
+      ]
+    },
+    {
+      "name": "import-call-own-row",
+      "slice": "M3",
+      "enroll": false,
+      "rows": ["msg_tools", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "field": "tool.output",
+                "value": "own"
+              }
+            ],
+            "groups": [{ "author": { "messageID": "msg_tools", "callID": "c1" }, "records": ["r"] }]
+          },
+          "expectCodes": ["after-author"]
+        }
+      ]
+    },
+    {
+      "name": "import-not-empty",
+      "slice": "M3",
+      "rows": ["msg_user", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "state": { "version": 1, "blob": {} } },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "import", "anchor": "msg_tail" }, "records": [] },
+          "expectCodes": ["import-not-empty"]
+        }
+      ]
+    },
+    {
+      "name": "release-reenroll-positive",
+      "slice": "M1c",
+      "rows": ["msg_user", "msg_tail"],
+      "steps": [
+        { "op": "reenroll", "expect": { "ok": false, "reason": "not-released" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "o", "intervals": [{ "lo": 1, "hi": 1 }] }]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "release" },
+        { "op": "commit", "input": { "author": { "kind": "operator" }, "records": [] }, "expectCodes": ["released"] },
+        { "op": "reenroll", "expect": { "ok": true } },
+        {
+          "op": "view",
+          "expect": {
+            "released": false,
+            "owner": "absent",
+            "records": [{ "id": "o", "retired": { "reason": "released" } }]
+          }
+        },
+        { "op": "enroll", "expect": true },
+        { "op": "view", "expect": { "owner": "icm", "records": [{ "id": "o", "retired": { "reason": "released" } }] } }
+      ]
+    },
+    {
+      "name": "never-enrolled-reenroll-negative",
+      "slice": "M1c",
+      "enroll": false,
+      "rows": ["msg_user"],
+      "steps": [{ "op": "reenroll", "expect": { "ok": false, "reason": "not-released" } }]
+    },
+    {
+      "name": "drop-last-tool-moves-label",
+      "slice": "M1b",
+      "rows": ["msg_tools", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "dropItem", "id": "d", "target": { "messageID": "msg_tools", "callID": "c2" } }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_tools"],
+          "expect": { "labels": [{ "messageID": "msg_tools", "kind": "tool", "callID": "c1", "format": "text" }] }
+        }
+      ]
+    },
+    {
+      "name": "drop-emptied-row",
+      "slice": "M1b",
+      "rows": ["msg_error", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "dropItem", "id": "d", "target": { "messageID": "msg_error", "callID": "bad" } }]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "present", "ids": ["msg_error"], "expect": { "rows": [] } }
+      ]
+    },
+    {
+      "name": "label-placement-json-matrix",
+      "slice": "M1b",
+      "rows": [
+        "msg_user",
+        "msg_text",
+        "msg_tools",
+        "msg_reasoning",
+        "msg_hosted",
+        "msg_error",
+        "msg_mixed",
+        "msg_unsettled",
+        "msg_empty",
+        "msg_ignored",
+        "msg_background",
+        "msg_compacting"
+      ],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "labels": [
+              { "messageID": "msg_user", "kind": "trailing" },
+              { "messageID": "msg_text", "kind": "trailing" },
+              { "messageID": "msg_tools", "kind": "tool", "callID": "c2", "format": "content" },
+              { "messageID": "msg_reasoning", "kind": "trailing" },
+              { "messageID": "msg_hosted", "kind": "trailing" },
+              { "messageID": "msg_mixed", "kind": "tool", "callID": "local", "format": "text" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "strip-off-emission-and-minimum-digits",
+      "slice": "M1b",
+      "rows": ["msg_short_label"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "labels": {
+              "emit": false,
+              "separator": "\n",
+              "open": "<icm-id>",
+              "prefix": "msg",
+              "blockPrefix": "b",
+              "minDigits": 4,
+              "close": "</icm-id>"
+            }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": { "rows": [{ "id": "msg_short_label", "text": "<icm-id>msg123</icm-id>\n" }], "labels": [] }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "labels": null },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "msg_short_label", "text": "<icm-id>msg123</icm-id>\n<icm-id>msg0000</icm-id>" }],
+            "labels": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "user-shell-notification-plain-recoverable-and-no-ordinal",
+      "slice": "M1a",
+      "rows": ["msg_shell_result"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "plain",
+                "target": { "messageID": "msg_shell_result" },
+                "field": "text",
+                "value": "plain shell result"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "present", "expect": { "rows": [{ "id": "msg_shell_result", "text": "plain shell result" }] } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "recover",
+                "target": { "messageID": "msg_shell_result" },
+                "field": "text",
+                "value": "withheld shell result",
+                "recoverable": true
+              }
+            ],
+            "supersede": [{ "by": "recover", "ids": ["plain"] }]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "present", "expect": { "rows": [{ "id": "msg_shell_result", "text": "withheld shell result" }] } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "bad",
+                "target": { "messageID": "msg_shell_result", "ordinal": 0 },
+                "field": "text",
+                "value": "bad"
+              }
+            ]
+          },
+          "expectCodes": ["schema", "duplicate-sibling"]
+        }
+      ]
+    },
+    {
+      "name": "user-text-ordinal-refused",
+      "slice": "M1a",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "bad",
+                "target": { "messageID": "msg_user", "ordinal": 0 },
+                "field": "text",
+                "value": "bad"
+              }
+            ]
+          },
+          "expectCodes": ["schema"]
+        }
+      ]
+    },
+    {
+      "name": "prepared-floor-commit-outcome",
+      "slice": "M2a",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "floor",
+          "input": {
+            "commit": { "records": [], "state": { "version": 1, "blob": "commit" } },
+            "fallback": { "base": -1, "records": [] }
+          },
+          "expect": { "accepted": 1, "floor": { "mode": "prepare", "accepted": "commit" } }
+        },
+        { "op": "prepared", "expect": { "floor": { "mode": "prepare", "accepted": "commit" } } }
+      ]
+    },
+    {
+      "name": "prepared-floor-fallback-outcome",
+      "slice": "M2a",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "floor",
+          "input": {
+            "commit": { "base": -1, "records": [] },
+            "fallback": { "records": [], "state": { "version": 1, "blob": "fallback" } }
+          },
+          "expect": {
+            "accepted": 1,
+            "floor": {
+              "mode": "prepare",
+              "accepted": "fallback",
+              "rejected": [{ "batch": "commit", "rejections": [{ "code": "stale-base" }] }]
+            }
+          }
+        },
+        {
+          "op": "prepared",
+          "expect": {
+            "floor": {
+              "accepted": "fallback",
+              "rejected": [{ "batch": "commit", "rejections": [{ "code": "stale-base" }] }]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "prepared-floor-none-outcome",
+      "slice": "M2a",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "floor",
+          "input": { "commit": { "base": -1, "records": [] }, "fallback": { "base": -2, "records": [] } },
+          "expect": {
+            "accepted": 0,
+            "floor": {
+              "mode": "prepare",
+              "accepted": "none",
+              "rejected": [
+                { "batch": "commit", "rejections": [{ "code": "stale-base" }] },
+                { "batch": "fallback", "rejections": [{ "code": "stale-base" }] }
+              ]
+            }
+          }
+        },
+        {
+          "op": "prepared",
+          "expect": {
+            "floor": {
+              "accepted": "none",
+              "rejected": [
+                { "batch": "commit", "rejections": [{ "code": "stale-base" }] },
+                { "batch": "fallback", "rejections": [{ "code": "stale-base" }] }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

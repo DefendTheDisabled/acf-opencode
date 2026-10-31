@@ -1,0 +1,264 @@
+import { Schema } from "effect"
+import { SessionMessage } from "@opencode/schema/session-message"
+import type { Session } from "@opencode/schema/session"
+import type {
+  CommitInput,
+  ContextDomain,
+  FloorInput,
+  FloorResult,
+  FloorOutcome,
+  PreparedInput,
+  PresentedMessage,
+  PreRenderFacts,
+  StoredRow,
+} from "../../../../plugin/src/promise/acf-context.js"
+import type { PresentOptions } from "../../../src/acf/context/present.js"
+import type { LabelPlan } from "../../../src/acf/context/labels.js"
+import fixtures from "./fixtures.json" with { type: "json" }
+
+export const SESSION = "ses_contract" as Session.ID
+export const facts = (revision = 0): PreRenderFacts => ({
+  sessionID: SESSION,
+  agent: "build" as PreRenderFacts["agent"],
+  model: { id: "model", providerID: "test" } as PreRenderFacts["model"],
+  apiModelID: "model",
+  revision,
+  capacity: { context: 100000, input: 90000, output: 10000, auto: false, buffer: 2000, ceiling: 95000 },
+})
+export const template = fixtures.template
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`
+  if (value && typeof value === "object")
+    return `{${Object.entries(value)
+      .filter((entry) => entry[1] !== undefined)
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map((entry) => `${JSON.stringify(entry[0])}:${canonical(entry[1])}`)
+      .join(",")}}`
+  return JSON.stringify(value) ?? "undefined"
+}
+export function equal(actual: unknown, expected: unknown, context: string) {
+  if (canonical(actual) !== canonical(expected))
+    throw new Error(`${context}\nExpected ${canonical(expected)}\nActual   ${canonical(actual)}`)
+}
+/** Expected objects are deliberate projections; array length/order and every named field are exact. */
+export function match(actual: unknown, expected: unknown, context: string) {
+  if (expected === "absent") {
+    equal(actual, undefined, context)
+    return
+  }
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual)) throw new Error(`${context}: expected array`)
+    equal(actual.length, expected.length, `${context}.length`)
+    expected.forEach((value, index) => match(actual[index], value, `${context}[${index}]`))
+    return
+  }
+  if (expected && typeof expected === "object") {
+    if (!actual || typeof actual !== "object") throw new Error(`${context}: expected object`)
+    for (const [key, value] of Object.entries(expected))
+      match((actual as Record<string, unknown>)[key], value, `${context}.${key}`)
+    return
+  }
+  equal(actual, expected, context)
+}
+/** Decode AND lossless roundtrip: an invented excess field cannot silently disappear during decoding. */
+export function decodeRow(input: unknown): SessionMessage.Info {
+  const decoded = Schema.decodeUnknownSync(SessionMessage.Info)(input)
+  equal(Schema.encodeSync(SessionMessage.Info)(decoded), input, "stored row roundtrip")
+  return decoded
+}
+export const fixtureRows = (): StoredRow[] =>
+  fixtures.rows.map((row) => ({ seq: row.seq, message: decodeRow(row.message) }))
+
+export interface Harness {
+  readonly domain: ContextDomain
+  readonly asOwner: (owner: string) => ContextDomain
+  readonly scriptFloor: (value: FloorResult) => void
+  readonly drive: {
+    readonly enroll: (facts: PreRenderFacts) => Promise<boolean>
+    readonly bound: (id: SessionMessage.ID | undefined) => void
+    readonly revert: (boundary: number) => Promise<void>
+    readonly append: (row: StoredRow) => void
+    readonly floor: (input: FloorInput) => Promise<{ readonly accepted: number; readonly floor: FloorOutcome }>
+    readonly prepared: (input: PreparedInput) => Promise<PreparedInput | undefined>
+    readonly present: (options?: PresentOptions) => {
+      readonly rows: readonly { readonly seq: number; readonly message: PresentedMessage }[]
+      readonly labels: readonly LabelPlan[]
+    }
+  }
+}
+export interface ContractAdapter {
+  readonly create: (rows: readonly StoredRow[], enroll: boolean) => Promise<Harness>
+  readonly restart: (host: Harness) => Promise<Harness>
+}
+interface Step {
+  readonly op: string
+  readonly id?: string
+  readonly ids?: readonly string[]
+  readonly input?: unknown
+  readonly base?: number
+  readonly caller?: string
+  readonly expect?: unknown
+  readonly expectCodes?: readonly string[]
+  readonly bodies?: boolean
+  readonly population?: { readonly lo: number; readonly hi: number }
+  readonly boundary?: number
+  readonly mode?: "prepare" | "late"
+}
+
+export function summarize(message: PresentedMessage) {
+  return {
+    id: message.id,
+    text:
+      message.type === "assistant"
+        ? message.content
+            .filter((item) => item.type !== "tool")
+            .map((item) => item.text)
+            .join("")
+        : "text" in message
+          ? message.text
+          : message.type === "shell"
+            ? message.output?.output
+            : undefined,
+    ...(message.type === "assistant"
+      ? {
+          proof: message.content.filter((item) => item.type === "text").map((item) => item.native ?? null),
+          tools: message.content.flatMap((item) =>
+            item.type === "tool"
+              ? [
+                  {
+                    id: item.id,
+                    input: item.state.input,
+                    status: item.state.status,
+                    content: "content" in item.state ? item.state.content : undefined,
+                  },
+                ]
+              : [],
+          ),
+        }
+      : {}),
+  }
+}
+
+/** No runner APIs: a real Core adapter supplies the same domain and its fixture-driving boundaries. */
+export async function runContracts(adapter: ContractAdapter, slice?: string) {
+  const rows = fixtureRows()
+  const passed: string[] = []
+  const codes = new Set<string>()
+  for (const fixture of fixtures.cases) {
+    if (slice && fixture.slice !== slice) continue
+    const selected = rows.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id))
+    const state = { host: await adapter.create(selected, fixture.enroll !== false) }
+    for (const [index, step] of (fixture.steps as readonly Step[]).entries()) {
+      const name = `${fixture.name}/${index}:${step.op}`
+      const host = state.host
+      if (step.op === "bind") {
+        host.drive.bound(step.id as SessionMessage.ID)
+        continue
+      }
+      if (step.op === "append") {
+        const row = rows.find((row) => row.message.id === step.id)
+        if (!row) throw new Error(`${name}: unknown fixture row`)
+        host.drive.append(row)
+        continue
+      }
+      if (step.op === "restart") {
+        state.host = await adapter.restart(host)
+        continue
+      }
+      if (step.op === "release") {
+        await host.domain.release(SESSION)
+        continue
+      }
+      if (step.op === "revert") {
+        await host.drive.revert(step.boundary!)
+        continue
+      }
+      if (step.op === "enroll") {
+        match(await host.drive.enroll(facts()), step.expect, name)
+        continue
+      }
+      if (step.op === "reenroll") {
+        match(await host.domain.reenroll(SESSION), step.expect, name)
+        continue
+      }
+      if (step.op === "floor") {
+        const view = await host.domain.view(SESSION, { presented: false })
+        const input = step.input as FloorResult
+        host.scriptFloor({
+          ...(input.commit ? { commit: { ...input.commit, base: input.commit.base ?? view.revision } } : {}),
+          ...(input.fallback ? { fallback: { ...input.fallback, base: input.fallback.base ?? view.revision } } : {}),
+        })
+        const tailSeq = Math.max(...view.rows.map((row) => row.seq))
+        match(
+          await host.drive.floor({
+            mode: "prepare",
+            sessionID: SESSION,
+            revision: view.revision,
+            projected: 100,
+            tailSeq,
+          }),
+          step.expect,
+          name,
+        )
+        continue
+      }
+      if (step.op === "prepared") {
+        const view = await host.domain.view(SESSION, { presented: false })
+        const request = { system: [], messages: [], tools: [] } as unknown as PreparedInput["request"]
+        match(
+          await host.drive.prepared({
+            sessionID: SESSION,
+            assistantMessageID: "msg_next" as SessionMessage.ID,
+            attempt: 1,
+            revision: view.revision,
+            intervals: [],
+            request,
+          }),
+          step.expect,
+          name,
+        )
+        continue
+      }
+      if (step.op === "view") {
+        match(await host.domain.view(SESSION, { presented: false, bodies: step.bodies }), step.expect, name)
+        continue
+      }
+      if (step.op === "present") {
+        const presented = host.drive.present({ population: step.population })
+        match(
+          {
+            rows: presented.rows
+              .filter((row) => !step.ids || step.ids.includes(row.message.id))
+              .map((row) => summarize(row.message)),
+            labels: presented.labels.filter((label) => !step.ids || step.ids.includes(label.messageID)),
+          },
+          step.expect,
+          name,
+        )
+        continue
+      }
+      if (step.op !== "commit") throw new Error(`Unknown fixture operation ${step.op}`)
+      const before = await host.domain.view(SESSION, { presented: false, bodies: true })
+      const domain = step.caller ? host.asOwner(step.caller) : host.domain
+      const result = await domain.commit(SESSION, {
+        ...(step.input as CommitInput),
+        base: step.base ?? before.revision,
+      })
+      if (step.expectCodes) {
+        if (result.ok) throw new Error(`${name}: accepted invalid commit`)
+        const actual = [...new Set(result.rejected.map((entry) => entry.code))].sort()
+        equal(actual, [...step.expectCodes].sort(), name)
+        actual.forEach((code) => codes.add(code))
+        equal(
+          await host.domain.view(SESSION, { presented: false, bodies: true }),
+          before,
+          `${name}: rejection side effects`,
+        )
+      }
+      if (step.expect) match(result, step.expect, name)
+    }
+    passed.push(fixture.name)
+  }
+  return { fixtures: passed.length, decodedRows: rows.length, passed, rejectionCodes: [...codes].sort() }
+}

@@ -1,0 +1,373 @@
+import { Schema } from "effect"
+import { SessionMessage } from "@opencode/schema/session-message"
+import type {
+  Author,
+  CommitInput,
+  ContextRecord,
+  Normalized,
+  Rejection,
+  StoredRow,
+} from "../../../../plugin/src/effect/acf-context-types.js"
+import { contains } from "./intervals.js"
+
+export interface RecordEntry {
+  readonly record: ContextRecord
+  readonly effective: ContextRecord
+  readonly owner: string
+  readonly authorMessageID: SessionMessage.ID
+  readonly authorSeq: number
+  readonly createdSeq: number
+  readonly supersedes: readonly string[]
+  readonly anchorSeq?: number
+  readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: number }
+}
+export interface ValidationInput {
+  readonly rows: readonly StoredRow[]
+  readonly entries: readonly RecordEntry[]
+  readonly owner: string
+  readonly bound?: SessionMessage.ID
+  readonly commits: number
+}
+const id = SessionMessage.ID
+const interval = Schema.Struct({ lo: Schema.Number, hi: Schema.Number })
+const target = Schema.Struct({
+  messageID: id,
+  callID: Schema.optional(Schema.String),
+  ordinal: Schema.optional(Schema.Number),
+})
+const base = { id: Schema.NonEmptyString, meta: Schema.optional(Schema.Unknown) }
+const record = Schema.Union([
+  Schema.Struct({
+    ...base,
+    kind: Schema.Literal("omit"),
+    intervals: Schema.Array(interval),
+    keep: Schema.optional(Schema.Array(id)),
+  }),
+  Schema.Struct({ ...base, kind: Schema.Literal("carrier"), anchor: id, text: Schema.String }),
+  Schema.Struct({
+    ...base,
+    kind: Schema.Literal("replace"),
+    target,
+    field: Schema.Literals(["text", "tool.input", "tool.output", "shell.output"]),
+    value: Schema.Union([Schema.String, Schema.Record(Schema.String, Schema.Unknown)]),
+    recoverable: Schema.optional(Schema.Boolean),
+  }),
+  Schema.Struct({
+    ...base,
+    kind: Schema.Literal("dropItem"),
+    target: Schema.Struct({ messageID: id, callID: Schema.String }),
+  }),
+  Schema.Struct({ ...base, kind: Schema.Literal("hideCarrier"), carrier: Schema.String }),
+])
+const author = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("tool-call"), messageID: id, callID: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal("preparation") }),
+  Schema.Struct({ kind: Schema.Literal("operator") }),
+  Schema.Struct({ kind: Schema.Literal("import"), anchor: id }),
+])
+const template = Schema.Struct({
+  emit: Schema.Boolean,
+  separator: Schema.String,
+  open: Schema.NonEmptyString,
+  prefix: Schema.NonEmptyString,
+  blockPrefix: Schema.NonEmptyString,
+  minDigits: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  close: Schema.NonEmptyString,
+})
+const batch = Schema.Struct({
+  base: Schema.Int,
+  author,
+  records: Schema.Array(Schema.Unknown),
+  retire: Schema.optional(Schema.Array(Schema.String)),
+  supersede: Schema.optional(Schema.Array(Schema.Struct({ by: Schema.String, ids: Schema.Array(Schema.String) }))),
+  state: Schema.optional(Schema.Struct({ version: Schema.Int, blob: Schema.Unknown })),
+  delta: Schema.optional(Schema.Unknown),
+  labels: Schema.optional(Schema.Union([template, Schema.Null])),
+  groups: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        author: Schema.Union([
+          Schema.Struct({ messageID: id, callID: Schema.String }),
+          Schema.Struct({ messageID: id }),
+          Schema.Struct({ legacy: Schema.Literal("own-row") }),
+        ]),
+        records: Schema.Array(Schema.String),
+      }),
+    ),
+  ),
+  labelMap: Schema.optional(
+    Schema.Array(Schema.Struct({ messageID: id, ordinal: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)) })),
+  ),
+  dryRun: Schema.optional(Schema.Boolean),
+})
+
+export const settled = (row: SessionMessage.Info) =>
+  row.type === "assistant"
+    ? row.time.completed !== undefined &&
+      row.content.every(
+        (item) => item.type !== "tool" || item.state.status === "completed" || item.state.status === "error",
+      )
+    : row.type === "shell"
+      ? row.status !== "running"
+      : row.type === "compaction"
+        ? row.status !== "running"
+        : true
+
+export function keepOnly(rows: readonly StoredRow[]): ReadonlySet<SessionMessage.ID> {
+  const goals = rows.filter(
+    (row) =>
+      (row.message.type === "synthetic" || row.message.type === "user") && row.message.metadata?.source === "goal",
+  )
+  const groups = new Map<string, StoredRow[]>()
+  for (const row of goals) {
+    const key = String(row.message.metadata?.goalID ?? "")
+    groups.set(key, [...(groups.get(key) ?? []), row])
+  }
+  return new Set([
+    ...rows
+      .filter((row) =>
+        ["system", "agent-switched", "model-switched", "location-switched", "compaction"].includes(row.message.type),
+      )
+      .map((row) => row.message.id),
+    ...[...groups.values()].flatMap((rows) => {
+      const sorted = [...rows].sort((a, b) => a.seq - b.seq)
+      return [sorted[0]!.message.id, sorted.at(-1)!.message.id]
+    }),
+  ])
+}
+
+/** Masks derive from surviving consumers, including consumers themselves masked by a newer record. */
+export const live = (entries: readonly RecordEntry[]) => {
+  const masked = new Set(entries.filter((item) => !item.retired).flatMap((item) => item.supersedes))
+  return entries.filter((item) => !item.retired && !masked.has(item.record.id))
+}
+
+export function closure(entries: readonly RecordEntry[], ids: readonly string[]): string[] {
+  const closed = new Set(ids)
+  for (;;) {
+    const before = closed.size
+    for (const entry of entries.filter((entry) => !entry.retired)) {
+      if (entry.supersedes.some((id) => closed.has(id))) closed.add(entry.record.id)
+      if (entry.effective.kind !== "carrier") continue
+      if (
+        entries.some(
+          (parent) =>
+            closed.has(parent.record.id) &&
+            parent.effective.kind === "omit" &&
+            entry.anchorSeq !== undefined &&
+            contains(parent.effective.intervals, entry.anchorSeq),
+        )
+      )
+        closed.add(entry.record.id)
+    }
+    if (before === closed.size) return [...closed].filter((id) => !ids.includes(id))
+  }
+}
+
+export function validate(input: CommitInput, context: ValidationInput) {
+  const rejected: Rejection[] = []
+  const normalized: Normalized[] = []
+  const add = (code: Rejection["code"], record?: string, detail?: string) =>
+    rejected.push({ code, ...(record === undefined ? {} : { record }), ...(detail === undefined ? {} : { detail }) })
+  if (!Schema.is(batch)(input))
+    return {
+      rejected: [{ code: "schema" } satisfies Rejection],
+      normalized,
+      records: [] as RecordEntry[],
+      closure: [] as string[],
+    }
+  const byid = new Map(context.rows.map((row) => [row.message.id, row]))
+  const protecteds = keepOnly(context.rows)
+  const getAuthor = (
+    value: Author | { readonly messageID: SessionMessage.ID; readonly callID?: string },
+    own?: SessionMessage.ID,
+  ) => {
+    const messageID =
+      "kind" in value
+        ? value.kind === "import"
+          ? value.anchor
+          : value.kind === "tool-call"
+            ? value.messageID
+            : context.bound
+        : value.messageID
+    const row = byid.get(own ?? messageID!)
+    const callID = "callID" in value ? value.callID : undefined
+    if (
+      !row ||
+      (callID !== undefined &&
+        (row.message.type !== "assistant" ||
+          !row.message.content.some((item) => item.type === "tool" && item.id === callID)))
+    )
+      return undefined
+    return { row, strict: callID !== undefined }
+  }
+  if (!getAuthor(input.author)) add("unknown-author")
+  if (input.author.kind === "import" && (context.commits > 0 || live(context.entries).length > 0))
+    add("import-not-empty")
+  if (
+    input.author.kind !== "import" &&
+    (input.groups !== undefined || input.labelMap !== undefined || input.dryRun !== undefined)
+  )
+    add("schema", undefined, "import-only fields")
+  const known = new Map(context.entries.map((entry) => [entry.record.id, entry]))
+  const retire = input.retire ?? []
+  for (const id of [...retire, ...(input.supersede ?? []).flatMap((item) => item.ids)]) {
+    if (!known.has(id)) add("unknown-target", id)
+    if (known.has(id) && known.get(id)!.owner !== context.owner) add("not-owner", id)
+  }
+  const ids = new Set<string>()
+  const records: RecordEntry[] = []
+  for (const item of input.records) {
+    if (!Schema.is(record)(item as unknown)) {
+      add("schema", typeof item?.id === "string" ? item.id : undefined)
+      continue
+    }
+    if (ids.has(item.id) || known.has(item.id)) add("duplicate-id", item.id)
+    ids.add(item.id)
+    const groups = input.groups?.filter((group) => group.records.includes(item.id)) ?? []
+    if (input.author.kind === "import" && groups.length !== 1)
+      add("unknown-author", item.id, "one historical group required")
+    const group = groups[0]?.author
+    const own =
+      group && "legacy" in group
+        ? item.kind === "carrier"
+          ? item.anchor
+          : item.kind === "omit"
+            ? context.rows.find((row) => contains(item.intervals, row.seq) && !item.keep?.includes(row.message.id))
+                ?.message.id
+            : undefined
+        : undefined
+    if (group && "legacy" in group && !own)
+      add("unknown-author", item.id, "own-row requires a carrier or whole-row omission")
+    const bound = group && !("legacy" in group) ? getAuthor(group) : getAuthor(input.author, own)
+    if (!bound) add("unknown-author", item.id)
+    const targets =
+      item.kind === "omit"
+        ? context.rows.filter((row) => contains(item.intervals, row.seq))
+        : item.kind === "carrier"
+          ? [byid.get(item.anchor)].filter((row): row is StoredRow => row !== undefined)
+          : item.kind === "replace" || item.kind === "dropItem"
+            ? [byid.get(item.target.messageID)].filter((row): row is StoredRow => row !== undefined)
+            : []
+    if (item.kind === "carrier" && !targets.length) add("anchor-absent", item.id)
+    if (item.kind === "carrier" && !item.text.trim()) add("empty-carrier", item.id)
+    if ((item.kind === "replace" || item.kind === "dropItem") && !targets.length) add("unknown-target", item.id)
+    if (item.kind === "omit") {
+      if (
+        !item.intervals.length ||
+        item.intervals.some((range) => range.lo > range.hi || !Number.isFinite(range.lo) || !Number.isFinite(range.hi))
+      )
+        add("schema", item.id)
+      if (item.intervals.some((range) => !Number.isInteger(range.lo) || !Number.isInteger(range.hi)))
+        add("split-row", item.id)
+      if (!targets.length) add("unknown-target", item.id)
+      for (const id of item.keep ?? [])
+        if (!byid.has(id) || !targets.some((row) => row.message.id === id)) add("unknown-target", item.id, `keep:${id}`)
+      const kept = targets
+        .filter((row) => protecteds.has(row.message.id) && !item.keep?.includes(row.message.id))
+        .map((row) => row.message.id)
+      if (kept.length) normalized.push({ record: item.id, kept })
+    }
+    if (item.kind === "hideCarrier") {
+      const carrier = [...context.entries.map((entry) => entry.record), ...input.records].find(
+        (candidate) => candidate.id === item.carrier,
+      )
+      if (!carrier || carrier.kind !== "carrier") add("unknown-target", item.id)
+      const existing = known.get(item.carrier)
+      const anchor = carrier?.kind === "carrier" ? byid.get(carrier.anchor) : undefined
+      if (anchor) targets.push(anchor)
+      if (existing && existing.owner !== context.owner) add("not-owner", item.id)
+    }
+    for (const row of targets) {
+      if (!settled(row.message)) add("not-settled", item.id)
+      if (bound && (bound.strict ? row.seq >= bound.row.seq : row.seq > bound.row.seq)) add("after-author", item.id)
+      if (item.kind !== "omit" && protecteds.has(row.message.id)) add("keep-only-target", item.id)
+    }
+    if (item.kind === "dropItem" || item.kind === "replace") {
+      const message = targets[0]?.message
+      const tool =
+        message?.type === "assistant"
+          ? message.content.find((part) => part.type === "tool" && part.id === item.target.callID)
+          : undefined
+      if (item.kind === "dropItem" || item.field.startsWith("tool.")) {
+        if (!tool) add("unknown-target", item.id)
+        if (
+          !tool ||
+          tool.type !== "tool" ||
+          tool.executed === true ||
+          !["completed", "error"].includes(tool.state.status)
+        )
+          add("not-local-terminal", item.id)
+      }
+      if (item.kind === "replace") {
+        if (
+          item.field === "text" &&
+          (message?.type === "user" || message?.type === "synthetic") &&
+          item.target.ordinal !== undefined
+        )
+          add("schema", item.id, "single-text row has no ordinal")
+        if (
+          item.field === "text" &&
+          (!message ||
+            (!("text" in message) &&
+              (message.type !== "assistant" ||
+                !message.content.some((part, index) => part.type === "text" && index === (item.target.ordinal ?? 0)))))
+        )
+          add("unknown-target", item.id)
+        if (item.field === "shell.output" && message?.type !== "shell") add("unknown-target", item.id)
+        if (
+          item.field === "tool.input"
+            ? typeof item.value === "string"
+            : item.field !== "tool.output" && typeof item.value !== "string"
+        )
+          add("schema", item.id, "replacement value type")
+      }
+    }
+    const effective =
+      item.kind === "omit"
+        ? {
+            ...item,
+            keep: [
+              ...new Set([...(item.keep ?? []), ...(normalized.find((entry) => entry.record === item.id)?.kept ?? [])]),
+            ],
+          }
+        : item
+    if (bound)
+      records.push({
+        record: item,
+        effective,
+        owner: context.owner,
+        authorMessageID: bound.row.message.id,
+        authorSeq: bound.row.seq,
+        createdSeq: 0,
+        supersedes: input.supersede?.filter((entry) => entry.by === item.id).flatMap((entry) => entry.ids) ?? [],
+        ...(item.kind === "carrier" ? { anchorSeq: targets[0]?.seq } : {}),
+      })
+  }
+  for (const group of input.groups ?? [])
+    for (const id of group.records) if (!ids.has(id)) add("unknown-target", id, "import group")
+  for (const link of input.supersede ?? [])
+    if (!ids.has(link.by)) add("unknown-target", link.by, "superseder must be new")
+  const candidates = live([...context.entries.filter((entry) => !retire.includes(entry.record.id)), ...records])
+  const siblings = new Set<string>()
+  for (const entry of candidates) {
+    const item = entry.record
+    if (item.kind !== "replace" && item.kind !== "dropItem") continue
+    const key = `${item.target.messageID}:${item.target.callID ?? ("ordinal" in item.target ? item.target.ordinal : undefined) ?? 0}`
+    const fields = item.kind === "dropItem" ? ["tool.input", "tool.output"] : [item.field]
+    for (const field of fields) {
+      if (siblings.has(`${key}:${field}`)) add("duplicate-sibling", item.id)
+      siblings.add(`${key}:${field}`)
+    }
+  }
+  const map = new Set<string>()
+  const ordinals = new Set<number>()
+  for (const label of input.labelMap ?? []) {
+    const row = byid.get(label.messageID)
+    if (!row) add("unknown-target", undefined, "label map")
+    if (map.has(label.messageID) || ordinals.has(label.ordinal)) add("schema", undefined, "duplicate label map")
+    map.add(label.messageID)
+    ordinals.add(label.ordinal)
+  }
+  return { rejected, normalized, records, closure: closure([...context.entries, ...records], retire) }
+}
