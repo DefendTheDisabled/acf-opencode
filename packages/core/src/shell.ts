@@ -38,6 +38,8 @@ type CreateInput = Shell.CreateInput & {
   shell?: string
   /** Agent tools only: local scratch defaults are applied before plugin hooks. */
   agentTemp?: boolean
+  /** Who is creating the shell; copied to `create.before` so hooks can tell callers apart. Absent for other callers. */
+  source?: NonNullable<ShellCreateBefore["source"]>
 }
 
 type Active = {
@@ -294,6 +296,8 @@ const layer = () =>
             TERM: "xterm-256color",
             OPENCODE_TERMINAL: "1",
           },
+          // Set before the hooks run: the caller's `before` callback below runs after them.
+          ...(input.source === undefined ? {} : { source: input.source }),
         }
         yield* hooks.trigger("shell", "create.before", invocation)
         if (before) yield* before(invocation)

@@ -325,6 +325,12 @@ export const Plugin = {
                   shell: yield* compatibleShell,
                   metadata: { sessionID: context.sessionID },
                   agentTemp: true,
+                  source: {
+                    type: "tool",
+                    sessionID: context.sessionID,
+                    messageID: context.messageID,
+                    callID: context.id,
+                  },
                 },
                 (invocation) =>
                   Effect.gen(function* () {

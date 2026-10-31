@@ -6,8 +6,14 @@ import { Instance } from "../instance/service.js"
 import { Plugin } from "../plugin/service.js"
 import { Shell } from "../shell.js"
 import { ShellResult } from "../shell/result.js"
+import type { SessionMessage } from "./message.js"
 
-export const start = Effect.fn("SessionShell.start")(function* (input: { session: Session.Info; command: string }) {
+export const start = Effect.fn("SessionShell.start")(function* (input: {
+  session: Session.Info
+  command: string
+  // The ID the shell's message row will receive. The row is written after this returns, so the caller mints the ID.
+  messageID: SessionMessage.ID
+}) {
   const instances = yield* Instance.Service
   const shell = yield* Plugin.awaitActivation.pipe(Effect.andThen(Shell.Service), instances.provide(input.session))
   const info = yield* shell.create({
@@ -15,6 +21,7 @@ export const start = Effect.fn("SessionShell.start")(function* (input: { session
     cwd: input.session.location.directory,
     timeout: 0,
     metadata: { sessionID: input.session.id, background: true },
+    source: { type: "session", sessionID: input.session.id, messageID: input.messageID },
   })
   // Keep completion tied to the original shell even if the Session moves.
   return {

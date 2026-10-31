@@ -1763,6 +1763,11 @@ interface ShellCreateBefore {
   timeout: number
   shell: string
   env: Record<string, string | undefined>
+  // The agent shell tool or the user's `!` shell; absent for other callers, such as the HTTP shell route.
+  // A `session` source's messageID is the ID its message row receives once written, so the row does not exist yet.
+  readonly source?:
+    | { readonly type: "tool"; readonly sessionID: string; readonly messageID: string; readonly callID: string }
+    | { readonly type: "session"; readonly sessionID: string; readonly messageID: string }
 }
 ```
 
