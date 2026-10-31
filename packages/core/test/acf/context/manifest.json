@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 C0 freeze delta Q-U/Q-V/N-1, lead's post-b610 request and uncommitted CP sections 3.3/3.6",
+  "contract": "CP-ocp-097 v0.17 (c2276814): units, repeated retirement, file retention, structural masks and durable fork fact; replaces 46eab6",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -16,6 +16,7 @@
   "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
   "native_fixture_fidelity": "The fake has a small structural window predicate, not an AI implementation. The outer native-fidelity.ts instrument compares it against the real upstream AI codec on every fixture native window, including malformed controls. No upstream AI source is exported; real Core uses upstream replayable().",
   "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
+  "unit_applicability": "omit/replace/dropItem may link to a carrier new in the same commit. Its anchorSeq is stored on the linked record. Each presentation call uses its own population (main or kept), after deriving record liveness; records without unit are unchanged. Unit IDs are record IDs, copied verbatim on fork.",
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
     "packages/plugin/src/effect/acf-context.ts",
@@ -41,7 +42,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "4ce634f9aee2ed0206628917b1dc522739f2216a605abf6efb403ccaa1b8fb86"
+      "sha256": "2a3457701e4b1a6a9e8e07dc4dae8b41fd4a56d8400978c153aa506db5f2e1b4"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -57,11 +58,11 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "1d27a87210773730e00433749a97d2d51dff873794247d00b00a127bdece4106"
+      "sha256": "899e5c3288d8576df059aa41959e7f614777914da65e804209f6ea7e27fbc78b"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
-      "sha256": "2ef0deb52569ebcba6ac00cea5f158563cfbfca4663ff5067843337ec3a2e115"
+      "sha256": "0dff73226f65add50a90ef476b9f12f5a77e32c7d4f4dde708a9ad32e2c0dbe2"
     },
     {
       "path": "packages/core/src/acf/context/labels.ts",
@@ -69,7 +70,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "5a7d7a273234cf9db9b3f97d4873585d08cdac4cf4358e1f036894c8f2e7eace"
+      "sha256": "f7c23213d8fa48f6e735892c0e21a706541fdce36e26ff18b44c7e94aec0ff49"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -81,7 +82,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fork.ts",
-      "sha256": "9409d336bfea7675eeac80a12d4dde6211e63e904653e23bf1b78c1d0932e4a3"
+      "sha256": "f110c8a38d40ead0451453371c519f3dc7551bbee14ee6a753ad32ed26eff250"
     },
     {
       "path": "packages/core/test/acf/context/population.ts",
@@ -89,7 +90,7 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "83dbb28469c9e2aaeded03abb3083e315b4eb01def1644a3944810e6f1e22e46"
+      "sha256": "cdc370e216047945c119da72158dfc29a414e5a7ae1b5a5ec433c38974ca5dd3"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
@@ -109,7 +110,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "660c3da3b847919e0d98cc0e8df057e49befde0271797cf5f44310c3c3cf0af8"
+      "sha256": "8f1eb8d38f3de44f035d00e93cf586c0928bd9dc441043f045827d7553826a9b"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

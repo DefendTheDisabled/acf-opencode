@@ -192,6 +192,7 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
     const state = {
       host: await adapter.create(selected, fixture.enroll !== false),
       watermark: undefined as number | undefined,
+      retirements: new Map<string, unknown>(),
     }
     for (const [index, step] of (fixture.steps as readonly Step[]).entries()) {
       const name = `${fixture.name}/${index}:${step.op}`
@@ -223,16 +224,31 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         await host.drive.retire(step.ids ?? [])
         continue
       }
+      if (step.op === "retirement") {
+        const view = await host.domain.view(session, { presented: false })
+        const retirement = view.records.find((record) => record.id === step.id)?.retired
+        equal(retirement !== undefined, true, `${name}: existing retirement required`)
+        if (step.unchanged) equal(retirement, state.retirements.get(step.id!), `${name}: retained retirement stamp`)
+        if (!step.unchanged) state.retirements.set(step.id!, retirement)
+        continue
+      }
       if (step.op === "fork") {
         const before = await host.domain.view(session, { presented: false, bodies: true })
         state.host = await host.drive.fork(step.input as ForkInput)
         const after = await state.host.domain.view(state.host.sessionID, { presented: false, bodies: true })
+        equal(after.fork?.parent, session, `${name}: immediate fork parent`)
+        equal(
+          (await host.domain.view(session, { presented: false })).fork,
+          before.fork,
+          `${name}: parent fact unchanged`,
+        )
         const inherited = new Map(before.records.map((record) => [record.id, record]))
         for (const record of after.records) {
           const parent = inherited.get(record.id)
           if (!parent) continue
           equal(record.createdSeq, parent.createdSeq, `${name}: copied createdSeq`)
           equal(record.anchorSeq, parent.anchorSeq, `${name}: copied anchorSeq`)
+          equal(record.unit, parent.unit, `${name}: copied unit is a record ID, not a message ID`)
           equal(record.authorSeq, parent.authorSeq, `${name}: copied authorSeq`)
           equal(record.meta, parent.meta, `${name}: copied opaque meta`)
         }

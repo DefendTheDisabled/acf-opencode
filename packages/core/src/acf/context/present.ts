@@ -11,12 +11,16 @@ import { numbered } from "./labels.js"
 import { live, type RecordEntry } from "./validate.js"
 
 export interface PresentOptions {
-  /** The effective boundary AFTER native-window fallback, not the initially requested boundary. */
+  /** Render/applicability interval: main [effective boundary, MAX_SAFE_INTEGER], or kept [keepSeq, compactionSeq-1].
+   * Do not cap main applicability at newest: target-lifetime withholdings can retain a later anchor after a cut. */
   readonly population?: SeqInterval
   readonly template?: LabelTemplate | null
   /** Conversion knows which rows render reasoning as text; raw schema metadata does not encode this decision. */
   readonly reasoningAsText?: ReadonlySet<SessionMessage.ID>
 }
+/** Metadata only: a linked record never depends on whether its carrier is live, masked, retired or absent. */
+export const applies = (entry: RecordEntry, population: SeqInterval) =>
+  entry.unit === undefined || (entry.anchorSeq !== undefined && contains([population], entry.anchorSeq))
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 export const stripPattern = (template: LabelTemplate) =>
   new RegExp(
@@ -69,7 +73,9 @@ export function present(
   records: readonly RecordEntry[],
   options: PresentOptions = {},
 ): PresentedRow[] {
-  const active = live(records)
+  const population = options.population ?? { lo: 0, hi: Number.MAX_SAFE_INTEGER }
+  // Derive masks before applicability: every record retains its own original liveness rules.
+  const active = live(records).filter((entry) => applies(entry, population))
   const updates = new Map<SessionMessage.ID, Extract<ContextRecord, { kind: "replace" | "dropItem" }>[]>()
   for (const entry of active) {
     const record = entry.effective
@@ -91,7 +97,6 @@ export function present(
         : [],
     ),
   )
-  const population = options.population ?? { lo: 0, hi: Number.MAX_SAFE_INTEGER }
   // The loader supplies seq order. Preserve the public pure function's tolerance of unordered input as well.
   const ordered = rows.every((row, index) => !index || rows[index - 1]!.seq <= row.seq)
     ? rows
@@ -155,7 +160,15 @@ export function present(
               },
             },
           ]
-        return [{ ...item, state: { ...item.state, input, content: [{ type: "text", text: change.output }] } }]
+        const first = item.state.content.findIndex((part) => part.type === "text")
+        const parts = item.state.content.flatMap(
+          (part, index): SessionMessage.ToolStateCompleted["content"][number][] =>
+            part.type === "file" ? [part] : index === first ? [{ type: "text", text: change.output! }] : [],
+        )
+        // Replacing a text item cannot empty this list; without one, insert text ahead of all original files.
+        const content: SessionMessage.ToolStateCompleted["content"] =
+          first === -1 ? [{ type: "text", text: change.output }, ...parts] : [parts[0]!, ...parts.slice(1)]
+        return [{ ...item, state: { ...item.state, input, content } }]
       }),
     }
     return !message.content.length && dropped.size ? [] : [{ ...row, message }]

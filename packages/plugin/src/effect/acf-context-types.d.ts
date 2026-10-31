@@ -59,15 +59,18 @@ export type ContextRecord = RecordBase &
         readonly kind: "omit"
         readonly intervals: readonly SeqInterval[]
         readonly keep?: readonly SessionMessage.ID[]
+        /** Carrier record new in this commit; its stored anchor controls this record's load applicability. */
+        readonly unit?: string
       }
     | { readonly kind: "carrier"; readonly anchor: SessionMessage.ID; readonly text: string }
     | {
         readonly kind: "replace"
         readonly target: ToolTarget
         readonly field: "tool.output"
-        /** The entire model-visible result, including error text on an error-state tool. */
+        /** Model-visible text; file items kept (completed); error: whole result. */
         readonly value: string
         readonly recoverable?: boolean
+        readonly unit?: string
       }
     | {
         readonly kind: "replace"
@@ -75,6 +78,7 @@ export type ContextRecord = RecordBase &
         readonly field: "tool.input"
         readonly value: Readonly<Record<string, unknown>>
         readonly recoverable?: never
+        readonly unit?: string
       }
     | {
         readonly kind: "replace"
@@ -82,8 +86,13 @@ export type ContextRecord = RecordBase &
         readonly field: "text"
         readonly value: string
         readonly recoverable?: boolean
+        readonly unit?: string
       }
-    | { readonly kind: "dropItem"; readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string } }
+    | {
+        readonly kind: "dropItem"
+        readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+        readonly unit?: string
+      }
     | { readonly kind: "hideCarrier"; readonly carrier: string }
   )
 export type Author =
@@ -164,7 +173,10 @@ export interface RecordView {
   readonly authorSeq?: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
+  /** Carriers, and linked records taking their unit carrier's anchor at commit. */
   readonly anchorSeq?: number
+  /** Carrier record ID, copied verbatim. It may name an absent carrier after a target-lifetime withholding survives a cut. */
+  readonly unit?: string
   readonly masked: boolean
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: Revision }
   readonly meta?: unknown
@@ -191,6 +203,9 @@ export interface View {
   readonly revision: Revision
   readonly owner?: string
   readonly released: boolean
+  /** Durable child provenance, independent of the copied latest owner state; -1 means no row was copied.
+   * It belongs to the session context field, which a sanitized session export omits in full. */
+  readonly fork?: { readonly parent: Session.ID; readonly through: number }
   /** Present only when view's options name a Boundary. */
   readonly population?: Population
   readonly rows: readonly ViewRow[]
@@ -234,16 +249,19 @@ export interface PreRenderFacts {
   readonly model: Model.Ref
   readonly apiModelID: string
   readonly revision: Revision
-  /** Policy of this serving request, available before the session context event exists. */
+  /** Policy of the serving model used by the same load; available before its session context event. */
   readonly notices: ContextNoticePolicy
   readonly capacity: {
+    /** As configured; 0 means unknown. */
     readonly context: number
+    /** Upstream's effective input window (inputWindow); 0 when unknown. */
     readonly input: number
+    /** As configured; 0 means unknown. */
     readonly output: number
     readonly auto: boolean
     /** As configured upstream: a token count or Percent, not a locally resolved percentage. */
     readonly buffer?: number | Percent
-    /** Tokens, computed by Core with upstream ceiling(model.limit, buffer). */
+    /** Tokens, computed by Core with upstream ceiling(model.limit, buffer); Number.POSITIVE_INFINITY when unknown. */
     readonly ceiling: number
   }
   readonly reading?: Reading
