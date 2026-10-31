@@ -21,7 +21,15 @@ const result = await Bun.build({
   target: "node",
   format: "esm",
   packages: "external",
-  external: ["#sqlite", "#pty", "#claude-agent-sdk", "#persistent-pty-binary", "#fff", "#photon-wasm", "#v1-migration"],
+  external: [
+    "#sqlite",
+    "#pty",
+    "#claude-agent-sdk",
+    "#persistent-pty-binary",
+    "#fff",
+    "#photon-wasm",
+    "#v1-migration",
+  ],
   splitting: true,
   plugins: [modelsSnapshotPlugin(await bundledModelsSnapshot())],
   loader: {

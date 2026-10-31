@@ -22,6 +22,7 @@ import { plan } from "./labels.js"
 
 export type RecentRow = { readonly seq: number; readonly message: StoredRow["message"] | SessionStored.User }
 export interface Presentation {
+  readonly state: ContextStore.SessionState
   readonly revision: number
   readonly population: Population
   readonly intervals: readonly SeqInterval[]
@@ -189,6 +190,7 @@ export const build = Effect.fn("ContextLoad.build")(function* (
     return {
       entries: shown,
       presentation: {
+        state,
         revision: state.revision,
         population: clock.population,
         intervals: clock.intervals,

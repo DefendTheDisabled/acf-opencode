@@ -42,6 +42,8 @@ import { AttachedReturn } from "../attached-return.js"
 import { DelegationText } from "../../acf/delegation/text.js"
 import { Config } from "../../config.js"
 import { CacheHold } from "../../acf/cache-hold/service.js"
+import { ContextOwners } from "../../acf/context/owners.js"
+import { ContextNotice } from "../../acf/context/notice.js"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
@@ -67,6 +69,7 @@ const layer = Layer.effect(
     const snapshots = yield* Snapshot.Service
     const retries = yield* SessionRetrySettings.Service
     const holds = yield* CacheHold.Service
+    const owners = yield* ContextOwners.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -316,6 +319,10 @@ const layer = Layer.effect(
         const notices = SessionNotice.policy(loaded.model)
         const refusing = notices.requestOnly === "refuse"
         const rows = [...loaded.messages]
+        const stored = yield* ContextNotice.store(db, bus, owners, loaded.presentation?.state, {
+          reused: preparation.reused,
+        })
+        if (stored.status === "stored") rows.push(stored.row)
         if (refusing) {
           const add = Effect.fnUntraced(function* (key: string, text: string) {
             const stored = yield* SessionNotice.storeNow(
@@ -681,5 +688,6 @@ export const node = makeLocationNode({
     Database.node,
     Job.node,
     CacheHold.node,
+    ContextOwners.node,
   ],
 })

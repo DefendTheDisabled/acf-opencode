@@ -51,6 +51,9 @@ import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContext } from "@opencode/core/session/context"
 import { SessionContentFilter } from "@opencode/core/session/content-filter"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextHooks } from "@opencode/core/acf/context/hooks"
+import { ContextRelease } from "@opencode/core/acf/context/release"
 import { Effect, Layer } from "effect"
 import { tempLocationLayer } from "../fixture/location"
 import { emptyMcpLayer } from "../fixture/mcp"
@@ -176,6 +179,9 @@ export const makePluginRunnerTestLayer = (changes: LayerNode.Replacements = []) 
       SessionCompaction.node,
       SessionContext.node,
       SessionContentFilter.node,
+      ContextOwners.node,
+      ContextHooks.node,
+      ContextRelease.node,
     ]),
     [...replacements, ...changes],
   ).pipe(Layer.provideMerge(configLayer))

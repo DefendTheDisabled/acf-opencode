@@ -11,9 +11,11 @@ import type {
   SeqInterval,
   StoredRow,
   Target,
+  ViewOptions,
 } from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Event } from "@opencode/schema/event"
+import type { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -22,6 +24,8 @@ import { ContextContent } from "@opencode/core/acf/context/content"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextLifecycle } from "@opencode/core/acf/context/lifecycle"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextView } from "@opencode/core/acf/context/view"
+import { ContextOrdinals } from "@opencode/core/acf/context/ordinals"
 import { ContextRecords } from "@opencode/core/acf/context/records"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import {
@@ -40,6 +44,7 @@ import { ContextFixture } from "./fixture.js"
 import type { ForkInput } from "./fork.js"
 import { equal, facts, fixtureRows, match, SESSION, summarize, template } from "./suite.js"
 import { drain } from "../../lib/clock.js"
+import { convert, render } from "./a1.js"
 import fixtures from "./fixtures.json" with { type: "json" }
 import audit from "./audit-fixtures.json" with { type: "json" }
 import consumer from "./consumer-fixtures.json" with { type: "json" }
@@ -244,7 +249,7 @@ export const integrity = Effect.fn(function* (host: Host) {
  * Validate the identical JSON against actual native rows, resolve metadata with Core, and publish the existing
  * internal storage event (not an import service). ACF projector writes its ordinary envelopes/foreign keys.
  */
-export const seedImport = Effect.fn(function* (host: Host, input: ImportCommitInput) {
+export const seedImport = Effect.fn(function* (host: Host, input: ImportCommitInput, dryRun = false) {
   const raw = yield* rows(host)
   const before = yield* snapshot(host)
   const result = validate(input, {
@@ -260,7 +265,11 @@ export const seedImport = Effect.fn(function* (host: Host, input: ImportCommitIn
     equal(yield* snapshot(host), before, "rejected test import has no durable side effects")
     return { ok: false as const, rejected: result.rejected }
   }
-  if (input.dryRun) throw new Error("M1c import arrangement must not impersonate M3 dry-run")
+  if (input.dryRun) {
+    if (!dryRun) throw new Error("M1c import arrangement must not impersonate M3 dry-run")
+    // Assembly's import cases exercise the real validator and snapshot equality, NOT the unbuilt M3 API.
+    return { ok: true as const, revision: before.view.revision, normalized: result.normalized, closure: result.closure }
+  }
   if (!(yield* host.store.session(host.id))?.owner) yield* host.owners.enroll(host.input)
   const state = (yield* host.store.session(host.id))!
   const stored = yield* host.db
@@ -342,6 +351,9 @@ export class BlockedCase extends Error {
 export interface RunOptions {
   /** Test-only canonical stored-row mutation + native guard, NOT upstream user/synthetic edit ingress. */
   readonly internalGuard?: boolean
+  /** Join the three native slices; preserve the default M1c driver and its explicit ingress blockers. */
+  readonly assembly?: boolean
+  readonly external?: (index: number, operation: string, reason: string) => void
 }
 
 /**
@@ -655,6 +667,24 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
   for (const [index, step] of fixture.steps.entries()) {
     const name = `${fixture.name}/${index}:${step.op}`
     const host = state.host
+    if (options.assembly && (step.op === "floor" || fixture.slice === "M2a")) {
+      options.external?.(index, step.op, "M2a floor/prepared call passage is not built")
+      continue
+    }
+    if (options.assembly && step.op === "bind") {
+      const current = (yield* host.store.session(host.id))!
+      const prepared = yield* ContextCommit.prepare(host.db, host.id, current.owner!, {
+        base: current.revision,
+        author: { kind: "operator" },
+        records: [],
+      })
+      equal(prepared.author?.message.id, step.id, `${name}: native R-C4 binding`)
+      continue
+    }
+    if (options.assembly && step.op === "invalidations") {
+      match(host.invalidations.length, step.expect, name)
+      continue
+    }
     if (step.op === "append") {
       const row = all.find((row) => row.message.id === step.id)
       if (!row) throw new Error(`${name}: missing fixture row`)
@@ -753,6 +783,10 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "preRender") {
+      if (options.assembly) {
+        options.external?.(index, step.op, "M2a preRender call passage; M1c's direct reconcile/wrapper is exercised")
+        if (fixture.slice !== "M1c") continue
+      }
       const current = (yield* host.store.session(host.id))!
       const failing = host.owners.status(current) === "failing"
       yield* host.hooks.reconcile(current)
@@ -765,6 +799,24 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "prepared") {
+      if (options.assembly) {
+        options.external?.(
+          index,
+          step.op,
+          "M2a prepared hook/binding write; M1b population facts are exercised where specified",
+        )
+        if (step.boundary !== undefined) {
+          const boundary = step.boundary as Boundary
+          const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, boundary)
+          if (!loaded.presentation) throw new Error(`${name}: enrolled load required`)
+          match(
+            { population: loaded.presentation.population, intervals: loaded.presentation.intervals, boundary },
+            step.expect,
+            name,
+          )
+        }
+        if (step.id === undefined) continue
+      }
       // M2a is absent: arrange ONLY the native prepared binding, not a successful prepared hook/request.
       const current = (yield* host.store.session(host.id))!
       yield* host.db
@@ -783,6 +835,12 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "reading") {
+      if (options.assembly)
+        options.external?.(
+          index,
+          step.op,
+          "M2a reading writer is absent; native usage is seeded for the real read/fork/revert proof",
+        )
       // S10 is stored on the real assistant envelope; the actual reading service joins it with the binding.
       const input = step.input as Pick<Reading, "assistantMessageID" | "tokens">
       yield* host.db
@@ -821,6 +879,21 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "view") {
+      if (options.assembly) {
+        const actual = yield* ContextView.view(host.db, host.id, {
+          presented: step.presented ?? false,
+          boundary: step.boundary,
+          bodies: step.bodies,
+          since: step.since,
+        } as ViewOptions)
+        match(
+          step.ids ? { ...actual, records: actual.records.filter((record) => step.ids!.includes(record.id)) } : actual,
+          step.expect,
+          name,
+        )
+        counts.assertions++
+        continue
+      }
       if (step.presented) throw new Error(`${name}: M1b presented facade not supplied`)
       const actual = yield* view(host, step.bodies)
       const population = step.boundary === undefined ? {} : yield* keptPopulation(host, step.boundary as Boundary)
@@ -835,6 +908,17 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "bodies") {
+      if (options.assembly) {
+        const actual = yield* ContextView.bodies(
+          host.db,
+          host.id,
+          step.ids as readonly SessionMessage.ID[] | undefined,
+          step.presented ? { presented: true, boundary: step.boundary as Boundary } : { presented: false },
+        )
+        match(actual.map(summarize), step.expect, name)
+        counts.assertions++
+        continue
+      }
       if (step.presented) throw new Error(`${name}: M1b presented bodies not supplied`)
       match(
         (yield* rows(host))
@@ -847,6 +931,56 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "present") {
+      if (options.assembly) {
+        const current = (yield* host.store.session(host.id))!
+        const raw = yield* rows(host)
+        const actual =
+          step.boundary === undefined
+            ? render({
+                rows: raw,
+                records: yield* host.store.entries(host.id),
+                template: current.template,
+                model: ContextFixture.model,
+                ordinals: yield* ContextOrdinals.resolve(
+                  host.db,
+                  host.id,
+                  raw.map((row) => ({ id: row.message.id, seq: row.seq, type: row.message.type })),
+                  { intervals: [{ lo: 0, hi: raw.at(-1)?.seq ?? 0 }] },
+                ),
+                options: step.population ? { population: step.population } : {},
+              })
+            : yield* Effect.gen(function* () {
+                const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, step.boundary as Boundary)
+                const facts = loaded.presentation
+                if (!facts) throw new Error(`${name}: enrolled load required`)
+                return {
+                  rows: loaded.entries,
+                  labels: facts.labels,
+                  ...convert({
+                    rows: loaded.entries,
+                    labels: facts.labels,
+                    model: typeof step.boundary === "object" ? (step.boundary as Model.Ref) : ContextFixture.model,
+                    items: facts.items,
+                  }),
+                }
+              })
+        match(
+          {
+            rows: actual.rows
+              .filter((row) => !step.ids || step.ids.includes(row.message.id))
+              .map((row) => summarize(row.message)),
+            labels: actual.labels.filter((label) => !step.ids || step.ids.includes(label.messageID)),
+          },
+          step.expect,
+          name,
+        )
+        for (const [message, source] of actual.sources) {
+          equal(actual.messages.includes(message), true, `${name}: current converter source`)
+          if (source.row.startsWith("ctx_")) equal(source, { row: source.row }, `${name}: carrier has no stored item`)
+        }
+        counts.assertions++
+        continue
+      }
       if (step.boundary !== undefined) throw new Error(`${name}: M1b named-boundary presentation not supplied`)
       const actual = yield* presentation(host, step.population)
       match(
@@ -868,7 +1002,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     const input = { ...(step.input as CommitInput | ImportCommitInput), base: step.base ?? current.revision }
     const result =
       input.author.kind === "import"
-        ? yield* seedImport(host, input as ImportCommitInput)
+        ? yield* seedImport(host, input as ImportCommitInput, options.assembly)
         : yield* host.commits.commit(step.caller ?? caller, host.id, input)
     counts.commits++
     if (input.author.kind === "import") counts.imports++

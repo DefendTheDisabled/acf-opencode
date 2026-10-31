@@ -14,6 +14,17 @@ import { KV } from "./kv.js"
 import { PluginHost } from "./plugin/host.js"
 import { type Failure, type Generation, Service } from "./plugin/service.js"
 import { State } from "./state.js"
+import { CacheHold } from "./acf/cache-hold/service.js"
+import { CacheHoldInvalidation } from "./acf/cache-hold/invalidation.js"
+import { ContextCommit } from "./acf/context/commit.js"
+import { ContextOwners } from "./acf/context/owners.js"
+import { ContextRelease } from "./acf/context/release.js"
+import { ContextStore } from "./acf/context/store.js"
+import { ContextView } from "./acf/context/view.js"
+import { Database } from "./database/database.js"
+import { Location } from "./location.js"
+import { LocationServiceMap } from "./location-service-map.js"
+import { Session } from "./session.js"
 
 export { awaitActivation, type Generation, type Interface, Service } from "./plugin/service.js"
 
@@ -61,7 +72,32 @@ const layer = Layer.effect(
       const code = yield* Effect.promise(() => readFile(fileURLToPath(gui.file), "utf8"))
       return { code, revision: gui.revision, options: gui.options } satisfies Plugin.GuiBundle
     })
-    const host = yield* PluginHost.make({ list })
+    const db = (yield* Database.Service).db
+    const owners = yield* ContextOwners.Service
+    const release = yield* ContextRelease.Service
+    const location = yield* Location.Service
+    const sessions = yield* Session.Service
+    const holds = yield* CacheHold.Service
+    const locations = yield* LocationServiceMap.Service
+    const invalidate = CacheHoldInvalidation.make({
+      location,
+      get: sessions.get,
+      holds,
+      remote: (ref) => CacheHold.Service.pipe(Effect.provide(locations.get(ref))),
+    })
+    const commits = yield* ContextCommit.make((sessionID, reason) =>
+      invalidate({ sessionID, reason }).pipe(Effect.orDie),
+    )
+    const host = yield* PluginHost.make({ list }, undefined, {
+      owners,
+      commits,
+      shared: {
+        view: (sessionID, options) => ContextView.view(db, sessionID, options),
+        bodies: (sessionID, ids, options) => ContextView.bodies(db, sessionID, ids, options),
+        readings: release.readings,
+        release: release.release,
+      },
+    })
     const load = Effect.fnUntraced(function* (plugin: Generation) {
       const activation: Activation = { plugin, scope: yield* Scope.fork(scope) }
       const inherit = yield* State.inherit()
@@ -325,5 +361,5 @@ export const node: LayerNode.Provider<Service, PersistentPty.UnavailableError, t
   Node.makeLocationNode({
     service: Service,
     layer,
-    deps: [PluginHost.requirements],
+    deps: [PluginHost.requirements, Database.node, ContextStore.node, ContextOwners.node, ContextRelease.node],
   })
