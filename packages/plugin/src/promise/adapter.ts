@@ -5,7 +5,7 @@ import type { Rpc } from "@opencode/schema/rpc"
 import type { OpenCodeEvent } from "@opencode/client"
 import type { RpcCallOptions, RpcEventPayload, SelectedEvent, SubscribeOptions } from "@opencode/client/promise/api"
 import { Effect, Schema, SchemaAST, Stream } from "effect"
-import type { Scope } from "effect"
+import type { Context, Scope } from "effect"
 import { HttpApiEndpoint, HttpApiSchema } from "effect/http-api"
 import { define } from "../effect/plugin.js"
 import type { ToolFailures, ToolHooks } from "../effect/tool.js"
@@ -22,6 +22,7 @@ type HostRegistration = { readonly dispose: Effect.Effect<void> }
 type Registration = { readonly dispose: () => Promise<void> }
 type PromiseContext = Parameters<Plugin["setup"]>[0]
 type HostRpc = Parameters<Parameters<typeof define>[0]["effect"]>[0]["rpc"]
+type HostContext = NonNullable<Parameters<Parameters<typeof define>[0]["effect"]>[0]["context"]>
 type StreamAdapter = <A, E>(
   stream: Stream.Stream<A, E>,
   options?: { readonly signal?: AbortSignal },
@@ -35,6 +36,37 @@ interface CompiledEndpoint {
 
 const compiledEndpoints = new WeakMap<object, CompiledEndpoint>()
 const JsonInput = Schema.fromJsonString(Schema.Unknown)
+
+function contextFromEffect(
+  host: HostContext,
+  runtime: Context.Context<Scope.Scope>,
+): NonNullable<PromiseContext["context"]> {
+  const run = <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) => Effect.runPromiseWith(runtime)(effect)
+  return {
+    register: async (input) => {
+      const registration = await run(
+        host.register({
+          ...input,
+          owns: (...args) => Effect.promise(() => input.owns(...args)),
+          hooks: {
+            preRender: (input2) => Effect.promise(() => input.hooks.preRender(input2)),
+            project: (input2) => Effect.promise(() => input.hooks.project(input2)),
+            floor: (input2) => Effect.promise(() => input.hooks.floor(input2)),
+            prepared: (input2) => Effect.promise(() => input.hooks.prepared(input2)),
+            lifecycle: (input2) => Effect.promise(() => input.hooks.lifecycle(input2)),
+          },
+        }),
+      )
+      return { dispose: () => run(registration.dispose()) }
+    },
+    view: (id, options) => run(host.view(id, options)),
+    bodies: (id, ids, options) => run(host.bodies(id, ids, options)),
+    commit: (id, input) => run(host.commit(id, input)),
+    readings: (id, options) => run(host.readings(id, options)),
+    release: (id) => run(host.release(id)),
+    reenroll: (id) => run(host.reenroll(id)),
+  }
+}
 
 interface HostRpcCallContext {
   readonly error: (type: string, message: string, data?: unknown) => unknown
@@ -302,6 +334,7 @@ export function fromPromise(plugin: Plugin) {
           app: host.app,
           location: host.location,
           options: host.options,
+          ...(host.context === undefined ? {} : { context: contextFromEffect(host.context, runtime) }),
           agent: {
             get: adaptApiMethod(AgentEndpoints["agent.get"], host.agent.get),
             list: adaptApiMethod(AgentEndpoints["agent.list"], host.agent.list),
