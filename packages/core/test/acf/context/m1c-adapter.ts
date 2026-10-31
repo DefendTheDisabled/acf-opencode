@@ -339,10 +339,134 @@ export class BlockedCase extends Error {
   }
 }
 
+export interface RunOptions {
+  /** Test-only canonical stored-row mutation + native guard, NOT upstream user/synthetic edit ingress. */
+  readonly internalGuard?: boolean
+}
+
+/**
+ * C0 retire(ids) is an abstract hash-guard stimulus. This opt-in TEST-ONLY projector runs after the native
+ * assistant updater (which ignores these rows), in the SAME publishing transaction and with the SAME event.
+ * It writes only text on an actual user/synthetic row, decodes storage, and calls the production guard.
+ * It computes no retirement/closure and publishes no Retired event. The production observer/hooks do that.
+ */
+const retireInternal = Effect.fn(function* (host: Host, root: typeof ContextRecordTable.$inferSelect) {
+  const raw = yield* rows(host)
+  const target = root.content_hash?.find(
+    (item) =>
+      item.target.callID === undefined &&
+      item.target.ordinal === undefined &&
+      raw.some(
+        (row) =>
+          row.message.id === item.target.messageID && (row.message.type === "user" || row.message.type === "synthetic"),
+      ),
+  )
+  if (!target) throw new BlockedCase(`internal retire(${root.id})`, "internal guard supports user/synthetic text only")
+  const source = yield* host.db
+    .select()
+    .from(SessionMessageTable)
+    .where(and(eq(SessionMessageTable.session_id, host.id), eq(SessionMessageTable.id, target.target.messageID)))
+    .get()
+  if (!source) throw new Error("Missing native internal-guard target")
+  const original = ContextContent.decode(source)
+  if (original.type !== "user" && original.type !== "synthetic") throw new Error("Unsupported internal-guard row type")
+  const plans = new Map<Event.ID, string>()
+  const calls = { count: 0 }
+  yield* host.bus.project(SessionEvent.MessageContentUpdated, (event) =>
+    Effect.gen(function* () {
+      const text = plans.get(event.id)
+      if (text === undefined) return
+      plans.delete(event.id)
+      equal(event.data.sessionID, host.id, "internal writer exact session")
+      equal(event.data.messageID, source.id, "internal writer exact target")
+      yield* host.db
+        .update(SessionMessageTable)
+        .set({
+          data: sql`json_set(${SessionMessageTable.data}, '$.text', ${text})`,
+        })
+        .where(and(eq(SessionMessageTable.session_id, host.id), eq(SessionMessageTable.id, source.id)))
+        .run()
+      const stored = yield* host.db
+        .select()
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, host.id), eq(SessionMessageTable.id, source.id)))
+        .get()
+      if (!stored) throw new Error("Missing rewritten native row")
+      const decoded = ContextContent.decode(stored)
+      equal(decoded.type, original.type, "internal writer preserves native row type")
+      equal("text" in decoded ? decoded.text : undefined, text, "internal writer canonical stored text")
+      calls.count++
+      yield* ContextLifecycle.update(host.db, event, decoded, stored.seq)
+    }).pipe(Effect.orDie),
+  )
+  const rewrite = (text: string) =>
+    Effect.gen(function* () {
+      const id = Event.ID.create()
+      plans.set(id, text)
+      const event = yield* host.bus
+        .publish(
+          SessionEvent.MessageContentUpdated,
+          {
+            sessionID: host.id,
+            messageID: source.id,
+            content: [],
+          },
+          { id },
+        )
+        .pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              plans.delete(id)
+            }),
+          ),
+        )
+      equal(plans.size, 0, "internal writer consumes/clears its exact event ID")
+      return event
+    })
+  const before = yield* host.store.records(host.id, { bodies: true })
+  const revision = (yield* host.store.session(host.id))!.revision
+  const unchanged = yield* rewrite(original.text)
+  equal(calls.count, 1, "no-op control reached actual internal writer/guard")
+  equal(ContextLifecycle.fact(unchanged), undefined, "internal guard no-op has no retirement fact")
+  equal(yield* host.store.records(host.id, { bodies: true }), before, "internal guard no-op preserves records")
+  equal((yield* host.store.session(host.id))!.revision, revision, "internal guard no-op preserves revision")
+  yield* fidelity(host, raw)
+  const changed = yield* rewrite(`${original.text} [internal native hash guard]`)
+  equal(calls.count, 2, "changed control reached actual internal writer/guard")
+  const fact = ContextLifecycle.fact(changed)
+  equal(fact?.type, "retired", "canonical native internal guard produced the retirement fact")
+  if (fact?.type !== "retired") throw new Error("Missing internal-guard retirement fact")
+  equal(fact.ids.includes(root.id), true, "internal native guard reached requested root")
+  equal(
+    (yield* host.store.records(host.id)).find((record) => record.id === root.id)?.retired?.reason,
+    "content-changed",
+    "internal native guard persisted root stamp",
+  )
+  yield* drain
+  const retired = yield* host.store.records(host.id, { bodies: true })
+  const restored = yield* rewrite(original.text)
+  equal(calls.count, 3, "restore reached actual internal writer/guard")
+  equal(ContextLifecycle.fact(restored), undefined, "internal raw restore never revives decisions")
+  equal(yield* host.store.records(host.id, { bodies: true }), retired, "internal raw restore keeps permanent stamps")
+  yield* fidelity(host, raw)
+  // Bus.project has no unregister API. Empty plans make this callback inert until the fixture's Bus closes.
+  // A confusable unplanned event with the SAME session/target must not run the writer or guard again.
+  const ignored = yield* host.bus.publish(SessionEvent.MessageContentUpdated, {
+    sessionID: host.id,
+    messageID: source.id,
+    content: [{ type: "text", text: "not an editing API" }],
+  })
+  equal(calls.count, 3, "unplanned event ID cannot activate the internal writer")
+  equal(ContextLifecycle.fact(ignored), undefined, "unplanned event cannot create an internal guard fact")
+  equal(yield* host.store.records(host.id, { bodies: true }), retired, "unplanned event preserves stamps")
+  yield* fidelity(host, raw)
+  yield* drain
+})
+
 /** Real upstream content rewrite, preceded by a no-op control and followed by restoration of the original body.
  * Restoration does NOT restore permanent retirement. Never publish Retired as the stimulus.
  */
-export const retire = Effect.fn(function* (host: Host, ids: readonly string[]) {
+export const retire = Effect.fn(function* (host: Host, ids: readonly string[], options: RunOptions = {}) {
   if (ids.length !== 1) throw new Error("M1c hash driver requires exactly one frozen root")
   const records = yield* host.db
     .select()
@@ -355,6 +479,7 @@ export const retire = Effect.fn(function* (host: Host, ids: readonly string[]) {
   const target = root.content_hash?.find((item) =>
     raw.some((row) => row.message.id === item.target.messageID && row.message.type === "assistant"),
   )
+  if (!target && options.internalGuard) return yield* retireInternal(host, root)
   if (!target)
     throw new BlockedCase(
       `retire(${ids.join(",")})`,
@@ -516,7 +641,7 @@ export const restart = Effect.fn(function* (host: Host) {
 })
 
 /** Async mirror of the frozen suite operations. Unsupported surfaces fail, never fabricated ContextDomain success. */
-export const run = Effect.fn(function* (fixture: Contract) {
+export const run = Effect.fn(function* (fixture: Contract, options: RunOptions = {}) {
   const all = fixtureRows()
   const state = {
     host: yield* create(
@@ -591,7 +716,7 @@ export const run = Effect.fn(function* (fixture: Contract) {
       continue
     }
     if (step.op === "retire") {
-      yield* retire(host, step.ids ?? [])
+      yield* retire(host, step.ids ?? [], options)
       counts.hashChanges++
       continue
     }

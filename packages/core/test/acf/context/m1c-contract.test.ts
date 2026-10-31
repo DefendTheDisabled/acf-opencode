@@ -57,6 +57,17 @@ for (const fixture of M1cAdapter.contracts) {
   )
 }
 
+// Additional internal-guard proof only. Keep all three default ingress blockers and their control above/below.
+for (const fixture of M1cAdapter.contracts.filter((fixture) => blocked.has(fixture.name))) {
+  it.effect(`native internal guard (not edit ingress): ${fixture.file}/${fixture.name}`, () =>
+    Effect.gen(function* () {
+      const result = yield* M1cAdapter.run(fixture, { internalGuard: true })
+      expect(result.name).toBe(fixture.name)
+      expect(result.hashChanges).toBe(1)
+    }),
+  )
+}
+
 it.effect("seed fidelity accepts native split parts and rejects a schema-valid wrong part through the SAME check", () =>
   Effect.gen(function* () {
     const input = fixtureRows().filter((row) => ["msg_user", "msg_text", "msg_tools"].includes(row.message.id))
