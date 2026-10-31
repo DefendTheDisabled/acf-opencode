@@ -71,6 +71,7 @@ export const Committed = Event.durable({
       }),
     ),
     retire: Schema.Array(Schema.String),
+    // Complete derived stamp plan, including retired consumers; not CommitResult's newly-retired report.
     closure: Schema.Array(Schema.String),
     supersede: Schema.Array(Schema.Struct({ by: Schema.String, ids: Schema.Array(Schema.String) })),
     normalized: Schema.Array(Schema.Struct({ record: Schema.String, kept: Schema.Array(SessionMessage.ID) })),

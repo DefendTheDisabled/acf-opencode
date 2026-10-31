@@ -1,9 +1,21 @@
 export * as ContextRecords from "./records.js"
 
-import type { StoredRow } from "@opencode/plugin/effect/acf-context"
+import type { CommitInput, StoredRow } from "@opencode/plugin/effect/acf-context"
 import type { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { contains } from "./intervals.js"
-import type { RecordEntry } from "./validate.js"
+import type { RecordEntry, validate } from "./validate.js"
+
+/** Publish the complete stamp plan. result.closure is only the public newly-retired report. */
+export function retire(
+  input: Pick<CommitInput, "retire">,
+  result: Pick<ReturnType<typeof validate>, "retire">,
+): Pick<typeof AcfContextEvent.Committed.data.Type, "retire" | "closure"> {
+  const roots = new Set(input.retire ?? [])
+  return {
+    retire: result.retire.filter((id) => roots.has(id)),
+    closure: result.retire.filter((id) => !roots.has(id)),
+  }
+}
 
 /** Resolve load-facing metadata after C0 validation. Projectors only write these facts. */
 export function resolve(

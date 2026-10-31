@@ -1026,6 +1026,98 @@ it.effect("an older operator binding replaces a tool-call retirement and survive
   }),
 )
 
+for (const complete of [true, false])
+  it.effect(`the complete retirement plan survives a suffix cut; legacy-plan control ${!complete}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* enrolled()
+      // Historical row-authored records survive deletion of the later operator and in-flight authors.
+      const original = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(fixture.revision, fixture.target, [
+          { record: { kind: "omit", id: "a", intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }] } },
+          {
+            record: { kind: "carrier", id: "b", anchor: fixture.target.id, text: "summary" },
+            anchorSeq: fixture.target.seq,
+          },
+        ]),
+        author: { kind: "import", messageID: fixture.target.id, seq: fixture.target.seq },
+        supersede: [{ by: "b", ids: ["a"] }],
+      })
+      const assistant = SessionMessage.ID.make("msg_plan_retirer")
+      const started = yield* fixture.bus.publish(SessionEvent.Step.Started, {
+        sessionID: id,
+        assistantMessageID: assistant,
+        agent: Agent.ID.make("build"),
+        model: { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") },
+        started: 0,
+      })
+      yield* fixture.bus.publish(SessionEvent.Tool.Input.Started, {
+        sessionID: id,
+        assistantMessageID: assistant,
+        id: "retire",
+        name: "compress",
+      })
+      yield* fixture.bus.publish(SessionEvent.Tool.Called, {
+        sessionID: id,
+        assistantMessageID: assistant,
+        id: "retire",
+        input: {},
+        executed: false,
+      })
+      const newer = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(original.durable.seq, { id: assistant, seq: started.durable.seq }),
+        author: { kind: "tool-call", messageID: assistant, seq: started.durable.seq },
+        retire: ["b"],
+      })
+      const seqs = new Map([
+        [fixture.target.id, fixture.target.seq],
+        [fixture.author.id, fixture.author.seq],
+        [assistant, started.durable.seq],
+      ])
+      const rows = (yield* fixture.raw.messages({ sessionID: id, order: "asc" })).map((message) => ({
+        message,
+        seq: seqs.get(message.id)!,
+      }))
+      const request = { base: newer.durable.seq, author: { kind: "operator" }, records: [], retire: ["a"] } as const
+      const result = validate(request, {
+        rows,
+        entries: (yield* fixture.store.records(id, { bodies: true })).map((record) => record.entry!),
+        owner: "icm",
+        newest: started.durable.seq,
+        bound: rows.find((row) => row.message.id === fixture.author.id),
+        goals: [],
+        commits: 2,
+      })
+      expect(result.rejected).toEqual([])
+      expect(result.retire).toEqual(["a", "b"])
+      expect(result.closure).toEqual([]) // b is already retired, but its stamp must still be reached.
+      const plan = complete ? result : { retire: [...request.retire, ...result.closure] }
+      const older = yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input(newer.durable.seq, fixture.author),
+        ...ContextRecords.retire(request, plan),
+      })
+      yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: assistant })
+      yield* undo(fixture.db)
+      const records = yield* fixture.store.records(id)
+      expect(records.find((record) => record.id === "a")!.retired).toEqual({ reason: "owner", rev: older.durable.seq })
+      const consumer = records.find((record) => record.id === "b")!
+      expect(consumer.retired).toEqual(complete ? { reason: "closure", rev: older.durable.seq } : undefined)
+      if (!complete) return
+      // M1c owns computing the content-change walk; the writer must permanently upgrade every reached stamp.
+      const changed = yield* fixture.bus.publish(AcfContextEvent.Retired, {
+        sessionID: id,
+        ids: ["a", "b"],
+        reason: "content-changed",
+      })
+      yield* fixture.bus.publish(AcfContextEvent.Retired, { sessionID: id, ids: ["a", "b"], reason: "content-changed" })
+      yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: fixture.author.id })
+      yield* undo(fixture.db)
+      expect((yield* fixture.store.records(id)).map((record) => record.retired)).toEqual([
+        { reason: "content-changed", rev: changed.durable.seq },
+        { reason: "content-changed", rev: changed.durable.seq },
+      ])
+    }),
+  )
+
 for (const reason of ["owner", "closure"] as const)
   it.effect(`equal retiring authors retain the existing ${reason} reason and revision`, () =>
     Effect.gen(function* () {
