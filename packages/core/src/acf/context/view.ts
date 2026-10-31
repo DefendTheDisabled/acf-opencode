@@ -3,12 +3,14 @@ export * as ContextView from "./view.js"
 import { asc, eq, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { Session } from "@opencode/schema/session"
+import type { SessionMessage } from "@opencode/schema/session-message"
 import type { ViewRow } from "@opencode/plugin/effect/acf-context"
 import type { Database } from "../../database/database.js"
 import { SessionMessageTable } from "../../session/sql.js"
+import { keepOnly } from "./validate.js"
 
 export interface Key {
-  readonly id: ViewRow["id"]
+  readonly id: SessionMessage.ID
   readonly seq: number
   readonly type: ViewRow["type"]
   readonly goal?: string
@@ -41,18 +43,10 @@ export const keys = Effect.fn("ContextView.keys")(function* (db: Database.Interf
 
 /** Metadata form of C0's keep-only rule; the fixture gate compares it to keepOnly over actual decoded rows. */
 export function describe(rows: readonly Key[], ordinals: ReadonlyMap<string, number | undefined>): ViewRow[] {
-  const goals = new Map<string, readonly [Key, Key]>()
-  for (const row of rows) {
-    if (row.goal === undefined) continue
-    const previous = goals.get(row.goal)
-    goals.set(
-      row.goal,
-      previous
-        ? [previous[0].seq < row.seq ? previous[0] : row, previous[1].seq > row.seq ? previous[1] : row]
-        : [row, row],
-    )
-  }
-  const protecteds = new Set([...goals.values()].flatMap((rows) => rows.map((row) => row.id)))
+  const protecteds = keepOnly(
+    [],
+    rows.flatMap((row) => (row.goal === undefined ? [] : [{ id: row.id, seq: row.seq, goalID: row.goal }])),
+  )
   return rows.map((row) => ({
     id: row.id,
     seq: row.seq,
