@@ -199,6 +199,7 @@
         "msg_native",
         "msg_native_system",
         "msg_bad_native",
+        "msg_after_native_system",
         "msg_appended"
       ],
       "steps": [
@@ -216,7 +217,7 @@
           "op": "view",
           "presented": true,
           "boundary": { "id": "a", "providerID": "test" },
-          "expect": { "rows": [{ "id": "msg_native" }, { "id": "msg_appended" }] }
+          "expect": { "rows": [{ "id": "msg_native" }, { "id": "msg_after_native_system" }, { "id": "msg_appended" }] }
         },
         { "op": "view", "boundary": "latest", "expect": { "population": { "boundary": 95, "skipped": [] } } }
       ]
@@ -357,6 +358,7 @@
         {
           "op": "view",
           "presented": true,
+          "boundary": "latest",
           "expect": {
             "rows": [
               { "id": "ctx_c", "seq": 1, "type": "synthetic", "ordinal": "absent" },
@@ -368,6 +370,7 @@
         {
           "op": "bodies",
           "presented": true,
+          "boundary": "latest",
           "expect": [
             { "id": "ctx_c", "text": "summary" },
             { "id": "msg_user", "text": "Hello\n inline !" },
@@ -413,10 +416,15 @@
                 "field": "tool.input",
                 "value": { "staged": "applied" },
                 "meta": { "preserve": "verbatim" }
+              },
+              {
+                "kind": "dropItem",
+                "id": "drop",
+                "target": { "messageID": "msg_tools", "callID": "c2" }
               }
             ],
             "groups": [
-              { "author": { "messageID": "msg_apply", "callID": "execute" }, "records": ["o", "c", "staging"] }
+              { "author": { "messageID": "msg_apply", "callID": "execute" }, "records": ["o", "c", "staging", "drop"] }
             ],
             "state": { "version": 1, "blob": { "verbatim": "msg_text" } },
             "labelMap": [
@@ -448,7 +456,6 @@
           "op": "view",
           "bodies": true,
           "expect": {
-            "revision": 34,
             "state": { "version": 1, "blob": { "verbatim": "msg_text" } },
             "rows": [
               { "id": "msg_fork_1", "seq": 1, "ordinal": 40 },
@@ -461,7 +468,6 @@
                 "id": "o",
                 "authorMessageID": "msg_fork_33",
                 "authorSeq": 33,
-                "createdSeq": 34,
                 "targets": ["msg_fork_1"],
                 "record": { "keep": ["msg_fork_2"] }
               },
@@ -479,18 +485,24 @@
                   "target": { "messageID": "msg_fork_3", "callID": "c1" },
                   "meta": { "preserve": "verbatim" }
                 }
+              },
+              {
+                "id": "drop",
+                "targets": ["msg_fork_3"],
+                "record": { "target": { "messageID": "msg_fork_3", "callID": "c2" } }
               }
             ],
-            "commits": [{ "revision": 34, "authorMessageID": "msg_fork_33" }]
+            "commits": [{ "authorMessageID": "msg_fork_33" }]
           }
         },
-        { "op": "readings", "since": 2, "expect": [{ "assistantMessageID": "msg_fork_3", "seq": 3, "revision": 34 }] },
+        { "op": "readings", "since": 2, "expect": [{ "assistantMessageID": "msg_fork_3", "seq": 3 }] },
         { "op": "readings", "since": 3, "expect": [] },
         {
           "op": "commit",
           "input": { "author": { "kind": "operator" }, "records": [], "state": { "version": 2, "blob": "child" } },
-          "expect": { "ok": true, "revision": 35 }
+          "expect": { "ok": true }
         },
+        { "op": "advanced" },
         { "op": "revert", "boundary": 33 },
         { "op": "view", "expect": { "records": [] } }
       ]
@@ -522,7 +534,7 @@
       ]
     },
     {
-      "name": "fork-drops-reading-older-than-copied-record",
+      "name": "fork-drops-stale-binding-but-keeps-assistant-usage",
       "slice": "M1c",
       "rows": ["msg_user", "msg_tools", "msg_apply"],
       "steps": [
@@ -551,6 +563,19 @@
           "expect": { "ok": true }
         },
         { "op": "fork", "input": { "sessionID": "ses_reading_child", "eventID": "evt_reading", "through": 33 } },
+        {
+          "op": "readings",
+          "expect": [
+            {
+              "assistantMessageID": "msg_reading_3",
+              "seq": 3,
+              "revision": "absent",
+              "attempt": "absent",
+              "tokens": { "input": 10 }
+            }
+          ]
+        },
+        { "op": "revert", "boundary": 3 },
         { "op": "readings", "expect": [] }
       ]
     },

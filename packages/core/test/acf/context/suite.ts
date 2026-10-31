@@ -22,6 +22,7 @@ import type { ForkInput } from "./fork.js"
 import fixtures from "./fixtures.json" with { type: "json" }
 import audit from "./audit-fixtures.json" with { type: "json" }
 import consumer from "./consumer-fixtures.json" with { type: "json" }
+import reaudit from "./reaudit-fixtures.json" with { type: "json" }
 
 export const SESSION = "ses_contract" as Session.ID
 export const facts = (revision = 0, sessionID = SESSION): PreRenderFacts => ({
@@ -81,7 +82,10 @@ export function decodeRow(input: unknown): SessionMessage.Info {
   return decoded
 }
 export const fixtureRows = (): StoredRow[] =>
-  [...fixtures.rows, ...audit.rows, ...consumer.rows].map((row) => ({ seq: row.seq, message: decodeRow(row.message) }))
+  [...fixtures.rows, ...audit.rows, ...consumer.rows, ...reaudit.rows].map((row) => ({
+    seq: row.seq,
+    message: decodeRow(row.message),
+  }))
 
 export interface Harness {
   readonly sessionID: Session.ID
@@ -178,10 +182,13 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
   const rows = fixtureRows()
   const passed: string[] = []
   const codes = new Set<string>()
-  for (const fixture of [...fixtures.cases, ...audit.cases, ...consumer.cases]) {
+  for (const fixture of [...fixtures.cases, ...audit.cases, ...consumer.cases, ...reaudit.cases]) {
     if (slice && fixture.slice !== slice) continue
     const selected = rows.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id))
-    const state = { host: await adapter.create(selected, fixture.enroll !== false) }
+    const state = {
+      host: await adapter.create(selected, fixture.enroll !== false),
+      watermark: undefined as number | undefined,
+    }
     for (const [index, step] of (fixture.steps as readonly Step[]).entries()) {
       const name = `${fixture.name}/${index}:${step.op}`
       const host = state.host
@@ -213,7 +220,31 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         continue
       }
       if (step.op === "fork") {
+        const before = await host.domain.view(session, { presented: false, bodies: true })
         state.host = await host.drive.fork(step.input as ForkInput)
+        const after = await state.host.domain.view(state.host.sessionID, { presented: false, bodies: true })
+        const inherited = new Map(before.records.map((record) => [record.id, record]))
+        for (const record of after.records) {
+          const parent = inherited.get(record.id)
+          if (!parent) continue
+          equal(record.createdSeq, parent.createdSeq, `${name}: copied createdSeq`)
+          equal(record.anchorSeq, parent.anchorSeq, `${name}: copied anchorSeq`)
+        }
+        state.watermark = Math.max(
+          0,
+          ...after.records.map((record) => record.createdSeq),
+          ...after.commits.map((commit) => commit.revision),
+        )
+        equal(after.revision >= state.watermark, true, `${name}: child inherits the context watermark`)
+        continue
+      }
+      if (step.op === "advanced") {
+        if (state.watermark === undefined) throw new Error(`${name}: capture a fork watermark first`)
+        equal(
+          (await host.domain.view(session, { presented: false })).revision > state.watermark,
+          true,
+          `${name}: child revision advances past the inherited watermark`,
+        )
         continue
       }
       if (step.op === "events") {
@@ -280,21 +311,29 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         continue
       }
       if (step.op === "view") {
+        if (step.presented && step.boundary === undefined)
+          throw new Error(`${name}: a presented fixture requires a Boundary`)
+        const view = await host.domain.view(
+          session,
+          step.presented
+            ? { presented: true, bodies: step.bodies, boundary: step.boundary as Boundary }
+            : { presented: false, bodies: step.bodies, boundary: step.boundary as Boundary | undefined },
+        )
         match(
-          await host.domain.view(session, {
-            presented: step.presented ?? false,
-            bodies: step.bodies,
-            boundary: step.boundary as Boundary | undefined,
-          }),
+          step.ids ? { ...view, records: view.records.filter((record) => step.ids!.includes(record.id)) } : view,
           step.expect,
           name,
         )
         continue
       }
       if (step.op === "bodies") {
-        const bodies = await host.domain.bodies(session, step.ids as SessionMessage.ID[] | undefined, {
-          presented: step.presented ?? false,
-        })
+        if (step.presented && step.boundary === undefined)
+          throw new Error(`${name}: a presented fixture requires a Boundary`)
+        const bodies = await host.domain.bodies(
+          session,
+          step.ids as SessionMessage.ID[] | undefined,
+          step.presented ? { presented: true, boundary: step.boundary as Boundary } : { presented: false },
+        )
         match(bodies.map(summarize), step.expect, name)
         continue
       }

@@ -162,6 +162,7 @@
         "status": "exited",
         "exit": 0,
         "metadata": { "background": true },
+        "output": { "output": "", "cursor": 0, "size": 0, "truncated": false },
         "time": { "created": 12, "completed": 13 }
       }
     },
@@ -226,7 +227,7 @@
             "type": "tool",
             "id": "bad",
             "name": "read",
-            "state": { "status": "error", "input": {}, "error": { "type": "ToolError", "message": "error" } },
+            "state": { "status": "error", "input": {}, "error": { "type": "tool.execution", "message": "error" } },
             "time": { "created": 16, "completed": 17 }
           }
         ],

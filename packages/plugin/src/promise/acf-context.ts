@@ -33,6 +33,8 @@ export type {
   View,
   Boundary,
   Population,
+  ViewOptions,
+  BodiesOptions,
   Reading,
   PreRenderFacts,
   Source,
@@ -69,19 +71,11 @@ export interface RegisterInput {
 export interface ContextDomain {
   /** Rejects with ContextApiIncompatible on a version mismatch. */
   readonly register: (input: RegisterInput) => Promise<Registration>
-  readonly view: (
-    sessionID: Session.ID,
-    options: {
-      readonly presented: boolean
-      readonly boundary?: Contract.Boundary
-      readonly since?: Contract.Revision
-      readonly bodies?: boolean
-    },
-  ) => Promise<Contract.View>
+  readonly view: (sessionID: Session.ID, options: Contract.ViewOptions) => Promise<Contract.View>
   readonly bodies: (
     sessionID: Session.ID,
     ids: readonly SessionMessage.ID[] | undefined,
-    options: { readonly presented: boolean },
+    options: Contract.BodiesOptions,
   ) => Promise<readonly Contract.PresentedMessage[]>
   /** Rejections are deduplicated on (code, record). */
   readonly commit: (

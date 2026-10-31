@@ -1,5 +1,6 @@
 import type { LLMRequest, Message } from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
+import type { Percent } from "@opencode/schema/config/compaction"
 import type { Model } from "@opencode/schema/model"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
@@ -203,6 +204,15 @@ export interface Population {
   readonly kept?: { readonly from: number; readonly to: number }
   readonly skipped: readonly number[]
 }
+/** Presentation is defined for a named history boundary; raw reads may request its population only. */
+export type ViewOptions = {
+  readonly since?: Revision
+  readonly bodies?: boolean
+} & (
+  | { readonly presented: true; readonly boundary: Boundary }
+  | { readonly presented: false; readonly boundary?: Boundary }
+)
+export type BodiesOptions = { readonly presented: true; readonly boundary: Boundary } | { readonly presented: false }
 export interface Reading {
   readonly assistantMessageID: SessionMessage.ID
   readonly revision?: Revision
@@ -222,7 +232,9 @@ export interface PreRenderFacts {
     readonly input: number
     readonly output: number
     readonly auto: boolean
-    readonly buffer: number
+    /** As configured upstream: a token count or Percent, not a locally resolved percentage. */
+    readonly buffer?: number | Percent
+    /** Tokens, computed by Core with upstream ceiling(model.limit, buffer). */
     readonly ceiling: number
   }
   readonly reading?: Reading
@@ -333,19 +345,11 @@ export interface RegisterInput {
 /** Plugin ctx.context is this domain; ctx.session.context remains the distinct raw conversation reader. */
 export interface ContextDomain {
   readonly register: (input: RegisterInput) => Effect.Effect<Registration, ContextApiIncompatible, Scope.Scope>
-  readonly view: (
-    sessionID: Session.ID,
-    options: {
-      readonly presented: boolean
-      readonly boundary?: Boundary
-      readonly since?: Revision
-      readonly bodies?: boolean
-    },
-  ) => Effect.Effect<View>
+  readonly view: (sessionID: Session.ID, options: ViewOptions) => Effect.Effect<View>
   readonly bodies: (
     sessionID: Session.ID,
     ids: readonly SessionMessage.ID[] | undefined,
-    options: { readonly presented: boolean },
+    options: BodiesOptions,
   ) => Effect.Effect<readonly PresentedMessage[]>
   /** Rejections are deduplicated on (code, record). */
   readonly commit: (sessionID: Session.ID, input: CommitInput | ImportCommitInput) => Effect.Effect<CommitResult>

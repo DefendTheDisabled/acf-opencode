@@ -25,7 +25,7 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import { complement, contains, omitted } from "../../../src/acf/context/intervals.js"
 import { ordinals, plan } from "../../../src/acf/context/labels.js"
 import { present, type PresentOptions } from "../../../src/acf/context/present.js"
-import { closure, keepOnly, live, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
+import { closure, goals, keepOnly, live, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
 import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
 
@@ -40,7 +40,6 @@ export interface Snapshot {
   entries: readonly RecordEntry[]
   commits: readonly CommitView[]
   imported: readonly LabelOrdinal[]
-  readings: readonly Reading[]
   bindings: readonly {
     readonly assistantMessageID: SessionMessage.ID
     readonly revision: number
@@ -68,7 +67,6 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         entries: [],
         commits: [],
         imported: [],
-        readings: [],
         bindings: [],
       }
   const runtime = {
@@ -139,6 +137,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     async view(session, settings) {
       checkSession(session)
+      if (settings.presented && settings.boundary === undefined) throw new Error("A presented read requires a Boundary")
       const resolved = ordinals(state.rows, state.imported)
       const protecteds = keepOnly(state.rows)
       const masked = new Set(state.entries.filter((entry) => !entry.retired).flatMap((entry) => entry.supersedes))
@@ -184,7 +183,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     async bodies(session, ids, settings) {
       checkSession(session)
-      const rows = settings.presented ? current() : state.rows
+      if (settings.presented && settings.boundary === undefined) throw new Error("A presented read requires a Boundary")
+      const rows = settings.presented ? current({}, settings.boundary) : state.rows
       return rows
         .filter((row) => ids === undefined || ids.some((id) => id === row.message.id))
         .map((row) => row.message)
@@ -196,17 +196,16 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const importing = input.author?.kind === "import" && state.owner === undefined
       if (state.owner !== caller && !importing) return { ok: false, rejected: [{ code: "not-owner" }] }
       if (importing && !registry.has(caller)) return { ok: false, rejected: [{ code: "not-owner" }] }
-      const bound =
-        runtime.bound ??
-        (input.author.kind === "preparation"
-          ? state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
-          : state.rows.at(-1)
-        )?.message.id
+      const bound = runtime.bound
+        ? state.rows.find((row) => row.message.id === runtime.bound)
+        : state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
       const result = validate(input, {
         rows: state.rows,
         entries: state.entries,
         owner: caller,
+        newest: state.rows.at(-1)?.seq ?? -1,
         bound,
+        goals: goals(state.rows),
         commits: state.commits.length,
       })
       if (result.rejected.length) return { ok: false, rejected: result.rejected }
@@ -219,7 +218,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           ? input.author.messageID
           : input.author.kind === "import"
             ? input.author.anchor
-            : bound!
+            : bound!.message.id
       const author = state.rows.find((row) => row.message.id === authorID)!
       state.owner = caller
       state.revision = revision
@@ -258,7 +257,19 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     async readings(session, settings) {
       checkSession(session)
-      return state.readings.filter((reading) => settings.since === undefined || reading.seq > settings.since)
+      const bindings = new Map(state.bindings.map((binding) => [binding.assistantMessageID, binding]))
+      return state.rows.flatMap((row): Reading[] => {
+        const message = row.message
+        if (message.type !== "assistant" || message.tokens === undefined) return []
+        const binding = bindings.get(message.id)
+        const reading: Reading = {
+          assistantMessageID: message.id,
+          seq: row.seq,
+          tokens: message.tokens,
+          ...(binding ? { revision: binding.revision, attempt: binding.attempt } : {}),
+        }
+        return settings.since === undefined || reading.seq > settings.since ? [reading] : []
+      })
     },
     async release(session) {
       checkSession(session)
@@ -413,9 +424,6 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       state.rows = state.rows.filter((row) => !deleted.has(row.message.id))
       state.commits = state.commits.filter((commit) => !removed.has(commit.revision))
       state.imported = state.imported.filter((label) => !deleted.has(label.messageID))
-      state.readings = state.readings.filter((reading) =>
-        state.rows.some((row) => row.message.id === reading.assistantMessageID),
-      )
       state.bindings = state.bindings.filter((reading) =>
         state.rows.some((row) => row.message.id === reading.assistantMessageID),
       )
@@ -451,11 +459,11 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         (row) => row.message.id === reading.assistantMessageID && row.message.type === "assistant",
       )
       if (!row) throw new Error("A reading requires its actual assistant row")
-      const binding = state.bindings.find((entry) => entry.assistantMessageID === reading.assistantMessageID)
-      state.readings = [
-        ...state.readings.filter((entry) => entry.assistantMessageID !== reading.assistantMessageID),
-        { ...reading, seq: row.seq, ...(binding ? { revision: binding.revision, attempt: binding.attempt } : {}) },
-      ]
+      state.rows = state.rows.map((row) =>
+        row.message.id === reading.assistantMessageID && row.message.type === "assistant"
+          ? { ...row, message: { ...row.message, tokens: reading.tokens } }
+          : row,
+      )
     },
     /** Test-only presentation; named boundaries use the upstream-history mirror in population.ts. */
     present(settings: PresentOptions = {}, boundary?: Boundary) {
@@ -475,7 +483,6 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         entries: [...state.entries],
         commits: [...state.commits],
         imported: [...state.imported],
-        readings: [...state.readings],
         bindings: [...state.bindings],
       }
     },

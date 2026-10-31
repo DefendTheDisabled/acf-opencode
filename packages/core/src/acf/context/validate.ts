@@ -25,11 +25,24 @@ export interface RecordEntry {
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: number }
 }
 export interface ValidationInput {
+  /**
+   * Decoded targets (every stored row covered by each omit, including keeps), raw carrier anchors,
+   * and explicit tool-call/import authors. Unrelated session bodies need not be decoded.
+   * Core supplies the session-wide newest seq, Core-bound author and goal metadata separately.
+   */
   readonly rows: readonly StoredRow[]
   readonly entries: readonly RecordEntry[]
   readonly owner: string
-  readonly bound?: SessionMessage.ID
+  readonly newest: number
+  readonly bound?: StoredRow
+  /** Session-wide kickoff/newest metadata per goalID, not merely goal rows in the target subset. */
+  readonly goals: readonly GoalRow[]
   readonly commits: number
+}
+export interface GoalRow {
+  readonly id: SessionMessage.ID
+  readonly seq: number
+  readonly goalID: string
 }
 const id = SessionMessage.ID
 const interval = Schema.Struct({ lo: Schema.Number, hi: Schema.Number })
@@ -116,15 +129,24 @@ export const settled = (row: SessionMessage.Info) =>
         ? row.status !== "running"
         : true
 
-export function keepOnly(rows: readonly StoredRow[]): ReadonlySet<SessionMessage.ID> {
-  const goals = rows.filter(
-    (row) =>
-      (row.message.type === "synthetic" || row.message.type === "user") && row.message.metadata?.source === "goal",
+/** Full-list convenience for the fake; Core can project these three fields from index reads. */
+export const goals = (rows: readonly StoredRow[]): GoalRow[] =>
+  rows.flatMap((row) =>
+    (row.message.type === "synthetic" || row.message.type === "user") && row.message.metadata?.source === "goal"
+      ? [{ id: row.message.id, seq: row.seq, goalID: String(row.message.metadata.goalID ?? "") }]
+      : [],
   )
-  const groups = new Map<string, StoredRow[]>()
-  for (const row of goals) {
-    const key = String(row.message.metadata?.goalID ?? "")
-    groups.set(key, [...(groups.get(key) ?? []), row])
+export function keepOnly(
+  rows: readonly StoredRow[],
+  provided: readonly GoalRow[] = goals(rows),
+): ReadonlySet<SessionMessage.ID> {
+  const groups = new Map<string, readonly [GoalRow, GoalRow]>()
+  for (const row of provided) {
+    const current = groups.get(row.goalID)
+    groups.set(
+      row.goalID,
+      current ? [row.seq < current[0].seq ? row : current[0], row.seq > current[1].seq ? row : current[1]] : [row, row],
+    )
   }
   return new Set([
     ...rows
@@ -132,10 +154,7 @@ export function keepOnly(rows: readonly StoredRow[]): ReadonlySet<SessionMessage
         ["system", "agent-switched", "model-switched", "location-switched", "compaction"].includes(row.message.type),
       )
       .map((row) => row.message.id),
-    ...[...groups.values()].flatMap((rows) => {
-      const sorted = [...rows].sort((a, b) => a.seq - b.seq)
-      return [sorted[0]!.message.id, sorted.at(-1)!.message.id]
-    }),
+    ...[...groups.values()].flatMap((rows) => rows.map((row) => row.id)),
   ])
 }
 
@@ -185,7 +204,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       closure: [] as string[],
     }
   const byid = new Map(context.rows.map((row) => [row.message.id, row]))
-  const newest = context.rows.reduce((seq, row) => Math.max(seq, row.seq), -1)
+  const newest = context.newest
   const importing = input.author.kind === "import" ? (input as ImportCommitInput) : undefined
   if (importing && !Array.isArray(importing.groups)) add("schema", undefined, "import requires groups")
   const submitted = new Map(input.records.map((item) => [item?.id, item]))
@@ -205,7 +224,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       historical.set(id, entries)
     }
   }
-  const protecteds = keepOnly(context.rows)
+  const protecteds = keepOnly(context.rows, context.goals)
   const getAuthor = (
     value: Author | { readonly messageID: SessionMessage.ID; readonly callID?: string },
     own?: SessionMessage.ID,
@@ -216,9 +235,12 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
           ? value.anchor
           : value.kind === "tool-call"
             ? value.messageID
-            : context.bound
+            : context.bound?.message.id
         : value.messageID
-    const row = byid.get(own ?? messageID!)
+    const row =
+      own === undefined && "kind" in value && (value.kind === "operator" || value.kind === "preparation")
+        ? context.bound
+        : byid.get(own ?? messageID!)
     const callID = "callID" in value ? value.callID : undefined
     if (
       !row ||
@@ -241,10 +263,16 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     add("schema", undefined, "import-only fields")
   const known = new Map(context.entries.map((entry) => [entry.record.id, entry]))
   const retire = input.retire ?? []
-  for (const id of [...retire, ...(input.supersede ?? []).flatMap((item) => item.ids)]) {
+  for (const id of retire) {
     if (!known.has(id)) add("unknown-target", id)
     if (known.has(id) && known.get(id)!.owner !== context.owner) add("not-owner", id)
   }
+  for (const link of input.supersede ?? [])
+    for (const id of link.ids) {
+      if (id === link.by) add("schema", link.by, "a record cannot supersede itself")
+      if (!known.has(id) && !submitted.has(id)) add("unknown-target", id)
+      if (known.has(id) && known.get(id)!.owner !== context.owner) add("not-owner", id)
+    }
   const ids = new Set<string>()
   const records: RecordEntry[] = []
   for (const item of input.records) {
@@ -406,6 +434,26 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     for (const id of group.records) if (!submitted.has(id)) add("unknown-target", id, "import group")
   for (const link of input.supersede ?? [])
     if (!ids.has(link.by)) add("unknown-target", link.by, "superseder must be new")
+  // Kahn's traversal detects new-record cycles without a recursion-depth limit on large imports.
+  const graph = new Map([...ids].map((id) => [id, new Set<string>()]))
+  const incoming = new Map([...ids].map((id) => [id, 0]))
+  for (const link of input.supersede ?? [])
+    for (const id of link.ids) {
+      const edges = graph.get(link.by)
+      if (id === link.by || !edges || !graph.has(id) || edges.has(id)) continue
+      edges.add(id)
+      incoming.set(id, incoming.get(id)! + 1)
+    }
+  const ready = [...ids].filter((id) => incoming.get(id) === 0)
+  const visited = { count: 0 }
+  for (const id of ready) {
+    visited.count++
+    for (const next of graph.get(id)!) {
+      incoming.set(next, incoming.get(next)! - 1)
+      if (incoming.get(next) === 0) ready.push(next)
+    }
+  }
+  if (visited.count !== ids.size) add("schema", undefined, "supersede cycle among new records")
   const candidates = live([...context.entries.filter((entry) => !retire.includes(entry.record.id)), ...records])
   const siblings = new Set<string>()
   for (const entry of candidates) {

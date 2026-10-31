@@ -1,5 +1,3 @@
-import { Option, Schema } from "effect"
-import { Message } from "../../../../ai/src/schema/messages.js"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { Boundary, Population, StoredRow } from "../../../../plugin/src/effect/acf-context-types.js"
 
@@ -7,9 +5,18 @@ import type { Boundary, Population, StoredRow } from "../../../../plugin/src/eff
 export const isNative = (message: SessionMessage.Info) =>
   message.type === "compaction" && message.status === "completed" && message.native?.messages !== undefined
 
-// Reuse the actual upstream schema subtree, exported verbatim, rather than invent a native-window shape.
-export const NativeWindow = Schema.toCodecJson(Schema.Array(Message))
-const decode = Schema.decodeUnknownOption(NativeWindow)
+/** Fixture-only structure check. The outer fidelity instrument compares every fixture to the real AI codec. */
+export const window = (value: unknown): boolean =>
+  Array.isArray(value) &&
+  value.every(
+    (message: unknown) =>
+      message !== null &&
+      typeof message === "object" &&
+      "role" in message &&
+      ["system", "user", "assistant", "tool"].includes(String(message.role)) &&
+      "content" in message &&
+      Array.isArray(message.content),
+  )
 export const replayable = (message: SessionMessage.Info, boundary: Boundary) =>
   !isNative(message) ||
   boundary === "latest" ||
@@ -18,7 +25,7 @@ export const replayable = (message: SessionMessage.Info, boundary: Boundary) =>
     boundary !== "local" &&
     message.model?.providerID === boundary.providerID &&
     message.model.id === boundary.id &&
-    Option.isSome(decode(message.native?.messages)))
+    window(message.native?.messages))
 
 export function select(rows: readonly StoredRow[], boundary: Boundary, before?: number): Population {
   const ordered = [...rows].sort((a, b) => a.seq - b.seq)

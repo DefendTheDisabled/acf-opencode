@@ -27,7 +27,7 @@
             "id": "failed",
             "name": "read",
             "executed": false,
-            "state": { "status": "error", "input": {}, "error": { "type": "ToolError", "message": "failed" } },
+            "state": { "status": "error", "input": {}, "error": { "type": "tool.execution", "message": "failed" } },
             "time": { "created": 28, "ran": 28, "completed": 29 }
           }
         ],
@@ -74,7 +74,7 @@
               "status": "error",
               "input": {},
               "error": {
-                "type": "ToolError",
+                "type": "provider.internal",
                 "message": "private error",
                 "status": 500,
                 "response": { "body": "private body" }
@@ -349,7 +349,12 @@
                     "id": "bad-content",
                     "status": "error",
                     "content": "absent",
-                    "error": { "type": "ToolError", "message": "withheld", "status": "absent", "response": "absent" }
+                    "error": {
+                      "type": "provider.internal",
+                      "message": "withheld",
+                      "status": "absent",
+                      "response": "absent"
+                    }
                   }
                 ]
               }
@@ -648,7 +653,7 @@
             "labels": null,
             "labelMap": [{ "messageID": "msg_user", "ordinal": 40 }]
           },
-          "expect": { "ok": true, "revision": 0 },
+          "expect": { "ok": true },
           "unchanged": true
         }
       ]

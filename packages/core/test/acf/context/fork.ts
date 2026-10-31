@@ -85,12 +85,12 @@ export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
     0,
   )
   const created = entries.reduce((value, entry) => Math.max(value, entry.createdSeq), -1)
-  const credited = (reading: Snapshot["readings"][number] | Snapshot["bindings"][number]) =>
+  const credited = (reading: Snapshot["bindings"][number]) =>
     copied.has(reading.assistantMessageID) && (reading.revision ?? -1) >= created
   const snapshot: Snapshot = {
     ...state,
     revision,
-    clock: selected.reduce((value, row) => Math.max(value, row.seq), revision),
+    clock: state.rows.reduce((value, row) => (row.seq <= input.through ? Math.max(value, row.seq) : value), revision),
     rows: selected.map((row) => ({
       ...row,
       message: {
@@ -108,9 +108,6 @@ export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
     imported: state.imported
       .filter((entry) => copied.has(entry.messageID))
       .map((entry) => ({ ...entry, messageID: remap(entry.messageID) })),
-    readings: state.readings
-      .filter(credited)
-      .map((entry) => ({ ...entry, assistantMessageID: remap(entry.assistantMessageID) })),
     bindings: state.bindings
       .filter(credited)
       .map((entry) => ({ ...entry, assistantMessageID: remap(entry.assistantMessageID) })),

@@ -5,10 +5,10 @@ import { Schema } from "effect"
 import { complement, merge, omitted } from "../../../src/acf/context/intervals.js"
 import { fromCounts, NUMBERED_TYPES, ordinals, plan, render } from "../../../src/acf/context/labels.js"
 import { present, stripPattern } from "../../../src/acf/context/present.js"
-import { keepOnly, validate } from "../../../src/acf/context/validate.js"
+import { goals, keepOnly, validate } from "../../../src/acf/context/validate.js"
 import { createFake } from "./fake.js"
 import { scripted } from "./fake-owner.js"
-import { NativeWindow } from "./population.js"
+import { window as native } from "./population.js"
 import { decodeRow, equal, facts, fixtureRows, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
@@ -54,17 +54,12 @@ export async function runControls() {
   )
   passed.push("real-schema rejects missing tool content and invented excess fields")
   const window = [{ role: "assistant", content: [{ type: "text", text: "checkpoint" }] }]
-  equal(
-    fail(() => Schema.decodeUnknownSync(NativeWindow)(window)),
-    false,
-    "real native window is a JSON array",
+  equal(native(window), true, "fixture structural native predicate accepts the producer array")
+  equal(native(JSON.stringify(window)), false, "confusable stringified window is not the stored native shape")
+  equal(native([{ role: "invented", content: [] }]), false, "malformed array is not a fixture window")
+  passed.push(
+    "small fixture-native predicate accepts producer arrays and rejects stringified or malformed arrays; real codec checked by the outer instrument",
   )
-  equal(
-    fail(() => Schema.decodeUnknownSync(NativeWindow)(JSON.stringify(window))),
-    true,
-    "confusable stringified window is not the real stored native shape",
-  )
-  passed.push("actual upstream native-window codec accepts the producer array and rejects its stringification")
 
   equal(
     merge([
@@ -164,7 +159,15 @@ export async function runControls() {
         { kind: "replace", id: "b", target: { messageID: id("msg_system") }, field: "text", value: "x" },
       ],
     },
-    { rows, owner: "icm", entries: [], bound: id("msg_tail"), commits: 0 },
+    {
+      rows,
+      owner: "icm",
+      entries: [],
+      newest: 25,
+      bound: rows.find((row) => row.message.id === "msg_tail"),
+      goals: goals(rows),
+      commits: 0,
+    },
   )
   equal(
     [...new Set(invalid.rejected.map((entry) => entry.code))].sort(),
@@ -179,7 +182,15 @@ export async function runControls() {
       author: { kind: "operator" },
       records: [{ kind: "carrier", id: "hidden-anchor", anchor: id("msg_user"), text: "product" }],
     },
-    { rows, owner: "icm", entries: [], bound: id("msg_tail"), commits: 0 },
+    {
+      rows,
+      owner: "icm",
+      entries: [],
+      newest: 25,
+      bound: rows.find((row) => row.message.id === "msg_tail"),
+      goals: goals(rows),
+      commits: 0,
+    },
   )
   equal(anchored.rejected, [], "raw anchor validates")
   equal(
@@ -193,6 +204,43 @@ export async function runControls() {
     "carrier keeps the committed anchor creation time without its body",
   )
   passed.push("carrier applies without a loaded anchor body or any shown source body")
+
+  const tail = rows.find((row) => row.message.id === "msg_tail")!
+  const subset = rows.filter((row) => row.message.id === "msg_goal_old")
+  const scoped = validate(
+    {
+      base: 0,
+      author: { kind: "operator" },
+      records: [{ kind: "omit", id: "old-goal", intervals: [{ lo: 22, hi: 22 }] }],
+    },
+    { rows: subset, entries: [], owner: "icm", newest: 25, bound: tail, goals: goals(rows), commits: 0 },
+  )
+  equal(scoped.rejected, [], "Core-bound author can be supplied outside decoded targets")
+  equal(scoped.normalized, [], "global goal metadata prevents protecting a stale target-subset goal")
+  const bounded = validate(
+    {
+      base: 0,
+      author: { kind: "import", anchor: tail.message.id },
+      records: [
+        { kind: "carrier", id: "c", anchor: id("msg_user"), text: "summary" },
+        { kind: "omit", id: "o", intervals: [{ lo: 1, hi: 50 }] },
+      ],
+      groups: [{ author: { legacy: "own-row" }, records: ["c", "o"] }],
+    },
+    {
+      rows: rows.filter((row) => ["msg_user", "msg_text", "msg_tail"].includes(row.message.id)),
+      entries: [],
+      owner: "icm",
+      newest: 100,
+      bound: tail,
+      goals: [],
+      commits: 0,
+    },
+  )
+  equal(bounded.rejected, [], "explicit newest seq need not have a decoded unrelated body")
+  passed.push(
+    "validation uses explicit newest, bound author and session-wide goal metadata with only decoded target bodies",
+  )
 
   const host = createFake(rows, { sessionID: SESSION })
   const owner = scripted()
