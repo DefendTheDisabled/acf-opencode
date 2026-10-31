@@ -1,6 +1,6 @@
 export * as ContextOwners from "./owners.js"
 
-import { Cause, Context, Effect, Layer, Schema, type Scope } from "effect"
+import { Cause, Context, Effect, Layer, Schema, Scope } from "effect"
 import { CONTEXT_API_VERSION, type RegisterInput, type Registration } from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -60,6 +60,9 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
   return Service.of({
     register: (caller, input) =>
       Effect.gen(function* () {
+        const scope = yield* Scope.Scope
+        if (scope.state._tag === "Closed")
+          return yield* Effect.die(new Error("Cannot register a context owner in a closed activation"))
         clear()
         if (input.api !== CONTEXT_API_VERSION) {
           incompatible.add(input.owner)
