@@ -1,4 +1,5 @@
 import type { SeqInterval } from "../../../../plugin/src/effect/acf-context-types.js"
+export { contains } from "../../../../plugin/src/effect/acf-context.js"
 
 export function merge(input: readonly SeqInterval[]): SeqInterval[] {
   return [...input]
@@ -13,9 +14,6 @@ export function merge(input: readonly SeqInterval[]): SeqInterval[] {
       return out
     }, [])
 }
-
-export const contains = (intervals: readonly SeqInterval[], seq: number) =>
-  intervals.some((item) => item.lo <= seq && seq <= item.hi)
 
 export function complement(input: readonly SeqInterval[], lo: number, hi: number): SeqInterval[] {
   const state = merge(input).reduce<{ next: number; result: SeqInterval[] }>(

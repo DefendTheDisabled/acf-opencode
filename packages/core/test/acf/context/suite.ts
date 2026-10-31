@@ -141,6 +141,13 @@ interface Step {
   readonly since?: number
   readonly notices?: ContextNoticePolicy
 }
+interface Fixture {
+  readonly name: string
+  readonly slice?: string
+  readonly rows: readonly string[]
+  readonly enroll?: boolean
+  readonly steps: readonly unknown[]
+}
 
 export function summarize(message: PresentedMessage) {
   return {
@@ -184,11 +191,15 @@ export function summarize(message: PresentedMessage) {
 }
 
 /** No runner APIs: a real Core adapter supplies the same domain and its fixture-driving boundaries. */
-export async function runContracts(adapter: ContractAdapter, slice?: string) {
+export async function runContracts(
+  adapter: ContractAdapter,
+  slice?: string,
+  cases: readonly Fixture[] = [...fixtures.cases, ...audit.cases, ...consumer.cases, ...reaudit.cases],
+) {
   const rows = fixtureRows()
   const passed: string[] = []
   const codes = new Set<string>()
-  for (const fixture of [...fixtures.cases, ...audit.cases, ...consumer.cases, ...reaudit.cases]) {
+  for (const fixture of cases) {
     if (slice && fixture.slice !== slice) continue
     const selected = rows.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id))
     const state = {
@@ -201,7 +212,26 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
       const host = state.host
       const session = host.sessionID
       if (step.op === "bind") {
-        host.drive.bound(step.id as SessionMessage.ID)
+        const view = await host.domain.view(session, { presented: false })
+        const bodies = new Map<string, SessionMessage.Info>(
+          (await host.domain.bodies(session, undefined, { presented: false })).map((message) => {
+            if (!Schema.is(SessionMessage.Info)(message))
+              throw new Error(`${name}: fixture or adapter defect: binding requires decoded stored bodies`)
+            return [message.id, message]
+          }),
+        )
+        const bound = view.rows
+          .filter((row) => {
+            const message = bodies.get(row.id)
+            if (!message) throw new Error(`${name}: fixture or adapter defect: missing raw body for binding`)
+            return message.type !== "assistant" || message.time.completed !== undefined
+          })
+          .reduce<(typeof view.rows)[number] | undefined>(
+            (previous, row) => (!previous || row.seq > previous.seq ? row : previous),
+            undefined,
+          )
+        equal(step.id, bound?.id, `${name}: fixture defect: bind must equal R-C4`)
+        // A bind asserts a native precondition; it never overrides the binding of later commits.
         continue
       }
       if (step.op === "append") {

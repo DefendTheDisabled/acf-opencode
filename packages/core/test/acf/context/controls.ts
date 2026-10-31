@@ -2,19 +2,94 @@ import type { CommitInput, PreparedInput, ProjectInput } from "../../../../plugi
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { SessionMessage as MessageSchema } from "@opencode/schema/session-message"
 import { Schema } from "effect"
-import { complement, merge, omitted } from "../../../src/acf/context/intervals.js"
+import * as shared from "../../../../plugin/src/effect/acf-context.js"
+import * as promise from "../../../../plugin/src/promise/acf-context.js"
+import { complement, contains, merge, omitted } from "../../../src/acf/context/intervals.js"
 import { fromCounts, NUMBERED_TYPES, ordinals, plan, render } from "../../../src/acf/context/labels.js"
 import { applies, lineage, present, stripPattern } from "../../../src/acf/context/present.js"
 import { goals, keepOnly, live, validate } from "../../../src/acf/context/validate.js"
 import { createFake } from "./fake.js"
+import { fakeAdapter } from "./fake-adapter.js"
 import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
-import { decodeRow, equal, facts, fixtureRows, SESSION, template, tokens } from "./suite.js"
+import { decodeRow, equal, facts, fixtureRows, runContracts, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
 export async function runControls() {
   const passed: string[] = []
   const rows = fixtureRows().filter((row) => row.seq <= 25)
+  equal(
+    {
+      contains: contains === shared.contains,
+      lineage: lineage === shared.lineage,
+      applies: applies === shared.applies,
+      promiseContains: promise.contains === shared.contains,
+      promiseLineage: promise.lineage === shared.lineage,
+      promiseApplies: promise.applies === shared.applies,
+    },
+    {
+      contains: true,
+      lineage: true,
+      applies: true,
+      promiseContains: true,
+      promiseLineage: true,
+      promiseApplies: true,
+    },
+    "Core and both SDK forms use the same three function objects",
+  )
+  passed.push("Core and Promise exports are identical to the plugin runtime contains/lineage/applies functions")
+  const binding = async (ids: readonly string[], id: string) =>
+    runContracts(fakeAdapter(), undefined, [{ name: "binding-control", rows: ids, steps: [{ op: "bind", id }] }]).then(
+      () => false,
+      (error: unknown) => {
+        if (error instanceof Error && error.message.includes("fixture defect: bind must equal R-C4")) return true
+        throw error
+      },
+    )
+  equal(await binding(["msg_text", "msg_tools_running"], "msg_text"), false, "native in-progress binding passes")
+  equal(await binding(["msg_text", "msg_tools"], "msg_tools"), false, "native completed-tail binding passes")
+  equal(await binding(["msg_text", "msg_tools"], "msg_text"), true, "old forced binding is a fixture defect")
+  equal(
+    await binding(["msg_text", "msg_tools_running"], "msg_tools_running"),
+    true,
+    "an in-progress assistant cannot be the binding",
+  )
+  await runContracts(fakeAdapter(), undefined, [
+    {
+      name: "binding-recomputed-after-append",
+      rows: ["msg_text"],
+      steps: [
+        { op: "bind", id: "msg_text" },
+        { op: "append", id: "msg_appended" },
+        {
+          op: "commit",
+          input: {
+            author: { kind: "operator" },
+            records: [{ kind: "omit", id: "r", intervals: [{ lo: 100, hi: 100 }] }],
+          },
+          expect: { ok: true },
+        },
+      ],
+    },
+    {
+      name: "operator-gap-control",
+      rows: ["msg_text", "msg_tools_running"],
+      steps: [
+        { op: "bind", id: "msg_text" },
+        {
+          op: "commit",
+          input: {
+            author: { kind: "operator" },
+            records: [{ kind: "omit", id: "r", intervals: [{ lo: 2, hi: 3 }] }],
+          },
+          expectCodes: ["after-author"],
+        },
+      ],
+    },
+  ])
+  passed.push(
+    "the real bind dispatcher accepts R-C4, rejects the old forced/in-progress forms, and a native gap extent isolates after-author",
+  )
   const malformed = {
     id: "msg_bad",
     type: "assistant",
