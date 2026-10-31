@@ -7,6 +7,7 @@ import type { Event } from "@opencode/schema/event"
 import { ServerConfig } from "@opencode/schema/mcp"
 import { App } from "../app.js"
 import { CacheHold } from "../acf/cache-hold/service.js"
+import { ContextBinding } from "../acf/context/binding.js"
 import { CacheHoldInvalidation } from "../acf/cache-hold/invalidation.js"
 import { Effect, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
@@ -73,6 +74,7 @@ const isPublicEvent = (event: Event.Payload): event is EventManifest.ServerEvent
   EventManifest.isServer(event) || isRpcEvent(event)
 // Internal registrar: activation can attribute hooks without exposing an owner override to plugin code.
 const registrars = new WeakMap<Plugin.Context, PluginHooks.Interface["register"]>()
+const contexts = new WeakMap<Plugin.Context, ContextBinding.Factory>()
 type Reload = Agent.Interface["reload"]
 // Agent.reload is stable per Location; weak keys retain no disposed service graph.
 const defaults = new WeakMap<Reload, Map<string, Set<Permission.Ruleset>>>()
@@ -99,6 +101,7 @@ function registerDefaults(reload: Reload, entries: Set<Permission.Ruleset>, rule
 export const make = Effect.fn("PluginHost.make")(function* (
   plugin: Pick<Interface, "list">,
   pluginID: string = "test",
+  binding?: ContextBinding.Input,
 ) {
   const app = yield* App.Metadata
   const agents = yield* Agent.Service
@@ -712,6 +715,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
     },
   }
   registrars.set(context, hooks.register)
+  if (binding) contexts.set(context, ContextBinding.make(binding))
   return context
 })
 
@@ -788,12 +792,14 @@ export function activation(
   scope: Scope.Scope,
 ): Plugin.Context {
   const owned = ownedIntegration(input.integration, {})
+  const context = contexts.get(host)?.(input.pluginID, scope)
   const registry = permissionDefaults(host.agent.reload)
   const permissions = new Set<Permission.Ruleset>()
   registry.delete(input.pluginID)
   registry.set(input.pluginID, permissions)
   return {
     ...host,
+    ...(context ? { context } : {}),
     permission: {
       ...host.permission,
       defaults: (rules) => registerDefaults(host.agent.reload, permissions, rules).pipe(Scope.provide(scope)),

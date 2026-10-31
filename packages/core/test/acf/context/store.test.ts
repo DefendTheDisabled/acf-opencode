@@ -824,21 +824,21 @@ it.effect(
       expect(selected.map((entry) => [entry.unit, entry.anchorSeq, entry.record])).toEqual(
         records.slice(0, 2).map((record) => ["carrier", fixture.author.seq, record]),
       )
-      const after = { lo: fixture.author.seq + 1, hi: Number.MAX_SAFE_INTEGER }
-      const at = { lo: fixture.author.seq, hi: Number.MAX_SAFE_INTEGER }
-      expect(applies(selected[0]!, after, lineage(selections, after))).toBe(false)
-      expect(applies(selected[0]!, at, lineage(selections, at))).toBe(true)
-      yield* fixture.bus.publish(AcfContextEvent.Retired, {
-        sessionID: id,
-        ids: ["carrier"],
-        reason: "content-changed",
+      const outside = { lo: fixture.author.seq + 1, hi: Number.MAX_SAFE_INTEGER }
+      const inside = { lo: fixture.author.seq, hi: Number.MAX_SAFE_INTEGER }
+      expect(applies(selected[0]!, outside, lineage(selections, outside))).toBe(false)
+      expect(applies(selected[0]!, inside, lineage(selections, inside))).toBe(true)
+      // Owner retirement is per-record. Core content-change retirement instead expands the whole unit.
+      yield* fixture.bus.publish(AcfContextEvent.Committed, {
+        ...input((yield* fixture.store.session(id))!.revision, fixture.author),
+        retire: ["carrier"],
       })
       const surviving = yield* fixture.store.entries(id, ["linked"])
       expect(surviving[0]?.unit).toBe("carrier")
       expect(surviving[0]?.anchorSeq).toBe(fixture.author.seq)
       const light = yield* fixture.store.selections(id)
-      const all = { lo: 0, hi: Number.MAX_SAFE_INTEGER }
-      expect(applies(surviving[0]!, all, lineage(light, all))).toBe(true)
+      const whole = { lo: 0, hi: Number.MAX_SAFE_INTEGER }
+      expect(applies(surviving[0]!, whole, lineage(light, whole))).toBe(true)
       expect(light.some((entry) => entry.id === "carrier")).toBe(false)
       // Same real JSON-decoding path, opposite results: view reads these fields; per-load selection must not.
       yield* fixture.db
