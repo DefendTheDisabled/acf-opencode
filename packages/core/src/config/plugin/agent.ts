@@ -18,6 +18,8 @@ import type { ReadTool } from "../../tool/plugin/read.js"
 import type { EditTool } from "../../tool/plugin/edit.js"
 import { AbsolutePath } from "../../schema.js"
 import { AcfDelegationConfig } from "../../acf/delegation/config.js"
+import { PluginHost } from "../../plugin/host.js"
+import { Wildcard } from "../../util/wildcard.js"
 
 const legacySources = [
   { pattern: "{agent,agents}/**/*.md", primary: false },
@@ -84,9 +86,15 @@ export const Plugin = define({
     )
     loaded.documents = yield* load()
     yield* ctx.agent.transform((editor) => {
-      const permissions = expandPermissions(
+      const user = expandPermissions(
         loaded.documents.flatMap((document) => document.info.permissions ?? []),
         global.home,
+      )
+      const literal = user.filter((rule) => !/[*?]/.test(rule.action))
+      const permissions = user.concat(
+        Array.from(PluginHost.permissionDefaults(ctx.agent.reload).values())
+          .flatMap((entries) => Array.from(entries).flat())
+          .filter((rule) => !literal.some((item) => Wildcard.match(rule.action, item.action))),
       )
       const configuredDefault = Config.latest(loaded.documents, "default_agent")
       if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))

@@ -81,12 +81,16 @@ const layer = Layer.effect(
       })
       const exit = yield* Effect.suspend(() =>
         plugin.effect(
-          PluginHost.activation(host, {
-            pluginID: plugin.id,
-            builtin: plugin.source?.type === "builtin",
-            kv,
-            integration,
-          }),
+          PluginHost.activation(
+            host,
+            {
+              pluginID: plugin.id,
+              builtin: plugin.source?.type === "builtin",
+              kv,
+              integration,
+            },
+            activation.scope,
+          ),
         ),
       ).pipe(
         grouped,
