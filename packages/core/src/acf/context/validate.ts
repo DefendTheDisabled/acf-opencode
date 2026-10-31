@@ -20,7 +20,9 @@ export interface RecordEntry {
   readonly authorSeq: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
+  /** Carrier anchor, also resolved onto linked records at commit; independent of the carrier's later liveness. */
   readonly anchorSeq?: number
+  readonly unit?: string
   readonly anchorTime?: SessionMessage.Info["time"]["created"]
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: number }
 }
@@ -53,9 +55,12 @@ const target = Schema.Struct({
   ordinal: Schema.optional(Schema.Number),
 })
 const base = { id: Schema.NonEmptyString, meta: Schema.optional(Schema.Unknown) }
+// Kind, type and same-batch carrier identity are checked together below; this is not an opaque meta field.
+const unit = { unit: Schema.optional(Schema.Unknown) }
 const record = Schema.Union([
   Schema.Struct({
     ...base,
+    ...unit,
     kind: Schema.Literal("omit"),
     intervals: Schema.Array(interval),
     keep: Schema.optional(Schema.Array(id)),
@@ -63,6 +68,7 @@ const record = Schema.Union([
   Schema.Struct({ ...base, kind: Schema.Literal("carrier"), anchor: id, text: Schema.String }),
   Schema.Struct({
     ...base,
+    ...unit,
     kind: Schema.Literal("replace"),
     target,
     field: Schema.Literals(["text", "tool.input", "tool.output"]),
@@ -71,6 +77,7 @@ const record = Schema.Union([
   }),
   Schema.Struct({
     ...base,
+    ...unit,
     kind: Schema.Literal("dropItem"),
     target: Schema.Struct({ messageID: id, callID: Schema.String }),
   }),
@@ -283,6 +290,14 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     }
     if (ids.has(item.id) || known.has(item.id)) add("duplicate-id", item.id)
     ids.add(item.id)
+    const supplied = item as { readonly unit?: unknown }
+    const linked = typeof supplied.unit === "string" ? submitted.get(supplied.unit) : undefined
+    if ("unit" in supplied && item.kind !== "omit" && item.kind !== "replace" && item.kind !== "dropItem")
+      add("schema", item.id, "unit is only valid on omit, replace and dropItem")
+    if (supplied.unit !== undefined && (!linked || linked.kind !== "carrier"))
+      add("schema", item.id, "unit must name a carrier new in this commit")
+    // All new records acquire context.owner below; a unit cannot cross owners. A self-reference on an
+    // allowed kind necessarily names a non-carrier, while a carrier's own unit field is forbidden above.
     const groups = historical.get(item.id) ?? []
     if (input.author.kind === "import" && groups.length !== 1)
       add("unknown-author", item.id, "one historical group required")
@@ -428,7 +443,10 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
         supersedes: input.supersede?.filter((entry) => entry.by === item.id).flatMap((entry) => entry.ids) ?? [],
         ...(item.kind === "carrier"
           ? { anchorSeq: targets[0]?.seq, anchorTime: targets[0]?.message.time.created }
-          : {}),
+          : (item.kind === "omit" || item.kind === "replace" || item.kind === "dropItem") &&
+              typeof supplied.unit === "string"
+            ? { unit: supplied.unit, anchorSeq: linked?.kind === "carrier" ? byid.get(linked.anchor)?.seq : undefined }
+            : {}),
       })
   }
   for (const group of importing?.groups ?? [])
