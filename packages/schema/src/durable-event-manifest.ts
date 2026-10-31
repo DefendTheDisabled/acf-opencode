@@ -3,5 +3,10 @@ export * as DurableEventManifest from "./durable-event-manifest.js"
 import { Event } from "./event.js"
 import { Worktree } from "./worktree.js"
 import { SessionEvent } from "./session-event.js"
+import { AcfContextEvent } from "./acf-context-event.js"
 
-export const Durable = Event.durableMap([...SessionEvent.DurableDefinitions, Worktree.Event.Resolved])
+export const Durable = Event.durableMap([
+  ...SessionEvent.DurableDefinitions,
+  ...AcfContextEvent.DurableDefinitions,
+  Worktree.Event.Resolved,
+])

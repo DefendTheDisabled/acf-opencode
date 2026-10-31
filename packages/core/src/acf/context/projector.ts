@@ -1,0 +1,203 @@
+export * as ContextProjector from "./projector.js"
+
+import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm"
+import { Array, DateTime, Effect, Schema } from "effect"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
+import type { ContextRecord } from "@opencode/plugin/effect/acf-context"
+import type { Bus } from "../../bus.js"
+import type { Database } from "../../database/database.js"
+import { ContextStore } from "./store.js"
+import { ContextCommitTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
+
+export class ContextStaleBase extends Schema.TaggedError<ContextStaleBase>()("ContextStaleBase", {
+  base: Schema.Int,
+  revision: Schema.optional(Schema.Int),
+}) {}
+
+// A later owner/closure retirement must not make an irreversible retirement revertible.
+const reversible = or(
+  isNull(ContextRecordTable.retired_reason),
+  inArray(ContextRecordTable.retired_reason, ["owner", "closure"]),
+)
+
+// Registered in the session-projector's scope. Bus invokes these in its publishing transaction.
+export const register = Effect.fn("ContextProjector.register")(function* (
+  db: Database.Interface["db"],
+  bus: Bus.Interface,
+) {
+  yield* ContextStore.ensure(db)
+  yield* bus.project(AcfContextEvent.Enrolled, (event) =>
+    db
+      .insert(ContextSessionTable)
+      .values({
+        session_id: event.data.sessionID,
+        owner: event.data.owner,
+        schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
+        api_version: event.data.api,
+        revision: event.durable.seq,
+        template: event.data.template,
+        enrolled_seq: event.durable.seq,
+      })
+      .onConflictDoUpdate({
+        target: ContextSessionTable.session_id,
+        set: {
+          owner: event.data.owner,
+          schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
+          api_version: event.data.api,
+          revision: event.durable.seq,
+          template: event.data.template,
+          enrolled_seq: event.durable.seq,
+        },
+        where: and(isNull(ContextSessionTable.owner), isNull(ContextSessionTable.released_seq)),
+      })
+      .run()
+      .pipe(Effect.orDie),
+  )
+
+  yield* bus.project(AcfContextEvent.Committed, (event) =>
+    Effect.gen(function* () {
+      const data = event.data
+      const current = yield* ContextStore.session(db, data.sessionID)
+      if (!current || current.revision !== data.base)
+        return yield* Effect.die(new ContextStaleBase({ base: data.base, revision: current?.revision }))
+      const revision = event.durable.seq
+      const normalized = new Map(data.normalized.map((item) => [item.record, item.kept]))
+      const supersedes = new Map<string, string[]>()
+      for (const link of data.supersede) supersedes.set(link.by, [...(supersedes.get(link.by) ?? []), ...link.ids])
+      const rows = data.records.map((item, ordinal) => {
+        // The internal event is emitted only after C0 validation, not a second policy validator.
+        const record = item.body as ContextRecord
+        const withholding = record.kind === "replace" && record.recoverable === true
+        const keep =
+          record.kind === "omit"
+            ? [...new Set([...(record.keep ?? []), ...(normalized.get(item.id) ?? [])])]
+            : undefined
+        return {
+          session_id: data.sessionID,
+          id: item.id,
+          owner: data.owner,
+          kind: item.kind,
+          targets: item.targets,
+          body: {
+            record,
+            ...(keep ? { keep } : {}),
+            ...(withholding ? { authorMessageID: item.authorMessageID } : {}),
+          },
+          author_message_id: withholding ? null : item.authorMessageID,
+          author_seq: item.authorSeq,
+          created_seq: revision,
+          commit_rev: revision,
+          ordinal,
+          anchor_seq: item.anchorSeq,
+          anchor_time: item.anchorTime === undefined ? undefined : DateTime.toEpochMillis(item.anchorTime),
+          supersedes: supersedes.get(item.id) ?? [],
+          target_message_id: withholding ? record.target.messageID : item.targets.length === 1 ? item.targets[0] : null,
+          content_hash: item.contentHash,
+          meta: record.meta === undefined ? null : { value: record.meta },
+        }
+      })
+      for (const chunk of Array.chunksOf(rows, 500))
+        yield* db.insert(ContextRecordTable).values(chunk).run().pipe(Effect.orDie)
+      for (const [ids, reason] of [
+        [data.retire, "owner"],
+        [data.closure.filter((id) => !data.retire.includes(id)), "closure"],
+      ] as const) {
+        for (const chunk of Array.chunksOf(ids, 500))
+          yield* db
+            .update(ContextRecordTable)
+            .set({ retired_rev: revision, retired_reason: reason })
+            .where(
+              and(eq(ContextRecordTable.session_id, data.sessionID), inArray(ContextRecordTable.id, chunk), reversible),
+            )
+            .run()
+            .pipe(Effect.orDie)
+      }
+      yield* db
+        .insert(ContextCommitTable)
+        .values({
+          session_id: data.sessionID,
+          revision,
+          author_kind: data.author.kind,
+          author_message_id: data.author.messageID,
+          author_seq: data.author.seq,
+          delta: data.delta === undefined ? null : { value: data.delta },
+          delta_stale: data.normalized.length > 0,
+          normalized: data.normalized,
+        })
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .update(ContextSessionTable)
+        .set({
+          revision,
+          ...(data.state === undefined ? {} : { state_version: data.state.version, state: data.state.blob }),
+          ...(data.labels === undefined ? {} : { template: data.labels }),
+        })
+        .where(eq(ContextSessionTable.session_id, data.sessionID))
+        .run()
+        .pipe(Effect.orDie)
+    }),
+  )
+
+  yield* bus.project(AcfContextEvent.Retired, (event) =>
+    Effect.gen(function* () {
+      for (const chunk of Array.chunksOf(event.data.ids, 500))
+        yield* db
+          .update(ContextRecordTable)
+          .set({ retired_rev: event.durable.seq, retired_reason: event.data.reason })
+          .where(
+            and(
+              eq(ContextRecordTable.session_id, event.data.sessionID),
+              inArray(ContextRecordTable.id, chunk),
+              event.data.reason === "owner" || event.data.reason === "closure" ? reversible : undefined,
+            ),
+          )
+          .run()
+          .pipe(Effect.orDie)
+      yield* db
+        .update(ContextSessionTable)
+        .set({ revision: event.durable.seq })
+        .where(eq(ContextSessionTable.session_id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie)
+    }),
+  )
+  yield* bus.project(AcfContextEvent.Released, (event) =>
+    Effect.gen(function* () {
+      // Overwrite owner/closure retirements too: release must never be undone by a later revert.
+      yield* db
+        .update(ContextRecordTable)
+        .set({ retired_rev: event.durable.seq, retired_reason: "released" })
+        .where(eq(ContextRecordTable.session_id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .update(ContextSessionTable)
+        .set({
+          revision: event.durable.seq,
+          released_seq: event.durable.seq,
+          state_version: null,
+          state: null,
+          template: null,
+        })
+        .where(eq(ContextSessionTable.session_id, event.data.sessionID))
+        .run()
+        .pipe(Effect.orDie)
+    }),
+  )
+  yield* bus.project(AcfContextEvent.Reenrolled, (event) =>
+    db
+      .update(ContextSessionTable)
+      .set({
+        revision: event.durable.seq,
+        released_seq: null,
+        owner: null,
+        state_version: null,
+        state: null,
+        template: null,
+      })
+      .where(and(eq(ContextSessionTable.session_id, event.data.sessionID), isNotNull(ContextSessionTable.released_seq)))
+      .run()
+      .pipe(Effect.orDie),
+  )
+})

@@ -28,6 +28,7 @@ import type { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
 import { ProjectTable } from "../project/sql.js"
 import { SessionChangeLog } from "./change-log.js"
+import { ContextProjector } from "../acf/context/projector.js"
 
 type DatabaseService = Database.Interface["db"]
 type MessageEvent = Exclude<
@@ -545,6 +546,7 @@ const layer = Layer.effectDiscard(
     const bus = yield* Bus.Service
     const db = (yield* Database.Service).db
     yield* SessionChangeLog.ensure(db)
+    yield* ContextProjector.register(db, bus)
     yield* bus.project(SessionEvent.Created, (event) =>
       Effect.gen(function* () {
         const stored = yield* db
