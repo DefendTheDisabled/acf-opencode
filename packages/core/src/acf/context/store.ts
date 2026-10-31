@@ -204,13 +204,13 @@ export const selections = Effect.fn("ContextStore.selections")(function* (db: DB
     )
 })
 
-/** Selected bodies after live metadata/boundary filtering; empty selection performs no query. */
+/** Selected bodies after load filtering; undefined reads all entries for commit validation, [] performs no query. */
 export const entries = (
   db: DB,
   sessionID: Session.ID,
-  ids: readonly string[],
+  ids?: readonly string[],
 ): Effect.Effect<readonly RecordEntry[]> =>
-  ids.length === 0
+  ids?.length === 0
     ? Effect.succeed([])
     : db
         .select({
@@ -227,7 +227,12 @@ export const entries = (
           retired_reason: ContextRecordTable.retired_reason,
         })
         .from(ContextRecordTable)
-        .where(and(eq(ContextRecordTable.session_id, sessionID), inArray(ContextRecordTable.id, ids)))
+        .where(
+          and(
+            eq(ContextRecordTable.session_id, sessionID),
+            ids === undefined ? undefined : inArray(ContextRecordTable.id, ids),
+          ),
+        )
         .orderBy(asc(ContextRecordTable.created_seq), asc(ContextRecordTable.ordinal))
         .all()
         .pipe(
@@ -272,7 +277,7 @@ export interface Interface {
     sessionID: Session.ID,
     options?: { readonly bodies?: boolean; readonly unretired?: boolean },
   ) => Effect.Effect<readonly StoredRecord[]>
-  readonly entries: (sessionID: Session.ID, ids: readonly string[]) => Effect.Effect<readonly RecordEntry[]>
+  readonly entries: (sessionID: Session.ID, ids?: readonly string[]) => Effect.Effect<readonly RecordEntry[]>
   readonly labels: (sessionID: Session.ID) => Effect.Effect<readonly LabelOrdinal[]>
   readonly commits: (sessionID: Session.ID) => Effect.Effect<readonly CommitView[]>
 }

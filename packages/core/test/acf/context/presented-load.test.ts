@@ -273,6 +273,7 @@ it.effect("the enrollment call receives the serving ref once and its returned st
     const host = yield* seed(rows())
     yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
     const state = (yield* ContextStore.session(host.db, host.sessionID))!
+    const owners = yield* ContextOwners.make()
     const calls: ContextOwners.EnrollmentInput[] = []
     const input = { sessionID: host.sessionID, agent: Agent.ID.make("build"), model: b }
     const captured: SQL[] = []
@@ -285,6 +286,7 @@ it.effect("the enrollment call receives the serving ref once and its returned st
       ContextLoad.enroll(db, input),
     ).pipe(
       Effect.provideService(ContextOwners.Service, {
+        ...owners,
         enroll: (request) =>
           Effect.sync(() => {
             calls.push(request)
@@ -303,6 +305,7 @@ it.effect("the enrollment call receives the serving ref once and its returned st
       ContextLoad.enroll(db, { ...input, model: a }),
     ).pipe(
       Effect.provideService(ContextOwners.Service, {
+        ...owners,
         enroll: (request) =>
           Effect.sync(() => {
             calls.push(request)

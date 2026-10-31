@@ -7,6 +7,7 @@ import type { Event } from "@opencode/schema/event"
 import { ServerConfig } from "@opencode/schema/mcp"
 import { App } from "../app.js"
 import { CacheHold } from "../acf/cache-hold/service.js"
+import { CacheHoldInvalidation } from "../acf/cache-hold/invalidation.js"
 import { Effect, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Artifact } from "../artifact.js"
@@ -128,6 +129,12 @@ export const make = Effect.fn("PluginHost.make")(function* (
   const locations = yield* LocationServiceMap.Service
   const worktrees = yield* Worktree.Service
   const worktreeStrategies = yield* WorktreeStrategies.Service
+  const invalidateCachePrefix = CacheHoldInvalidation.make({
+    location,
+    get: sessions.get,
+    holds,
+    remote: (ref) => CacheHold.Service.pipe(Effect.provide(locations.get(ref))),
+  })
   const currentWorktreeStrategies = location.workspaceID ? undefined : worktreeStrategies
   const locationInfo = () =>
     new Location.Info({
@@ -642,15 +649,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
       hook: (name, callback, options) => hooks.register("session", name, callback, options),
       messages: sessions.messages,
       refreshInstructions: sessions.refreshInstructions,
-      invalidateCachePrefix: (input) =>
-        Effect.gen(function* () {
-          const session = yield* sessions.get(input.sessionID)
-          if (isCurrentLocation(session.location)) return yield* holds.invalidate(input.sessionID, input.reason)
-          return yield* Effect.gen(function* () {
-            const target = yield* CacheHold.Service
-            yield* target.invalidate(input.sessionID, input.reason)
-          }).pipe(Effect.provide(locations.get(session.location)))
-        }),
+      invalidateCachePrefix,
       list: sessions.list,
       create: (input) =>
         sessions.create({

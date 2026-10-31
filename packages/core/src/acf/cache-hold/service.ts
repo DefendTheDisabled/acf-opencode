@@ -6,6 +6,7 @@ import { Event, type Entry } from "@opencode/schema/config"
 import { isDeepStrictEqual } from "node:util"
 import type { HttpMiddleware } from "@opencode/ai/route"
 import { SessionEvent } from "@opencode/schema/session-event"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from "effect"
@@ -81,6 +82,9 @@ const invalidations = [
   SessionEvent.ModelSelected,
   SessionEvent.Moved,
   SessionEvent.Deleted,
+  AcfContextEvent.Retired,
+  AcfContextEvent.Released,
+  AcfContextEvent.Reenrolled,
 ] as const
 const baseline = Schema.is(Schema.Struct({ initial: Schema.Literal(true) }))
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
