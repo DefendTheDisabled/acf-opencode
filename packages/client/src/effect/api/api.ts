@@ -450,6 +450,15 @@ export interface SessionApi<E = never> {
   /** @deprecated Use `client.experimental.session.export`. Removed in the next minor. */
   readonly export: ExperimentalSessionExportOperation<E>
 
+  /** @deprecated Use `client.experimental.session.contextStatus`. Removed in the next minor. */
+  readonly contextStatus: ExperimentalSessionContextStatusOperation<E>
+
+  /** @deprecated Use `client.experimental.session.contextRelease`. Removed in the next minor. */
+  readonly contextRelease: ExperimentalSessionContextReleaseOperation<E>
+
+  /** @deprecated Use `client.experimental.session.contextReenroll`. Removed in the next minor. */
+  readonly contextReenroll: ExperimentalSessionContextReenrollOperation<E>
+
   /** @deprecated Use `client.experimental.session.skill`. Removed in the next minor. */
   readonly skill: ExperimentalSessionSkillOperation<E>
 
@@ -560,6 +569,36 @@ export type ExperimentalSessionExportOutput = {
 export type ExperimentalSessionExportOperation<E = never> = (
   input: ExperimentalSessionExportInput,
 ) => Effect.Effect<ExperimentalSessionExportOutput, E>
+
+export type ExperimentalSessionContextStatusInput = { readonly sessionID: Session.ID }
+export type ExperimentalSessionContextStatusOutput = {
+  readonly enrolled: boolean
+  readonly released: boolean
+  readonly owner?: string | undefined
+  readonly status: "active" | "absent" | "incompatible" | "failing" | "released"
+}
+export type ExperimentalSessionContextStatusOperation<E = never> = (
+  input: ExperimentalSessionContextStatusInput,
+) => Effect.Effect<ExperimentalSessionContextStatusOutput, E>
+
+export type ExperimentalSessionContextReleaseInput = {
+  readonly sessionID: Session.ID
+  readonly mode: "preview" | "confirm"
+}
+export type ExperimentalSessionContextReleaseOutput =
+  | { readonly mode: "preview"; readonly tokens: number; readonly limit: number; readonly warning: string }
+  | { readonly mode: "confirm"; readonly released: boolean }
+export type ExperimentalSessionContextReleaseOperation<E = never> = (
+  input: ExperimentalSessionContextReleaseInput,
+) => Effect.Effect<ExperimentalSessionContextReleaseOutput, E>
+
+export type ExperimentalSessionContextReenrollInput = { readonly sessionID: Session.ID }
+export type ExperimentalSessionContextReenrollOutput =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: "not-released" }
+export type ExperimentalSessionContextReenrollOperation<E = never> = (
+  input: ExperimentalSessionContextReenrollInput,
+) => Effect.Effect<ExperimentalSessionContextReenrollOutput, E>
 
 export type ExperimentalSessionSkillInput = {
   readonly sessionID: Session.ID
@@ -1479,6 +1518,9 @@ export interface ExperimentalSessionApi<E = never> {
   readonly stats: ExperimentalSessionStatsOperation<E>
   readonly import: ExperimentalSessionImportOperation<E>
   readonly export: ExperimentalSessionExportOperation<E>
+  readonly contextStatus: ExperimentalSessionContextStatusOperation<E>
+  readonly contextRelease: ExperimentalSessionContextReleaseOperation<E>
+  readonly contextReenroll: ExperimentalSessionContextReenrollOperation<E>
   readonly skill: ExperimentalSessionSkillOperation<E>
   readonly wait: ExperimentalSessionWaitOperation<E>
   readonly instructions: {
@@ -2882,6 +2924,33 @@ export type SessionExportOutput = ExperimentalSessionExportOutput
 
 /** @deprecated Use `ExperimentalSessionExportOperation`. Removed in the next minor. */
 export type SessionExportOperation<E = never> = ExperimentalSessionExportOperation<E>
+
+/** @deprecated Use `ExperimentalSessionContextStatusInput`. Removed in the next minor. */
+export type SessionContextStatusInput = ExperimentalSessionContextStatusInput
+
+/** @deprecated Use `ExperimentalSessionContextStatusOutput`. Removed in the next minor. */
+export type SessionContextStatusOutput = ExperimentalSessionContextStatusOutput
+
+/** @deprecated Use `ExperimentalSessionContextStatusOperation`. Removed in the next minor. */
+export type SessionContextStatusOperation<E = never> = ExperimentalSessionContextStatusOperation<E>
+
+/** @deprecated Use `ExperimentalSessionContextReleaseInput`. Removed in the next minor. */
+export type SessionContextReleaseInput = ExperimentalSessionContextReleaseInput
+
+/** @deprecated Use `ExperimentalSessionContextReleaseOutput`. Removed in the next minor. */
+export type SessionContextReleaseOutput = ExperimentalSessionContextReleaseOutput
+
+/** @deprecated Use `ExperimentalSessionContextReleaseOperation`. Removed in the next minor. */
+export type SessionContextReleaseOperation<E = never> = ExperimentalSessionContextReleaseOperation<E>
+
+/** @deprecated Use `ExperimentalSessionContextReenrollInput`. Removed in the next minor. */
+export type SessionContextReenrollInput = ExperimentalSessionContextReenrollInput
+
+/** @deprecated Use `ExperimentalSessionContextReenrollOutput`. Removed in the next minor. */
+export type SessionContextReenrollOutput = ExperimentalSessionContextReenrollOutput
+
+/** @deprecated Use `ExperimentalSessionContextReenrollOperation`. Removed in the next minor. */
+export type SessionContextReenrollOperation<E = never> = ExperimentalSessionContextReenrollOperation<E>
 
 /** @deprecated Use `ExperimentalSessionSkillInput`. Removed in the next minor. */
 export type SessionSkillInput = ExperimentalSessionSkillInput

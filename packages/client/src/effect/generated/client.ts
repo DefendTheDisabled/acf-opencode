@@ -97,6 +97,12 @@ import type {
   ExperimentalSessionImportOutput,
   ExperimentalSessionExportInput,
   ExperimentalSessionExportOutput,
+  ExperimentalSessionContextStatusInput,
+  ExperimentalSessionContextStatusOutput,
+  ExperimentalSessionContextReleaseInput,
+  ExperimentalSessionContextReleaseOutput,
+  ExperimentalSessionContextReenrollInput,
+  ExperimentalSessionContextReenrollOutput,
   ExperimentalSessionSkillInput,
   ExperimentalSessionSkillOutput,
   ExperimentalSessionWaitInput,
@@ -828,6 +834,36 @@ const EndpointExperimentalSessionExport =
       ),
     )
 
+const EndpointExperimentalSessionContextStatus =
+  (raw: RawClient["server.session"]) => (input: ExperimentalSessionContextStatusInput) =>
+    preserveEffect<ExperimentalSessionContextStatusOutput>()(
+      raw["session.contextStatus"]({ params: { sessionID: input["sessionID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalSessionContextRelease =
+  (raw: RawClient["server.session"]) => (input: ExperimentalSessionContextReleaseInput) =>
+    preserveEffect<ExperimentalSessionContextReleaseOutput>()(
+      raw["session.contextRelease"]({
+        params: { sessionID: input["sessionID"] },
+        payload: { mode: input["mode"] },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalSessionContextReenroll =
+  (raw: RawClient["server.session"]) => (input: ExperimentalSessionContextReenrollInput) =>
+    preserveEffect<ExperimentalSessionContextReenrollOutput>()(
+      raw["session.contextReenroll"]({ params: { sessionID: input["sessionID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const EndpointExperimentalSessionSkill = (raw: RawClient["server.session"]) => (input: ExperimentalSessionSkillInput) =>
   preserveEffect<ExperimentalSessionSkillOutput>()(
     raw["session.skill"]({
@@ -884,6 +920,9 @@ const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   stats: EndpointExperimentalSessionStats(raw),
   import: EndpointExperimentalSessionImport(raw),
   export: EndpointExperimentalSessionExport(raw),
+  contextStatus: EndpointExperimentalSessionContextStatus(raw),
+  contextRelease: EndpointExperimentalSessionContextRelease(raw),
+  contextReenroll: EndpointExperimentalSessionContextReenroll(raw),
   skill: EndpointExperimentalSessionSkill(raw),
   wait: EndpointExperimentalSessionWait(raw),
   instructions: {
@@ -2007,6 +2046,12 @@ const adaptClient = (raw: RawClient) => {
       import: client.experimental.session.import,
       /** @deprecated Use `client.experimental.session.export`. Removed in the next minor. */
       export: client.experimental.session.export,
+      /** @deprecated Use `client.experimental.session.contextStatus`. Removed in the next minor. */
+      contextStatus: client.experimental.session.contextStatus,
+      /** @deprecated Use `client.experimental.session.contextRelease`. Removed in the next minor. */
+      contextRelease: client.experimental.session.contextRelease,
+      /** @deprecated Use `client.experimental.session.contextReenroll`. Removed in the next minor. */
+      contextReenroll: client.experimental.session.contextReenroll,
       /** @deprecated Use `client.experimental.session.skill`. Removed in the next minor. */
       skill: client.experimental.session.skill,
       /** @deprecated Use `client.experimental.session.wait`. Removed in the next minor. */

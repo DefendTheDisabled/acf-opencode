@@ -137,6 +137,8 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
     if (url.pathname === "/api/session") return json({ data: [], cursor: {} })
     if (url.pathname === "/api/config") return json([])
     if (url.pathname === "/api/session/active") return json({ data: {} })
+    if (/^\/api\/experimental\/session\/[^/]+\/context\/status$/.test(url.pathname))
+      return json({ data: { enrolled: false, released: false, status: "absent" } })
     // message.sync reads the Session beside the first page, to learn a saved revert. Upstream's fixture fails an
     // undeclared read instead; tests that depend on that failure keep it locally (dialog-open.test.tsx renderOpen).
     const read = request.method === "GET" ? /^\/api\/session\/([^/]+)$/.exec(url.pathname) : null

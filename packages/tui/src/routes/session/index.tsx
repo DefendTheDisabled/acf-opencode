@@ -132,6 +132,7 @@ import { useSessionTabs, type ScrollAnchor } from "../../context/session-tabs"
 import { createSingleFlight } from "../../util/single-flight"
 import { createDelayedPresence } from "../../util/delayed-presence"
 import { SessionLocationMissing } from "./location-missing"
+import { createContextCommands } from "../../acf/context"
 import { isRecord } from "../../util/record"
 import { parseTodos } from "../../util/todo"
 import { createHistoryPrepend } from "./history"
@@ -1145,7 +1146,9 @@ export function Session(props: {
     },
   ]
 
+  const contextCommands = createContextCommands(session, sessionID)
   const baseCommands = createMemo(() => [
+    ...contextCommands(),
     {
       title: "Rename session",
       id: "session.rename",

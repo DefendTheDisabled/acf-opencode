@@ -3945,6 +3945,32 @@ export type ExperimentalSessionExportInput = { readonly sessionID: string; reado
 
 export type ExperimentalSessionExportOutput = { data: SessionTransferData }["data"]
 
+export type ExperimentalSessionContextStatusInput = { readonly sessionID: string }
+
+export type ExperimentalSessionContextStatusOutput = {
+  data: {
+    enrolled: boolean
+    released: boolean
+    owner?: string | undefined
+    status: "active" | "absent" | "incompatible" | "failing" | "released"
+  }
+}["data"]
+
+export type ExperimentalSessionContextReleaseInput = {
+  readonly sessionID: string
+  readonly mode: "preview" | "confirm"
+}
+
+export type ExperimentalSessionContextReleaseOutput = {
+  data: { mode: "preview"; tokens: number; limit: number; warning: string } | { mode: "confirm"; released: boolean }
+}["data"]
+
+export type ExperimentalSessionContextReenrollInput = { readonly sessionID: string }
+
+export type ExperimentalSessionContextReenrollOutput = {
+  data: { ok: true } | { ok: false; reason: "not-released" }
+}["data"]
+
 export type ExperimentalSessionSkillInput = {
   readonly sessionID: string
   readonly id: string
@@ -4962,6 +4988,24 @@ export type SessionExportInput = ExperimentalSessionExportInput
 
 /** @deprecated Use `ExperimentalSessionExportOutput`. Removed in the next minor. */
 export type SessionExportOutput = ExperimentalSessionExportOutput
+
+/** @deprecated Use `ExperimentalSessionContextStatusInput`. Removed in the next minor. */
+export type SessionContextStatusInput = ExperimentalSessionContextStatusInput
+
+/** @deprecated Use `ExperimentalSessionContextStatusOutput`. Removed in the next minor. */
+export type SessionContextStatusOutput = ExperimentalSessionContextStatusOutput
+
+/** @deprecated Use `ExperimentalSessionContextReleaseInput`. Removed in the next minor. */
+export type SessionContextReleaseInput = ExperimentalSessionContextReleaseInput
+
+/** @deprecated Use `ExperimentalSessionContextReleaseOutput`. Removed in the next minor. */
+export type SessionContextReleaseOutput = ExperimentalSessionContextReleaseOutput
+
+/** @deprecated Use `ExperimentalSessionContextReenrollInput`. Removed in the next minor. */
+export type SessionContextReenrollInput = ExperimentalSessionContextReenrollInput
+
+/** @deprecated Use `ExperimentalSessionContextReenrollOutput`. Removed in the next minor. */
+export type SessionContextReenrollOutput = ExperimentalSessionContextReenrollOutput
 
 /** @deprecated Use `ExperimentalSessionSkillInput`. Removed in the next minor. */
 export type SessionSkillInput = ExperimentalSessionSkillInput
