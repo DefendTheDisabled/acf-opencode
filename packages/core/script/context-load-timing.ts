@@ -10,7 +10,8 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { ContextRecord, StoredRow } from "@opencode/plugin/effect/acf-context"
 import { ContextStore } from "../src/acf/context/store"
-import { present } from "../src/acf/context/present"
+import { lineage, metadata } from "../src/acf/context/present"
+import { ContextPresentation } from "../src/acf/context/presentation"
 import { SessionHistory } from "../src/session/history"
 import { graph, project, seed } from "../test/acf/context/real-fixture"
 import { equal, template } from "../test/acf/context/suite"
@@ -100,7 +101,16 @@ const run = (size: number) =>
     const control = yield* raw()
     const selected = yield* managed()
     const entries = (yield* ContextStore.records(host.db, host.sessionID, { bodies: true })).map((row) => row.entry!)
-    equal(selected.entries, present(rows, entries, { template }), "timing selective load vs frozen presentation")
+    const population = { lo: 0, hi: Number.MAX_SAFE_INTEGER }
+    equal(
+      selected.entries,
+      ContextPresentation.render(rows, entries, {
+        population,
+        lineage: lineage(entries.map(metadata), population),
+        template,
+      }),
+      "timing selective load vs frozen presentation",
+    )
     assert.equal(control.length, size)
     assert.ok(selected.entries.length < size / 2)
     assert.ok(selected.entries.some((row) => row.message.id.startsWith("ctx_")))
@@ -130,8 +140,7 @@ const run = (size: number) =>
       const order = index % 2 ? (["managed", "raw"] as const) : (["raw", "managed"] as const)
       for (const name of order) {
         const start = performance.now()
-        if (name === "raw") yield* raw()
-        else yield* managed()
+        yield* name === "raw" ? raw() : managed()
         const elapsed = performance.now() - start
         ;(name === "raw" ? rawSamples : managedSamples).push(elapsed)
       }

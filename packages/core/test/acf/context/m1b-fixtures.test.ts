@@ -11,7 +11,7 @@ import { ContextOrdinals } from "@opencode/core/acf/context/ordinals"
 import { SessionHistory } from "@opencode/core/session/history"
 import { testEffect } from "../../lib/effect"
 import { equal, fixtureRows, match, summarize, template } from "./suite"
-import { graph, project, read, seed } from "./real-fixture"
+import { append, graph, project, read, seed } from "./real-fixture"
 import { convert, render } from "./a1"
 import fixtures from "./fixtures.json"
 import audit from "./audit-fixtures.json"
@@ -22,6 +22,7 @@ const it = testEffect(graph)
 const model = Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.ID.make("test") })
 interface Step {
   readonly op: string
+  readonly id?: string
   readonly input?: unknown
   readonly expect?: unknown
   readonly expectCodes?: readonly string[]
@@ -46,9 +47,11 @@ const cases: readonly Fixture[] = [
 ] as readonly Fixture[]
 
 // C0's hash-pinned Harness.present is synchronous. This async data driver leaves it and every fixture byte intact.
-// It proves the real loader/Store/projector/converter slice, not the unfinished commit factory or M2 hooks.
+// It proves the real loader/Store/projector/converter slice, not commit-service execution or M2 hooks.
 for (const fixture of cases.filter((fixture) => fixture.slice === "M1b")) {
-  const external = fixture.steps.findIndex((step) => step.op === "fork" || step.op === "preRender")
+  const external = fixture.steps.findIndex(
+    (step) => step.op === "fork" || step.op === "revert" || step.op === "preRender",
+  )
   const steps = external === -1 ? fixture.steps : fixture.steps.slice(0, external)
   if (external !== -1)
     it.effect.skip(`A1 external boundary: ${fixture.name} (${fixture.steps[external]!.op})`, Effect.void)
@@ -83,6 +86,12 @@ for (const fixture of cases.filter((fixture) => fixture.slice === "M1b")) {
         if (step.op === "restart") {
           // There is no context-body cache: every subsequent method reconstructs its inputs with fresh Store reads.
           expect(yield* ContextStore.session(host.db, host.sessionID)).toBeDefined()
+          continue
+        }
+        if (step.op === "append") {
+          const row = fixtureRows().find((row) => row.message.id === step.id)
+          if (!row) throw new Error(`${name}: unknown fixture row ${step.id}`)
+          yield* append(host, row)
           continue
         }
         if (step.op === "view") {

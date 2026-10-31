@@ -7,6 +7,7 @@ import type { ContextRecord, SeqInterval } from "@opencode/plugin/effect/acf-con
 import type { Database } from "../../database/database.js"
 import type { SessionMessageTable } from "../../session/sql.js"
 import { complement, contains, omitted } from "./intervals.js"
+import { applies, type Lineage } from "./present.js"
 
 /** Load metadata only: masks are already structural, independent of this population. */
 interface Metadata {
@@ -24,17 +25,17 @@ export type Record = Metadata &
     | { readonly kind: Exclude<ContextRecord["kind"], "omit">; readonly omission?: never }
   )
 
-export const applicable = (record: Record, window: SeqInterval) =>
-  (record.kind !== "carrier" && record.unit === undefined) ||
-  (record.anchorSeq !== undefined && contains([window], record.anchorSeq))
+export const applicable = (record: Record, window: SeqInterval, index: Lineage) =>
+  applies(record, window, index) &&
+  (record.kind !== "carrier" || (record.anchorSeq !== undefined && contains([window], record.anchorSeq)))
 
-export const active = <T extends Record>(records: readonly T[], window: SeqInterval): T[] =>
-  records.filter((record) => !record.masked && applicable(record, window))
+export const active = <T extends Record>(records: readonly T[], window: SeqInterval, index: Lineage): T[] =>
+  records.filter((record) => !record.masked && applicable(record, window, index))
 
-export const intervals = (records: readonly Record[], window: SeqInterval) =>
+export const intervals = (records: readonly Record[], window: SeqInterval, index: Lineage, through = window.hi) =>
   complement(
     omitted(
-      active(records, window).flatMap((record) =>
+      active(records, window, index).flatMap((record) =>
         record.omission
           ? [
               {
@@ -46,7 +47,7 @@ export const intervals = (records: readonly Record[], window: SeqInterval) =>
       ),
     ),
     window.lo,
-    window.hi,
+    through,
   )
 
 /** The proven derived relation: one indexed interval read, no ORDER BY over bodies. */

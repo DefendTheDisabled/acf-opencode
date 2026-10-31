@@ -15,7 +15,8 @@ test("kept presentation strips and replaces text without fetching or losing user
     files: [{ uri: `media:${"a".repeat(64)}`, mime: "image/png", name: "picture.png", source: { type: "inline" } }],
   })
   const rows = [{ seq: 5, message: user }]
-  const stripped = ContextLoad.recent(rows, [], { lo: 5, hi: 9 }, template)
+  const index = new Map<string, boolean>() // no units in this attachment/stripping fixture
+  const stripped = ContextLoad.recent(rows, [], { lo: 5, hi: 9 }, template, index)
   expect(stripped[0]!.type).toBe("user")
   if (stripped[0]!.type !== "user") throw new Error("wrong fixture")
   expect(stripped[0]!.files).toBe(user.files)
@@ -42,10 +43,11 @@ test("kept presentation strips and replaces text without fetching or losing user
     ],
     { lo: 5, hi: 9 },
     template,
+    index,
   )
   expect(SessionRecentText.messageToText(replaced[0]!)).toBe(
     "[User]: product <icm-id>b1</icm-id>\n[Attached image/png: picture.png]",
   )
-  const raw = ContextLoad.recent(rows, [], { lo: 5, hi: 9 }, null)
+  const raw = ContextLoad.recent(rows, [], { lo: 5, hi: 9 }, null, index)
   expect(SessionRecentText.messageToText(raw[0]!)).toContain("<icm-id>msg0001</icm-id>")
 })

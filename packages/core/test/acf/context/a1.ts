@@ -1,7 +1,8 @@
 import type { Model } from "@opencode/schema/model"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { LabelOrdinal, LabelTemplate, PresentedRow, StoredRow } from "@opencode/plugin/effect/acf-context"
-import { present, type PresentOptions } from "@opencode/core/acf/context/present"
+import { lineage, metadata, type PresentOptions } from "@opencode/core/acf/context/present"
+import { ContextPresentation } from "@opencode/core/acf/context/presentation"
 import { ordinals, plan } from "@opencode/core/acf/context/labels"
 import type { LabelPlan } from "@opencode/core/acf/context/labels"
 import { ContextIdentity } from "@opencode/core/acf/context/identity"
@@ -19,7 +20,13 @@ export function render(input: {
   readonly providerMetadataKey?: string
   readonly ordinals?: ReadonlyMap<SessionMessage.ID, number | undefined>
 }) {
-  const rows = present(input.rows, input.records, { ...input.options, template: input.template })
+  const population = input.options?.population ?? { lo: 0, hi: Number.MAX_SAFE_INTEGER }
+  const rows = ContextPresentation.render(input.rows, input.records, {
+    ...input.options,
+    population,
+    lineage: input.options?.lineage ?? lineage(input.records.map(metadata), population),
+    template: input.template,
+  })
   const labels = plan(rows, input.ordinals ?? ordinals(input.rows, input.imported), input.template)
   return {
     rows,

@@ -12,7 +12,8 @@ import type { LabelPlan } from "./labels.js"
 import { ContextKept } from "./kept.js"
 import type { LabelTemplate } from "@opencode/plugin/effect/acf-context"
 import type { RecordEntry } from "./validate.js"
-import { present } from "./present.js"
+import { lineage, type Lineage } from "./present.js"
+import { ContextPresentation } from "./presentation.js"
 import { ContextStore } from "./store.js"
 import { ContextSelection } from "./selection.js"
 import { ContextOrdinals } from "./ordinals.js"
@@ -45,6 +46,10 @@ export type Metadata = ContextStore.SelectionRecord & ContextSelection.Record
 export interface Snapshot {
   readonly records: readonly Metadata[]
   readonly entries?: readonly RecordEntry[]
+}
+interface Window {
+  readonly population: SeqInterval
+  readonly index: Lineage
 }
 
 export const metadata = (records: readonly ContextStore.SelectionRecord[]): Metadata[] =>
@@ -94,9 +99,18 @@ export const build = Effect.fn("ContextLoad.build")(function* (
     population: { boundary: 0, skipped: [] },
     intervals: [],
   }
-  const bodies = (rows: readonly RecentRow[], window: SeqInterval) => {
+  // Recursion replaces the main slot; kept text has its own population-bound index. Neither is a body cache.
+  const windows: { main?: Window; kept?: Window } = {}
+  const index = (population: SeqInterval, slot: "main" | "kept") => {
+    const current = windows[slot]
+    if (current?.population.lo === population.lo && current.population.hi === population.hi) return current.index
+    const next = { population, index: lineage(records, population) }
+    windows[slot] = next
+    return next.index
+  }
+  const bodies = (rows: readonly RecentRow[], window: SeqInterval, resolved: Lineage) => {
     const ids = new Set(rows.map((row) => row.message.id))
-    const selected = ContextSelection.active(records, window).filter((record) => {
+    const selected = ContextSelection.active(records, window, resolved).filter((record) => {
       if (record.kind === "replace" || record.kind === "dropItem")
         return record.target !== undefined && ids.has(record.target)
       if (record.kind === "omit")
@@ -116,14 +130,22 @@ export const build = Effect.fn("ContextLoad.build")(function* (
   const source: Source = {
     ...(records.some((record) => !record.masked)
       ? {
-          rows: (lo: number, hi = watermark) =>
-            ContextSelection.read(db, sessionID, ContextSelection.intervals(records, { lo, hi })),
+          rows: (lo: number, hi?: number) => {
+            const population = { lo, hi: hi ?? Number.MAX_SAFE_INTEGER }
+            const resolved = index(population, hi === undefined ? "main" : "kept")
+            return ContextSelection.read(
+              db,
+              sessionID,
+              ContextSelection.intervals(records, population, resolved, hi ?? watermark),
+            )
+          },
         }
       : {}),
     recent: (rows, window) =>
       Effect.gen(function* () {
         clock.population = { ...clock.population, kept: { from: window.lo, to: window.hi + 1 } }
-        return recent(rows, yield* bodies(rows, window), window, state.template)
+        const resolved = index(window, "kept")
+        return recent(rows, yield* bodies(rows, window, resolved), window, state.template, resolved)
       }),
     observe: (boundary, rows, shown) => {
       const seqs = new Set(shown.map((row) => row.seq))
@@ -132,13 +154,19 @@ export const build = Effect.fn("ContextLoad.build")(function* (
         boundary,
         skipped: rows.filter((row) => !seqs.has(row.seq)).map((row) => row.seq),
       }
-      clock.intervals = ContextSelection.intervals(records, { lo: boundary, hi: watermark })
+      const population = { lo: boundary, hi: Number.MAX_SAFE_INTEGER }
+      clock.intervals = ContextSelection.intervals(records, population, index(population, "main"), watermark)
     },
   }
   const render = Effect.fn("ContextLoad.render")(function* (rows: readonly StoredRow[]) {
-    const window = { lo: clock.population.boundary, hi: watermark }
-    const entries = yield* bodies(rows, window)
-    const shown = present(rows, entries, { population: window, template: state.template })
+    const window = { lo: clock.population.boundary, hi: Number.MAX_SAFE_INTEGER }
+    const resolved = index(window, "main")
+    const entries = yield* bodies(rows, window, resolved)
+    const shown = ContextPresentation.render(rows, entries, {
+      population: window,
+      lineage: resolved,
+      template: state.template,
+    })
     const ordinals = state.template?.emit
       ? yield* ContextOrdinals.resolve(
           db,
@@ -169,6 +197,7 @@ export function recent(
   records: readonly RecordEntry[],
   window: SeqInterval,
   template: LabelTemplate | null,
+  index: Lineage,
 ) {
   const files = new Map(
     rows.flatMap((row) => (row.message.type === "user" ? [[row.message.id, row.message.files] as const] : [])),
@@ -178,7 +207,8 @@ export function recent(
       ? { ...row, message: { ...row.message, files: undefined } }
       : { ...row, message: row.message },
   )
-  return present(input, records, { population: window, template }).map((row): PresentedMessage | SessionStored.User =>
-    row.message.type === "user" ? { ...row.message, files: files.get(row.message.id) } : row.message,
+  return ContextPresentation.render(input, records, { population: window, lineage: index, template }).map(
+    (row): PresentedMessage | SessionStored.User =>
+      row.message.type === "user" ? { ...row.message, files: files.get(row.message.id) } : row.message,
   )
 }

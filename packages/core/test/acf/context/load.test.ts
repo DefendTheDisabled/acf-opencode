@@ -11,7 +11,8 @@ import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextPopulation } from "@opencode/core/acf/context/population"
 import { ContextRecords } from "@opencode/core/acf/context/records"
 import { SessionHistory } from "@opencode/core/session/history"
-import { present } from "@opencode/core/acf/context/present"
+import { lineage, metadata as lineageMetadata } from "@opencode/core/acf/context/present"
+import { ContextPresentation } from "@opencode/core/acf/context/presentation"
 import { validate, goals } from "@opencode/core/acf/context/validate"
 import { testEffect } from "../../lib/effect"
 import { fixtureRows, template } from "./suite"
@@ -88,7 +89,14 @@ it.effect("source on real history: shown-only rows precede parts, present agrees
     expect(controlParts).toHaveLength(1)
     expect(controlParts[0]!.params).toEqual(["msg_text", "msg_tools", "msg_tail"])
     const all = (yield* ContextStore.records(host.db, host.sessionID, { bodies: true })).map((row) => row.entry!)
-    expect(result.entries).toEqual(present(raw, all, { template }))
+    const population = { lo: 0, hi: Number.MAX_SAFE_INTEGER }
+    expect(result.entries).toEqual(
+      ContextPresentation.render(raw, all, {
+        population,
+        lineage: lineage(all.map(lineageMetadata), population),
+        template,
+      }),
+    )
     expect(result.entries.some((row) => row.message.id === "ctx_c")).toBe(true)
     expect(selected.map((row) => String(row.message.id))).toEqual(["msg_tools"])
     expect(result.presentation.watermark).toBe(rows.at(-1)!.seq)

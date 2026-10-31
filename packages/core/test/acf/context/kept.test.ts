@@ -4,7 +4,8 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { ContextKept } from "@opencode/core/acf/context/kept"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import type { RecordEntry } from "@opencode/core/acf/context/validate"
-import { present } from "@opencode/core/acf/context/present"
+import { lineage, metadata } from "@opencode/core/acf/context/present"
+import { ContextPresentation } from "@opencode/core/acf/context/presentation"
 
 const anchor = SessionMessage.ID.make("msg_anchor")
 const carrier: PresentedMessage = {
@@ -57,12 +58,14 @@ for (const first of ["z", "a"] as const)
       ]
     }
     const entries = [...record("z", first === "z" ? 26 : 27), ...record("a", first === "a" ? 26 : 27)]
-    const shown = present(
+    const population = { lo: 0, hi: Number.MAX_SAFE_INTEGER }
+    const shown = ContextPresentation.render(
       [
         { seq: 10, message: { ...kept, id: anchor } },
         { seq: 15, message: kept },
       ],
       entries,
+      { population, lineage: lineage(entries.map(metadata), population) },
     )
     expect(shown.map((row) => row.message.id)).toEqual(
       first === "z" ? ["ctx_z", "ctx_a", kept.id] : ["ctx_a", "ctx_z", kept.id],

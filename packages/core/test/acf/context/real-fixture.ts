@@ -29,22 +29,7 @@ export const graph = AppNodeBuilder.build(
 )
 
 /** Match the projector's encoding, including empty assistant envelopes backed by session_part. */
-export const seed = Effect.fn(function* (rows: readonly StoredRow[], sessionID = Session.ID.make("ses_presented")) {
-  const db = (yield* Database.Service).db
-  const bus = yield* Bus.Service
-  const directory = AbsolutePath.make("C:/cp097-m1b")
-  yield* db
-    .insert(ProjectTable)
-    .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
-    .onConflictDoNothing()
-    .run()
-  yield* bus.publish(SessionEvent.Created, {
-    sessionID,
-    projectID: Project.ID.global,
-    location: { directory },
-    slug: "fixture",
-    version: "fixture",
-  })
+const insert = Effect.fn(function* (db: Database.Interface["db"], sessionID: Session.ID, rows: readonly StoredRow[]) {
   for (const row of rows) {
     const encoded = Schema.encodeSync(SessionMessage.Info)(row.message)
     const { id: _id, type, ...data } = encoded
@@ -74,6 +59,25 @@ export const seed = Effect.fn(function* (rows: readonly StoredRow[], sessionID =
           })
           .run()
   }
+})
+
+export const seed = Effect.fn(function* (rows: readonly StoredRow[], sessionID = Session.ID.make("ses_presented")) {
+  const db = (yield* Database.Service).db
+  const bus = yield* Bus.Service
+  const directory = AbsolutePath.make("C:/cp097-m1b")
+  yield* db
+    .insert(ProjectTable)
+    .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
+    .onConflictDoNothing()
+    .run()
+  yield* bus.publish(SessionEvent.Created, {
+    sessionID,
+    projectID: Project.ID.global,
+    location: { directory },
+    slug: "fixture",
+    version: "fixture",
+  })
+  yield* insert(db, sessionID, rows)
   yield* db
     .update(EventSequenceTable)
     .set({ seq: Math.max(1, ...rows.map((row) => row.seq)) })
@@ -105,6 +109,17 @@ export const read = Effect.fn(function* (host: Host) {
     .all()
   const messages = yield* SessionHistory.decodeMessageRows(host.db, stored)
   return stored.map((row, index): StoredRow => ({ seq: row.seq, message: messages[index]! }))
+})
+
+/** Reader-fixture insertion at C0's pinned seq, not a simulation of a native session append event. */
+export const append = Effect.fn(function* (host: Host, row: StoredRow) {
+  yield* insert(host.db, host.sessionID, [row])
+  yield* Bus.reserveSequence(host.db, host.sessionID, row.seq)
+  equal(
+    (yield* read(host)).find((entry) => entry.message.id === row.message.id),
+    row,
+    "real fixture append fidelity",
+  )
 })
 
 /** Fixture seeding through the frozen validator and actual event/projector; NOT the phase-B commit service. */

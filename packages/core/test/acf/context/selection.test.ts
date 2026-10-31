@@ -29,12 +29,13 @@ test("metadata unit test runs before interval computation; structural masks neve
     },
     { id: "prune", kind: "omit", masked: false, omission: { intervals: [{ lo: 98, hi: 98 }], keep: [] } },
   ]
-  expect(ContextSelection.intervals(records, { lo: 90, hi: 100 })).toEqual([
+  const index = new Map<string, boolean>() // no presenting carrier reached: the shared gate uses each unit's own anchor
+  expect(ContextSelection.intervals(records, { lo: 90, hi: 100 }, index)).toEqual([
     { lo: 90, hi: 97 },
     { lo: 99, hi: 100 },
   ])
-  expect(ContextSelection.active(records, { lo: 90, hi: 100 }).map((record) => record.id)).toEqual(["prune"])
-  expect(ContextSelection.intervals(records, { lo: 40, hi: 100 })).toEqual([
+  expect(ContextSelection.active(records, { lo: 90, hi: 100 }, index).map((record) => record.id)).toEqual(["prune"])
+  expect(ContextSelection.intervals(records, { lo: 40, hi: 100 }, index)).toEqual([
     { lo: 40, hi: 79 },
     { lo: 97, hi: 97 },
     { lo: 99, hi: 100 },

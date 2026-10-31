@@ -18,7 +18,7 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { toLLMMessagesWithSources } from "@opencode/core/session/runner/to-llm-message"
 import { ContextIdentity } from "@opencode/core/acf/context/identity"
 import { ordinals, plan } from "@opencode/core/acf/context/labels"
-import { present } from "@opencode/core/acf/context/present"
+import { ContextPresentation } from "@opencode/core/acf/context/presentation"
 import { fixtureRows, template } from "./suite"
 import { PluginTestLayer } from "../../plugin/fixture"
 import { testEffect } from "../../lib/effect"
@@ -89,17 +89,21 @@ test("tool-result sources keep stored ordinals when dropItem removes an earlier 
   if (row.message.type !== "assistant") throw new Error("wrong fixture")
   const target = row.message.content.findIndex((item) => item.type === "tool" && item.id === "c2")
   const record = { id: "drop", kind: "dropItem" as const, target: { messageID: row.message.id, callID: "c1" } }
-  const presented = present(raw, [
-    {
-      record,
-      effective: record,
-      owner: "icm",
-      authorMessageID: row.message.id,
-      authorSeq: 100,
-      createdSeq: 101,
-      supersedes: [],
-    },
-  ])
+  const presented = ContextPresentation.render(
+    raw,
+    [
+      {
+        record,
+        effective: record,
+        owner: "icm",
+        authorMessageID: row.message.id,
+        authorSeq: 100,
+        createdSeq: 101,
+        supersedes: [],
+      },
+    ],
+    { population: { lo: 0, hi: Number.MAX_SAFE_INTEGER }, lineage: new Map() },
+  )
   const convert = (positions?: ContextIdentity.ItemPositions) =>
     toLLMMessagesWithSources(
       presented.map((row) => row.message),
