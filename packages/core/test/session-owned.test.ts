@@ -521,6 +521,7 @@ describe("Session-owned handles", () => {
                 cwd: source.directory,
                 timeout: 0,
                 metadata: { sessionID, background: true },
+                source: { type: "session", sessionID, messageID: SessionMessage.ID.make("msg_owned_shell") },
               })
               return started
             }),

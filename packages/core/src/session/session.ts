@@ -202,9 +202,16 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { id?: SessionMessage.ID; command: string },
   ) {
     const session = yield* get(sessionID)
+    // The shell's message row takes its ID from this event, but the row is written after the shell starts and hooks
+    // run before that, so mint the event ID first, hand its message ID to the shell and publish with this same ID.
+    const eventID = input.id ? Event.ID.make(input.id.replace(/^msg_/, "evt_")) : Event.ID.create()
     // The server owns completion recording even if the submitting client disconnects.
     const running = yield* Effect.gen(function* () {
-      const started = yield* SessionShell.start({ session, command: input.command }).pipe(
+      const started = yield* SessionShell.start({
+        session,
+        command: input.command,
+        messageID: SessionMessage.ID.fromEvent(eventID),
+      }).pipe(
         Effect.provideService(Instance.Service, instances),
         Effect.tapError((error) =>
           synthetic(sessionID, {
@@ -222,7 +229,7 @@ export const make = Effect.fn("Session.make")(function* () {
           sessionID,
           shell: started.info,
         },
-        { id: input.id ? Event.ID.make(input.id.replace(/^msg_/, "evt_")) : undefined },
+        { id: eventID },
       )
       const terminal = yield* started.result
       const preview = yield* started.output
