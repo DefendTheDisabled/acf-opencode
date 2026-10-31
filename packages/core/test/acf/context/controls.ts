@@ -4,8 +4,8 @@ import { SessionMessage as MessageSchema } from "@opencode/schema/session-messag
 import { Schema } from "effect"
 import { complement, merge, omitted } from "../../../src/acf/context/intervals.js"
 import { fromCounts, NUMBERED_TYPES, ordinals, plan, render } from "../../../src/acf/context/labels.js"
-import { present, stripPattern } from "../../../src/acf/context/present.js"
-import { goals, keepOnly, validate } from "../../../src/acf/context/validate.js"
+import { applies, lineage, present, stripPattern } from "../../../src/acf/context/present.js"
+import { goals, keepOnly, live, validate } from "../../../src/acf/context/validate.js"
 import { createFake } from "./fake.js"
 import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
@@ -204,6 +204,79 @@ export async function runControls() {
     "carrier keeps the committed anchor creation time without its body",
   )
   passed.push("carrier applies without a loaded anchor body or any shown source body")
+
+  for (const retired of [false, true]) {
+    const input = fixtureRows().filter((row) =>
+      ["msg_kept", "msg_between", "msg_lineage_start", "msg_unit_tools", "msg_appended"].includes(row.message.id),
+    )
+    const context = createFake(input, { sessionID: SESSION })
+    await context.domain.register(scripted().registration)
+    await context.drive.enroll(facts())
+    const commit = async (batch: Omit<CommitInput, "base" | "author">) => {
+      const view = await context.domain.view(SESSION, { presented: false })
+      const result = await context.domain.commit(SESSION, {
+        ...batch,
+        base: view.revision,
+        author: { kind: "operator" },
+      })
+      equal(result.ok, true, "lineage metadata control commits only validated records")
+    }
+    await commit({
+      records: [
+        { kind: "carrier", id: "p", anchor: id("msg_between"), text: "P at 60" },
+        {
+          kind: "replace",
+          id: "pp",
+          unit: "p",
+          field: "tool.output",
+          target: { messageID: id("msg_unit_tools"), callID: "c2" },
+          value: "[pruned]",
+        },
+      ],
+    })
+    // Retire P BEFORE U is committed: retiring it afterwards would correctly close U as a consumer.
+    if (retired) await commit({ records: [], retire: ["p"] })
+    await commit({
+      records: [
+        { kind: "carrier", id: "m", anchor: id("msg_kept"), text: "masked middle at 35" },
+        { kind: "carrier", id: "u", anchor: id("msg_lineage_start"), text: "top at 93" },
+      ],
+      supersede: [
+        { by: "m", ids: ["p"] },
+        { by: "u", ids: ["m"] },
+      ],
+    })
+    const snapshot = context.drive.snapshot()
+    const view = await context.domain.view(SESSION, { presented: false })
+    const unretired = view.records.filter((entry) => !entry.retired)
+    equal(
+      unretired.some((entry) => entry.id === "p"),
+      !retired,
+      "retired carrier body/metadata is not required",
+    )
+    for (const lo of [90, 94]) {
+      const population = { lo, hi: Number.MAX_SAFE_INTEGER }
+      const resolved = lineage(unretired, population)
+      equal(resolved.get("p"), lo === 90, "live consumer supplies the original carrier ID even when absent")
+      const full = present(snapshot.rows, snapshot.entries, { population })
+      const bodies = live(snapshot.entries).filter(
+        (entry) =>
+          applies(entry, population, resolved) &&
+          (entry.record.kind !== "carrier" || (entry.anchorSeq !== undefined && entry.anchorSeq >= lo)),
+      )
+      const partial = present(snapshot.rows, bodies, { population, lineage: resolved })
+      equal(partial, full, "in-force bodies plus metadata lineage equal complete-body presentation")
+      if (lo === 90)
+        equal(
+          fail(() => equal(present(snapshot.rows, bodies, { population }), full, "missing metadata index")),
+          true,
+          "omitting the metadata index is a confusable wrong load, not a passing control",
+        )
+    }
+  }
+  passed.push(
+    "unretired metadata lineage and in-force bodies agree, including a retired/masked carrier; missing-index control differs",
+  )
 
   const tail = rows.find((row) => row.message.id === "msg_tail")!
   const subset = rows.filter((row) => row.message.id === "msg_goal_old")
