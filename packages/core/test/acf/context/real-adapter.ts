@@ -196,28 +196,28 @@ const accepted = Effect.fn(function* (host: Host, input: CommitInput | ImportCom
  * Async counterpart of suite.runContracts' M1a operations. JSON inputs, equal/match, expected array order and
  * code-set comparisons are retained; every rejection also gets a full durable snapshot comparison.
  * Async append/present await real DB Effects instead of fake synchronous boundaries.
- * Unsupported operations fail explicitly. A frozen bind is observed, never injected into Core's author selection.
+ * Unsupported operations fail explicitly. A frozen bind asserts the native binding at that step; it never overrides it.
  */
 export const run = Effect.fn(function* (fixture: Contract) {
   const all = fixtureRows()
   const expected = all.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id))
   const host = yield* create(expected, fixture.enroll !== false)
-  const bound: { requested?: string; actual?: string; seq?: number } = {}
   const counts = { commits: 0, rejected: 0, views: 0, presentations: 0, appends: 0, binds: 0 }
   for (const [index, step] of fixture.steps.entries()) {
     const name = `${fixture.name}/${index}:${step.op}`
     if (step.op === "bind") {
-      // C0's fake has a force-bound hook. Native Core has no such hook: it binds the newest non-in-flight row.
-      // Record its real answer, do not edit the fixture rows. The next commit still executes on the real service.
+      // A bind is a fixture precondition, not authority to override Core or change the seeded rows.
       const current = yield* host.store.session(host.id)
       const prepared = yield* ContextCommit.prepare(host.db, host.id, current!.owner!, {
         base: current!.revision,
         author: { kind: "operator" },
         records: [],
       })
-      bound.requested = step.id
-      bound.actual = prepared.author?.message.id
-      bound.seq = prepared.author?.seq
+      equal(
+        prepared.author?.message.id,
+        step.id,
+        `${name}: fixture defect: R-C4 requires the newest settled row; fixture names ${step.id}, native binding is ${prepared.author?.message.id}@${prepared.author?.seq}`,
+      )
       counts.binds++
       continue
     }
@@ -278,19 +278,10 @@ export const run = Effect.fn(function* (fixture: Contract) {
       equal(yield* snapshot(host), durable, `${name}: rejection/dry-run durable side effects`)
     }
     if (step.expectCodes) {
-      if (result.ok)
-        throw new Error(
-          `${name}: accepted invalid commit${
-            bound.requested === undefined
-              ? ""
-              : `; frozen bind requests ${bound.requested}, native Core binds ${bound.actual}@${bound.seq}; no author override was fabricated`
-          }`,
-        )
+      if (result.ok) throw new Error(`${name}: accepted invalid commit`)
       equal([...new Set(result.rejected.map((item) => item.code))].sort(), [...step.expectCodes].sort(), name)
     }
     if (step.expect !== undefined) match(result, step.expect, name)
-    if (bound.requested !== undefined)
-      equal(bound.actual, bound.requested, `${name}: frozen force-bound hook is not a native Core seam`)
   }
   yield* fidelity(host, expected)
   return { name: fixture.name, ...counts }

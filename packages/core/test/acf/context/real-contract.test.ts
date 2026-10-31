@@ -10,6 +10,14 @@ import { testEffect } from "../../lib/effect.js"
 
 const it = testEffect(ContextFixture.layer)
 
+// Identical completed rows for both controls; only the named bind changes. Never mutate frozen JSON.
+const binding = (id: string): RealContextAdapter.Contract => ({
+  name: `control-binding-${id}`,
+  slice: "M1a",
+  rows: ["msg_text", "msg_tools"],
+  steps: [{ op: "bind", id }],
+})
+
 test("real-Core M1a census includes every frozen tagged case (23 + 11 + 1 + 7), without skips", () => {
   expect(
     RealContextAdapter.sources.map((source) => [
@@ -122,4 +130,28 @@ it.effect("real-Core driver negative calibration: the same commit with a false-r
     if (Exit.isFailure(exit))
       expect(Cause.pretty(exit.cause)).toContain("control-false-rejection/0:commit: accepted invalid commit")
   }),
+)
+
+it.effect("real-Core bind positive calibration: completed msg_text@2/msg_tools@3 binds newest msg_tools", () =>
+  Effect.gen(function* () {
+    const result = yield* RealContextAdapter.run(binding("msg_tools"))
+    expect(result.binds).toBe(1)
+    expect(result.commits).toBe(0)
+  }),
+)
+
+it.effect(
+  "real-Core bind negative calibration: identical completed rows reject msg_text as an R-C4 fixture defect",
+  () =>
+    Effect.gen(function* () {
+      const exit = yield* RealContextAdapter.run(binding("msg_text")).pipe(Effect.exit)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        const message = Cause.pretty(exit.cause)
+        expect(message).toContain(
+          "control-binding-msg_text/0:bind: fixture defect: R-C4 requires the newest settled row; fixture names msg_text, native binding is msg_tools@3",
+        )
+        expect(message).not.toContain("accepted invalid commit")
+      }
+    }),
 )
