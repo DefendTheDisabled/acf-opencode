@@ -5,13 +5,16 @@ import { Node } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
+import { Location } from "@opencode/core/location"
+import { tempLocationLayer } from "./fixture/location"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(Layer.empty)
 
 const locations = Effect.gen(function* () {
-  const layer = LayerNode.compile(LayerNode.group([Integration.node, Credential.node]), {
+  const layer = LayerNode.compile(LayerNode.group([Integration.node, Credential.node, Location.node]), {
     shared: Node.tags.values.global,
+    replacements: [Location.node.replace(tempLocationLayer)],
   })
   const memo = yield* Layer.makeMemoMap
   const scope = yield* Effect.scope
@@ -21,6 +24,7 @@ const locations = Effect.gen(function* () {
   const b = Context.get(second, Integration.Service)
   const credentials = Context.get(first, Credential.Service)
   expect(a).not.toBe(b)
+  expect(Context.get(first, Location.Service).directory).not.toBe(Context.get(second, Location.Service).directory)
   expect(credentials).toBe(Context.get(second, Credential.Service))
   return { a, b, credentials }
 })

@@ -284,6 +284,7 @@ const makeRunnerState = (compaction?: SessionRunnerModel.Resolved["compaction"])
     systemUnavailable: false,
     systemLoadHook: Effect.void,
     activationHook: Effect.void,
+    selectionHook: Effect.void,
     skillBaselines: new Map<Agent.ID, string>(),
     authorizations: new Array<Tool.Context>(),
     executions: new Array<string>(),
@@ -438,7 +439,7 @@ const kernel = Layer.unwrap(
               removed: () => "System context source removed: test/context",
             },
           }),
-        ),
+        ).pipe(Effect.tap(() => state.selectionHook)),
     })
     const instructionContext = Layer.mock(InstructionDiscovery.Service, {
       project: true,
@@ -508,48 +509,65 @@ const kernel = Layer.unwrap(
         })
       }),
     )
-    const jobs = Layer.mock(Job.Service)({
-      version: () => 0,
-      liveVersion: () => 0,
-      get: (id) =>
-        Effect.suspend(() => {
-          if (id !== sessionID || !state.attachedEnabled) return Effect.undefined
-          state.attachedReads++
-          if (state.attachedReadFailure) return Effect.die(new Error("Injected attached-status read failure"))
-          return Effect.succeed(
-            state.attachedRunning
-              ? {
-                  id,
-                  type: "subagent",
-                  status: "running" as const,
-                  started_at: 0,
-                  generation: 1,
-                }
-              : undefined,
-          )
+    // Keep native Job behavior for the upstream background/idle scenarios; only attached-return controls fake a run.
+    const jobs = Job.node.mapLayer((layer) =>
+      Layer.effect(
+        Job.Service,
+        Effect.gen(function* () {
+          const base = yield* Job.Service
+          return Job.Service.of({
+            ...base,
+            version: () => (state.attachedEnabled ? 0 : base.version()),
+            liveVersion: () => (state.attachedEnabled ? 0 : base.liveVersion()),
+            get: (id) =>
+              Effect.suspend(() => {
+                if (!state.attachedEnabled) return base.get(id)
+                if (id !== sessionID) return Effect.undefined
+                state.attachedReads++
+                if (state.attachedReadFailure) return Effect.die(new Error("Injected attached-status read failure"))
+                return Effect.succeed(
+                  state.attachedRunning
+                    ? {
+                        id,
+                        type: "subagent",
+                        status: "running" as const,
+                        started_at: 0,
+                        generation: 1,
+                      }
+                    : undefined,
+                )
+              }),
+            live: Effect.suspend((): typeof base.live =>
+              !state.attachedEnabled
+                ? base.live
+                : Effect.succeed(
+                    state.attachedRunning
+                      ? [
+                          {
+                            id: sessionID,
+                            generation: 1,
+                            status: "running" as const,
+                            recovery: {
+                              kind: "subagent" as const,
+                              parentSessionID: otherSessionID,
+                              childSessionID: sessionID,
+                              agent: "build",
+                              description: "fixture run",
+                              since: -1,
+                            },
+                            outcome: Effect.never,
+                          },
+                        ]
+                      : [],
+                  ),
+            ),
+            pendingBackground: Effect.suspend(() =>
+              state.attachedEnabled ? Effect.succeed([]) : base.pendingBackground,
+            ),
+          })
         }),
-      live: Effect.sync(() =>
-        state.attachedRunning
-          ? [
-              {
-                id: sessionID,
-                generation: 1,
-                status: "running" as const,
-                recovery: {
-                  kind: "subagent" as const,
-                  parentSessionID: otherSessionID,
-                  childSessionID: sessionID,
-                  agent: "build",
-                  description: "fixture run",
-                  since: -1,
-                },
-                outcome: Effect.never,
-              },
-            ]
-          : [],
-      ),
-      pendingBackground: Effect.succeed([]),
-    })
+      ).pipe(Layer.provide(layer)),
+    )
     const persistentBus = Bus.configured({ persist: true }).mapLayer((layer) =>
       Layer.effect(
         Bus.Service,
@@ -3122,6 +3140,122 @@ describe("SessionRunnerLLM", () => {
     expect(s.executions).toEqual(["renamed"])
   })
 
+  for (const waiting of [false, true])
+    scenario(`B13 ${waiting ? "pre-existing" : "hook-admitted"} stored notice ends a stepped drain once`, function* (s) {
+      const runner = yield* SessionRunner.Service
+      const hooks = yield* PluginHooks.Service
+      const idles: number[] = []
+      const notices: SessionMessage.ID[] = []
+      const admit = s.session.synthetic({
+        sessionID,
+        text: "B13 notice only",
+        metadata: { stored_notice: { producer: "test", key: "b13-only", kind: "event" } },
+        resume: false,
+      }).pipe(Effect.tap((item) => Effect.sync(() => notices.push(item.id))), Effect.orDie)
+      yield* hooks.register("session", "experimental.idle", () =>
+        Effect.gen(function* () {
+          idles.push(s.requests.length)
+          // This is also the spin trap: the wrong `has(input)` check fails at invocation two, not by timeout.
+          expect(idles.length).toBe(1)
+          if (!waiting) yield* admit
+        }),
+      )
+      yield* s.admit("B13 first input")
+      yield* s.llm.push(TestLLM.text("Done", "b13-first"))
+      const gate = yield* s.llm.gate()
+      const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+      yield* gate.started
+      if (waiting) yield* admit
+      yield* gate.release
+      expect(yield* Fiber.join(run)).toEqual(SessionRunner.DrainResult.Complete())
+      expect(idles).toEqual([1])
+      expect(s.requests).toHaveLength(1)
+      expect(notices).toHaveLength(1)
+      expect((yield* s.inbox).map((item) => item.id)).toEqual(notices)
+      expect((yield* s.messages).some((message) => notices.includes(message.id))).toBe(false)
+      // `has` intentionally retains its broader contract; only the idle caller changed.
+      expect(yield* SessionInbox.has(s.db, sessionID, "input")).toBe(true)
+      expect(yield* SessionInbox.nextPromotable(s.db, sessionID, "input")).toBeUndefined()
+    })
+
+  scenario("B13 ordinary idle-hook input continues with a waiting notice before it and a fresh response", function* (s) {
+    const runner = yield* SessionRunner.Service
+    const hooks = yield* PluginHooks.Service
+    const idles: number[] = []
+    const responses: Array<SessionMessage.ID | undefined> = []
+    yield* hooks.register("session", "context", (event) =>
+      Effect.sync(() => responses.push(event.assistantMessageID)),
+    )
+    yield* hooks.register("session", "experimental.idle", () =>
+      Effect.gen(function* () {
+        idles.push(s.requests.length)
+        expect(idles.length).toBeLessThanOrEqual(2)
+        if (idles.length !== 1) return
+        yield* s.session.synthetic({ sessionID, text: "B13 ordinary continuation", resume: false }).pipe(Effect.orDie)
+      }),
+    )
+    yield* s.admit("B13 first input")
+    yield* s.llm.push(TestLLM.text("First", "b13-first"), TestLLM.text("Second", "b13-second"))
+    const gate = yield* s.llm.gate()
+    const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+    yield* gate.started
+    const notice = yield* s.session.synthetic({
+      sessionID,
+      text: "B13 waiting notice",
+      metadata: { stored_notice: { producer: "test", key: "b13-waiting", kind: "event" } },
+      resume: false,
+    })
+    yield* gate.release
+    expect(yield* Fiber.join(run)).toEqual(SessionRunner.DrainResult.Complete())
+    expect(idles).toEqual([1, 2])
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[1]).slice(-2)).toEqual(["B13 waiting notice", "B13 ordinary continuation"])
+    expect(yield* s.inbox).toEqual([])
+    expect(responses).toHaveLength(2)
+    expect(responses.every((id) => id !== undefined)).toBe(true)
+    expect(new Set(responses).size).toBe(2)
+    const rows = (yield* s.messages).toReversed()
+    expect(responses).toEqual(rows.filter((row) => row.type === "assistant").map((row) => row.id))
+    expect(rows.findIndex((row) => row.id === notice.id)).toBeLessThan(
+      rows.findIndex((row) => row.type === "synthetic" && row.text === "B13 ordinary continuation"),
+    )
+  })
+
+  scenario("B13 pending real input and a notice bypass the idle hook until that input finishes", function* (s) {
+    const runner = yield* SessionRunner.Service
+    const hooks = yield* PluginHooks.Service
+    const idles: number[] = []
+    yield* hooks.register("session", "experimental.idle", () =>
+      Effect.sync(() => {
+        idles.push(s.requests.length)
+        expect(idles.length).toBe(1)
+        expect(s.requests.length).toBe(2)
+      }),
+    )
+    yield* s.admit("B13 first input")
+    yield* s.llm.push(TestLLM.text("First", "b13-first"), TestLLM.text("Second", "b13-second"))
+    const first = yield* s.llm.gate()
+    const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+    yield* first.started
+    const second = yield* s.llm.gate()
+    yield* s.session.synthetic({
+      sessionID,
+      text: "B13 pending notice",
+      metadata: { stored_notice: { producer: "test", key: "b13-pending", kind: "event" } },
+      resume: false,
+    })
+    yield* s.session.prompt({ sessionID, text: "B13 real input", delivery: "queue", resume: false })
+    yield* first.release
+    yield* second.started
+    expect(idles).toEqual([])
+    expect(s.requests).toHaveLength(2)
+    expect(userTexts(s.requests[1]).slice(-2)).toEqual(["B13 pending notice", "B13 real input"])
+    yield* second.release
+    expect(yield* Fiber.join(run)).toEqual(SessionRunner.DrainResult.Complete())
+    expect(idles).toEqual([2])
+    expect(yield* s.inbox).toEqual([])
+  })
+
   for (const resume of [false, true]) {
     scenario(
       `continues instead of going idle when a session idle hook admits input (resume: ${resume})`,
@@ -4888,6 +5022,46 @@ describe("SessionRunnerLLM", () => {
       [1, 0],
       [1, 1],
     ])
+  })
+
+  scenario("B3 primary retry awaits activation before context selection and hook dispatch", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    const order: string[] = []
+    const state = { armed: false, activated: false, retries: 0 }
+    s.activationHook = Effect.sync(() => {
+      if (!state.armed) return
+      order.push("activation")
+      state.activated = true
+    })
+    // InstructionBuiltIns.load is performed inside the real SessionContext.select, before history loading.
+    // Moving the retry wait below select (or removing it) trips this witness, not just a request-time count.
+    s.selectionHook = Effect.sync(() => {
+      if (!state.armed) return
+      order.push("select")
+      expect(state.activated).toBe(true)
+    })
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        state.retries++
+        expect(state.retries).toBe(1)
+        order.push("retry")
+        state.armed = true
+        event.decision = { retry: true, delay: 0 }
+      }),
+    )
+    yield* hooks.register("session", "context", () =>
+      Effect.sync(() => {
+        if (!state.armed) return
+        order.push("context")
+        expect(state.activated).toBe(true)
+      }),
+    )
+    yield* s.llm.push(Stream.fail(providerUnavailable()), TestLLM.text("Retry accepted", "b3-retry"))
+    yield* s.runPrompt("Retry after plugins reload")
+    expect(s.requests).toHaveLength(2)
+    expect(order).toEqual(["retry", "activation", "select", "context"])
+    expect(state.retries).toBe(1)
+    expect(yield* s.inbox).toEqual([])
   })
 
   scenario("restarts compaction drafts after transient failures and unsuccessful finishes", function* (s) {

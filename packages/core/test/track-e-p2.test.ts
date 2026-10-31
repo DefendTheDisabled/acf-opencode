@@ -70,7 +70,9 @@ describe("Track E P2 (U-13): attached-return gap", () => {
                     prompt: "[[G]] do the long work",
                     background: true,
                   }),
-                () => say("Y: I am waiting for G"),
+                // Background admission need not have entered G's provider yet. Establish this scenario's held-G
+                // premise before C finishes Y; otherwise the snapshot at R races the provider's first scheduling.
+                () => sayWithHook("Y: I am waiting for G", controls.reached("g-hold")),
                 () => say("Z: C's real answer, produced after G finished"),
               ],
               G: [() => gatedSay(controls, "g-hold", "G-final: G's result")],

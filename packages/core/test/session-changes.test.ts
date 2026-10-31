@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test"
-import { Effect, Exit, Layer } from "effect"
+import { Effect, Exit, Layer, Schema } from "effect"
 import { asc, eq, sql, type SQL } from "drizzle-orm"
 import { Database as SQLite } from "bun:sqlite"
 import { Bus } from "@opencode/core/bus"
@@ -10,8 +10,10 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionChangeLog } from "@opencode/core/session/change-log"
+import { SessionBlob } from "@opencode/core/session/blob"
+import { SessionStored } from "@opencode/core/session/stored"
 import { SessionStore } from "@opencode/core/session/store"
-import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { BlobTable, SessionMessageTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
 import { EventTable } from "@opencode/core/event/sql"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { SessionExecution } from "@opencode/core/session/execution"
@@ -526,6 +528,78 @@ test("T14.9 actual S14 read holds one snapshot across an independently connected
           const after = (yield* SessionChangeLog.read(watched, id, during.revision))!
           expect(after.reset).toBe(false)
           expect(after.rows.map((row) => row.id)).toEqual([SessionMessage.ID.make("msg_concurrent")])
+        }).pipe(Effect.ensuring(Effect.sync(() => writer.close())))
+      }).pipe(Effect.provide(graph)),
+    ),
+  )
+})
+
+test("T14.9b S14 copies part-backed media under the revision snapshot, not after its commit", async () => {
+  await using tmp = await tmpdir("m0-parts-snapshot-")
+  const filename = path.join(tmp.path, "parts.db")
+  const graph = AppNodeBuilder.build(
+    LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node]),
+    [
+      Database.node.replace(Database.configured({ path: filename })),
+      Bus.node.replace(Bus.configured({ persist: true })),
+    ],
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { db, bus, store } = yield* seed()
+        const messageID = SessionMessage.ID.make("msg_parts_snapshot")
+        yield* bus.publish(SessionEvent.Step.Started, {
+          sessionID: id, assistantMessageID: messageID, agent, model, started: 0,
+        })
+        const bytes = Buffer.from("old part media")
+        const hash = SessionBlob.hashBytes(bytes)
+        const part = (uri: string): (typeof SessionPartTable.$inferInsert)["data"] => ({
+          type: "tool" as const, id: "shot", name: "screenshot", executed: true as const,
+          state: { status: "completed" as const, input: {}, content: [{ type: "file" as const, uri, mime: "image/png" }] },
+          time: { created: 0, ran: 0, completed: 0 },
+        })
+        yield* db.insert(BlobTable).values({ hash, mime: "image/png", bytes: bytes.length, data: bytes }).run()
+        yield* db.insert(SessionPartTable).values({
+          message_id: messageID, session_id: id, ordinal: 0, type: "tool", call_id: "shot",
+          time_created: 0, time_updated: 0, data: part(SessionStored.ref(hash)),
+        }).run()
+        const before = yield* store.changes({ sessionID: id })
+        const writer = new SQLite(filename)
+        const gate = { armed: false, writes: 0 }
+        const watched = observe(db, () => {
+          if (!gate.armed) return Effect.void
+          gate.armed = false
+          return Effect.sync(() => {
+            writer.transaction(() => {
+              writer.run("UPDATE session_part SET data=? WHERE message_id=?", [
+                JSON.stringify(part("data:image/png;base64,bmV3IHBhcnQgbWVkaWE=")), messageID,
+              ])
+              // A compatible writer has retired the old ref. Its deletion must not leak into this older read.
+              writer.run("DELETE FROM blob WHERE hash=?", [hash])
+              const next = JSON.parse(before.revision).seq + 1
+              writer.run("UPDATE event_sequence SET seq=? WHERE aggregate_id=?", [next, id])
+              writer.run("INSERT INTO _acf_message_update(id,session_id,seq) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq", [messageID, id, next])
+            }).immediate()
+            gate.writes++
+          })
+        })
+        yield* Effect.gen(function* () {
+          // The observing DB proxy has its own issuer scope; compare revisions through that same reader.
+          const revision = (yield* SessionChangeLog.read(watched, id))!.revision
+          gate.armed = true
+          const during = (yield* SessionChangeLog.read(watched, id))!
+          expect(gate.writes).toBe(1)
+          expect(during.revision).toBe(revision)
+          expect(during.rows).toMatchObject([{ data: { content: [part(`data:image/png;base64,${bytes.toString("base64")}`)] } }])
+          const after = (yield* SessionChangeLog.read(watched, id, during.revision))!
+          expect(after.reset).toBe(false)
+          expect(after.revision).not.toBe(during.revision)
+          expect(after.rows).toHaveLength(1)
+          expect(after.rows[0]).toMatchObject({ data: { content: [part("data:image/png;base64,bmV3IHBhcnQgbWVkaWE=")] } })
+          const decoded = (yield* store.changes({ sessionID: id })).entries[0].message
+          expect(Schema.encodeSync(SessionMessage.Info)(decoded)).toMatchObject({ content: [part("data:image/png;base64,bmV3IHBhcnQgbWVkaWE=")] })
+          expect(yield* db.select().from(BlobTable).all()).toEqual([])
         }).pipe(Effect.ensuring(Effect.sync(() => writer.close())))
       }).pipe(Effect.provide(graph)),
     ),

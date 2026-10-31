@@ -959,7 +959,15 @@ async function renderOpen(
   const temporary = await tmpdir()
   const state = temporary.path
   const events = createEventStream()
-  const calls = createFetch(handler, events)
+  // ACF: the shared fixture answers any Session read a test leaves undeclared, because ACF's transcript read fetches
+  // the Session beside its first page. These upstream tests assume upstream's fixture, where that read fails, so a
+  // Session they list without declaring stays unhydrated rather than taking a placeholder title and location.
+  const calls = createFetch(async (url, request) => {
+    const response = await handler(url, request)
+    if (response || request.method !== "GET" || url.pathname === "/api/session/active") return response
+    if (!/^\/api\/session\/[^/]+$/.test(url.pathname)) return response
+    throw new Error(`unexpected request: ${url.pathname}`)
+  }, events)
   let route!: ReturnType<typeof useRoute>
   let location!: ReturnType<typeof useLocation>
   let data!: ReturnType<typeof useData>

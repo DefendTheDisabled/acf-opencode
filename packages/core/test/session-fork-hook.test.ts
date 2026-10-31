@@ -6,17 +6,21 @@
 // dispatch, Instance.provide over a LocationServiceMap, and fiber interruption.
 // Stand-in: each Location's Plugin service. Its awaitActivation registers the test's callbacks the first time it runs
 // (what plugins do while a Location activates) and can be held at a gate, so "fork waited for activation" is observable.
-// The LayerMap keeps no idle entries, so every use of a Location boots a fresh graph; probe.builds counts those boots.
+// The LayerMap keeps no idle entries: a fork boots the parent's graph to read the native media setting, then the
+// child's graph for activation and hooks. probe.builds counts both; registration and callbacks still happen once.
 // Tests in one file run serially, so a single module-level probe, replaced by begin(), is enough.
 
 import { describe, expect } from "bun:test"
 import { eq } from "drizzle-orm"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Logger, Scope } from "effect"
 import type { SessionFork } from "@opencode/plugin/effect/session"
+import { Document, Info } from "@opencode/schema/config"
+import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Money } from "@opencode/schema/money"
 import { Shell } from "@opencode/schema/shell"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { EventTable } from "@opencode/core/event/sql"
@@ -34,8 +38,10 @@ import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionBlob } from "@opencode/core/session/blob"
 import { SessionProjector } from "@opencode/core/session/projector"
-import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { BlobRefTable, BlobTable, SessionMessageTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionStored } from "@opencode/core/session/stored"
 import { SessionStore } from "@opencode/core/session/store"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -78,6 +84,8 @@ interface Probe {
   unroutable: Set<string>
   /** Directories whose activation dies. */
   unactivatable: Set<string>
+  /** Each Location supplies its own config, shadowing the caller's media setting in either direction. */
+  media: Set<string>
   /** What the Location's plugins register when it activates. */
   plugin: (ref: Location.Ref, hooks: PluginHooks.Interface) => Effect.Effect<void, never, Scope.Scope>
   /** Holds every activation until released. */
@@ -92,6 +100,7 @@ const fresh = (): Probe => ({
   trail: [],
   unroutable: new Set<string>(),
   unactivatable: new Set<string>(),
+  media: new Set<string>(),
   plugin: () => Effect.void,
   gate: undefined,
 })
@@ -147,7 +156,15 @@ const boot = (ref: Location.Ref): LocationLayer =>
             new FileSystem.DirectoryNotFoundError({ directory: ref.directory, cause: new Error("test: unroutable") }),
           ),
         ) as unknown as LocationLayer
-      return LayerNode.compile(LayerNode.group([PluginHooks.node, activation(ref)])) as unknown as LocationLayer
+      return Layer.mergeAll(
+        Config.testLayer([
+          new Document({
+            type: "document",
+            info: new Info({ experimental: new ConfigExperimental.Info({ media_blob: probe.media.has(ref.directory) }) }),
+          }),
+        ]),
+        LayerNode.compile(LayerNode.group([PluginHooks.node, activation(ref)])),
+      ) as unknown as LocationLayer
     }),
   )
 
@@ -337,7 +354,7 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
         // The copy was committed and readable while the hook ran.
         expect(call.transcript).toEqual(copied.map((message) => message.id))
       }
-      expect(p.builds).toEqual([A.directory])
+      expect(p.builds).toEqual([A.directory, A.directory])
       expect(p.registrations).toEqual([A.directory])
     }),
   )
@@ -360,6 +377,106 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
       expect(p.calls[0].rows).toEqual(pairs(history.settled.slice(0, 2), copied))
     }),
   )
+
+  for (const media of [false, true]) {
+    it.effect(`maps derived rows and part-backed media with parent media_blob=${media}, not the caller's`, () =>
+      Effect.gen(function* () {
+        const p = begin()
+        const session = yield* Session.Service
+        const bus = yield* Bus.Service
+        const { db } = yield* Database.Service
+        const map = yield* LocationServiceMap.Service
+        const record = recorder(session)
+        p.media.add(media ? A.directory : B.directory)
+        p.plugin = (ref, hooks) => hooks.register("session", "fork", record("media", ref)).pipe(Effect.asVoid)
+        const parent = yield* session.create({ location: A })
+        const history = yield* seed(session, parent.id)
+        const bytes = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+          "base64",
+        )
+        const uri = `data:image/png;base64,${bytes.toString("base64")}`
+        // Native storage written by another compatible release: the settled assistant's content is in session_part.
+        yield* db
+          .insert(SessionPartTable)
+          .values({
+            message_id: history.rows[1].id,
+            session_id: parent.id,
+            ordinal: 0,
+            type: "tool",
+            call_id: "fork_shot",
+            time_created: 0,
+            time_updated: 0,
+            data: {
+              type: "tool",
+              id: "fork_shot",
+              name: "screenshot",
+              executed: true,
+              state: { status: "completed", input: {}, content: [{ type: "file", uri, mime: "image/png" }] },
+              time: { created: 0, ran: 0, completed: 0 },
+            },
+          })
+          .run()
+          .pipe(Effect.orDie)
+        // Real native events derive additional settled rows; the receipt must include them, not just the old three.
+        yield* bus.publish(SessionEvent.InstructionsUpdated, { sessionID: parent.id, delta: {}, text: "derived update" })
+        yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: parent.id })
+        const before = yield* messagesOf(session, parent.id)
+        expect(before.map(label)).toEqual([...history.rows.map(label), "system", "idle"])
+        const settled = [before[0], before[1], before[4], before[5], before[6]]
+        const parts = yield* db.select().from(SessionPartTable).all().pipe(Effect.orDie)
+        const raw = yield* db
+          .select()
+          .from(SessionMessageTable)
+          .where(eq(SessionMessageTable.session_id, parent.id))
+          .all()
+          .pipe(Effect.orDie)
+
+        const child = yield* session.fork({ sessionID: parent.id }).pipe(Effect.provide(map.get(B)))
+
+        const copied = yield* messagesOf(session, child.id)
+        expect(copied.map(label)).toEqual(settled.map(label))
+        expect(p.calls).toHaveLength(1)
+        expect(p.calls[0].directory).toBe(A.directory)
+        expect(p.calls[0].rows).toEqual(pairs(settled, copied))
+        expect(p.calls[0].transcript).toEqual(copied.map((message) => message.id))
+        expect(p.registrations).toEqual([A.directory])
+        expect(copied[1]).toMatchObject({
+          type: "assistant",
+          content: [{ type: "tool", id: "fork_shot", state: { content: [{ type: "file", uri, mime: "image/png" }] } }],
+        })
+        const stored = yield* db
+          .select()
+          .from(SessionMessageTable)
+          .where(eq(SessionMessageTable.id, copied[1].id))
+          .get()
+          .pipe(Effect.orDie)
+        const hash = SessionBlob.hashBytes(bytes)
+        expect(stored?.data).toMatchObject({
+          content: [{ type: "tool", state: { content: [{ type: "file", uri: media ? SessionStored.ref(hash) : uri }] } }],
+        })
+        expect(yield* db.select({ hash: BlobTable.hash }).from(BlobTable).all().pipe(Effect.orDie)).toEqual(
+          media ? [{ hash }] : [],
+        )
+        expect(
+          yield* db
+            .select({ session: BlobRefTable.session_id, message: BlobRefTable.message_id, hash: BlobRefTable.hash })
+            .from(BlobRefTable)
+            .all()
+            .pipe(Effect.orDie),
+        ).toEqual(media ? [{ session: child.id, message: copied[1].id, hash }] : [])
+        expect(yield* db.select().from(SessionPartTable).all().pipe(Effect.orDie)).toEqual(parts)
+        expect(
+          yield* db
+            .select()
+            .from(SessionMessageTable)
+            .where(eq(SessionMessageTable.session_id, parent.id))
+            .all()
+            .pipe(Effect.orDie),
+        ).toEqual(raw)
+      }),
+    )
+  }
 
   // Extra: the design says "the exact row map", and the work in progress still dispatches when it is empty.
   it.effect("still dispatches, with an empty receipt, when the boundary copies nothing", () =>
@@ -517,7 +634,7 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
       yield* settle
       // The fork booted the child's Location and is waiting on its activation: not returned, nothing dispatched.
       expect(state.returned).toBe(false)
-      expect(p.builds).toEqual([A.directory])
+      expect(p.builds).toEqual([A.directory, A.directory])
       expect(p.calls).toEqual([])
       expect(p.registrations).toEqual([])
 
@@ -579,7 +696,7 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
       const forkedB = yield* session.fork({ sessionID: activating.id })
       expect(hookFailures(logs.entries)).toHaveLength(2)
 
-      expect(p.builds.toSorted()).toEqual([A.directory, B.directory])
+      expect(p.builds.toSorted()).toEqual([A.directory, A.directory, B.directory, B.directory])
       expect(p.registrations).toEqual([])
       expect(p.calls).toEqual([])
       expect(yield* forksOf(routing.id)).toEqual([forkedA.id])

@@ -1,10 +1,19 @@
 // CP-ocp-075 T-17: actual builtin callbacks, checked before final barrier cleanup.
-// Manual census: product 3ec2b137c2 / base ede71dcb74: pre has 16 plugins / 17 context callbacks; post has none.
+// M0 760f + 9bbb census: 19 plugins / 21 callbacks; Claude's native gate closes to 18 / 19.
+// acf.speed is post-external. session-refusal-census.test.ts independently pins source sites and list order.
+// Claude Agent's separate native-contract test is NOT refusing source-row/declaration parity (known limit).
 // Every upstream rebase must re-census PluginInternal.list, provider groups and tool plugins against this roster.
 // Not supervisor attribution, runner storage/reconstruction, tool execution or real-provider acceptance.
 import { describe, expect } from "bun:test"
 import path from "path"
 import { Message, SystemPart } from "@opencode/ai"
+import { LanguageModel, ToolResultPart } from "@opencode/ai/effect"
+import { AnthropicMessages } from "@opencode/ai/protocols"
+import { Instructions } from "@opencode/core/instructions/index"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { Goal } from "@opencode/schema/goal"
+import { Workspace } from "@opencode/schema/workspace"
 import type { Context as PluginContext } from "@opencode/plugin/effect/plugin"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { Document, Info as ConfigInfo } from "@opencode/schema/config"
@@ -16,6 +25,7 @@ import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Environment } from "@opencode/core/environment/index"
+import { EnvironmentUnavailable } from "@opencode/core/environment/unavailable"
 import { FileAccess } from "@opencode/core/file-access"
 import { FileMutation } from "@opencode/core/file-mutation"
 import { Form } from "@opencode/core/form"
@@ -29,10 +39,14 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { IdentityPlugin } from "@opencode/core/plugin/identity"
 import { OptimizePlugin } from "@opencode/core/plugin/optimize"
 import { PlanPlugin } from "@opencode/core/plugin/plan"
+import { GoalPlugin } from "@opencode/core/plugin/goal"
+import { make as makeClaudeAgent } from "@opencode/core/plugin/provider/claude-agent/index"
+import type { ClaudeIO } from "@opencode/core/plugin/provider/claude-agent/claude/io"
 import { OpenAIPlugin } from "@opencode/core/plugin/provider/openai"
 import { VerbosityPlugin } from "@opencode/core/plugin/verbosity"
 import { WarmingPlugin } from "@opencode/core/plugin/warming"
 import { AcfDelegation } from "@opencode/core/acf/delegation/plugin"
+import { AcfSpeed } from "@opencode/core/acf/speed/plugin"
 import { DelegationText } from "@opencode/core/acf/delegation/text"
 import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -48,7 +62,8 @@ import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { WebSearchTool } from "@opencode/core/tool/plugin/websearch"
 import { WebSearch } from "@opencode/core/websearch"
-import { DateTime, Effect, FileSystem, Layer, Stream, Types } from "effect"
+import { DateTime, Duration, Effect, FileSystem, Layer, Stream, Types } from "effect"
+import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 import { agentHost, host, modelHost } from "./plugin/host"
@@ -56,7 +71,10 @@ import { agentHost, host, modelHost } from "./plugin/host"
 type Slot = readonly [id: string, ordinal: number, provider: string | null]
 const ROSTER = [
   ["opencode.plan", 1, null],
+  ["opencode.goal", 1, null],
   ["opencode.provider.openai", 1, "openai"],
+  ["opencode.provider.claude-agent", 1, "claude-agent"],
+  ["opencode.provider.claude-agent", 2, "claude-agent"],
   ["opencode.tool.patch", 1, null],
   ["opencode.prompt.openai", 1, null],
   ["opencode.prompt.anthropic", 1, null],
@@ -72,11 +90,23 @@ const ROSTER = [
   ["acf.delegation", 2, null],
   ["opencode.tool.websearch", 1, null],
   ["opencode.warming", 1, null],
+  ["acf.speed", 1, "openai"],
 ] as const satisfies ReadonlyArray<Slot>
 
+// No local executable lookup, spawn, file/session IO or SDK probe is permitted by this initializer fixture.
+const claudeIO: ClaudeIO.Interface = {
+  which: () => unexpected(),
+  env: () => unexpected(),
+  spawn: () => unexpected(),
+  sessionExists: async () => unexpected(),
+  fork: async () => unexpected(),
+  remove: async () => unexpected(),
+}
 const plugins = [
   PlanPlugin.Plugin,
+  GoalPlugin.Plugin,
   OpenAIPlugin,
+  makeClaudeAgent(claudeIO),
   PatchTool.Plugin,
   ...OptimizePlugin.Plugins,
   VerbosityPlugin.Plugin,
@@ -87,6 +117,7 @@ const plugins = [
   AcfDelegation.Plugin,
   WebSearchTool.Plugin,
   WarmingPlugin.Plugin,
+  AcfSpeed.Plugin,
 ] as const
 const cases = [
   { provider: "openai", id: "gpt-6.1-sol", prompt: "opencode.prompt.openai", patch: true },
@@ -96,6 +127,8 @@ const cases = [
   { provider: "meta", id: "muse-spark", prompt: "opencode.prompt.meta", patch: false },
 ] as const
 type Case = (typeof cases)[number]
+const claude = { provider: "claude-agent", id: "claude-opus-5-5" } as const
+type Gate = "open" | "workspace" | "spawner"
 type Policy = "allow" | "refuse"
 const configured = (attached: boolean) => [
   new Document({
@@ -155,7 +188,7 @@ interface Seen {
   readonly after: string | undefined
   readonly subagent: string | undefined
 }
-const fixture = Effect.fnUntraced(function* () {
+const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = false) {
   const hooks = yield* PluginHooks.Service
   const bus = yield* Bus.Service
   const config = yield* Config.Test
@@ -168,8 +201,13 @@ const fixture = Effect.fnUntraced(function* () {
   const methods: string[] = []
   const writes: Array<Parameters<PluginContext["session"]["synthetic"]>[0]> = []
   const ordinals = new Map<string, number>()
-  const state = { due: true, disabled: false, parent: true, zero: 0, shell: 0, search: 0, gets: 0 }
-  const catalog = cases.map(
+  const order: string[] = []
+  const externalTiers: unknown[] = []
+  const state = {
+    due: true, disabled: false, parent: true, zero: 0, shell: 0, search: 0, gets: 0,
+    fast: false, warms: 0, speedGets: 0, goal: undefined as Goal.State | undefined,
+  }
+  const catalog = [...cases, claude].map(
     (item) =>
       ({
         ...Model.Info.default(Provider.ID.make(item.provider), Model.ID.make(item.id)),
@@ -258,10 +296,28 @@ const fixture = Effect.fnUntraced(function* () {
   const sourceAgent = yield* Agent.Service.pipe(Effect.provide(captured))
   const sourceModel = yield* Model.Service.pipe(Effect.provide(captured))
   for (const plugin of plugins) {
+    // Production places externals between internal.pre and internal.post, not after all builtins.
+    if (external && plugin.id === AcfSpeed.Plugin.id)
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          order.push("external")
+          externalTiers.push(event.options.serviceTier)
+        }),
+      )
     const owner = { id: plugin.id, builtin: true }
     const context = host({
       agent: agentHost(sourceAgent),
       model: modelHost(sourceModel),
+      rpc: Object.assign(base.rpc, {
+        register: () => Effect.succeed({ ...registration, events: { emit: () => Effect.void } }),
+      }),
+      command: { ...base.command, transform: () => Effect.succeed(registration) },
+      aisdk: { ...base.aisdk, hook: () => Effect.succeed(registration) },
+      storage: {
+        get: (key) => Effect.sync(() => plugin.id === GoalPlugin.Plugin.id && key === `session:${sessionID}` ? state.goal : undefined),
+        set: () => unexpected(), remove: () => unexpected(),
+        scan: () => Effect.succeed({ entries: [], next: undefined }),
+      },
       provider: {
         ...base.provider,
         transform: (callback) =>
@@ -269,7 +325,7 @@ const fixture = Effect.fnUntraced(function* () {
             callback({
               list: () => [],
               get: () => undefined,
-              add: unexpected,
+              add: (input) => { expect(input.info.id).toBe(Provider.ID.make("claude-agent")) },
               update: unexpected,
               remove: unexpected,
               models: { set: unexpected, update: unexpected, remove: unexpected },
@@ -284,12 +340,13 @@ const fixture = Effect.fnUntraced(function* () {
             callback({
               list: () => [],
               get: () => undefined,
-              update: unexpected,
+              update: (id) => { expect(id).toBe(Provider.ID.make("claude-agent")) },
               remove: unexpected,
               method: {
                 list: () => [],
                 update: (input) => {
-                  if (input.method.type !== "oauth") return unexpected()
+                  if (input.method.type !== "oauth" && input.method.type !== "external") return unexpected()
+                  if (input.method.type === "external") expect(input.method).toMatchObject({ id: "claude-login", type: "external" })
                   methods.push(input.method.id)
                 },
                 remove: unexpected,
@@ -320,7 +377,16 @@ const fixture = Effect.fnUntraced(function* () {
             (event) =>
               Effect.gen(function* () {
                 const before = event.system[0]?.text
+                const messages = event.messages
+                const bytes = JSON.stringify(event.messages)
+                const tail = JSON.stringify(event.tail)
                 yield* run(event)
+                if (slot[0] === "acf.speed") {
+                  expect(event.messages).toBe(messages)
+                  expect(JSON.stringify(event.messages)).toBe(bytes)
+                  expect(JSON.stringify(event.tail)).toBe(tail)
+                }
+                order.push(`${slot[0]}:${slot[1]}`)
                 seen.push({
                   slot,
                   event,
@@ -336,12 +402,19 @@ const fixture = Effect.fnUntraced(function* () {
         },
         get: (input) =>
           Effect.sync(() => {
-            expect(input.sessionID).toBe(sessionID)
-            state.gets++
+            const parent = Session.ID.make("ses_t17_parent")
+            if (plugin.id === AcfSpeed.Plugin.id) {
+              expect([sessionID, parent]).toContain(input.sessionID)
+              state.speedGets++
+            } else {
+              expect(input.sessionID).toBe(sessionID)
+              state.gets++
+            }
             return Session.Info.make({
-              id: sessionID,
+              id: input.sessionID,
               projectID: base.location.project.id,
-              ...(state.parent ? { parentID: Session.ID.make("ses_t17_parent") } : {}),
+              ...(state.parent && input.sessionID === sessionID ? { parentID: parent } : {}),
+              metadata: state.fast ? { acf_speed: "fast" } : {},
               cost: Money.USD.zero,
               tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
               time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
@@ -361,6 +434,7 @@ const fixture = Effect.fnUntraced(function* () {
             writes.push(input)
             return item
           }),
+        generate: () => Effect.sync(() => { state.warms++; return unexpected() }),
       },
     })
     type Services<T> = T extends Effect.Effect<unknown, unknown, infer R> ? R : never
@@ -369,14 +443,21 @@ const fixture = Effect.fnUntraced(function* () {
       never,
       Services<ReturnType<(typeof plugins)[number]["effect"]>>
     > = plugin.effect(context)
-    yield* initialize.pipe(Effect.provide(captured))
-    initialized.push(plugin.id)
+    const environment = yield* Environment.Service
+    const location = yield* Location.Service
+    yield* initialize.pipe(
+      Effect.provide(captured),
+      Effect.provideService(Environment.Service, gate === "spawner" ? { ...environment, spawner: EnvironmentUnavailable.spawner } : environment),
+      Effect.provideService(Location.Service, gate === "workspace" ? new Location.Info({ ...location, workspaceID: Workspace.ID.make("wrk_t17") }) : location),
+    )
+    if (ordinals.has(plugin.id)) initialized.push(plugin.id)
   }
-  expect(initialized).toHaveLength(16)
-  expect(initialized).toEqual([...new Set(ROSTER.map((slot) => slot[0]))])
-  expect(registered).toHaveLength(17)
-  expect(registered).toEqual([...ROSTER])
-  expect(methods).toEqual(["chatgpt-browser", "chatgpt-headless"])
+  const roster = gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")
+  expect(initialized).toHaveLength(gate === "open" ? 19 : 18)
+  expect(initialized).toEqual([...new Set(roster.map((slot) => slot[0]))])
+  expect(registered).toHaveLength(gate === "open" ? 21 : 19)
+  expect(registered).toEqual([...roster])
+  expect(methods).toEqual(["chatgpt-browser", "chatgpt-headless", ...(gate === "open" ? ["claude-login"] : [])])
   const notice = (key: string, text: string) =>
     Message.make({
       id: `msg_t17_${key}`,
@@ -384,7 +465,7 @@ const fixture = Effect.fnUntraced(function* () {
       content: text,
       metadata: { stored_notice: { producer: "opencode", key, kind: "event" } },
     })
-  const request = (item: Case, policy: Policy): SessionContext => ({
+  const request = (item: Pick<Case, "provider" | "id"> | typeof claude, policy: Policy): SessionContext => ({
     sessionID,
     agent: Agent.ID.make("plan"),
     model: Model.Ref.make({ providerID: Provider.ID.make(item.provider), id: Model.ID.make(item.id) }),
@@ -418,6 +499,8 @@ const fixture = Effect.fnUntraced(function* () {
   })
   const run = Effect.fnUntraced(function* (event: SessionContext) {
     seen.length = 0
+    order.length = 0
+    externalTiers.length = 0
     Object.assign(state, { zero: 0, shell: 0, search: 0, gets: 0 })
     const guard =
       event.notices?.requestOnly === "refuse"
@@ -431,15 +514,178 @@ const fixture = Effect.fnUntraced(function* () {
     if (!guard) yield* hooks.trigger("session", "context", event)
     // NEVER finish: final cleanup would hide a regressed builtin tail push.
     expect(seen.map((entry) => entry.slot)).toEqual(
-      ROSTER.filter((slot) => slot[2] === null || slot[2] === event.model.providerID),
+      roster.filter((slot) => slot[2] === null || slot[2] === event.model.providerID),
     )
     expect(seen.every((entry) => entry.event === event)).toBe(true)
+    const slots = roster.filter((slot) => slot[2] === null || slot[2] === event.model.providerID)
+    expect(order).toEqual([
+      ...slots.filter((slot) => slot[0] !== "acf.speed").map((slot) => `${slot[0]}:${slot[1]}`),
+      ...(external ? ["external"] : []),
+      ...slots.filter((slot) => slot[0] === "acf.speed").map((slot) => `${slot[0]}:${slot[1]}`),
+    ])
     return event
   })
-  return { request, run, state, writes, seen, config, catalog, home: global.home }
+  return { request, run, state, writes, seen, config, catalog, agents, hooks, registered, initialized, externalTiers, home: global.home }
 })
 
 describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
+  for (const gate of ["open", "workspace", "spawner"] as const)
+    it.effect(`T-17 actual Claude initializer gate ${gate}: roster and provider-filter opposites`, () =>
+      Effect.gen(function* () {
+        const f = yield* fixture(gate)
+        yield* f.run(f.request(claude, "allow"))
+        expect(f.seen.filter((entry) => entry.slot[0] === "opencode.provider.claude-agent")).toHaveLength(gate === "open" ? 2 : 0)
+        yield* f.run(f.request(cases[1], "refuse"))
+        expect(f.seen.some((entry) => entry.slot[0] === "opencode.provider.claude-agent")).toBe(false)
+        expect(f.seen.some((entry) => entry.slot[0] === "acf.speed")).toBe(false)
+      }),
+    )
+
+  for (const policy of ["allow", "refuse"] as const)
+    it.effect(`T-17 Claude Agent ${policy}: native callback contract only, NOT refusing source-group parity`, () =>
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        required(f.agents.find((agent) => agent.id === "build")).system = "T17 Claude agent role"
+        const event: SessionContext = { ...f.request(claude, policy), agent: Agent.ID.make("build") }
+        const keyed = [
+          { key: Instructions.Key.make("core/date"), text: "T17 native date" },
+          { key: Instructions.Key.make("project/rules"), text: "T17 keyed rules" },
+          { key: Instructions.Key.make("core/environment"), text: "T17 native environment" },
+        ]
+        // Use the real carrier builder: a fixture that invents the metadata cannot catch B1's silent loss.
+        const transcript = SessionModelRequest.baseTranscript({
+          agent: required(f.agents.find((agent) => agent.id === "build")),
+          model: SessionRunnerModel.resolved(LanguageModel.make({ id: claude.id, provider: claude.provider, route: AnthropicMessages.route }), {
+            capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 8_000 },
+          }),
+          tools: { definitions: [], execute: () => Effect.die("T17 carrier must not execute tools") },
+          initial: keyed,
+          messages: [],
+        })
+        expect(transcript.system[1]?.metadata).toEqual({ experimental: { instructions: keyed } })
+        event.system = [...transcript.system, SystemPart.make("T17 unkeyed rules")]
+        const results = [
+          ToolResultPart.make({ id: "aborted", name: "read", result: { type: "error", value: { error: { type: "aborted" } } } }),
+          ToolResultPart.make({ id: "failed", name: "read", result: { type: "error", value: "ordinary error" }, providerMetadata: { "claude-agent": { retained: "yes" }, other: { retained: true } } }),
+          ToolResultPart.make({ id: "ok", name: "read", result: "ordinary result" }),
+        ]
+        event.messages.splice(2, 0, Message.make({ role: "tool", content: results }))
+        const original = event.messages
+        const before = JSON.stringify(original)
+        yield* f.run(event)
+        const expected = results.map((part, index) => index === 2 ? part : { ...part, providerMetadata: { ...part.providerMetadata, "claude-agent": { ...part.providerMetadata?.["claude-agent"], toolError: true, toolAborted: index === 0 } } })
+        const projected = event.messages.map((message) => message.role === "tool" ? { ...message, content: results } : message)
+        expect(event.messages).not.toBe(original)
+        expect(event.messages.every((message, index) => message !== original[index])).toBe(true)
+        expect(event.messages.map((message) => [message.id, message.role])).toEqual(original.map((message) => [message.id, message.role]))
+        expect(event.messages.find((message) => message.role === "tool")?.content).toEqual(expected)
+        expect(JSON.stringify(projected)).toBe(before)
+        expect(event.options.maxTokens).toBeUndefined()
+        expect(event.options.claudeCodeAgent).toBe("T17 Claude agent role")
+        expect(event.options.claudeCodeInstructions).toBe("T17 keyed rules\n\nT17 unkeyed rules")
+        expect(event.options.claudeCodeInstructions).not.toContain("T17 native date")
+        expect(event.options.claudeCodeInstructions).not.toContain("T17 native environment")
+        expect(event.options.claudeCodeInstructions).not.toContain("# Your Model")
+        expect(event.options.claudeCodeInstructions).not.toContain("When you create a worktree")
+        expect(event.system.some((part) => part.text.startsWith("When you create a worktree"))).toBe(true)
+        if (policy === "refuse") {
+          expect(event.tail).toEqual([])
+          expect(event.messages.some((message) => message.requestOnly)).toBe(false)
+        }
+        // No finish() and no external declaration edit here. Reassignment still loses ID-less source membership
+        // on a refusing claude-agent route. The used anthropic route's identity/group assertions are unchanged.
+      }),
+    )
+
+  for (const policy of ["allow", "refuse"] as const)
+    for (const status of ["active", "paused", "none"] as const)
+      for (const visible of [false, true])
+        for (const last of ["user", "assistant"] as const)
+          it.effect(`T-17 Goal ${policy}/${status}/${visible ? "visible" : "absent"}/${last}: actual chain before finish`, () =>
+            Effect.gen(function* () {
+              const f = yield* fixture()
+              f.state.goal = status === "none" ? undefined : { id: "t17-goal", objective: "T17 objective", status, rounds: 2, maxRounds: 50, boot: "t17", updatedAt: 0 }
+              const event: SessionContext = { ...f.request(cases[1], policy), agent: Agent.ID.make("build") }
+              event.messages = [
+                ...(visible ? [Message.user("<untrusted_objective>\nT17 objective\n</untrusted_objective>")] : []),
+                Message.make({ id: "msg_t17_last_user", role: "user", content: "Continue" }),
+                ...(last === "assistant" ? [Message.assistant("Checking")] : []),
+              ]
+              const original = event.messages
+              const before = JSON.stringify(original)
+              const length = original.length
+              const inject = policy === "allow" && status === "active" && !visible
+              yield* f.run(event)
+              expect(event.messages).toBe(original)
+              expect(event.messages).toHaveLength(length + Number(inject))
+              expect(f.writes).toEqual([])
+              if (policy === "refuse") expect(event.tail).toEqual([])
+              if (policy === "allow") expect(texts(event.tail ?? [])).toEqual([snapshot, DelegationText.STATUS])
+              if (!inject) { expect(JSON.stringify(event.messages)).toBe(before); return }
+              const index = last === "user" ? length - 1 : length
+              expect(texts(event.messages)[index]).toContain("<untrusted_objective>\nT17 objective\n</untrusted_objective>")
+              expect(event.messages[index]?.requestOnly).not.toBe(true)
+              expect(JSON.stringify(event.messages.toSpliced(index, 1))).toBe(before)
+            }),
+          )
+
+  for (const fast of [false, true])
+    for (const provider of ["openai", "anthropic"] as const)
+      it.effect(`T-17 speed ${provider}/${fast ? "fast" : "standard"}: post-external, provider-filtered, history unchanged`, () =>
+        Effect.gen(function* () {
+          const f = yield* fixture("open", true)
+          f.state.fast = fast
+          const event = f.request(provider === "openai" ? cases[0] : cases[1], "refuse")
+          const original = event.messages
+          const before = JSON.stringify(original)
+          yield* f.run(event)
+          expect(f.externalTiers).toEqual([undefined])
+          expect(event.options.serviceTier).toBe(provider === "openai" && fast ? "priority" : undefined)
+          expect(f.state.speedGets).toBe(provider === "openai" ? 3 : 0)
+          expect(event.messages.every((message, index) => message === original[index])).toBe(true)
+          expect(JSON.stringify(event.messages)).toBe(before)
+          expect(event.tail).toEqual([])
+        }),
+      )
+
+  it.effect("T-17 speed fast root with an ineligible OpenAI model leaves serviceTier unset", () =>
+    Effect.gen(function* () {
+      const f = yield* fixture("open", true)
+      f.state.fast = true
+      const event: SessionContext = {
+        ...f.request(cases[0], "refuse"),
+        model: Model.Ref.make({ providerID: Provider.ID.make("openai"), id: Model.ID.make("ordinary-model") }),
+        apiModelID: "ordinary-model",
+      }
+      const before = JSON.stringify(event.messages)
+      yield* f.run(event)
+      expect(f.seen.filter((entry) => entry.slot[0] === "acf.speed")).toHaveLength(1)
+      expect(f.state.speedGets).toBe(0)
+      expect(event.options.serviceTier).toBeUndefined()
+      expect(JSON.stringify(event.messages)).toBe(before)
+      expect(event.tail).toEqual([])
+    }),
+  )
+
+  for (const kind of ["context", "generate"] as const)
+    it.effect(`T-17 warming ${kind}: requesting wrapper suppresses only the in-flight primary`, () =>
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        f.state.parent = false
+        yield* f.config.setEntries([new Document({ type: "document", info: new ConfigInfo({ warming: { prompt: "T17 warming", interval: Duration.seconds(1), duration: Duration.seconds(5) } }) })])
+        const event: SessionContext = { ...f.request(cases[1], "refuse"), agent: Agent.ID.make("build") }
+        const original = event.messages
+        const before = JSON.stringify(original)
+        if (kind === "context") yield* f.run(event)
+        if (kind === "generate") yield* f.hooks.trigger("session", "generate", event)
+        yield* TestClock.adjust(1_000)
+        expect(f.state.warms).toBe(kind === "context" ? 0 : 1)
+        expect(event.messages).toBe(original)
+        expect(JSON.stringify(event.messages)).toBe(before)
+        expect(event.tail).toEqual([])
+      }),
+    )
+
   for (const item of cases)
     for (const policy of ["refuse", "allow"] as const)
       it.effect(`${item.provider}/${item.id}: ${policy}, real callbacks and converse carriers`, () =>

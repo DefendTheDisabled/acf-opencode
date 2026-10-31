@@ -24,7 +24,7 @@ const it = testEffect(Layer.empty)
 type Gate = { entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> }
 const denied = (method: string, target: string, code = "EACCES") =>
   PlatformError.systemError({
-    _tag: code === "ENOTDIR" ? "NotFound" : "PermissionDenied",
+    _tag: code === "ENOTDIR" || code === "ENOENT" ? "NotFound" : "PermissionDenied",
     module: "FileSystem",
     method,
     pathOrDescriptor: target,
@@ -86,9 +86,13 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
       Effect.suspend(() => {
         const seed = from === index && path.basename(to) === "index" && path.dirname(to).startsWith(`${store}.init-`)
         const rebuild = from === index && temporary(to)
-        if ((seed && ["ENOTDIR", "EACCES"].includes(control.fault)) || (rebuild && control.fault === "rebuild")) {
+        if (
+          (seed && ["ENOTDIR", "EACCES", "ENOENT"].includes(control.fault)) ||
+          (rebuild && ["rebuild", "rebuild-ENOENT"].includes(control.fault))
+        ) {
           control.hits++
-          return Effect.fail(denied("copyFile", from, control.fault === "ENOTDIR" ? "ENOTDIR" : "EACCES"))
+          const code = control.fault.includes("ENOENT") ? "ENOENT" : control.fault === "ENOTDIR" ? "ENOTDIR" : "EACCES"
+          return Effect.fail(denied("copyFile", from, code))
         }
         return real.copyFile(from, to)
       }),
@@ -114,6 +118,11 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
       ),
     utimes: (file, atime, mtime) =>
       Effect.suspend(() => {
+        const seed = path.basename(file) === "index" && path.dirname(file).startsWith(`${store}.init-`)
+        if ((seed && control.fault === "seed-utimes") || (temporary(file) && control.fault === "rebuild-utimes")) {
+          control.hits++
+          return Effect.fail(denied("utimes", file, "ENOENT"))
+        }
         if (control.fault === "utimes" && temporary(file)) {
           control.hits++
           return Effect.fail(denied("utimes", file))
@@ -127,6 +136,15 @@ const fixture = Effect.fnUntraced(function* (kind: "tracked" | "indexless" | "no
       processes.run(command, options).pipe(
         Effect.map((result) => {
           if (ChildProcess.isStandardCommand(command) && command.args.includes("write-tree")) control.writes++
+          if (
+            ["flatten", "rebuild-flatten"].includes(control.fault) &&
+            ChildProcess.isStandardCommand(command) &&
+            command.args.includes("--no-split-index")
+          ) {
+            expect(result.exitCode).toBe(0)
+            control.hits++
+            return { ...result, exitCode: 128, stderr: Buffer.from("fixture split-index flatten failure") }
+          }
           if (
             control.fault === "object-exit" &&
             ChildProcess.isStandardCommand(command) &&
@@ -312,17 +330,24 @@ it.live("failed real seed initialization is shared, survives cancellation and is
   }),
 )
 
-for (const fault of ["rebuild", "remove", "utimes", "ENOTDIR", "EACCES"]) {
+for (const fault of [
+  "rebuild", "remove", "utimes", "ENOTDIR", "EACCES", "ENOENT", "seed-utimes", "rebuild-ENOENT",
+  "rebuild-utimes", "flatten", "rebuild-flatten",
+]) {
   it.live(`${fault} preparation failure cannot return a captured tree; repair restores real capture`, () =>
     Effect.gen(function* () {
       const fx = yield* fixture()
       yield* Effect.gen(function* () {
         const snapshot = yield* Snapshot.Service
-        const initial = ["ENOTDIR", "EACCES"].includes(fault) ? undefined : yield* fx.checked(snapshot)
+        if (fault.includes("flatten"))
+          yield* Effect.promise(() => $`git update-index --split-index`.cwd(fx.project).quiet())
+        const initial = ["ENOTDIR", "EACCES", "ENOENT", "seed-utimes", "flatten"].includes(fault)
+          ? undefined
+          : yield* fx.checked(snapshot)
         if (initial) expect((yield* fx.blob(initial, "tracked.txt")).toString()).toBe("before\n")
         const saved = path.join(fx.root, "saved-index")
         const source = yield* stamp(fx.index)
-        if (fault === "rebuild" || fault === "remove")
+        if (fault.startsWith("rebuild") || fault === "remove")
           yield* Effect.promise(() => fs.writeFile(path.join(fx.store, "index"), new Uint8Array(512)))
         if (fault === "remove") yield* Effect.promise(() => fs.rename(fx.index, saved))
         yield* Effect.promise(() => fs.writeFile(path.join(fx.project, "tracked.txt"), "after\n"))
@@ -393,9 +418,9 @@ for (const kind of ["indexless", "nonGit"] as const)
       yield* Effect.gen(function* () {
         const snapshot = yield* Snapshot.Service
         if (kind === "indexless") {
-          // Real adapter calibration: this assertion is UNRUN, not presumed from the ENOENT spelling.
+          // Real adapter calibration: a later copy's ENOENT is not the initial source-index stat's empty case.
           const missing = yield* fx.real.copyFile(fx.index, path.join(fx.root, "missing-copy")).pipe(Effect.flip)
-          expect(missing.reason).toMatchObject({ _tag: "NotFound", cause: { code: "ENOENT" } })
+          expect(missing.reason).toMatchObject({ _tag: "NotFound", method: "copyFile", cause: { code: "ENOENT" } })
           expect(yield* fx.tree(yield* snapshot.capture())).toEqual([])
           expect(yield* Effect.promise(() => Bun.file(fx.index).exists())).toBe(false)
         }

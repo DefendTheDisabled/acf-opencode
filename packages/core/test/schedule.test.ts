@@ -14,6 +14,7 @@ import { Image } from "@opencode/core/image"
 import { Instance } from "@opencode/core/instance/service"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { Global } from "@opencode/util/global"
 import { Bus } from "@opencode/core/bus"
 import { Location } from "@opencode/core/location"
 import { Permission } from "@opencode/core/permission"
@@ -220,6 +221,7 @@ const locations = makeGlobalNode({
       const bus = yield* Bus.Service
       const store = yield* SessionStore.Service
       const saved = yield* PermissionSaved.Service
+      const global = yield* Global.Service
       return yield* LayerMap.make(
         (ref: Location.Ref): Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError> => {
           if (ref.directory === missingDirectory && shellState.missingNow) {
@@ -252,6 +254,9 @@ const locations = makeGlobalNode({
                   {
                     replacements: [
                       Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+                      // FileAccess needs Global. Rebuilt per acquisition it does real mkdir/realpath I/O that TestClock
+                      // cannot wait for, so share the app's instance like the services above.
+                      Global.node.replace(Layer.succeed(Global.Service, global)),
                       SessionStore.node.replace(Layer.succeed(SessionStore.Service, store)),
                       PermissionSaved.node.replace(Layer.succeed(PermissionSaved.Service, saved)),
                       Location.node.replace(Layer.succeed(Location.Service, location(ref))),
@@ -285,7 +290,7 @@ const locations = makeGlobalNode({
       )
     }),
   ),
-  deps: [Bus.node, SessionStore.node, PermissionSaved.node],
+  deps: [Bus.node, Global.node, SessionStore.node, PermissionSaved.node],
 })
 const it = testEffect(
   AppNodeBuilder.build(

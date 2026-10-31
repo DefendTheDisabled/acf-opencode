@@ -1,10 +1,11 @@
-// CP-ocp-075 T-3: physical-base golden capture and candidate primary/Anthropic allow-preservation.
-// Capture requires an externally verified restoration of ALL product files to ede71dcb74, not an alias/clone.
+// CP-ocp-075 T-3: retain the ede71 ACF-tail golden AND compare native-common bytes captured at pure 9bbb.
+// Old ACF capture mode requires ALL product files restored to ede71dcb74, not a native baseline or alias.
+// Native expected bytes are captured externally; this candidate never emits its native golden.
 // Executable closures are not serialized; all LLMRequest.input data and complete lowered bodies are compared.
 import { expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { LanguageModel, LLMRequest, Message, SystemPart, ToolDefinition } from "@opencode/ai"
+import { LanguageModel, LLMRequest, Message, SystemPart, ToolDefinition } from "@opencode/ai/effect"
 import { Auth, Endpoint } from "@opencode/ai/route"
 import { compileRequest } from "@opencode/ai/testing"
 import { AnthropicMessages } from "@opencode/ai/protocols"
@@ -30,6 +31,7 @@ import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 
 const BASE = "ede71dcb74"
+const NATIVE = "9bbb8ce18c80f099e0e448775f59d965ead40a21"
 const capture = process.env.CP075_ALLOW_CAPTURE
 const emitting = capture !== undefined
 const filename = process.env.CP075_ALLOW_GOLDEN ?? path.join(import.meta.dir, "fixture", "session-refusal-allow.json")
@@ -38,6 +40,18 @@ const Golden = Schema.Struct({
   format: Schema.Literal(1),
   base: Schema.Literal(BASE),
   calibration: Schema.Struct({ policy: Schema.String, guarded: Schema.String }),
+  cases: Schema.Array(Schema.Struct({ name: Schema.String, ...Fingerprint.fields })),
+})
+const NativeGolden = Schema.Struct({
+  format: Schema.Literal(2),
+  nativeSHA: Schema.Literal(NATIVE),
+  calibration: Schema.Struct({
+    guarded: Schema.Literal("undefined"),
+    hookTail: Schema.Literal(false),
+    hookNotices: Schema.Literal(false),
+    hookDeclare: Schema.Literal(false),
+    messageRequestOnly: Schema.Literal(false),
+  }),
   cases: Schema.Array(Schema.Struct({ name: Schema.String, ...Fingerprint.fields })),
 })
 const samples = [
@@ -98,7 +112,7 @@ const projection = (request: LLMRequest, body: unknown) => {
     },
   }
 }
-const run = (sample: (typeof samples)[number], mutant: boolean) =>
+const run = (sample: (typeof samples)[number], mutant: boolean, tails = true) =>
   Effect.scoped(
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service
@@ -106,6 +120,10 @@ const run = (sample: (typeof samples)[number], mutant: boolean) =>
       const route = AnthropicMessages.route.with({
         endpoint: { baseURL: "https://invalid.test/v1/" },
         auth: Auth.header("x-fixture-key", "not-a-credential"),
+        transport: {
+          ...AnthropicMessages.route.transport,
+          execute: () => Effect.die("golden must not execute HTTP transport"),
+        },
       })
       const resolved = SessionRunnerModel.resolved(route.model({ id: sample.id, provider: "anthropic" }), {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
@@ -133,7 +151,7 @@ const run = (sample: (typeof samples)[number], mutant: boolean) =>
               content: [...event.messages[0]!.content, Message.text(mutant ? "CONTROL mutation" : "kept mutation")],
             })
             event.messages.push(Message.make({ id: "msg_plugin_added", role: "user", content: "plugin addition" }))
-            event.tail?.push(Message.make({ id: "msg_plugin_tail", role: "user", content: "plugin tail" }))
+            if (tails) event.tail?.push(Message.make({ id: "msg_plugin_tail", role: "user", content: "plugin tail" }))
             event.system.push(SystemPart.make("plugin system"))
             event.tools.echo!.description = "plugin tool description"
             event.tools.echo!.input = {
@@ -186,21 +204,19 @@ const run = (sample: (typeof samples)[number], mutant: boolean) =>
           Message.make({ id: "msg_answer", role: "assistant", content: "prior answer" }),
           Message.make({ id: "msg_update", role: "system", content: "stored instruction update" }),
           Message.make({ id: "msg_last", role: "user", content: "later user input" }),
-          Message.make({ id: "msg_once", role: "user", content: "existing flagged input", requestOnly: true }),
+          Message.make({ id: "msg_once", role: "user", content: "existing flagged input", requestOnly: tails ? true : undefined }),
         ],
-        tail: [Message.make({ id: "msg_core_tail", role: "user", content: "core tail" })],
+        tail: tails ? [Message.make({ id: "msg_core_tail", role: "user", content: "core tail" })] : undefined,
       })
       expect(calls).toEqual({ context: 1, model: 1 })
       expect(prepared.options).toEqual({})
       expect(prepared.request.messages.some((message) => message.id === "msg_plugin_added")).toBe(true)
-      expect(prepared.request.messages.filter((message) => message.requestOnly).map((message) => message.id)).toEqual([
-        "msg_once",
-        "msg_core_tail",
-        "msg_plugin_tail",
-      ])
+      expect(prepared.request.messages.filter((message) => message.requestOnly).map((message) => message.id)).toEqual(
+        tails ? ["msg_once", "msg_core_tail", "msg_plugin_tail"] : [],
+      )
       const compiled = yield* compileRequest(prepared.request)
       const body = Schema.decodeUnknownSync(AnthropicMessages.AnthropicMessagesBody)(compiled.body)
-      if (sample.user) expect(body.messages.at(-1)?.role).toBe("system")
+      if (sample.user && tails) expect(body.messages.at(-1)?.role).toBe("system")
       return { prepared: stringify(projection(prepared.request, compiled.body)), body: stringify(compiled.body) }
     }),
   )
@@ -252,6 +268,41 @@ it.effect(
       )
       expect(golden.calibration).toEqual({ policy: "undefined", guarded: "undefined" })
       expect(cases).toEqual([...golden.cases])
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  30_000,
+)
+
+// Pure 9bbb has neither Input.tail / context.tail nor Message.requestOnly. This arm uses their actual common
+// input surface: msg_once stays ordinary and neither tail producer runs. Nothing is removed from the OUTPUT.
+// The original test above still runs with tails=true and compares its ENTIRE unchanged ede71 ACF golden,
+// including all three request-only IDs, both tails, the lowered body and the changed-plugin opposites.
+it.effect(
+  "T-3 allow native-common primary requests match physically captured pure 9bbb bytes",
+  () =>
+    Effect.gen(function* () {
+      expect(emitting).toBe(false)
+      const hooks = yield* PluginHooks.Service
+      expect({ policy: typeof SessionNotice.policy, guarded: typeof hooks.triggerGuarded }).toEqual({
+        policy: "function",
+        guarded: "function",
+      })
+      const native = Schema.decodeUnknownSync(NativeGolden)(
+        JSON.parse(
+          yield* Effect.promise(() =>
+            fs.readFile(path.join(import.meta.dir, "fixture", "session-refusal-allow-native.json"), "utf8"),
+          ),
+        ),
+      )
+      const cases: Array<{ name: string; prepared: string; body: string }> = []
+      for (const sample of samples) {
+        const first = yield* run(sample, false, false)
+        expect(yield* run(sample, false, false)).toEqual(first)
+        const negative = yield* run(sample, true, false)
+        expect(negative.prepared).not.toBe(first.prepared)
+        expect(negative.body).not.toBe(first.body)
+        cases.push({ name: sample.name, ...first })
+      }
+      expect(cases).toEqual([...native.cases])
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   30_000,
 )
