@@ -98,6 +98,38 @@ function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
 }
 
 describe("Permission", () => {
+  for (const source of ["configured", "saved"] as const)
+    it.effect(`keeps scoped folder Allow evaluation on unattended ${source} rules`, () =>
+      Effect.gen(function* () {
+        const narrow: Permission.Ruleset = [
+          { action: "external_directory", resource: "C:/outside/dir/?", effect: "allow" },
+        ]
+        yield* setup(source === "configured" ? narrow : [])
+        if (source === "saved")
+          yield* (yield* PermissionSaved.Service).add({
+            projectID: Project.ID.global,
+            action: "external_directory",
+            resources: ["C:/outside/dir/?"],
+          })
+        const service = yield* Permission.Service
+        const input = assertion({ action: "external_directory", resources: ["C:/outside/dir/*"] })
+        const unattended = (rules: Permission.Ruleset, value = input) =>
+          service.ask(value).pipe(Effect.provideService(Permission.Unattended, rules))
+
+        expect(yield* unattended([])).toMatchObject({ effect: "deny" })
+        expect(yield* unattended([{ action: "external_directory", resource: "C:/outside/other/*", effect: "allow" }]))
+          .toMatchObject({ effect: "deny" })
+        expect(yield* unattended([{ action: "external_directory", resource: "C:/outside/dir/*", effect: "allow" }]))
+          .toMatchObject({ effect: "allow" })
+        expect(yield* unattended([], assertion({ action: "external_directory", resources: ["C:/outside/dir/x"] })))
+          .toMatchObject({ effect: "allow" })
+        yield* setRules([{ action: "external_directory", resource: "*", effect: "deny" }])
+        expect(yield* unattended([{ action: "external_directory", resource: "*", effect: "allow" }]))
+          .toMatchObject({ effect: "deny" })
+        expect(yield* service.list()).toEqual([])
+      }),
+    )
+
   it.effect("returns the evaluated effect and only queues prompts", () =>
     Effect.gen(function* () {
       yield* setup([{ action: "read", resource: "*", effect: "allow" }])

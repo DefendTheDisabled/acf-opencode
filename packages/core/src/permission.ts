@@ -380,7 +380,7 @@ const layer = Layer.effect(
       if (event.effect !== "ask" || unattended === undefined)
         return { effect: event.effect, message: event.message, rules: all }
       const settled = [...all, ...unattended]
-      const allowed = input.resources.every((resource) => evaluate(input.action, resource, settled).effect === "allow")
+      const allowed = input.resources.every((resource) => rule(resource, settled).effect === "allow")
       if (allowed) return { effect: "allow" as const, rules: all }
       return {
         effect: "deny" as const,

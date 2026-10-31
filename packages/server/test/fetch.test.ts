@@ -99,8 +99,9 @@ it.live("manages a session whose directory was deleted", () =>
       yield* request(`/api/session/${session.id}`, "PATCH", { archived: true }),
       yield* request(`/api/session/${session.id}/interrupt`, "POST"),
       yield* request(`/api/experimental/session/${session.id}/instructions/entries`, "GET"),
+      yield* request(`/api/session/${session.id}/revert/commit`, "POST"),
     ].map((response) => response.status)
-    expect(statuses).toEqual([204, 204, 200, 200])
+    expect(statuses).toEqual([204, 204, 200, 200, 204])
 
     const fetched = yield* request(`/api/session/${session.id}`, "GET")
     const updated = Schema.decodeUnknownSync(Schema.Struct({ data: Session.Info }))(

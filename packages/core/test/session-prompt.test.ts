@@ -595,10 +595,13 @@ describe("Session.prompt", () => {
     }),
   )
 
-  it.effect("stores media refs at admission when the session's config enables media_blob", () =>
+  for (const delivery of ["steer", "queue"] as const)
+  it.effect(`stores media refs at admission when the session's config enables media_blob (${delivery})`, () =>
     Effect.gen(function* () {
       yield* setup
       const { db } = yield* Database.Service
+      const bus = yield* Bus.Service
+      const session = yield* Session.Service
       const mediaSessionID = Session.ID.make("ses_prompt_media")
       yield* db
         .insert(SessionTable)
@@ -613,11 +616,19 @@ describe("Session.prompt", () => {
         .run()
         .pipe(Effect.orDie)
       const bytes = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      const notice = yield* session.synthetic({
+        sessionID: mediaSessionID,
+        text: "M0 stored notice before blob-backed input",
+        metadata: { stored_notice: { producer: "m0-test", key: "blob-notice", kind: "event" } },
+        resume: false,
+      })
+      expect(yield* SessionInbox.promote(db, bus, mediaSessionID, "steer")).toBe(0)
 
-      const message = yield* (yield* Session.Service).prompt({
+      const message = yield* session.prompt({
         sessionID: mediaSessionID,
         text: "Inspect this image",
         files: [{ uri: `data:image/png;base64,${bytes}` }],
+        delivery,
         resume: false,
       })
 
@@ -633,6 +644,14 @@ describe("Session.prompt", () => {
       expect(yield* db.select().from(BlobRefTable).all().pipe(Effect.orDie)).toEqual([
         { session_id: mediaSessionID, message_id: message.id, seq: expect.any(Number), hash },
       ])
+      if (delivery === "queue") expect(yield* SessionInbox.promote(db, bus, mediaSessionID, "steer")).toBe(0)
+      expect((yield* SessionInbox.nextPromotable(db, mediaSessionID, "input"))?.id).toBe(message.id)
+      // Notice classification must never decode the unhydrated blob-backed user payload as UserPayload.
+      expect(yield* SessionInbox.promote(db, bus, mediaSessionID, "input")).toBe(1)
+      const messages = yield* session.messages({ sessionID: mediaSessionID, order: "asc" })
+      expect(messages.map((row) => row.id)).toEqual([notice.id, message.id])
+      expect(JSON.stringify(messages)).toContain(bytes)
+      expect(yield* SessionInbox.has(db, mediaSessionID, "input")).toBe(false)
     }),
   )
 
