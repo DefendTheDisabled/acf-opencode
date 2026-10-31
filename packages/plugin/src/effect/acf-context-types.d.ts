@@ -3,6 +3,7 @@ import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
+import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { Effect, Scope } from "effect"
 
 export type Revision = number
@@ -30,12 +31,23 @@ export interface LabelTemplate {
   readonly minDigits: number
   readonly close: string
 }
-export interface Target {
+export interface ToolTarget {
   readonly messageID: SessionMessage.ID
-  readonly callID?: string
-  /** Required absolute content index for assistant text; absent on single-text rows. No default. */
-  readonly ordinal?: number
+  readonly callID: string
+  readonly ordinal?: never
 }
+export interface TextTarget {
+  readonly messageID: SessionMessage.ID
+  readonly callID?: never
+  /** Absolute content index for assistant text. No default. */
+  readonly ordinal: number
+}
+export interface RowTarget {
+  readonly messageID: SessionMessage.ID
+  readonly callID?: never
+  readonly ordinal?: never
+}
+export type Target = ToolTarget | TextTarget | RowTarget
 interface RecordBase {
   readonly id: string
   readonly meta?: unknown
@@ -50,9 +62,24 @@ export type ContextRecord = RecordBase &
     | { readonly kind: "carrier"; readonly anchor: SessionMessage.ID; readonly text: string }
     | {
         readonly kind: "replace"
-        readonly target: Target
-        readonly field: "tool.output" | "tool.input" | "text" | "shell.output"
-        readonly value: string | Readonly<Record<string, unknown>>
+        readonly target: ToolTarget
+        readonly field: "tool.output"
+        /** The entire model-visible result, including error text on an error-state tool. */
+        readonly value: string
+        readonly recoverable?: boolean
+      }
+    | {
+        readonly kind: "replace"
+        readonly target: ToolTarget
+        readonly field: "tool.input"
+        readonly value: Readonly<Record<string, unknown>>
+        readonly recoverable?: never
+      }
+    | {
+        readonly kind: "replace"
+        readonly target: TextTarget | RowTarget
+        readonly field: "text"
+        readonly value: string
         readonly recoverable?: boolean
       }
     | { readonly kind: "dropItem"; readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string } }
@@ -77,14 +104,17 @@ export interface LabelOrdinal {
 }
 export interface CommitInput {
   readonly base: Revision
-  readonly author: Author
+  readonly author: Exclude<Author, { readonly kind: "import" }>
   readonly records: readonly ContextRecord[]
   readonly retire?: readonly string[]
   readonly supersede?: readonly { readonly by: string; readonly ids: readonly string[] }[]
   readonly state?: OwnerState
   readonly delta?: unknown
   readonly labels?: LabelTemplate | null
-  readonly groups?: readonly { readonly author: ImportAuthor; readonly records: readonly string[] }[]
+}
+export interface ImportCommitInput extends Omit<CommitInput, "author"> {
+  readonly author: Extract<Author, { readonly kind: "import" }>
+  readonly groups: readonly { readonly author: ImportAuthor; readonly records: readonly string[] }[]
   readonly labelMap?: readonly LabelOrdinal[]
   readonly dryRun?: boolean
 }
@@ -126,8 +156,9 @@ export interface RecordView {
   readonly id: string
   readonly kind: ContextRecord["kind"]
   readonly targets: readonly SessionMessage.ID[]
-  readonly authorMessageID: SessionMessage.ID
-  readonly authorSeq: number
+  /** Absent for a withholding record, whose lifetime follows its target. */
+  readonly authorMessageID?: SessionMessage.ID
+  readonly authorSeq?: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
   readonly anchorSeq?: number
@@ -157,18 +188,28 @@ export interface View {
   readonly revision: Revision
   readonly owner?: string
   readonly released: boolean
+  /** Present only when view's options name a Boundary. */
+  readonly population?: Population
   readonly rows: readonly ViewRow[]
   readonly records: readonly RecordView[]
   readonly commits: readonly CommitView[]
   readonly template: LabelTemplate | null
   readonly state?: OwnerState
 }
+/** Upstream's named history boundary; a primary request uses its serving model's ref. */
+export type Boundary = "latest" | "local" | Model.Ref
+export interface Population {
+  readonly boundary: number
+  readonly kept?: { readonly from: number; readonly to: number }
+  readonly skipped: readonly number[]
+}
 export interface Reading {
   readonly assistantMessageID: SessionMessage.ID
   readonly revision?: Revision
   readonly attempt?: number
+  /** The assistant row's seq, not the Step.Ended event's seq. since filters seq > since. */
   readonly seq: number
-  readonly tokens: unknown
+  readonly tokens: TokenUsage.Info
 }
 export interface PreRenderFacts {
   readonly sessionID: Session.ID
@@ -187,7 +228,8 @@ export interface PreRenderFacts {
   readonly reading?: Reading
 }
 export interface Source {
-  readonly row: SessionMessage.ID
+  readonly row: SessionMessage.ID | `ctx_${string}`
+  /** Absolute content index in the stored row; absent on single-text rows and carriers (sourced to themselves). */
   readonly item?: number
 }
 /** Runtime identity, not parallel-array position. Includes sourced messages edited by hooks. */
@@ -202,7 +244,7 @@ export interface Projection {
   readonly figure: number
   readonly overTrigger: boolean
 }
-export type FloorBatch = Omit<CommitInput, "author" | "groups" | "labelMap" | "dryRun">
+export type FloorBatch = Omit<CommitInput, "author">
 export type FloorInput = {
   readonly sessionID: Session.ID
   readonly revision: Revision
@@ -232,6 +274,9 @@ export interface PreparedInput {
   readonly assistantMessageID: SessionMessage.ID
   readonly attempt: number
   readonly revision: Revision
+  readonly boundary: Boundary
+  readonly population: Population
+  /** Shown intervals read in the main population: includes skipped seqs, excludes the kept slice. */
   readonly intervals: readonly SeqInterval[]
   readonly request: LLMRequest
 }
@@ -249,10 +294,20 @@ export type LifecycleEvent =
       readonly deletedAssistantIDs: readonly SessionMessage.ID[]
     }
   | {
-      readonly type: "compaction" | "retired" | "release" | "import" | "reconcile"
+      readonly type: "compaction"
       readonly sessionID: Session.ID
-      readonly detail?: unknown
+      readonly boundary: number
     }
+  | {
+      readonly type: "retired"
+      readonly sessionID: Session.ID
+      readonly ids: readonly string[]
+      readonly reason: "content-changed"
+    }
+  | { readonly type: "release"; readonly sessionID: Session.ID }
+  | { readonly type: "import"; readonly sessionID: Session.ID; readonly revision: Revision }
+  /** A lifecycle callback failed or timed out; re-read view(). */
+  | { readonly type: "reconcile"; readonly sessionID: Session.ID }
 export interface OwnerHooks {
   readonly preRender: (facts: PreRenderFacts) => Effect.Effect<void>
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
@@ -275,18 +330,25 @@ export interface RegisterInput {
   readonly labels?: LabelTemplate | null
   readonly hooks: OwnerHooks
 }
+/** Plugin ctx.context is this domain; ctx.session.context remains the distinct raw conversation reader. */
 export interface ContextDomain {
   readonly register: (input: RegisterInput) => Effect.Effect<Registration, ContextApiIncompatible, Scope.Scope>
   readonly view: (
     sessionID: Session.ID,
-    options: { readonly presented: boolean; readonly since?: Revision; readonly bodies?: boolean },
+    options: {
+      readonly presented: boolean
+      readonly boundary?: Boundary
+      readonly since?: Revision
+      readonly bodies?: boolean
+    },
   ) => Effect.Effect<View>
   readonly bodies: (
     sessionID: Session.ID,
     ids: readonly SessionMessage.ID[] | undefined,
     options: { readonly presented: boolean },
   ) => Effect.Effect<readonly PresentedMessage[]>
-  readonly commit: (sessionID: Session.ID, input: CommitInput) => Effect.Effect<CommitResult>
+  /** Rejections are deduplicated on (code, record). */
+  readonly commit: (sessionID: Session.ID, input: CommitInput | ImportCommitInput) => Effect.Effect<CommitResult>
   readonly readings: (sessionID: Session.ID, options: { readonly since?: number }) => Effect.Effect<readonly Reading[]>
   readonly release: (sessionID: Session.ID) => Effect.Effect<void>
   readonly reenroll: (

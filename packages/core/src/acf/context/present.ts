@@ -1,6 +1,6 @@
-import { DateTime } from "effect"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type {
+  ContextRecord,
   LabelTemplate,
   PresentedRow,
   SeqInterval,
@@ -38,25 +38,27 @@ function strip(row: StoredRow, options: PresentOptions): StoredRow {
             const text = item.text.replace(pattern, "")
             return text === item.text ? item : { type: "text" as const, text }
           }
-          // Stored local outputs are always Content[]. Only a single text lowers to a string result.
-          if (
-            item.type !== "tool" ||
-            item.executed === true ||
-            item.state.status !== "completed" ||
-            item.state.content.length !== 1 ||
-            item.state.content[0]?.type !== "text"
-          )
-            return item
+          // Every text item is source text, even beside files or other content. Hosted output is untouched.
+          if (item.type !== "tool" || item.executed === true || item.state.status !== "completed") return item
+          const rewrite = (content: SessionMessage.ToolStateCompleted["content"][number]) =>
+            content.type === "text" ? { ...content, text: content.text.replace(pattern, "") } : content
           return {
             ...item,
             state: {
               ...item.state,
-              content: [{ type: "text" as const, text: item.state.content[0].text.replace(pattern, "") }] as const,
+              content: [rewrite(item.state.content[0]), ...item.state.content.slice(1).map(rewrite)] as const,
             },
           }
         }),
       },
     }
+  if (message.type === "compaction" && message.status === "completed")
+    return message.native?.messages !== undefined
+      ? row
+      : {
+          ...row,
+          message: { ...message, summary: message.summary.replace(pattern, "") },
+        }
   if (!numbered(message.type) || ["location-switched", "compaction"].includes(message.type) || !("text" in message))
     return row
   return { ...row, message: { ...message, text: message.text.replace(pattern, "") } }
@@ -68,6 +70,14 @@ export function present(
   options: PresentOptions = {},
 ): PresentedRow[] {
   const active = live(records)
+  const updates = new Map<SessionMessage.ID, Extract<ContextRecord, { kind: "replace" | "dropItem" }>[]>()
+  for (const entry of active) {
+    const record = entry.effective
+    if (record.kind !== "replace" && record.kind !== "dropItem") continue
+    const items = updates.get(record.target.messageID) ?? []
+    items.push(record)
+    updates.set(record.target.messageID, items)
+  }
   const seqs = new Map(rows.map((row) => [row.message.id, row.seq]))
   const omissions = omitted(
     active.flatMap((entry) =>
@@ -82,73 +92,73 @@ export function present(
     ),
   )
   const population = options.population ?? { lo: 0, hi: Number.MAX_SAFE_INTEGER }
-  const source = rows
-    .filter((row) => contains([population], row.seq) && !contains(omissions, row.seq))
+  // The loader supplies seq order. Preserve the public pure function's tolerance of unordered input as well.
+  const ordered = rows.every((row, index) => !index || rows[index - 1]!.seq <= row.seq)
+    ? rows
+    : [...rows].sort((a, b) => a.seq - b.seq)
+  const sweep = { index: 0 }
+  const source = ordered
+    .filter((row) => {
+      while (sweep.index < omissions.length && omissions[sweep.index]!.hi < row.seq) sweep.index++
+      return contains([population], row.seq) && !(omissions[sweep.index] && omissions[sweep.index]!.lo <= row.seq)
+    })
     .map((row) => strip(row, options))
   const changed = source.flatMap((row): StoredRow[] => {
-    const updates = active
-      .map((entry) => entry.effective)
-      .filter(
-        (record) =>
-          (record.kind === "replace" || record.kind === "dropItem") && record.target.messageID === row.message.id,
-      )
-    const message = updates.reduce<SessionMessage.Info>((message, record) => {
-      if (record.kind === "dropItem" && message.type === "assistant")
-        return {
-          ...message,
-          content: message.content.filter((item) => item.type !== "tool" || item.id !== record.target.callID),
-        }
-      if (record.kind !== "replace") return message
-      if (record.field === "text" && typeof record.value === "string") {
-        const text = record.value
-        if (message.type === "assistant")
-          return {
-            ...message,
-            content: message.content.map((item, index) =>
-              item.type === "text" && index === record.target.ordinal ? { type: "text", text } : item,
-            ),
-          }
-        if ("text" in message) return { ...message, text }
+    const changes = updates.get(row.message.id) ?? []
+    if (!changes.length) return [row]
+    const texts = new Map<number | undefined, string>()
+    const calls = new Map<string, { input?: Readonly<Record<string, unknown>>; output?: string }>()
+    const dropped = new Set<string>()
+    for (const record of changes) {
+      if (record.kind === "dropItem") {
+        dropped.add(record.target.callID)
+        continue
       }
-      if (record.field === "shell.output" && message.type === "shell" && typeof record.value === "string")
-        return {
-          ...message,
-          output: { output: record.value, cursor: record.value.length, size: record.value.length, truncated: false },
-        }
-      if (message.type !== "assistant") return message
-      return {
-        ...message,
-        content: message.content.map((item) => {
-          if (
-            item.type !== "tool" ||
-            item.id !== record.target.callID ||
-            (item.state.status !== "completed" && item.state.status !== "error")
-          )
-            return item
-          if (record.field === "tool.input" && typeof record.value !== "string")
-            return { ...item, state: { ...item.state, input: record.value } }
-          if (record.field === "tool.output")
-            return {
+      if (record.field === "text") {
+        texts.set(record.target.ordinal, record.value)
+        continue
+      }
+      const prior = calls.get(record.target.callID)
+      calls.set(record.target.callID, {
+        ...prior,
+        ...(record.field === "tool.input" ? { input: record.value } : { output: record.value }),
+      })
+    }
+    const original = row.message
+    if (original.type !== "assistant")
+      return [
+        {
+          ...row,
+          message: "text" in original && texts.has(undefined) ? { ...original, text: texts.get(undefined)! } : original,
+        },
+      ]
+    const message: SessionMessage.Assistant = {
+      ...original,
+      // Absolute indices refer to the ORIGINAL content, even when an earlier tool item is dropped.
+      content: original.content.flatMap((item, index): SessionMessage.AssistantContent[] => {
+        if (item.type === "text" && texts.has(index)) return [{ type: "text", text: texts.get(index)! }]
+        if (item.type !== "tool") return [item]
+        if (dropped.has(item.id)) return []
+        const change = calls.get(item.id)
+        if (!change || (item.state.status !== "completed" && item.state.status !== "error")) return [item]
+        const input = change.input ?? item.state.input
+        if (change.output === undefined) return [{ ...item, state: { ...item.state, input } }]
+        if (item.state.status === "error")
+          return [
+            {
               ...item,
               state: {
                 ...item.state,
-                content: [
-                  {
-                    type: "text" as const,
-                    text: typeof record.value === "string" ? record.value : JSON.stringify(record.value),
-                  },
-                ] as const,
+                input,
+                error: { type: item.state.error.type, message: change.output },
+                content: undefined,
               },
-            }
-          return item
-        }),
-      }
-    }, row.message)
-    return message.type === "assistant" &&
-      message.content.length === 0 &&
-      updates.some((item) => item.kind === "dropItem")
-      ? []
-      : [{ ...row, message }]
+            },
+          ]
+        return [{ ...item, state: { ...item.state, input, content: [{ type: "text", text: change.output }] } }]
+      }),
+    }
+    return !message.content.length && dropped.size ? [] : [{ ...row, message }]
   })
   const hidden = new Set(active.flatMap((entry) => (entry.record.kind === "hideCarrier" ? [entry.record.carrier] : [])))
   const carriers = active
@@ -168,16 +178,22 @@ export function present(
   const products: PresentedRow[] = carriers.flatMap((entry): PresentedRow[] => {
     const record = entry.record
     if (record.kind !== "carrier") return []
-    const anchor = rows.find((row) => row.message.id === record.anchor)
-    // Time is not semantically used for placement. Reuse a decoded time, never invent a stored row.
-    const time = anchor?.message.time ?? { created: DateTime.makeUnsafe(0) }
+    if (entry.anchorTime === undefined) throw new Error(`Carrier ${record.id} lacks committed anchor time`)
     return [
       {
         seq: entry.anchorSeq!,
-        message: { type: "synthetic", id: `ctx_${record.id}`, text: record.text, time: { created: time.created } },
+        message: { type: "synthetic", id: `ctx_${record.id}`, text: record.text, time: { created: entry.anchorTime } },
       },
     ]
   })
-  // Stable sort keeps same-anchor carriers in their revision/ID order, ahead of the anchor body.
-  return [...products, ...changed].sort((a, b) => a.seq - b.seq)
+  // Merge sorted streams, keeping same-anchor carriers ahead of the anchor body, without a per-row join.
+  const result: PresentedRow[] = []
+  const cursor = { index: 0 }
+  for (const row of changed) {
+    while (cursor.index < products.length && products[cursor.index]!.seq <= row.seq)
+      result.push(products[cursor.index++]!)
+    result.push(row)
+  }
+  while (cursor.index < products.length) result.push(products[cursor.index++]!)
+  return result
 }

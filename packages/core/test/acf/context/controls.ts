@@ -8,7 +8,8 @@ import { present, stripPattern } from "../../../src/acf/context/present.js"
 import { keepOnly, validate } from "../../../src/acf/context/validate.js"
 import { createFake } from "./fake.js"
 import { scripted } from "./fake-owner.js"
-import { decodeRow, equal, facts, fixtureRows, SESSION, template } from "./suite.js"
+import { NativeWindow } from "./population.js"
+import { decodeRow, equal, facts, fixtureRows, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
 export async function runControls() {
@@ -52,6 +53,18 @@ export async function runControls() {
     "excess fields must not vanish silently",
   )
   passed.push("real-schema rejects missing tool content and invented excess fields")
+  const window = [{ role: "assistant", content: [{ type: "text", text: "checkpoint" }] }]
+  equal(
+    fail(() => Schema.decodeUnknownSync(NativeWindow)(window)),
+    false,
+    "real native window is a JSON array",
+  )
+  equal(
+    fail(() => Schema.decodeUnknownSync(NativeWindow)(JSON.stringify(window))),
+    true,
+    "confusable stringified window is not the real stored native shape",
+  )
+  passed.push("actual upstream native-window codec accepts the producer array and rejects its stringification")
 
   equal(
     merge([
@@ -99,7 +112,6 @@ export async function runControls() {
       ["msg_user", "trailing", undefined],
       ["msg_text", "trailing", undefined],
       ["msg_tools", "tool", "c2"],
-      ["msg_shell", "trailing", undefined],
       ["msg_notice", "trailing", undefined],
       ["msg_skill", "trailing", undefined],
       ["msg_location", "trailing", undefined],
@@ -116,11 +128,11 @@ export async function runControls() {
   )
   equal(
     labels.find((label) => label.messageID === "msg_reasoning")?.text,
-    "\n<icm-id>msg0010</icm-id>",
+    "\n" + template.open + "msg0010" + template.close,
     "invisible numbered rows still count",
   )
   equal(plan(rows, ordinals(rows), null), [], "null template")
-  equal(render(10000, template), "\n<icm-id>msg10000</icm-id>", "ordinal widens")
+  equal(render(10000, template), "\n" + template.open + "msg10000" + template.close, "ordinal widens")
   equal([...fromCounts([rows[1], rows[2]], 40, [0, 10]).values()], [40, 51], "prefix and omitted-gap counts")
   passed.push("numbered set; all four placement rules; hosted fallbacks; null template; widening and batched counts")
 
@@ -174,6 +186,11 @@ export async function runControls() {
     present([], anchored.records, { population: { lo: 1, hi: 5 } }).map((row) => row.message.id),
     ["ctx_hidden-anchor"],
     "carrier survives even with NO shown source bodies",
+  )
+  equal(
+    present([], anchored.records, { population: { lo: 1, hi: 5 } })[0]!.message.time.created,
+    rows.find((row) => row.message.id === "msg_user")!.message.time.created,
+    "carrier keeps the committed anchor creation time without its body",
   )
   passed.push("carrier applies without a loaded anchor body or any shown source body")
 
@@ -298,7 +315,7 @@ export async function runControls() {
   equal(slow.drive.status(), "failing", "throw degrades status")
   await slow.drive.preRender(facts())
   equal(slow.drive.status(), "failing", "timeout degrades status")
-  await slow.drive.lifecycle({ type: "compaction", sessionID: SESSION })
+  await slow.drive.lifecycle({ type: "compaction", sessionID: SESSION, boundary: 8 })
   await slow.drive.preRender(facts())
   equal(
     slowOwner.calls.some(
@@ -330,20 +347,46 @@ export async function runControls() {
     assistantMessageID: id("msg_next"),
     attempt: 1,
     revision: 50,
+    boundary: "latest",
+    population: { boundary: 8, skipped: [] },
     intervals: [{ lo: 1, hi: 24 }],
     request,
   }
   await slow.drive.prepared(prepared)
   await slow.drive.prepared({ ...prepared, attempt: 2, revision: 51 })
   equal(await slow.domain.readings(SESSION, {}), [], "prepared is not accepted usage")
-  slow.drive.reading({ assistantMessageID: id("msg_next"), seq: 100, tokens: { input: 100 } })
+  slow.drive.append({
+    seq: 102,
+    message: decodeRow({
+      id: "msg_next",
+      type: "assistant",
+      agent: "build",
+      model: { id: "model", providerID: "test" },
+      content: [{ type: "text", text: "accepted" }],
+      time: { created: 102, completed: 103 },
+    }),
+  })
+  slow.drive.reading({ assistantMessageID: id("msg_next"), tokens: tokens(100) })
   const readings = await slow.domain.readings(SESSION, {})
   equal(
-    readings.map((reading) => [reading.assistantMessageID, reading.revision, reading.attempt]),
-    [["msg_next", 51, 2]],
+    readings.map((reading) => [reading.assistantMessageID, reading.revision, reading.attempt, reading.seq]),
+    [["msg_next", 51, 2, 102]],
     "attempt reading overwritten before assistant exists",
   )
   passed.push("project/prepared drivers, request identity and attempt-bound reading overwrite")
+  equal(await slow.domain.readings(SESSION, { since: 102 }), [], "since excludes an equal assistant seq")
+  equal((await slow.domain.readings(SESSION, { since: 101 })).length, 1, "since includes a greater assistant seq")
+
+  const carrier = { role: "user" as const, content: [{ type: "text" as const, text: "carrier text" }] }
+  const sourced: ProjectInput = {
+    ...project,
+    sources: new Map([[carrier, { row: "ctx_hidden-anchor" as const }]]),
+  }
+  await slow.drive.project(sourced)
+  const projected = slowOwner.calls.findLast((entry) => entry.hook === "project")!.input as ProjectInput
+  equal(projected.sources.get(carrier), { row: "ctx_hidden-anchor" }, "carrier source is its own ID, with no item")
+  equal(projected.sources === sourced.sources, true, "source map identity survives project driver")
+  passed.push("carrier self-source in project; reading seq and since are assistant-row based")
 
   const delayed = createFake(rows, { sessionID: SESSION, budgets: { preRender: 2 } })
   const gate = { resolve: () => {} }

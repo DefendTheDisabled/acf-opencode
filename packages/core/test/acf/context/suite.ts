@@ -3,10 +3,14 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import type { Session } from "@opencode/schema/session"
 import type {
   CommitInput,
+  ImportCommitInput,
+  Boundary,
   ContextDomain,
   FloorInput,
   FloorResult,
   FloorOutcome,
+  LifecycleEvent,
+  Reading,
   PreparedInput,
   PresentedMessage,
   PreRenderFacts,
@@ -14,11 +18,14 @@ import type {
 } from "../../../../plugin/src/promise/acf-context.js"
 import type { PresentOptions } from "../../../src/acf/context/present.js"
 import type { LabelPlan } from "../../../src/acf/context/labels.js"
+import type { ForkInput } from "./fork.js"
 import fixtures from "./fixtures.json" with { type: "json" }
+import audit from "./audit-fixtures.json" with { type: "json" }
+import consumer from "./consumer-fixtures.json" with { type: "json" }
 
 export const SESSION = "ses_contract" as Session.ID
-export const facts = (revision = 0): PreRenderFacts => ({
-  sessionID: SESSION,
+export const facts = (revision = 0, sessionID = SESSION): PreRenderFacts => ({
+  sessionID,
   agent: "build" as PreRenderFacts["agent"],
   model: { id: "model", providerID: "test" } as PreRenderFacts["model"],
   apiModelID: "model",
@@ -26,6 +33,12 @@ export const facts = (revision = 0): PreRenderFacts => ({
   capacity: { context: 100000, input: 90000, output: 10000, auto: false, buffer: 2000, ceiling: 95000 },
 })
 export const template = fixtures.template
+export const tokens = (input = 0): Reading["tokens"] => ({
+  input,
+  output: 0,
+  reasoning: 0,
+  cache: { read: 0, write: 0 },
+})
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`
@@ -68,20 +81,30 @@ export function decodeRow(input: unknown): SessionMessage.Info {
   return decoded
 }
 export const fixtureRows = (): StoredRow[] =>
-  fixtures.rows.map((row) => ({ seq: row.seq, message: decodeRow(row.message) }))
+  [...fixtures.rows, ...audit.rows, ...consumer.rows].map((row) => ({ seq: row.seq, message: decodeRow(row.message) }))
 
 export interface Harness {
+  readonly sessionID: Session.ID
   readonly domain: ContextDomain
   readonly asOwner: (owner: string) => ContextDomain
   readonly scriptFloor: (value: FloorResult) => void
+  readonly invalidations: () => number
+  readonly events: () => readonly LifecycleEvent[]
   readonly drive: {
     readonly enroll: (facts: PreRenderFacts) => Promise<boolean>
     readonly bound: (id: SessionMessage.ID | undefined) => void
     readonly revert: (boundary: number) => Promise<void>
+    readonly retire: (ids: readonly string[]) => Promise<void>
+    readonly fork: (input: ForkInput) => Promise<Harness>
+    readonly preRender: (facts: PreRenderFacts) => Promise<void>
+    readonly reading: (input: Omit<Reading, "revision" | "attempt" | "seq">) => void
     readonly append: (row: StoredRow) => void
     readonly floor: (input: FloorInput) => Promise<{ readonly accepted: number; readonly floor: FloorOutcome }>
-    readonly prepared: (input: PreparedInput) => Promise<PreparedInput | undefined>
-    readonly present: (options?: PresentOptions) => {
+    readonly prepared: (input: Omit<PreparedInput, "population" | "intervals">) => Promise<PreparedInput | undefined>
+    readonly present: (
+      options?: PresentOptions,
+      boundary?: Boundary,
+    ) => {
       readonly rows: readonly { readonly seq: number; readonly message: PresentedMessage }[]
       readonly labels: readonly LabelPlan[]
     }
@@ -102,8 +125,11 @@ interface Step {
   readonly expectCodes?: readonly string[]
   readonly bodies?: boolean
   readonly population?: { readonly lo: number; readonly hi: number }
-  readonly boundary?: number
+  readonly boundary?: number | Boundary
   readonly mode?: "prepare" | "late"
+  readonly unchanged?: boolean
+  readonly presented?: boolean
+  readonly since?: number
 }
 
 export function summarize(message: PresentedMessage) {
@@ -120,6 +146,12 @@ export function summarize(message: PresentedMessage) {
           : message.type === "shell"
             ? message.output?.output
             : undefined,
+    ...(message.type === "compaction" && message.status === "completed"
+      ? {
+          summary: message.summary,
+          native: message.native,
+        }
+      : {}),
     ...(message.type === "assistant"
       ? {
           proof: message.content.filter((item) => item.type === "text").map((item) => item.native ?? null),
@@ -131,6 +163,7 @@ export function summarize(message: PresentedMessage) {
                     input: item.state.input,
                     status: item.state.status,
                     content: "content" in item.state ? item.state.content : undefined,
+                    error: "error" in item.state ? item.state.error : undefined,
                   },
                 ]
               : [],
@@ -145,13 +178,14 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
   const rows = fixtureRows()
   const passed: string[] = []
   const codes = new Set<string>()
-  for (const fixture of fixtures.cases) {
+  for (const fixture of [...fixtures.cases, ...audit.cases, ...consumer.cases]) {
     if (slice && fixture.slice !== slice) continue
     const selected = rows.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id))
     const state = { host: await adapter.create(selected, fixture.enroll !== false) }
     for (const [index, step] of (fixture.steps as readonly Step[]).entries()) {
       const name = `${fixture.name}/${index}:${step.op}`
       const host = state.host
+      const session = host.sessionID
       if (step.op === "bind") {
         host.drive.bound(step.id as SessionMessage.ID)
         continue
@@ -167,23 +201,51 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         continue
       }
       if (step.op === "release") {
-        await host.domain.release(SESSION)
+        await host.domain.release(session)
         continue
       }
       if (step.op === "revert") {
-        await host.drive.revert(step.boundary!)
+        await host.drive.revert(step.boundary as number)
+        continue
+      }
+      if (step.op === "retire") {
+        await host.drive.retire(step.ids ?? [])
+        continue
+      }
+      if (step.op === "fork") {
+        state.host = await host.drive.fork(step.input as ForkInput)
+        continue
+      }
+      if (step.op === "events") {
+        match(host.events(), step.expect, name)
+        continue
+      }
+      if (step.op === "preRender") {
+        await host.drive.preRender(facts(0, session))
+        continue
+      }
+      if (step.op === "reading") {
+        host.drive.reading(step.input as Omit<Reading, "revision" | "attempt" | "seq">)
+        continue
+      }
+      if (step.op === "readings") {
+        match(await host.domain.readings(session, { since: step.since }), step.expect, name)
+        continue
+      }
+      if (step.op === "invalidations") {
+        match(host.invalidations(), step.expect, name)
         continue
       }
       if (step.op === "enroll") {
-        match(await host.drive.enroll(facts()), step.expect, name)
+        match(await host.drive.enroll(facts(0, session)), step.expect, name)
         continue
       }
       if (step.op === "reenroll") {
-        match(await host.domain.reenroll(SESSION), step.expect, name)
+        match(await host.domain.reenroll(session), step.expect, name)
         continue
       }
       if (step.op === "floor") {
-        const view = await host.domain.view(SESSION, { presented: false })
+        const view = await host.domain.view(session, { presented: false })
         const input = step.input as FloorResult
         host.scriptFloor({
           ...(input.commit ? { commit: { ...input.commit, base: input.commit.base ?? view.revision } } : {}),
@@ -193,7 +255,7 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         match(
           await host.drive.floor({
             mode: "prepare",
-            sessionID: SESSION,
+            sessionID: session,
             revision: view.revision,
             projected: 100,
             tailSeq,
@@ -204,28 +266,40 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         continue
       }
       if (step.op === "prepared") {
-        const view = await host.domain.view(SESSION, { presented: false })
+        const view = await host.domain.view(session, { presented: false })
         const request = { system: [], messages: [], tools: [] } as unknown as PreparedInput["request"]
+        const prepared = await host.drive.prepared({
+          sessionID: session,
+          assistantMessageID: (step.id ?? "msg_next") as SessionMessage.ID,
+          attempt: 1,
+          revision: view.revision,
+          boundary: (step.boundary as Boundary) ?? facts().model,
+          request,
+        })
+        if (step.expect !== undefined) match(prepared, step.expect, name)
+        continue
+      }
+      if (step.op === "view") {
         match(
-          await host.drive.prepared({
-            sessionID: SESSION,
-            assistantMessageID: "msg_next" as SessionMessage.ID,
-            attempt: 1,
-            revision: view.revision,
-            intervals: [],
-            request,
+          await host.domain.view(session, {
+            presented: step.presented ?? false,
+            bodies: step.bodies,
+            boundary: step.boundary as Boundary | undefined,
           }),
           step.expect,
           name,
         )
         continue
       }
-      if (step.op === "view") {
-        match(await host.domain.view(SESSION, { presented: false, bodies: step.bodies }), step.expect, name)
+      if (step.op === "bodies") {
+        const bodies = await host.domain.bodies(session, step.ids as SessionMessage.ID[] | undefined, {
+          presented: step.presented ?? false,
+        })
+        match(bodies.map(summarize), step.expect, name)
         continue
       }
       if (step.op === "present") {
-        const presented = host.drive.present({ population: step.population })
+        const presented = host.drive.present({ population: step.population }, step.boundary as Boundary | undefined)
         match(
           {
             rows: presented.rows
@@ -239,10 +313,10 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         continue
       }
       if (step.op !== "commit") throw new Error(`Unknown fixture operation ${step.op}`)
-      const before = await host.domain.view(SESSION, { presented: false, bodies: true })
+      const before = await host.domain.view(session, { presented: false, bodies: true })
       const domain = step.caller ? host.asOwner(step.caller) : host.domain
-      const result = await domain.commit(SESSION, {
-        ...(step.input as CommitInput),
+      const result = await domain.commit(session, {
+        ...(step.input as CommitInput | ImportCommitInput),
         base: step.base ?? before.revision,
       })
       if (step.expectCodes) {
@@ -251,12 +325,18 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         equal(actual, [...step.expectCodes].sort(), name)
         actual.forEach((code) => codes.add(code))
         equal(
-          await host.domain.view(SESSION, { presented: false, bodies: true }),
+          await host.domain.view(session, { presented: false, bodies: true }),
           before,
           `${name}: rejection side effects`,
         )
       }
       if (step.expect) match(result, step.expect, name)
+      if (step.unchanged)
+        equal(
+          await host.domain.view(session, { presented: false, bodies: true }),
+          before,
+          `${name}: dry-run side effects`,
+        )
     }
     passed.push(fixture.name)
   }

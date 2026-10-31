@@ -13,12 +13,16 @@ export type {
   PresentedRow,
   LabelTemplate,
   Target,
+  ToolTarget,
+  TextTarget,
+  RowTarget,
   ContextRecord,
   Author,
   ImportAuthor,
   OwnerState,
   LabelOrdinal,
   CommitInput,
+  ImportCommitInput,
   RejectionCode,
   Rejection,
   Normalized,
@@ -27,6 +31,8 @@ export type {
   CommitView,
   ViewRow,
   View,
+  Boundary,
+  Population,
   Reading,
   PreRenderFacts,
   Source,
@@ -59,19 +65,29 @@ export interface RegisterInput {
   readonly labels?: Contract.LabelTemplate | null
   readonly hooks: OwnerHooks
 }
+/** Plugin ctx.context is this domain; ctx.session.context remains the distinct raw conversation reader. */
 export interface ContextDomain {
   /** Rejects with ContextApiIncompatible on a version mismatch. */
   readonly register: (input: RegisterInput) => Promise<Registration>
   readonly view: (
     sessionID: Session.ID,
-    options: { readonly presented: boolean; readonly since?: Contract.Revision; readonly bodies?: boolean },
+    options: {
+      readonly presented: boolean
+      readonly boundary?: Contract.Boundary
+      readonly since?: Contract.Revision
+      readonly bodies?: boolean
+    },
   ) => Promise<Contract.View>
   readonly bodies: (
     sessionID: Session.ID,
     ids: readonly SessionMessage.ID[] | undefined,
     options: { readonly presented: boolean },
   ) => Promise<readonly Contract.PresentedMessage[]>
-  readonly commit: (sessionID: Session.ID, input: Contract.CommitInput) => Promise<Contract.CommitResult>
+  /** Rejections are deduplicated on (code, record). */
+  readonly commit: (
+    sessionID: Session.ID,
+    input: Contract.CommitInput | Contract.ImportCommitInput,
+  ) => Promise<Contract.CommitResult>
   readonly readings: (
     sessionID: Session.ID,
     options: { readonly since?: number },

@@ -49,6 +49,7 @@ export function resolve(
     rows.map((row): readonly [SessionMessage.ID, number | undefined] => {
       if (!numbered(row.message.type)) return [row.message.id, undefined]
       if (mapped.has(row.message.id)) return [row.message.id, mapped.get(row.message.id)!]
+      if (continuation && row.seq <= continuation.through) return [row.message.id, undefined]
       const ordinal = native.get(row.message.id)
       if (continuation && ordinal !== undefined && row.seq > continuation.through)
         return [row.message.id, maximum + 1 + ordinal - continuation.numberedThrough]
@@ -108,15 +109,15 @@ export function plan(
       const single = local.state.content.length === 1 && local.state.content[0]?.type === "text"
       return [{ messageID: id, kind: "tool", callID: local.id, format: single ? "text" : "content", text }]
     }
-    if (message.type === "shell" && message.metadata?.background === true) return []
+    // Every v2.2.5 shell row is background-only; user ! output lives in a synthetic row.
+    if (message.type === "shell") return []
     if (message.type === "compaction" && message.status !== "completed") return []
-    if (message.metadata?.ignored === true) return []
     const visible =
       "text" in message
         ? message.text.length > 0 ||
           (message.type === "user" &&
             ((message.files?.length ?? 0) > 0 || (message.skills ?? []).some((item) => item.text)))
-        : message.type === "shell" || message.type === "location-switched" || message.type === "compaction"
+        : message.type === "location-switched" || message.type === "compaction"
     return visible ? [{ messageID: id, kind: "trailing", text }] : []
   })
 }

@@ -1,19 +1,25 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.7 (7854115a)",
+    "contract": "CP-ocp-097 v0.9 (9c598d89), including v0.8 audit fixes",
     "schema": "packages/schema/src/session-message.ts:304",
-    "producers": ["packages/core/src/session/message-updater.ts", "packages/core/src/session/projector.ts:314"],
-    "note": "Synthetic data in real encoded storage shapes. No production session or credentials. time fields are epoch milliseconds, decoded by the real schema before any test. Tool outputs are Content arrays; executed:true denotes hosted tools."
+    "producers": [
+      "packages/core/src/session/message-updater.ts",
+      "packages/core/src/session/projector.ts:314",
+      "packages/core/src/session/shell.ts:17",
+      "packages/core/src/plugin/goal.ts",
+      "packages/core/src/shell/result.ts"
+    ],
+    "note": "Synthetic data in producer-supported encoded storage shapes, with non-governing optional fields projected out (audit C-1). No production session or credentials. Every row is decoded and losslessly re-encoded through the real schema; that gate alone does not prove producer fidelity. Tool outputs are Content arrays; executed:true denotes hosted tools. Terminal shell rows are background rows with exit; a running shell has no exit yet. Echo tags use JSON Unicode escapes so managed readers can see the actual tests."
   },
   "template": {
     "emit": true,
     "separator": "\n",
-    "open": "<icm-id>",
+    "open": "\u003cicm-id>",
     "prefix": "msg",
     "blockPrefix": "b",
     "minDigits": 4,
-    "close": "</icm-id>"
+    "close": "\u003c/icm-id>"
   },
   "rows": [
     {
@@ -21,7 +27,7 @@
       "message": {
         "id": "msg_system",
         "type": "system",
-        "text": "Instructions\n<icm-id>msg0000</icm-id>",
+        "text": "Instructions\n\u003cicm-id>msg0000\u003c/icm-id>",
         "time": { "created": 0 }
       }
     },
@@ -30,7 +36,7 @@
       "message": {
         "id": "msg_user",
         "type": "user",
-        "text": "Hello\n<icm-id>msg0000</icm-id> inline <icm-id>msg10000</icm-id>!<icm-id>b1</icm-id>",
+        "text": "Hello\n\u003cicm-id>msg0000\u003c/icm-id> inline \u003cicm-id>msg10000\u003c/icm-id>!\u003cicm-id>b1\u003c/icm-id>",
         "files": [{ "data": "aGk=", "mime": "text/plain", "source": { "type": "inline" } }],
         "time": { "created": 1 }
       }
@@ -42,7 +48,9 @@
         "type": "assistant",
         "agent": "build",
         "model": { "id": "model", "providerID": "test" },
-        "content": [{ "type": "text", "text": "Answer\n<icm-id>msg0001</icm-id>", "native": { "signature": "proof" } }],
+        "content": [
+          { "type": "text", "text": "Answer\n\u003cicm-id>msg0001\u003c/icm-id>", "native": { "signature": "proof" } }
+        ],
         "time": { "created": 2, "completed": 3 }
       }
     },
@@ -62,7 +70,7 @@
             "state": {
               "status": "completed",
               "input": { "path": "a" },
-              "content": [{ "type": "text", "text": "Output\n<icm-id>msg10000</icm-id>" }]
+              "content": [{ "type": "text", "text": "Output\n\u003cicm-id>msg10000\u003c/icm-id>" }]
             },
             "time": { "created": 3, "completed": 4 }
           },
@@ -92,6 +100,8 @@
         "shellID": "sh_fixture",
         "command": "echo hi",
         "status": "exited",
+        "exit": 0,
+        "metadata": { "background": true },
         "output": { "output": "hi", "cursor": 2, "size": 2, "truncated": false },
         "time": { "created": 4, "completed": 5 }
       }
@@ -124,7 +134,7 @@
         "type": "compaction",
         "status": "completed",
         "reason": "manual",
-        "summary": "Checkpoint\n<icm-id>msg0000</icm-id>",
+        "summary": "Checkpoint\n\u003cicm-id>msg0000\u003c/icm-id>",
         "time": { "created": 8 }
       }
     },
@@ -150,6 +160,7 @@
         "shellID": "sh_background",
         "command": "sleep",
         "status": "exited",
+        "exit": 0,
         "metadata": { "background": true },
         "time": { "created": 12, "completed": 13 }
       }
@@ -172,7 +183,9 @@
         "type": "assistant",
         "agent": "build",
         "model": { "id": "model", "providerID": "test" },
-        "content": [{ "type": "reasoning", "text": "Reason <icm-id>b1</icm-id>", "native": { "signature": "reason" } }],
+        "content": [
+          { "type": "reasoning", "text": "Reason \u003cicm-id>b1\u003c/icm-id>", "native": { "signature": "reason" } }
+        ],
         "time": { "created": 14, "completed": 15 }
       }
     },
@@ -193,7 +206,7 @@
             "state": {
               "status": "completed",
               "input": {},
-              "content": [{ "type": "text", "text": "Hosted <icm-id>b1</icm-id>" }]
+              "content": [{ "type": "text", "text": "Hosted \u003cicm-id>b1\u003c/icm-id>" }]
             },
             "time": { "created": 15, "completed": 16 }
           }
@@ -268,16 +281,6 @@
     },
     { "seq": 19, "message": { "id": "msg_empty", "type": "user", "text": "", "time": { "created": 19 } } },
     {
-      "seq": 20,
-      "message": {
-        "id": "msg_ignored",
-        "type": "synthetic",
-        "text": "Ignore",
-        "metadata": { "ignored": true },
-        "time": { "created": 20 }
-      }
-    },
-    {
       "seq": 21,
       "message": {
         "id": "msg_goal_first",
@@ -301,7 +304,7 @@
       "seq": 23,
       "message": {
         "id": "msg_goal_new",
-        "type": "user",
+        "type": "synthetic",
         "text": "New goal",
         "metadata": { "source": "goal", "goalID": "g" },
         "time": { "created": 23 }
@@ -378,7 +381,7 @@
       "message": {
         "id": "msg_short_label",
         "type": "user",
-        "text": "<icm-id>msg123</icm-id>\n<icm-id>msg0000</icm-id>",
+        "text": "\u003cicm-id>msg123\u003c/icm-id>\n\u003cicm-id>msg0000\u003c/icm-id>",
         "time": { "created": 101 }
       }
     }
@@ -395,20 +398,20 @@
             "author": { "kind": "tool-call", "messageID": "msg_author", "callID": "execute" },
             "records": [
               { "kind": "omit", "id": "o", "intervals": [{ "lo": 0, "hi": 1 }] },
-              { "kind": "carrier", "id": "b", "anchor": "msg_user", "text": "Summary\n<icm-id>b1</icm-id>" },
+              { "kind": "carrier", "id": "b", "anchor": "msg_user", "text": "Summary\n\u003cicm-id>b1\u003c/icm-id>" },
               {
                 "kind": "replace",
                 "id": "t",
                 "target": { "messageID": "msg_text", "ordinal": 0 },
                 "field": "text",
-                "value": "Replacement <icm-id>msg0000</icm-id>"
+                "value": "Replacement \u003cicm-id>msg0000\u003c/icm-id>"
               },
               {
                 "kind": "replace",
                 "id": "out",
                 "target": { "messageID": "msg_tools", "callID": "c1" },
                 "field": "tool.output",
-                "value": "Distilled <icm-id>b1</icm-id>"
+                "value": "Distilled \u003cicm-id>b1\u003c/icm-id>"
               },
               {
                 "kind": "replace",
@@ -417,14 +420,7 @@
                 "field": "tool.input",
                 "value": { "path": "redacted" }
               },
-              { "kind": "dropItem", "id": "d", "target": { "messageID": "msg_tools", "callID": "c2" } },
-              {
-                "kind": "replace",
-                "id": "s",
-                "target": { "messageID": "msg_shell" },
-                "field": "shell.output",
-                "value": "short"
-              }
+              { "kind": "dropItem", "id": "d", "target": { "messageID": "msg_tools", "callID": "c2" } }
             ]
           },
           "expect": { "ok": true, "normalized": [{ "record": "o", "kept": ["msg_system"] }], "closure": [] }
@@ -433,20 +429,20 @@
           "op": "present",
           "expect": {
             "rows": [
-              { "id": "msg_system", "text": "Instructions\n<icm-id>msg0000</icm-id>" },
-              { "id": "ctx_b", "text": "Summary\n<icm-id>b1</icm-id>" },
-              { "id": "msg_text", "text": "Replacement <icm-id>msg0000</icm-id>", "proof": [null] },
+              { "id": "msg_system", "text": "Instructions\n\u003cicm-id>msg0000\u003c/icm-id>" },
+              { "id": "ctx_b", "text": "Summary\n\u003cicm-id>b1\u003c/icm-id>" },
+              { "id": "msg_text", "text": "Replacement \u003cicm-id>msg0000\u003c/icm-id>", "proof": [null] },
               {
                 "id": "msg_tools",
                 "tools": [
                   {
                     "id": "c1",
                     "input": { "path": "redacted" },
-                    "content": [{ "type": "text", "text": "Distilled <icm-id>b1</icm-id>" }]
+                    "content": [{ "type": "text", "text": "Distilled \u003cicm-id>b1\u003c/icm-id>" }]
                   }
                 ]
               },
-              { "id": "msg_shell", "text": "short" },
+              { "id": "msg_shell", "text": "hi" },
               { "id": "msg_notice", "text": "Notice" },
               { "id": "msg_author" }
             ]
@@ -487,10 +483,12 @@
                   }
                 ]
               },
-              { "id": "msg_reasoning", "text": "Reason <icm-id>b1</icm-id>" },
+              { "id": "msg_reasoning", "text": "Reason \u003cicm-id>b1\u003c/icm-id>" },
               {
                 "id": "msg_hosted",
-                "tools": [{ "id": "host", "content": [{ "type": "text", "text": "Hosted <icm-id>b1</icm-id>" }] }]
+                "tools": [
+                  { "id": "host", "content": [{ "type": "text", "text": "Hosted \u003cicm-id>b1\u003c/icm-id>" }] }
+                ]
               }
             ]
           }
@@ -985,7 +983,7 @@
         {
           "op": "present",
           "ids": ["msg_tail"],
-          "expect": { "labels": [{ "messageID": "msg_tail", "text": "\n<icm-id>msg0091</icm-id>" }] }
+          "expect": { "labels": [{ "messageID": "msg_tail", "text": "\n\u003cicm-id>msg0091\u003c/icm-id>" }] }
         }
       ]
     },
@@ -1003,7 +1001,10 @@
               { "kind": "carrier", "id": "a", "anchor": "msg_user", "text": "first" },
               { "kind": "carrier", "id": "b", "anchor": "msg_notice", "text": "second" }
             ],
-            "groups": [{ "author": { "legacy": "own-row" }, "records": ["a", "b"] }]
+            "groups": [
+              { "author": { "legacy": "own-row" }, "records": ["a"] },
+              { "author": { "legacy": "own-row" }, "records": ["b"] }
+            ]
           },
           "expect": { "ok": true }
         },
@@ -1132,7 +1133,7 @@
         },
         {
           "op": "commit",
-          "input": { "author": { "kind": "import", "anchor": "msg_tail" }, "records": [] },
+          "input": { "author": { "kind": "import", "anchor": "msg_tail" }, "records": [], "groups": [] },
           "expectCodes": ["import-not-empty"]
         }
       ]
@@ -1222,7 +1223,6 @@
         "msg_mixed",
         "msg_unsettled",
         "msg_empty",
-        "msg_ignored",
         "msg_background",
         "msg_compacting"
       ],
@@ -1255,18 +1255,21 @@
             "labels": {
               "emit": false,
               "separator": "\n",
-              "open": "<icm-id>",
+              "open": "\u003cicm-id>",
               "prefix": "msg",
               "blockPrefix": "b",
               "minDigits": 4,
-              "close": "</icm-id>"
+              "close": "\u003c/icm-id>"
             }
           },
           "expect": { "ok": true }
         },
         {
           "op": "present",
-          "expect": { "rows": [{ "id": "msg_short_label", "text": "<icm-id>msg123</icm-id>\n" }], "labels": [] }
+          "expect": {
+            "rows": [{ "id": "msg_short_label", "text": "\u003cicm-id>msg123\u003c/icm-id>\n" }],
+            "labels": []
+          }
         },
         {
           "op": "commit",
@@ -1276,7 +1279,12 @@
         {
           "op": "present",
           "expect": {
-            "rows": [{ "id": "msg_short_label", "text": "<icm-id>msg123</icm-id>\n<icm-id>msg0000</icm-id>" }],
+            "rows": [
+              {
+                "id": "msg_short_label",
+                "text": "\u003cicm-id>msg123\u003c/icm-id>\n\u003cicm-id>msg0000\u003c/icm-id>"
+              }
+            ],
             "labels": []
           }
         }
@@ -1377,7 +1385,8 @@
           },
           "expect": { "accepted": 1, "floor": { "mode": "prepare", "accepted": "commit" } }
         },
-        { "op": "prepared", "expect": { "floor": { "mode": "prepare", "accepted": "commit" } } }
+        { "op": "prepared", "expect": { "floor": { "mode": "prepare", "accepted": "commit" } } },
+        { "op": "prepared", "expect": { "floor": "absent" } }
       ]
     },
     {
@@ -1408,7 +1417,8 @@
               "rejected": [{ "batch": "commit", "rejections": [{ "code": "stale-base" }] }]
             }
           }
-        }
+        },
+        { "op": "prepared", "expect": { "floor": "absent" } }
       ]
     },
     {
@@ -1442,7 +1452,8 @@
               ]
             }
           }
-        }
+        },
+        { "op": "prepared", "expect": { "floor": "absent" } }
       ]
     },
     {

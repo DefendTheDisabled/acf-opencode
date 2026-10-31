@@ -2,10 +2,12 @@ import { CONTEXT_API_VERSION, HOOK_BUDGETS } from "../../../../plugin/src/promis
 import type {
   CommitResult,
   CommitView,
+  Boundary,
   ContextDomain,
   FloorInput,
   FloorOutcome,
   FloorResult,
+  ImportCommitInput,
   LabelOrdinal,
   LabelTemplate,
   LifecycleEvent,
@@ -20,10 +22,12 @@ import type {
 } from "../../../../plugin/src/promise/acf-context.js"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
-import { contains } from "../../../src/acf/context/intervals.js"
+import { complement, contains, omitted } from "../../../src/acf/context/intervals.js"
 import { ordinals, plan } from "../../../src/acf/context/labels.js"
 import { present, type PresentOptions } from "../../../src/acf/context/present.js"
-import { keepOnly, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
+import { closure, keepOnly, live, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
+import { select } from "./population.js"
+import { fork, type ForkInput } from "./fork.js"
 
 export interface Snapshot {
   rows: readonly StoredRow[]
@@ -104,8 +108,17 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     runtime.status = "active"
     return result.value
   }
-  const current = (settings: PresentOptions = {}) =>
-    present(state.rows, state.entries, { ...settings, template: state.template })
+  const current = (settings: PresentOptions = {}, boundary?: Boundary) => {
+    if (settings.population) return present(state.rows, state.entries, { ...settings, template: state.template })
+    if (boundary === undefined) return present(state.rows, state.entries, { ...settings, template: state.template })
+    const population = select(state.rows, boundary)
+    const skipped = new Set(population.skipped)
+    return present(state.rows, state.entries, {
+      ...settings,
+      population: { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER },
+      template: state.template,
+    }).filter((row) => !skipped.has(row.seq))
+  }
   const domainFor = (caller: string): ContextDomain => ({
     async register(input) {
       if (input.api !== CONTEXT_API_VERSION) {
@@ -129,11 +142,12 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const resolved = ordinals(state.rows, state.imported)
       const protecteds = keepOnly(state.rows)
       const masked = new Set(state.entries.filter((entry) => !entry.retired).flatMap((entry) => entry.supersedes))
-      const rows = settings.presented ? current() : state.rows
+      const rows = settings.presented ? current({}, settings.boundary) : state.rows
       return {
         revision: state.revision,
         ...(state.owner ? { owner: state.owner } : {}),
         released: state.released,
+        ...(settings.boundary === undefined ? {} : { population: select(state.rows, settings.boundary) }),
         rows: rows.map((row) => {
           const id = row.message.id
           const ordinal = id.startsWith("ctx_") ? undefined : resolved.get(id as SessionMessage.ID)
@@ -149,8 +163,12 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           id: entry.record.id,
           kind: entry.record.kind,
           targets: targets(entry.effective, state.rows),
-          authorMessageID: entry.authorMessageID,
-          authorSeq: entry.authorSeq,
+          ...(entry.record.kind === "replace" && entry.record.recoverable
+            ? {}
+            : {
+                authorMessageID: entry.authorMessageID,
+                authorSeq: entry.authorSeq,
+              }),
           createdSeq: entry.createdSeq,
           supersedes: entry.supersedes,
           masked: masked.has(entry.record.id),
@@ -178,7 +196,12 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const importing = input.author?.kind === "import" && state.owner === undefined
       if (state.owner !== caller && !importing) return { ok: false, rejected: [{ code: "not-owner" }] }
       if (importing && !registry.has(caller)) return { ok: false, rejected: [{ code: "not-owner" }] }
-      const bound = runtime.bound ?? state.rows.at(-1)?.message.id
+      const bound =
+        runtime.bound ??
+        (input.author.kind === "preparation"
+          ? state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
+          : state.rows.at(-1)
+        )?.message.id
       const result = validate(input, {
         rows: state.rows,
         entries: state.entries,
@@ -187,7 +210,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         commits: state.commits.length,
       })
       if (result.rejected.length) return { ok: false, rejected: result.rejected }
-      if (input.dryRun)
+      const imported = input.author.kind === "import" ? (input as ImportCommitInput) : undefined
+      if (imported?.dryRun)
         return { ok: true, revision: state.revision, normalized: result.normalized, closure: result.closure }
       const revision = next()
       const authorID =
@@ -215,7 +239,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       if (input.state !== undefined) state.state = input.state
       if (input.labels !== undefined) state.template = input.labels
       if (importing && input.labels === undefined) state.template = registry.get(caller)?.labels ?? null
-      if (input.labelMap !== undefined) state.imported = input.labelMap
+      if (imported?.labelMap !== undefined) state.imported = imported.labelMap
       state.commits = [
         ...state.commits,
         {
@@ -331,14 +355,33 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       runtime.bound = undefined
       return finish("none", results)
     },
-    async prepared(input: PreparedInput) {
+    async prepared(input: Omit<PreparedInput, "population" | "intervals">) {
       if (state.owner === undefined || state.released) return
       state.bindings = [
         ...state.bindings.filter((row) => row.assistantMessageID !== input.assistantMessageID),
         { assistantMessageID: input.assistantMessageID, revision: input.revision, attempt: input.attempt },
       ]
       const owner = active()
-      const prepared = { ...input, ...((input.floor ?? runtime.floor) ? { floor: input.floor ?? runtime.floor } : {}) }
+      const population = select(state.rows, input.boundary)
+      const seqs = new Map(state.rows.map((row) => [row.message.id, row.seq]))
+      const omissions = omitted(
+        live(state.entries).flatMap((entry) =>
+          entry.effective.kind === "omit"
+            ? [
+                {
+                  intervals: entry.effective.intervals,
+                  keep: (entry.effective.keep ?? []).flatMap((id) => (seqs.has(id) ? [seqs.get(id)!] : [])),
+                },
+              ]
+            : [],
+        ),
+      )
+      const prepared: PreparedInput = {
+        ...input,
+        population,
+        intervals: complement(omissions, population.boundary, state.rows.at(-1)?.seq ?? -1),
+        ...((input.floor ?? runtime.floor) ? { floor: input.floor ?? runtime.floor } : {}),
+      }
       runtime.floor = undefined
       if (owner) await call("prepared", () => owner.hooks.prepared(prepared))
       return prepared
@@ -379,20 +422,44 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       state.revision = next()
       await drive.lifecycle({ type: "revert", sessionID: options.sessionID, boundary, deletedAssistantIDs: assistants })
     },
+    fork(input: ForkInput) {
+      return fork(state, options.sessionID, input)
+    },
+    /** Models a target-content mismatch detected by Core, not an owner retirement. */
+    async retire(ids: readonly string[]) {
+      const retired = new Set([...ids, ...closure(state.entries, ids)])
+      state.revision = next()
+      state.entries = state.entries.map((entry) =>
+        retired.has(entry.record.id)
+          ? { ...entry, retired: { reason: "content-changed", rev: state.revision } }
+          : entry,
+      )
+      await options.invalidate?.()
+      await drive.lifecycle({
+        type: "retired",
+        sessionID: options.sessionID,
+        ids: [...retired],
+        reason: "content-changed",
+      })
+    },
     append(row: StoredRow) {
       state.rows = [...state.rows, row].sort((a, b) => a.seq - b.seq)
       state.clock = Math.max(state.clock, row.seq)
     },
-    reading(reading: Omit<Reading, "revision" | "attempt">) {
+    reading(reading: Omit<Reading, "revision" | "attempt" | "seq">) {
+      const row = state.rows.find(
+        (row) => row.message.id === reading.assistantMessageID && row.message.type === "assistant",
+      )
+      if (!row) throw new Error("A reading requires its actual assistant row")
       const binding = state.bindings.find((entry) => entry.assistantMessageID === reading.assistantMessageID)
       state.readings = [
-        ...state.readings,
-        { ...reading, ...(binding ? { revision: binding.revision, attempt: binding.attempt } : {}) },
+        ...state.readings.filter((entry) => entry.assistantMessageID !== reading.assistantMessageID),
+        { ...reading, seq: row.seq, ...(binding ? { revision: binding.revision, attempt: binding.attempt } : {}) },
       ]
     },
-    /** Models the load population, not upstream native-checkpoint recursion itself. */
-    present(settings: PresentOptions = {}) {
-      const rows = current(settings)
+    /** Test-only presentation; named boundaries use the upstream-history mirror in population.ts. */
+    present(settings: PresentOptions = {}, boundary?: Boundary) {
+      const rows = current(settings, boundary)
       return { rows, labels: plan(rows, ordinals(state.rows, state.imported), state.template) }
     },
     bound(messageID: SessionMessage.ID | undefined) {

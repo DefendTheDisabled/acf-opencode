@@ -1,8 +1,20 @@
 {
-  "contract": "CP-ocp-097 v0.7 (7854115a)",
+  "contract": "CP-ocp-097 v0.9 (9c598d89), including v0.8 audit fixes",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
+  "typecheck": [
+    { "name": "@opencode/ai", "version": "2.2.5" },
+    { "name": "@opencode/schema", "version": "2.2.5" },
+    { "name": "effect", "version": "4.0.6" },
+    { "name": "@standard-schema/spec", "version": "1.1.0" },
+    { "name": "typescript", "version": "5.9.3" },
+    { "name": "@types/node", "version": "24.12.2" },
+    { "name": "undici-types", "version": "7.16.0" }
+  ],
+  "typecheck_scope": "Separate consumer-only tree, using the published AI/schema declarations, strict/bundler/skipLibCheck and Node types. These are the seven packages TypeScript loads files from; AI's declared dependency closure also installs unused SDKs. This does not typecheck the entire runtime-only source subset, whose upstream type-only edges are intentionally not exported. IsAny checks need wrong-value and real-package identity controls to detect unresolved-import error types.",
+  "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
+  "upstream_runtime_schema": "Nine unchanged 9bbb AI schema-subtree files let the test-only population mirror use the real NativeWindow codec without resolving the @opencode/ai package. They are not Core wiring or a replacement AI implementation.",
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
     "packages/plugin/src/effect/acf-context.ts",
@@ -14,10 +26,133 @@
     "packages/core/test/acf/context/fake.ts",
     "packages/core/test/acf/context/fake-owner.ts",
     "packages/core/test/acf/context/fake-adapter.ts",
+    "packages/core/test/acf/context/fork.ts",
+    "packages/core/test/acf/context/population.ts",
     "packages/core/test/acf/context/suite.ts",
     "packages/core/test/acf/context/controls.ts",
     "packages/core/test/acf/context/fixtures.json",
+    "packages/core/test/acf/context/audit-fixtures.json",
+    "packages/core/test/acf/context/consumer-fixtures.json",
     "packages/core/test/acf/context/node.ts",
-    "packages/core/test/acf/context/manifest.json"
+    "packages/core/test/acf/context/manifest.json",
+    "packages/ai/src/schema/messages.ts",
+    "packages/ai/src/schema/options.ts",
+    "packages/ai/src/schema/ids.ts",
+    "packages/ai/src/schema/errors.ts",
+    "packages/ai/src/media.ts",
+    "packages/ai/src/route/executor-service.ts",
+    "packages/ai/src/utils/media-type.ts",
+    "packages/ai/src/utils/record.ts",
+    "packages/ai/src/utils/json.ts"
+  ],
+  "hashes": [
+    {
+      "path": "packages/plugin/src/effect/acf-context-types.d.ts",
+      "sha256": "503e9b298256b79c6584a687705773266934181760d3cf6e6a20ec9241375401"
+    },
+    {
+      "path": "packages/plugin/src/effect/acf-context.ts",
+      "sha256": "4bc8c6724643003efc64c41f8f5ad45947d7f692b80d0c5ce8f3542eeebe68ad"
+    },
+    {
+      "path": "packages/plugin/src/promise/acf-context.ts",
+      "sha256": "5723d2c5da9d805645b03bc8108358f9363d481541466301ed84b55bf0feef09"
+    },
+    {
+      "path": "packages/core/src/acf/context/intervals.ts",
+      "sha256": "5b8cb1b5e67bbe57dcf82924ce931013e7f0144fba50f7f609897519b2ad695f"
+    },
+    {
+      "path": "packages/core/src/acf/context/validate.ts",
+      "sha256": "21184d3e89692e58fcff03c2d6db65468d017c6b36715d74efaefa5ef7fe7af6"
+    },
+    {
+      "path": "packages/core/src/acf/context/present.ts",
+      "sha256": "2ef0deb52569ebcba6ac00cea5f158563cfbfca4663ff5067843337ec3a2e115"
+    },
+    {
+      "path": "packages/core/src/acf/context/labels.ts",
+      "sha256": "00e5397a9f34feb2c8dfa3d1c1906dffe9ea7f0ea2c2623587aa5486cfbb8f85"
+    },
+    {
+      "path": "packages/core/test/acf/context/fake.ts",
+      "sha256": "589b0ed0f511dd89f28ce33a45cb6deee8c67fddf1f359588cf0b47dd1d09045"
+    },
+    {
+      "path": "packages/core/test/acf/context/fake-owner.ts",
+      "sha256": "16c366d3684a17dd57409a80947c4a22dacb09a0e12300d8a3c629e249c91bf5"
+    },
+    {
+      "path": "packages/core/test/acf/context/fake-adapter.ts",
+      "sha256": "a6d81481d4c3ee20f70d01a4cb79a63081721fa9184b0ca6479c46c2cff65141"
+    },
+    {
+      "path": "packages/core/test/acf/context/fork.ts",
+      "sha256": "93da276f8b6111897b0f374877159863e748a59b519d714d89c03981239cddca"
+    },
+    {
+      "path": "packages/core/test/acf/context/population.ts",
+      "sha256": "c8a21463306b7949fd0229480163ffeecf3b390d64b57d6c6d80dd17babdba00"
+    },
+    {
+      "path": "packages/core/test/acf/context/suite.ts",
+      "sha256": "f5d2cf77e9b5135f7fb9065998d0a1b7c9fadee17526925ff6f3524e2c45c103"
+    },
+    {
+      "path": "packages/core/test/acf/context/controls.ts",
+      "sha256": "c66de8410b600c4169a5a1c8d72d4be17f070afe3052bc161bf09b64b1b0e3eb"
+    },
+    {
+      "path": "packages/core/test/acf/context/fixtures.json",
+      "sha256": "1d04ff1dc5d7be9fa70a210ea1bceaf8d168edee6c6db3a793ef5c42bcee4b02"
+    },
+    {
+      "path": "packages/core/test/acf/context/audit-fixtures.json",
+      "sha256": "0d7dec53c3b86658754036be07363e11d7b846b2b70f56f0b515269758cf8f99"
+    },
+    {
+      "path": "packages/core/test/acf/context/consumer-fixtures.json",
+      "sha256": "41ccc00f564320534e30c4f6bf72854b099dcf3d581732fe13cde45b63b0d8e6"
+    },
+    {
+      "path": "packages/core/test/acf/context/node.ts",
+      "sha256": "5389698ab413bd406450a964edeac8cd0a74c31c4ded677bc05a258734abaeb4"
+    },
+    {
+      "path": "packages/ai/src/schema/messages.ts",
+      "sha256": "774a19d9118deaad202737b844113ce747c0ae6b9a8c1471c352e4d3d6220d36"
+    },
+    {
+      "path": "packages/ai/src/schema/options.ts",
+      "sha256": "cdd34a1e2929207e5d8f3eaddbae28bbb5a87bb1864579bdf05355f5efe244a1"
+    },
+    {
+      "path": "packages/ai/src/schema/ids.ts",
+      "sha256": "317fdf138b783b9e8c1428940e6957669b542ab98e24a599c5b8a6166b6f2b87"
+    },
+    {
+      "path": "packages/ai/src/schema/errors.ts",
+      "sha256": "55010fb33e22ffeff3e72da97ff657c08478cf05be08917bf09cc18dd7ddd291"
+    },
+    {
+      "path": "packages/ai/src/media.ts",
+      "sha256": "80bca298ac0c98ff0337fa4158c3a4970ebf096ddc2c8eddfaf024741fa0a2ff"
+    },
+    {
+      "path": "packages/ai/src/route/executor-service.ts",
+      "sha256": "563c1b2ff55f31e9b714c65dc9b2a0bdc1d418ece4ee8958eeee3ad30236f472"
+    },
+    {
+      "path": "packages/ai/src/utils/media-type.ts",
+      "sha256": "9602d10721005ea3b717a1de7232d30c0087cf7c833f91b41438553f2e88fa68"
+    },
+    {
+      "path": "packages/ai/src/utils/record.ts",
+      "sha256": "d231e3f27c46bea0337dfaca41704d3729cd12b31f19c3afa0fb8112ec203a30"
+    },
+    {
+      "path": "packages/ai/src/utils/json.ts",
+      "sha256": "4f334f85ff675fda188618eb7b0eacf04ee59d80891f89d0584f5391362553a7"
+    }
   ]
 }

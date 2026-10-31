@@ -1,5 +1,7 @@
 import type { StoredRow } from "../../../../plugin/src/promise/acf-context.js"
-import type { FloorResult } from "../../../../plugin/src/promise/acf-context.js"
+import type { FloorResult, LifecycleEvent } from "../../../../plugin/src/promise/acf-context.js"
+import type { Session } from "@opencode/schema/session"
+import type { ForkInput } from "./fork.js"
 import { createFake } from "./fake.js"
 import { scripted } from "./fake-owner.js"
 import { facts, SESSION, template, type ContractAdapter, type Harness } from "./suite.js"
@@ -10,18 +12,40 @@ export function fakeAdapter(): ContractAdapter {
     rows: readonly StoredRow[],
     enroll: boolean,
     snapshot?: ReturnType<typeof createFake>["drive"] extends { snapshot(): infer T } ? T : never,
-  ) => {
-    const host = createFake(rows, { sessionID: SESSION, snapshot })
-    const script = { floor: {} as FloorResult }
-    const owner = scripted().registration
-    await host.domain.register({
-      ...owner,
-      labels: template,
-      hooks: { ...owner.hooks, floor: async () => script.floor },
+    sessionID: Session.ID = SESSION,
+    fail = false,
+  ): Promise<Harness> => {
+    const observed = { invalidations: 0 }
+    const host = createFake(rows, {
+      sessionID,
+      snapshot,
+      invalidate: async () => {
+        observed.invalidations++
+      },
     })
-    if (enroll) await host.drive.enroll(facts())
-    const harness = {
+    const script = { floor: {} as FloorResult }
+    const owner = scripted(fail ? { lifecycle: [{ kind: "throw" }] } : {})
+    await host.domain.register({
+      ...owner.registration,
+      labels: template,
+      hooks: { ...owner.registration.hooks, floor: async () => script.floor },
+    })
+    if (enroll) await host.drive.enroll(facts(0, sessionID))
+    const harness: Harness = {
       ...host,
+      sessionID,
+      events: () =>
+        owner.calls.filter((entry) => entry.hook === "lifecycle").map((entry) => entry.input as LifecycleEvent),
+      drive: {
+        ...host.drive,
+        fork: async (input: ForkInput) => {
+          const copy = host.drive.fork(input)
+          const child = await create([], false, copy.snapshot, input.sessionID, input.failCallback)
+          await hosts.get(child)!.drive.lifecycle(copy.event)
+          return child
+        },
+      },
+      invalidations: () => observed.invalidations,
       scriptFloor: (value: FloorResult) => {
         script.floor = value
       },
@@ -34,7 +58,7 @@ export function fakeAdapter(): ContractAdapter {
     restart: async (host) => {
       const original = hosts.get(host)
       if (!original) throw new Error("not this adapter's host")
-      return create([], false, original.drive.snapshot())
+      return create([], false, original.drive.snapshot(), host.sessionID)
     },
   }
 }

@@ -4,6 +4,8 @@ import type {
   Author,
   CommitInput,
   ContextRecord,
+  ImportAuthor,
+  ImportCommitInput,
   Normalized,
   Rejection,
   StoredRow,
@@ -19,6 +21,7 @@ export interface RecordEntry {
   readonly createdSeq: number
   readonly supersedes: readonly string[]
   readonly anchorSeq?: number
+  readonly anchorTime?: SessionMessage.Info["time"]["created"]
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: number }
 }
 export interface ValidationInput {
@@ -48,7 +51,7 @@ const record = Schema.Union([
     ...base,
     kind: Schema.Literal("replace"),
     target,
-    field: Schema.Literals(["text", "tool.input", "tool.output", "shell.output"]),
+    field: Schema.Literals(["text", "tool.input", "tool.output"]),
     value: Schema.Union([Schema.String, Schema.Record(Schema.String, Schema.Unknown)]),
     recoverable: Schema.optional(Schema.Boolean),
   }),
@@ -164,11 +167,16 @@ export function closure(entries: readonly RecordEntry[], ids: readonly string[])
   }
 }
 
-export function validate(input: CommitInput, context: ValidationInput) {
+export function validate(input: CommitInput | ImportCommitInput, context: ValidationInput) {
   const rejected: Rejection[] = []
   const normalized: Normalized[] = []
-  const add = (code: Rejection["code"], record?: string, detail?: string) =>
+  const errors = new Set<string>()
+  const add = (code: Rejection["code"], record?: string, detail?: string) => {
+    const key = JSON.stringify([code, record ?? null])
+    if (errors.has(key)) return
+    errors.add(key)
     rejected.push({ code, ...(record === undefined ? {} : { record }), ...(detail === undefined ? {} : { detail }) })
+  }
   if (!Schema.is(batch)(input))
     return {
       rejected: [{ code: "schema" } satisfies Rejection],
@@ -177,6 +185,26 @@ export function validate(input: CommitInput, context: ValidationInput) {
       closure: [] as string[],
     }
   const byid = new Map(context.rows.map((row) => [row.message.id, row]))
+  const newest = context.rows.reduce((seq, row) => Math.max(seq, row.seq), -1)
+  const importing = input.author.kind === "import" ? (input as ImportCommitInput) : undefined
+  if (importing && !Array.isArray(importing.groups)) add("schema", undefined, "import requires groups")
+  const submitted = new Map(input.records.map((item) => [item?.id, item]))
+  const historical = new Map<string, { author: ImportAuthor; anchors: readonly SessionMessage.ID[] }[]>()
+  for (const group of importing?.groups ?? []) {
+    const anchors = [
+      ...new Set(
+        group.records.flatMap((id) => {
+          const item = submitted.get(id)
+          return item?.kind === "carrier" ? [item.anchor] : []
+        }),
+      ),
+    ]
+    for (const id of group.records) {
+      const entries = historical.get(id) ?? []
+      entries.push({ author: group.author, anchors })
+      historical.set(id, entries)
+    }
+  }
   const protecteds = keepOnly(context.rows)
   const getAuthor = (
     value: Author | { readonly messageID: SessionMessage.ID; readonly callID?: string },
@@ -206,7 +234,9 @@ export function validate(input: CommitInput, context: ValidationInput) {
     add("import-not-empty")
   if (
     input.author.kind !== "import" &&
-    (input.groups !== undefined || input.labelMap !== undefined || input.dryRun !== undefined)
+    (("groups" in input && input.groups !== undefined) ||
+      ("labelMap" in input && input.labelMap !== undefined) ||
+      ("dryRun" in input && input.dryRun !== undefined))
   )
     add("schema", undefined, "import-only fields")
   const known = new Map(context.entries.map((entry) => [entry.record.id, entry]))
@@ -224,22 +254,37 @@ export function validate(input: CommitInput, context: ValidationInput) {
     }
     if (ids.has(item.id) || known.has(item.id)) add("duplicate-id", item.id)
     ids.add(item.id)
-    const groups = input.groups?.filter((group) => group.records.includes(item.id)) ?? []
+    const groups = historical.get(item.id) ?? []
     if (input.author.kind === "import" && groups.length !== 1)
       add("unknown-author", item.id, "one historical group required")
-    const group = groups[0]?.author
-    const own =
-      group && "legacy" in group
-        ? item.kind === "carrier"
-          ? item.anchor
+    const group = groups[0]
+    const legacy = group && "legacy" in group.author
+    if (legacy && group.anchors.length > 1) {
+      add("schema", item.id, "legacy unit requires one anchor; split different-anchor units into groups")
+      continue
+    }
+    if (
+      legacy &&
+      !group.anchors.length &&
+      item.kind === "omit" &&
+      (item.intervals.some((range) => range.lo !== range.hi) ||
+        new Set(item.intervals.map((range) => range.lo)).size !== 1)
+    ) {
+      add("schema", item.id, "carrier-less legacy omission must target one row")
+      continue
+    }
+    const own = legacy
+      ? (group.anchors[0] ??
+        (item.kind === "replace" || item.kind === "dropItem"
+          ? item.target.messageID
           : item.kind === "omit"
             ? context.rows.find((row) => contains(item.intervals, row.seq) && !item.keep?.includes(row.message.id))
                 ?.message.id
-            : undefined
-        : undefined
-    if (group && "legacy" in group && !own)
-      add("unknown-author", item.id, "own-row requires a carrier or whole-row omission")
-    const bound = group && !("legacy" in group) ? getAuthor(group) : getAuthor(input.author, own)
+            : undefined))
+      : undefined
+    if (legacy && !own) add("unknown-author", item.id, "own-row requires a carrier or whole-row omission")
+    const bound = group && !("legacy" in group.author) ? getAuthor(group.author) : getAuthor(input.author, own)
+    const range = legacy && group.anchors.length > 0 && item.kind === "omit"
     if (!bound) add("unknown-author", item.id)
     const targets =
       item.kind === "omit"
@@ -260,6 +305,14 @@ export function validate(input: CommitInput, context: ValidationInput) {
         add("schema", item.id)
       if (item.intervals.some((range) => !Number.isInteger(range.lo) || !Number.isInteger(range.hi)))
         add("split-row", item.id)
+      if (
+        item.intervals.some((interval) =>
+          range
+            ? interval.hi > newest
+            : bound && (bound.strict ? interval.hi >= bound.row.seq : interval.hi > bound.row.seq),
+        )
+      )
+        add("after-author", item.id)
       if (!targets.length) add("unknown-target", item.id)
       for (const id of item.keep ?? [])
         if (!byid.has(id) || !targets.some((row) => row.message.id === id)) add("unknown-target", item.id, `keep:${id}`)
@@ -280,7 +333,8 @@ export function validate(input: CommitInput, context: ValidationInput) {
     }
     for (const row of targets) {
       if (!settled(row.message)) add("not-settled", item.id)
-      if (bound && (bound.strict ? row.seq >= bound.row.seq : row.seq > bound.row.seq)) add("after-author", item.id)
+      if (!range && bound && (bound.strict ? row.seq >= bound.row.seq : row.seq > bound.row.seq))
+        add("after-author", item.id)
       if (item.kind !== "omit" && protecteds.has(row.message.id)) add("keep-only-target", item.id)
     }
     if (item.kind === "dropItem" || item.kind === "replace") {
@@ -300,6 +354,13 @@ export function validate(input: CommitInput, context: ValidationInput) {
           add("not-local-terminal", item.id)
       }
       if (item.kind === "replace") {
+        const supplied = item as { readonly recoverable?: unknown }
+        if (item.field.startsWith("tool.") && (item.target.callID === undefined || item.target.ordinal !== undefined))
+          add("schema", item.id, "tool replacement requires callID and no ordinal")
+        if (item.field === "text" && item.target.callID !== undefined)
+          add("schema", item.id, "text replacement has no callID")
+        if (item.field === "tool.input" && supplied.recoverable !== undefined)
+          add("schema", item.id, "only text and tool output can be recoverable")
         if (
           item.field === "text" &&
           (message?.type === "user" || message?.type === "synthetic") &&
@@ -314,12 +375,7 @@ export function validate(input: CommitInput, context: ValidationInput) {
           }
           if (!message || (message.type !== "assistant" && !("text" in message))) add("unknown-target", item.id)
         }
-        if (item.field === "shell.output" && message?.type !== "shell") add("unknown-target", item.id)
-        if (
-          item.field === "tool.input"
-            ? typeof item.value === "string"
-            : item.field !== "tool.output" && typeof item.value !== "string"
-        )
+        if (item.field === "tool.input" ? typeof item.value === "string" : typeof item.value !== "string")
           add("schema", item.id, "replacement value type")
       }
     }
@@ -341,11 +397,13 @@ export function validate(input: CommitInput, context: ValidationInput) {
         authorSeq: bound.row.seq,
         createdSeq: 0,
         supersedes: input.supersede?.filter((entry) => entry.by === item.id).flatMap((entry) => entry.ids) ?? [],
-        ...(item.kind === "carrier" ? { anchorSeq: targets[0]?.seq } : {}),
+        ...(item.kind === "carrier"
+          ? { anchorSeq: targets[0]?.seq, anchorTime: targets[0]?.message.time.created }
+          : {}),
       })
   }
-  for (const group of input.groups ?? [])
-    for (const id of group.records) if (!ids.has(id)) add("unknown-target", id, "import group")
+  for (const group of importing?.groups ?? [])
+    for (const id of group.records) if (!submitted.has(id)) add("unknown-target", id, "import group")
   for (const link of input.supersede ?? [])
     if (!ids.has(link.by)) add("unknown-target", link.by, "superseder must be new")
   const candidates = live([...context.entries.filter((entry) => !retire.includes(entry.record.id)), ...records])
@@ -369,7 +427,7 @@ export function validate(input: CommitInput, context: ValidationInput) {
   }
   const map = new Set<string>()
   const ordinals = new Set<number>()
-  for (const label of input.labelMap ?? []) {
+  for (const label of importing?.labelMap ?? []) {
     const row = byid.get(label.messageID)
     if (!row) add("unknown-target", undefined, "label map")
     if (map.has(label.messageID) || ordinals.has(label.ordinal)) add("schema", undefined, "duplicate label map")
