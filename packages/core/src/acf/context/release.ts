@@ -41,14 +41,17 @@ export const preview = Effect.fn("ContextRelease.preview")(function* (
     ...selection,
     model,
     initial,
-    messages: messages.filter(
-      (message) =>
-        !(
-          message.type === "system" &&
-          message.metadata?.notice === "instructions" &&
-          message.metadata.instructionsRebaselined
-        ),
-    ),
+    // Measured assistant usage belongs to the managed request, not this raw history. Force a full raw estimate.
+    messages: messages
+      .map((message) => (message.type === "assistant" ? { ...message, tokens: undefined } : message))
+      .filter(
+        (message) =>
+          !(
+            message.type === "system" &&
+            message.metadata?.notice === "instructions" &&
+            message.metadata.instructionsRebaselined
+          ),
+      ),
   })
   const limit =
     model.limit.input && model.limit.context

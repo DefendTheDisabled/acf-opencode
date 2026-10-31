@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { eq, sql, type SQL } from "drizzle-orm"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
-import { DateTime, Deferred, Effect, Exit, Fiber, Option, Schema } from "effect"
+import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Option, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Session } from "@opencode/schema/session"
@@ -12,10 +12,12 @@ import { LanguageModel } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { Agent } from "@opencode/core/agent"
 import { Instructions } from "@opencode/core/instructions/index"
-import { SessionHistory } from "@opencode/core/session/history"
+import { Bus } from "@opencode/core/bus"
+import { ContextStore } from "@opencode/core/acf/context/store"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
+import { ContextContent } from "@opencode/core/acf/context/content"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextLifecycle } from "@opencode/core/acf/context/lifecycle"
 import { ContextNotice } from "@opencode/core/acf/context/notice"
@@ -437,9 +439,26 @@ it.effect("release preview is raw and read-only even before the session's first 
         cost: [],
       },
     )
+    const measured = assistant()
+    yield* ContextFixture.rows(f.id, [
+      {
+        ...measured,
+        message: {
+          ...measured.message,
+          model: model.ref,
+          tokens: TokenUsage.Info.make({ input: 17, output: 4, reasoning: 0, cache: { read: 0, write: 0 } }),
+        },
+      },
+    ])
     const before = { state: yield* f.store.session(f.id), messages: yield* f.raw.context(f.id) }
+    const anchored = SessionCompaction.estimatePrompt({ ...selection, model, initial: [], messages: before.messages })
+    expect(anchored.measured).toBeGreaterThan(0)
+    expect(anchored.measured + anchored.estimated).toBeLessThan(100)
     const preview = yield* ContextRelease.preview(f.db, selection, model)
-    const raw = yield* SessionHistory.load(f.db, f.id, model.ref)
+    // Independent raw reader: turning the preview loader into a presented loader must fail this witness too.
+    const raw = before.messages.map((message) =>
+      message.type === "assistant" ? { ...message, tokens: undefined } : message,
+    )
     const estimate = SessionCompaction.estimatePrompt({ ...selection, model, initial: [], messages: raw })
     expect(preview.tokens).toBe(estimate.measured + estimate.estimated)
     expect(preview.tokens).toBeGreaterThan(1000)
@@ -493,8 +512,13 @@ it.effect(
         ids: ["c", "o", "p", "consumer"],
         reason: "content-changed",
       })
-      yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.id, to: row.message.id })
-      expect((yield* f.store.records(f.id)).every((r) => r.retired?.reason === "content-changed")).toBe(true)
+      const before = (yield* f.store.records(f.id)).map((record) => record.id)
+      expect(before).toHaveLength(4)
+      const later = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "later revert boundary" })
+      yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.id, to: SessionMessage.ID.fromEvent(later.id) })
+      const surviving = yield* f.store.records(f.id)
+      expect(surviving.map((record) => record.id)).toEqual(before)
+      expect(surviving.every((r) => r.retired?.reason === "content-changed")).toBe(true)
     }),
 )
 
@@ -607,8 +631,21 @@ it.effect("notice is stored once per inactive status, only with live records, an
     if (first.status === "stored")
       expect(first.row.type === "synthetic" && first.row.text).toContain("Earlier management stays in force")
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("existing")
+    f.owners.succeeded(f.id)
+    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("skipped")
+    f.owners.failed(f.id)
+    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("existing")
+    yield* f.commit({ records: [], state: { version: 1, blob: "later management" } })
+    const revised = (yield* f.store.session(f.id))!
+    expect(revised.revision).toBeGreaterThan(state.revision)
+    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, revised, { reused: false })).status).toBe("stored")
+    if (first.status !== "stored") throw new Error("Expected the first stored notice")
+    yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.id, to: first.row.id })
+    yield* drain
+    f.owners.failed(f.id)
+    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, yield* f.store.session(f.id), { reused: false })).status).toBe("stored")
     const absent: ContextOwners.Interface = { ...f.owners, status: () => "absent" }
-    expect((yield* ContextNotice.store(f.db, f.bus, absent, state, { reused: false })).status).toBe("stored")
+    expect((yield* ContextNotice.store(f.db, f.bus, absent, yield* f.store.session(f.id), { reused: false })).status).toBe("stored")
     yield* f.release.release(f.id)
     expect(
       (yield* ContextNotice.store(f.db, f.bus, f.owners, yield* f.store.session(f.id), { reused: false })).status,
@@ -617,3 +654,221 @@ it.effect("notice is stored once per inactive status, only with live records, an
     expect(yield* f.release.reenroll(f.id)).toEqual({ ok: false, reason: "not-released" })
   }),
 )
+
+it.effect("released sessions receive only release, never later fork/revert/compaction or ordinary owner hooks", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.commit({
+      records: [{ id: "c", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" }],
+    })
+    const later = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "later" })
+    yield* f.release.release(f.id)
+    expect(f.events.map((event) => event.type)).toEqual(["release"])
+    const child = yield* fork(f, SessionMessage.ID.fromEvent(later.id))
+    yield* f.bus.publish(SessionEvent.RevertEvent.Committed, {
+      sessionID: f.id,
+      to: SessionMessage.ID.fromEvent(later.id),
+    })
+    yield* f.hooks.lifecycle({ type: "compaction", sessionID: f.id, boundary: 1 })
+    yield* f.hooks.lifecycle({ type: "retired", sessionID: f.id, ids: ["c"], reason: "content-changed" })
+    const state = (yield* f.store.session(f.id))!
+    const called = { value: false }
+    expect(
+      Option.isNone(
+        yield* f.hooks.call(state, "preRender", () =>
+          Effect.sync(() => {
+            called.value = true
+          }),
+        ),
+      ),
+    ).toBe(true)
+    yield* f.hooks.reconcile(state)
+    yield* drain
+    expect(called.value).toBe(false)
+    expect(f.events.map((event) => event.type)).toEqual(["release"])
+    expect(f.owners.status(state)).toBe("released")
+    expect(f.owners.status(yield* f.store.session(child.data.sessionID))).toBe("released")
+  }),
+)
+
+it.effect("a failed lifecycle delivery leaves the subscriber alive and queues that session for reconcile", () =>
+  Effect.gen(function* () {
+    const f = yield* ContextFixture.seed()
+    yield* ContextFixture.enroll(f)
+    const calls: LifecycleEvent[] = []
+    yield* f.owners.register(
+      "plugin",
+      ContextFixture.registration({
+        hooks: {
+          ...ContextFixture.hooks,
+          lifecycle: (event) =>
+            Effect.sync(() => {
+              calls.push(event)
+            }),
+        },
+      }),
+    )
+    const first = Session.ID.make("ses_delivery_first")
+    const fault = { value: true }
+    const store: ContextStore.Interface = {
+      ...f.store,
+      session: (id) =>
+        Effect.suspend(() => {
+          if (id === first && fault.value) {
+            fault.value = false
+            return Effect.die(new Error("one delivery read failed"))
+          }
+          return f.store.session(id)
+        }),
+    }
+    const hooks = yield* ContextHooks.make().pipe(
+      Effect.provideService(ContextOwners.Service, f.owners),
+      Effect.provideService(ContextStore.Service, store),
+    )
+    const child = (id: Session.ID) =>
+      f.bus.publish(SessionEvent.Forked, {
+        sessionID: id,
+        parentID: f.id,
+        boundary: { type: "through", messageID: SessionMessage.ID.fromEvent(f.second.id) },
+      })
+    yield* child(first)
+    const state = (yield* f.store.session(first))!
+    yield* advance(() => f.owners.status(state) === "failing")
+    yield* child(Session.ID.make("ses_delivery_second"))
+    yield* advance(() => calls.some((event) => event.type === "fork" && event.sessionID === "ses_delivery_second"))
+    yield* hooks.reconcile(state)
+    expect(calls.map((event) => event.type)).toEqual(["fork", "reconcile"])
+    expect(f.owners.status(state)).toBe("active")
+  }),
+)
+
+it.effect("a failed retirement follow-on does not stop the next committed content-change event", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const row = assistant()
+    yield* ContextFixture.rows(f.id, [row])
+    const tool = row.message.content.find((item) => item.type === "tool")!
+    const attempts = { value: 0 }
+    const sent: string[] = []
+    const publish: Bus.Interface["publish"] = (definition, data, options) => {
+      attempts.value++
+      if (attempts.value === 1) return Effect.die(new Error("one follow-on publish failed"))
+      return f.bus.publish(definition, data, options).pipe(
+        Effect.tap((event) =>
+          Effect.sync(() => {
+            sent.push(event.type)
+          }),
+        ),
+      )
+    }
+    // Additional observer with a fault at its publish boundary; the ordinary global observer remains unmodified.
+    yield* ContextLifecycle.observe(f.db, { ...f.bus, publish })
+    const original = Schema.encodeSync(SessionMessage.Assistant)(row.message).content
+    const edit = (content: typeof original) =>
+      f.bus.publish(SessionEvent.MessageContentUpdated, { sessionID: f.id, messageID: row.message.id, content })
+    const changed = original.filter((item) => item.type !== "tool")
+    yield* f.commit({
+      records: [{ id: "one", kind: "dropItem", target: { messageID: row.message.id, callID: tool.id } }],
+    })
+    yield* edit(changed)
+    yield* advance(() => attempts.value === 1)
+    yield* edit(original)
+    yield* f.commit({
+      records: [{ id: "two", kind: "dropItem", target: { messageID: row.message.id, callID: tool.id } }],
+    })
+    yield* edit(changed)
+    yield* advance(() => sent.length === 1)
+    expect(attempts.value).toBe(2)
+    expect(sent).toEqual(["context.retired"])
+  }),
+)
+
+it.effect("mixed owner defects and incidental interrupts become failing; caller cancellation stays cancellation", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const state = (yield* f.store.session(f.id))!
+    const mixed = Cause.combine(Cause.die(new Error("owner defect")), Cause.interrupt(42))
+    expect(Option.isNone(yield* f.hooks.call(state, "project", () => Effect.failCause(mixed)))).toBe(true)
+    expect(f.owners.status(state)).toBe("failing")
+    yield* f.hooks.call(state, "prepared", () => Effect.void)
+    const waiting = yield* Effect.forkChild(
+      f.hooks.call(state, "project", () => Effect.never),
+      { startImmediately: true },
+    )
+    yield* Fiber.interrupt(waiting)
+    expect(f.owners.status(state)).toBe("active")
+  }),
+)
+
+it.effect("an enrolled fork decodes only copied hash targets, not a malformed untargeted row that stock copies", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.commit({
+      records: [{ id: "c", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" }],
+    })
+    const id = SessionMessage.ID.make("msg_untargeted_bad")
+    const data = { text: { invalid: "not a string" }, time: { created: 0 } }
+    yield* f.db
+      .insert(SessionMessageTable)
+      .values({
+        id,
+        session_id: f.id,
+        type: "user",
+        seq: 100,
+        time_created: 0,
+        data: sql`json(${JSON.stringify(data)})`,
+      })
+      .run()
+    const raw = yield* f.db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, id)).get()
+    expect(() => ContextContent.decode(raw!)).toThrow()
+    const event = yield* fork(f, id)
+    const copied = yield* f.db
+      .select()
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.session_id, event.data.sessionID))
+      .all()
+    expect(JSON.stringify(copied.find((row) => row.seq === 100)?.data)).toBe(JSON.stringify(data))
+    expect((yield* f.store.records(event.data.sessionID)).map((record) => record.id)).toEqual(["c"])
+  }),
+)
+
+it.effect("a fork child's canonical hashes preserve an unchanged rewrite and retire its unit only on a real edit", () => Effect.gen(function* () {
+  const f = yield* setup()
+  const row = assistant()
+  yield* ContextFixture.rows(f.id, [row])
+  const author = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "settled author" })
+  const tool = row.message.content.find((item) => item.type === "tool")!
+  yield* f.commit({ records: [{ id: "c", kind: "carrier", anchor: row.message.id, text: "summary" }, { id: "p", kind: "dropItem", unit: "c", target: { messageID: row.message.id, callID: tool.id } }] })
+  const event = yield* fork(f, SessionMessage.ID.fromEvent(author.id))
+  const child = event.data.sessionID
+  const target = SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${row.seq}`)
+  const content = Schema.encodeSync(SessionMessage.Assistant)(row.message).content
+  const before = yield* f.store.session(child)
+  const noop = yield* f.bus.publish(SessionEvent.MessageContentUpdated, { sessionID: child, messageID: target, content })
+  expect(ContextLifecycle.fact(noop)).toBeUndefined()
+  expect(yield* f.store.session(child)).toEqual(before)
+  expect((yield* f.store.records(child)).map((record) => [record.id, record.retired])).toEqual([["c", undefined], ["p", undefined]])
+  const changed = yield* f.bus.publish(SessionEvent.MessageContentUpdated, { sessionID: child, messageID: target, content: content.filter((item) => item.type !== "tool") })
+  expect(ContextLifecycle.fact(changed)).toMatchObject({ type: "retired", sessionID: child, ids: ["c", "p"] })
+  expect((yield* f.store.records(child)).map((record) => record.retired?.reason)).toEqual(["content-changed", "content-changed"])
+  expect((yield* f.store.records(f.id)).map((record) => record.retired)).toEqual([undefined, undefined])
+}))
+
+it.effect("native assistant content change reports only changed stamps and preserves already released consumers", () => Effect.gen(function* () {
+  const f = yield* setup()
+  const row = assistant()
+  yield* ContextFixture.rows(f.id, [row])
+  yield* f.commit({ records: [{ id: "old", kind: "carrier", anchor: row.message.id, text: "old enrollment" }] })
+  yield* f.release.release(f.id)
+  const stamp = (yield* f.store.records(f.id))[0]!.retired
+  expect(yield* f.release.reenroll(f.id)).toEqual({ ok: true })
+  yield* f.owners.enroll(f.input)
+  yield* f.commit({ records: [{ id: "r", kind: "omit", intervals: [{ lo: row.seq, hi: row.seq }] }, { id: "live", kind: "carrier", anchor: row.message.id, text: "live consumer" }] })
+  const content = Schema.encodeSync(SessionMessage.Assistant)(row.message).content
+  const event = yield* f.bus.publish(SessionEvent.MessageContentUpdated, { sessionID: f.id, messageID: row.message.id, content: content.filter((item) => item.type !== "tool") })
+  expect(ContextLifecycle.fact(event)).toMatchObject({ type: "retired", ids: ["r", "live"], reason: "content-changed" })
+  yield* advance(() => f.events.some((event) => event.type === "retired"))
+  expect((yield* f.store.records(f.id)).map((record) => [record.id, record.retired?.reason])).toEqual([["old", "released"], ["r", "content-changed"], ["live", "content-changed"]])
+  expect((yield* f.store.records(f.id))[0]?.retired).toEqual(stamp)
+  expect(f.events.filter((event) => event.type === "retired")).toEqual([{ type: "retired", sessionID: f.id, ids: ["r", "live"], reason: "content-changed" }])
+}))

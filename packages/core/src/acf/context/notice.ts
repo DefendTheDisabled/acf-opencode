@@ -37,7 +37,7 @@ export const store = Effect.fn("ContextNotice.store")(function* (
     db,
     bus,
     state.sessionID,
-    { producer: "acf.context", key: `${state.enrolledSeq}:${status}`, kind: "context" },
+    { producer: "acf.context", key: `${state.enrolledSeq}:${status}:${state.revision}`, kind: "context" },
     `Context management is inactive (${reason}). Earlier management stays in force; no new decisions or overflow protection. Re-enable ${state.owner}, turn on automatic compaction, or run /compact.`,
     options,
   )

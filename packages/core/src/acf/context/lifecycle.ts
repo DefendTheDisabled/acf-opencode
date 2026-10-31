@@ -1,7 +1,7 @@
 export * as ContextLifecycle from "./lifecycle.js"
 
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm"
-import { Array, Effect, Stream } from "effect"
+import { Array, Cause, Effect, Stream } from "effect"
 import type { ContextRecord, LifecycleEvent } from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { Event } from "@opencode/schema/event"
@@ -11,7 +11,6 @@ import { AbsolutePath } from "@opencode/schema/schema"
 import { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import { SessionEvent } from "../../session/event.js"
-import { SessionHistory } from "../../session/history.js"
 import { SessionMessageTable, SessionTable } from "../../session/sql.js"
 import { ContextContent } from "./content.js"
 import { ContextStore } from "./store.js"
@@ -49,8 +48,11 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
   const seqs = new Map(parent.map((row) => [row.id, row.seq]))
   const copied = new Set(rows.map((row) => row.seq))
   const included = (id: SessionMessage.ID) => copied.has(seqs.get(id)!)
-  const remap = (id: SessionMessage.ID) =>
-    SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${seqs.get(id)!}`)
+  const remap = (id: SessionMessage.ID) => {
+    const seq = seqs.get(id)
+    if (seq === undefined) throw new Error(`Fork context references unknown parent row: ${id}`)
+    return SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${seq}`)
+  }
   const record = (item: ContextRecord): ContextRecord => {
     if (item.kind === "omit") return { ...item, ...(item.keep ? { keep: item.keep.map(remap) } : {}) }
     if (item.kind === "carrier") return { ...item, anchor: remap(item.anchor) }
@@ -88,7 +90,10 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
   const selected = records.filter(
     (row) => eligible.has(row.id) && !blocked.has(row.kind === "carrier" ? row.id : (row.unit ?? "")),
   )
-  const watermark = Math.max(0, ...commits.map((row) => row.revision), ...selected.map((row) => row.created_seq))
+  const watermark = selected.reduce(
+    (seq, row) => Math.max(seq, row.created_seq),
+    commits.reduce((seq, row) => Math.max(seq, row.revision), 0),
+  )
   yield* db
     .insert(ContextSessionTable)
     .values({
@@ -121,9 +126,9 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
       .run()
       .pipe(Effect.orDie)
   // IDs and media references are stored representations: hash the child's native rows, not the parent's ID or hydrated bytes.
-  const decoded = new Map(
-    (yield* SessionHistory.withParts(db, rows)).map((row) => [row.id, ContextContent.decode(row)]),
-  )
+  // Upstream copies child parts inline. Untargeted rows need no decode and cannot introduce a new fork failure.
+  const hashed = new Set(selected.flatMap((row) => row.content_hash?.map((item) => remap(item.target.messageID)) ?? []))
+  const decoded = new Map(rows.filter((row) => hashed.has(row.id)).map((row) => [row.id, ContextContent.decode(row)]))
   for (const chunk of Array.chunksOf(selected, 100))
     yield* db
       .insert(ContextRecordTable)
@@ -156,7 +161,7 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
       )
       .run()
       .pipe(Effect.orDie)
-  const created = Math.max(-1, ...selected.map((row) => row.created_seq))
+  const created = selected.reduce((seq, row) => Math.max(seq, row.created_seq), -1)
   const readings = (yield* db
     .select()
     .from(ContextReadingTable)
@@ -351,7 +356,17 @@ export const observe = Effect.fn("ContextLifecycle.observe")(function* (db: DB, 
           { sessionID: value.sessionID, ids: [...value.ids], reason: value.reason },
           { location: { directory: AbsolutePath.make(row.directory), workspaceID: row.workspace ?? undefined } },
         )
-      }),
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError("context retirement follow-on failed", {
+                eventID: event.id,
+                eventType: event.type,
+                cause,
+              }),
+        ),
+      ),
     ),
     Effect.forkScoped({ startImmediately: true }),
   )
