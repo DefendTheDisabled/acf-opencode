@@ -44,6 +44,7 @@ export interface Source {
 export type Metadata = ContextStore.SelectionRecord & ContextSelection.Record
 /** Management reads may already have the metadata and exact bodies they return to the caller. */
 export interface Snapshot {
+  readonly state: ContextStore.SessionState | undefined
   readonly records: readonly Metadata[]
   readonly entries?: readonly RecordEntry[]
 }
@@ -59,14 +60,13 @@ export const metadata = (records: readonly ContextStore.SelectionRecord[]): Meta
     return { ...record, kind: "omit", omission: record.omission }
   })
 
-/** All reads run in the caller's history transaction, including an optional enrollment call. */
+/** Reads run in the history transaction; a management snapshot was read in this same transaction. */
 export const open = Effect.fn("ContextLoad.open")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
-  enrollment?: Effect.Effect<ContextStore.SessionState | undefined>,
   snapshot?: Snapshot,
 ) {
-  const state = enrollment ? yield* enrollment : yield* ContextStore.session(db, sessionID)
+  const state = snapshot ? snapshot.state : yield* ContextStore.session(db, sessionID)
   if (state?.owner === undefined || state.releasedSeq !== undefined) return
   const records = snapshot?.records ?? metadata(yield* ContextStore.selections(db, sessionID))
   if (!state.template && !records.some((record) => !record.masked)) return

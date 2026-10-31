@@ -15,7 +15,6 @@ import { SessionMessageTable, SessionPartTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { ContextLoad } from "../acf/context/load.js"
-import type { ContextStore } from "../acf/context/store.js"
 import type { PresentedRow } from "@opencode/plugin/effect/acf-context"
 
 type DatabaseService = Database.Interface["db"]
@@ -302,10 +301,9 @@ export const presentedEntries = Effect.fn("SessionHistory.presentedEntries")(fun
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
-  enrollment?: Effect.Effect<ContextStore.SessionState | undefined>,
   snapshot?: ContextLoad.Snapshot,
 ): Effect.fn.Return<Presented, MessageDecodeError> {
-  const source = yield* ContextLoad.open(db, sessionID, enrollment, snapshot)
+  const source = yield* ContextLoad.open(db, sessionID, snapshot)
   const entries = yield* messageEntries(db, sessionID, boundary, undefined, source?.source)
   return source ? yield* source.render(entries) : { entries }
 })
@@ -334,12 +332,11 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
   sessionID: SessionSchema.ID,
   instructions: Instructions.List,
   boundary: Boundary,
-  enrollment?: Effect.Effect<ContextStore.SessionState | undefined>,
 ) {
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const shown = yield* presentedEntries(db, sessionID, boundary, enrollment)
+        const shown = yield* presentedEntries(db, sessionID, boundary)
         return {
           initial: yield* InstructionState.initial(db, sessionID, instructions),
           entries: shown.entries.filter((entry) => !retired(entry.message)),

@@ -265,30 +265,22 @@ it.effect("selected-body loads include hideCarrier; owner hiding leaves the link
   }),
 )
 
-it.effect("a supplied enrollment result is consumed once without a second PK lookup", () =>
+it.effect("the runner history transaction reads the current session revision and template", () =>
   Effect.gen(function* () {
     const host = yield* seed(rows())
     yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
     const state = (yield* ContextStore.session(host.db, host.sessionID))!
-    const calls = { count: 0 }
-    const enrollment = Effect.sync(() => {
-      calls.count++
-      return state
-    })
+    expect(
+      (yield* project(host, { author: { kind: "operator" }, records: [], labels: { ...template, emit: false } })).rejected,
+    ).toEqual([])
+    const current = (yield* ContextStore.session(host.db, host.sessionID))!
     const captured: SQL[] = []
     const db = observe(host.db, captured)
-    const shown = yield* SessionHistory.entriesForRunner(
-      db,
-      host.sessionID,
-      instructions,
-      b,
-      enrollment,
-    )
-    expect(calls.count).toBe(1)
-    expect(shown.presentation?.revision).toBe(state.revision)
-    expect(queries(captured).some((query) => query.sql.includes('from "_acf_context_session"'))).toBe(false)
-    yield* SessionHistory.entriesForRunner(db, host.sessionID, instructions, a, enrollment)
-    expect(calls.count).toBe(2)
+    const shown = yield* SessionHistory.entriesForRunner(db, host.sessionID, instructions, b)
+    expect(current.revision).toBeGreaterThan(state.revision)
+    expect(shown.presentation?.revision).toBe(current.revision)
+    expect(shown.presentation?.labels).toEqual([])
+    expect(queries(captured).filter((query) => query.sql.includes('from "_acf_context_session"'))).toHaveLength(1)
   }),
 )
 

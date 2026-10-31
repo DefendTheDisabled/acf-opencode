@@ -253,16 +253,16 @@ const layer = Layer.effect(
 
     const load = Effect.fn("SessionContext.load")(function* (selection: Selection, prepared?: Serving) {
       const resolved = prepared ?? (yield* serving(selection.session))
+      yield* owners.enroll({
+        sessionID: selection.session.id,
+        agent: selection.agent.id,
+        model: resolved.served.ref,
+      })
       const history = yield* SessionHistory.entriesForRunner(
         db,
         selection.session.id,
         selection.instructions,
         resolved.served.ref,
-        owners.enroll({
-          sessionID: selection.session.id,
-          agent: selection.agent.id,
-          model: resolved.served.ref,
-        }),
       )
       return {
         session: selection.session,

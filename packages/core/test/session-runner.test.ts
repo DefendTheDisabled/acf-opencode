@@ -57,6 +57,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { StepFailedError } from "@opencode/core/session/error"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionHistory } from "@opencode/core/session/history"
+import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionNotice } from "@opencode/core/session/notice"
@@ -11682,3 +11683,50 @@ describe("content-filter recovery (CP-ocp-053)", () => {
       },
     )
 })
+
+for (const probe of ["control", "read", "write"] as const)
+  it.live(`CP097 M1 audit: enrollment permits a root-fiber ${probe} before the history transaction`, () =>
+    Effect.gen(function* () {
+      const s = yield* setup
+      const context = yield* SessionContext.Service
+      const owners = yield* ContextOwners.Service
+      const captured = yield* Effect.context<never>()
+      const started = yield* Deferred.make<void>()
+      const attempted = yield* Deferred.make<void>()
+      const writer = probe === "write"
+        ? yield* Effect.gen(function* () {
+            yield* Deferred.await(started)
+            yield* Deferred.succeed(attempted, undefined)
+            yield* s.bus.publish(SessionEvent.Renamed, { sessionID, title: "write during owns" })
+          }).pipe(Effect.forkChild)
+        : undefined
+      const registration = yield* owners.register("m1b-audit", ContextFixture.registration({
+        labels: contextTemplate,
+        owns: () => Effect.gen(function* () {
+          if (probe === "read")
+            yield* Effect.promise(() => Effect.runPromiseWith(captured)(ContextStore.session(s.db, sessionID)))
+          if (probe === "write") {
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(attempted)
+            // Let the concurrent publish acquire its session lock before owns returns.
+            yield* Effect.sleep("25 millis")
+          }
+          return true
+        }),
+      }))
+      const selection = yield* context.select(sessionID)
+      yield* InstructionState.prepare(s.db, s.bus, selection.instructions, sessionID)
+      const loaded = yield* context.load(selection).pipe(Effect.timeoutOption("2 seconds"))
+      if (writer) yield* Fiber.join(writer)
+      expect(Option.isSome(loaded)).toBe(true)
+      if (Option.isNone(loaded)) return
+      expect(loaded.value.presentation?.revision).toBe((yield* ContextStore.session(s.db, sessionID))?.revision)
+      expect((yield* ContextStore.session(s.db, sessionID))?.owner).toBe("icm")
+      if (probe === "write") expect((yield* s.session.get(sessionID))?.title).toBe("write during owns")
+      if (probe === "control") {
+        yield* registration.dispose()
+        const absent = yield* context.load(selection)
+        expect(absent.presentation?.revision).toBe(loaded.value.presentation?.revision)
+      }
+    }),
+  )

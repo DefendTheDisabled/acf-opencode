@@ -100,13 +100,14 @@ export const view = Effect.fn("ContextView.view")(function* (
         const ordinals = yield* ContextOrdinals.resolve(db, sessionID, raw)
         const described = describe(raw, ordinals)
         const snapshot: ContextLoad.Snapshot = {
+          state,
           records: ContextLoad.metadata(
             records.filter((row) => !row.retired).map((row) => ({ ...row, target: row.targets[0] })),
           ),
           ...(options.bodies ? { entries: records.map((row) => row.entry!) } : {}),
         }
         const shown = options.presented
-          ? yield* SessionHistory.presentedEntries(db, sessionID, options.boundary, Effect.succeed(state), snapshot)
+          ? yield* SessionHistory.presentedEntries(db, sessionID, options.boundary, snapshot)
           : undefined
         const stored = new Map(described.map((row) => [row.id, row]))
         const carriers = new Map(
