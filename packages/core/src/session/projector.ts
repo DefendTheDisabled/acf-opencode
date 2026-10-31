@@ -29,6 +29,7 @@ import { SessionHistory } from "./history.js"
 import { ProjectTable } from "../project/sql.js"
 import { SessionChangeLog } from "./change-log.js"
 import { ContextProjector } from "../acf/context/projector.js"
+import { ContextLifecycle } from "../acf/context/lifecycle.js"
 
 type DatabaseService = Database.Interface["db"]
 type MessageEvent = Exclude<
@@ -259,6 +260,7 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
     cursor = rows.at(-1)!.seq
   }
   if (copiedSeq !== undefined) yield* Bus.reserveSequence(db, event.data.sessionID, copiedSeq)
+  yield* ContextLifecycle.fork(db, event)
   if (event.data.instructions)
     yield* InstructionState.initialize(db, event.data.sessionID, event.durable.seq, event.data.instructions)
 })
@@ -340,6 +342,7 @@ function run(db: DatabaseService, event: MessageEvent) {
       // the same message when it extracted nothing, so streaming updates skip the ref tables entirely.
       if (event.type === SessionEvent.MessageContentUpdated.type) yield* SessionBlob.syncRefs(db, owner, data)
       else if (stored !== message) yield* SessionBlob.recordRefs(db, owner, data)
+      yield* ContextLifecycle.update(db, event, stored, updated.seq)
       // S14 revisions describe the hydrated row, including updates now held in session_part.
       yield* SessionChangeLog.updated(db, event.data.sessionID, [message.id], event.durable.seq)
     })
@@ -547,6 +550,7 @@ const layer = Layer.effectDiscard(
     const db = (yield* Database.Service).db
     yield* SessionChangeLog.ensure(db)
     yield* ContextProjector.register(db, bus)
+    yield* ContextLifecycle.observe(db, bus)
     yield* bus.project(SessionEvent.Created, (event) =>
       Effect.gen(function* () {
         const stored = yield* db
@@ -901,6 +905,7 @@ const layer = Layer.effectDiscard(
       Effect.gen(function* () {
         yield* run(db, event)
         yield* InstructionState.advanceEpoch(db, event.data.sessionID, event.durable.seq)
+        yield* ContextLifecycle.compaction(db, event)
       }),
     )
     yield* bus.project(SessionEvent.Compaction.Failed, (event) => run(db, event))
@@ -937,6 +942,7 @@ const layer = Layer.effectDiscard(
           .get()
           .pipe(Effect.orDie)
         if (!boundary) return yield* Effect.die(new Error(`Revert boundary message not found: ${event.data.to}`))
+        const deleted = yield* ContextLifecycle.beforeRevert(db, event.data.sessionID, boundary.seq)
         yield* db
           .delete(SessionMessageTable)
           .where(
@@ -985,6 +991,7 @@ const layer = Layer.effectDiscard(
         )
         yield* InstructionState.rewind(db, event.data.sessionID, boundary.seq)
         yield* SessionBlob.releaseFrom(db, event.data.sessionID, boundary.seq)
+        yield* ContextLifecycle.revert(db, event, boundary.seq, deleted)
       }),
     )
     yield* bus.subscribe([SessionEvent.Step.Ended, SessionEvent.Step.Failed, SessionEvent.UsageRecorded]).pipe(

@@ -1,6 +1,7 @@
 import { Context, Effect, Layer } from "effect"
 import { Agent } from "./agent.js"
 import { CacheHold } from "./acf/cache-hold/service.js"
+import { ContextRelease } from "./acf/context/release.js"
 import { Artifact } from "./artifact.js"
 import { AISDK } from "./aisdk.js"
 import { Model } from "./model.js"
@@ -65,6 +66,7 @@ const nodes = [
   Environment.node,
   Config.node,
   CacheHold.node,
+  ContextRelease.node,
   Agent.node,
   Artifact.node,
   Command.node,
