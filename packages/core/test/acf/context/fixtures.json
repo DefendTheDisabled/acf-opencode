@@ -1,7 +1,7 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.9 (9c598d89), including v0.8 audit fixes",
+    "contract": "CP-ocp-097 v0.21 (4856d581); operator bindings corrected to native R-C4, with unchanged settled-target validation",
     "schema": "packages/schema/src/session-message.ts:304",
     "producers": [
       "packages/core/src/session/message-updater.ts",
@@ -385,6 +385,25 @@
         "text": "\u003cicm-id>msg123\u003c/icm-id>\n\u003cicm-id>msg0000\u003c/icm-id>",
         "time": { "created": 101 }
       }
+    },
+    {
+      "seq": 131,
+      "message": {
+        "id": "msg_tools_running",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "running",
+            "name": "read",
+            "state": { "status": "running", "input": {}, "metadata": {} },
+            "time": { "created": 131 }
+          }
+        ],
+        "time": { "created": 131 }
+      }
     }
   ],
   "cases": [
@@ -539,24 +558,16 @@
     {
       "name": "operator-after-row",
       "slice": "M1a",
-      "rows": ["msg_text", "msg_tools"],
+      "rows": ["msg_text", "msg_tools_running"],
       "steps": [
         { "op": "bind", "id": "msg_text" },
         {
           "op": "commit",
           "input": {
             "author": { "kind": "operator" },
-            "records": [
-              {
-                "kind": "replace",
-                "id": "r",
-                "target": { "messageID": "msg_tools", "callID": "c1" },
-                "field": "tool.output",
-                "value": "after"
-              }
-            ]
+            "records": [{ "kind": "omit", "id": "r", "intervals": [{ "lo": 131, "hi": 131 }] }]
           },
-          "expectCodes": ["after-author"]
+          "expectCodes": ["after-author", "not-settled"]
         }
       ]
     },

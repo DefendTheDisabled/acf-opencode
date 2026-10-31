@@ -9,6 +9,7 @@ import { bundledModelsSnapshot, modelsSnapshotPlugin } from "./models-snapshot"
 process.chdir(fileURLToPath(new URL("..", import.meta.url)))
 
 await rm("dist", { recursive: true, force: true })
+await $`bun tsc -b ../plugin/tsconfig.context.json`
 await $`bun tsc -p tsconfig.build.json`
 
 const root = path.resolve("src")
@@ -20,15 +21,7 @@ const result = await Bun.build({
   target: "node",
   format: "esm",
   packages: "external",
-  external: [
-    "#sqlite",
-    "#pty",
-    "#claude-agent-sdk",
-    "#persistent-pty-binary",
-    "#fff",
-    "#photon-wasm",
-    "#v1-migration",
-  ],
+  external: ["#sqlite", "#pty", "#claude-agent-sdk", "#persistent-pty-binary", "#fff", "#photon-wasm", "#v1-migration"],
   splitting: true,
   plugins: [modelsSnapshotPlugin(await bundledModelsSnapshot())],
   loader: {

@@ -3,7 +3,15 @@ import type { Model } from "@opencode/schema/model"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type * as Contract from "../effect/acf-context-types.js"
-export { CONTEXT_API_VERSION, HOOK_BUDGETS } from "../effect/acf-context.js"
+export {
+  CONTEXT_API_VERSION,
+  HOOK_BUDGETS,
+  contains,
+  lineage,
+  applies,
+  type Lineage,
+  type LineageEntry,
+} from "../effect/acf-context.js"
 export type {
   Revision,
   SeqInterval,
