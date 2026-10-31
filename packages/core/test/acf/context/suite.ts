@@ -106,6 +106,8 @@ export interface Harness {
     readonly preRender: (facts: PreRenderFacts) => Promise<void>
     readonly reading: (input: Omit<Reading, "revision" | "attempt" | "seq">) => void
     readonly append: (row: StoredRow) => void
+    /** Simulate reused session.step.started clearing an assistant's time.completed. */
+    readonly reopen: (id: SessionMessage.ID) => void
     readonly floor: (input: FloorInput) => Promise<{ readonly accepted: number; readonly floor: FloorOutcome }>
     readonly prepared: (input: Omit<PreparedInput, "population" | "intervals">) => Promise<PreparedInput | undefined>
     readonly present: (
@@ -210,6 +212,10 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
       }
       if (step.op === "restart") {
         state.host = await adapter.restart(host)
+        continue
+      }
+      if (step.op === "reopen") {
+        host.drive.reopen(step.id as SessionMessage.ID)
         continue
       }
       if (step.op === "release") {
