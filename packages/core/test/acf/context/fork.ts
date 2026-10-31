@@ -1,6 +1,7 @@
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { Session } from "@opencode/schema/session"
 import type { ContextRecord, LifecycleEvent } from "../../../../plugin/src/effect/acf-context-types.js"
+import { unit } from "../../../src/acf/context/validate.js"
 import type { Snapshot } from "./fake.js"
 
 export interface ForkInput {
@@ -52,19 +53,32 @@ export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
         : {}),
     }))
   const revisions = new Set(commits.map((entry) => entry.revision))
+  const eligible = new Set(
+    state.entries
+      .filter((entry) => {
+        const item = entry.effective
+        const lifetime = item.kind === "replace" && item.recoverable ? item.target.messageID : entry.authorMessageID
+        if (!copied.has(lifetime)) return false
+        if (item.kind === "omit")
+          return state.rows.every(
+            (row) =>
+              !item.intervals.some((range) => range.lo <= row.seq && row.seq <= range.hi) || copied.has(row.message.id),
+          )
+        if (item.kind === "carrier") return copied.has(item.anchor)
+        if (item.kind === "replace" || item.kind === "dropItem") return copied.has(item.target.messageID)
+        return true
+      })
+      .map((entry) => entry.record.id),
+  )
+  const blocked = new Set<string>()
+  for (const entry of state.entries) {
+    const id = unit(entry)
+    if (id !== undefined && (!eligible.has(entry.record.id) || !eligible.has(id))) blocked.add(id)
+  }
   const entries = state.entries
     .filter((entry) => {
-      const item = entry.effective
-      const lifetime = item.kind === "replace" && item.recoverable ? item.target.messageID : entry.authorMessageID
-      if (!copied.has(lifetime)) return false
-      if (item.kind === "omit")
-        return state.rows.every(
-          (row) =>
-            !item.intervals.some((range) => range.lo <= row.seq && row.seq <= range.hi) || copied.has(row.message.id),
-        )
-      if (item.kind === "carrier") return copied.has(item.anchor)
-      if (item.kind === "replace" || item.kind === "dropItem") return copied.has(item.target.messageID)
-      return true
+      const id = unit(entry)
+      return eligible.has(entry.record.id) && (id === undefined || !blocked.has(id))
     })
     .map((entry) => ({
       ...entry,

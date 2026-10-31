@@ -63,7 +63,7 @@ export type ContextRecord = RecordBase &
         readonly kind: "omit"
         readonly intervals: readonly SeqInterval[]
         readonly keep?: readonly SessionMessage.ID[]
-        /** Carrier new in this commit, with the same author (and import group); its anchor controls applicability. */
+        /** Carrier new in this commit, with the same author/group; consumption follows its presenting lineage. */
         readonly unit?: string
       }
     | { readonly kind: "carrier"; readonly anchor: SessionMessage.ID; readonly text: string }
@@ -161,6 +161,7 @@ export type CommitResult =
       readonly ok: true
       readonly revision: Revision
       readonly normalized?: readonly Normalized[]
+      /** Records newly retired by this commit only; the full retirement state is view().records[].retired. */
       readonly closure?: readonly string[]
     }
   | { readonly ok: false; readonly rejected: readonly Rejection[] }
@@ -173,7 +174,7 @@ export interface RecordView {
   readonly authorSeq?: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
-  /** Carriers, and linked records taking their unit carrier's anchor at commit. */
+  /** Original carrier anchor, also stored on linked records at commit; presenting lineage never rewrites it. */
   readonly anchorSeq?: number
   /** Carrier record ID, copied verbatim; the linked record shares its author/group and is never recoverable. */
   readonly unit?: string

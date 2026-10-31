@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.18 (15befbcf): shared unit lifetime, closure through retired consumers and keep-only carrier anchors; follows 6f6c0fec7b",
+  "contract": "CP-ocp-097 v0.20 (e6c946a8), plus Core lead U-1/M-1 ruling: consumed-unit lineage, atomic fork and Core-initiated retirement; follows b84b9ac57c",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -16,8 +16,10 @@
   "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
   "native_fixture_fidelity": "The fake has a small structural window predicate, not an AI implementation. The outer native-fidelity.ts instrument compares it against the real upstream AI codec on every fixture native window, including malformed controls. No upstream AI source is exported; real Core uses upstream replayable().",
   "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
-  "unit_applicability": "omit/non-recoverable replace/dropItem may link to a carrier new in the same commit with the same author and, for imports, the same group. Its anchorSeq is stored on the linked record. Each presentation call uses its own population (main or kept), after deriving record liveness and without consulting carrier liveness; records without unit are unchanged. Unit IDs are record IDs, copied verbatim on fork.",
+  "unit_applicability": "omit/non-recoverable replace/dropItem may link to a same-commit, same-author/group carrier. Stored anchorSeq remains original. Masks are structural; an unmasked linked record follows unmasked live presenting carriers through masked carrier superseders. With none reached it keeps its own anchor test. lineage(allUnretiredMetadata, population) takes flat id/kind/anchorSeq/supersedes/retired facts, including masked records, and reduces the DAG in O(records + edges). Live edges retain results keyed by absent retired carrier IDs; no retired history/body read is needed. applies(entry, population, index) is the shared unit gate; carriers also retain their own anchor bounds. In-force bodies must pass the same index as PresentOptions.lineage. Main and kept calls are separate; unlinked records, hideCarrier and owner retirement are unchanged.",
   "retirement_plan": "validate().retire includes explicit roots and all reached consumers, including already-retired ones, for earlier-author attribution. validate().closure and CommitResult.closure report only newly retired consumers. Apply the internal retire plan, not the public closure report. Permanent released/content-changed stamps are unchanged.",
+  "core_retirement": "Only Core-initiated content-change retirement calls closure(entries, roots, {units:true}): expand every reached unit and continue through consumers transitively. Apply roots plus the returned IDs, upgrading owner/closure stamps to permanent content-changed, preserving existing permanent stamps; lifecycle IDs list only changed stamps. Owner retirement uses the default per-record closure.",
+  "fork_units": "The carrier, every linked record and the carrier anchor as a target are copied whole or not at all. Per-record author/target eligibility is computed first, then any ineligible unit member excludes the entire unit. The test-only reopen driver models time.completed being cleared by reused session.step.started, not a full event replay.",
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
     "packages/plugin/src/effect/acf-context.ts",
@@ -43,7 +45,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "72d5783de9808eeb1470addef34bbb4b94bdd508d9afae9c2e6cacca431ceb08"
+      "sha256": "c62cfc31a582c2f27a4f4913c0ea5b3d196a5b8034b85d3fee4b1e5c5078553b"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -59,11 +61,11 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "7f63346cd4e859fc801fba3e9bb62cbde758bd08c78a093e45c71741feb75429"
+      "sha256": "05b7648ed1b4cff84fda63c6f94d20c923c64007ca0829e86b1a940820cec04d"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
-      "sha256": "14aff183288e333e57f5b04a1100a375293574350d848cd7750e9e246cee5d74"
+      "sha256": "3a14489574515e4323f4b081fb59862d1b30a3d4660f93db49e640d4a848f515"
     },
     {
       "path": "packages/core/src/acf/context/labels.ts",
@@ -71,7 +73,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "c255ceb101dd46a9cbd052f624152f6cf74f9f2d809bcffe419c07a72ddf02d5"
+      "sha256": "31e2353988c2b2152662a91d6d3ebd51d88b2659ba1ae9aa49dfd8ca09aad45d"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -83,7 +85,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fork.ts",
-      "sha256": "f110c8a38d40ead0451453371c519f3dc7551bbee14ee6a753ad32ed26eff250"
+      "sha256": "5bc44441b37bc5b4f3a0b7f9a3030e8b0e98bc24b8b499214803b194c495bda9"
     },
     {
       "path": "packages/core/test/acf/context/population.ts",
@@ -91,11 +93,11 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "cdc370e216047945c119da72158dfc29a414e5a7ae1b5a5ec433c38974ca5dd3"
+      "sha256": "4a50ea3780eb2fc231208f70ad0dcf976b3cc607b24c23b0ef3e8c08b44be712"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "af970ff823a5487130aca38564d4e6443a4a4fa9554e9dd61cbfbb7db74bedf7"
+      "sha256": "a9554279d220672112afd8907310888ed03a418fc75f3a8ce400066121dde7c2"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -111,7 +113,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "f85fc425cd3fde8297faf4dd70b6e35b48ea820e79bedb19f9db5f15b40d1eb6"
+      "sha256": "cd7ddf7af9820361a47261ac38b63e54c9389ea7116cfd18adbfab43843ef65a"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",
