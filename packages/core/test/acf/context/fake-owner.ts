@@ -1,5 +1,11 @@
 import { CONTEXT_API_VERSION } from "../../../../plugin/src/promise/acf-context.js"
-import type { FloorResult, OwnerHooks, Projection, RegisterInput } from "../../../../plugin/src/promise/acf-context.js"
+import type {
+  ContextNoticePolicy,
+  FloorResult,
+  OwnerHooks,
+  Projection,
+  RegisterInput,
+} from "../../../../plugin/src/promise/acf-context.js"
 
 export type Action<T> =
   | { readonly kind: "return"; readonly value: T; readonly delay?: number }
@@ -16,6 +22,7 @@ export function scripted(
   } = {},
 ) {
   const calls: { hook: keyof OwnerHooks; input: unknown }[] = []
+  const notices: ContextNoticePolicy[] = []
   const positions = { preRender: 0, project: 0, floor: 0, prepared: 0, lifecycle: 0 }
   const run = async <T>(
     hook: keyof OwnerHooks,
@@ -36,12 +43,15 @@ export function scripted(
     api: CONTEXT_API_VERSION,
     owns: async () => true,
     hooks: {
-      preRender: (value) => run("preRender", value, input.preRender, undefined),
+      preRender: (value) => {
+        notices.push(value.notices)
+        return run("preRender", value, input.preRender, undefined)
+      },
       project: (value) => run("project", value, input.project, { figure: 0, overTrigger: false }),
       floor: (value) => run("floor", value, input.floor, {}),
       prepared: (value) => run("prepared", value, input.prepared, undefined),
       lifecycle: (value) => run("lifecycle", value, input.lifecycle, undefined),
     },
   }
-  return { registration, calls }
+  return { registration, calls, notices }
 }

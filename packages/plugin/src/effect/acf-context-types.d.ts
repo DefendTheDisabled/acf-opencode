@@ -88,7 +88,9 @@ export type ContextRecord = RecordBase &
   )
 export type Author =
   | { readonly kind: "tool-call"; readonly messageID: SessionMessage.ID; readonly callID: string }
+  /** Outside the floor, Core binds the newest row that is not an assistant without time.completed (projector.ts:208). */
   | { readonly kind: "preparation" }
+  /** The same stored predicate as preparation; the floor instead binds its loaded snapshot tail. */
   | { readonly kind: "operator" }
   | { readonly kind: "import"; readonly anchor: SessionMessage.ID }
 export type ImportAuthor =
@@ -221,12 +223,19 @@ export interface Reading {
   readonly seq: number
   readonly tokens: TokenUsage.Info
 }
+/** Restated structurally: importing effect/session.ts here would leave the portable C0 export. */
+export type ContextNoticePolicy = {
+  readonly requestOnly: "allow" | "refuse"
+  readonly source: "user" | "plugin" | "default"
+}
 export interface PreRenderFacts {
   readonly sessionID: Session.ID
   readonly agent: Agent.ID
   readonly model: Model.Ref
   readonly apiModelID: string
   readonly revision: Revision
+  /** Policy of this serving request, available before the session context event exists. */
+  readonly notices: ContextNoticePolicy
   readonly capacity: {
     readonly context: number
     readonly input: number

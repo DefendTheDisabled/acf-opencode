@@ -34,6 +34,7 @@ export interface ValidationInput {
   readonly entries: readonly RecordEntry[]
   readonly owner: string
   readonly newest: number
+  /** Core binds the newest row that is not an assistant without time.completed: upstream projector.ts:208's stored settledness predicate. */
   readonly bound?: StoredRow
   /** Session-wide kickoff/newest metadata per goalID, not merely goal rows in the target subset. */
   readonly goals: readonly GoalRow[]

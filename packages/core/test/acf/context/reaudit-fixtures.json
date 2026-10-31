@@ -47,6 +47,24 @@
   ],
   "cases": [
     {
+      "name": "prerender-owner-reads-serving-notice-policy",
+      "slice": "M1b",
+      "rows": ["msg_user"],
+      "steps": [
+        {
+          "op": "preRender",
+          "notices": { "requestOnly": "refuse", "source": "user" },
+          "expect": { "requestOnly": "refuse", "source": "user" }
+        },
+        {
+          "op": "preRender",
+          "notices": { "requestOnly": "allow", "source": "plugin" },
+          "expect": { "requestOnly": "allow", "source": "plugin" }
+        },
+        { "op": "preRender", "expect": { "requestOnly": "allow", "source": "default" } }
+      ]
+    },
+    {
       "name": "fork-excludes-omit-with-an-uncopied-target",
       "slice": "M1c",
       "enroll": false,

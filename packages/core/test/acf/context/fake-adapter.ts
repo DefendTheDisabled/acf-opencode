@@ -34,6 +34,7 @@ export function fakeAdapter(): ContractAdapter {
     const harness: Harness = {
       ...host,
       sessionID,
+      notices: () => owner.notices,
       events: () =>
         owner.calls.filter((entry) => entry.hook === "lifecycle").map((entry) => entry.input as LifecycleEvent),
       drive: {

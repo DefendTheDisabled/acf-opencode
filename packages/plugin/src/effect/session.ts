@@ -34,6 +34,12 @@ export interface SessionRequest {
   options: SessionRequestOptions
 }
 
+/** ACF CP-ocp-075: policy for the request's serving model, not the session's original selection. */
+export interface NoticePolicy {
+  readonly requestOnly: "allow" | "refuse"
+  readonly source: "user" | "plugin" | "default"
+}
+
 export interface SessionContext extends SessionRequest {
   readonly agent: Agent.ID
   tools: Record<string, { description: string; input: JsonSchema.JsonSchema }>

@@ -36,6 +36,7 @@ export type {
   ViewOptions,
   BodiesOptions,
   Reading,
+  ContextNoticePolicy,
   PreRenderFacts,
   Source,
   Sources,

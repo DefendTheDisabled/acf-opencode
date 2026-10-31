@@ -495,6 +495,10 @@
             "commits": [{ "authorMessageID": "msg_fork_33" }]
           }
         },
+        {
+          "op": "bodies",
+          "expect": [{ "id": "msg_fork_1" }, { "id": "msg_fork_2" }, { "id": "msg_fork_3" }, { "id": "msg_fork_33" }]
+        },
         { "op": "readings", "since": 2, "expect": [{ "assistantMessageID": "msg_fork_3", "seq": 3 }] },
         { "op": "readings", "since": 3, "expect": [] },
         {

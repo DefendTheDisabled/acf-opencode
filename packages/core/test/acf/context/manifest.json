@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.11 (d42c6273), C0 re-audit fixes",
+  "contract": "CP-ocp-097 C0 freeze delta Q-U/Q-V/N-1, lead's post-b610 request and uncommitted CP sections 3.3/3.6",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -15,6 +15,7 @@
   "typecheck_scope": "Separate consumer-only tree using the published AI/schema declarations, strict/bundler/skipLibCheck and Node types. These are the seven packages TypeScript loads files from; AI's declared dependency closure also installs unused SDKs. IsAny checks need wrong-value and real-package identity controls to detect unresolved-import error types. Runtime portability remains a separate effect/schema-only proof.",
   "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
   "native_fixture_fidelity": "The fake has a small structural window predicate, not an AI implementation. The outer native-fidelity.ts instrument compares it against the real upstream AI codec on every fixture native window, including malformed controls. No upstream AI source is exported; real Core uses upstream replayable().",
+  "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
     "packages/plugin/src/effect/acf-context.ts",
@@ -40,7 +41,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "d87f23cf2eef07079c4605e84b43e1d47c45fe7f4be5d0e830d14f783699577b"
+      "sha256": "4ce634f9aee2ed0206628917b1dc522739f2216a605abf6efb403ccaa1b8fb86"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -48,7 +49,7 @@
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "f496a5d147f5369877b5677d9ce1db17c44af8a167e6023554064caaa82a6eb4"
+      "sha256": "4dad5e783a81f3e423cbaa116c7192eafc2d6c442303d9f900ed57dd56d5a635"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
@@ -56,7 +57,7 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "a4b06a769f19945fa3084c1ecf568b49b9f672678592a0049383aac8595e8810"
+      "sha256": "1d27a87210773730e00433749a97d2d51dff873794247d00b00a127bdece4106"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
@@ -72,11 +73,11 @@
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
-      "sha256": "16c366d3684a17dd57409a80947c4a22dacb09a0e12300d8a3c629e249c91bf5"
+      "sha256": "db8b4e57fe1120e95db88a40263a8391bda929ae16f30c44ffec7ac486ae588b"
     },
     {
       "path": "packages/core/test/acf/context/fake-adapter.ts",
-      "sha256": "a6d81481d4c3ee20f70d01a4cb79a63081721fa9184b0ca6479c46c2cff65141"
+      "sha256": "322e00572cec11e9f723c7fb07d5038b9657c5306bd273058e203b1eecfaac98"
     },
     {
       "path": "packages/core/test/acf/context/fork.ts",
@@ -88,7 +89,7 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "d85a17cbe3591a0bc105e7fbe6fa15766b3e6b97b346fe28581196c8fa2e7232"
+      "sha256": "83dbb28469c9e2aaeded03abb3083e315b4eb01def1644a3944810e6f1e22e46"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
@@ -104,11 +105,11 @@
     },
     {
       "path": "packages/core/test/acf/context/consumer-fixtures.json",
-      "sha256": "c2a2240be92e706b868d4601739b9719110d3f2e7f5f455d6aef9fe2ee43a535"
+      "sha256": "31e1ed7485cfa574c8508cc2f58e70108e9d4dddc20b8df5c1869c89793d9826"
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "92b0e026358fa59a87ae14b487d78d569194d96c2aca15265dd9420bc4f89ca0"
+      "sha256": "660c3da3b847919e0d98cc0e8df057e49befde0271797cf5f44310c3c3cf0af8"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

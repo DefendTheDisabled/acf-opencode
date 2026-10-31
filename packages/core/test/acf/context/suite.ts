@@ -6,6 +6,7 @@ import type {
   ImportCommitInput,
   Boundary,
   ContextDomain,
+  ContextNoticePolicy,
   FloorInput,
   FloorResult,
   FloorOutcome,
@@ -31,6 +32,7 @@ export const facts = (revision = 0, sessionID = SESSION): PreRenderFacts => ({
   model: { id: "model", providerID: "test" } as PreRenderFacts["model"],
   apiModelID: "model",
   revision,
+  notices: { requestOnly: "allow", source: "default" },
   capacity: { context: 100000, input: 90000, output: 10000, auto: false, buffer: 2000, ceiling: 95000 },
 })
 export const template = fixtures.template
@@ -94,6 +96,7 @@ export interface Harness {
   readonly scriptFloor: (value: FloorResult) => void
   readonly invalidations: () => number
   readonly events: () => readonly LifecycleEvent[]
+  readonly notices: () => readonly ContextNoticePolicy[]
   readonly drive: {
     readonly enroll: (facts: PreRenderFacts) => Promise<boolean>
     readonly bound: (id: SessionMessage.ID | undefined) => void
@@ -134,6 +137,7 @@ interface Step {
   readonly unchanged?: boolean
   readonly presented?: boolean
   readonly since?: number
+  readonly notices?: ContextNoticePolicy
 }
 
 export function summarize(message: PresentedMessage) {
@@ -229,6 +233,8 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
           if (!parent) continue
           equal(record.createdSeq, parent.createdSeq, `${name}: copied createdSeq`)
           equal(record.anchorSeq, parent.anchorSeq, `${name}: copied anchorSeq`)
+          equal(record.authorSeq, parent.authorSeq, `${name}: copied authorSeq`)
+          equal(record.meta, parent.meta, `${name}: copied opaque meta`)
         }
         state.watermark = Math.max(
           0,
@@ -252,7 +258,8 @@ export async function runContracts(adapter: ContractAdapter, slice?: string) {
         continue
       }
       if (step.op === "preRender") {
-        await host.drive.preRender(facts(0, session))
+        await host.drive.preRender({ ...facts(0, session), ...(step.notices ? { notices: step.notices } : {}) })
+        if (step.expect !== undefined) match(host.notices().at(-1), step.expect, `${name}: owner-observed policy`)
         continue
       }
       if (step.op === "reading") {
