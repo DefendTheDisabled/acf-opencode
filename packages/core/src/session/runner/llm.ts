@@ -159,6 +159,7 @@ const layer = Layer.effect(
                         model,
                         initial: history.initial,
                         messages: history.messages,
+                        ...(history.presentation ? { presentation: history.presentation } : {}),
                       },
                     })
                   }).pipe(
@@ -354,8 +355,8 @@ const layer = Layer.effect(
           tools: loaded.tools,
           initial: loaded.initial,
           messages: rows,
-          identities: loaded.labels !== undefined,
-          items: loaded.items,
+          identities: loaded.presentation !== undefined,
+          items: loaded.presentation?.items,
         })
         const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
@@ -365,7 +366,7 @@ const layer = Layer.effect(
           reused: preparation.reused,
           sources: transcript.sources,
           identities: transcript.identities,
-          labels: loaded.labels,
+          labels: loaded.presentation?.labels,
           session: loaded.session,
           agent: loaded.agent.id,
           model: loaded.model,
@@ -467,7 +468,16 @@ const layer = Layer.effect(
             // The Session is about to go idle, which leaves the background summary time to finish.
             if (!outcome.needsContinuation)
               yield* compaction.precompute(
-                store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
+                SessionHistory.loadPresentedEntries(db, sessionID, "latest").pipe(
+                  Effect.map((history) => ({
+                    ...loaded,
+                    messages: history.entries.map((entry) => entry.message),
+                    presentation: history.presentation,
+                    watermark:
+                      history.presentation?.watermark ??
+                      history.entries.reduce((high, entry) => Math.max(high, entry.seq), 0),
+                  })),
+                ),
               )
             return outcome.needsContinuation
           }),

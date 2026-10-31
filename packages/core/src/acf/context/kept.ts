@@ -30,19 +30,20 @@ export const facts = (rows: readonly PresentedRow[], entries: readonly RecordEnt
   return {
     seqs: new Map(rows.map((row) => [row.message.id, row.seq])),
     units: records
-      .flatMap((entry): Unit[] =>
+      .flatMap((entry): (Unit & { readonly createdSeq: number })[] =>
         entry.record.kind === "carrier" && entry.anchorSeq !== undefined
           ? [
               {
                 id: `ctx_${entry.record.id}`,
                 anchor: entry.record.anchor,
                 seq: entry.anchorSeq,
+                createdSeq: entry.createdSeq,
                 spans: spans.get(entry.record.id) ?? [],
               },
             ]
           : [],
       )
-      .sort((a, b) => a.seq - b.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+      .sort((a, b) => a.seq - b.seq || a.createdSeq - b.createdSeq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
   }
 }
 

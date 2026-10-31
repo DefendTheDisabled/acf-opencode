@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Message } from "@opencode/ai/effect"
+import { Media, Message } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -200,4 +200,30 @@ test("Core media rewrites carry identity without reassigning hook-created messag
   const after = SessionModelRequest.unsupportedParts([before], model.capabilities, "test", sources)
   expect(ContextIdentity.current(after, sources).get(before)).toEqual(sources.get(before))
   expect(ContextIdentity.current([Message.user("new")], sources).size).toBe(0)
+})
+
+test("actual Core media clones retain the source and label; an identical unsourced hook addition does not", () => {
+  const raw = rows().find((row) => row.message.id === "msg_user")!
+  const before = Message.user({ type: "media", media: Media.base64("aGVsbG8=", "image/png"), filename: "image.png" })
+  const added = Message.user({ type: "media", media: Media.base64("aGVsbG8=", "image/png"), filename: "image.png" })
+  const sources = new Map<Message, Source>([[before, { row: raw.message.id }]])
+  const after = SessionModelRequest.unsupportedParts([before, added], model.capabilities, "test", sources)
+  expect(after[0]).not.toBe(before)
+  expect(after[1]).not.toBe(added)
+  expect(JSON.stringify(after[0])).toContain("Cannot read")
+  const labels = plan([raw], ordinals([raw]), template)
+  const labeled = ContextIdentity.apply(after, labels, sources)
+  const text = (message: Message) =>
+    message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+  expect(text(labeled[0]!)).toContain(labels[0]!.text)
+  expect(text(labeled[1]!)).not.toContain(labels[0]!.text)
+  expect(ContextIdentity.current(labeled, sources).get(labeled[0]!)).toEqual({ row: raw.message.id })
+  expect(ContextIdentity.current(labeled, sources).has(labeled[1]!)).toBe(false)
+  const allowed = SessionModelRequest.unsupportedParts(
+    [before],
+    { ...model.capabilities, input: ["text", "image"] },
+    "test",
+    sources,
+  )
+  expect(allowed[0]).toBe(before)
 })

@@ -32,6 +32,9 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { project as projectContext } from "./acf/context/real-fixture"
 import { Session } from "@opencode/core/session"
 import { Location } from "@opencode/core/location"
 import { Project } from "@opencode/core/project"
@@ -567,7 +570,7 @@ const insertSession = (id: Session.ID, overrides?: Partial<typeof SessionTable.$
       .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : Effect.die(`session missing: ${id}`))))
   })
 
-const loaded = (session: Session.Info, messages: readonly SessionMessage.Info[]) => ({
+const loaded = (session: Session.Info, messages: readonly PresentedMessage[]) => ({
   session,
   messages,
   model: resolved,
@@ -801,6 +804,72 @@ it.effect("summary updates include the retained tail in compaction hooks and the
     ])
   }),
 )
+
+for (const carrier of [false, true])
+  it.effect(`D26 real load cuts before the whole unit and later keeps its stored anchor (carrier=${carrier})`, () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const bus = yield* Bus.Service
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) => editor.configure({ keep: 1_000 }))
+      // An otherwise identical missing-facts control reproduces the old cut; no source mutation is needed.
+      for (const facts of [true, false]) {
+        requests = []
+        const id = Session.ID.make(`ses_d26_${carrier}_${facts}`)
+        const session = yield* insertSession(id)
+        const first = carrier
+          ? SessionMessage.CompactionCompleted.make({
+              id: SessionMessage.ID.create(),
+              type: "compaction",
+              status: "completed",
+              reason: "manual",
+              summary: "previous checkpoint",
+              metadata: { recent: "old kept text" },
+              time: { created: DateTime.makeUnsafe(0) },
+            })
+          : textUser("older exchange")
+        const anchor = textUser("omitted original anchor")
+        const kept = carrier ? measured("omitted assistant", 0) : textUser(`retained request ${"x".repeat(760_000)}`)
+        const answer = measured(carrier ? `retained answer ${"x".repeat(760_000)}` : "retained answer", 0)
+        yield* storeMessages(id, [first, anchor, kept, answer])
+        yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
+        expect(
+          (yield* projectContext(
+            { db, bus, sessionID: id, rows: [] },
+            {
+              author: { kind: "operator" },
+              records: [
+                { kind: "carrier", id: "c", anchor: anchor.id, text: "D26 compression carrier" },
+                { kind: "omit", id: "o", intervals: [{ lo: 2, hi: 3 }], keep: carrier ? [] : [kept.id], unit: "c" },
+              ],
+            },
+          )).rejected,
+        ).toEqual([])
+        const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
+        expect(shown.presentation).toBeDefined()
+        const context: SessionContext.Loaded = {
+          ...loaded(
+            session,
+            shown.entries.map((entry) => entry.message),
+          ),
+          presentation: facts ? shown.presentation : undefined,
+        }
+        const inputID = SessionMessage.ID.create()
+        yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
+        expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
+        expect(requests).toHaveLength(1)
+        expect(JSON.stringify(requests[0]!.messages).includes("D26 compression carrier")).toBe(!facts)
+        const raw = yield* SessionHistory.load(db, id, "latest")
+        expect(raw[0]?.metadata?.keepID).toBe(facts ? anchor.id : carrier ? undefined : kept.id)
+        if (!facts) continue
+        const rebuilt = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
+        expect(rebuilt.presentation?.population.kept?.from).toBe(2)
+        expect(rebuilt.entries[0]?.message.metadata?.recent).toContain("D26 compression carrier")
+        expect(rebuilt.entries[0]?.message.metadata?.recent).toContain(carrier ? "retained answer" : "retained request")
+        expect(rebuilt.entries[0]?.message.metadata?.recent).not.toContain("omitted original anchor")
+      }
+    }),
+  )
 
 it.effect("summary compaction past the ceiling keeps the conversation unchanged while the window fits", () =>
   Effect.gen(function* () {

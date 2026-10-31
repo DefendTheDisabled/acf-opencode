@@ -26,9 +26,8 @@ import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
-import type { LabelPlan } from "../acf/context/labels.js"
-import type { ItemPositions } from "../acf/context/identity.js"
-import type { ContextKept } from "../acf/context/kept.js"
+import { ContextLoad } from "../acf/context/load.js"
+import { ContextStore } from "../acf/context/store.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
@@ -57,13 +56,11 @@ export interface Loaded {
   readonly selected?: SessionRunnerModel.Resolved
   /** The selected model's content-filter plan, when configured. */
   readonly plan?: FilterPlan
-  /** The highest `seq` among the history entries this request consumes. */
+  /** Stored tail seq, including a row hidden by context records. */
   readonly watermark?: number
   readonly initial: ReadonlyArray<Instructions.Rendered>
   readonly messages: ReadonlyArray<PresentedMessage>
-  readonly labels?: readonly LabelPlan[]
-  readonly items?: ItemPositions
-  readonly kept?: ContextKept.Facts
+  readonly presentation?: ContextLoad.Presentation
   readonly tools: Tool.Snapshot
 }
 
@@ -260,6 +257,11 @@ const layer = Layer.effect(
         selection.session.id,
         selection.instructions,
         resolved.served.ref,
+        ContextLoad.enroll(db, {
+          sessionID: selection.session.id,
+          agent: selection.agent.id,
+          model: resolved.served.ref,
+        }),
       )
       return {
         session: selection.session,
@@ -267,9 +269,11 @@ const layer = Layer.effect(
         model: resolved.served,
         selected: resolved.selected,
         plan: resolved.plan,
-        watermark: history.entries.reduce((high, entry) => Math.max(high, entry.seq), 0),
+        watermark:
+          history.presentation?.watermark ?? history.entries.reduce((high, entry) => Math.max(high, entry.seq), 0),
         initial: history.initial,
         messages: history.entries.map((entry) => entry.message),
+        ...(history.presentation ? { presentation: history.presentation } : {}),
         tools: selection.tools,
       }
     })
@@ -300,6 +304,7 @@ export const node = makeLocationNode({
     Agent.node,
     Model.node,
     Database.node,
+    ContextStore.node,
     InstructionBuiltIns.node,
     InstructionDiscovery.node,
     InstructionEntry.node,

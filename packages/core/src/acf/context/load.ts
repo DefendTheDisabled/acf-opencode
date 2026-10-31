@@ -18,6 +18,7 @@ import { ContextSelection } from "./selection.js"
 import { ContextOrdinals } from "./ordinals.js"
 import { ContextIdentity } from "./identity.js"
 import { plan } from "./labels.js"
+import { ContextOwners } from "./owners.js"
 
 export type RecentRow = { readonly seq: number; readonly message: StoredRow["message"] | SessionStored.User }
 export interface Presentation {
@@ -40,14 +41,50 @@ export interface Source {
   readonly observe: (boundary: number, rows: readonly StoredRow[], shown: readonly StoredRow[]) => void
 }
 
-export type Metadata = ContextStore.StoredRecord & ContextSelection.Record
+export type Metadata = ContextStore.SelectionRecord & ContextSelection.Record
+/** Management reads may already have the metadata and exact bodies they return to the caller. */
+export interface Snapshot {
+  readonly records: readonly Metadata[]
+  readonly entries?: readonly RecordEntry[]
+}
 
-/** Caller supplies the one metadata read. Its adapter waits for M1a's resolved omission metadata. */
+export const metadata = (records: readonly ContextStore.SelectionRecord[]): Metadata[] =>
+  records.map((record) => {
+    if (record.kind !== "omit") return { ...record, kind: record.kind, omission: undefined }
+    if (!record.omission) throw new Error(`Missing context omission geometry: ${record.id}`)
+    return { ...record, kind: "omit", omission: record.omission }
+  })
+
+/** Phase B supplies the owner service. An absent runtime owner never disables durable presentation. */
+export const enroll = Effect.fn("ContextLoad.enroll")(function* (
+  db: Database.Interface["db"],
+  input: ContextOwners.EnrollmentInput,
+) {
+  const owners = yield* Effect.serviceOption(ContextOwners.Service)
+  return owners._tag === "Some" ? yield* owners.value.enroll(input) : yield* ContextStore.session(db, input.sessionID)
+})
+
+/** All reads run in the caller's history transaction, including an optional enrollment call. */
+export const open = Effect.fn("ContextLoad.open")(function* (
+  db: Database.Interface["db"],
+  sessionID: Session.ID,
+  enrollment?: Effect.Effect<ContextStore.SessionState | undefined>,
+  snapshot?: Snapshot,
+) {
+  const state = enrollment ? yield* enrollment : yield* ContextStore.session(db, sessionID)
+  if (state?.owner === undefined || state.releasedSeq !== undefined) return
+  const records = snapshot?.records ?? metadata(yield* ContextStore.selections(db, sessionID))
+  if (!state.template && !records.some((record) => !record.masked)) return
+  return yield* build(db, sessionID, state, records, snapshot?.entries)
+})
+
+/** Caller supplies the one lean metadata read; no covered-ID arrays or historical bodies enter this path. */
 export const build = Effect.fn("ContextLoad.build")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
   state: ContextStore.SessionState,
   records: readonly Metadata[],
+  supplied?: readonly RecordEntry[],
 ) {
   const tail = yield* db
     .select({
@@ -70,11 +107,16 @@ export const build = Effect.fn("ContextLoad.build")(function* (
   const bodies = (rows: readonly RecentRow[], window: SeqInterval) => {
     const ids = new Set(rows.map((row) => row.message.id))
     const selected = ContextSelection.active(records, window).filter((record) => {
-      if (record.kind === "replace" || record.kind === "dropItem") return record.targets.some((id) => ids.has(id))
+      if (record.kind === "replace" || record.kind === "dropItem")
+        return record.target !== undefined && ids.has(record.target)
       if (record.kind === "omit")
         return record.omission.intervals.some((span) => span.lo <= window.hi && span.hi >= window.lo)
       return true
     })
+    if (supplied) {
+      const ids = new Set(selected.map((record) => record.id))
+      return Effect.succeed(supplied.filter((entry) => ids.has(entry.record.id)))
+    }
     return ContextStore.entries(
       db,
       sessionID,

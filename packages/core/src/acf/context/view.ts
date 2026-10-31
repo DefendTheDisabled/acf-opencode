@@ -1,13 +1,25 @@
 export * as ContextView from "./view.js"
 
-import { asc, eq, sql } from "drizzle-orm"
+import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
-import type { ViewRow } from "@opencode/plugin/effect/acf-context"
+import type {
+  BodiesOptions,
+  PresentedMessage,
+  RecordView,
+  View,
+  ViewOptions,
+  ViewRow,
+} from "@opencode/plugin/effect/acf-context"
 import type { Database } from "../../database/database.js"
 import { SessionMessageTable } from "../../session/sql.js"
 import { keepOnly } from "./validate.js"
+import { ContextStore } from "./store.js"
+import { ContextLoad } from "./load.js"
+import { ContextOrdinals } from "./ordinals.js"
+import { ContextPopulation } from "./population.js"
+import { SessionHistory } from "../../session/history.js"
 
 export interface Key {
   readonly id: SessionMessage.ID
@@ -57,3 +69,113 @@ export function describe(rows: readonly Key[], ordinals: ReadonlyMap<string, num
     ...(ordinals.get(row.id) === undefined ? {} : { ordinal: ordinals.get(row.id)! }),
   }))
 }
+
+/** Public record view is intentionally narrower than the private Store read shape. */
+const record = (row: ContextStore.StoredRecord): RecordView => {
+  const {
+    owner: _owner,
+    commitRev: _revision,
+    commitOrdinal: _ordinal,
+    anchorTime: _time,
+    omission: _omission,
+    entry: _entry,
+    ...view
+  } = row
+  return view
+}
+
+export const view = Effect.fn("ContextView.view")(function* (
+  db: Database.Interface["db"],
+  sessionID: Session.ID,
+  options: ViewOptions,
+): Effect.fn.Return<View> {
+  if (options.presented && options.boundary === undefined)
+    return yield* Effect.die(new Error("A presented read requires a Boundary"))
+  return yield* db
+    .transaction(() =>
+      Effect.gen(function* () {
+        const state = yield* ContextStore.session(db, sessionID)
+        const records = yield* ContextStore.records(db, sessionID, { bodies: options.bodies })
+        const raw = yield* keys(db, sessionID)
+        const ordinals = yield* ContextOrdinals.resolve(db, sessionID, raw)
+        const described = describe(raw, ordinals)
+        const snapshot: ContextLoad.Snapshot = {
+          records: ContextLoad.metadata(
+            records.filter((row) => !row.retired).map((row) => ({ ...row, target: row.targets[0] })),
+          ),
+          ...(options.bodies ? { entries: records.map((row) => row.entry!) } : {}),
+        }
+        const shown = options.presented
+          ? yield* SessionHistory.presentedEntries(db, sessionID, options.boundary, Effect.succeed(state), snapshot)
+          : undefined
+        const stored = new Map(described.map((row) => [row.id, row]))
+        const carriers = new Map(
+          records.filter((row) => row.kind === "carrier").map((row) => [`ctx_${row.id}`, row.anchorSeq!]),
+        )
+        const rows = shown
+          ? shown.entries.map(
+              (entry): ViewRow =>
+                stored.get(entry.message.id) ?? {
+                  id: entry.message.id,
+                  type: entry.message.type,
+                  seq: carriers.get(entry.message.id) ?? entry.seq,
+                  keepOnly: false,
+                },
+            )
+          : described
+        const population =
+          options.boundary === undefined
+            ? undefined
+            : (yield* ContextPopulation.select(db, sessionID, options.boundary)).population
+        return {
+          revision: state?.revision ?? 0,
+          ...(state?.owner ? { owner: state.owner } : {}),
+          released: state?.releasedSeq !== undefined,
+          ...(state?.fork ? { fork: state.fork } : {}),
+          ...(population ? { population } : {}),
+          rows,
+          records: records.map(record),
+          commits: (yield* ContextStore.commits(db, sessionID)).filter(
+            (commit) => options.since === undefined || commit.revision > options.since,
+          ),
+          template: state?.template ?? null,
+          ...(state?.state ? { state: state.state } : {}),
+        } satisfies View
+      }),
+    )
+    .pipe(Effect.orDie)
+})
+
+export const bodies = Effect.fn("ContextView.bodies")(function* (
+  db: Database.Interface["db"],
+  sessionID: Session.ID,
+  ids: readonly SessionMessage.ID[] | undefined,
+  options: BodiesOptions,
+): Effect.fn.Return<readonly PresentedMessage[]> {
+  if (options.presented && options.boundary === undefined)
+    return yield* Effect.die(new Error("A presented read requires a Boundary"))
+  if (ids?.length === 0) return []
+  if (options.presented) {
+    const shown = yield* SessionHistory.loadPresented(db, sessionID, options.boundary)
+    const selected = ids === undefined ? undefined : new Set<string>(ids)
+    return selected ? shown.filter((message) => selected.has(message.id)) : shown
+  }
+  return yield* db
+    .transaction(() =>
+      Effect.gen(function* () {
+        const rows = yield* db
+          .select()
+          .from(SessionMessageTable)
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, sessionID),
+              ids === undefined ? undefined : inArray(SessionMessageTable.id, [...ids]),
+            ),
+          )
+          .orderBy(asc(SessionMessageTable.seq))
+          .all()
+        return yield* SessionHistory.decodeMessageRows(db, rows)
+      }),
+    )
+    .pipe(Effect.orDie)
+})

@@ -31,6 +31,7 @@ import { AnthropicMessages, OpenAIResponses } from "@opencode/ai/protocols"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { RequestExecutor } from "@opencode/ai/route"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
+import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { Database } from "@opencode/core/database/database"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -824,7 +825,7 @@ const rebaselineSources = (s: Scenario) =>
     read: Effect.sync(() => s.systemBaseline),
     render: { initial: String, changed: (_previous, current) => current, removed: () => "removed" },
   })
-const instructionRows = (messages: ReadonlyArray<SessionMessage.Info>) =>
+const instructionRows = (messages: ReadonlyArray<PresentedMessage>) =>
   messages.filter(
     (message): message is SessionMessage.System =>
       message.type === "system" && message.metadata?.notice === "instructions",

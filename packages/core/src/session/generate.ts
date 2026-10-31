@@ -43,6 +43,8 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       tools: selection.tools,
       initial: history.initial,
       messages: history.messages,
+      identities: history.presentation !== undefined,
+      items: history.presentation?.items,
     })
     const prepared = yield* context.request.generate({
       session: selection.session,
@@ -50,6 +52,9 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       model,
       tools: selection.tools,
       system: transcript.system,
+      sources: transcript.sources,
+      identities: transcript.identities,
+      labels: history.presentation?.labels,
       // The prompt is for this request only, flagged so the cache breakpoint stays on the session's prefix
       // (CP-ocp-063). The pending instruction update is not flagged: the next turn stores it as a durable row.
       messages: [

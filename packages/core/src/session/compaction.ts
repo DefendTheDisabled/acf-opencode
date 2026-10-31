@@ -467,7 +467,7 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
-      const split = splitConversation(messages, keep, background ? undefined : context.kept)
+      const split = splitConversation(messages, keep, background ? undefined : context.presentation?.kept)
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -612,7 +612,7 @@ export const layer = Layer.effect(
       const send = (request: LLMRequest) => {
         if (ai.canCompact(request, { mechanism: "trigger" })) {
           return Effect.gen(function* () {
-            const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
+            const history = yield* SessionHistory.loadPresented(db, context.session.id, "local")
             const retained = recentUserMessages(history, context.model, keep)
             const response = yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
@@ -948,6 +948,9 @@ export const layer = Layer.effect(
         tools: context.tools,
         system: base.system,
         messages: base.messages,
+        sources: base.sources,
+        identities: base.identities,
+        labels: context.presentation?.labels,
         webSocket,
         inputTokens: { measured: budget, estimated: 0 },
       })
@@ -1093,6 +1096,8 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Pres
     tools: context.tools,
     initial: context.initial,
     messages,
+    identities: context.presentation !== undefined,
+    items: context.presentation?.items,
   })
 
 /**

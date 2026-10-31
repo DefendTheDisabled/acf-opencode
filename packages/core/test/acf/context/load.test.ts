@@ -9,9 +9,10 @@ import type { ContextRecord } from "@opencode/plugin/effect/acf-context"
 import { ContextLoad } from "@opencode/core/acf/context/load"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextPopulation } from "@opencode/core/acf/context/population"
+import { ContextRecords } from "@opencode/core/acf/context/records"
 import { SessionHistory } from "@opencode/core/session/history"
 import { present } from "@opencode/core/acf/context/present"
-import { contains } from "@opencode/core/acf/context/intervals"
+import { validate, goals } from "@opencode/core/acf/context/validate"
 import { testEffect } from "../../lib/effect"
 import { fixtureRows, template } from "./suite"
 import { graph, observe, seed } from "./real-fixture"
@@ -19,56 +20,32 @@ import { graph, observe, seed } from "./real-fixture"
 const it = testEffect(graph)
 const b = Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("b") })
 
-// Fixture-only bridge until M1a supplies committed selection metadata. Production never reads bodies to select.
 const metadata = Effect.fn(function* (host: Effect.Success<ReturnType<typeof seed>>) {
-  const records = yield* ContextStore.records(host.db, host.sessionID, { bodies: true, unretired: true })
-  return records.map((entry): ContextLoad.Metadata => {
-    if (entry.kind !== "omit") return { ...entry, kind: entry.kind, omission: undefined }
-    if (entry.entry?.effective.kind !== "omit") throw new Error("missing fixture omit")
-    return {
-      ...entry,
-      kind: "omit",
-      omission: {
-        intervals: entry.entry.effective.intervals,
-        keep: (entry.entry.effective.keep ?? []).flatMap((id) =>
-          host.rows.filter((row) => row.message.id === id).map((row) => row.seq),
-        ),
-      },
-    }
-  })
+  return ContextLoad.metadata(yield* ContextStore.selections(host.db, host.sessionID))
 })
 const commit = Effect.fn(function* (host: Effect.Success<ReturnType<typeof seed>>, records: readonly ContextRecord[]) {
   const state = (yield* ContextStore.session(host.db, host.sessionID))!
   const author = host.rows.reduce((left, right) => (left.seq > right.seq ? left : right))
+  const input = { base: state.revision, author: { kind: "operator" as const }, records, retire: [] }
+  const checked = validate(input, {
+    rows: host.rows,
+    entries: (yield* ContextStore.records(host.db, host.sessionID, { bodies: true })).map((row) => row.entry!),
+    owner: "icm",
+    newest: author.seq,
+    bound: author,
+    goals: goals(host.rows),
+    commits: (yield* ContextStore.commits(host.db, host.sessionID)).length,
+  })
+  expect(checked.rejected).toEqual([])
   yield* host.bus.publish(AcfContextEvent.Committed, {
     sessionID: host.sessionID,
     owner: "icm",
     base: state.revision,
     author: { kind: "operator", messageID: author.message.id, seq: author.seq },
-    records: records.map((record) => {
-      const anchor = record.kind === "carrier" ? host.rows.find((row) => row.message.id === record.anchor) : undefined
-      return {
-        id: record.id,
-        kind: record.kind,
-        body: record,
-        targets:
-          record.kind === "omit"
-            ? host.rows.filter((row) => contains(record.intervals, row.seq)).map((row) => row.message.id)
-            : record.kind === "carrier"
-              ? [record.anchor]
-              : record.kind === "replace" || record.kind === "dropItem"
-                ? [record.target.messageID]
-                : [],
-        authorMessageID: author.message.id,
-        authorSeq: author.seq,
-        anchorSeq: anchor?.seq,
-        anchorTime: anchor?.message.time.created,
-      }
-    }),
-    retire: [],
-    closure: [],
+    records: ContextRecords.resolve(checked.records, host.rows),
+    ...ContextRecords.retire(input, checked),
     supersede: [],
-    normalized: [],
+    normalized: checked.normalized,
   })
 })
 

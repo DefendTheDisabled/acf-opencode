@@ -1,7 +1,9 @@
 import type { Model } from "@opencode/schema/model"
-import type { LabelOrdinal, LabelTemplate, StoredRow } from "@opencode/plugin/effect/acf-context"
+import type { SessionMessage } from "@opencode/schema/session-message"
+import type { LabelOrdinal, LabelTemplate, PresentedRow, StoredRow } from "@opencode/plugin/effect/acf-context"
 import { present, type PresentOptions } from "@opencode/core/acf/context/present"
 import { ordinals, plan } from "@opencode/core/acf/context/labels"
+import type { LabelPlan } from "@opencode/core/acf/context/labels"
 import { ContextIdentity } from "@opencode/core/acf/context/identity"
 import type { RecordEntry } from "@opencode/core/acf/context/validate"
 import { toLLMMessagesWithSources } from "@opencode/core/session/runner/to-llm-message"
@@ -15,16 +17,38 @@ export function render(input: {
   readonly imported?: readonly LabelOrdinal[]
   readonly options?: Omit<PresentOptions, "template">
   readonly providerMetadataKey?: string
+  readonly ordinals?: ReadonlyMap<SessionMessage.ID, number | undefined>
 }) {
   const rows = present(input.rows, input.records, { ...input.options, template: input.template })
-  const labels = plan(rows, ordinals(input.rows, input.imported), input.template)
+  const labels = plan(rows, input.ordinals ?? ordinals(input.rows, input.imported), input.template)
+  return {
+    rows,
+    labels,
+    ...convert({
+      rows,
+      labels,
+      model: input.model,
+      providerMetadataKey: input.providerMetadataKey,
+      items: ContextIdentity.items(input.rows.map((row) => row.message)),
+    }),
+  }
+}
+
+/** Already-presented variant, used to check the actual selective loader without presenting its products twice. */
+export function convert(input: {
+  readonly rows: readonly PresentedRow[]
+  readonly labels: readonly LabelPlan[]
+  readonly model: Model.Ref
+  readonly items: ContextIdentity.ItemPositions
+  readonly providerMetadataKey?: string
+}) {
   const converted = toLLMMessagesWithSources(
-    rows.map((row) => row.message),
+    input.rows.map((row) => row.message),
     input.model,
     input.providerMetadataKey,
     true,
-    ContextIdentity.items(input.rows.map((row) => row.message)),
+    input.items,
   )
-  const messages = ContextIdentity.apply(converted.messages, labels, converted.identities)
-  return { rows, labels, messages, sources: ContextIdentity.current(messages, converted.identities) }
+  const messages = ContextIdentity.apply(converted.messages, input.labels, converted.identities)
+  return { messages, sources: ContextIdentity.current(messages, converted.identities) }
 }

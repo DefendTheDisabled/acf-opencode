@@ -14,7 +14,9 @@ import { SessionRecentText } from "./recent-text.js"
 import { SessionMessageTable, SessionPartTable } from "./sql.js"
 import { SessionStored } from "./stored.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
-import type { ContextLoad } from "../acf/context/load.js"
+import { ContextLoad } from "../acf/context/load.js"
+import type { ContextStore } from "../acf/context/store.js"
+import type { PresentedRow } from "@opencode/plugin/effect/acf-context"
 
 type DatabaseService = Database.Interface["db"]
 
@@ -193,20 +195,19 @@ export const messageEntries = Effect.fnUntraced(function* (
   MessageDecodeError
 > {
   const compaction = yield* latestCompaction(db, sessionID, boundary, before)
-  const rows = source?.rows
-    ? yield* source.rows(compaction?.seq ?? 0)
-    : yield* db
-        .select()
-        .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, sessionID),
-            compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
-          ),
-        )
-        .orderBy(asc(SessionMessageTable.seq))
-        .all()
-        .pipe(Effect.orDie)
+  const read = db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+      ),
+    )
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+  const rows = yield* source?.rows ? source.rows(compaction?.seq ?? 0) : read
   const decoded = yield* Effect.forEach(
     yield* SessionBlob.hydrate(db, yield* withParts(db, rows)),
     (row) => decodeMessageRow(row).pipe(Effect.map((message) => ({ seq: row.seq, message }))),
@@ -257,21 +258,20 @@ const withRecentText = Effect.fnUntraced(function* (
     .get()
     .pipe(Effect.orDie)
   if (!start) return entries
-  const rows = source?.rows
-    ? yield* source.rows(start.seq, first.seq - 1)
-    : yield* db
-        .select()
-        .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, sessionID),
-            gte(SessionMessageTable.seq, start.seq),
-            lt(SessionMessageTable.seq, first.seq),
-          ),
-        )
-        .orderBy(asc(SessionMessageTable.seq))
-        .all()
-        .pipe(Effect.orDie)
+  const read = db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        gte(SessionMessageTable.seq, start.seq),
+        lt(SessionMessageTable.seq, first.seq),
+      ),
+    )
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+  const rows = yield* source?.rows ? source.rows(start.seq, first.seq - 1) : read
   // The recent text names attachments by mime and name only, so their bytes are never read.
   const ordered = source?.rows ? [...rows].sort((a, b) => a.seq - b.seq) : rows
   const kept = yield* Effect.forEach(yield* withParts(db, ordered), decodeStoredRow, { concurrency: 1 })
@@ -293,7 +293,38 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
 })
 
-const retired = (message: SessionMessage.Info) =>
+export interface Presented {
+  readonly entries: readonly PresentedRow[]
+  readonly presentation?: ContextLoad.Presentation
+}
+
+export const presentedEntries = Effect.fn("SessionHistory.presentedEntries")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  boundary: Boundary,
+  enrollment?: Effect.Effect<ContextStore.SessionState | undefined>,
+  snapshot?: ContextLoad.Snapshot,
+): Effect.fn.Return<Presented, MessageDecodeError> {
+  const source = yield* ContextLoad.open(db, sessionID, enrollment, snapshot)
+  const entries = yield* messageEntries(db, sessionID, boundary, undefined, source?.source)
+  return source ? yield* source.render(entries) : { entries }
+})
+
+/** Bundled form keeps labels and provenance from the same read as the messages. */
+export const loadPresentedEntries = Effect.fn("SessionHistory.loadPresentedEntries")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  boundary: Boundary,
+) {
+  return yield* db.transaction(() => presentedEntries(db, sessionID, boundary)).pipe(Effect.orDie)
+})
+
+export const loadPresented = (db: DatabaseService, sessionID: SessionSchema.ID, boundary: Boundary) =>
+  loadPresentedEntries(db, sessionID, boundary).pipe(
+    Effect.map((result) => result.entries.map((entry) => entry.message)),
+  )
+
+const retired = (message: PresentedMessage) =>
   message.type === "system" &&
   message.metadata?.notice === "instructions" &&
   Boolean(message.metadata.instructionsRebaselined)
@@ -303,14 +334,16 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
   sessionID: SessionSchema.ID,
   instructions: Instructions.List,
   boundary: Boundary,
+  enrollment?: Effect.Effect<ContextStore.SessionState | undefined>,
 ) {
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
+        const shown = yield* presentedEntries(db, sessionID, boundary, enrollment)
         return {
           initial: yield* InstructionState.initial(db, sessionID, instructions),
-          entries: messages.filter((entry) => !retired(entry.message)),
+          entries: shown.entries.filter((entry) => !retired(entry.message)),
+          ...(shown.presentation ? { presentation: shown.presentation } : {}),
         }
       }),
     )
@@ -327,7 +360,8 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const messages = yield* messageEntries(db, sessionID, boundary)
+        const shown = yield* presentedEntries(db, sessionID, boundary)
+        const messages = shown.entries
         // An active assistant may contain an unresolved tool call, so only preview the settled prefix.
         const unsettled = messages.findIndex(
           (entry) => entry.message.type === "assistant" && entry.message.time.completed === undefined,
@@ -350,6 +384,7 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
           messages: kept,
           // Each pending text becomes its own row at the next preparation; date lines first.
           instructionUpdates: assembled.updates,
+          ...(shown.presentation ? { presentation: shown.presentation } : {}),
         }
       }),
     )

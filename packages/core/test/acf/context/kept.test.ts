@@ -3,6 +3,8 @@ import { DateTime } from "effect"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { ContextKept } from "@opencode/core/acf/context/kept"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import type { RecordEntry } from "@opencode/core/acf/context/validate"
+import { present } from "@opencode/core/acf/context/present"
 
 const anchor = SessionMessage.ID.make("msg_anchor")
 const carrier: PresentedMessage = {
@@ -27,3 +29,43 @@ test("D26: a stored kept row within a compression span moves to the unit start",
   expect(ContextKept.cut(kept)).toEqual({ keepID: kept.id, cutID: kept.id })
   expect(ContextKept.cut(undefined, facts)).toEqual({ keepID: undefined, cutID: undefined })
 })
+
+for (const first of ["z", "a"] as const)
+  test(`D26: same-anchor cut follows actual carrier order, not record-ID order (${first})`, () => {
+    const kept = { ...carrier, id: SessionMessage.ID.make("msg_kept") }
+    const record = (id: string, createdSeq: number): RecordEntry[] => {
+      const product = { kind: "carrier" as const, id, anchor, text: `carrier ${id}` }
+      const omit = {
+        kind: "omit" as const,
+        id: `omit_${id}`,
+        intervals: [{ lo: 10, hi: 20 }],
+        keep: [kept.id],
+        unit: id,
+      }
+      const metadata = {
+        owner: "icm",
+        authorMessageID: anchor,
+        authorSeq: 25,
+        createdSeq,
+        supersedes: [],
+        anchorSeq: 10,
+        anchorTime: DateTime.makeUnsafe(0),
+      }
+      return [
+        { ...metadata, record: product, effective: product },
+        { ...metadata, record: omit, effective: omit, unit: id },
+      ]
+    }
+    const entries = [...record("z", first === "z" ? 26 : 27), ...record("a", first === "a" ? 26 : 27)]
+    const shown = present(
+      [
+        { seq: 10, message: { ...kept, id: anchor } },
+        { seq: 15, message: kept },
+      ],
+      entries,
+    )
+    expect(shown.map((row) => row.message.id)).toEqual(
+      first === "z" ? ["ctx_z", "ctx_a", kept.id] : ["ctx_a", "ctx_z", kept.id],
+    )
+    expect(ContextKept.cut(kept, ContextKept.facts(shown, entries))).toEqual({ keepID: anchor, cutID: `ctx_${first}` })
+  })

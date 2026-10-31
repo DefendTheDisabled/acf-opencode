@@ -6,6 +6,8 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { Project } from "@opencode/schema/project"
 import { AbsolutePath } from "@opencode/schema/schema"
 import type { StoredRow } from "@opencode/plugin/effect/acf-context"
+import type { CommitInput } from "@opencode/plugin/effect/acf-context"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -16,6 +18,8 @@ import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sq
 import { ProjectTable } from "@opencode/core/project/sql"
 import { EventSequenceTable } from "@opencode/core/event/sql"
 import { ContextStore } from "@opencode/core/acf/context/store"
+import { ContextRecords } from "@opencode/core/acf/context/records"
+import { validate, goals } from "@opencode/core/acf/context/validate"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { equal } from "./suite"
@@ -88,6 +92,60 @@ export const seed = Effect.fn(function* (rows: readonly StoredRow[], sessionID =
     "real fixture seed fidelity",
   )
   return { db, bus, sessionID, rows }
+})
+
+export type Host = Effect.Success<ReturnType<typeof seed>>
+
+export const read = Effect.fn(function* (host: Host) {
+  const stored = yield* host.db
+    .select()
+    .from(SessionMessageTable)
+    .where(eq(SessionMessageTable.session_id, host.sessionID))
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+  const messages = yield* SessionHistory.decodeMessageRows(host.db, stored)
+  return stored.map((row, index): StoredRow => ({ seq: row.seq, message: messages[index]! }))
+})
+
+/** Fixture seeding through the frozen validator and actual event/projector; NOT the phase-B commit service. */
+export const project = Effect.fn(function* (host: Host, input: Omit<CommitInput, "base">, bound?: SessionMessage.ID) {
+  const state = (yield* ContextStore.session(host.db, host.sessionID))!
+  const rows = yield* read(host)
+  const newest = rows.reduce<StoredRow | undefined>(
+    (latest, row) => (!latest || row.seq > latest.seq ? row : latest),
+    undefined,
+  )
+  if (!newest) throw new Error("A fixture commit requires a raw author")
+  const proposal: CommitInput = { ...input, base: state.revision }
+  const checked = validate(proposal, {
+    rows,
+    entries: (yield* ContextStore.records(host.db, host.sessionID, { bodies: true })).map((row) => row.entry!),
+    owner: state.owner!,
+    newest: newest.seq,
+    bound: bound ? rows.find((row) => row.message.id === bound) : newest,
+    goals: goals(rows),
+    commits: (yield* ContextStore.commits(host.db, host.sessionID)).length,
+  })
+  if (checked.rejected.length) return checked
+  const author = checked.records[0]
+  yield* host.bus.publish(AcfContextEvent.Committed, {
+    sessionID: host.sessionID,
+    owner: state.owner!,
+    base: state.revision,
+    author: {
+      kind: input.author.kind,
+      messageID: author?.authorMessageID ?? newest.message.id,
+      seq: author?.authorSeq ?? newest.seq,
+    },
+    records: ContextRecords.resolve(checked.records, rows),
+    ...ContextRecords.retire(proposal, checked),
+    supersede: input.supersede ?? [],
+    normalized: checked.normalized,
+    ...(input.state ? { state: input.state } : {}),
+    ...(input.delta === undefined ? {} : { delta: input.delta }),
+    ...(input.labels === undefined ? {} : { labels: input.labels }),
+  })
+  return checked
 })
 
 /** Observe both the Drizzle terminal reads and the raw-SQL path used by interval/count statements. */
