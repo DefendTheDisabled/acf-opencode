@@ -253,7 +253,7 @@ export const make = Effect.fn("ContextCommit.make")(function* (
               sessionID,
               state.owner,
               input,
-              input.author.kind === "preparation" ? boundSeq : undefined,
+              input.author?.kind === "preparation" ? boundSeq : undefined,
             )
             const result = prepared.validation
             if (result.rejected.length > 0) return { ok: false, rejected: result.rejected } as const

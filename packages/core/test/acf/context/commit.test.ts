@@ -122,6 +122,23 @@ it.effect(
     }),
 )
 
+for (const author of [undefined, null])
+  it.effect(`malformed author ${author} returns a schema rejection before bound-seq dispatch`, () =>
+    Effect.gen(function* () {
+      const calls: string[] = []
+      const f = yield* setup((_, reason) => Effect.sync(() => void calls.push(reason)))
+      const malformed = { base: f.state.revision, records: [], author } as unknown as CommitInput
+      expect(yield* f.commits.commit("plugin", f.id, malformed, f.second.durable.seq)).toEqual({
+        ok: false,
+        rejected: [{ code: "schema" }],
+      })
+      expect(yield* f.store.session(f.id)).toEqual(f.state)
+      expect(yield* f.store.records(f.id)).toEqual([])
+      expect(yield* f.store.commits(f.id)).toEqual([])
+      expect(calls).toEqual([])
+    }),
+  )
+
 it.effect(
   "commit waits for invalidation and keeps the session mutex through it; a queued same-base commit is stale",
   () =>
