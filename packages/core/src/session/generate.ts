@@ -45,6 +45,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       messages: history.messages,
       identities: history.presentation !== undefined,
       items: history.presentation?.items,
+      labels: history.presentation?.labels,
     })
     const prepared = yield* context.request.generate({
       session: selection.session,

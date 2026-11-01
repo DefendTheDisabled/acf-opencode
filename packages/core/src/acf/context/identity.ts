@@ -20,6 +20,23 @@ export const items = (rows: readonly PresentedMessage[]): ItemPositions =>
     ),
   )
 
+/** Label-specific placeholders: dropItem can empty only stored tool items, never an originally empty row. */
+export const emptied = (plan: readonly LabelPlan[], positions?: ItemPositions) => {
+  const trailing = new Set(plan.filter((item) => item.kind === "trailing").map((item) => item.messageID))
+  return (row: PresentedMessage, messages: Message[]): Message[] => {
+    if (
+      messages.length ||
+      row.type !== "assistant" ||
+      row.content.length ||
+      !positions?.get(row.id)?.size ||
+      !trailing.has(row.id)
+    )
+      return messages
+    // Hooks see the row at its original position; apply() adds its single label part afterwards.
+    return [Message.make({ id: row.id, role: "assistant", content: [] })]
+  }
+}
+
 /** A result has one absolute stored item; an aggregate assistant/native window is sourced to its row. */
 export const source = (row: PresentedMessage, message: Message, positions?: ItemPositions): Source => {
   const result = message.role === "tool" && message.content.length === 1 ? message.content[0] : undefined

@@ -957,7 +957,7 @@ it.effect("D26 Q4 no-cut keeps no tail and summarizes the whole shown exchange",
   }),
 )
 
-for (const mode of ["keep-all", "flatten", "shorten"] as const)
+for (const mode of ["keep-all", "flatten", "shorten", "summary-replaced"] as const)
   it.effect(`a carrier on the boundary checkpoint preserves previous-summary handling (${mode})`, () =>
     Effect.gen(function* () {
       requests = []
@@ -979,6 +979,10 @@ for (const mode of ["keep-all", "flatten", "shorten"] as const)
       expect((yield* projectContext({ db, bus, sessionID: id, rows: [] }, { author: { kind: "operator" }, records: [
         { kind: "carrier", id: "c", anchor: checkpoint.id, text: `BOUNDARY BLOCK SUMMARY${mode === "shorten" ? "b".repeat(600_000) : ""}` },
         { kind: "omit", id: "o", intervals: [{ lo: 1, hi: 2 }], unit: "c" },
+        ...(mode === "summary-replaced"
+          ? [{ kind: "replace" as const, id: "r", unit: "c", field: "text" as const,
+              target: { messageID: checkpoint.id }, value: "CHECKPOINT POINTER" }]
+          : []),
       ] })).rejected).toEqual([])
       const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
       expect(shown.entries.slice(0, 2).map((row) => row.message.id)).toEqual(["ctx_c", checkpoint.id])
@@ -992,7 +996,10 @@ for (const mode of ["keep-all", "flatten", "shorten"] as const)
         return
       }
       expect(requests[0]!.messages[0]?.id).toBe(checkpoint.id)
-      expect(JSON.stringify(requests[0]!.messages[0])).toContain(checkpoint.summary)
+      expect(JSON.stringify(requests[0]!.messages[0])).toContain(
+        mode === "summary-replaced" ? "CHECKPOINT POINTER" : checkpoint.summary,
+      )
+      if (mode === "summary-replaced") expect(JSON.stringify(requests[0]!.messages)).not.toContain(checkpoint.summary)
       expect(JSON.stringify(requests[0]!.messages[0])).not.toContain("old verbatim")
       const flattened = requests[0]!.messages[1]
       expect(flattened?.id).toBeUndefined()

@@ -17,6 +17,7 @@ import type { FileAttachment } from "@opencode/schema/prompt"
 import { SessionSnapshot } from "../snapshot-coverage.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { ContextIdentity } from "../../acf/context/identity.js"
+import type { LabelPlan } from "../../acf/context/labels.js"
 
 const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
 
@@ -343,14 +344,17 @@ export const toLLMMessagesWithSources = (
   providerMetadataKey: string = model.providerID,
   identities = true,
   positions?: ContextIdentity.ItemPositions,
+  labels: readonly LabelPlan[] = [],
 ) => {
-  const entries = messages.flatMap((row) =>
-    converted(row, model, providerMetadataKey).map((message) => ({
+  const complete = identities && labels.length ? ContextIdentity.emptied(labels, positions) : undefined
+  const entries = messages.flatMap((row) => {
+    const rendered = converted(row, model, providerMetadataKey)
+    return (complete?.(row, rendered) ?? rendered).map((message) => ({
       message,
       source: row.id,
       identity: identities ? ContextIdentity.source(row, message, positions) : undefined,
-    })),
-  )
+    }))
+  })
   return {
     messages: entries.map((entry) => entry.message),
     sources: entries.map((entry) => entry.source),

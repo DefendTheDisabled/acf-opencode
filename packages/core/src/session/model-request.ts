@@ -129,6 +129,7 @@ export const baseTranscript = (input: {
   readonly messages: ReadonlyArray<PresentedMessage>
   readonly identities?: boolean
   readonly items?: ContextIdentity.ItemPositions
+  readonly labels?: readonly LabelPlan[]
 }) => {
   const providerMetadataKey = input.model.model.route.providerMetadataKey ?? input.model.model.provider
   return {
@@ -150,6 +151,7 @@ export const baseTranscript = (input: {
       providerMetadataKey,
       input.identities ?? false,
       input.items,
+      input.labels,
     ),
   }
 }

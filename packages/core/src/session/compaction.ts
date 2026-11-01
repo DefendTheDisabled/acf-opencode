@@ -1116,6 +1116,7 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Pres
     messages,
     identities: context.presentation !== undefined,
     items: context.presentation?.items,
+    labels: context.presentation?.labels,
   })
 
 /**

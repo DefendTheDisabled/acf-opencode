@@ -231,3 +231,64 @@ test("actual Core media clones retain the source and label; an identical unsourc
   )
   expect(allowed[0]).toBe(before)
 })
+
+for (const policy of ["allow", "refuse"] as const)
+  it.effect(`Q-AD labels a drop-emptied placeholder after context hooks (${policy})`, () =>
+    Effect.gen(function* () {
+      const raw = fixtureRows().filter((row) => ["msg_user", "msg_error", "msg_tail"].includes(row.message.id))
+      const target = raw.find((row) => row.message.id === "msg_error")!
+      const record = { id: "d", kind: "dropItem" as const, target: { messageID: target.message.id, callID: "bad" } }
+      const shown = ContextPresentation.render(
+        raw,
+        [
+          {
+            record,
+            effective: record,
+            owner: "icm",
+            authorMessageID: raw.at(-1)!.message.id,
+            authorSeq: 100,
+            createdSeq: 101,
+            supersedes: [],
+          },
+        ],
+        { population: { lo: 0, hi: Number.MAX_SAFE_INTEGER }, lineage: new Map(), template },
+      )
+      const labels = plan(shown, ordinals(raw), template)
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          const empty = event.messages.find((message) => message.id === target.message.id)
+          expect(empty).toBeDefined()
+          expect(empty!.content).toEqual([])
+          event.messages.splice(1, 0, Message.user("unsourced insertion"))
+        }),
+      )
+      const converted = toLLMMessagesWithSources(
+        shown.map((row) => row.message),
+        ref,
+        undefined,
+        true,
+        ContextIdentity.items(raw.map((row) => row.message)),
+        labels,
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const result = yield* requests.primary({
+        session,
+        agent: Agent.ID.make("build"),
+        model,
+        system: [],
+        ...converted,
+        labels,
+        notices: { requestOnly: policy, source: "user" },
+      })
+      const empty = result.request.messages.find((message) => message.id === target.message.id)!
+      expect(empty.role).toBe("assistant")
+      expect(empty.content).toEqual([
+        { type: "text", text: labels.find((item) => item.messageID === target.message.id)!.text },
+      ])
+      expect(result.sources?.get(empty)).toEqual({ row: target.message.id })
+      const ids = result.request.messages.map((message) => message.id)
+      expect(ids.indexOf(target.message.id)).toBeGreaterThan(ids.indexOf("msg_user"))
+      expect(ids.indexOf(target.message.id)).toBeLessThan(ids.indexOf("msg_tail"))
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )

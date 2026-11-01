@@ -357,6 +357,7 @@ const layer = Layer.effect(
           messages: rows,
           identities: loaded.presentation !== undefined,
           items: loaded.presentation?.items,
+          labels: loaded.presentation?.labels,
         })
         const settings = yield* compaction.settings
         const prepared = yield* context.request.primary({
