@@ -11,6 +11,7 @@ import { ContextLoad } from "@opencode/core/acf/context/load"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextPopulation } from "@opencode/core/acf/context/population"
 import { ContextRecords } from "@opencode/core/acf/context/records"
+import { ContextSelection } from "@opencode/core/acf/context/selection"
 import { SessionHistory } from "@opencode/core/session/history"
 import { lineage, metadata as lineageMetadata } from "@opencode/core/acf/context/present"
 import { ContextPresentation } from "@opencode/core/acf/context/presentation"
@@ -228,5 +229,48 @@ it.effect("messageEntries explicitly restores seq order when the optional row so
     expect(supplied.seqs).toEqual([...supplied.seqs].sort((left, right) => right - left))
     expect(supplied.seqs).not.toEqual(expected.map((row) => row.seq))
     expect(selected).toEqual(expected)
+  }),
+)
+
+it.effect("withRecentText explicitly restores the kept-window order from a reversed source", () =>
+  Effect.gen(function* () {
+    const fixtures = fixtureRows()
+    const original = fixtures.find((row) => row.message.id === "msg_kept")!.message
+    const checkpoint = fixtures.find((row) => row.message.id === "msg_summary")!.message
+    if (original.type !== "synthetic" || checkpoint.type !== "compaction" || checkpoint.status !== "completed")
+      throw new Error("kept fixture shape")
+    const rows = ["first", "second", "third"].map((text, index) => ({
+      seq: 35 + index,
+      message: { ...original, id: SessionMessage.ID.make(`msg_reverse_kept_${index}`), text },
+    }))
+    const host = yield* seed([
+      ...rows,
+      {
+        seq: 40,
+        message: { ...checkpoint, metadata: { keepID: rows[0]!.message.id } },
+      },
+    ])
+    const supplied = { kept: [] as number[] }
+    const source: ContextLoad.Source = {
+      rows: (lo, hi) =>
+        ContextSelection.read(host.db, host.sessionID, [{ lo, hi: hi ?? Number.MAX_SAFE_INTEGER }]).pipe(
+          Effect.map((rows) => {
+            const reversed = rows.toReversed()
+            if (hi !== undefined) supplied.kept = reversed.map((row) => row.seq)
+            return reversed
+          }),
+        ),
+      // No downstream presentation sort may mask the history contract under test.
+      recent: (rows) => Effect.succeed(rows.map((row) => row.message)),
+      observe: () => {},
+    }
+    const selected = yield* SessionHistory.messageEntries(host.db, host.sessionID, "local", undefined, source)
+    expect(supplied.kept).toEqual([37, 36, 35])
+    const message = selected[0]!.message
+    if (message.type !== "compaction" || message.status !== "completed") throw new Error("missing checkpoint")
+    expect(message.metadata?.recent).toBe(
+      "[Synthetic context]: first\n\n[Synthetic context]: second\n\n[Synthetic context]: third",
+    )
+    expect(selected).toEqual(yield* SessionHistory.messageEntries(host.db, host.sessionID, "local"))
   }),
 )

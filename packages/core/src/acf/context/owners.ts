@@ -15,7 +15,10 @@ export interface EnrollmentInput {
   readonly agent: Agent.ID
   readonly model: Model.Ref
 }
-/** A claim may be skipped when the registry is empty; the history load reads durable state independently. */
+/** A released/reset row is returned, not silently reenrolled; explicit reenroll permits a later claim.
+ * undefined means unenrolled or not checked (no registered owner or a cached negative).
+ * Status must come from the stored row; the history load reads it independently.
+ */
 export type EnrollmentResult = ContextStore.SessionState | undefined
 export type Status = "active" | "absent" | "incompatible" | "failing" | "released"
 export interface Owner {
@@ -91,10 +94,10 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     succeeded: (id) => void failures.delete(id),
     enroll: Effect.fn("ContextOwners.enroll")(function* (input) {
       if (owners.size === 0) return
+      const key = JSON.stringify([input.sessionID, input.agent, input.model])
+      if (negative.has(key)) return
       const state = yield* store.session(input.sessionID)
       if (state?.owner !== undefined || state?.releasedSeq !== undefined) return state
-      const key = JSON.stringify([input.sessionID, input.agent, input.model])
-      if (negative.has(key)) return state
       const epoch = generation.value
       const failed = { value: false }
       for (const owner of [...owners.values()]) {

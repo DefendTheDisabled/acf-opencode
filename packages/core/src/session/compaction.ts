@@ -573,12 +573,16 @@ export const layer = Layer.effect(
         trigger.reason === "overflow"
           ? budget
           : Math.max(budget, summaryRoom(context.model.limit, prepared.request.generation?.maxTokens))
+      const cut =
+        !background && context.presentation
+          ? ContextKept.carry(split.cutID, context.presentation.kept, prepared.request.messages.map((message) => message.id))
+          : split.cutID
       const result = yield* deliver(
         trigger,
         prepared,
         budget - overhead,
         send,
-        { fit: fit - overhead, history: withoutTail(prepared.request, background ? undefined : split.cutID), measured },
+        { fit: fit - overhead, history: withoutTail(prepared.request, background ? undefined : cut), measured },
         () => Ref.get(started),
         background,
       )
@@ -791,8 +795,12 @@ export const layer = Layer.effect(
           .map((message) => flattenMessage(message, level))
           .filter(Boolean)
           .join("\n")
-      const exchanges = request.messages
-        .slice(end)
+      const exchanges = [
+        ...(summary
+          ? request.messages.slice(0, Math.max(0, end - 1)).filter((message) => message.id?.startsWith("ctx_"))
+          : []),
+        ...request.messages.slice(end),
+      ]
         .reduce<Message[][]>((groups, message) => {
           if ((message.role === "user" && message.requestOnly !== true) || groups.length === 0) groups.push([message])
           else groups[groups.length - 1].push(message)
