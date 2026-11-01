@@ -8,8 +8,7 @@ const it = testEffect(ContextFixture.layer)
 const contracts = M1cAdapter.sources.flatMap((source) =>
   source.cases.map((fixture) => ({ ...fixture, file: source.file })),
 )
-const deferred = (fixture: M1cAdapter.Contract, step: M1cAdapter.Step) =>
-  fixture.slice === "M2a" || ["preRender", "project", "floor", "prepared", "reading"].includes(step.op)
+const deferred = (step: M1cAdapter.Step) => ["preRender", "project", "floor", "prepared", "reading"].includes(step.op)
 
 test("assembly inventory names every frozen case and every still-external M2 passage/write", () => {
   expect(new Set(contracts.map((fixture) => fixture.name)).size).toBe(contracts.length)
@@ -23,7 +22,7 @@ test("assembly inventory names every frozen case and every still-external M2 pas
     steps: contracts.reduce((count, fixture) => count + fixture.steps.length, 0),
     external: contracts.flatMap((fixture) =>
       fixture.steps.flatMap((step, index) =>
-        deferred(fixture, step)
+        deferred(step)
           ? [
               {
                 case: fixture.name,
@@ -60,9 +59,7 @@ for (const fixture of contracts)
       })
       expect(result.name).toBe(fixture.name)
       if (fixture.name === "drop-emptied-row") expect(result.labelOnly).toBe(1)
-      expect(external).toEqual(
-        fixture.steps.flatMap((step, index) => (deferred(fixture, step) ? [{ index, op: step.op }] : [])),
-      )
+      expect(external).toEqual(fixture.steps.flatMap((step, index) => (deferred(step) ? [{ index, op: step.op }] : [])))
     }),
   )
 

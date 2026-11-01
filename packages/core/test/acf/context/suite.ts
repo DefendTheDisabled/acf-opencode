@@ -1,6 +1,7 @@
 import { Schema } from "effect"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { Session } from "@opencode/schema/session"
+import type { SessionInbox } from "@opencode/schema/session-inbox"
 import type {
   CommitInput,
   ImportCommitInput,
@@ -89,6 +90,14 @@ export const fixtureRows = (): StoredRow[] =>
     message: decodeRow(row.message),
   }))
 
+/** Minimal waiting-inbox metadata for revert drivers, not an encoded stored message row.
+ * enqueuedSeq orders enqueue events and is unique per session. */
+export interface WaitingEntry {
+  readonly id: SessionMessage.ID
+  readonly type: SessionInbox.Info["type"]
+  readonly enqueuedSeq: number
+}
+
 export interface Harness {
   readonly sessionID: Session.ID
   readonly domain: ContextDomain
@@ -100,7 +109,7 @@ export interface Harness {
   readonly drive: {
     readonly enroll: (facts: PreRenderFacts) => Promise<boolean>
     readonly bound: (id: SessionMessage.ID | undefined) => void
-    readonly revert: (boundary: number) => Promise<void>
+    readonly revert: (boundary: number, waiting?: readonly WaitingEntry[]) => Promise<void>
     readonly retire: (ids: readonly string[]) => Promise<void>
     readonly fork: (input: ForkInput) => Promise<Harness>
     readonly preRender: (facts: PreRenderFacts) => Promise<void>
@@ -140,6 +149,7 @@ interface Step {
   readonly presented?: boolean
   readonly since?: number
   readonly notices?: ContextNoticePolicy
+  readonly waiting?: readonly WaitingEntry[]
 }
 interface Fixture {
   readonly name: string
@@ -254,7 +264,7 @@ export async function runContracts(
         continue
       }
       if (step.op === "revert") {
-        await host.drive.revert(step.boundary as number)
+        await host.drive.revert(step.boundary as number, step.waiting)
         continue
       }
       if (step.op === "retire") {

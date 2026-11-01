@@ -28,6 +28,7 @@ import { applies, lineage, metadata, present, type PresentOptions } from "../../
 import { closure, goals, keepOnly, live, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
 import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
+import type { WaitingEntry } from "./suite.js"
 
 export interface Snapshot {
   rows: readonly StoredRow[]
@@ -417,7 +418,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       if ((owner && !state.released) || (owner && event.type === "release"))
         await call("lifecycle", () => owner!.hooks.lifecycle(event))
     },
-    async revert(boundary: number) {
+    async revert(boundary: number, waiting: readonly WaitingEntry[] = []) {
       const deleted = new Set(state.rows.filter((row) => row.seq >= boundary).map((row) => row.message.id))
       const removed = new Set(
         state.commits.filter((commit) => deleted.has(commit.authorMessageID)).map((commit) => commit.revision),
@@ -425,6 +426,10 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const assistants = state.rows
         .filter((row) => deleted.has(row.message.id) && row.message.type === "assistant")
         .map((row) => row.message.id)
+      const dropped = waiting
+        .filter((entry) => entry.type === "synthetic" && entry.enqueuedSeq >= boundary)
+        .toSorted((a, b) => a.enqueuedSeq - b.enqueuedSeq)
+        .map((entry) => entry.id)
       state.entries = state.entries
         .filter((entry) =>
           entry.record.kind === "replace" && entry.record.recoverable
@@ -443,7 +448,13 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         state.rows.some((row) => row.message.id === reading.assistantMessageID),
       )
       state.revision = next()
-      await drive.lifecycle({ type: "revert", sessionID: options.sessionID, boundary, deletedAssistantIDs: assistants })
+      await drive.lifecycle({
+        type: "revert",
+        sessionID: options.sessionID,
+        boundary,
+        deletedAssistantIDs: assistants,
+        droppedSyntheticIDs: dropped,
+      })
     },
     fork(input: ForkInput) {
       return fork(state, options.sessionID, input)

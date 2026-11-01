@@ -20,6 +20,8 @@ import type {
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Event } from "@opencode/schema/event"
 import type { Model } from "@opencode/schema/model"
+import { Project } from "@opencode/schema/project"
+import { AbsolutePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -46,10 +48,10 @@ import { present } from "@opencode/core/acf/context/present"
 import { goals, keepOnly, validate } from "@opencode/core/acf/context/validate"
 import { EventSequenceTable } from "@opencode/core/event/sql"
 import { SessionHistory } from "@opencode/core/session/history"
-import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { ContextFixture } from "./fixture.js"
 import type { ForkInput } from "./fork.js"
-import { equal, facts, fixtureRows, match, SESSION, summarize, template } from "./suite.js"
+import { equal, facts, fixtureRows, match, SESSION, summarize, template, type WaitingEntry } from "./suite.js"
 import { drain } from "../../lib/clock.js"
 import { convert, render } from "./a1.js"
 import fixtures from "./fixtures.json" with { type: "json" }
@@ -73,6 +75,7 @@ export interface Step {
   readonly unchanged?: boolean
   readonly since?: number
   readonly notices?: unknown
+  readonly waiting?: readonly { readonly id: string; readonly type: string; readonly enqueuedSeq: number }[]
 }
 export interface Contract {
   readonly name: string
@@ -715,8 +718,8 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
   for (const [index, step] of fixture.steps.entries()) {
     const name = `${fixture.name}/${index}:${step.op}`
     const host = state.host
-    if (options.assembly && !options.m2a && (step.op === "floor" || fixture.slice === "M2a")) {
-      options.external?.(index, step.op, "M2a floor/prepared call passage is not built")
+    if (options.assembly && !options.m2a && step.op === "floor") {
+      options.external?.(index, step.op, "M1 baseline witness excludes M2a floor call passage")
       continue
     }
     if (options.assembly && step.op === "bind") {
@@ -776,6 +779,35 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       const raw = yield* rows(host)
       const boundary = raw.find((row) => row.seq >= Number(step.boundary))
       if (!boundary) throw new BlockedCase(name, "upstream revert requires an existing boundary message")
+      const waiting = (step.waiting ?? []).map((entry): WaitingEntry => {
+        if (!["user", "synthetic", "compaction", "move"].includes(entry.type))
+          throw new Error(`Unknown waiting fixture type: ${entry.type}`)
+        return {
+          id: SessionMessage.ID.make(entry.id),
+          type: entry.type as WaitingEntry["type"],
+          enqueuedSeq: entry.enqueuedSeq,
+        }
+      })
+      if (waiting.length > 0)
+        yield* host.db
+          .insert(SessionInboxTable)
+          .values(
+            waiting.map((entry) => ({
+              id: entry.id,
+              session_id: host.id,
+              type: entry.type,
+              delivery: "queue" as const,
+              enqueued_seq: entry.enqueuedSeq,
+              payload:
+                entry.type === "move"
+                  ? { location: { directory: AbsolutePath.make("C:/cp097") }, projectID: Project.ID.global }
+                  : entry.type === "compaction"
+                    ? {}
+                    : { text: "waiting fixture" },
+            })),
+          )
+          .run()
+          .pipe(Effect.orDie)
       const event = yield* host.bus.publish(SessionEvent.RevertEvent.Committed, {
         sessionID: host.id,
         to: boundary.message.id,
@@ -791,6 +823,10 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           deletedAssistantIDs: raw
             .filter((row) => row.seq >= boundary.seq && row.message.type === "assistant")
             .map((row) => row.message.id),
+          droppedSyntheticIDs: waiting
+            .filter((entry) => entry.type === "synthetic" && entry.enqueuedSeq >= boundary.seq)
+            .toSorted((a, b) => a.enqueuedSeq - b.enqueuedSeq)
+            .map((entry) => entry.id),
         },
         "native revert pre-delete facts",
       )

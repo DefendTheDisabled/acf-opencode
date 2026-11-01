@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.26 Core lead N-1 ruling: no label for an assistant with a non-abort error and neither tools nor non-empty text; follows ICM-accepted bde7b0ec4b",
+  "contract": "CP-ocp-097 v0.28 (8bd9b2b4), Q-AJ2: required dropped waiting synthetic IDs in revert lifecycle; follows db902cbb71 without rebasing",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -25,6 +25,7 @@
   "fork_units": "The carrier, every linked record and the carrier anchor as a target are copied whole or not at all. Per-record author/target eligibility is computed first, then any ineligible unit member excludes the entire unit. The test-only reopen driver models time.completed being cleared by reused session.step.started, not a full event replay.",
   "v1_presentation_parity": "A drop-emptied assistant row stays empty for the trailing label plan only when template.emit is true; original empty rows are unchanged and stored ordinals never shift. Source stripping includes user.skills[].text when present and standalone skill.text. A text replace on completed compaction.summary without native.messages is the sole keep-only replacement exception: no ordinal, required same-commit carrier unit, all ordinary unit lifetime/applicability rules. Native windows and incomplete/failed compactions remain refused. Stripping precedes replacement; the stored checkpoint and its boundary roles remain intact.",
   "empty_error_labels": "Step.Failed stores SessionMessage.Assistant.error with a structured string type. Upstream interruption emits type=aborted. plan suppresses a label only if there are no tool items, no text item with text.length>0, and error!==undefined && error.type!==aborted. Aborted empty, no-error empty, reasoning-only no-error and errored non-empty-text rows keep existing placement. Stored ordinals never shift; finish is not the discriminator.",
+  "revert_waiting_synthetics": "LifecycleEvent.revert requires droppedSyntheticIDs beside deletedAssistantIDs. It lists every waiting synthetic entry deleted by that same revert (enqueued_seq >= boundary), unfiltered by producer; [] when none. boundary is the first deleted seq. The shared declaration is exported by Effect and Promise. Test-only drive.revert(boundary, waiting?) accepts minimal id/SessionInbox.Info.type/enqueuedSeq metadata, orders selected IDs by their session-unique enqueuedSeq, and changes no stored-row deletion semantics. The equality sample pins the literal CP/upstream >= comparison; live message and enqueue events have distinct durable seqs, so equality is not a producer-reachable state. M2a owns real-Core capture and its adapter's waiting seed; the two new M2a cases do not change frozen M1 case censuses.",
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
     "packages/plugin/src/effect/acf-context.ts",
@@ -50,7 +51,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "74d31f6e4d58aa7c0018e6a2cd82f397b9e7dfe1622462b40235ef344a71e0ed"
+      "sha256": "632cdf141ef913346f0a59de449b3d54c4fbe578f4820eca3457d5118decffe2"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -78,7 +79,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "31e2353988c2b2152662a91d6d3ebd51d88b2659ba1ae9aa49dfd8ca09aad45d"
+      "sha256": "41259bae56252ee5dba8ff8f66ab44866ab9b78bd0dfa02a0308884dd5542079"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -98,7 +99,7 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "1302415b0ed46bd05035ebfed62fd860e0cfe23c264b3056a66b46047d281b11"
+      "sha256": "1072214bef32246c78d9ea604d48532e615a9a8c0d7b64825d5db8342679a555"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
@@ -118,7 +119,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "ec69f28fea7a4783d93fec271819edfd7c383f7f0c45aaaadb1447a6e61e8d15"
+      "sha256": "f3c47961904d3d563302fbc1976922465cb215ea6e81286c6c08c384ac1acbc5"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",
