@@ -1,11 +1,12 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.25 (1fdc43ed): Q-AD/Q-AE/Q-AF presentation parity, preserving v0.20 lineage and unit atomicity",
+    "contract": "CP-ocp-097 v0.26 Core lead N-1 ruling: suppress only non-abort-errored empty assistant labels; preserve v0.25 presentation and v0.20 unit semantics",
     "producers": [
       "packages/core/src/session/message-updater.ts:176-187,247-289,427-475",
       "packages/core/src/session/projector.ts:189-256,738-748",
       "packages/core/src/session/prompt.ts:58-85",
+      "packages/core/src/session/runner/step.ts:62-63,205-225; message-updater.ts:276-294,382-403",
       "packages/plugin/src/effect/session.ts:48-58; packages/core/src/session/compaction.ts:863",
       "packages/core/src/session/history.ts:35-88,210-223"
     ],
@@ -318,6 +319,61 @@
         "summary": "Hook \u003cicm-id>b2\u003c/icm-id>",
         "native": { "fixture": "summary-hook" },
         "time": { "created": 170 }
+      }
+    },
+    {
+      "seq": 136,
+      "message": {
+        "id": "msg_empty_error",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [],
+        "finish": "error",
+        "error": { "type": "provider.internal", "message": "Provider failed after starting the assistant" },
+        "time": { "created": 136, "completed": 137 }
+      }
+    },
+    {
+      "seq": 137,
+      "message": {
+        "id": "msg_empty_abort",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [],
+        "finish": "error",
+        "error": { "type": "aborted", "message": "Step interrupted" },
+        "time": { "created": 137, "completed": 138 }
+      }
+    },
+    {
+      "seq": 138,
+      "message": {
+        "id": "msg_error_text",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [{ "type": "text", "text": "partial answer" }],
+        "finish": "error",
+        "error": { "type": "provider.internal", "message": "Provider failed after text" },
+        "time": { "created": 138, "completed": 139 }
+      }
+    },
+    {
+      "seq": 139,
+      "message": {
+        "id": "msg_error_reasoning_empty_text",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          { "type": "reasoning", "text": "partial reasoning", "time": { "created": 139, "completed": 139 } },
+          { "type": "text", "text": "" }
+        ],
+        "finish": "error",
+        "error": { "type": "provider.internal", "message": "Provider failed after starting text" },
+        "time": { "created": 139, "completed": 140 }
       }
     }
   ],
@@ -4137,6 +4193,83 @@
               "native": { "fixture": "summary-hook" }
             }
           ]
+        }
+      ]
+    },
+    {
+      "name": "non-abort-empty-error-has-no-label-without-renumbering-other-assistants",
+      "slice": "M1b",
+      "rows": [
+        "msg_reasoning",
+        "msg_empty_assistant",
+        "msg_empty_error",
+        "msg_empty_abort",
+        "msg_error_text",
+        "msg_error_reasoning_empty_text",
+        "msg_summary_later"
+      ],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "labels": [
+              { "messageID": "msg_reasoning", "kind": "trailing", "text": "\n\u003cicm-id>msg0000\u003c/icm-id>" },
+              {
+                "messageID": "msg_empty_assistant",
+                "kind": "trailing",
+                "text": "\n\u003cicm-id>msg0001\u003c/icm-id>"
+              },
+              { "messageID": "msg_empty_abort", "kind": "trailing", "text": "\n\u003cicm-id>msg0003\u003c/icm-id>" },
+              { "messageID": "msg_error_text", "kind": "trailing", "text": "\n\u003cicm-id>msg0004\u003c/icm-id>" },
+              { "messageID": "msg_summary_later", "kind": "trailing", "text": "\n\u003cicm-id>msg0006\u003c/icm-id>" }
+            ]
+          }
+        },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_reasoning", "ordinal": 0 },
+              { "id": "msg_empty_assistant", "ordinal": 1 },
+              { "id": "msg_empty_error", "ordinal": 2 },
+              { "id": "msg_empty_abort", "ordinal": 3 },
+              { "id": "msg_error_text", "ordinal": 4 },
+              { "id": "msg_error_reasoning_empty_text", "ordinal": 5 },
+              { "id": "msg_summary_later", "ordinal": 6 }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "labels": {
+              "emit": false,
+              "separator": "\n",
+              "open": "\u003cicm-id>",
+              "prefix": "msg",
+              "blockPrefix": "b",
+              "minDigits": 4,
+              "close": "\u003c/icm-id>"
+            }
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "present", "expect": { "labels": [] } },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "ordinal": 0 },
+              { "ordinal": 1 },
+              { "ordinal": 2 },
+              { "ordinal": 3 },
+              { "ordinal": 4 },
+              { "ordinal": 5 },
+              { "ordinal": 6 }
+            ]
+          }
         }
       ]
     },
