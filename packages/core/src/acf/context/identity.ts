@@ -4,6 +4,7 @@ import { Message } from "@opencode/ai/effect"
 import type { PresentedMessage, Source, Sources } from "@opencode/plugin/effect/acf-context"
 import type { LabelPlan } from "./labels.js"
 import type { SessionMessage } from "@opencode/schema/session-message"
+import { SessionRecentText } from "../../session/recent-text.js"
 
 export type ItemPositions = ReadonlyMap<SessionMessage.ID, ReadonlyMap<string, number>>
 export const items = (rows: readonly PresentedMessage[]): ItemPositions =>
@@ -20,13 +21,14 @@ export const items = (rows: readonly PresentedMessage[]): ItemPositions =>
     ),
   )
 
-/** A trailing plan can represent a row absent from conversion, except a non-abort failed provider turn. */
+/** A trailing plan can represent an unconverted row, but never a refused or non-abort failed provider turn. */
 export const unconverted = (plan: readonly LabelPlan[]) => {
   const trailing = new Set(plan.filter((item) => item.kind === "trailing").map((item) => item.messageID))
   return (row: PresentedMessage, messages: Message[]): Message[] => {
     if (
       messages.length ||
       row.type !== "assistant" ||
+      SessionRecentText.refused(row) ||
       (row.error !== undefined && row.error.type !== "aborted") ||
       !trailing.has(row.id)
     )
@@ -62,7 +64,18 @@ export function apply(messages: Message[], plan: readonly LabelPlan[], sources: 
       return source ? [[source.row, message] as const] : []
     }),
   )
-  return messages.map((message) => {
+  // Hooks and request-only tails have already run. Strip the whole terminal placeholder suffix, not real content.
+  const end = messages.findLastIndex((message) => {
+    const source = sources.get(message)
+    return (
+      message.role !== "assistant" ||
+      message.content.length > 0 ||
+      !source ||
+      !trailing.has(source.row) ||
+      last.get(source.row) !== message
+    )
+  })
+  return (end === messages.length - 1 ? messages : messages.slice(0, end + 1)).map((message) => {
     const source = sources.get(message)
     if (!source) return message
     const suffix = trailing.get(source.row)

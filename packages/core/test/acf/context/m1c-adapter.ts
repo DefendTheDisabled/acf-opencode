@@ -1004,7 +1004,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           equal(
             actual.messages.map((message) => message.id),
             ["msg_error", "msg_tail"],
-            `${name}: label-only turn keeps row order; originally empty assistant stays omitted`,
+            `${name}: label-only turn keeps row order; the terminal empty assistant is omitted`,
           )
         for (const [message, source] of actual.sources) {
           equal(actual.messages.includes(message), true, `${name}: current converter source`)

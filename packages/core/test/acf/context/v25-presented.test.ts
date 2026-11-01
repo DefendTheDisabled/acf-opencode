@@ -129,7 +129,7 @@ it.effect("N-1 never leaves an empty placeholder when the row has no trailing pl
 )
 
 for (const form of ["event", "finish-only"] as const)
-  it.effect(`N-1 refused rows follow the stored error field, never replaying diagnostic text (${form})`, () =>
+  it.effect(`P1 refused rows never get label-only turns or replay diagnostic text (${form})`, () =>
     Effect.gen(function* () {
       const original = fixtureRows().find((row) => row.message.id === "msg_empty_assistant")!
       if (original.message.type !== "assistant") throw new Error("assistant fixture")
@@ -162,16 +162,8 @@ for (const form of ["event", "finish-only"] as const)
         items: shown.presentation!.items,
         labels: shown.presentation!.labels,
       })
-      expect(result.messages.map((message) => message.id)).toEqual(
-        form === "event" ? [next.message.id] : [original.message.id, next.message.id],
-      )
-      if (form === "finish-only")
-        expect(result.messages[0]!.content).toEqual([
-          {
-            type: "text",
-            text: shown.presentation!.labels.find((item) => item.messageID === original.message.id)!.text,
-          },
-        ])
+      expect(result.messages.map((message) => message.id)).toEqual([next.message.id])
+      expect(result.messages.some((message) => message.role === "assistant")).toBe(false)
       expect(JSON.stringify(result.messages)).not.toContain("provider-refused diagnostic")
     }),
   )

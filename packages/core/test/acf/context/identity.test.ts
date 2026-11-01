@@ -7,6 +7,7 @@ import { Provider } from "@opencode/schema/provider"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
 import { Project } from "@opencode/schema/project"
+import { SessionMessage } from "@opencode/schema/session-message"
 import type { PresentedMessage, Source } from "@opencode/plugin/effect/acf-context"
 import { DateTime, Effect } from "effect"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -145,6 +146,78 @@ const transport = SessionModelTransport.Service.of({
   bind: () => ({ execute: () => Effect.die("unused") }),
   close: () => Effect.void,
   closeAll: Effect.void,
+})
+
+for (const after of ["nothing", "user", "request-only"] as const)
+  it.effect(`label-only turns use the final post-hook request position (${after})`, () =>
+    Effect.gen(function* () {
+      const raw = fixtureRows().filter((row) => row.message.id === "msg_empty_assistant")
+      const target = raw[0]!.message.id
+      const labels = plan(raw, ordinals(raw), template)
+      const converted = toLLMMessagesWithSources(
+        raw.map((row) => row.message),
+        ref,
+        undefined,
+        true,
+        undefined,
+        labels,
+      )
+      const observed: Message[][] = []
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          observed.push([...event.messages])
+          if (after === "user") event.messages.push(Message.user("user follows placeholder"))
+          if (after === "request-only") event.tail = [Message.user("request-only follows placeholder")]
+        }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const prepared = yield* requests.primary({
+        session,
+        agent: Agent.ID.make("build"),
+        model,
+        system: [],
+        ...converted,
+        labels,
+        notices: { requestOnly: "allow", source: "user" },
+      })
+      // Conversion must leave the decision until after hooks can append an ordinary or request-only user tail.
+      expect(observed[0]?.[0]).toMatchObject({ id: target, role: "assistant", content: [] })
+      const placeholder = prepared.request.messages.find((message) => message.id === target)
+      if (after === "nothing") {
+        expect(prepared.request.messages).toEqual([])
+        expect(prepared.sources?.size).toBe(0)
+        return
+      }
+      expect(placeholder).toMatchObject({ role: "assistant", content: [{ type: "text", text: labels[0]!.text }] })
+      expect(prepared.sources?.get(placeholder!)).toEqual({ row: target })
+      expect(prepared.request.messages.at(-1)?.role).toBe("user")
+      expect(prepared.request.messages.at(-1)?.requestOnly ?? false).toBe(after === "request-only")
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
+test("consecutive terminal label-only turns all drop, without changing unmanaged messages", () => {
+  const original = fixtureRows().find((row) => row.message.id === "msg_empty_assistant")!
+  const raw = [
+    original,
+    {
+      ...original,
+      seq: original.seq + 1,
+      message: { ...original.message, id: SessionMessage.ID.make("msg_terminal_second") },
+    },
+  ]
+  const labels = plan(raw, ordinals(raw), template)
+  const converted = toLLMMessagesWithSources(
+    raw.map((row) => row.message),
+    ref,
+    undefined,
+    true,
+    undefined,
+    labels,
+  )
+  expect(converted.messages).toHaveLength(2)
+  expect(ContextIdentity.apply(converted.messages, labels, converted.identities)).toEqual([])
+  expect(ContextIdentity.apply(converted.messages, [], converted.identities)).toBe(converted.messages)
 })
 
 for (const policy of ["allow", "refuse"] as const)
