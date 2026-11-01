@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test"
 import { LLMClient } from "@opencode/ai/route"
 import { Message, SystemPart } from "@opencode/ai"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -11,6 +12,8 @@ import { Session } from "@opencode/core/session"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContentFilter } from "@opencode/core/session/content-filter"
 import { SessionContext } from "@opencode/core/session/context"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Snapshot } from "@opencode/core/snapshot"
@@ -40,6 +43,7 @@ const state = Effect.gen(function* () {
     tool: false,
     called: false,
     calls: 0,
+    acquisitions: [] as Session.ID[],
     wire: [] as Array<{ model: string; ping: boolean }>,
     inspect: (_id: Session.ID): number => 0,
     entered: yield* Deferred.make<void>(),
@@ -88,6 +92,18 @@ const layer = Layer.unwrap(
       LayerNodePlatform.httpClient.replace(http),
       Snapshot.node.replace(Snapshot.noopLayer),
       ToolOutput.node.replace(outputs),
+      CacheHold.node.replace(
+        CacheHold.node.mapLayer((base) =>
+          Layer.effect(
+            CacheHold.Service,
+            Effect.map(CacheHold.Service, (holds) => ({
+              ...holds,
+              acquire: (id) =>
+                Effect.sync(() => void run.acquisitions.push(id)).pipe(Effect.andThen(holds.acquire(id))),
+            })),
+          ).pipe(Layer.provide(base)),
+        ),
+      ),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
           resolve: (session) => Effect.succeed(session.model?.id === "fallback" ? fallback : selected),
@@ -194,11 +210,53 @@ const ready = Effect.fnUntraced(function* (warmup = true) {
 })
 
 describe("enabled native runner cache-hold wiring", () => {
-  for (const mode of ["fresh", "initial", "retry", "fallback", "compacted"] as const)
+  for (const mode of ["fresh", "initial", "retry", "fallback", "compacted", "context-floor"] as const)
     it.effect(`runner ${mode} owns the held attempt and its cleanup`, () =>
       Effect.gen(function* () {
         const current = yield* ready(mode !== "fresh")
         const run = current.run
+        const acquired = run.acquisitions.filter((id) => id === current.root.id).length
+        const observed = { preRender: 0, project: 0, floor: 0, prepared: 0 }
+        if (mode === "context-floor") {
+          const original = yield* (yield* Bus.Service).publish(SessionEvent.Synthetic, {
+            sessionID: current.root.id,
+            text: "original context-floor target",
+          })
+          yield* (yield* ContextOwners.Service).register("fixture", {
+            owner: "icm",
+            api: 1,
+            owns: (id) => Effect.succeed(id === current.root.id),
+            labels: null,
+            hooks: {
+              preRender: () => Effect.sync(() => void observed.preRender++),
+              project: () => Effect.sync(() => ({ figure: (++observed.project, 100), overTrigger: true })),
+              floor: (facts) =>
+                Effect.sync(() => {
+                  observed.floor++
+                  return {
+                    commit: {
+                      base: facts.revision,
+                      records: [
+                        {
+                          id: "short",
+                          kind: "replace",
+                          field: "text",
+                          target: { messageID: SessionMessage.ID.fromEvent(original.id) },
+                          value: "short context-floor replacement",
+                        },
+                      ],
+                    },
+                  }
+                }),
+              prepared: (facts) =>
+                Effect.sync(() => {
+                  observed.prepared++
+                  expect(facts.floor).toEqual({ mode: "prepare", accepted: "commit" })
+                }),
+              lifecycle: () => Effect.void,
+            },
+          })
+        }
         run.cold = mode === "fresh"
         run.tool = true
         run.retry = mode === "retry" || mode === "fallback"
@@ -227,6 +285,19 @@ describe("enabled native runner cache-hold wiring", () => {
         const capture = current.holds.get(current.root.id)
         expect(capture?.expected).toBe(120)
         expect(current.holds.outstanding(current.root.id)).toBe(0)
+        if (mode === "context-floor") {
+          expect(observed).toEqual({ preRender: 2, project: 2, floor: 1, prepared: 1 })
+          expect(run.acquisitions.filter((id) => id === current.root.id).length - acquired).toBe(2)
+          expect(capture?.request.body._tag).toBe("Uint8Array")
+          if (capture?.request.body._tag === "Uint8Array") {
+            const body = new TextDecoder().decode(capture.request.body.body)
+            expect(current.originals).toHaveLength(2)
+            expect(body).toBe(current.originals.at(-1)!)
+            expect(body).toContain("short context-floor replacement")
+            expect(body).not.toContain("original context-floor target")
+          }
+          expect(JSON.stringify(yield* TestConsole.logLines)).toContain('"event":"armed"')
+        }
         expect(run.wire.at(-1)?.model).toBe(mode === "fallback" ? "fallback" : "claude-opus-5-5")
         yield* TestClock.adjust("50 minutes")
         yield* Deferred.await(run.holding)
