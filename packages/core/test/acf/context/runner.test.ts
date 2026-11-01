@@ -6,7 +6,9 @@ import type {
   PreparedInput,
   ProjectInput,
   OwnerHooks,
+  LabelTemplate,
 } from "@opencode/plugin/effect/acf-context"
+import type { Instance } from "@opencode/core/instance/service"
 import { Bus } from "@opencode/core/bus"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
@@ -15,7 +17,11 @@ import { Model } from "@opencode/core/model"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextFigure } from "@opencode/core/acf/context/figure"
+import { ContextHooks } from "@opencode/core/acf/context/hooks"
+import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextRelease } from "@opencode/core/acf/context/release"
+import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextReadings } from "@opencode/core/acf/context/readings"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { Session } from "@opencode/core/session"
@@ -34,6 +40,7 @@ import { handlerLayer } from "../../../../ai/test/lib/http"
 import { frames, model, outputs } from "../../fixture/cache-hold"
 import { makePluginRunnerTestLayer } from "../../plugin/fixture"
 import { testEffect } from "../../lib/effect"
+import { template } from "./suite"
 
 interface RunState {
   model: SessionRunnerModel.Resolved
@@ -104,12 +111,12 @@ const setup = Effect.fn(function* (originalText = "long original content") {
   const prepared: PreparedInput[] = []
   const contexts: Array<{ id: SessionMessage.ID | undefined; notices: PreRenderFacts["notices"] | undefined }> = []
   const overrides: { -readonly [K in keyof OwnerHooks]?: OwnerHooks[K] } = {}
-  const register = (custom: Partial<OwnerHooks> = {}) =>
+  const register = (custom: Partial<OwnerHooks> = {}, labels: LabelTemplate | null = null) =>
     owners.register("fixture", {
       owner: "icm",
       api: 1,
       owns: () => Effect.succeed(true),
-      labels: null,
+      labels,
       hooks: {
         preRender: (facts) => {
           before.push(facts)
@@ -167,6 +174,106 @@ const text = (request: LLMRequest) =>
   request.messages
     .flatMap((message) => message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
     .join("\n")
+
+it.effect("M2 assembly imports a frozen map, prepares and floors it, then meters release and fresh re-enrollment", () =>
+  Effect.gen(function* () {
+    const f = yield* setup("M3 imported original")
+    const second = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.session.id, text: "M3 kept original" })
+    const first = SessionMessage.ID.fromEvent(f.original.id)
+    const kept = SessionMessage.ID.fromEvent(second.id)
+    yield* f.register({}, template)
+    const imported = yield* f.commits.commit("fixture", f.session.id, {
+      base: 0,
+      author: { kind: "import", anchor: kept },
+      records: [
+        { id: "imported-carrier", kind: "carrier", anchor: first, text: "M3 frozen summary" },
+        {
+          id: "imported-omit",
+          kind: "omit",
+          intervals: [{ lo: f.original.durable.seq, hi: f.original.durable.seq }],
+          unit: "imported-carrier",
+        },
+      ],
+      groups: [{ author: { messageID: kept }, records: ["imported-carrier", "imported-omit"] }],
+      labelMap: [
+        { messageID: first, ordinal: 19 },
+        { messageID: kept, ordinal: 7 },
+      ],
+      state: { version: 1, blob: { imported: true } },
+      labels: template,
+    })
+    expect(imported.ok).toBe(true)
+    if (!imported.ok) throw new Error(JSON.stringify(imported.rejected))
+    f.overrides.project = () => Effect.succeed({ figure: 1000 - f.projects.length, overTrigger: true })
+    f.overrides.floor = (facts) =>
+      Effect.succeed({
+        commit: {
+          base: facts.revision,
+          records: [
+            {
+              id: "after-import",
+              kind: "replace",
+              field: "text",
+              target: { messageID: kept },
+              value: "M2 floored text",
+            },
+          ],
+        },
+      })
+    yield* f.prompt()
+    expect(f.before).toHaveLength(2)
+    expect(f.before[0]!.revision).toBe(imported.revision)
+    expect(f.before[1]!.revision).toBeGreaterThan(imported.revision)
+    expect(f.contexts).toHaveLength(2)
+    expect(f.projects).toHaveLength(2)
+    expect(f.floors).toHaveLength(1)
+    expect(f.prepared).toHaveLength(1)
+    expect(f.run.requests).toHaveLength(1)
+    expect(f.projects[0]!.assistantMessageID).toBe(f.projects[1]!.assistantMessageID)
+    expect(f.projects[0]!.attempt).toBe(f.projects[1]!.attempt)
+    expect(f.prepared[0]!.floor).toEqual({ mode: "prepare", accepted: "commit" })
+    expect(f.prepared[0]!.revision).toBe(f.before[1]!.revision)
+    expect(text(f.prepared[0]!.request)).toContain("M3 frozen summary")
+    expect(text(f.prepared[0]!.request)).toContain("M2 floored text")
+    expect(f.prepared[0]!.request.messages.find((message) => message.id === kept)?.content.at(-1)).toMatchObject({
+      type: "text",
+      text: "\n\u003cicm-id>msg0007\u003c/icm-id>",
+    })
+    expect(text(f.prepared[0]!.request)).toContain("\u003cicm-id>msg0020\u003c/icm-id>")
+    expect(text(f.prepared[0]!.request)).not.toContain("M3 imported original")
+    expect([...f.projects[1]!.sources.values()].some((source) => source.row === "ctx_imported-carrier")).toBe(true)
+    const view = yield* ContextView.view(f.db, f.session.id, { presented: false })
+    expect(view.rows.find((row) => row.id === first)?.ordinal).toBe(19)
+    expect(view.rows.find((row) => row.id === kept)?.ordinal).toBe(7)
+    const readings = yield* ContextReadings.read(f.db, f.session.id, {})
+    expect(readings).toHaveLength(1)
+    expect(readings[0]!.revision).toBe(f.prepared[0]!.revision)
+    expect(readings[0]!.attempt).toBe(f.prepared[0]!.attempt)
+    const figures = yield* ContextFigure.Service
+    const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
+    const release = yield* ContextRelease.make().pipe(
+      Effect.provideService(ContextOwners.Service, f.owners),
+      Effect.provideService(ContextHooks.Service, hooks),
+    )
+    const instances: Instance.Interface = {
+      live: () => Effect.succeed(true),
+      provide: () => (effect) =>
+        effect.pipe(
+          Effect.provideService(ContextFigure.Service, figures),
+          Effect.provideService(ContextRelease.Service, release),
+        ) as never,
+    }
+    expect((yield* ContextMeter.attach(instances, f.session)).acfContextFigure?.figure).toBe(998)
+    yield* release.release(f.session.id)
+    expect((yield* release.reenroll(f.session.id)).ok).toBe(true)
+    // The cache deliberately still contains 998; only the current enrollment gate prevents its resurrection.
+    expect(figures.get(f.session.id)?.figure).toBe(998)
+    expect((yield* ContextMeter.attach(instances, f.session)).acfContextFigure).toBeUndefined()
+    f.overrides.project = () => Effect.succeed({ figure: 321, overTrigger: false })
+    yield* f.prompt()
+    expect((yield* ContextMeter.attach(instances, f.session)).acfContextFigure?.figure).toBe(321)
+  }),
+)
 
 it.effect(
   "native prepare rerenders once with the same row/attempt and observes the final request and load revision",

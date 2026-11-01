@@ -13,6 +13,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextSnapshot } from "@opencode/core/acf/context/snapshot"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextLabelTable, ContextReadingTable } from "@opencode/core/acf/context/sql"
@@ -27,6 +28,7 @@ import { equal } from "./suite"
 import { testEffect } from "../../lib/effect"
 import { globalProjectNode } from "../../lib/project"
 import { promptLocationNode } from "../../fixture/prompt-location"
+import { convert } from "./a1"
 
 const it = testEffect(
   AppNodeBuilder.build(
@@ -89,6 +91,83 @@ const setup = Effect.fn(function* () {
     .run()
   return { ...f, transfer: yield* SessionTransfer.Service, sessions: yield* Session.Service, first, tail }
 })
+
+it.effect("M2 assembly roundtrips M3 records and nonmonotonic map, then forks with correct C-6 label bounds", () =>
+  Effect.gen(function* () {
+    const f = yield* ContextFixture.seed()
+    const sessions = yield* Session.Service
+    const transfer = yield* SessionTransfer.Service
+    const first = SessionMessage.ID.fromEvent(f.first.id)
+    const second = SessionMessage.ID.fromEvent(f.second.id)
+    const last = SessionMessage.ID.make("msg_imported_tail")
+    const prototype = (yield* f.raw.context(f.id))[0]!
+    if (prototype.type !== "synthetic") throw new Error("wrong native fixture")
+    yield* ContextFixture.rows(f.id, [{ seq: 50, message: { ...prototype, id: last, text: "post-map tail" } }])
+    yield* f.owners.register("plugin", ContextFixture.registration({ labels: template }))
+    const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+      Effect.provideService(ContextOwners.Service, f.owners),
+    )
+    const imported = yield* commits.commit("plugin", f.id, {
+      base: 0,
+      author: { kind: "import", anchor: last },
+      records: [
+        { kind: "carrier", id: "m3c", anchor: first, text: "M3 summary" },
+        { kind: "omit", id: "m3o", intervals: [{ lo: f.first.durable.seq, hi: f.first.durable.seq }], unit: "m3c" },
+      ],
+      groups: [{ author: { messageID: last }, records: ["m3c", "m3o"] }],
+      labelMap: [
+        { messageID: first, ordinal: 777 },
+        { messageID: second, ordinal: 42 },
+      ],
+      state: { version: 3, blob: { through: 50, imported: true } },
+      delta: { tokens: -50 },
+    })
+    expect(imported.ok).toBe(true)
+    const before = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "latest")
+    const presentation = before.presentation!
+    const sourcebytes = JSON.stringify(
+      convert({ rows: before.entries, labels: presentation.labels, items: presentation.items, model: f.input.model })
+        .messages,
+    )
+    expect(presentation.labels.find((label) => label.messageID === last)?.text).toBe("\n[msg0778]")
+    const source = yield* transfer.export({ sessionID: f.id })
+    expect(source.acfContext?.records.map((record) => [record.id, record.unit, record.anchor_seq])).toEqual([
+      ["m3c", null, f.first.durable.seq],
+      ["m3o", "m3c", f.first.durable.seq],
+    ])
+    const codec = Schema.fromJsonString(SessionTransfer.Data)
+    const data = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(source))
+    yield* sessions.remove(f.id)
+    yield* transfer.import({ data, location: data.info.location })
+    equal(
+      yield* ContextSnapshot.read(f.db, f.id),
+      source.acfContext,
+      "M3 transfer preserves seqs/records/units/anchors/map/state",
+    )
+    const after = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "latest")
+    const restored = after.presentation!
+    const restoredbytes = JSON.stringify(
+      convert({ rows: after.entries, labels: restored.labels, items: restored.items, model: f.input.model }).messages,
+    )
+    expect(restoredbytes).toBe(sourcebytes)
+    expect(restoredbytes).not.toBe(sourcebytes.replace("M3 summary", "wrong M3 summary"))
+    const child = yield* sessions.fork({ sessionID: f.id })
+    const childrows = yield* ContextView.view(f.db, child.id, { presented: false })
+    expect(childrows.rows.map((row) => [row.seq, row.ordinal])).toEqual([
+      [f.first.durable.seq, 777],
+      [f.second.durable.seq, 42],
+      [50, 778],
+    ])
+    const appended = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: child.id, text: "after fork" })
+    const childview = yield* ContextView.view(f.db, child.id, { presented: false })
+    expect(childview.rows.find((row) => row.id === SessionMessage.ID.fromEvent(appended.id))?.ordinal).toBe(779)
+    equal(
+      (yield* ContextSnapshot.read(f.db, f.id))?.labels,
+      source.acfContext?.labels,
+      "fork leaves original M3 label map unchanged",
+    )
+  }),
+)
 
 it.effect("D-4 roundtrip retains unit, carrier, seq gaps, unsettled assistant, labels and kept slice", () =>
   Effect.gen(function* () {
