@@ -4,7 +4,7 @@ import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { StoredRow } from "@opencode/plugin/effect/acf-context"
-import { ContextLabelTable } from "@opencode/core/acf/context/sql"
+import { ContextLabelMap } from "@opencode/core/acf/context/label-map"
 import { ContextOrdinals } from "@opencode/core/acf/context/ordinals"
 import { ordinals } from "@opencode/core/acf/context/labels"
 import { testEffect } from "../../lib/effect"
@@ -55,10 +55,7 @@ it.effect("ordinals: frozen v1 map, unmapped imported rows and native continuati
       { messageID: rows[1]!.message.id, ordinal: 19 },
       { messageID: rows[4]!.message.id, ordinal: 25 },
     ]
-    yield* fixture.db
-      .insert(ContextLabelTable)
-      .values(mapped.map((row) => ({ session_id: fixture.sessionID, message_id: row.messageID, ordinal: row.ordinal })))
-      .run()
+    yield* ContextLabelMap.write(fixture.db, fixture.sessionID, mapped)
     const keys = rows.map((row) => ({ id: row.message.id, seq: row.seq, type: row.message.type }))
     const result = yield* ContextOrdinals.resolve(fixture.db, fixture.sessionID, keys, {
       intervals: [{ lo: 0, hi: keys.at(-1)!.seq }],

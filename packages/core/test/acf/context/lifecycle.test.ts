@@ -335,7 +335,10 @@ it.effect(
         .insert(ContextReadingTable)
         .values({ session_id: f.id, assistant_message_id: row.message.id, revision: 1, attempt: 2 })
         .run()
-      yield* f.db.insert(ContextLabelTable).values({ session_id: f.id, message_id: row.message.id, ordinal: 777 }).run()
+      yield* f.db
+        .insert(ContextLabelTable)
+        .values({ session_id: f.id, message_id: row.message.id, ordinal: 777, seq: row.seq })
+        .run()
       const tool = row.message.content.find((item) => item.type === "tool")!
       yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "uncopied author" })
       const committed = yield* f.commit({

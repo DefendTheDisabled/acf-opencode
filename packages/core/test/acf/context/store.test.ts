@@ -489,7 +489,7 @@ it.effect(
       ).toBe(true)
       yield* fixture.db
         .insert(ContextLabelTable)
-        .values({ session_id: id, message_id: fixture.target.id, ordinal: 43 })
+        .values({ session_id: id, message_id: fixture.target.id, ordinal: 43, seq: fixture.target.seq })
         .run()
       expect(yield* fixture.store.labels(id)).toEqual([{ messageID: fixture.target.id, ordinal: 43 }])
       const stored = yield* fixture.db.select().from(ContextRecordTable).orderBy(asc(ContextRecordTable.id)).all()
@@ -1302,7 +1302,7 @@ test("context state, exact bodies and label map survive an actual cold database 
       .run()
     yield* fixture.db
       .insert(ContextLabelTable)
-      .values({ session_id: id, message_id: fixture.target.id, ordinal: 92 })
+      .values({ session_id: id, message_id: fixture.target.id, ordinal: 92, seq: fixture.target.seq })
       .run()
     return {
       session: yield* fixture.store.session(id),

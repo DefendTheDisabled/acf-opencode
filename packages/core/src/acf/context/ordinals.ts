@@ -6,7 +6,7 @@ import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { SeqInterval } from "@opencode/plugin/effect/acf-context"
 import type { Database } from "../../database/database.js"
-import { ContextStore } from "./store.js"
+import { ContextLabelMap } from "./label-map.js"
 import { numbered, NUMBERED_TYPES } from "./labels.js"
 import { complement } from "./intervals.js"
 
@@ -29,24 +29,18 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
 ) {
   if (!input.length) return new Map<SessionMessage.ID, number | undefined>()
   const rows = [...input].sort((a, b) => a.seq - b.seq)
-  const imported = yield* ContextStore.labels(db, sessionID)
-  const cut = imported.length
-    ? yield* db
-        .get<{ seq: number | null }>(
-          sql`
-        SELECT max(m.seq) AS seq FROM json_each(${JSON.stringify(imported.map((row) => row.messageID))}) AS j
-        CROSS JOIN session_message AS m WHERE m.session_id = ${sessionID} AND m.id = j.value
-      `,
-        )
-        .pipe(Effect.orDie)
-    : undefined
-  const through = cut?.seq ?? -1
+  const imported = yield* ContextLabelMap.read(
+    db,
+    sessionID,
+    rows.map((row) => row.id),
+  )
+  const through = imported?.through ?? -1
   const first = rows[0]!.seq
   const last = rows.at(-1)!.seq
   const omitted = complement(selection.intervals, first, last)
   const prefix = first > 0 ? [[0, first - 1]] : []
   const ranges = [...prefix, ...omitted.map((span) => [span.lo, span.hi])]
-  const correction = imported.length ? ranges.length : undefined
+  const correction = imported ? ranges.length : undefined
   if (correction !== undefined) ranges.push([0, through])
   const counts = ranges.length
     ? yield* db
@@ -65,8 +59,7 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
         .pipe(Effect.orDie)
     : []
   const gaps = new Map(counts.map((row) => [row.n, row.count]))
-  const mapped = new Map(imported.map((row) => [row.messageID, row.ordinal]))
-  const maximum = imported.reduce((max, row) => Math.max(max, row.ordinal), -1)
+  const mapped = new Map(imported?.labels.map((row) => [row.messageID, row.ordinal]) ?? [])
   const numberedThrough = correction === undefined ? 0 : (gaps.get(correction) ?? 0)
   const skipped = (selection.skipped ?? [])
     .filter((row) => numbered(row.type) && row.seq >= first && row.seq < last)
@@ -85,8 +78,8 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
       if (!numbered(row.type)) return [row.id, undefined]
       const native = cursor.next++
       if (mapped.has(row.id)) return [row.id, mapped.get(row.id)!]
-      if (imported.length && row.seq <= through) return [row.id, undefined]
-      return [row.id, imported.length ? maximum + 1 + native - numberedThrough : native]
+      if (imported && row.seq <= through) return [row.id, undefined]
+      return [row.id, imported ? imported.maximum + 1 + native - numberedThrough : native]
     }),
   )
 })

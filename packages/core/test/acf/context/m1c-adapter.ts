@@ -317,6 +317,7 @@ export const seedImport = Effect.fn(function* (host: Host, input: ImportCommitIn
         session_id: host.id,
         message_id: label.messageID,
         ordinal: label.ordinal,
+        seq: raw.find((row) => row.message.id === label.messageID)!.seq,
       })
       .run()
   equal(
