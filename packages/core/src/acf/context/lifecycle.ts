@@ -11,7 +11,7 @@ import { AbsolutePath } from "@opencode/schema/schema"
 import { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import { SessionEvent } from "../../session/event.js"
-import { SessionMessageTable, SessionTable } from "../../session/sql.js"
+import { SessionInboxTable, SessionMessageTable, SessionTable } from "../../session/sql.js"
 import { ContextContent } from "./content.js"
 import { ContextStore } from "./store.js"
 import { ContextSnapshot } from "./snapshot.js"
@@ -62,7 +62,7 @@ export const beforeRevert = Effect.fn("ContextLifecycle.beforeRevert")(function*
   boundary: number,
 ) {
   if (!(yield* ContextStore.session(db, sessionID))) return
-  return yield* db
+  const assistants = yield* db
     .select({ id: SessionMessageTable.id })
     .from(SessionMessageTable)
     .where(
@@ -72,18 +72,33 @@ export const beforeRevert = Effect.fn("ContextLifecycle.beforeRevert")(function*
         gte(SessionMessageTable.seq, boundary),
       ),
     )
+    .orderBy(asc(SessionMessageTable.seq))
     .all()
-    .pipe(
-      Effect.orDie,
-      Effect.map((rows) => rows.map((row) => row.id)),
+    .pipe(Effect.orDie)
+  const synthetics = yield* db
+    .select({ id: SessionInboxTable.id })
+    .from(SessionInboxTable)
+    .where(
+      and(
+        eq(SessionInboxTable.session_id, sessionID),
+        eq(SessionInboxTable.type, "synthetic"),
+        gte(SessionInboxTable.enqueued_seq, boundary),
+      ),
     )
+    .orderBy(asc(SessionInboxTable.enqueued_seq))
+    .all()
+    .pipe(Effect.orDie)
+  return {
+    deletedAssistantIDs: assistants.map((row) => row.id),
+    droppedSyntheticIDs: synthetics.map((row) => row.id),
+  }
 })
 
 export const revert = Effect.fn("ContextLifecycle.revert")(function* (
   db: DB,
   event: typeof SessionEvent.RevertEvent.Committed.Type,
   boundary: number,
-  deleted: readonly SessionMessage.ID[] | undefined,
+  deleted: Effect.Success<ReturnType<typeof beforeRevert>>,
 ) {
   if (deleted === undefined) return
   yield* db
@@ -114,7 +129,7 @@ export const revert = Effect.fn("ContextLifecycle.revert")(function* (
     .where(eq(ContextSessionTable.session_id, event.data.sessionID))
     .run()
     .pipe(Effect.orDie)
-  facts.set(event, { type: "revert", sessionID: event.data.sessionID, boundary, deletedAssistantIDs: deleted })
+  facts.set(event, { type: "revert", sessionID: event.data.sessionID, boundary, ...deleted })
 })
 
 export const update = Effect.fn("ContextLifecycle.update")(function* (

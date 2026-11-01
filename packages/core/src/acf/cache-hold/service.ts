@@ -48,6 +48,8 @@ export interface Attempt {
 export interface Interface {
   readonly acquire: (sessionID: SessionSchema.ID) => Effect.Effect<Attempt | undefined, never, Scope.Scope>
   readonly invalidate: (sessionID: SessionSchema.ID, reason?: string) => Effect.Effect<void>
+  /** Invalidation stamp, not a context revision: state-only commits leave it alone. */
+  readonly epoch: (sessionID: SessionSchema.ID) => number | undefined
   readonly configure: (policy: Policy, reload?: boolean) => Effect.Effect<void>
   readonly endTurn: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly get: (sessionID: SessionSchema.ID) => Capture | undefined
@@ -307,6 +309,7 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
     const service = Service.of({
       acquire,
       invalidate,
+      epoch: (sessionID) => sessions.get(sessionID)?.epoch,
       configure: (policy, reload = false) =>
         Effect.gen(function* () {
           const previous = owner.policy

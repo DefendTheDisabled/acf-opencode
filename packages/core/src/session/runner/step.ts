@@ -74,6 +74,8 @@ interface Input {
   }) => Effect.Effect<{ readonly error: SessionError.Error; readonly action: "end" | "newer" | "retry" | "switch" }>
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
   readonly recoverOverflow: Effect.Effect<boolean>
+  /** Additive error-bearing recovery; older callers keep their plain recovery Effect. */
+  readonly recoverOverflowWith?: (rejected: ProviderErrorEvent | AIError) => Effect.Effect<boolean>
 }
 
 const TOOLS_INTERRUPTED = { type: "aborted", message: "Tool execution interrupted" } as const
@@ -234,7 +236,9 @@ export const make = Effect.gen(function* () {
         if (
           !publisher.record().outputStarted &&
           isContextOverflowFailure(overflow) &&
-          (yield* restore(input.recoverOverflow))
+          (yield* restore(
+            input.recoverOverflowWith && overflow ? input.recoverOverflowWith(overflow) : input.recoverOverflow,
+          ))
         ) {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
             sessionID: input.sessionID,

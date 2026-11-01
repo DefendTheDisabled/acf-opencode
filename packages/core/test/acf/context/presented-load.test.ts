@@ -92,9 +92,14 @@ for (const stock of ["unenrolled", "released", "null-template"] as const) {
           expect(queries(captured).some((query) => query.sql.includes('from "_acf_context_record"'))).toBe(false)
         const bundle = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, boundary)
         expect(bundle.entries).toEqual(raw)
-        expect(bundle.presentation).toBeUndefined()
+        if (stock === "null-template") {
+          expect(bundle.presentation?.state.template).toBeNull()
+          expect(bundle.presentation?.labels).toEqual([])
+        }
+        if (stock !== "null-template") expect(bundle.presentation).toBeUndefined()
+        const presentation = stock === "null-template" ? { presentation: bundle.presentation } : {}
         const runner = yield* SessionHistory.entriesForRunner(host.db, host.sessionID, instructions, boundary)
-        expect(runner).toEqual({ initial: [], entries: [...raw] })
+        expect(runner).toEqual({ initial: [], entries: [...raw], ...presentation })
         const unsettled = expected.findIndex(
           (message) => message.type === "assistant" && message.time.completed === undefined,
         )
@@ -102,6 +107,7 @@ for (const stock of ["unenrolled", "released", "null-template"] as const) {
           initial: [],
           messages: unsettled === -1 ? expected : expected.slice(0, unsettled),
           instructionUpdates: [],
+          ...presentation,
         })
         expect(yield* ContextView.bodies(host.db, host.sessionID, undefined, { presented: true, boundary })).toEqual(
           expected,

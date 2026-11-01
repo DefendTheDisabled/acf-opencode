@@ -71,7 +71,6 @@ export const open = Effect.fn("ContextLoad.open")(function* (
   const state = snapshot ? snapshot.state : yield* ContextStore.session(db, sessionID)
   if (state?.owner === undefined || state.releasedSeq !== undefined) return
   const records = snapshot?.records ?? metadata(yield* ContextStore.selections(db, sessionID))
-  if (!state.template && !records.some((record) => !record.masked)) return
   return yield* build(db, sessionID, state, records, snapshot?.entries, snapshot?.ordinals)
 })
 

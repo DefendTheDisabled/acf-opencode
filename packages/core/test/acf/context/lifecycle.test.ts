@@ -26,7 +26,7 @@ import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextReadings } from "@opencode/core/acf/context/readings"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextReadingTable, ContextLabelTable, ContextRecordTable } from "@opencode/core/acf/context/sql"
-import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { SessionHistory } from "@opencode/core/session/history"
 import { ContextFixture } from "./fixture"
 import { equal, fixtureRows } from "./suite"
@@ -581,8 +581,57 @@ it.effect("revert removes bindings in one cleanup and reports assistant IDs coll
       sessionID: f.id,
       boundary: row.seq,
       deletedAssistantIDs: [row.message.id],
+      droppedSyntheticIDs: [],
     })
   }),
+)
+
+it.effect(
+  "revert captures dropped native waiting synthetics in enqueue order across producers, not user or controls",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const earlier = SessionMessage.ID.make("msg_notice_earlier")
+      yield* f.bus.publish(SessionEvent.InboxEnqueued, {
+        sessionID: f.id,
+        inboxID: earlier,
+        item: { type: "synthetic", delivery: "queue", payload: { text: "earlier notice" } },
+      })
+      const row = assistant()
+      yield* ContextFixture.rows(f.id, [row])
+      const first = SessionMessage.ID.make("msg_z_notice")
+      const second = SessionMessage.ID.make("msg_a_notice")
+      yield* f.bus.publish(SessionEvent.InboxEnqueued, {
+        sessionID: f.id,
+        inboxID: first,
+        item: { type: "synthetic", delivery: "queue", payload: { text: "ICM", metadata: { producer: "icm" } } },
+      })
+      yield* f.bus.publish(SessionEvent.InboxEnqueued, {
+        sessionID: f.id,
+        inboxID: SessionMessage.ID.make("msg_waiting_user"),
+        item: { type: "user", delivery: "queue", payload: { text: "user" } },
+      })
+      yield* f.bus.publish(SessionEvent.InboxEnqueued, {
+        sessionID: f.id,
+        inboxID: SessionMessage.ID.make("msg_waiting_control"),
+        item: { type: "compaction", delivery: "queue", payload: {} },
+      })
+      yield* f.bus.publish(SessionEvent.InboxEnqueued, {
+        sessionID: f.id,
+        inboxID: second,
+        item: { type: "synthetic", delivery: "queue", payload: { text: "other", metadata: { producer: "other" } } },
+      })
+      const event = yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.id, to: row.message.id })
+      expect(ContextLifecycle.fact(event)).toEqual({
+        type: "revert",
+        sessionID: f.id,
+        boundary: row.seq,
+        deletedAssistantIDs: [row.message.id],
+        droppedSyntheticIDs: [first, second],
+      })
+      const waiting = yield* f.db.select({ id: SessionInboxTable.id }).from(SessionInboxTable).all()
+      expect(waiting).toEqual([{ id: earlier }])
+    }),
 )
 
 it.effect("bounded lifecycle timeout sets failing, reconciles on next preparation, then success returns active", () =>
