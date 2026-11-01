@@ -146,6 +146,8 @@ export type Route =
       readonly type: "plugin"
       readonly id: string
       readonly name: string
+      /** Terminal/tab display title for this navigation; when absent, uses the route name. */
+      readonly title?: string
       readonly data?: Record<string, any>
     }
 
@@ -574,6 +576,8 @@ export interface Context {
   readonly attention: Attention
   readonly theme: ResolvedTheme
   readonly themeMode: "dark" | "light"
+  /** Raw clock preference; undefined follows the system locale. Reactive when read in a Solid computation. */
+  readonly clock: "12h" | "24h" | undefined
   readonly markdown: {
     registerCodeBlockRenderer(language: string, render: MarkdownCodeBlockRenderer): () => void
   }

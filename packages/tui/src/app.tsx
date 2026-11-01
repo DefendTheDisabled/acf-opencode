@@ -667,7 +667,7 @@ function App() {
     }
 
     if (route.data.type === "plugin") {
-      setTerminalTitle(renderer, `OC | ${route.data.name}`)
+      setTerminalTitle(renderer, `OC | ${route.data.title ?? route.data.name}`)
     }
   })
 

@@ -31,6 +31,7 @@ import { useStorage } from "../context/storage"
 import { useSessionTabs } from "../context/session-tabs"
 import { useOptionalPanel } from "../context/panel"
 import { useLocal } from "../context/local"
+import { useConfig } from "../config"
 import { abbreviateHome } from "../util/path-format"
 import type { SessionStep, SessionStepKind, SessionStepRegistry } from "./steps"
 
@@ -83,6 +84,7 @@ export function usePluginHost() {
     sessionTabs: useSessionTabs(),
     panel: useOptionalPanel(),
     local: useLocal(),
+    config: useConfig(),
   }
 }
 
@@ -183,6 +185,9 @@ export function createPluginContext(input: {
     },
     get themeMode() {
       return host.themes.mode()
+    },
+    get clock() {
+      return host.config.data.clock
     },
     markdown: {
       registerCodeBlockRenderer(language, render) {

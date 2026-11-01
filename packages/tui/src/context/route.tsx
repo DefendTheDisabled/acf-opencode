@@ -21,6 +21,7 @@ export type PluginRoute = {
   type: "plugin"
   id: string
   name: string
+  title?: string
   data?: Record<string, unknown>
 }
 
@@ -62,8 +63,13 @@ function initialRoute(value: unknown): Route | undefined {
       "data" in value && typeof value.data === "object" && value.data !== null && !Array.isArray(value.data)
         ? (value.data as Record<string, unknown>)
         : undefined
-    if (data) return { type: "plugin", id: value.id, name: value.name, data }
-    return { type: "plugin", id: value.id, name: value.name }
+    return {
+      type: "plugin",
+      id: value.id,
+      name: value.name,
+      ...("title" in value && typeof value.title === "string" ? { title: value.title } : {}),
+      ...(data ? { data } : {}),
+    }
   }
 }
 
