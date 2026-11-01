@@ -83,6 +83,9 @@ export type LabelPlan =
       readonly text: string
     }
 
+/** Step.Failed stores assistant.error; upstream interruption uses error.type === "aborted" (step.ts:62-63).
+ * With no tool items and no non-empty text item, suppress only error !== undefined && error.type !== "aborted".
+ * Do not infer failure from finish, drop other errored content, or renumber stored rows. */
 export function plan(
   rows: readonly PresentedRow[],
   ordinals: ReadonlyMap<SessionMessage.ID, number | undefined>,
@@ -98,7 +101,12 @@ export function plan(
     const text = render(ordinal, template)
     if (message.type === "assistant") {
       const tools = message.content.filter((item) => item.type === "tool")
-      if (!tools.length) return [{ messageID: id, kind: "trailing", text }]
+      if (!tools.length)
+        return message.error !== undefined &&
+          message.error.type !== "aborted" &&
+          !message.content.some((item) => item.type === "text" && item.text.length > 0)
+          ? []
+          : [{ messageID: id, kind: "trailing", text }]
       const last = tools.at(-1)!
       const local =
         last.executed === true
