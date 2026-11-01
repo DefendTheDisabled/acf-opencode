@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { LanguageModel } from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
-import type { ContextDomain, View } from "@opencode/plugin/effect/acf-context"
+import type { ContextDomain, PresentedMessage, View } from "@opencode/plugin/effect/acf-context"
 import type { ContextDomain as PromiseDomain } from "@opencode/plugin/promise/acf-context"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
@@ -188,7 +188,7 @@ it.effect(
 it.effect("a compaction owner callback's fresh composed view sees the completed native row and boundary", () =>
   Effect.gen(function* () {
     const f = yield* setup()
-    const seen: View[] = []
+    const seen: Array<{ view: View; bodies: readonly PresentedMessage[] }> = []
     yield* f.plugins.activate([
       {
         id: "compaction-owner",
@@ -206,13 +206,12 @@ it.effect("a compaction owner callback's fresh composed view sees the completed 
                       event.type !== "compaction"
                         ? Effect.void
                         : Effect.gen(function* () {
-                            seen.push(yield* domain.view(event.sessionID, { presented: true, boundary: "latest" }))
-                            const rows = yield* domain.bodies(event.sessionID, undefined, {
+                            const view = yield* domain.view(event.sessionID, { presented: true, boundary: "latest" })
+                            const bodies = yield* domain.bodies(event.sessionID, undefined, {
                               presented: true,
                               boundary: "latest",
                             })
-                            expect(rows[0]?.type).toBe("compaction")
-                            expect(rows[0]?.type === "compaction" && rows[0].status).toBe("completed")
+                            seen.push({ view, bodies })
                           }),
                   },
                 }),
@@ -231,8 +230,36 @@ it.effect("a compaction owner callback's fresh composed view sees the completed 
       tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
     })
     yield* advance(() => seen.length === 1)
-    expect(seen[0]?.population?.boundary).toBe(event.durable.seq)
-    expect(seen[0]?.rows[0]?.id).toBe(SessionMessage.ID.fromEvent(event.id))
+    expect(seen[0]?.view.population?.boundary).toBe(event.durable.seq)
+    expect(seen[0]?.view.rows[0]?.id).toBe(SessionMessage.ID.fromEvent(event.id))
+    expect(seen[0]?.bodies[0]?.type).toBe("compaction")
+    const completed = seen[0]?.bodies[0]
+    expect(completed?.type === "compaction" && completed.status).toBe("completed")
+  }),
+)
+
+it.effect("ordinary plugin activation exposes ctx.context without enrollment or changing the actual runner load", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const domains: Array<ContextDomain | undefined> = []
+    yield* f.plugins.activate([
+      {
+        id: "stock-observer",
+        revision: "1",
+        effect: (ctx) =>
+          Effect.sync(() => {
+            domains.push(ctx.context)
+          }),
+      },
+    ])
+    // The real host supplies the optional capability to ALL activations; merely receiving it claims no session.
+    expect(domains[0]).toBeDefined()
+    const loaded = yield* f.load()
+    expect(loaded.presentation).toBeUndefined()
+    expect(yield* ContextStore.session(f.db, f.session.id)).toBeUndefined()
+    const raw = yield* SessionHistory.load(f.db, f.session.id, model.ref)
+    expect(JSON.stringify(loaded.messages)).toBe(JSON.stringify(raw))
+    expect(JSON.stringify(yield* f.sessions.context(f.session.id))).toBe(JSON.stringify(raw))
   }),
 )
 

@@ -13,7 +13,13 @@ const it = testEffect(ContextFixture.layer)
 
 it.effect("Q-AF: withRecentText kept-path conversion uses the presented summary, never the stored summary", () =>
   Effect.gen(function* () {
-    const selected = fixtureRows().filter((row) => ["msg_user", "msg_kept", "msg_summary"].includes(row.message.id))
+    const selected = fixtureRows()
+      .filter((row) => ["msg_user", "msg_kept", "msg_summary"].includes(row.message.id))
+      .map((row) =>
+        row.message.type === "compaction" && row.message.status === "completed"
+          ? { ...row, message: { ...row.message, summary: "QAF ORIGINAL STORED CHECKPOINT SENTINEL" } }
+          : row,
+      )
     const host = yield* M1cAdapter.create(selected)
     const checkpoint = selected.find((row) => row.message.id === "msg_summary")!.message
     if (checkpoint.type !== "compaction" || checkpoint.status !== "completed")

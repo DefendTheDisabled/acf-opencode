@@ -155,7 +155,8 @@ it.effect(
       expect(transcript.id).toBeUndefined() // The ordinary path flattened; it did not send original request messages.
       expect(text).toStartWith(`[User]: ${carrier}`)
       expect(text.indexOf(carrier)).toBeLessThan(text.indexOf("[User]: older"))
-      expect(text).toContain("[User]: newest")
+      expect(text).not.toContain("[User]: newest")
+      expect((yield* SessionHistory.load(host.db, host.id, "latest"))[0]?.metadata?.keepID).toBe("msg_qaf_newest")
       // If this fails, report the QAF_COMPACT_LEAD bytes and STOP: do not alter compaction.ts's TODO/rebuild code.
       expect(JSON.stringify(lead)).toContain(replacement)
       expect(JSON.stringify(lead)).not.toContain(checkpoint.summary)
