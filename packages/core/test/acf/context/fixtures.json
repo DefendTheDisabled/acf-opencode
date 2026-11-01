@@ -1,7 +1,7 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.21 (4856d581); operator bindings corrected to native R-C4, with unchanged settled-target validation",
+    "contract": "CP-ocp-097 v0.25 (1fdc43ed); drop-emptied rows retain emitting labels; native v0.21 R-C4 bindings unchanged",
     "schema": "packages/schema/src/session-message.ts:304",
     "producers": [
       "packages/core/src/session/message-updater.ts",
@@ -1209,7 +1209,7 @@
     {
       "name": "drop-emptied-row",
       "slice": "M1b",
-      "rows": ["msg_error", "msg_tail"],
+      "rows": ["msg_error", "msg_tail", "msg_empty_assistant"],
       "steps": [
         {
           "op": "commit",
@@ -1219,7 +1219,33 @@
           },
           "expect": { "ok": true }
         },
-        { "op": "present", "ids": ["msg_error"], "expect": { "rows": [] } }
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              { "id": "msg_error", "text": "", "tools": [] },
+              { "id": "msg_tail" },
+              { "id": "msg_empty_assistant", "text": "", "tools": [] }
+            ],
+            "labels": [
+              { "messageID": "msg_error", "kind": "trailing", "text": "\n\u003cicm-id>msg0000\u003c/icm-id>" },
+              { "messageID": "msg_tail", "kind": "trailing", "text": "\n\u003cicm-id>msg0001\u003c/icm-id>" },
+              { "messageID": "msg_empty_assistant", "kind": "trailing", "text": "\n\u003cicm-id>msg0002\u003c/icm-id>" }
+            ]
+          }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "latest",
+          "expect": {
+            "rows": [
+              { "id": "msg_error", "ordinal": 0 },
+              { "id": "msg_tail", "ordinal": 1 },
+              { "id": "msg_empty_assistant", "ordinal": 2 }
+            ]
+          }
+        }
       ]
     },
     {

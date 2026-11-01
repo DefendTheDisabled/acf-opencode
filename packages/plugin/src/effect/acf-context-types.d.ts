@@ -85,6 +85,7 @@ export type ContextRecord = RecordBase &
     | ({
         readonly kind: "replace"
         readonly target: TextTarget | RowTarget
+        /** A completed summary compaction uses summary, no ordinal and a required unit; native windows stay keep-only. */
         readonly field: "text"
         readonly value: string
       } & ReplacementLifetime)

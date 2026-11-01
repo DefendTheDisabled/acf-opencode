@@ -1,10 +1,12 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.20 (e6c946a8), plus Core lead U-1/M-1 ruling: consumed-unit lineage and unit-atomic fork/content-change retirement",
+    "contract": "CP-ocp-097 v0.25 (1fdc43ed): Q-AD/Q-AE/Q-AF presentation parity, preserving v0.20 lineage and unit atomicity",
     "producers": [
-      "packages/core/src/session/message-updater.ts:265-274,427-458",
-      "packages/core/src/session/projector.ts:189-256",
+      "packages/core/src/session/message-updater.ts:176-187,247-289,427-475",
+      "packages/core/src/session/projector.ts:189-256,738-748",
+      "packages/core/src/session/prompt.ts:58-85",
+      "packages/plugin/src/effect/session.ts:48-58; packages/core/src/session/compaction.ts:863",
       "packages/core/src/session/history.ts:35-88,210-223"
     ],
     "note": "Synthetic producer-supported projections, decoded through the real stored-row schema. The malformed native array is an intentional compaction-hook negative. Its fixture-only structural check is compared to the actual AI codec by the outer instrument."
@@ -242,6 +244,80 @@
         "type": "system",
         "text": "system after the last native checkpoint",
         "time": { "created": 97 }
+      }
+    },
+    {
+      "seq": 132,
+      "message": {
+        "id": "msg_user_skills",
+        "type": "user",
+        "text": "User \u003cicm-id>msg0000\u003c/icm-id>",
+        "skills": [
+          {
+            "id": "skill_echo",
+            "name": "echo",
+            "text": "Attached \u003cicm-id>msg10000\u003c/icm-id>\n\u003cicm-id>b1\u003c/icm-id> inline \u003cicm-id>msg0000\u003c/icm-id> end \u003cicm-id>msg123\u003c/icm-id>"
+          },
+          { "id": "skill_echo", "name": "echo" }
+        ],
+        "time": { "created": 132 }
+      }
+    },
+    {
+      "seq": 133,
+      "message": {
+        "id": "msg_skill_echo",
+        "type": "skill",
+        "skill": "skill_echo",
+        "name": "echo",
+        "text": "Activated \u003cicm-id>msg0000\u003c/icm-id> and \u003cicm-id>b1\u003c/icm-id>",
+        "time": { "created": 133 }
+      }
+    },
+    {
+      "seq": 135,
+      "message": {
+        "id": "msg_empty_assistant",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [],
+        "finish": "stop",
+        "time": { "created": 135, "completed": 136 }
+      }
+    },
+    {
+      "seq": 140,
+      "message": {
+        "id": "msg_compaction_failed",
+        "type": "compaction",
+        "status": "failed",
+        "reason": "manual",
+        "error": { "type": "provider.internal", "message": "synthetic compaction failure" },
+        "time": { "created": 140 }
+      }
+    },
+    {
+      "seq": 160,
+      "message": {
+        "id": "msg_summary_later",
+        "type": "compaction",
+        "status": "completed",
+        "reason": "manual",
+        "summary": "Later summary",
+        "time": { "created": 160 }
+      }
+    },
+    {
+      "seq": 170,
+      "message": {
+        "id": "msg_summary_metadata",
+        "type": "compaction",
+        "status": "completed",
+        "reason": "manual",
+        "summary": "Hook \u003cicm-id>b2\u003c/icm-id>",
+        "native": { "fixture": "summary-hook" },
+        "time": { "created": 170 }
       }
     }
   ],
@@ -3480,6 +3556,587 @@
               { "id": "bp", "retired": { "reason": "content-changed" } }
             ]
           }
+        }
+      ]
+    },
+    {
+      "name": "drop-emptied-row-with-emission-disabled-preserves-next-ordinal",
+      "slice": "M1b",
+      "rows": ["msg_error", "msg_tail", "msg_empty_assistant"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "dropItem", "id": "d", "target": { "messageID": "msg_error", "callID": "bad" } }],
+            "labels": {
+              "emit": false,
+              "separator": "\n",
+              "open": "\u003cicm-id>",
+              "prefix": "msg",
+              "blockPrefix": "b",
+              "minDigits": 4,
+              "close": "\u003c/icm-id>"
+            }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "msg_tail" }, { "id": "msg_empty_assistant", "text": "", "tools": [] }],
+            "labels": []
+          }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "latest",
+          "expect": {
+            "rows": [
+              { "id": "msg_tail", "ordinal": 1 },
+              { "id": "msg_empty_assistant", "ordinal": 2 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "drop-emptied-row-with-no-template-preserves-next-ordinal",
+      "slice": "M1b",
+      "rows": ["msg_error", "msg_tail", "msg_empty_assistant"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "dropItem", "id": "d", "target": { "messageID": "msg_error", "callID": "bad" } }],
+            "labels": null
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "msg_tail" }, { "id": "msg_empty_assistant", "text": "", "tools": [] }],
+            "labels": []
+          }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "latest",
+          "expect": {
+            "rows": [
+              { "id": "msg_tail", "ordinal": 1 },
+              { "id": "msg_empty_assistant", "ordinal": 2 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "attached-and-activated-skill-source-texts-follow-template-stripping",
+      "slice": "M1b",
+      "rows": ["msg_user_skills", "msg_skill_echo"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_user_skills",
+                "text": "User ",
+                "skills": [
+                  {
+                    "id": "skill_echo",
+                    "name": "echo",
+                    "text": "Attached \n inline  end \u003cicm-id>msg123\u003c/icm-id>"
+                  },
+                  { "id": "skill_echo", "name": "echo", "text": "absent" }
+                ]
+              },
+              { "id": "msg_skill_echo", "text": "Activated  and " }
+            ],
+            "labels": [
+              { "messageID": "msg_user_skills", "kind": "trailing" },
+              { "messageID": "msg_skill_echo", "kind": "trailing" }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "labels": {
+              "emit": false,
+              "separator": "\n",
+              "open": "\u003cicm-id>",
+              "prefix": "msg",
+              "blockPrefix": "b",
+              "minDigits": 4,
+              "close": "\u003c/icm-id>"
+            }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_user_skills",
+                "text": "User ",
+                "skills": [
+                  { "text": "Attached \n inline  end \u003cicm-id>msg123\u003c/icm-id>" },
+                  { "text": "absent" }
+                ]
+              },
+              { "id": "msg_skill_echo", "text": "Activated  and " }
+            ],
+            "labels": []
+          }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "labels": null },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_user_skills",
+                "text": "User \u003cicm-id>msg0000\u003c/icm-id>",
+                "skills": [
+                  {
+                    "text": "Attached \u003cicm-id>msg10000\u003c/icm-id>\n\u003cicm-id>b1\u003c/icm-id> inline \u003cicm-id>msg0000\u003c/icm-id> end \u003cicm-id>msg123\u003c/icm-id>"
+                  },
+                  { "text": "absent" }
+                ]
+              },
+              {
+                "id": "msg_skill_echo",
+                "text": "Activated \u003cicm-id>msg0000\u003c/icm-id> and \u003cicm-id>b1\u003c/icm-id>"
+              }
+            ],
+            "labels": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "summary-compaction-unit-presents-at-checkpoint-roundtrips-and-forks",
+      "slice": "M1b",
+      "rows": ["msg_kept", "msg_summary", "msg_between", "msg_native", "msg_appended"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "carrier",
+                "id": "summary-carrier",
+                "anchor": "msg_summary",
+                "text": "Block \u003cicm-id>b8\u003c/icm-id>"
+              },
+              {
+                "kind": "replace",
+                "id": "summary-replace",
+                "unit": "summary-carrier",
+                "field": "text",
+                "target": { "messageID": "msg_summary" },
+                "value": "Replacement \u003cicm-id>b9\u003c/icm-id>"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": {
+            "rows": [
+              { "id": "ctx_summary-carrier", "text": "Block \u003cicm-id>b8\u003c/icm-id>" },
+              { "id": "msg_summary", "summary": "Replacement \u003cicm-id>b9\u003c/icm-id>" },
+              { "id": "msg_between" },
+              { "id": "msg_appended" }
+            ]
+          }
+        },
+        {
+          "op": "view",
+          "bodies": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": {
+            "population": { "boundary": 40, "kept": { "from": 35, "to": 40 }, "skipped": [90] },
+            "records": [
+              {
+                "id": "summary-carrier",
+                "anchorSeq": 40,
+                "record": { "kind": "carrier", "anchor": "msg_summary", "text": "Block \u003cicm-id>b8\u003c/icm-id>" }
+              },
+              {
+                "id": "summary-replace",
+                "unit": "summary-carrier",
+                "anchorSeq": 40,
+                "targets": ["msg_summary"],
+                "record": {
+                  "kind": "replace",
+                  "unit": "summary-carrier",
+                  "field": "text",
+                  "target": { "messageID": "msg_summary" },
+                  "value": "Replacement \u003cicm-id>b9\u003c/icm-id>"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "op": "bodies",
+          "ids": ["msg_summary"],
+          "expect": [{ "id": "msg_summary", "summary": "Summary \u003cicm-id>b3\u003c/icm-id>" }]
+        },
+        {
+          "op": "bodies",
+          "ids": ["msg_summary"],
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": [{ "id": "msg_summary", "summary": "Replacement \u003cicm-id>b9\u003c/icm-id>" }]
+        },
+        { "op": "restart" },
+        {
+          "op": "bodies",
+          "ids": ["msg_summary"],
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": [{ "id": "msg_summary", "summary": "Replacement \u003cicm-id>b9\u003c/icm-id>" }]
+        },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": { "id": "a", "providerID": "test" },
+          "expect": [{ "id": "msg_native" }, { "id": "msg_appended" }]
+        },
+        { "op": "fork", "input": { "sessionID": "ses_summary_child", "eventID": "evt_summary_child", "through": 100 } },
+        {
+          "op": "view",
+          "bodies": true,
+          "expect": {
+            "records": [
+              {
+                "id": "summary-carrier",
+                "targets": ["msg_summary_child_40"],
+                "record": { "anchor": "msg_summary_child_40" }
+              },
+              {
+                "id": "summary-replace",
+                "unit": "summary-carrier",
+                "targets": ["msg_summary_child_40"],
+                "record": {
+                  "unit": "summary-carrier",
+                  "field": "text",
+                  "target": { "messageID": "msg_summary_child_40" },
+                  "value": "Replacement \u003cicm-id>b9\u003c/icm-id>"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": [
+            { "id": "ctx_summary-carrier" },
+            { "id": "msg_summary_child_40", "summary": "Replacement \u003cicm-id>b9\u003c/icm-id>" },
+            { "id": "msg_summary_child_60" },
+            { "id": "msg_summary_child_100" }
+          ]
+        },
+        { "op": "append", "id": "msg_summary_later" },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": { "population": { "boundary": 160 }, "rows": [{ "id": "msg_summary_later" }] }
+        },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": { "id": "a", "providerID": "test" },
+          "expect": [{ "id": "msg_summary_later", "summary": "Later summary" }]
+        }
+      ]
+    },
+    {
+      "name": "summary-compaction-replacement-follows-its-consumed-unit-not-row-visibility",
+      "slice": "M1b",
+      "rows": ["msg_kept", "msg_summary", "msg_native", "msg_appended"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "p", "anchor": "msg_summary", "text": "P" },
+              {
+                "kind": "replace",
+                "id": "pr",
+                "unit": "p",
+                "field": "text",
+                "target": { "messageID": "msg_summary" },
+                "value": "Replacement"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": [{ "id": "ctx_p" }, { "id": "msg_summary", "summary": "Replacement" }, { "id": "msg_appended" }]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "u", "anchor": "msg_kept", "text": "consuming presenter before B's boundary" }
+            ],
+            "supersede": [{ "by": "u", "ids": ["p"] }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": [{ "id": "msg_summary", "summary": "Summary " }, { "id": "msg_appended" }]
+        },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": { "id": "a", "providerID": "test" },
+          "expect": [{ "id": "msg_native" }, { "id": "msg_appended" }]
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["u"] },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": [{ "id": "ctx_p" }, { "id": "msg_summary", "summary": "Replacement" }, { "id": "msg_appended" }]
+        }
+      ]
+    },
+    {
+      "name": "summary-compaction-exception-is-unit-only-no-ordinal-and-never-a-native-window",
+      "slice": "M1a",
+      "rows": ["msg_compacting", "msg_summary", "msg_native", "msg_appended", "msg_compaction_failed"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "field": "text",
+                "target": { "messageID": "msg_summary" },
+                "value": "unlinked"
+              }
+            ]
+          },
+          "expectCodes": ["schema"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "c", "anchor": "msg_summary", "text": "carrier" },
+              {
+                "kind": "replace",
+                "id": "r",
+                "unit": "c",
+                "field": "text",
+                "target": { "messageID": "msg_summary", "ordinal": 0 },
+                "value": "bad ordinal"
+              }
+            ]
+          },
+          "expectCodes": ["schema"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "c", "anchor": "msg_summary", "text": "carrier" },
+              {
+                "kind": "replace",
+                "id": "r",
+                "unit": "c",
+                "recoverable": true,
+                "field": "text",
+                "target": { "messageID": "msg_summary" },
+                "value": "bad lifetime"
+              }
+            ]
+          },
+          "expectCodes": ["schema"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "c", "anchor": "msg_summary", "text": "carrier" },
+              {
+                "kind": "replace",
+                "id": "r",
+                "unit": "c",
+                "field": "text",
+                "target": { "messageID": "msg_native" },
+                "value": "not a summary"
+              }
+            ]
+          },
+          "expectCodes": ["keep-only-target", "unknown-target"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "c", "anchor": "msg_summary", "text": "carrier" },
+              {
+                "kind": "replace",
+                "id": "r",
+                "unit": "c",
+                "field": "text",
+                "target": { "messageID": "msg_compacting" },
+                "value": "still running"
+              }
+            ]
+          },
+          "expectCodes": ["keep-only-target", "not-settled", "unknown-target"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "c", "anchor": "msg_summary", "text": "carrier" },
+              {
+                "kind": "replace",
+                "id": "r",
+                "unit": "c",
+                "field": "text",
+                "target": { "messageID": "msg_compaction_failed" },
+                "value": "failed has no summary"
+              }
+            ]
+          },
+          "expectCodes": ["keep-only-target", "unknown-target"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "dropItem", "id": "d", "target": { "messageID": "msg_summary", "callID": "none" } }]
+          },
+          "expectCodes": ["keep-only-target", "not-local-terminal", "unknown-target"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "old", "anchor": "msg_summary", "text": "preexisting carrier" }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "unit": "old",
+                "field": "text",
+                "target": { "messageID": "msg_summary" },
+                "value": "cannot join old unit"
+              }
+            ]
+          },
+          "expectCodes": ["schema"]
+        }
+      ]
+    },
+    {
+      "name": "summary-with-opaque-native-metadata-is-not-a-provider-window",
+      "slice": "M1b",
+      "rows": ["msg_summary_metadata"],
+      "steps": [
+        {
+          "op": "present",
+          "boundary": "local",
+          "expect": {
+            "rows": [{ "id": "msg_summary_metadata", "summary": "Hook ", "native": { "fixture": "summary-hook" } }]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "metadata-carrier", "anchor": "msg_summary_metadata", "text": "Carrier" },
+              {
+                "kind": "replace",
+                "id": "metadata-replace",
+                "unit": "metadata-carrier",
+                "field": "text",
+                "target": { "messageID": "msg_summary_metadata" },
+                "value": "Replacement \u003cicm-id>b9\u003c/icm-id>"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "boundary": "local",
+          "expect": {
+            "rows": [
+              { "id": "ctx_metadata-carrier", "text": "Carrier" },
+              {
+                "id": "msg_summary_metadata",
+                "summary": "Replacement \u003cicm-id>b9\u003c/icm-id>",
+                "native": { "fixture": "summary-hook" }
+              }
+            ]
+          }
+        },
+        {
+          "op": "bodies",
+          "expect": [
+            {
+              "id": "msg_summary_metadata",
+              "summary": "Hook \u003cicm-id>b2\u003c/icm-id>",
+              "native": { "fixture": "summary-hook" }
+            }
+          ]
         }
       ]
     },
