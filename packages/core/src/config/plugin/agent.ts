@@ -91,11 +91,16 @@ export const Plugin = define({
         global.home,
       )
       const literal = user.filter((rule) => !/[*?]/.test(rule.action))
-      const permissions = user.concat(
-        Array.from(PluginHost.permissionDefaults(ctx.agent.reload).values())
-          .flatMap((entries) => Array.from(entries).flat())
-          .filter((rule) => !literal.some((item) => Wildcard.match(rule.action, item.action))),
-      )
+      const permissions = [...user]
+      for (const rule of Array.from(PluginHost.permissionDefaults(ctx.agent.reload).values()).flatMap((entries) =>
+        Array.from(entries).flat(),
+      )) {
+        const named = literal.filter((item) => Wildcard.match(rule.action, item.action))
+        if (named.some((item) => item.resource === "*")) continue
+        const first = named[0]
+        // Do not move user rules: a wildcard after this resource literal can still override the default.
+        permissions.splice(first ? permissions.indexOf(first) : permissions.length, 0, rule)
+      }
       const configuredDefault = Config.latest(loaded.documents, "default_agent")
       if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))
       for (const current of editor.list()) {

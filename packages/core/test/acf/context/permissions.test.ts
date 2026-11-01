@@ -27,6 +27,7 @@ const rule = (action: string, effect: Outcome, resource = "*"): Permission.Rule 
   resource,
   effect,
 })
+const defaults = actions.map((action) => rule(action, "allow"))
 interface Example {
   readonly name: string
   readonly builtin?: boolean
@@ -34,6 +35,7 @@ interface Example {
   readonly agent?: Permission.Ruleset
   readonly session?: Permission.Ruleset
   readonly defaults?: Permission.Ruleset | false
+  readonly ordered?: Permission.Ruleset
   readonly compress: { readonly visible: boolean; readonly one: Outcome; readonly other: Outcome }
   readonly rest?: Outcome
   readonly read: Outcome
@@ -45,6 +47,7 @@ const examples: readonly Example[] = [
   {
     name: "named deny wins",
     global: [rule("*", "deny"), rule("compress", "deny")],
+    ordered: [rule("*", "deny"), rule("compress", "deny"), ...defaults.slice(1)],
     compress: denied,
     read: "deny",
   },
@@ -75,16 +78,65 @@ const examples: readonly Example[] = [
     read: "deny",
   },
   {
-    name: "resource allow suppresses the default for the whole action",
+    name: "resource allow preserves the default outside its resource",
     global: [rule("*", "deny"), rule("compress", "allow", "one")],
-    compress: { visible: true, one: "allow", other: "deny" },
+    compress: allowed,
     read: "deny",
   },
   {
     name: "resource deny does not hide an otherwise available tool",
     global: [rule("*", "ask"), rule("compress", "deny", "one")],
-    compress: { visible: true, one: "deny", other: "ask" },
+    compress: { visible: true, one: "deny", other: "allow" },
     read: "ask",
+  },
+  {
+    name: "Q-AG resource literal inserts its default without a global wildcard",
+    global: [rule("compress", "deny", "one")],
+    ordered: [defaults[0]!, rule("compress", "deny", "one"), ...defaults.slice(1)],
+    compress: { visible: true, one: "deny", other: "allow" },
+    read: "allow",
+  },
+  {
+    name: "Q-AG wildcard deny before a resource literal still yields to the default",
+    global: [rule("*", "deny"), rule("compress", "deny", "one")],
+    ordered: [rule("*", "deny"), defaults[0]!, rule("compress", "deny", "one"), ...defaults.slice(1)],
+    compress: { visible: true, one: "deny", other: "allow" },
+    read: "deny",
+  },
+  {
+    name: "Q-AG wildcard after the resource literal retains the user's order",
+    // The default belongs before the literal. A later user wildcard can therefore override both of them.
+    global: [rule("*", "deny"), rule("compress", "deny", "one"), rule("comp*", "deny")],
+    ordered: [
+      rule("*", "deny"),
+      defaults[0]!,
+      rule("compress", "deny", "one"),
+      rule("comp*", "deny"),
+      ...defaults.slice(1),
+    ],
+    compress: denied,
+    read: "deny",
+  },
+  {
+    name: "Q-AG first resource literal anchors the default and per-agent rules still come last",
+    global: [rule("*", "deny"), rule("compress", "deny", "one"), rule("compress", "allow", "other")],
+    ordered: [
+      rule("*", "deny"),
+      defaults[0]!,
+      rule("compress", "deny", "one"),
+      rule("compress", "allow", "other"),
+      ...defaults.slice(1),
+    ],
+    agent: [rule("compress", "deny")],
+    compress: denied,
+    read: "deny",
+  },
+  {
+    name: "Q-AG any scalar literal suppresses the default even after a resource literal",
+    global: [rule("*", "deny"), rule("compress", "deny", "one"), rule("compress", "ask")],
+    ordered: [rule("*", "deny"), rule("compress", "deny", "one"), rule("compress", "ask"), ...defaults.slice(1)],
+    compress: { visible: true, one: "ask", other: "ask" },
+    read: "deny",
   },
   {
     name: "resource-limited defaults do not widen execution",
@@ -99,6 +151,14 @@ const examples: readonly Example[] = [
     defaults: false,
     compress: denied,
     rest: "deny",
+    read: "deny",
+  },
+  {
+    name: "Q-AG no defaults keeps 56e's resource and wildcard rule bytes",
+    global: [rule("compress", "deny", "one"), rule("*", "ask"), rule("read", "deny")],
+    defaults: false,
+    compress: { visible: true, one: "ask", other: "ask" },
+    rest: "ask",
     read: "deny",
   },
   {
@@ -153,8 +213,7 @@ for (const example of examples) {
         { pluginID: "icm", kv: yield* KV.Service, integration: yield* Integration.Service },
         yield* Scope.Scope,
       )
-      if (example.defaults !== false)
-        yield* context.permission.defaults(example.defaults ?? actions.map((action) => rule(action, "allow")))
+      if (example.defaults !== false) yield* context.permission.defaults(example.defaults ?? defaults)
       yield* ConfigAgentPlugin.Plugin.effect(base).pipe(
         Effect.provide(
           Config.testLayer([
@@ -175,9 +234,16 @@ for (const example of examples) {
       // The list is assembled exactly as SessionContext does, before Tool.snapshot consumes it.
       const rules = Permission.merge(agent.permissions, session.permissions ?? [])
       if (example.defaults === false)
+        // 56e appends expanded globals unchanged, then per-agent/session rules; keep those exact serialized bytes.
         expect(JSON.stringify(rules)).toBe(
           JSON.stringify([...baseline, ...example.global, ...(example.agent ?? []), ...(example.session ?? [])]),
         )
+      if (example.ordered)
+        expect(rules.slice(baseline.length)).toEqual([
+          ...example.ordered,
+          ...(example.agent ?? []),
+          ...(example.session ?? []),
+        ])
       const tools = yield* Tool.Service
       yield* tools.transform((editor) => {
         for (const name of [...actions, "read"])

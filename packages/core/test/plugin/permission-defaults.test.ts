@@ -115,15 +115,49 @@ it.effect("CP-074 S12 literal action matching also normalizes backslashes", () =
   }),
 )
 
-it.effect("CP-074 S12 one literal resource rule hands the whole action to the user", () =>
+it.effect("CP-074 S12 Q-AG resource literal decides its resource without dropping the default", () =>
   Effect.gen(function* () {
     const current = yield* setup(
       Info.make({ permissions: [...global, { action: "compress", resource: "one", effect: "deny" }] }),
     )
     const rules = yield* current.rules()
     expect(Permission.evaluate("compress", "one", rules).effect).toBe("deny")
+    expect(Permission.evaluate("compress", "other", rules).effect).toBe("allow")
+    expect(rules).toEqual([
+      ...Agent.Info.default(build).permissions,
+      ...global,
+      ...allow,
+      { action: "compress", resource: "one", effect: "deny" },
+    ])
+  }),
+)
+
+it.effect("CP-074 S12 Q-AG anchors each action and preserves same-action default registration order", () =>
+  Effect.gen(function* () {
+    const authored: Permission.Ruleset = [
+      { action: "prune", resource: "one", effect: "deny" },
+      { action: "comp*", resource: "*", effect: "ask" },
+      { action: "compress", resource: "one", effect: "deny" },
+      { action: "read", resource: "*", effect: "allow" },
+    ]
+    const current = yield* setup(Info.make({ permissions: authored }), false)
+    const pruning: Permission.Rule = { action: "prune", resource: "*", effect: "allow" }
+    const narrowed: Permission.Rule = { action: "compress", resource: "other", effect: "ask" }
+    yield* current.context.permission.defaults([...allow, pruning, narrowed])
+    const rules = yield* current.rules()
+    expect(rules).toEqual([
+      ...Agent.Info.default(build).permissions,
+      pruning,
+      authored[0]!,
+      authored[1]!,
+      ...allow,
+      narrowed,
+      authored[2]!,
+      authored[3]!,
+    ])
+    expect(Permission.evaluate("compress", "one", rules).effect).toBe("deny")
     expect(Permission.evaluate("compress", "other", rules).effect).toBe("ask")
-    expect(rules).not.toContainEqual(allow[0])
+    expect(Permission.evaluate("prune", "other", rules).effect).toBe("allow")
   }),
 )
 
