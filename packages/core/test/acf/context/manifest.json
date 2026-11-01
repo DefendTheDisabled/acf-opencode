@@ -51,7 +51,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "632cdf141ef913346f0a59de449b3d54c4fbe578f4820eca3457d5118decffe2"
+      "sha256": "d4c75e249c1c226a156eaa29e9938da8b972c407b28f2fee54d4d0ed1d0649dc"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",

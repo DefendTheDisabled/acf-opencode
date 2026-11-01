@@ -232,6 +232,8 @@ export type ViewOptions = {
   | { readonly presented: false; readonly boundary?: Boundary }
 )
 export type BodiesOptions = { readonly presented: true; readonly boundary: Boundary } | { readonly presented: false }
+/** A reading copied into a fork child may or may not retain its parent (revision, attempt) binding.
+ * Owners must not credit readings on rows at or before View.fork.through in a fork child. */
 export interface Reading {
   readonly assistantMessageID: SessionMessage.ID
   readonly revision?: Revision
@@ -289,14 +291,23 @@ export type FloorBatch = Omit<CommitInput, "author">
 export type FloorInput = {
   readonly sessionID: Session.ID
   readonly revision: Revision
+  /** Late mode: the same unchanged cached owner project figure as target, or 0 when unknown. */
   readonly projected: number
   readonly tailSeq: number
 } & (
   | { readonly mode: "prepare" }
   | {
       readonly mode: "late"
+      /** The owner's own cached project figure for the rejected attempt, unchanged, equal to projected.
+       * If project timed out, threw or never returned a figure, both are 0 (unknown); the late round still runs.
+       * Core passes facts and does no late arithmetic. */
       readonly target: number
+      /** Always the raw provider error. */
       readonly rejected: unknown
+      /** Present only when upstream classifies the failure as overflow and the provider stated the input count.
+       * Core supplies the stated input and limit when both are stated. With input only, limit is the effective
+       * input window (PreRenderFacts.capacity.input) only when finite and positive. Otherwise absent,
+       * including limit-only or unparseable errors. */
       readonly counts?: { readonly input: number; readonly limit: number; readonly unit: "tokens" }
     }
 )
@@ -350,6 +361,8 @@ export type LifecycleEvent =
       readonly reason: "content-changed"
     }
   | { readonly type: "release"; readonly sessionID: Session.ID }
+  /** Transfer import through the session export/import route, delivered after the snapshot is restored.
+   * An owner's own commit with ImportCommitInput gets no lifecycle callback. */
   | { readonly type: "import"; readonly sessionID: Session.ID; readonly revision: Revision }
   /** A lifecycle callback failed or timed out; re-read view(). */
   | { readonly type: "reconcile"; readonly sessionID: Session.ID }
