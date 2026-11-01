@@ -42,6 +42,7 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
         Effect.timeoutOption(HOOK_BUDGETS[hook]),
         Effect.catchCause((cause) => {
           if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+          owners.failed(state.sessionID)
           return Effect.logWarning("context-owner hook failed", {
             sessionID: state.sessionID,
             owner: state.owner,
@@ -54,7 +55,8 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
         owners.succeeded(state.sessionID)
         return result
       }
-      owners.failed(state.sessionID)
+      // A cold preRender may keep working in a Promise after its budget. Slow is not inactive.
+      if (hook !== "preRender") owners.failed(state.sessionID)
       if (hook === "lifecycle") pending.add(state.sessionID)
       yield* Effect.logWarning("context-owner hook unavailable", {
         sessionID: state.sessionID,

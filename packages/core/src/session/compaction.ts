@@ -1309,7 +1309,7 @@ const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RE
  * falls back to the context window. The context window also holds the reply, so an input limit above it, as some
  * catalogs and config overrides report, cannot be used in full.
  */
-const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
+export const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
   limit.input && limit.context ? Math.min(limit.input, limit.context) : limit.input || limit.context
 
 /**

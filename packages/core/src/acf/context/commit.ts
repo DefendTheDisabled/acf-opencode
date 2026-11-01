@@ -42,6 +42,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
   sessionID: Session.ID,
   owner: string,
   input: CommitInput,
+  boundSeq?: number,
 ): Effect.fn.Return<Prepared> {
   // Keep malformed top-level plugin data on C0's rejection path before collecting query inputs.
   if (input === null || typeof input !== "object" || !Array.isArray(input.records))
@@ -67,6 +68,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
     .where(
       and(
         eq(SessionMessageTable.session_id, sessionID),
+        boundSeq === undefined ? undefined : eq(SessionMessageTable.seq, boundSeq),
         or(
           ne(SessionMessageTable.type, "assistant"),
           sql`json_extract(${SessionMessageTable.data}, '$.time.completed') IS NOT NULL`,
@@ -221,6 +223,7 @@ export interface Interface {
     caller: string,
     sessionID: Session.ID,
     input: CommitInput | ImportCommitInput,
+    boundSeq?: number,
   ) => Effect.Effect<CommitResult>
 }
 const normal = (input: CommitInput | ImportCommitInput): input is CommitInput => input?.author?.kind !== "import"
@@ -232,7 +235,7 @@ export const make = Effect.fn("ContextCommit.make")(function* (
   const store = yield* ContextStore.Service
   const owners = yield* ContextOwners.Service
   return {
-    commit: (caller, sessionID, input) =>
+    commit: (caller, sessionID, input, boundSeq?: number) =>
       locks
         .withLock(sessionID)(
           Effect.gen(function* () {
@@ -245,7 +248,13 @@ export const make = Effect.fn("ContextCommit.make")(function* (
                 ok: false,
                 rejected: [{ code: "schema", detail: "Import commits require the M3 importer" }],
               } as const
-            const prepared = yield* prepare(db, sessionID, state.owner, input)
+            const prepared = yield* prepare(
+              db,
+              sessionID,
+              state.owner,
+              input,
+              input.author.kind === "preparation" ? boundSeq : undefined,
+            )
             const result = prepared.validation
             if (result.rejected.length > 0) return { ok: false, rejected: result.rejected } as const
             const event = yield* bus.publish(AcfContextEvent.Committed, {

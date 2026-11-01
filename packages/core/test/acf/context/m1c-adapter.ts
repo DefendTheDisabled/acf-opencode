@@ -6,7 +6,11 @@ import type {
   Boundary,
   CommitInput,
   ImportCommitInput,
+  FloorOutcome,
+  FloorResult,
   LifecycleEvent,
+  PreRenderFacts,
+  PreparedInput,
   Reading,
   SeqInterval,
   StoredRow,
@@ -19,9 +23,12 @@ import type { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { Money } from "@opencode/schema/money"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextContent } from "@opencode/core/acf/context/content"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
+import { ContextFloor } from "@opencode/core/acf/context/floor"
+import { ContextPrepare } from "@opencode/core/acf/context/prepare"
 import { ContextLifecycle } from "@opencode/core/acf/context/lifecycle"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextView } from "@opencode/core/acf/context/view"
@@ -65,6 +72,7 @@ export interface Step {
   readonly presented?: boolean
   readonly unchanged?: boolean
   readonly since?: number
+  readonly notices?: unknown
 }
 export interface Contract {
   readonly name: string
@@ -114,6 +122,9 @@ const services = Effect.fn(function* (seed: Seed) {
   const events: LifecycleEvent[] = []
   const calls: string[] = []
   const failures = new Set<Session.ID>()
+  const floor = { result: {} as FloorResult }
+  const prepared: PreparedInput[] = []
+  const notices: PreRenderFacts["notices"][] = []
   const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, owners))
   const registration = yield* owners.register(
     caller,
@@ -121,9 +132,15 @@ const services = Effect.fn(function* (seed: Seed) {
       labels: template,
       hooks: {
         ...ContextFixture.hooks,
-        preRender: () =>
+        preRender: (facts) =>
           Effect.sync(() => {
             calls.push("preRender")
+            notices.push(facts.notices)
+          }),
+        floor: () => Effect.succeed(floor.result),
+        prepared: (facts) =>
+          Effect.sync(() => {
+            prepared.push(facts)
           }),
         lifecycle: (event) =>
           Effect.gen(function* () {
@@ -144,7 +161,26 @@ const services = Effect.fn(function* (seed: Seed) {
     Effect.provideService(ContextOwners.Service, owners),
     Effect.provideService(ContextHooks.Service, hooks),
   )
-  return { ...seed, owners, hooks, commits, release, registration, events, calls, failures, invalidations }
+  const preparation = yield* ContextPrepare.make(commits, { get: () => undefined, set: () => Effect.void }).pipe(
+    Effect.provideService(ContextOwners.Service, owners),
+    Effect.provideService(ContextHooks.Service, hooks),
+  )
+  return {
+    ...seed,
+    owners,
+    hooks,
+    commits,
+    release,
+    registration,
+    events,
+    calls,
+    failures,
+    invalidations,
+    floor,
+    prepared,
+    notices,
+    preparation,
+  }
 })
 
 export const create = Effect.fn(function* (input: readonly StoredRow[], enroll = true) {
@@ -353,6 +389,8 @@ export interface RunOptions {
   readonly internalGuard?: boolean
   /** Join the three native slices; preserve the default M1c driver and its explicit ingress blockers. */
   readonly assembly?: boolean
+  /** M2a opts into the real preparation operations; the original M1 inventory remains a baseline witness. */
+  readonly m2a?: boolean
   readonly external?: (index: number, operation: string, reason: string) => void
 }
 
@@ -662,6 +700,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     ),
     watermark: undefined as number | undefined,
     retirements: new Map<string, unknown>(),
+    floor: undefined as FloorOutcome | undefined,
   }
   const counts = {
     commits: 0,
@@ -676,7 +715,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
   for (const [index, step] of fixture.steps.entries()) {
     const name = `${fixture.name}/${index}:${step.op}`
     const host = state.host
-    if (options.assembly && (step.op === "floor" || fixture.slice === "M2a")) {
+    if (options.assembly && !options.m2a && (step.op === "floor" || fixture.slice === "M2a")) {
       options.external?.(index, step.op, "M2a floor/prepared call passage is not built")
       continue
     }
@@ -792,6 +831,15 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "preRender") {
+      if (options.m2a) {
+        const current = (yield* host.store.session(host.id))!
+        yield* host.preparation.before({
+          ...facts(current.revision, host.id),
+          ...(step.notices ? { notices: step.notices as PreRenderFacts["notices"] } : {}),
+        })
+        if (step.expect !== undefined) match(host.notices.at(-1), step.expect, `${name}: owner-observed policy`)
+        continue
+      }
       if (options.assembly) {
         options.external?.(index, step.op, "M2a preRender call passage; M1c's direct reconcile/wrapper is exercised")
         if (fixture.slice !== "M1c") continue
@@ -807,7 +855,51 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       equal(host.owners.status(current), "active", "successful hook recovers actual owner status")
       continue
     }
+    if (options.m2a && step.op === "floor") {
+      const current = (yield* host.store.session(host.id))!
+      const batches = step.input as FloorResult
+      host.floor.result = {
+        ...(batches.commit ? { commit: { ...batches.commit, base: batches.commit.base ?? current.revision } } : {}),
+        ...(batches.fallback
+          ? { fallback: { ...batches.fallback, base: batches.fallback.base ?? current.revision } }
+          : {}),
+      }
+      const raw = yield* rows(host)
+      const tailSeq = Math.max(...raw.map((row) => row.seq))
+      const outcome = yield* ContextFloor.run({
+        state: current,
+        hooks: host.hooks,
+        facts: { mode: "prepare", sessionID: host.id, revision: current.revision, projected: 100, tailSeq },
+        commit: (batch) => host.commits.commit(caller, host.id, { ...batch, author: { kind: "preparation" } }, tailSeq),
+      })
+      state.floor = outcome
+      match({ accepted: outcome.accepted === "none" ? 0 : 1, floor: outcome }, step.expect, name)
+      continue
+    }
     if (step.op === "prepared") {
+      if (options.m2a) {
+        const boundary = (step.boundary as Boundary) ?? facts().model
+        const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, boundary)
+        if (!loaded.presentation) throw new Error(`${name}: enrolled load required`)
+        const request = { system: [], messages: [], tools: [] } as unknown as PreparedInput["request"]
+        yield* host.preparation.observe(
+          {
+            facts: facts(loaded.presentation.revision, host.id),
+            presentation: loaded.presentation,
+            assistantMessageID: SessionMessage.ID.make(step.id ?? "msg_next"),
+            attempt: 1,
+            boundary,
+            disabled: true,
+            floor: state.floor,
+            refresh: Effect.void,
+          },
+          request,
+          new Map(),
+        )
+        state.floor = undefined
+        if (step.expect !== undefined) match(host.prepared.at(-1), step.expect, name)
+        continue
+      }
       if (options.assembly) {
         options.external?.(
           index,
@@ -844,7 +936,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "reading") {
-      if (options.assembly)
+      if (options.assembly && !options.m2a)
         options.external?.(
           index,
           step.op,
@@ -852,11 +944,20 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
         )
       // S10 is stored on the real assistant envelope; the actual reading service joins it with the binding.
       const input = step.input as Pick<Reading, "assistantMessageID" | "tokens">
-      yield* host.db
-        .update(SessionMessageTable)
-        .set({ data: sql`json_set(${SessionMessageTable.data}, '$.tokens', json(${JSON.stringify(input.tokens)}))` })
-        .where(and(eq(SessionMessageTable.session_id, host.id), eq(SessionMessageTable.id, input.assistantMessageID)))
-        .run()
+      if (options.m2a)
+        yield* host.bus.publish(SessionEvent.Step.Ended, {
+          sessionID: host.id,
+          assistantMessageID: input.assistantMessageID,
+          finish: "stop",
+          cost: Money.USD.make(0),
+          tokens: input.tokens,
+        })
+      if (!options.m2a)
+        yield* host.db
+          .update(SessionMessageTable)
+          .set({ data: sql`json_set(${SessionMessageTable.data}, '$.tokens', json(${JSON.stringify(input.tokens)}))` })
+          .where(and(eq(SessionMessageTable.session_id, host.id), eq(SessionMessageTable.id, input.assistantMessageID)))
+          .run()
       equal((yield* host.raw.message(input.assistantMessageID))?.message.type, "assistant", "native S10 row")
       match(
         yield* host.release.readings(host.id, {}),

@@ -26,7 +26,7 @@ import type {
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Content } from "@opencode/schema/tool"
-import { Cause, Clock, Context, Effect, Layer, Result, Stream } from "effect"
+import { Cause, Clock, Context, Effect, Layer, Option, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
@@ -47,9 +47,10 @@ import { SessionNotice } from "./notice.js"
 import { SessionRefusal } from "./refusal.js"
 import type { SessionMessage } from "./message.js"
 import type { CacheHold } from "../acf/cache-hold/service.js"
-import type { PresentedMessage, Source, Sources } from "@opencode/plugin/effect/acf-context"
+import type { FloorOutcome, PresentedMessage, Source, Sources } from "@opencode/plugin/effect/acf-context"
 import type { LabelPlan } from "../acf/context/labels.js"
 import { ContextIdentity } from "../acf/context/identity.js"
+import { ContextPrepare } from "../acf/context/prepare.js"
 
 const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
 const IMAGE_BYTES_TARGET = 15 * 1024 * 1024 // 15 MiB
@@ -79,6 +80,8 @@ export interface Prepared<Event = SessionRequest> {
   readonly retry: (event: PluginHooks.Domains["session"]["retry"]) => Effect.Effect<void>
   readonly cacheHold?: CacheHold.Attempt
   readonly sources?: Sources
+  /** Accepted floor commit: the durable runner reloads once, on the same attempt and assistant ID. */
+  readonly rerender?: { readonly floor: FloorOutcome; readonly fit?: { readonly maxTokens: number | undefined } }
   /** Runs a tool call against the tools this request advertised. */
   readonly executeTool: (
     input: Parameters<Tool.Snapshot["execute"]>[0],
@@ -108,6 +111,9 @@ export interface Input {
   readonly notices?: NoticePolicy
   readonly reused?: boolean
   readonly cacheHold?: CacheHold.Attempt
+  readonly context?: ContextPrepare.Attempt
+  /** Preserve a hook's override; only an unchanged default is fitted again after a floor commit. */
+  readonly fit?: { readonly maxTokens: number | undefined }
 }
 
 /** The default output limit: the catalog limit, fitted to the room the prompt leaves in the context window. */
@@ -281,6 +287,7 @@ export const layer = Layer.effect(
     const transport = yield* SessionModelTransport.Service
     const app = yield* App.Metadata
     const bus = yield* Bus.Service
+    const contextPreparation = yield* Effect.serviceOption(ContextPrepare.Service)
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
       S extends SessionRequest & { tools?: Definitions },
     >(
@@ -308,6 +315,7 @@ export const layer = Layer.effect(
       )
       // Hooks see the default output limit and may change or remove it. Titles and generate keep the provider default,
       // because their reasoning is hard to budget.
+      const fitted = outputLimit(model.limit, input.inputTokens, kind === "primary" ? WINDOW_HEADROOM : 0)
       const shaped = yield* shape(
         {
           sessionID: session.id,
@@ -317,9 +325,9 @@ export const layer = Layer.effect(
           tail: kind === "primary" && !refusing ? (input.tail ?? []) : [],
           options:
             kind === "primary"
-              ? { maxTokens: outputLimit(model.limit, input.inputTokens, WINDOW_HEADROOM) }
+              ? { maxTokens: input.fit ? input.fit.maxTokens : fitted }
               : kind === "compaction"
-                ? { maxTokens: outputLimit(model.limit, input.inputTokens) }
+                ? { maxTokens: fitted }
                 : {},
         },
         Object.fromEntries(Array.from(given, ([d, t]) => [t.name, d])),
@@ -408,6 +416,13 @@ export const layer = Layer.effect(
           headers: Object.keys(headers).length === 0 ? undefined : headers,
         }),
       })
+      const sources = ContextIdentity.current(request.messages, identities)
+      const observation =
+        kind === "primary" && input.context
+          ? yield* Option.isSome(contextPreparation)
+              ? contextPreparation.value.observe(input.context, request, sources)
+              : Effect.die("Managed request requires ContextPrepare.Service")
+          : undefined
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
         (yield* hooks.has("session", "http.response", model.ref.providerID))
@@ -477,7 +492,15 @@ export const layer = Layer.effect(
         event: shaped,
         request,
         cacheHold: input.cacheHold,
-        sources: ContextIdentity.current(request.messages, identities),
+        sources,
+        ...(observation?.rerender
+          ? {
+              rerender: {
+                floor: observation.rerender,
+                ...(shaped.options.maxTokens !== fitted ? { fit: { maxTokens: shaped.options.maxTokens } } : {}),
+              },
+            }
+          : {}),
         options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
         retry: (event: Parameters<Prepared["retry"]>[0]) =>
           hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
@@ -557,5 +580,5 @@ export const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [PluginHooks.node, SessionModelTransport.node, App.node, Bus.node],
+  deps: [PluginHooks.node, SessionModelTransport.node, App.node, Bus.node, ContextPrepare.node],
 })

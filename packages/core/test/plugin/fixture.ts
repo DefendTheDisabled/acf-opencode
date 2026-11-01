@@ -54,6 +54,8 @@ import { SessionContentFilter } from "@opencode/core/session/content-filter"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextRelease } from "@opencode/core/acf/context/release"
+import { ContextStore } from "@opencode/core/acf/context/store"
+import { ContextFigure } from "@opencode/core/acf/context/figure"
 import { Effect, Layer } from "effect"
 import { tempLocationLayer } from "../fixture/location"
 import { emptyMcpLayer } from "../fixture/mcp"
@@ -182,6 +184,8 @@ export const makePluginRunnerTestLayer = (changes: LayerNode.Replacements = []) 
       ContextOwners.node,
       ContextHooks.node,
       ContextRelease.node,
+      ContextStore.node,
+      ContextFigure.node,
     ]),
     [...replacements, ...changes],
   ).pipe(Layer.provideMerge(configLayer))

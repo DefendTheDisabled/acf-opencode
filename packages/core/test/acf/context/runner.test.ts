@@ -1,0 +1,440 @@
+import { expect } from "bun:test"
+import { Message, type LLMRequest } from "@opencode/ai/effect"
+import type {
+  FloorInput,
+  PreRenderFacts,
+  PreparedInput,
+  ProjectInput,
+  OwnerHooks,
+} from "@opencode/plugin/effect/acf-context"
+import { Bus } from "@opencode/core/bus"
+import { Agent } from "@opencode/core/agent"
+import { Database } from "@opencode/core/database/database"
+import { Location } from "@opencode/core/location"
+import { Model } from "@opencode/core/model"
+import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { ContextCommit } from "@opencode/core/acf/context/commit"
+import { ContextFigure } from "@opencode/core/acf/context/figure"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextReadings } from "@opencode/core/acf/context/readings"
+import { ContextStore } from "@opencode/core/acf/context/store"
+import { Session } from "@opencode/core/session"
+import { SessionHistory } from "@opencode/core/session/history"
+import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { SessionEvent } from "@opencode/schema/session-event"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Snapshot } from "@opencode/core/snapshot"
+import { ToolOutput } from "@opencode/core/tool-output"
+import { Context, Effect, Layer } from "effect"
+import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
+import { handlerLayer } from "../../../../ai/test/lib/http"
+import { frames, model, outputs } from "../../fixture/cache-hold"
+import { makePluginRunnerTestLayer } from "../../plugin/fixture"
+import { testEffect } from "../../lib/effect"
+
+interface RunState {
+  model: SessionRunnerModel.Resolved
+  requests: unknown[]
+  overflow: number
+}
+class Run extends Context.Service<Run, RunState>()("test/context-runner") {}
+const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const run: RunState = { model: model(), requests: [], overflow: 0 }
+    return makePluginRunnerTestLayer([
+      LayerNodePlatform.httpClient.replace(
+        handlerLayer((input) =>
+          Effect.sync(() => {
+            run.requests.push(JSON.parse(input.text))
+            if (run.overflow > 0) {
+              run.overflow--
+              return input.respond(
+                JSON.stringify({
+                  type: "error",
+                  error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens" },
+                }),
+                { status: 400, headers: { "content-type": "application/json" } },
+              )
+            }
+            return input.respond(frames("end_turn", { input_tokens: 123, output_tokens: 1 }), {
+              headers: { "content-type": "text/event-stream" },
+            })
+          }),
+        ),
+      ),
+      Snapshot.node.replace(Snapshot.noopLayer),
+      ToolOutput.node.replace(outputs),
+      SessionRunnerModel.node.replace(
+        Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(run.model) }),
+      ),
+      Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([]) })),
+    ]).pipe(Layer.provideMerge(Layer.succeed(Run, run)))
+  }),
+)
+const it = testEffect(layer)
+const setup = Effect.fn(function* (originalText = "long original content") {
+  const run = yield* Run
+  const sessions = yield* Session.Service
+  const location = yield* Location.Service
+  const session = yield* sessions.create({
+    title: "context fixture",
+    location: Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
+  })
+  const bus = yield* Bus.Service
+  const original = yield* bus.publish(SessionEvent.Synthetic, { sessionID: session.id, text: originalText })
+  const owners = yield* ContextOwners.Service
+  const store = yield* ContextStore.Service
+  const holds = yield* CacheHold.Service
+  const db = (yield* Database.Service).db
+  const runner = yield* SessionRunner.Service
+  const hooks = yield* PluginHooks.Service
+  yield* (yield* SessionCompaction.Service).transform((editor) => editor.configure({ auto: false, buffer: "20%" }))
+  yield* (yield* Agent.Service).transform((editor) =>
+    editor.update(Agent.defaultID, (agent) => {
+      agent.mode = "primary"
+    }),
+  )
+  const commits = yield* ContextCommit.make(holds.invalidate)
+  const before: PreRenderFacts[] = []
+  const projects: ProjectInput[] = []
+  const floors: FloorInput[] = []
+  const prepared: PreparedInput[] = []
+  const contexts: Array<{ id: SessionMessage.ID | undefined; notices: PreRenderFacts["notices"] | undefined }> = []
+  const overrides: { -readonly [K in keyof OwnerHooks]?: OwnerHooks[K] } = {}
+  const register = (custom: Partial<OwnerHooks> = {}) =>
+    owners.register("fixture", {
+      owner: "icm",
+      api: 1,
+      owns: () => Effect.succeed(true),
+      labels: null,
+      hooks: {
+        preRender: (facts) => {
+          before.push(facts)
+          return overrides.preRender?.(facts) ?? Effect.void
+        },
+        project: (facts) => {
+          projects.push(facts)
+          return overrides.project?.(facts) ?? Effect.succeed({ figure: 123, overTrigger: false })
+        },
+        floor: (facts) => {
+          floors.push(facts)
+          return overrides.floor?.(facts) ?? Effect.succeed({})
+        },
+        prepared: (facts) => {
+          prepared.push(facts)
+          return overrides.prepared?.(facts) ?? Effect.void
+        },
+        lifecycle: () => Effect.void,
+        ...custom,
+      },
+    })
+  yield* hooks.register("session", "context", (event) =>
+    Effect.sync(() => {
+      contexts.push({ id: event.assistantMessageID, notices: event.notices })
+      if (event.notices?.requestOnly !== "refuse") (event.tail ??= []).push(Message.user("last plugin tail"))
+    }),
+  )
+  const prompt = () =>
+    sessions
+      .prompt({ sessionID: session.id, text: "continue", resume: false })
+      .pipe(Effect.andThen(runner.drain({ sessionID: session.id, force: false })))
+  return {
+    run,
+    sessions,
+    session,
+    original,
+    owners,
+    store,
+    holds,
+    db,
+    bus,
+    commits,
+    hooks,
+    before,
+    projects,
+    floors,
+    prepared,
+    contexts,
+    overrides,
+    register,
+    prompt,
+  }
+})
+const text = (request: LLMRequest) =>
+  request.messages
+    .flatMap((message) => message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
+    .join("\n")
+
+it.effect(
+  "native prepare rerenders once with the same row/attempt and observes the final request and load revision",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      f.overrides.project = () => Effect.succeed({ figure: 1000 - f.projects.length, overTrigger: true })
+      f.overrides.floor = (facts) =>
+        Effect.succeed({
+          commit: {
+            base: facts.revision,
+            records: [
+              {
+                id: "short",
+                kind: "replace",
+                field: "text",
+                target: { messageID: SessionMessage.ID.fromEvent(f.original.id) },
+                value: "short replacement",
+              },
+            ],
+          },
+        })
+      yield* f.register()
+      yield* f.prompt()
+      expect(f.before).toHaveLength(2)
+      expect(f.projects).toHaveLength(2)
+      expect(f.contexts).toHaveLength(2)
+      expect(f.floors).toHaveLength(1)
+      expect(f.prepared).toHaveLength(1)
+      expect(f.run.requests).toHaveLength(1)
+      expect(f.before[1]!.revision).toBe((yield* f.store.session(f.session.id))!.revision)
+      expect(f.projects[0]!.assistantMessageID).toBe(f.projects[1]!.assistantMessageID)
+      expect(f.projects[0]!.attempt).toBe(f.projects[1]!.attempt)
+      expect(f.contexts.map((item) => item.id)).toEqual(f.projects.map((item) => item.assistantMessageID))
+      expect(text(f.projects[0]!.request)).toContain("long original content")
+      expect(text(f.prepared[0]!.request)).toContain("short replacement")
+      expect(text(f.prepared[0]!.request)).toContain("last plugin tail")
+      expect(f.prepared[0]!.request).toBe(f.projects[1]!.request)
+      expect(f.prepared[0]!.floor).toEqual({ mode: "prepare", accepted: "commit" })
+      expect(f.prepared[0]!.revision).toBe(f.before[1]!.revision)
+      expect(f.prepared[0]!.population).toEqual({ boundary: 0, skipped: [] })
+      const readings = yield* ContextReadings.read(f.db, f.session.id, {})
+      expect(readings).toHaveLength(1)
+      expect(readings[0]!.revision).toBe(f.prepared[0]!.revision)
+      expect(readings[0]!.attempt).toBe(f.prepared[0]!.attempt)
+      expect((yield* ContextFigure.Service).get(f.session.id)?.figure).toBe(f.projects[1] ? 998 : -1)
+    }),
+)
+
+it.effect("unknown-window facts and serving notice policy match the actual context event", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.run.model = { ...f.run.model, limit: { context: 0, output: 0 }, notices: { requestOnly: "refuse" } }
+    yield* f.register()
+    yield* f.prompt()
+    expect(f.before[0]!.capacity).toEqual({
+      context: 0,
+      input: 0,
+      output: 0,
+      auto: false,
+      buffer: "20%",
+      ceiling: Number.POSITIVE_INFINITY,
+    })
+    expect(f.before[0]!.notices).toEqual(f.contexts[0]!.notices!)
+    expect(f.before[0]!.model).toEqual(f.run.model.ref)
+    expect(f.projects[0]!.notices).toEqual(f.before[0]!.notices)
+  }),
+)
+
+it.effect("null-template no-record enrollment keeps raw bytes and still binds a prepared attempt", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.register()
+    yield* f.prompt()
+    const presented = yield* SessionHistory.loadPresented(f.db, f.session.id, "latest")
+    const raw = yield* SessionHistory.load(f.db, f.session.id, "latest")
+    expect(presented).toEqual(raw)
+    expect(f.prepared).toHaveLength(1)
+    expect((yield* ContextReadings.read(f.db, f.session.id, {}))[0]!.revision).toBe(f.prepared[0]!.revision)
+  }),
+)
+
+it.effect("a state-only context-hook commit does not relabel the revision of the sent load", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.register()
+    yield* f.hooks.register("session", "context", () =>
+      Effect.gen(function* () {
+        const state = (yield* f.store.session(f.session.id))!
+        const committed = yield* f.commits.commit("fixture", f.session.id, {
+          base: state.revision,
+          author: { kind: "preparation" },
+          records: [],
+          state: { version: 1, blob: "later" },
+        })
+        expect(committed.ok).toBe(true)
+      }),
+    )
+    yield* f.prompt()
+    expect(f.prepared[0]!.revision).toBe(f.before[0]!.revision)
+    expect((yield* f.store.session(f.session.id))!.revision).toBeGreaterThan(f.prepared[0]!.revision)
+    expect((yield* ContextReadings.read(f.db, f.session.id, {}))[0]!.revision).toBe(f.prepared[0]!.revision)
+  }),
+)
+
+for (const override of [false, true])
+  it.effect(`floor recomputes only the default output fit; first-pass hook override=${override}`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup("x".repeat(32000))
+      f.run.model = { ...f.run.model, limit: { context: 10000, output: 8000 } }
+      f.overrides.project = () => Effect.succeed({ figure: 20000, overTrigger: true })
+      f.overrides.floor = (facts) =>
+        Effect.succeed({
+          commit: {
+            base: facts.revision,
+            records: [
+              {
+                id: "fit",
+                kind: "replace",
+                field: "text",
+                target: { messageID: SessionMessage.ID.fromEvent(f.original.id) },
+                value: "short",
+              },
+            ],
+          },
+        })
+      if (override)
+        yield* f.hooks.register("session", "context", (event) =>
+          Effect.sync(() => {
+            if (f.contexts.length === 1) event.options.maxTokens = 1777
+          }),
+        )
+      yield* f.register()
+      yield* f.prompt()
+      expect(f.projects[0]!.request.generation?.maxTokens).toBe(override ? 1777 : 1024)
+      expect(f.prepared[0]!.request.generation?.maxTokens).toBe(override ? 1777 : 8000)
+    }),
+  )
+
+it.effect("floor author stays bound to the loaded tail when a new durable row arrives inside the hook", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.floor = (facts) =>
+      Effect.gen(function* () {
+        yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.session.id, text: "arrived after load" })
+        return {
+          commit: {
+            base: facts.revision,
+            records: [
+              {
+                id: "bound",
+                kind: "carrier" as const,
+                anchor: SessionMessage.ID.fromEvent(f.original.id),
+                text: "summary",
+              },
+            ],
+          },
+        }
+      })
+    yield* f.register()
+    yield* f.prompt()
+    expect((yield* f.store.records(f.session.id))[0]!.authorSeq).toBe(f.floors[0]!.tailSeq)
+  }),
+)
+
+it.effect("a state-only preRender commit leaves the actual cache-hold epoch unchanged", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.holds.configure({ ...CacheHold.defaults, enabled: true })
+    f.overrides.preRender = (facts) =>
+      Effect.gen(function* () {
+        const epoch = f.holds.epoch(f.session.id)
+        expect(epoch).toBeDefined()
+        expect(
+          (yield* f.commits.commit("fixture", f.session.id, {
+            base: facts.revision,
+            author: { kind: "preparation" },
+            records: [],
+            state: { version: 1, blob: "state only" },
+          })).ok,
+        ).toBe(true)
+        expect(f.holds.epoch(f.session.id)).toBe(epoch)
+      })
+    yield* f.register()
+    yield* f.prompt()
+    expect(f.before).toHaveLength(1)
+  }),
+)
+
+for (const missing of [false, true])
+  it.effect(
+    `late floor keeps facts unchanged and re-prepares on a new assistant/attempt; missing projection=${missing}`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* setup()
+        f.run.overflow = 1
+        f.run.model = { ...f.run.model, limit: { context: 500000, input: 200000, output: 10000 } }
+        if (missing)
+          f.overrides.project = () =>
+            f.projects.length === 1
+              ? Effect.die("no first figure")
+              : Effect.succeed({ figure: 123, overTrigger: false })
+        f.overrides.floor = (facts) =>
+          Effect.succeed({
+            commit: {
+              base: facts.revision,
+              records: [
+                {
+                  id: "late",
+                  kind: "replace",
+                  field: "text",
+                  target: { messageID: SessionMessage.ID.fromEvent(f.original.id) },
+                  value: "late replacement",
+                },
+              ],
+            },
+          })
+        yield* f.register()
+        yield* f.prompt()
+        expect(f.run.requests).toHaveLength(2)
+        expect(f.floors).toHaveLength(1)
+        const floor = f.floors[0]!
+        expect(floor.mode).toBe("late")
+        if (floor.mode !== "late") throw new Error("Expected a late floor")
+        expect(floor.projected).toBe(missing ? 0 : 123)
+        expect(floor.target).toBe(floor.projected)
+        expect(floor.counts).toEqual({ input: 210000, limit: 200000, unit: "tokens" })
+        expect(floor.rejected).toBeDefined()
+        expect(f.prepared).toHaveLength(2)
+        expect(f.prepared[0]!.assistantMessageID).not.toBe(f.prepared[1]!.assistantMessageID)
+        expect(f.prepared[1]!.attempt).toBe(f.prepared[0]!.attempt + 1)
+        expect(f.prepared[1]!.floor).toEqual({ mode: "late", accepted: "commit" })
+        expect(text(f.prepared[1]!.request)).toContain("late replacement")
+        const readings = yield* ContextReadings.read(f.db, f.session.id, {})
+        expect(readings).toHaveLength(1)
+        expect(readings[0]!.assistantMessageID).toBe(f.prepared[1]!.assistantMessageID)
+        expect(readings[0]!.attempt).toBe(f.prepared[1]!.attempt)
+      }),
+  )
+
+it.effect("a second provider overflow is visible and never runs a second late round", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.run.overflow = 2
+    f.overrides.floor = (facts) =>
+      Effect.succeed({ commit: { base: facts.revision, records: [], state: { version: 1, blob: "late" } } })
+    yield* f.register()
+    const outcome = yield* f.prompt().pipe(Effect.exit)
+    expect(outcome._tag).toBe("Failure")
+    expect(f.run.requests).toHaveLength(2)
+    expect(f.floors).toHaveLength(1)
+    const rows = yield* SessionHistory.load(f.db, f.session.id, "latest")
+    expect(rows.some((row) => row.type === "assistant" && row.error?.message.includes("prompt is too long"))).toBe(true)
+  }),
+)
+
+it.effect("rejected late batches leave no next prepared call and take the visible upstream failure path", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.run.overflow = 1
+    f.overrides.floor = () => Effect.succeed({ commit: { base: -1, records: [] }, fallback: { base: -2, records: [] } })
+    yield* f.register()
+    const outcome = yield* f.prompt().pipe(Effect.exit)
+    expect(outcome._tag).toBe("Failure")
+    expect(f.run.requests).toHaveLength(1)
+    expect(f.prepared).toHaveLength(1)
+    expect(f.floors).toHaveLength(1)
+    expect(yield* f.store.commits(f.session.id)).toEqual([])
+  }),
+)
