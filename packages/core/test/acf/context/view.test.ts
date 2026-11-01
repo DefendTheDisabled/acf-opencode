@@ -47,13 +47,23 @@ it.effect("raw and presented view share one key scan and one ordinal resolution 
       /^select "id", "(?:type|seq)", "(?:seq|type)"/.test(text) && text.includes('from "session_message"')
     expect(keys('select "id", "seq", "type" from "session_message"')).toBe(true)
     expect(keys('select "seq" from "session_message"')).toBe(false)
+    const bounds = (text: string) =>
+      text.includes("ORDER BY seq DESC LIMIT 1") && text.includes("ORDER BY ordinal DESC LIMIT 1")
+    expect(
+      bounds(
+        "SELECT (SELECT seq FROM _acf_context_label ORDER BY seq DESC LIMIT 1), (SELECT ordinal FROM _acf_context_label ORDER BY ordinal DESC LIMIT 1)",
+      ),
+    ).toBe(true)
+    expect(bounds("SELECT * FROM _acf_context_label WHERE session_id = ?")).toBe(false)
     for (const presented of [false, true]) {
       const queries: SQL[] = []
       const actual = yield* ContextView.view(observe(host.db, queries), host.sessionID, { presented, boundary })
       const statements = queries.map((query) => dialect.sqlToQuery(query).sql)
       expect(statements.filter(keys)).toHaveLength(1)
       expect(statements.filter((text) => text.includes("count(*)"))).toHaveLength(1)
-      expect(statements.filter((text) => text.includes('from "_acf_context_label"'))).toHaveLength(1)
+      // C-6's empty-map path performs two covering seeks in one statement, not the old full-map SELECT.
+      expect(statements.filter(bounds)).toHaveLength(1)
+      expect(statements.filter((text) => text.includes('from "_acf_context_label"'))).toHaveLength(0)
       expect(actual.population).toEqual(
         (yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, boundary)).presentation!.population,
       )

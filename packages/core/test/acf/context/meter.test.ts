@@ -60,6 +60,9 @@ it.effect("fresh attach reads present owner status and removes released figures"
     expect((yield* ContextMeter.attach(instances, info)).acfContextFigure?.status).toBe("failing")
     yield* release.release(f.id)
     expect(Object.hasOwn(yield* ContextMeter.attach(instances, info), "acfContextFigure")).toBe(false)
+    expect((yield* release.reenroll(f.id)).ok).toBe(true)
+    expect((yield* release.status(f.id)).enrolled).toBe(false)
+    expect(Object.hasOwn(yield* ContextMeter.attach(instances, info), "acfContextFigure")).toBe(false)
   }),
 )
 
