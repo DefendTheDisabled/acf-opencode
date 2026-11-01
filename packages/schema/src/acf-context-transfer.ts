@@ -128,6 +128,6 @@ export const Snapshot = Schema.Struct({
   readings: Schema.Array(
     Schema.Struct({ assistant_message_id: id, revision: NonNegativeInt, attempt: NonNegativeInt }),
   ),
-  labels: Schema.Array(Schema.Struct({ message_id: id, ordinal: NonNegativeInt })),
+  labels: Schema.Array(Schema.Struct({ message_id: id, ordinal: NonNegativeInt, seq: NonNegativeInt })),
 }).annotate({ identifier: "AcfContextTransfer.Snapshot" })
 export type Snapshot = typeof Snapshot.Type

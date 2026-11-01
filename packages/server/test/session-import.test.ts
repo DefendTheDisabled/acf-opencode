@@ -140,7 +140,7 @@ it.live("HTTP import/export retains the declared context snapshot and seqs; sani
       records: [],
       commits: [],
       readings: [],
-      labels: [{ message_id: messageID, ordinal: 77 }],
+      labels: [{ message_id: messageID, ordinal: 77, seq: 17 }],
     }
     const payload = {
       info: { ...template.data, id },

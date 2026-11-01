@@ -119,9 +119,13 @@ export const ContextLabelTable = sqliteTable(
       .notNull()
       .references(() => SessionMessageTable.id, { onDelete: "cascade" }),
     ordinal: integer().notNull(),
+    // Row seqs survive fork/ACF-aware transfer; indexed bounds shrink through the existing message FK cascade.
+    seq: integer().notNull(),
   },
   (table) => [
     primaryKey({ columns: [table.session_id, table.message_id] }),
     index("_acf_context_label_message_idx").on(table.message_id),
+    index("_acf_context_label_seq_idx").on(table.session_id, table.seq),
+    index("_acf_context_label_ordinal_idx").on(table.session_id, table.ordinal),
   ],
 )

@@ -121,7 +121,8 @@ export const write = Effect.fn("ContextSnapshot.write")(function* (
   remap: (id: SessionMessage.ID) => SessionMessage.ID = (id) => id,
   fork?: { parent: Session.ID; through: number },
 ) {
-  const ids = new Set(snapshot.seqs.map((row) => row.id))
+  const seqs = new Map(snapshot.seqs.map((row) => [row.id, row.seq]))
+  const ids = new Set(seqs.keys())
   const inherited = snapshot.records.reduce(
     (seq, row) => Math.max(seq, row.created_seq),
     snapshot.commits.reduce((seq, row) => Math.max(seq, row.revision), 0),
@@ -200,6 +201,7 @@ export const write = Effect.fn("ContextSnapshot.write")(function* (
           ...row,
           session_id: sessionID,
           message_id: remap(row.message_id),
+          seq: seqs.get(row.message_id)!,
         })),
       )
       .run()
