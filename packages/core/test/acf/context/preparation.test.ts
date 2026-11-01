@@ -12,6 +12,7 @@ import { ContextNotice } from "@opencode/core/acf/context/notice"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextPrepare } from "@opencode/core/acf/context/prepare"
 import { ContextReadingTable } from "@opencode/core/acf/context/sql"
+import { ContextStore } from "@opencode/core/acf/context/store"
 import { SessionHistory } from "@opencode/core/session/history"
 import { ContextFixture } from "./fixture"
 import { drain } from "../../lib/clock"
@@ -95,6 +96,34 @@ it.effect(
       expect(yield* f.db.select().from(ContextReadingTable).all()).toEqual([])
       expect(calls).toEqual([])
     }),
+)
+
+it.effect("XR-1 before does zero stored-state reads with an empty owner registry", () =>
+  Effect.gen(function* () {
+    const f = yield* ContextFixture.seed()
+    const store = yield* ContextStore.Service
+    const reads: string[] = []
+    const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
+    const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+      Effect.provideService(ContextOwners.Service, f.owners),
+    )
+    const preparation = yield* ContextPrepare.make(commits, {
+      get: () => undefined,
+      set: () => Effect.die("no owner figure"),
+    }).pipe(
+      Effect.provideService(ContextOwners.Service, f.owners),
+      Effect.provideService(ContextHooks.Service, hooks),
+      Effect.provideService(ContextStore.Service, {
+        ...store,
+        session: (sessionID) => {
+          reads.push(sessionID)
+          return store.session(sessionID)
+        },
+      }),
+    )
+    yield* preparation.before(facts(0, f.id))
+    expect(reads).toEqual([])
+  }),
 )
 
 for (const name of ["preRender", "project", "floor", "prepared"] as const)

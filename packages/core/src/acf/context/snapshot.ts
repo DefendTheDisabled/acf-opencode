@@ -21,7 +21,11 @@ type DB = Database.Interface["db"]
 type Snapshot = AcfContextTransfer.Snapshot
 
 /** Shared fork/transfer population rule. Units are indivisible; reversible stamps travel with their commit. */
-export function select(snapshot: Snapshot, ids: ReadonlySet<SessionMessage.ID>): Snapshot {
+export function select(
+  snapshot: Snapshot,
+  ids: ReadonlySet<SessionMessage.ID>,
+  options: { fork?: boolean } = {},
+): Snapshot {
   const commits = snapshot.commits.filter((row) => ids.has(row.author_message_id))
   const revisions = new Set(commits.map((row) => row.revision))
   const eligible = new Set(
@@ -48,7 +52,9 @@ export function select(snapshot: Snapshot, ids: ReadonlySet<SessionMessage.ID>):
     seqs: snapshot.seqs.filter((row) => ids.has(row.id)),
     commits,
     records,
-    readings: snapshot.readings.filter((row) => ids.has(row.assistant_message_id) && row.revision >= created),
+    readings: snapshot.readings.filter(
+      (row) => ids.has(row.assistant_message_id) && (!options.fork || row.revision >= created),
+    ),
     labels: snapshot.labels.filter((row) => ids.has(row.message_id)),
   }
 }

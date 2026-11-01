@@ -32,9 +32,15 @@ export const counts = (
     const limit = number(match.groups?.limit)
     return input !== undefined && limit !== undefined ? { input, limit, unit: "tokens" } : undefined
   }
-  // packages/ai/test/provider/anthropic-messages.test.ts:2170,2179 states input only.
-  const input = number(/prompt is too long: (?<input>\d+) tokens\b/i.exec(message)?.groups?.input)
-  return input !== undefined && Number.isFinite(window) && window > 0
-    ? { input, limit: window, unit: "tokens" }
-    : undefined
+  // The short upstream fixture states input only; the attested long form states the enforced maximum.
+  // See core/test/acf/context/overflow.test.ts for the retained error report and v1 fixture citations.
+  const match = /prompt is too long: (?<input>\d+) tokens\b(?:\s*>\s*(?<limit>\d+)\s*maximum\b)?/i.exec(message)
+  const input = number(match?.groups?.input)
+  const limit =
+    match?.groups?.limit !== undefined
+      ? number(match.groups.limit)
+      : Number.isFinite(window) && window > 0
+        ? window
+        : undefined
+  return input !== undefined && limit !== undefined ? { input, limit, unit: "tokens" } : undefined
 }

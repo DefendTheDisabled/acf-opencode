@@ -114,11 +114,15 @@ const setup = Effect.fn(function* (originalText = "long original content") {
   const prepared: PreparedInput[] = []
   const contexts: Array<{ id: SessionMessage.ID | undefined; notices: PreRenderFacts["notices"] | undefined }> = []
   const overrides: { -readonly [K in keyof OwnerHooks]?: OwnerHooks[K] } = {}
-  const register = (custom: Partial<OwnerHooks> = {}, labels: LabelTemplate | null = null) =>
+  const register = (
+    custom: Partial<OwnerHooks> = {},
+    labels: LabelTemplate | null = null,
+    owns = () => Effect.succeed(true),
+  ) =>
     owners.register("fixture", {
       owner: "icm",
       api: 1,
-      owns: () => Effect.succeed(true),
+      owns,
       labels,
       hooks: {
         preRender: (facts) => {
@@ -177,6 +181,51 @@ const text = (request: LLMRequest) =>
   request.messages
     .flatMap((message) => message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
     .join("\n")
+
+it.effect("XR-1 import after a cached no still reconciles and pre-renders the next native prompt", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const checked = { owns: 0 }
+    const events: string[] = []
+    yield* f.register(
+      {
+        lifecycle: (event) => {
+          events.push(event.type)
+          return event.type === "compaction" ? Effect.die("pending reconcile") : Effect.void
+        },
+      },
+      null,
+      () =>
+        Effect.sync(() => {
+          checked.owns++
+          return false
+        }),
+    )
+    yield* f.prompt()
+    expect(checked.owns).toBe(1)
+    expect(f.before).toHaveLength(0)
+    expect(f.projects).toHaveLength(0)
+    const imported = yield* f.commits.commit("fixture", f.session.id, {
+      base: 0,
+      author: { kind: "import", anchor: SessionMessage.ID.fromEvent(f.original.id) },
+      records: [],
+      groups: [],
+      state: { version: 1, blob: { imported: true } },
+    })
+    expect(imported.ok).toBe(true)
+    if (!imported.ok) throw new Error(JSON.stringify(imported.rejected))
+    const hooks = yield* ContextHooks.Service
+    yield* hooks.lifecycle({ type: "compaction", sessionID: f.session.id, boundary: f.original.durable.seq })
+    yield* f.prompt()
+    expect(checked.owns).toBe(1)
+    expect(events).toEqual(["compaction", "reconcile"])
+    expect(f.before).toHaveLength(1)
+    expect(f.before[0]!.revision).toBe(imported.revision)
+    expect(f.projects).toHaveLength(1)
+    expect(f.prepared).toHaveLength(1)
+    expect(f.run.requests).toHaveLength(2)
+  }),
+)
 
 it.effect("M2 assembly imports a frozen map, prepares and floors it, then meters release and fresh re-enrollment", () =>
   Effect.gen(function* () {

@@ -31,6 +31,20 @@ test("upstream Anthropic input-only count uses only a known effective input wind
     expect(ContextOverflow.counts(error, window)).toBeUndefined()
 })
 
+test("XR-2 the attested Anthropic maximum wins over catalog and unknown windows", () => {
+  // Actual terminal error reported by Sean on 2026-01-19T22:05:18.060Z:
+  // ses_427d468c1ffeeZKvUuCco9mjgM / msg_bd84a7965001o7pZ7dx65x12Ej (System Error Message).
+  // Independent existing v1 fixture: packages/opencode/test/session/message-v2.test.ts:1902,
+  // upstream 99ea1351ce701e9b186ab9f76e84a7848869a829 (#12777), uses 213462 / 200000.
+  const message = "prompt is too long: 202279 tokens > 200000 maximum"
+  const error = failure(message)
+  for (const window of [1000000, 0, Number.NaN, Number.POSITIVE_INFINITY])
+    expect(ContextOverflow.counts(error, window)).toEqual({ input: 202279, limit: 200000, unit: "tokens" })
+  const event = ProviderErrorEvent.make({ message, classification: "context-overflow" })
+  expect(ContextOverflow.counts(event, 1000000)).toEqual({ input: 202279, limit: 200000, unit: "tokens" })
+  expect(ContextOverflow.counts(failure("prompt is too long: 202279 tokens > 0 maximum"), 1000000)).toBeUndefined()
+})
+
 test("a limit-only fixture, malformed comma groups and a non-overflow failure give no counts", () => {
   expect(
     ContextOverflow.counts(

@@ -43,10 +43,16 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
     if (seq === undefined) throw new Error(`Fork context references unknown parent row: ${id}`)
     return SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${seq}`)
   }
-  yield* ContextSnapshot.write(db, event.data.sessionID, ContextSnapshot.select(snapshot, included), remap, {
-    parent: event.data.parentID,
-    through: rows.at(-1)?.seq ?? -1,
-  })
+  yield* ContextSnapshot.write(
+    db,
+    event.data.sessionID,
+    ContextSnapshot.select(snapshot, included, { fork: true }),
+    remap,
+    {
+      parent: event.data.parentID,
+      through: rows.at(-1)?.seq ?? -1,
+    },
+  )
   const originals = new Map(parent.map((row) => [row.seq, row.id]))
   facts.set(event, {
     type: "fork",

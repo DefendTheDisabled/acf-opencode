@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { asc, eq } from "drizzle-orm"
-import { DateTime, Effect, Schema } from "effect"
+import { DateTime, Deferred, Effect, Fiber, Schema } from "effect"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -16,6 +16,7 @@ import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextSnapshot } from "@opencode/core/acf/context/snapshot"
 import { ContextStore } from "@opencode/core/acf/context/store"
+import { ContextTransfer } from "@opencode/core/acf/context/transfer"
 import { ContextLabelTable, ContextReadingTable } from "@opencode/core/acf/context/sql"
 import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
@@ -26,6 +27,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { ContextFixture } from "./fixture"
 import { equal } from "./suite"
 import { testEffect } from "../../lib/effect"
+import { drain } from "../../lib/clock"
 import { globalProjectNode } from "../../lib/project"
 import { promptLocationNode } from "../../fixture/prompt-location"
 import { convert } from "./a1"
@@ -187,14 +189,42 @@ it.effect("D-4 roundtrip retains unit, carrier, seq gaps, unsettled assistant, l
         },
       },
     ])
+    const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+      Effect.provideService(ContextOwners.Service, f.owners),
+    )
+    const newer = yield* commits.commit("plugin", f.id, {
+      base: (yield* f.store.session(f.id))!.revision,
+      author: { kind: "operator" },
+      records: [
+        { kind: "carrier", id: "newer", anchor: SessionMessage.ID.fromEvent(f.second.id), text: "later summary" },
+      ],
+    })
+    expect(newer.ok).toBe(true)
+    if (!newer.ok) throw new Error(JSON.stringify(newer.rejected))
+    const prototype = (yield* f.raw.message(f.tail))!.message
+    const recent = SessionMessage.ID.make("msg_recent_reading")
+    yield* ContextFixture.rows(f.id, [{ seq: 75, message: { ...prototype, id: recent } }])
+    yield* f.db
+      .insert(ContextReadingTable)
+      .values({ session_id: f.id, assistant_message_id: recent, revision: newer.revision, attempt: 8 })
+      .run()
+    const native = (yield* ContextSnapshot.read(f.db, f.id))!
+    expect(native.readings).toHaveLength(2)
+    expect(
+      native.readings.some((row) => row.revision < Math.max(...native.records.map((record) => record.created_seq))),
+    ).toBe(true)
+    expect(native.session.revision).toBe(newer.revision)
     const before = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "latest")
     expect(JSON.stringify(before.entries)).toContain("summary")
     const source = yield* f.transfer.export({ sessionID: f.id })
+    expect(source.acfContext?.readings).toEqual(native.readings)
+    expect(source.acfContext?.session.revision).toBe(native.session.revision)
+    expect(source.acfContext?.commits).toEqual(native.commits)
     expect(source.acfContext?.seqs.some((row) => row.seq === 50)).toBe(true)
     expect(source.messages.find((row) => row.id === f.tail)).not.toHaveProperty("time.completed")
     const codec = Schema.fromJsonString(SessionTransfer.Data)
     const data = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(source))
-    expect(data.acfContext?.records.map((row) => row.id)).toEqual(["c", "o"])
+    expect(data.acfContext?.records.map((row) => row.id)).toEqual(["c", "o", "newer"])
     yield* f.sessions.remove(f.id)
     const imported = yield* f.transfer.import({ data, location: source.info.location })
     expect(imported.id).toBe(source.info.id)
@@ -205,12 +235,89 @@ it.effect("D-4 roundtrip retains unit, carrier, seq gaps, unsettled assistant, l
     equal(after.entries, before.entries, "transferred kept slice")
     equal(after.presentation?.labels, before.presentation?.labels, "transferred labels")
     equal(yield* ContextSnapshot.read(f.db, f.id), source.acfContext, "transferred unit and durable snapshot")
+    expect((yield* ContextSnapshot.read(f.db, f.id))?.readings).toEqual(native.readings)
+    expect((yield* f.store.session(f.id))?.revision).toBe(native.session.revision)
     expect((yield* f.store.session(f.id))?.state).toEqual({ version: 1, blob: { through: f.second.durable.seq } })
     expect(yield* f.store.labels(f.id)).toEqual([{ messageID: f.first, ordinal: 777 }])
     const next = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "next" })
     expect(next.durable.seq).toBeGreaterThan(100)
   }),
 )
+
+for (const managed of [false, true])
+  it.effect(`XR-4 export keeps stock outside a transaction and managed data consistent; managed=${managed}`, () =>
+    Effect.gen(function* () {
+      const f = yield* ContextFixture.seed()
+      const sessions = yield* Session.Service
+      if (managed) {
+        yield* f.owners.register("plugin", ContextFixture.registration())
+        yield* f.owners.enroll(f.input)
+      }
+      const initial = yield* f.store.session(f.id)
+      const requested = yield* Deferred.make<void>()
+      const started = yield* Deferred.make<void>()
+      const committed: { ok?: boolean } = {}
+      const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+        Effect.provideService(ContextOwners.Service, f.owners),
+      )
+      // Fork before entering export's transaction, so this writer cannot inherit its connection context.
+      const writer = managed
+        ? yield* Deferred.await(requested).pipe(
+            Effect.andThen(Deferred.succeed(started, undefined)),
+            Effect.andThen(
+              commits.commit("plugin", f.id, {
+                base: initial!.revision,
+                author: { kind: "operator" },
+                records: [],
+                state: { version: 1, blob: "after export" },
+              }),
+            ),
+            Effect.tap((result) =>
+              Effect.sync(() => {
+                committed.ok = result.ok
+              }),
+            ),
+            Effect.forkChild({ startImmediately: true }),
+          )
+        : undefined
+      const transactions: string[] = []
+      const observed = new Proxy(f.db, {
+        get(target, property, receiver) {
+          if (property !== "transaction") return Reflect.get(target, property, receiver)
+          return (...args: unknown[]) => {
+            transactions.push("transaction")
+            return Reflect.apply(target.transaction, target, args)
+          }
+        },
+      })
+      const exported = yield* ContextTransfer.exportData(
+        observed,
+        { sessionID: f.id },
+        () =>
+          Effect.gen(function* () {
+            const data = {
+              info: yield* sessions.get(f.id),
+              messages: yield* sessions.messages({ sessionID: f.id, order: "asc" }),
+            }
+            if (managed) {
+              yield* Deferred.succeed(requested, undefined)
+              yield* Deferred.await(started)
+              yield* drain
+              expect(committed.ok).toBeUndefined()
+            }
+            return data
+          }),
+        (data) => data,
+      )
+      expect(transactions).toHaveLength(managed ? 1 : 0)
+      expect(Object.hasOwn(exported, "acfContext")).toBe(managed)
+      if (writer) {
+        expect(exported.acfContext?.session.revision).toBe(initial!.revision)
+        expect((yield* Fiber.join(writer)).ok).toBe(true)
+        expect((yield* f.store.session(f.id))!.revision).toBeGreaterThan(initial!.revision)
+      }
+    }),
+  )
 
 it.effect("D-4 drops a unit when its target or author was not exported; sanitize omits snapshot", () =>
   Effect.gen(function* () {
