@@ -4,6 +4,7 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
+import { SessionEvent } from "@opencode/schema/session-event"
 import type { StoredRow } from "@opencode/plugin/effect/acf-context"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionRecentText } from "@opencode/core/session/recent-text"
@@ -21,70 +22,134 @@ const user = (id: string, seq: number, text: string): StoredRow => ({
   message: { id: SessionMessage.ID.make(id), type: "user", text, time: { created: DateTime.makeUnsafe(0) } },
 })
 
-for (const mode of ["emit", "disabled", "null", "originally-empty", "unplanned"] as const)
-  it.effect(`Q-AD real result.messages preserves only a labelled drop-emptied turn (${mode})`, () =>
-    Effect.gen(function* () {
-      const tools = fixtureRows().find((row) => row.message.id === "msg_tools")!.message
-      if (tools.type !== "assistant") throw new Error("tool fixture")
-      const original = tools.content.filter((item) => item.type === "tool" && item.id === "c1")
-      expect(original).toHaveLength(1)
-      const target = SessionMessage.ID.make("msg_v25_empty")
-      const next = SessionMessage.ID.make("msg_v25_next")
-      const host = yield* seed([
-        { seq: 10, message: { ...tools, id: target, content: mode === "originally-empty" ? [] : original } },
-        user(next, 20, "next row"),
-      ])
-      const labels = mode === "null" ? null : { ...template, emit: mode !== "disabled" }
-      yield* host.bus.publish(AcfContextEvent.Enrolled, {
-        sessionID: host.sessionID,
-        owner: "icm",
-        api: 1,
-        template: labels,
-      })
-      if (mode !== "originally-empty")
-        expect(
-          (yield* project(host, {
-            author: { kind: "operator" },
-            records: [{ kind: "dropItem", id: "d", target: { messageID: target, callID: "c1" } }],
-          })).rejected,
-        ).toEqual([])
-      const shown = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
-      const plan =
-        mode === "unplanned"
-          ? shown.presentation!.labels.filter((item) => item.messageID !== target)
-          : shown.presentation!.labels
-      const result = convert({ rows: shown.entries, labels: plan, model: ref, items: shown.presentation!.items })
-      expect(result.messages.map((message) => message.id)).toEqual(mode === "emit" ? [target, next] : [next])
-      if (mode === "emit") {
-        const label = plan.find((item) => item.messageID === target)!
-        expect(result.messages[0]).toMatchObject({
-          id: target,
-          role: "assistant",
-          content: [{ type: "text", text: label.text }],
+for (const shape of ["dropped", "empty", "empty-text", "empty-reasoning", "aborted", "failed"] as const)
+  for (const mode of ["emit", "disabled", "null"] as const)
+    it.effect(`N-1 real result.messages follows a trailing plan and actual conversion (${shape}/${mode})`, () =>
+      Effect.gen(function* () {
+        const tools = fixtureRows().find((row) => row.message.id === "msg_tools")!.message
+        if (tools.type !== "assistant") throw new Error("tool fixture")
+        const original = tools.content.filter((item) => item.type === "tool" && item.id === "c1")
+        expect(original).toHaveLength(1)
+        const target = SessionMessage.ID.make("msg_v25_empty")
+        const next = SessionMessage.ID.make("msg_v25_next")
+        const content: SessionMessage.Assistant["content"] =
+          shape === "dropped"
+            ? original
+            : shape === "empty-text"
+              ? [{ type: "text", text: "" }]
+              : shape === "empty-reasoning"
+                ? [{ type: "reasoning", text: "" }]
+                : []
+        const host = yield* seed([{ seq: 10, message: { ...tools, id: target, content } }, user(next, 20, "next row")])
+        if (shape === "aborted" || shape === "failed")
+          yield* host.bus.publish(SessionEvent.Step.Failed, {
+            sessionID: host.sessionID,
+            assistantMessageID: target,
+            error: { type: shape === "aborted" ? "aborted" : "provider.internal", message: "N-1 real terminal event" },
+          })
+        const labels = mode === "null" ? null : { ...template, emit: mode !== "disabled" }
+        yield* host.bus.publish(AcfContextEvent.Enrolled, {
+          sessionID: host.sessionID,
+          owner: "icm",
+          api: 1,
+          template: labels,
         })
-        expect(result.messages[0]!.content).toHaveLength(1)
-        expect(result.sources.get(result.messages[0]!)).toEqual({ row: target })
-      }
-      // The ordinary converter is deliberately unchanged, even for the new presented empty row.
-      expect(
-        toLLMMessages(
-          shown.entries.filter((row) => row.message.id === target).map((row) => row.message),
-          ref,
-        ),
-      ).toEqual([])
-      const view = yield* ContextView.view(host.db, host.sessionID, { presented: false })
-      expect(view.rows.find((row) => row.id === next)?.ordinal).toBe(1)
-      const nextLabel = plan.find((item) => item.messageID === next)
-      if (labels?.emit) {
-        expect(nextLabel?.text).toContain("msg0001")
+        if (shape === "dropped")
+          expect(
+            (yield* project(host, {
+              author: { kind: "operator" },
+              records: [{ kind: "dropItem", id: "d", target: { messageID: target, callID: "c1" } }],
+            })).rejected,
+          ).toEqual([])
+        const shown = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
+        const plan = shown.presentation?.labels ?? []
+        const result = convert({
+          rows: shown.entries,
+          labels: plan,
+          model: ref,
+          items: shown.presentation?.items ?? new Map(),
+        })
+        const emitted = mode === "emit" && shape !== "failed"
+        expect(result.messages.map((message) => message.id)).toEqual(emitted ? [target, next] : [next])
+        if (emitted) {
+          const label = plan.find((item) => item.messageID === target)!
+          expect(result.messages[0]).toMatchObject({
+            id: target,
+            role: "assistant",
+            content: [{ type: "text", text: label.text }],
+          })
+          expect(result.messages[0]!.content).toHaveLength(1)
+          expect(result.sources.get(result.messages[0]!)).toEqual({ row: target })
+        }
+        // The ordinary converter is deliberately unchanged, even for the new presented empty row.
         expect(
-          result.messages
-            .find((message) => message.id === next)
-            ?.content.some((part) => part.type === "text" && part.text === nextLabel?.text),
-        ).toBe(true)
-      }
-    }),
-  )
+          toLLMMessages(
+            shown.entries.filter((row) => row.message.id === target).map((row) => row.message),
+            ref,
+          ),
+        ).toEqual([])
+        const view = yield* ContextView.view(host.db, host.sessionID, { presented: false })
+        expect(view.rows.find((row) => row.id === next)?.ordinal).toBe(1)
+        if (shape === "aborted" || shape === "failed") {
+          const terminal = (yield* SessionHistory.load(host.db, host.sessionID, "local")).find(
+            (row) => row.id === target,
+          )
+          expect(terminal).toMatchObject({
+            finish: "error",
+            error: { type: shape === "aborted" ? "aborted" : "provider.internal" },
+          })
+        }
+        const nextLabel = plan.find((item) => item.messageID === next)
+        if (labels?.emit) {
+          expect(nextLabel?.text).toContain("msg0001")
+          expect(
+            result.messages
+              .find((message) => message.id === next)
+              ?.content.some((part) => part.type === "text" && part.text === nextLabel?.text),
+          ).toBe(true)
+        }
+      }),
+    )
+
+it.effect("N-1 never leaves an empty placeholder when the row has no trailing plan", () =>
+  Effect.gen(function* () {
+    const assistant = fixtureRows().find((row) => row.message.id === "msg_empty_assistant")!
+    const next = user("msg_without_plan_next", 200, "still labelled")
+    const host = yield* seed([assistant, next])
+    yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
+    const shown = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
+    const result = convert({
+      rows: shown.entries,
+      model: ref,
+      items: shown.presentation!.items,
+      labels: shown.presentation!.labels.filter((item) => item.messageID !== assistant.message.id),
+    })
+    expect(result.messages.map((message) => message.id)).toEqual([next.message.id])
+  }),
+)
+
+it.effect("N-1 does not duplicate reasoning that the ordinary converter already sends", () =>
+  Effect.gen(function* () {
+    const original = fixtureRows().find((row) => row.message.id === "msg_empty_assistant")!
+    if (original.message.type !== "assistant") throw new Error("assistant fixture")
+    const next = user("msg_visible_reasoning_next", 200, "next row")
+    const host = yield* seed([
+      { ...original, message: { ...original.message, content: [{ type: "reasoning", text: "already represented" }] } },
+      next,
+    ])
+    yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
+    const shown = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
+    const result = convert({
+      rows: shown.entries,
+      model: ref,
+      items: shown.presentation!.items,
+      labels: shown.presentation!.labels,
+    })
+    expect(result.messages.map((message) => message.id)).toEqual([original.message.id, next.message.id])
+    expect(result.messages[0]!.content[0]).toMatchObject({ type: "reasoning", text: "already represented" })
+    expect(result.messages[0]!.content.filter((part) => part.type === "text")).toHaveLength(1)
+  }),
+)
 
 for (const active of [true, false])
   it.effect(`Q-AE attached skill text is stripped on the real template-only loader (template=${active})`, () =>

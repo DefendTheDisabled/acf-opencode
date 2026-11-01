@@ -20,15 +20,14 @@ export const items = (rows: readonly PresentedMessage[]): ItemPositions =>
     ),
   )
 
-/** Label-specific placeholders: dropItem can empty only stored tool items, never an originally empty row. */
-export const emptied = (plan: readonly LabelPlan[], positions?: ItemPositions) => {
+/** A trailing plan can represent a row absent from conversion, except a non-abort failed provider turn. */
+export const unconverted = (plan: readonly LabelPlan[]) => {
   const trailing = new Set(plan.filter((item) => item.kind === "trailing").map((item) => item.messageID))
   return (row: PresentedMessage, messages: Message[]): Message[] => {
     if (
       messages.length ||
       row.type !== "assistant" ||
-      row.content.length ||
-      !positions?.get(row.id)?.size ||
+      (row.error !== undefined && row.error.type !== "aborted") ||
       !trailing.has(row.id)
     )
       return messages

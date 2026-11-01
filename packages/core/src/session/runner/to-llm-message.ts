@@ -346,7 +346,7 @@ export const toLLMMessagesWithSources = (
   positions?: ContextIdentity.ItemPositions,
   labels: readonly LabelPlan[] = [],
 ) => {
-  const complete = identities && labels.length ? ContextIdentity.emptied(labels, positions) : undefined
+  const complete = identities && labels.length ? ContextIdentity.unconverted(labels) : undefined
   const entries = messages.flatMap((row) => {
     const rendered = converted(row, model, providerMetadataKey)
     return (complete?.(row, rendered) ?? rendered).map((message) => ({
