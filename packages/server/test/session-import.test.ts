@@ -2,7 +2,9 @@ import { expect } from "bun:test"
 import { Session } from "@opencode/schema/session"
 import { SessionTransfer } from "@opencode/schema/session-transfer"
 import { SessionMessage } from "@opencode/schema/session-message"
-import { Effect, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
+import { Instance } from "@opencode/core/instance/service"
+import { ContextFigure } from "@opencode/core/acf/context/figure"
 import { it } from "../../core/test/lib/effect"
 import { ServerFetch } from "../src/fetch"
 
@@ -30,6 +32,42 @@ const setup = Effect.gen(function* () {
       return json
     })
 })
+
+it.live("HTTP session.get delivers the cached figure to a fresh client without owner calls", () =>
+  Effect.gen(function* () {
+    const figures: ContextFigure.Interface = {
+      get: () => ({ figure: 42, limit: 100, status: "absent" }),
+      set: () => Effect.die("reading a meter must never update it"),
+    }
+    const instances: Instance.Interface = {
+      live: () => Effect.succeed(true),
+      provide: () => (effect) => effect.pipe(Effect.provideService(ContextFigure.Service, figures)) as never,
+    }
+    const handler = yield* ServerFetch.make(
+      { app: { version: "test" }, database: { path: ":memory:" }, fs: { filewatcher: false } },
+      {
+        overrides: [Instance.node.replace(Layer.succeed(Instance.Service, instances))],
+      },
+    )
+    const response = yield* Effect.promise(() =>
+      handler(
+        new Request("http://opencode.local/api/session", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      ),
+    )
+    const created = Schema.decodeUnknownSync(SessionResponse)(yield* Effect.promise(() => response.json()))
+    const read = yield* Effect.promise(() =>
+      handler(new Request(`http://opencode.local/api/session/${created.data.id}`)),
+    )
+    expect(read.status).toBe(200)
+    expect(yield* Effect.promise(() => read.json())).toMatchObject({
+      data: { id: created.data.id, acfContextFigure: { figure: 42, limit: 100, status: "absent" } },
+    })
+  }).pipe(Effect.scoped),
+)
 
 it.live("preserves imported parentID through HTTP import, read, and parent filter", () =>
   Effect.gen(function* () {

@@ -65,7 +65,10 @@ const setup = Effect.fn(function* () {
   })
   expect(result.ok).toBe(true)
   const first = SessionMessage.ID.fromEvent(f.first.id)
-  yield* f.db.insert(ContextLabelTable).values({ session_id: f.id, message_id: first, ordinal: 777, seq: f.first.durable.seq }).run()
+  yield* f.db
+    .insert(ContextLabelTable)
+    .values({ session_id: f.id, message_id: first, ordinal: 777, seq: f.first.durable.seq })
+    .run()
   const tail = SessionMessage.ID.make("msg_tail")
   yield* ContextFixture.rows(f.id, [
     {

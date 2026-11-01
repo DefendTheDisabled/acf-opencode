@@ -14,7 +14,12 @@ export function SidebarContext(props: { context: Plugin.Context; sessionID: stri
   const cost = createMemo(() => props.context.data.session.cost(props.sessionID))
 
   const state = createMemo(() =>
-    contextUsage(msg(), props.context.data.location.model.list(session()?.location), session()?.revert?.messageID),
+    contextUsage(
+      msg(),
+      props.context.data.location.model.list(session()?.location),
+      session()?.revert?.messageID,
+      session()?.acfContextFigure,
+    ),
   )
 
   return (
@@ -27,6 +32,9 @@ export function SidebarContext(props: { context: Plugin.Context; sessionID: stri
           {(value) => (
             <>
               <text fg={theme.text.muted}>{value().tokens.toLocaleString()} tokens</text>
+              <Show when={value().status}>
+                <text fg={theme.text.muted}>Context management: {value().status}</text>
+              </Show>
               <Show when={value().percent !== undefined}>
                 <text fg={theme.text.muted}>{value().percent}% used</text>
               </Show>
