@@ -11,6 +11,12 @@ declare const promiseClient: PromiseClient
 
 const exactVersion: DiscoverOptions = { version: "2.0.0" }
 const compatibleVersion: DiscoverOptions = { version: (version) => version.startsWith("2.") }
+const metadataFreeCarrier: import("../src/promise").AcfContextTransferSnapshot["records"][number]["body"]["record"] = {
+  id: "c",
+  kind: "carrier",
+  anchor: "msg_target",
+  text: "summary",
+}
 
 const effectApi: EffectApi<unknown> = effectClient
 
@@ -56,4 +62,5 @@ void [
   promiseRemove,
   exactVersion,
   compatibleVersion,
+  metadataFreeCarrier,
 ]

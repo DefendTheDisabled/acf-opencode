@@ -514,16 +514,16 @@ export type AcfContextTransferSnapshot = {
       record:
         | {
             id: string
-            meta: JsonValue
+            meta?: JsonValue
             kind: "omit"
             intervals: Array<{ lo: number; hi: number }>
             keep?: Array<SessionMessageID>
             unit?: string
           }
-        | { id: string; meta: JsonValue; kind: "carrier"; anchor: SessionMessageID; text: string }
+        | { id: string; meta?: JsonValue; kind: "carrier"; anchor: SessionMessageID; text: string }
         | {
             id: string
-            meta: JsonValue
+            meta?: JsonValue
             recoverable?: false
             unit?: string
             kind: "replace"
@@ -533,7 +533,7 @@ export type AcfContextTransferSnapshot = {
           }
         | {
             id: string
-            meta: JsonValue
+            meta?: JsonValue
             recoverable: true
             kind: "replace"
             target: { messageID: SessionMessageID; callID: string }
@@ -542,7 +542,7 @@ export type AcfContextTransferSnapshot = {
           }
         | {
             id: string
-            meta: JsonValue
+            meta?: JsonValue
             kind: "replace"
             target: { messageID: SessionMessageID; callID: string }
             field: "tool.input"
@@ -551,7 +551,7 @@ export type AcfContextTransferSnapshot = {
           }
         | {
             id: string
-            meta: JsonValue
+            meta?: JsonValue
             recoverable?: false
             unit?: string
             kind: "replace"
@@ -561,7 +561,7 @@ export type AcfContextTransferSnapshot = {
           }
         | {
             id: string
-            meta: JsonValue
+            meta?: JsonValue
             recoverable: true
             kind: "replace"
             target: { messageID: SessionMessageID; ordinal: number } | { messageID: SessionMessageID }
@@ -570,12 +570,12 @@ export type AcfContextTransferSnapshot = {
           }
         | {
             id: string
-            meta: JsonValue
+            meta?: JsonValue
             kind: "dropItem"
             target: { messageID: SessionMessageID; callID: string }
             unit?: string
           }
-        | { id: string; meta: JsonValue; kind: "hideCarrier"; carrier: string }
+        | { id: string; meta?: JsonValue; kind: "hideCarrier"; carrier: string }
       keep?: Array<SessionMessageID>
       authorMessageID?: SessionMessageID
     }
@@ -4134,7 +4134,7 @@ export type ExperimentalSessionImportInput = {
             readonly record:
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly kind: "omit"
                   readonly intervals: ReadonlyArray<{ readonly lo: number; readonly hi: number }>
                   readonly keep?: ReadonlyArray<string>
@@ -4142,14 +4142,14 @@ export type ExperimentalSessionImportInput = {
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly kind: "carrier"
                   readonly anchor: string
                   readonly text: string
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly recoverable?: false
                   readonly unit?: string
                   readonly kind: "replace"
@@ -4159,7 +4159,7 @@ export type ExperimentalSessionImportInput = {
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly recoverable: true
                   readonly kind: "replace"
                   readonly target: { readonly messageID: string; readonly callID: string }
@@ -4168,7 +4168,7 @@ export type ExperimentalSessionImportInput = {
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly kind: "replace"
                   readonly target: { readonly messageID: string; readonly callID: string }
                   readonly field: "tool.input"
@@ -4177,7 +4177,7 @@ export type ExperimentalSessionImportInput = {
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly recoverable?: false
                   readonly unit?: string
                   readonly kind: "replace"
@@ -4189,7 +4189,7 @@ export type ExperimentalSessionImportInput = {
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly recoverable: true
                   readonly kind: "replace"
                   readonly target:
@@ -4200,14 +4200,14 @@ export type ExperimentalSessionImportInput = {
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly kind: "dropItem"
                   readonly target: { readonly messageID: string; readonly callID: string }
                   readonly unit?: string
                 }
               | {
                   readonly id: string
-                  readonly meta: JsonValue
+                  readonly meta?: JsonValue
                   readonly kind: "hideCarrier"
                   readonly carrier: string
                 }

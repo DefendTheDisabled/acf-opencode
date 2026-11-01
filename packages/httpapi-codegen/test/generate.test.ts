@@ -1106,6 +1106,36 @@ describe("HttpApiCodegen.generate", () => {
     expect(types).not.toContain("Schema.Json")
   })
 
+  test("keeps optional and mutable Json property context without making required Json optional", () => {
+    const fields = Schema.toEncoded(
+      Schema.toCodecJson(
+        Schema.Struct({
+          optionalJson: Schema.optionalKey(Schema.Unknown),
+          requiredJson: Schema.Unknown,
+          mutableJson: Schema.mutableKey(Schema.optionalKey(Schema.Unknown)),
+        }),
+      ),
+    )
+    const output = emitPromise(
+      compileContract(
+        api(
+          HttpApiEndpoint.post("post", "/context", {
+            payload: fields,
+            success: fields,
+          }),
+        ),
+      ),
+    )
+    const types = output.files.find((file) => file.path === "types.ts")!.content
+    const result = types.split("\n").find((line) => line.startsWith("export type SessionPostOutput"))!
+    expect(result).toContain('readonly "optionalJson"?: JsonValue')
+    expect(result).toContain('readonly "requiredJson": JsonValue')
+    expect(result).toContain('"mutableJson"?: JsonValue')
+    expect(result).not.toContain('readonly "mutableJson"')
+    expect(result).not.toContain('"optionalJson": JsonValue')
+    expect(result).not.toContain('"requiredJson"?: JsonValue')
+  })
+
   test("emits an optional Promise input when every field is optional", () => {
     const output = emitPromise(
       compileContract(
