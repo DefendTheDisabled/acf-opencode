@@ -79,7 +79,20 @@ function strip(row: StoredRow, options: PresentOptions): StoredRow {
         }
   if (!numbered(message.type) || ["location-switched", "compaction"].includes(message.type) || !("text" in message))
     return row
-  return { ...row, message: { ...message, text: message.text.replace(pattern, "") } }
+  return {
+    ...row,
+    message: {
+      ...message,
+      text: message.text.replace(pattern, ""),
+      ...(message.type === "user" && message.skills
+        ? {
+            skills: message.skills.map((skill) =>
+              skill.text === undefined ? skill : { ...skill, text: skill.text.replace(pattern, "") },
+            ),
+          }
+        : {}),
+    },
+  }
 }
 
 export function present(
@@ -149,7 +162,15 @@ export function present(
       return [
         {
           ...row,
-          message: "text" in original && texts.has(undefined) ? { ...original, text: texts.get(undefined)! } : original,
+          message:
+            original.type === "compaction" &&
+            original.status === "completed" &&
+            original.native?.messages === undefined &&
+            texts.has(undefined)
+              ? { ...original, summary: texts.get(undefined)! }
+              : "text" in original && texts.has(undefined)
+                ? { ...original, text: texts.get(undefined)! }
+                : original,
         },
       ]
     const message: SessionMessage.Assistant = {
@@ -186,7 +207,8 @@ export function present(
         return [{ ...item, state: { ...item.state, input, content } }]
       }),
     }
-    return !message.content.length && dropped.size ? [] : [{ ...row, message }]
+    // A drop-emptied turn retains its identity for a trailing label. Originally empty rows are unchanged.
+    return !message.content.length && dropped.size && !options.template?.emit ? [] : [{ ...row, message }]
   })
   const hidden = new Set(active.flatMap((entry) => (entry.record.kind === "hideCarrier" ? [entry.record.carrier] : [])))
   const carriers = active

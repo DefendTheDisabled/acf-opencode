@@ -404,15 +404,21 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       if (anchor) targets.push(anchor)
       if (existing && existing.owner !== context.owner) add("not-owner", item.id)
     }
+    const message = targets[0]?.message
+    const summary =
+      item.kind === "replace" &&
+      item.field === "text" &&
+      message?.type === "compaction" &&
+      message.status === "completed" &&
+      message.native?.messages === undefined
     for (const row of targets) {
       if (!settled(row.message)) add("not-settled", item.id)
       if (!range && bound && (bound.strict ? row.seq >= bound.row.seq : row.seq > bound.row.seq))
         add("after-author", item.id)
-      if ((item.kind === "replace" || item.kind === "dropItem") && protecteds.has(row.message.id))
+      if ((item.kind === "replace" || item.kind === "dropItem") && protecteds.has(row.message.id) && !summary)
         add("keep-only-target", item.id)
     }
     if (item.kind === "dropItem" || item.kind === "replace") {
-      const message = targets[0]?.message
       const tool =
         message?.type === "assistant"
           ? message.content.find((part) => part.type === "tool" && part.id === item.target.callID)
@@ -433,6 +439,9 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
           add("schema", item.id, "tool replacement requires callID and no ordinal")
         if (item.field === "text" && item.target.callID !== undefined)
           add("schema", item.id, "text replacement has no callID")
+        if (summary && item.target.ordinal !== undefined)
+          add("schema", item.id, "summary compaction replacement has no ordinal")
+        if (summary && item.unit === undefined) add("schema", item.id, "summary compaction replacement requires unit")
         if (item.field === "tool.input" && supplied.recoverable !== undefined)
           add("schema", item.id, "only text and tool output can be recoverable")
         if (
@@ -447,7 +456,8 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
             if (item.target.ordinal !== undefined && message.content[item.target.ordinal]?.type !== "text")
               add("unknown-target", item.id)
           }
-          if (!message || (message.type !== "assistant" && !("text" in message))) add("unknown-target", item.id)
+          if (!message || (message.type !== "assistant" && !("text" in message) && !summary))
+            add("unknown-target", item.id)
         }
         if (item.field === "tool.input" ? typeof item.value === "string" : typeof item.value !== "string")
           add("schema", item.id, "replacement value type")

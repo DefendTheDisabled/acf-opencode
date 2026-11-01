@@ -169,6 +169,7 @@ export function summarize(message: PresentedMessage) {
           native: message.native,
         }
       : {}),
+    ...(message.type === "user" && message.skills !== undefined ? { skills: message.skills } : {}),
     ...(message.type === "assistant"
       ? {
           proof: message.content.filter((item) => item.type === "text").map((item) => item.native ?? null),
