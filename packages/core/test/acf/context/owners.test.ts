@@ -74,6 +74,34 @@ it.effect("negative owns cache keys session agent and model, and every registrat
   }),
 )
 
+it.effect("a cached negative skips the PK read, while registration and disposal recheck durable state", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ContextFixture.seed()
+    const reads = { count: 0 }
+    const store: ContextStore.Interface = {
+      ...fixture.store,
+      session: (id) => Effect.sync(() => reads.count++).pipe(Effect.andThen(fixture.store.session(id))),
+    }
+    const owners = yield* ContextOwners.make().pipe(Effect.provideService(ContextStore.Service, store))
+    yield* owners.register("plugin", ContextFixture.registration({ owns: () => Effect.succeed(false) }))
+    expect(yield* owners.enroll(fixture.input)).toBeUndefined()
+    expect(reads.count).toBe(1)
+    reads.count = 0
+    expect(yield* owners.enroll(fixture.input)).toBeUndefined()
+    expect(reads.count).toBe(0)
+    const other = yield* owners.register(
+      "other",
+      ContextFixture.registration({ owner: "other", owns: () => Effect.succeed(false) }),
+    )
+    yield* owners.enroll(fixture.input)
+    expect(reads.count).toBe(1)
+    reads.count = 0
+    yield* other.dispose()
+    yield* owners.enroll(fixture.input)
+    expect(reads.count).toBe(1)
+  }),
+)
+
 it.effect(
   "first registered matching owner wins, registration is scoped, and old disposal cannot remove its replacement",
   () =>

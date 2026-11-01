@@ -20,6 +20,22 @@ export const items = (rows: readonly PresentedMessage[]): ItemPositions =>
     ),
   )
 
+/** A trailing plan can represent a row absent from conversion, except a non-abort failed provider turn. */
+export const unconverted = (plan: readonly LabelPlan[]) => {
+  const trailing = new Set(plan.filter((item) => item.kind === "trailing").map((item) => item.messageID))
+  return (row: PresentedMessage, messages: Message[]): Message[] => {
+    if (
+      messages.length ||
+      row.type !== "assistant" ||
+      (row.error !== undefined && row.error.type !== "aborted") ||
+      !trailing.has(row.id)
+    )
+      return messages
+    // Hooks see the row at its original position; apply() adds its single label part afterwards.
+    return [Message.make({ id: row.id, role: "assistant", content: [] })]
+  }
+}
+
 /** A result has one absolute stored item; an aggregate assistant/native window is sourced to its row. */
 export const source = (row: PresentedMessage, message: Message, positions?: ItemPositions): Source => {
   const result = message.role === "tool" && message.content.length === 1 ? message.content[0] : undefined

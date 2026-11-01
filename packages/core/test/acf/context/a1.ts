@@ -55,6 +55,7 @@ export function convert(input: {
     input.providerMetadataKey,
     true,
     input.items,
+    input.labels,
   )
   const messages = ContextIdentity.apply(converted.messages, input.labels, converted.identities)
   return { messages, sources: ContextIdentity.current(messages, converted.identities) }

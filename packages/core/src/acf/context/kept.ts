@@ -23,6 +23,15 @@ export interface Facts {
   readonly newest: number
 }
 
+/** Only enrolled cuts are rebound to IDs that survived real conversion and preparation. */
+export const carry = (from: PresentedMessage["id"] | undefined, facts: Facts, ids: readonly (string | undefined)[]) => {
+  if (from === undefined) return
+  const seq = facts.seqs.get(from)
+  if (seq === undefined) return
+  const sent = new Set(ids)
+  return [...facts.seqs].find((row) => row[1] >= seq && sent.has(row[0]))?.[0]
+}
+
 /** CP v0.22: try only anchor crossings; shared applicability is the entire retention policy. */
 export const cut = Effect.fn("ContextKept.cut")(function* (
   db: Database.Interface["db"],
