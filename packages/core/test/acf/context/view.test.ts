@@ -53,7 +53,11 @@ it.effect("raw and presented view share one key scan and one ordinal resolution 
       const statements = queries.map((query) => dialect.sqlToQuery(query).sql)
       expect(statements.filter(keys)).toHaveLength(1)
       expect(statements.filter((text) => text.includes("count(*)"))).toHaveLength(1)
-      expect(statements.filter((text) => text.includes('from "_acf_context_label"'))).toHaveLength(1)
+      expect(
+        statements.filter(
+          (text) => text.includes("ORDER BY seq DESC LIMIT 1") && text.includes("ORDER BY ordinal DESC LIMIT 1"),
+        ),
+      ).toHaveLength(1)
       expect(actual.population).toEqual(
         (yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, boundary)).presentation!.population,
       )

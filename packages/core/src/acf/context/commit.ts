@@ -19,6 +19,7 @@ import { SessionHistory } from "../../session/history.js"
 import { SessionMessageTable } from "../../session/sql.js"
 import { ContextContent } from "./content.js"
 import { ContextOwners } from "./owners.js"
+import { ContextImport } from "./import.js"
 import { ContextRecords } from "./records.js"
 import { ContextStaleBase } from "./projector.js"
 import { ContextStore } from "./store.js"
@@ -41,7 +42,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
   db: DB,
   sessionID: Session.ID,
   owner: string,
-  input: CommitInput,
+  input: CommitInput | ImportCommitInput,
 ): Effect.fn.Return<Prepared> {
   // Keep malformed top-level plugin data on C0's rejection path before collecting query inputs.
   if (input === null || typeof input !== "object" || !Array.isArray(input.records))
@@ -87,6 +88,16 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
   const ranges: Array<{ lo: number; hi: number }> = []
   if (bound) ids.add(bound.id)
   if (input.author?.kind === "tool-call" && typeof input.author.messageID === "string") ids.add(input.author.messageID)
+  if (input.author?.kind === "import") {
+    const imported = input as ImportCommitInput
+    if (typeof input.author.anchor === "string") ids.add(input.author.anchor)
+    for (const group of Array.isArray(imported.groups) ? imported.groups : []) {
+      const author = group?.author as { readonly messageID?: unknown } | undefined
+      if (typeof author?.messageID === "string") ids.add(author.messageID)
+    }
+    for (const label of Array.isArray(imported.labelMap) ? imported.labelMap : [])
+      if (typeof label?.messageID === "string") ids.add(label.messageID)
+  }
   // Existing live siblings also need their row class (assistant text ordinal versus single-text row).
   // Otherwise a state-only commit could misclassify two old, distinct assistant text items as one sibling.
   for (const entry of entries.filter((entry) => !entry.retired)) {
@@ -173,7 +184,9 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
   const author =
     requested?.kind === "tool-call"
       ? rows.find((row) => row.message.id === requested.messageID)
-      : rows.find((row) => row.message.id === bound?.id)
+      : requested?.kind === "import"
+        ? rows.find((row) => row.message.id === requested.anchor)
+        : rows.find((row) => row.message.id === bound?.id)
   const validation = validate(input, {
     rows,
     entries,
@@ -239,18 +252,16 @@ export const make = Effect.fn("ContextCommit.make")(function* (
             const state = yield* store.session(sessionID)
             if (input?.base !== (state?.revision ?? 0)) return rejected("stale-base")
             if (state?.releasedSeq !== undefined) return rejected("released")
-            if (!state?.owner || !owners.owned(caller, state.owner)) return rejected("not-owner")
-            if (!normal(input))
-              return {
-                ok: false,
-                rejected: [{ code: "schema", detail: "Import commits require the M3 importer" }],
-              } as const
-            const prepared = yield* prepare(db, sessionID, state.owner, input)
+            const owner = state?.owner ? owners.get(state.owner) : !normal(input) ? owners.forCaller(caller) : undefined
+            if (!owner || owner.caller !== caller) return rejected("not-owner")
+            const prepared = yield* prepare(db, sessionID, owner.input.owner, input)
             const result = prepared.validation
             if (result.rejected.length > 0) return { ok: false, rejected: result.rejected } as const
+            if (!normal(input))
+              return yield* ContextImport.commit(bus, sessionID, owner.input, state, input, prepared, invalidate)
             const event = yield* bus.publish(AcfContextEvent.Committed, {
               sessionID,
-              owner: state.owner,
+              owner: owner.input.owner,
               base: input.base,
               author: { kind: input.author.kind, messageID: prepared.author!.message.id, seq: prepared.author!.seq },
               records: prepared.records,

@@ -7,7 +7,8 @@ import type { ContextRecord } from "@opencode/plugin/effect/acf-context"
 import type { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import { ContextStore } from "./store.js"
-import { ContextCommitTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
+import { ContextLabelMap } from "./label-map.js"
+import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
 
 export class ContextStaleBase extends Schema.TaggedError<ContextStaleBase>()("ContextStaleBase", {
   base: Schema.Int,
@@ -26,41 +27,47 @@ export const register = Effect.fn("ContextProjector.register")(function* (
   bus: Bus.Interface,
 ) {
   yield* ContextStore.ensure(db)
-  yield* bus.project(AcfContextEvent.Enrolled, (event) =>
+  // The same enrollment writer serves normal enrollment and the atomic import transaction.
+  const enroll = (
+    sessionID: typeof AcfContextEvent.Enrolled.data.Type.sessionID,
+    enrollment: Omit<typeof AcfContextEvent.Enrolled.data.Type, "sessionID">,
+    seq: number,
+  ) =>
     db
       .insert(ContextSessionTable)
       .values({
-        session_id: event.data.sessionID,
-        owner: event.data.owner,
+        session_id: sessionID,
+        owner: enrollment.owner,
         schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
-        api_version: event.data.api,
-        revision: event.durable.seq,
-        template: event.data.template,
-        enrolled_seq: event.durable.seq,
+        api_version: enrollment.api,
+        revision: seq,
+        template: enrollment.template,
+        enrolled_seq: seq,
       })
       .onConflictDoUpdate({
         target: ContextSessionTable.session_id,
         set: {
-          owner: event.data.owner,
+          owner: enrollment.owner,
           schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
-          api_version: event.data.api,
-          revision: event.durable.seq,
-          template: event.data.template,
-          enrolled_seq: event.durable.seq,
+          api_version: enrollment.api,
+          revision: seq,
+          template: enrollment.template,
+          enrolled_seq: seq,
         },
         where: and(isNull(ContextSessionTable.owner), isNull(ContextSessionTable.released_seq)),
       })
       .run()
-      .pipe(Effect.orDie),
-  )
+      .pipe(Effect.orDie)
+  yield* bus.project(AcfContextEvent.Enrolled, (event) => enroll(event.data.sessionID, event.data, event.durable.seq))
 
   yield* bus.project(AcfContextEvent.Committed, (event) =>
     Effect.gen(function* () {
       const data = event.data
       const current = yield* ContextStore.session(db, data.sessionID)
-      if (!current || current.revision !== data.base)
+      if ((current?.revision ?? 0) !== data.base || (!current?.owner && !data.enrollment))
         return yield* Effect.die(new ContextStaleBase({ base: data.base, revision: current?.revision }))
       const revision = event.durable.seq
+      if (data.enrollment) yield* enroll(data.sessionID, data.enrollment, revision)
       const normalized = new Map(data.normalized.map((item) => [item.record, item.kept]))
       const supersedes = new Map<string, string[]>()
       for (const link of data.supersede) supersedes.set(link.by, [...(supersedes.get(link.by) ?? []), ...link.ids])
@@ -152,6 +159,14 @@ export const register = Effect.fn("ContextProjector.register")(function* (
         .where(eq(ContextSessionTable.session_id, data.sessionID))
         .run()
         .pipe(Effect.orDie)
+      if (data.labelMap !== undefined) {
+        yield* db
+          .delete(ContextLabelTable)
+          .where(eq(ContextLabelTable.session_id, data.sessionID))
+          .run()
+          .pipe(Effect.orDie)
+        yield* ContextLabelMap.write(db, data.sessionID, data.labelMap)
+      }
     }),
   )
 

@@ -21,23 +21,44 @@ export const CONTEXT_SCHEMA_VERSION = 1
 
 // CP-ocp-097: private, lazily ensured tables, outside upstream's migration chain.
 export const ensure = (db: DB) =>
-  Effect.forEach(
-    [
-      "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
-      "CREATE TABLE IF NOT EXISTS _acf_context_record (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, id TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, targets TEXT NOT NULL, body TEXT NOT NULL, omission TEXT, author_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, created_seq INTEGER NOT NULL, commit_rev INTEGER NOT NULL, ordinal INTEGER NOT NULL, anchor_seq INTEGER, anchor_time INTEGER, unit TEXT, supersedes TEXT NOT NULL, target_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, retired_rev INTEGER, retired_reason TEXT, content_hash TEXT, meta TEXT, PRIMARY KEY(session_id, id))",
-      "CREATE INDEX IF NOT EXISTS _acf_context_record_author_idx ON _acf_context_record(session_id, author_seq)",
-      "CREATE INDEX IF NOT EXISTS _acf_context_record_target_idx ON _acf_context_record(session_id, target_message_id)",
-      "CREATE INDEX IF NOT EXISTS _acf_context_record_author_message_idx ON _acf_context_record(author_message_id)",
-      "CREATE INDEX IF NOT EXISTS _acf_context_record_target_message_idx ON _acf_context_record(target_message_id)",
-      "CREATE TABLE IF NOT EXISTS _acf_context_commit (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, revision INTEGER NOT NULL, author_kind TEXT NOT NULL, author_message_id TEXT NOT NULL REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, delta TEXT, delta_stale INTEGER NOT NULL, normalized TEXT NOT NULL, PRIMARY KEY(session_id, revision))",
-      "CREATE TABLE IF NOT EXISTS _acf_context_reading (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, assistant_message_id TEXT NOT NULL, revision INTEGER NOT NULL, attempt INTEGER NOT NULL, PRIMARY KEY(session_id, assistant_message_id))",
-      "CREATE TABLE IF NOT EXISTS _acf_context_label (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, message_id TEXT NOT NULL REFERENCES session_message(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, PRIMARY KEY(session_id, message_id))",
-      "CREATE INDEX IF NOT EXISTS _acf_context_commit_author_idx ON _acf_context_commit(author_message_id)",
-      "CREATE INDEX IF NOT EXISTS _acf_context_label_message_idx ON _acf_context_label(message_id)",
-    ],
-    (statement) => db.run(sql.raw(statement)),
-    { discard: true },
-  ).pipe(Effect.orDie)
+  db
+    .transaction(
+      () =>
+        Effect.gen(function* () {
+          yield* Effect.forEach(
+            [
+              "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
+              "CREATE TABLE IF NOT EXISTS _acf_context_record (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, id TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, targets TEXT NOT NULL, body TEXT NOT NULL, omission TEXT, author_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, created_seq INTEGER NOT NULL, commit_rev INTEGER NOT NULL, ordinal INTEGER NOT NULL, anchor_seq INTEGER, anchor_time INTEGER, unit TEXT, supersedes TEXT NOT NULL, target_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, retired_rev INTEGER, retired_reason TEXT, content_hash TEXT, meta TEXT, PRIMARY KEY(session_id, id))",
+              "CREATE INDEX IF NOT EXISTS _acf_context_record_author_idx ON _acf_context_record(session_id, author_seq)",
+              "CREATE INDEX IF NOT EXISTS _acf_context_record_target_idx ON _acf_context_record(session_id, target_message_id)",
+              "CREATE INDEX IF NOT EXISTS _acf_context_record_author_message_idx ON _acf_context_record(author_message_id)",
+              "CREATE INDEX IF NOT EXISTS _acf_context_record_target_message_idx ON _acf_context_record(target_message_id)",
+              "CREATE TABLE IF NOT EXISTS _acf_context_commit (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, revision INTEGER NOT NULL, author_kind TEXT NOT NULL, author_message_id TEXT NOT NULL REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, delta TEXT, delta_stale INTEGER NOT NULL, normalized TEXT NOT NULL, PRIMARY KEY(session_id, revision))",
+              "CREATE TABLE IF NOT EXISTS _acf_context_reading (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, assistant_message_id TEXT NOT NULL, revision INTEGER NOT NULL, attempt INTEGER NOT NULL, PRIMARY KEY(session_id, assistant_message_id))",
+              "CREATE TABLE IF NOT EXISTS _acf_context_label (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, message_id TEXT NOT NULL REFERENCES session_message(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(session_id, message_id))",
+              "CREATE INDEX IF NOT EXISTS _acf_context_commit_author_idx ON _acf_context_commit(author_message_id)",
+              "CREATE INDEX IF NOT EXISTS _acf_context_label_message_idx ON _acf_context_label(message_id)",
+            ],
+            (statement) => db.run(sql.raw(statement)),
+            { discard: true },
+          )
+          // ff09's landed table has no seq. Derive only that new column, once, without changing the frozen map.
+          const columns = yield* db.all<{ name: string }>(sql`PRAGMA table_info(_acf_context_label)`)
+          if (!columns.some((column) => column.name === "seq")) {
+            yield* db.run(sql`ALTER TABLE _acf_context_label ADD COLUMN seq INTEGER NOT NULL DEFAULT 0`)
+            yield* db.run(sql`UPDATE _acf_context_label SET seq =
+      (SELECT m.seq FROM session_message AS m WHERE m.id = _acf_context_label.message_id)`)
+          }
+          yield* db.run(
+            sql`CREATE INDEX IF NOT EXISTS _acf_context_label_seq_idx ON _acf_context_label(session_id, seq)`,
+          )
+          yield* db.run(
+            sql`CREATE INDEX IF NOT EXISTS _acf_context_label_ordinal_idx ON _acf_context_label(session_id, ordinal)`,
+          )
+        }),
+      { behavior: "immediate" },
+    )
+    .pipe(Effect.orDie)
 
 export interface SessionState {
   readonly sessionID: Session.ID

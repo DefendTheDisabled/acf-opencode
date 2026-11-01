@@ -186,6 +186,7 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
           session_id: event.data.sessionID,
           message_id: remap(row.messageID),
           ordinal: row.ordinal,
+          seq: seqs.get(row.messageID)!,
         })),
       )
       .run()

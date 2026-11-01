@@ -414,15 +414,13 @@ it.effect("retiring a masker loads the assistant item classes of the records it 
     const first = yield* fixture.commits.commit("plugin", fixture.id, {
       ...fixture.batch,
       base: initial!.revision,
-      records: ordinals
-        .slice(0, 2)
-        .map((ordinal, index) => ({
-          id: `o${index}`,
-          kind: "replace" as const,
-          target: { messageID: source.message.id, ordinal },
-          field: "text" as const,
-          value: "short",
-        })),
+      records: ordinals.slice(0, 2).map((ordinal, index) => ({
+        id: `o${index}`,
+        kind: "replace" as const,
+        target: { messageID: source.message.id, ordinal },
+        field: "text" as const,
+        value: "short",
+      })),
     })
     expect(first.ok).toBe(true)
     // A different, later settled row is the retiring commit's bound author: R must be fetched as a sibling,
@@ -474,20 +472,20 @@ it.effect(
     }),
 )
 
-it.effect("M1a refuses import input explicitly instead of binding it to an operator author", () =>
+it.effect("M3 imports through the shared commit service without rebinding the outer anchor to an operator author", () =>
   Effect.gen(function* () {
     const fixture = yield* setup()
-    const before = yield* fixture.store.session(fixture.id)
     const result = yield* fixture.commits.commit("plugin", fixture.id, {
       ...fixture.batch,
       author: { kind: "import", anchor: SessionMessage.ID.fromEvent(fixture.first.id) },
       groups: [],
     })
-    expect(result).toEqual({
-      ok: false,
-      rejected: [{ code: "schema", detail: "Import commits require the M3 importer" }],
+    expect(result.ok).toBe(true)
+    expect((yield* fixture.store.commits(fixture.id))[0]).toMatchObject({
+      authorKind: "import",
+      authorMessageID: SessionMessage.ID.fromEvent(fixture.first.id),
+      authorSeq: fixture.first.durable.seq,
     })
-    expect(yield* fixture.store.session(fixture.id)).toEqual(before)
   }),
 )
 

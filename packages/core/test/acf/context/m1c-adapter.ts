@@ -10,10 +10,8 @@ import type {
   Reading,
   SeqInterval,
   StoredRow,
-  Target,
   ViewOptions,
 } from "@opencode/plugin/effect/acf-context"
-import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Event } from "@opencode/schema/event"
 import type { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
@@ -26,17 +24,11 @@ import { ContextLifecycle } from "@opencode/core/acf/context/lifecycle"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextOrdinals } from "@opencode/core/acf/context/ordinals"
-import { ContextRecords } from "@opencode/core/acf/context/records"
 import { ContextRelease } from "@opencode/core/acf/context/release"
-import {
-  ContextLabelTable,
-  ContextReadingTable,
-  ContextRecordTable,
-  ContextSessionTable,
-} from "@opencode/core/acf/context/sql"
+import { ContextReadingTable, ContextRecordTable, ContextSessionTable } from "@opencode/core/acf/context/sql"
 import { ordinals, plan } from "@opencode/core/acf/context/labels"
 import { present } from "@opencode/core/acf/context/present"
-import { goals, keepOnly, validate } from "@opencode/core/acf/context/validate"
+import { keepOnly } from "@opencode/core/acf/context/validate"
 import { EventSequenceTable } from "@opencode/core/event/sql"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
@@ -242,101 +234,6 @@ export const integrity = Effect.fn(function* (host: Host) {
     if (record.record?.kind === "carrier")
       equal(raw.get(record.record.anchor)?.seq, record.anchorSeq, "native carrier anchor")
   }
-})
-
-/**
- * TEST-ONLY historical import ARRANGEMENT. M3 is absent and ContextCommit refuses imports.
- * Validate the identical JSON against actual native rows, resolve metadata with Core, and publish the existing
- * internal storage event (not an import service). ACF projector writes its ordinary envelopes/foreign keys.
- */
-export const seedImport = Effect.fn(function* (host: Host, input: ImportCommitInput, dryRun = false) {
-  const raw = yield* rows(host)
-  const before = yield* snapshot(host)
-  const result = validate(input, {
-    rows: raw,
-    entries: yield* host.store.entries(host.id),
-    owner: "icm",
-    newest: raw.at(-1)?.seq ?? -1,
-    bound: raw.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined),
-    goals: goals(raw),
-    commits: (yield* host.store.commits(host.id)).length,
-  })
-  if (result.rejected.length) {
-    equal(yield* snapshot(host), before, "rejected test import has no durable side effects")
-    return { ok: false as const, rejected: result.rejected }
-  }
-  if (input.dryRun) {
-    if (!dryRun) throw new Error("M1c import arrangement must not impersonate M3 dry-run")
-    // Assembly's import cases exercise the real validator and snapshot equality, NOT the unbuilt M3 API.
-    return { ok: true as const, revision: before.view.revision, normalized: result.normalized, closure: result.closure }
-  }
-  if (!(yield* host.store.session(host.id))?.owner) yield* host.owners.enroll(host.input)
-  const state = (yield* host.store.session(host.id))!
-  const stored = yield* host.db
-    .select()
-    .from(SessionMessageTable)
-    .where(eq(SessionMessageTable.session_id, host.id))
-    .all()
-  const decoded = new Map(
-    (yield* SessionHistory.withParts(host.db, stored)).map((row) => [row.id, ContextContent.decode(row)]),
-  )
-  const resolved = ContextRecords.resolve(result.records, raw).map((record) => {
-    const body = result.records.find((entry) => entry.record.id === record.id)!.record
-    const targets: readonly Target[] =
-      body.kind === "replace" || body.kind === "dropItem"
-        ? [body.target]
-        : record.targets.map((messageID) => ({ messageID }))
-    return {
-      ...record,
-      contentHash: targets.map((target) => {
-        const hash = ContextContent.hash(decoded.get(target.messageID)!, target)
-        if (hash === undefined) throw new Error("Missing native import target hash")
-        return { target, hash }
-      }),
-    }
-  })
-  const author = raw.find((row) => row.message.id === input.author.anchor)
-  if (!author) throw new Error("Missing native outer import anchor")
-  const event = yield* host.bus.publish(AcfContextEvent.Committed, {
-    sessionID: host.id,
-    owner: "icm",
-    base: state.revision,
-    author: { kind: "import", messageID: author.message.id, seq: author.seq },
-    records: resolved,
-    ...ContextRecords.retire(input, result),
-    supersede: input.supersede ?? [],
-    normalized: result.normalized,
-    state: input.state,
-    labels: input.labels,
-    delta: input.delta,
-  })
-  for (const label of input.labelMap ?? [])
-    yield* host.db
-      .insert(ContextLabelTable)
-      .values({
-        session_id: host.id,
-        message_id: label.messageID,
-        ordinal: label.ordinal,
-      })
-      .run()
-  equal(
-    (yield* host.store.records(host.id, { bodies: true })).map((record) => record.record),
-    input.records,
-    "test-only import exact bodies/order readback",
-  )
-  equal(
-    (yield* host.store.labels(host.id)).toSorted((a, b) => a.ordinal - b.ordinal),
-    [...(input.labelMap ?? [])].sort((a, b) => a.ordinal - b.ordinal),
-    "test-only import native label-map readback",
-  )
-  for (const record of yield* host.store.records(host.id, { bodies: true })) {
-    const expected = result.records.find((entry) => entry.record.id === record.id)!
-    equal(record.entry?.authorMessageID, expected.authorMessageID, "test-only import historical author readback")
-    equal(record.entry?.authorSeq, expected.authorSeq, "test-only import historical author seq readback")
-  }
-  yield* fidelity(host, raw)
-  yield* integrity(host)
-  return { ok: true as const, revision: event.durable.seq, normalized: result.normalized, closure: result.closure }
 })
 
 export class BlockedCase extends Error {
@@ -1032,10 +929,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     const before = yield* snapshot(host)
     const current = yield* view(host, true)
     const input = { ...(step.input as CommitInput | ImportCommitInput), base: step.base ?? current.revision }
-    const result =
-      input.author.kind === "import"
-        ? yield* seedImport(host, input as ImportCommitInput, options.assembly)
-        : yield* host.commits.commit(step.caller ?? caller, host.id, input)
+    const result = yield* host.commits.commit(step.caller ?? caller, host.id, input)
     counts.commits++
     if (input.author.kind === "import") counts.imports++
     if (!result.ok || step.unchanged) equal(yield* snapshot(host), before, `${name}: rejected/dry-run durable equality`)

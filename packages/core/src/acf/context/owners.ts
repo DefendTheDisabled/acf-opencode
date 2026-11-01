@@ -35,6 +35,8 @@ export interface Interface {
     input: RegisterInput,
   ) => Effect.Effect<Registration, ContextApiIncompatible, Scope.Scope>
   readonly get: (owner: string) => Owner | undefined
+  /** Import enrollment selects the registered plugin caller directly; it runs outside a serving request. */
+  readonly forCaller: (caller: string) => Owner | undefined
   readonly owned: (caller: string, owner: string) => boolean
   readonly status: (state: EnrollmentResult) => Status
   readonly failed: (sessionID: Session.ID) => void
@@ -82,6 +84,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
         return { dispose: () => dispose }
       }).pipe(Effect.uninterruptible),
     get: (id) => owners.get(id),
+    forCaller: (caller) => [...owners.values()].find((owner) => owner.caller === caller),
     owned: (caller, id) => owners.get(id)?.caller === caller,
     status: (state) =>
       state?.releasedSeq !== undefined
