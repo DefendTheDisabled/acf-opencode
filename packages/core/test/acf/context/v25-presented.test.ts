@@ -128,6 +128,54 @@ it.effect("N-1 never leaves an empty placeholder when the row has no trailing pl
   }),
 )
 
+for (const form of ["event", "finish-only"] as const)
+  it.effect(`N-1 refused rows follow the stored error field, never replaying diagnostic text (${form})`, () =>
+    Effect.gen(function* () {
+      const original = fixtureRows().find((row) => row.message.id === "msg_empty_assistant")!
+      if (original.message.type !== "assistant") throw new Error("assistant fixture")
+      const next = user("msg_refused_text_next", 200, "safe next row")
+      const host = yield* seed([
+        {
+          ...original,
+          message: {
+            ...original.message,
+            finish: form === "finish-only" ? "content-filter" : original.message.finish,
+            content: [{ type: "text", text: "provider-refused diagnostic" }],
+          },
+        },
+        next,
+      ])
+      // The other form is a retained finish-only fixture, not a claim about the current native writer.
+      if (form === "event")
+        yield* host.bus.publish(SessionEvent.Step.Failed, {
+          sessionID: host.sessionID,
+          assistantMessageID: original.message.id,
+          finish: "content-filter",
+          error: { type: "provider.content-filter", message: "refused" },
+        })
+      yield* host.bus.publish(AcfContextEvent.Enrolled, { sessionID: host.sessionID, owner: "icm", api: 1, template })
+      const shown = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
+      expect(shown.presentation!.labels.some((item) => item.messageID === original.message.id)).toBe(true)
+      const result = convert({
+        rows: shown.entries,
+        model: ref,
+        items: shown.presentation!.items,
+        labels: shown.presentation!.labels,
+      })
+      expect(result.messages.map((message) => message.id)).toEqual(
+        form === "event" ? [next.message.id] : [original.message.id, next.message.id],
+      )
+      if (form === "finish-only")
+        expect(result.messages[0]!.content).toEqual([
+          {
+            type: "text",
+            text: shown.presentation!.labels.find((item) => item.messageID === original.message.id)!.text,
+          },
+        ])
+      expect(JSON.stringify(result.messages)).not.toContain("provider-refused diagnostic")
+    }),
+  )
+
 it.effect("N-1 does not duplicate reasoning that the ordinary converter already sends", () =>
   Effect.gen(function* () {
     const original = fixtureRows().find((row) => row.message.id === "msg_empty_assistant")!
