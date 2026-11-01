@@ -1,4 +1,4 @@
-import type { ModelInfo, SessionMessageInfo } from "@opencode/client"
+import type { ModelInfo, SessionMessageInfo, SessionInfo } from "@opencode/client"
 import { lastAssistantWithUsage } from "@opencode/client/solid"
 import { Locale } from "./locale"
 
@@ -70,7 +70,16 @@ export function contextUsage(
   messages: ReadonlyArray<SessionMessageInfo>,
   models: ReadonlyArray<ModelInfo> | undefined,
   boundary?: string,
-) {
+  figure?: SessionInfo["acfContextFigure"],
+):
+  | { tokens: number; percent: number | undefined; status?: NonNullable<SessionInfo["acfContextFigure"]>["status"] }
+  | undefined {
+  if (figure && figure.status !== "released")
+    return {
+      tokens: figure.figure,
+      percent: figure.limit > 0 ? Math.round((figure.figure / figure.limit) * 100) : undefined,
+      status: figure.status,
+    }
   const last = lastAssistantWithUsage(messages, boundary)
   if (!last) return
   const tokens =

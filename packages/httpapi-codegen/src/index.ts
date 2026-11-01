@@ -1534,7 +1534,8 @@ function codegenAsts(roots: ReadonlyArray<SchemaAST.AST>) {
         "id" in representation &&
         representation.id === "effect/schema/Json"
       ) {
-        return Schema.Json.ast
+        const json = SchemaAST.isOptional(ast) ? Schema.optionalKey(Schema.Json) : Schema.Json
+        return ast.context?.isMutable ? Schema.mutableKey(json).ast : json.ast
       }
       if (ast.annotations?.["~constructor"] !== undefined && ast.typeParameters[0] !== undefined) {
         const identifier = SchemaAST.resolveIdentifier(ast)

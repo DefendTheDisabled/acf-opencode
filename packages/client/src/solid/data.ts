@@ -408,6 +408,7 @@ export function createData(config: CreateDataInput) {
   // record. The revert changes such events made are kept here, per Session, until no read is outstanding, so a
   // snapshot cannot undo a staged revert or bring back a cleared or committed one.
   const revertApplied = new Map<string, { epoch: number; revert: SessionInfo["revert"] }>()
+  const figureApplied = new Map<string, NonNullable<SessionInfo["acfContextFigure"]>>()
   let revertEpoch = 0
   let sessionReads = 0
 
@@ -689,6 +690,7 @@ export function createData(config: CreateDataInput) {
   }
 
   function removeSession(sessionID: string) {
+    figureApplied.delete(sessionID)
     activeUpdates?.set(sessionID, undefined)
     store.session.pending[sessionID]?.forEach((item) => outbox.delete(item.id))
     messageIndex.delete(sessionID)
@@ -775,6 +777,20 @@ export function createData(config: CreateDataInput) {
         return
       case "session.deleted":
         markDeleted(event.data.sessionID)
+        return
+      case "context.figure":
+        if (sessionReads > 0)
+          figureApplied.set(event.data.sessionID, {
+            figure: event.data.figure,
+            limit: event.data.limit,
+            status: event.data.status,
+          })
+        if (store.session.info[event.data.sessionID])
+          setStore("session", "info", event.data.sessionID, "acfContextFigure", {
+            figure: event.data.figure,
+            limit: event.data.limit,
+            status: event.data.status,
+          })
         return
       case "session.usage.updated":
         if (store.session.info[event.data.sessionID])
@@ -1875,7 +1891,12 @@ export function createData(config: CreateDataInput) {
               .filter((session) => (deletedAt.get(session.id) ?? 0) <= started)
               .map((session) => {
                 const applied = revertApplied.get(session.id)
-                return applied && applied.epoch > since ? { ...session, revert: applied.revert } : session
+                const figure = figureApplied.get(session.id)
+                return {
+                  ...session,
+                  ...(applied && applied.epoch > since ? { revert: applied.revert } : {}),
+                  ...(figure ? { acfContextFigure: figure } : {}),
+                }
               })
             batch(() => {
               setStore(
@@ -1892,7 +1913,10 @@ export function createData(config: CreateDataInput) {
               }
             })
           } finally {
-            if (--sessionReads === 0) revertApplied.clear()
+            if (--sessionReads === 0) {
+              revertApplied.clear()
+              figureApplied.clear()
+            }
           }
         })
       },

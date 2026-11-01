@@ -6,6 +6,7 @@ import { SessionTransfer } from "@opencode/core/session/transfer"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { ContextRelease } from "@opencode/core/acf/context/release"
+import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { SessionContext } from "@opencode/core/session/context"
 import { Database } from "@opencode/core/database/database"
 import { Form } from "@opencode/core/form"
@@ -129,10 +130,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
           return {
             data: yield* transfer
               .import({
-                data: { info: ctx.payload.info, messages: ctx.payload.messages },
+                data: { info: ctx.payload.info, messages: ctx.payload.messages, acfContext: ctx.payload.acfContext },
                 location: ctx.payload.location ?? { directory: AbsolutePath.make(process.cwd()) },
               })
               .pipe(
+                Effect.catchTag(
+                  "ContextTransfer.InvalidContext",
+                  (error) => new InvalidRequestError({ message: error.message }),
+                ),
                 Effect.catchTag("Session.NotFoundError", missingSession),
                 Effect.catchTag(
                   "SessionTransfer.ImportConflictError",
@@ -174,6 +179,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
           return {
             data: yield* session
               .get(ctx.params.sessionID)
+              .pipe(Effect.flatMap((info) => ContextMeter.attach(instances, info)))
               .pipe(Effect.catchTag("Session.NotFoundError", missingSession)),
           }
         }),

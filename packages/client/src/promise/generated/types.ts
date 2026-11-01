@@ -75,6 +75,12 @@ export type FileDiffInfo = {
   more?: true
 }
 
+export type AcfContextFigureValue = {
+  figure: number
+  limit: number
+  status: "active" | "absent" | "incompatible" | "failing" | "released"
+}
+
 export type SessionsCursor = string
 
 export type SessionActive = { type: "running" }
@@ -473,6 +479,139 @@ export type SessionMessageSystem = {
   type: "system"
   text: string
   description?: string
+}
+
+export type AcfContextTransferSnapshot = {
+  version: 1
+  seqs: Array<{ id: SessionMessageID; seq: number }>
+  session: {
+    owner: string | null
+    schema_version: number
+    api_version: number
+    revision: number
+    state_version: number | null
+    state: JsonValue
+    template: {
+      emit: boolean
+      separator: string
+      open: string
+      prefix: string
+      blockPrefix: string
+      minDigits: number
+      close: string
+    } | null
+    released_seq: number | null
+    enrolled_seq: number
+    fork_parent: SessionID | null
+    fork_through: number | null
+  }
+  records: Array<{
+    id: string
+    owner: string
+    kind: "omit" | "carrier" | "replace" | "dropItem" | "hideCarrier"
+    targets: Array<SessionMessageID>
+    body: {
+      record:
+        | {
+            id: string
+            meta?: JsonValue
+            kind: "omit"
+            intervals: Array<{ lo: number; hi: number }>
+            keep?: Array<SessionMessageID>
+            unit?: string
+          }
+        | { id: string; meta?: JsonValue; kind: "carrier"; anchor: SessionMessageID; text: string }
+        | {
+            id: string
+            meta?: JsonValue
+            recoverable?: false
+            unit?: string
+            kind: "replace"
+            target: { messageID: SessionMessageID; callID: string }
+            field: "tool.output"
+            value: string
+          }
+        | {
+            id: string
+            meta?: JsonValue
+            recoverable: true
+            kind: "replace"
+            target: { messageID: SessionMessageID; callID: string }
+            field: "tool.output"
+            value: string
+          }
+        | {
+            id: string
+            meta?: JsonValue
+            kind: "replace"
+            target: { messageID: SessionMessageID; callID: string }
+            field: "tool.input"
+            value: { [x: string]: JsonValue }
+            unit?: string
+          }
+        | {
+            id: string
+            meta?: JsonValue
+            recoverable?: false
+            unit?: string
+            kind: "replace"
+            target: { messageID: SessionMessageID; ordinal: number } | { messageID: SessionMessageID }
+            field: "text"
+            value: string
+          }
+        | {
+            id: string
+            meta?: JsonValue
+            recoverable: true
+            kind: "replace"
+            target: { messageID: SessionMessageID; ordinal: number } | { messageID: SessionMessageID }
+            field: "text"
+            value: string
+          }
+        | {
+            id: string
+            meta?: JsonValue
+            kind: "dropItem"
+            target: { messageID: SessionMessageID; callID: string }
+            unit?: string
+          }
+        | { id: string; meta?: JsonValue; kind: "hideCarrier"; carrier: string }
+      keep?: Array<SessionMessageID>
+      authorMessageID?: SessionMessageID
+    }
+    omission: { intervals: Array<{ lo: number; hi: number }>; keep: Array<number> } | null
+    author_message_id: SessionMessageID | null
+    author_seq: number
+    created_seq: number
+    commit_rev: number
+    ordinal: number
+    anchor_seq: number | null
+    anchor_time: number | "Infinity" | "-Infinity" | "NaN" | null
+    unit: string | null
+    supersedes: Array<string>
+    target_message_id: SessionMessageID | null
+    retired_rev: number | null
+    retired_reason: "owner" | "closure" | "released" | "content-changed" | null
+    content_hash: Array<{
+      target:
+        | { messageID: SessionMessageID; callID: string }
+        | { messageID: SessionMessageID; ordinal: number }
+        | { messageID: SessionMessageID }
+      hash: string
+    }> | null
+    meta: { value: JsonValue } | null
+  }>
+  commits: Array<{
+    revision: number
+    author_kind: "tool-call" | "preparation" | "operator" | "import"
+    author_message_id: SessionMessageID
+    author_seq: number
+    delta: { value: JsonValue } | null
+    delta_stale: boolean
+    normalized: Array<{ record: string; kept: Array<SessionMessageID> }>
+  }>
+  readings: Array<{ assistant_message_id: SessionMessageID; revision: number; attempt: number }>
+  labels: Array<{ message_id: SessionMessageID; ordinal: number; seq: number }>
 }
 
 export type UsageLimitsBudgetModel = { providerID: ProviderID; modelID: string; name: string; spent?: MoneyUSD }
@@ -1824,6 +1963,20 @@ export type SessionCompactionDelta = {
   data: { sessionID: SessionID; text: string }
 }
 
+export type ContextFigure = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "context.figure"
+  location?: LocationRef
+  data: {
+    sessionID: SessionID
+    figure: number
+    limit: number
+    status: "active" | "absent" | "incompatible" | "failing" | "released"
+  }
+}
+
 export type FilesystemChanged = {
   id: EventID
   created: number
@@ -2366,6 +2519,7 @@ export type SessionInfo = {
   metadata?: SessionMetadata
   permissions?: PermissionRuleset
   revert?: SessionRevert
+  acfContextFigure?: AcfContextFigureValue
   location: LocationPublicRef
 }
 
@@ -2838,7 +2992,11 @@ export type FormCreated = {
   data: { form: FormInfo1 }
 }
 
-export type SessionTransferData = { info: SessionInfo; messages: Array<SessionMessageInfo> }
+export type SessionTransferData = {
+  info: SessionInfo
+  messages: Array<SessionMessageInfo>
+  acfContext?: AcfContextTransferSnapshot | null
+}
 
 export type SessionMessagesResponse = {
   data: Array<SessionMessageInfo>
@@ -2969,6 +3127,7 @@ export type V2Event =
   | SessionRevertStaged
   | SessionRevertCleared
   | SessionRevertCommitted
+  | ContextFigure
   | FilesystemChanged
   | ReferenceUpdated
   | PermissionAsked
@@ -3933,9 +4092,171 @@ export type ExperimentalSessionImportInput = {
       readonly restoreFiles?: ReadonlyArray<string>
       readonly messagesOnly?: boolean
     }
+    readonly acfContextFigure?: {
+      readonly figure: number
+      readonly limit: number
+      readonly status: "active" | "absent" | "incompatible" | "failing" | "released"
+    }
     readonly location: { readonly directory: string }
   }
   readonly messages: ReadonlyArray<JsonValue>
+  readonly acfContext?:
+    | {
+        readonly version: 1
+        readonly seqs: ReadonlyArray<{ readonly id: string; readonly seq: number }>
+        readonly session: {
+          readonly owner: string | null
+          readonly schema_version: number
+          readonly api_version: number
+          readonly revision: number
+          readonly state_version: number | null
+          readonly state: JsonValue
+          readonly template: {
+            readonly emit: boolean
+            readonly separator: string
+            readonly open: string
+            readonly prefix: string
+            readonly blockPrefix: string
+            readonly minDigits: number
+            readonly close: string
+          } | null
+          readonly released_seq: number | null
+          readonly enrolled_seq: number
+          readonly fork_parent: string | null
+          readonly fork_through: number | null
+        }
+        readonly records: ReadonlyArray<{
+          readonly id: string
+          readonly owner: string
+          readonly kind: "omit" | "carrier" | "replace" | "dropItem" | "hideCarrier"
+          readonly targets: ReadonlyArray<string>
+          readonly body: {
+            readonly record:
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly kind: "omit"
+                  readonly intervals: ReadonlyArray<{ readonly lo: number; readonly hi: number }>
+                  readonly keep?: ReadonlyArray<string>
+                  readonly unit?: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly kind: "carrier"
+                  readonly anchor: string
+                  readonly text: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly recoverable?: false
+                  readonly unit?: string
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: string; readonly callID: string }
+                  readonly field: "tool.output"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly recoverable: true
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: string; readonly callID: string }
+                  readonly field: "tool.output"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: string; readonly callID: string }
+                  readonly field: "tool.input"
+                  readonly value: { readonly [x: string]: JsonValue }
+                  readonly unit?: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly recoverable?: false
+                  readonly unit?: string
+                  readonly kind: "replace"
+                  readonly target:
+                    | { readonly messageID: string; readonly ordinal: number }
+                    | { readonly messageID: string }
+                  readonly field: "text"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly recoverable: true
+                  readonly kind: "replace"
+                  readonly target:
+                    | { readonly messageID: string; readonly ordinal: number }
+                    | { readonly messageID: string }
+                  readonly field: "text"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly kind: "dropItem"
+                  readonly target: { readonly messageID: string; readonly callID: string }
+                  readonly unit?: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: JsonValue
+                  readonly kind: "hideCarrier"
+                  readonly carrier: string
+                }
+            readonly keep?: ReadonlyArray<string>
+            readonly authorMessageID?: string
+          }
+          readonly omission: {
+            readonly intervals: ReadonlyArray<{ readonly lo: number; readonly hi: number }>
+            readonly keep: ReadonlyArray<number>
+          } | null
+          readonly author_message_id: string | null
+          readonly author_seq: number
+          readonly created_seq: number
+          readonly commit_rev: number
+          readonly ordinal: number
+          readonly anchor_seq: number | null
+          readonly anchor_time: number | "Infinity" | "-Infinity" | "NaN" | null
+          readonly unit: string | null
+          readonly supersedes: ReadonlyArray<string>
+          readonly target_message_id: string | null
+          readonly retired_rev: number | null
+          readonly retired_reason: "owner" | "closure" | "released" | "content-changed" | null
+          readonly content_hash: ReadonlyArray<{
+            readonly target:
+              | { readonly messageID: string; readonly callID: string }
+              | { readonly messageID: string; readonly ordinal: number }
+              | { readonly messageID: string }
+            readonly hash: string
+          }> | null
+          readonly meta: { readonly value: JsonValue } | null
+        }>
+        readonly commits: ReadonlyArray<{
+          readonly revision: number
+          readonly author_kind: "tool-call" | "preparation" | "operator" | "import"
+          readonly author_message_id: string
+          readonly author_seq: number
+          readonly delta: { readonly value: JsonValue } | null
+          readonly delta_stale: boolean
+          readonly normalized: ReadonlyArray<{ readonly record: string; readonly kept: ReadonlyArray<string> }>
+        }>
+        readonly readings: ReadonlyArray<{
+          readonly assistant_message_id: string
+          readonly revision: number
+          readonly attempt: number
+        }>
+        readonly labels: ReadonlyArray<{ readonly message_id: string; readonly ordinal: number; readonly seq: number }>
+      }
+    | null
+    | undefined
   readonly location?: { readonly directory: string } | null | undefined
 }
 
@@ -4517,6 +4838,7 @@ export type EventSubscribeInput = {
         | "session.revert.staged"
         | "session.revert.cleared"
         | "session.revert.committed"
+        | "context.figure"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"

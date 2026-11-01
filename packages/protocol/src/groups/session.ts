@@ -2,6 +2,7 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { SessionInbox } from "@opencode/schema/session-inbox"
 import { PromptInput } from "@opencode/schema/prompt-input"
 import { Session } from "@opencode/schema/session"
+import { SessionTransfer } from "@opencode/schema/session-transfer"
 import { SessionStats } from "@opencode/schema/session-stats"
 import { InstructionEntry } from "@opencode/schema/instruction-entry"
 import { Project } from "@opencode/schema/project"
@@ -51,6 +52,7 @@ const PublicSessionInfo = Schema.Struct({
 const PublicSessionTransfer = Schema.Struct({
   info: PublicSessionInfo,
   messages: Schema.Array(PublicSessionMessage),
+  acfContext: SessionTransfer.Data.fields.acfContext,
 }).annotate({ identifier: "SessionTransfer.Data" })
 
 const PublicMovePayload = Schema.Struct({
@@ -190,10 +192,11 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         payload: Schema.Struct({
           info: PublicSessionTransfer.fields.info,
           messages: ImportedMessages,
+          acfContext: PublicSessionTransfer.fields.acfContext,
           location: Location.PublicRef.pipe(Schema.optional),
         }),
         success: Schema.Struct({ data: PublicSessionInfo }),
-        error: [ConflictError, SessionNotFoundError],
+        error: [ConflictError, SessionNotFoundError, InvalidRequestError],
       }).annotateMerge(
         OpenApi.annotations({
           identifier: "experimental.session.import",

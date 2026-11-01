@@ -554,6 +554,169 @@ export type ExperimentalSessionStatsOperation<E = never> = (
 export type ExperimentalSessionImportInput = {
   readonly info: Session.Info
   readonly messages: ReadonlyArray<SessionMessage.Info>
+  readonly acfContext?:
+    | {
+        readonly version: 1
+        readonly seqs: ReadonlyArray<{ readonly id: SessionMessage.ID; readonly seq: number }>
+        readonly session: {
+          readonly owner: string | null
+          readonly schema_version: number
+          readonly api_version: number
+          readonly revision: number
+          readonly state_version: number | null
+          readonly state: unknown
+          readonly template: {
+            readonly emit: boolean
+            readonly separator: string
+            readonly open: string
+            readonly prefix: string
+            readonly blockPrefix: string
+            readonly minDigits: number
+            readonly close: string
+          } | null
+          readonly released_seq: number | null
+          readonly enrolled_seq: number
+          readonly fork_parent: Session.ID | null
+          readonly fork_through: number | null
+        }
+        readonly records: ReadonlyArray<{
+          readonly id: string
+          readonly owner: string
+          readonly kind: "omit" | "carrier" | "replace" | "dropItem" | "hideCarrier"
+          readonly targets: ReadonlyArray<SessionMessage.ID>
+          readonly body: {
+            readonly record:
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "omit"
+                  readonly intervals: ReadonlyArray<{ readonly lo: number; readonly hi: number }>
+                  readonly keep?: ReadonlyArray<SessionMessage.ID> | undefined
+                  readonly unit?: string | undefined
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "carrier"
+                  readonly anchor: SessionMessage.ID
+                  readonly text: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable?: false | undefined
+                  readonly unit?: string | undefined
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly field: "tool.output"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable: true
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly field: "tool.output"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly field: "tool.input"
+                  readonly value: { readonly [x: string]: unknown }
+                  readonly unit?: string | undefined
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable?: false | undefined
+                  readonly unit?: string | undefined
+                  readonly kind: "replace"
+                  readonly target:
+                    | { readonly messageID: SessionMessage.ID; readonly ordinal: number }
+                    | { readonly messageID: SessionMessage.ID }
+                  readonly field: "text"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable: true
+                  readonly kind: "replace"
+                  readonly target:
+                    | { readonly messageID: SessionMessage.ID; readonly ordinal: number }
+                    | { readonly messageID: SessionMessage.ID }
+                  readonly field: "text"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "dropItem"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly unit?: string | undefined
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "hideCarrier"
+                  readonly carrier: string
+                }
+            readonly keep?: ReadonlyArray<SessionMessage.ID> | undefined
+            readonly authorMessageID?: SessionMessage.ID | undefined
+          }
+          readonly omission: {
+            readonly intervals: ReadonlyArray<{ readonly lo: number; readonly hi: number }>
+            readonly keep: ReadonlyArray<number>
+          } | null
+          readonly author_message_id: SessionMessage.ID | null
+          readonly author_seq: number
+          readonly created_seq: number
+          readonly commit_rev: number
+          readonly ordinal: number
+          readonly anchor_seq: number | null
+          readonly anchor_time: number | null
+          readonly unit: string | null
+          readonly supersedes: ReadonlyArray<string>
+          readonly target_message_id: SessionMessage.ID | null
+          readonly retired_rev: number | null
+          readonly retired_reason: "owner" | "closure" | "released" | "content-changed" | null
+          readonly content_hash: ReadonlyArray<{
+            readonly target:
+              | { readonly messageID: SessionMessage.ID; readonly callID: string }
+              | { readonly messageID: SessionMessage.ID; readonly ordinal: number }
+              | { readonly messageID: SessionMessage.ID }
+            readonly hash: string
+          }> | null
+          readonly meta: { readonly value: unknown } | null
+        }>
+        readonly commits: ReadonlyArray<{
+          readonly revision: number
+          readonly author_kind: "tool-call" | "preparation" | "operator" | "import"
+          readonly author_message_id: SessionMessage.ID
+          readonly author_seq: number
+          readonly delta: { readonly value: unknown } | null
+          readonly delta_stale: boolean
+          readonly normalized: ReadonlyArray<{
+            readonly record: string
+            readonly kept: ReadonlyArray<SessionMessage.ID>
+          }>
+        }>
+        readonly readings: ReadonlyArray<{
+          readonly assistant_message_id: SessionMessage.ID
+          readonly revision: number
+          readonly attempt: number
+        }>
+        readonly labels: ReadonlyArray<{
+          readonly message_id: SessionMessage.ID
+          readonly ordinal: number
+          readonly seq: number
+        }>
+      }
+    | undefined
   readonly location?: Location.PublicRef | undefined
 }
 export type ExperimentalSessionImportOutput = Session.Info
@@ -565,6 +728,169 @@ export type ExperimentalSessionExportInput = { readonly sessionID: Session.ID; r
 export type ExperimentalSessionExportOutput = {
   readonly info: Session.Info
   readonly messages: ReadonlyArray<SessionMessage.Info>
+  readonly acfContext?:
+    | {
+        readonly version: 1
+        readonly seqs: ReadonlyArray<{ readonly id: SessionMessage.ID; readonly seq: number }>
+        readonly session: {
+          readonly owner: string | null
+          readonly schema_version: number
+          readonly api_version: number
+          readonly revision: number
+          readonly state_version: number | null
+          readonly state: unknown
+          readonly template: {
+            readonly emit: boolean
+            readonly separator: string
+            readonly open: string
+            readonly prefix: string
+            readonly blockPrefix: string
+            readonly minDigits: number
+            readonly close: string
+          } | null
+          readonly released_seq: number | null
+          readonly enrolled_seq: number
+          readonly fork_parent: Session.ID | null
+          readonly fork_through: number | null
+        }
+        readonly records: ReadonlyArray<{
+          readonly id: string
+          readonly owner: string
+          readonly kind: "omit" | "carrier" | "replace" | "dropItem" | "hideCarrier"
+          readonly targets: ReadonlyArray<SessionMessage.ID>
+          readonly body: {
+            readonly record:
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "omit"
+                  readonly intervals: ReadonlyArray<{ readonly lo: number; readonly hi: number }>
+                  readonly keep?: ReadonlyArray<SessionMessage.ID> | undefined
+                  readonly unit?: string | undefined
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "carrier"
+                  readonly anchor: SessionMessage.ID
+                  readonly text: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable?: false | undefined
+                  readonly unit?: string | undefined
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly field: "tool.output"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable: true
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly field: "tool.output"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "replace"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly field: "tool.input"
+                  readonly value: { readonly [x: string]: unknown }
+                  readonly unit?: string | undefined
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable?: false | undefined
+                  readonly unit?: string | undefined
+                  readonly kind: "replace"
+                  readonly target:
+                    | { readonly messageID: SessionMessage.ID; readonly ordinal: number }
+                    | { readonly messageID: SessionMessage.ID }
+                  readonly field: "text"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly recoverable: true
+                  readonly kind: "replace"
+                  readonly target:
+                    | { readonly messageID: SessionMessage.ID; readonly ordinal: number }
+                    | { readonly messageID: SessionMessage.ID }
+                  readonly field: "text"
+                  readonly value: string
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "dropItem"
+                  readonly target: { readonly messageID: SessionMessage.ID; readonly callID: string }
+                  readonly unit?: string | undefined
+                }
+              | {
+                  readonly id: string
+                  readonly meta?: unknown | undefined
+                  readonly kind: "hideCarrier"
+                  readonly carrier: string
+                }
+            readonly keep?: ReadonlyArray<SessionMessage.ID> | undefined
+            readonly authorMessageID?: SessionMessage.ID | undefined
+          }
+          readonly omission: {
+            readonly intervals: ReadonlyArray<{ readonly lo: number; readonly hi: number }>
+            readonly keep: ReadonlyArray<number>
+          } | null
+          readonly author_message_id: SessionMessage.ID | null
+          readonly author_seq: number
+          readonly created_seq: number
+          readonly commit_rev: number
+          readonly ordinal: number
+          readonly anchor_seq: number | null
+          readonly anchor_time: number | null
+          readonly unit: string | null
+          readonly supersedes: ReadonlyArray<string>
+          readonly target_message_id: SessionMessage.ID | null
+          readonly retired_rev: number | null
+          readonly retired_reason: "owner" | "closure" | "released" | "content-changed" | null
+          readonly content_hash: ReadonlyArray<{
+            readonly target:
+              | { readonly messageID: SessionMessage.ID; readonly callID: string }
+              | { readonly messageID: SessionMessage.ID; readonly ordinal: number }
+              | { readonly messageID: SessionMessage.ID }
+            readonly hash: string
+          }> | null
+          readonly meta: { readonly value: unknown } | null
+        }>
+        readonly commits: ReadonlyArray<{
+          readonly revision: number
+          readonly author_kind: "tool-call" | "preparation" | "operator" | "import"
+          readonly author_message_id: SessionMessage.ID
+          readonly author_seq: number
+          readonly delta: { readonly value: unknown } | null
+          readonly delta_stale: boolean
+          readonly normalized: ReadonlyArray<{
+            readonly record: string
+            readonly kept: ReadonlyArray<SessionMessage.ID>
+          }>
+        }>
+        readonly readings: ReadonlyArray<{
+          readonly assistant_message_id: SessionMessage.ID
+          readonly revision: number
+          readonly attempt: number
+        }>
+        readonly labels: ReadonlyArray<{
+          readonly message_id: SessionMessage.ID
+          readonly ordinal: number
+          readonly seq: number
+        }>
+      }
+    | undefined
 }
 export type ExperimentalSessionExportOperation<E = never> = (
   input: ExperimentalSessionExportInput,
@@ -2222,6 +2548,7 @@ export type EventSubscribeInput = {
         | "session.revert.staged"
         | "session.revert.cleared"
         | "session.revert.committed"
+        | "context.figure"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"

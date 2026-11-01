@@ -27,6 +27,8 @@ test("classifies public events by type", () => {
   expect(isOpenCodeEvent({ type: "mcp.resources.changed" })).toBe(true)
   expect(isOpenCodeEvent({ type: "mcp.tools.changed" })).toBe(false)
   expect(isOpenCodeEvent({ type: "acme.updated" })).toBe(false)
+  expect(isOpenCodeEvent({ type: "context.figure" })).toBe(true)
+  expect(isOpenCodeEvent({ type: "context.committed" })).toBe(false)
 })
 
 test("keeps public event runtime values within the encoded contract", () => {

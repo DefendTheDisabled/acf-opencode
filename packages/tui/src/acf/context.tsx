@@ -36,6 +36,8 @@ export function createContextCommands(session: Accessor<SessionInfo | undefined>
                   return
                 }
                 void control.refetch()
+                data.session.invalidate(sessionID)
+                void data.session.sync(sessionID)
               },
               (error) => toast.error(error),
             )
@@ -64,6 +66,8 @@ export function createContextCommands(session: Accessor<SessionInfo | undefined>
                     void client.api.experimental.session.contextRelease({ sessionID, mode: "confirm" }).then(
                       () => {
                         void control.refetch()
+                        data.session.invalidate(sessionID)
+                        void data.session.sync(sessionID)
                       },
                       (error) => toast.error(error),
                     )

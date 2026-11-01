@@ -2,7 +2,7 @@ export * as ContextLifecycle from "./lifecycle.js"
 
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm"
 import { Array, Cause, Effect, Stream } from "effect"
-import type { ContextRecord, LifecycleEvent } from "@opencode/plugin/effect/acf-context"
+import type { LifecycleEvent } from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { Event } from "@opencode/schema/event"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -14,13 +14,8 @@ import { SessionEvent } from "../../session/event.js"
 import { SessionMessageTable, SessionTable } from "../../session/sql.js"
 import { ContextContent } from "./content.js"
 import { ContextStore } from "./store.js"
-import {
-  ContextCommitTable,
-  ContextLabelTable,
-  ContextReadingTable,
-  ContextRecordTable,
-  ContextSessionTable,
-} from "./sql.js"
+import { ContextSnapshot } from "./snapshot.js"
+import { ContextReadingTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
 import { closure } from "./validate.js"
 
 type DB = Database.Interface["db"]
@@ -30,8 +25,8 @@ const facts = new WeakMap<object, LifecycleEvent>()
 export const fact = (event: object) => facts.get(event)
 
 export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event: typeof SessionEvent.Forked.Type) {
-  const state = yield* ContextStore.session(db, event.data.parentID)
-  if (!state) return
+  const snapshot = yield* ContextSnapshot.read(db, event.data.parentID)
+  if (!snapshot) return
   const rows = yield* db
     .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
@@ -39,159 +34,19 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  const parent = yield* db
-    .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
-    .from(SessionMessageTable)
-    .where(eq(SessionMessageTable.session_id, event.data.parentID))
-    .all()
-    .pipe(Effect.orDie)
+  const parent = snapshot.seqs
   const seqs = new Map(parent.map((row) => [row.id, row.seq]))
   const copied = new Set(rows.map((row) => row.seq))
-  const included = (id: SessionMessage.ID) => copied.has(seqs.get(id)!)
+  const included = new Set(parent.filter((row) => copied.has(row.seq)).map((row) => row.id))
   const remap = (id: SessionMessage.ID) => {
     const seq = seqs.get(id)
     if (seq === undefined) throw new Error(`Fork context references unknown parent row: ${id}`)
     return SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${seq}`)
   }
-  const record = (item: ContextRecord): ContextRecord => {
-    if (item.kind === "omit") return { ...item, ...(item.keep ? { keep: item.keep.map(remap) } : {}) }
-    if (item.kind === "carrier") return { ...item, anchor: remap(item.anchor) }
-    if (item.kind === "dropItem")
-      return { ...item, target: { ...item.target, messageID: remap(item.target.messageID) } }
-    if (item.kind === "replace") {
-      if (item.field === "text") return { ...item, target: { ...item.target, messageID: remap(item.target.messageID) } }
-      return { ...item, target: { ...item.target, messageID: remap(item.target.messageID) } }
-    }
-    return item
-  }
-  const commits = (yield* db
-    .select()
-    .from(ContextCommitTable)
-    .where(eq(ContextCommitTable.session_id, event.data.parentID))
-    .all()
-    .pipe(Effect.orDie)).filter((row) => included(row.author_message_id))
-  const revisions = new Set(commits.map((row) => row.revision))
-  const records = yield* db
-    .select()
-    .from(ContextRecordTable)
-    .where(eq(ContextRecordTable.session_id, event.data.parentID))
-    .all()
-    .pipe(Effect.orDie)
-  const eligible = new Set(
-    records
-      .filter((row) => included(row.author_message_id ?? row.target_message_id!) && row.targets.every(included))
-      .map((row) => row.id),
-  )
-  const blocked = new Set(
-    records
-      .filter((row) => !eligible.has(row.id))
-      .flatMap((row) => (row.kind === "carrier" ? [row.id] : row.unit === null ? [] : [row.unit])),
-  )
-  const selected = records.filter(
-    (row) => eligible.has(row.id) && !blocked.has(row.kind === "carrier" ? row.id : (row.unit ?? "")),
-  )
-  const watermark = selected.reduce(
-    (seq, row) => Math.max(seq, row.created_seq),
-    commits.reduce((seq, row) => Math.max(seq, row.revision), 0),
-  )
-  yield* db
-    .insert(ContextSessionTable)
-    .values({
-      session_id: event.data.sessionID,
-      owner: state.owner,
-      schema_version: state.schemaVersion,
-      api_version: state.apiVersion,
-      revision: watermark,
-      state_version: state.state?.version,
-      state: state.state?.blob,
-      template: state.template,
-      released_seq: state.releasedSeq,
-      enrolled_seq: state.enrolledSeq,
-      fork_parent: event.data.parentID,
-      fork_through: rows.at(-1)?.seq ?? -1,
-    })
-    .run()
-    .pipe(Effect.orDie)
-  for (const chunk of Array.chunksOf(commits, 100))
-    yield* db
-      .insert(ContextCommitTable)
-      .values(
-        chunk.map((row) => ({
-          ...row,
-          session_id: event.data.sessionID,
-          author_message_id: remap(row.author_message_id),
-          normalized: row.normalized.map((item) => ({ ...item, kept: item.kept.map(remap) })),
-        })),
-      )
-      .run()
-      .pipe(Effect.orDie)
-  for (const chunk of Array.chunksOf(selected, 100))
-    yield* db
-      .insert(ContextRecordTable)
-      .values(
-        chunk.map((row) => {
-          const reversible = row.retired_reason === "owner" || row.retired_reason === "closure"
-          const retained = !reversible || revisions.has(row.retired_rev!)
-          return {
-            ...row,
-            session_id: event.data.sessionID,
-            targets: row.targets.map(remap),
-            author_message_id: row.author_message_id === null ? null : remap(row.author_message_id),
-            target_message_id: row.target_message_id === null ? null : remap(row.target_message_id),
-            body: {
-              ...row.body,
-              record: record(row.body.record),
-              ...(row.body.keep ? { keep: row.body.keep.map(remap) } : {}),
-              ...(row.body.authorMessageID
-                ? { authorMessageID: remap(row.author_message_id ?? row.target_message_id!) }
-                : {}),
-            },
-            retired_rev: retained ? row.retired_rev : null,
-            retired_reason: retained ? row.retired_reason : null,
-            // Content hashes exclude row IDs and selection metadata. Do not refresh a retired record's stale hash.
-            content_hash: row.content_hash?.map((item) => ({
-              ...item,
-              target: { ...item.target, messageID: remap(item.target.messageID) },
-            })),
-          }
-        }),
-      )
-      .run()
-      .pipe(Effect.orDie)
-  const created = selected.reduce((seq, row) => Math.max(seq, row.created_seq), -1)
-  const readings = (yield* db
-    .select()
-    .from(ContextReadingTable)
-    .where(eq(ContextReadingTable.session_id, event.data.parentID))
-    .all()
-    .pipe(Effect.orDie)).filter((row) => included(row.assistant_message_id) && row.revision >= created)
-  for (const chunk of Array.chunksOf(readings, 100))
-    yield* db
-      .insert(ContextReadingTable)
-      .values(
-        chunk.map((row) => ({
-          ...row,
-          session_id: event.data.sessionID,
-          assistant_message_id: remap(row.assistant_message_id),
-        })),
-      )
-      .run()
-      .pipe(Effect.orDie)
-  const labels = (yield* ContextStore.labels(db, event.data.parentID)).filter((row) => included(row.messageID))
-  for (const chunk of Array.chunksOf(labels, 100))
-    yield* db
-      .insert(ContextLabelTable)
-      .values(
-        chunk.map((row) => ({
-          session_id: event.data.sessionID,
-          message_id: remap(row.messageID),
-          ordinal: row.ordinal,
-          seq: seqs.get(row.messageID)!,
-        })),
-      )
-      .run()
-      .pipe(Effect.orDie)
-  yield* Bus.reserveSequence(db, event.data.sessionID, watermark)
+  yield* ContextSnapshot.write(db, event.data.sessionID, ContextSnapshot.select(snapshot, included), remap, {
+    parent: event.data.parentID,
+    through: rows.at(-1)?.seq ?? -1,
+  })
   const originals = new Map(parent.map((row) => [row.seq, row.id]))
   facts.set(event, {
     type: "fork",

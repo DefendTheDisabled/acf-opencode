@@ -818,7 +818,12 @@ const EndpointExperimentalSessionImport =
   (raw: RawClient["server.session"]) => (input: ExperimentalSessionImportInput) =>
     preserveEffect<ExperimentalSessionImportOutput>()(
       raw["session.import"]({
-        payload: { info: input["info"], messages: input["messages"], location: input["location"] },
+        payload: {
+          info: input["info"],
+          messages: input["messages"],
+          acfContext: input["acfContext"],
+          location: input["location"],
+        },
       }).pipe(
         Effect.mapError(mapClientError),
         Effect.map((value) => value.data),

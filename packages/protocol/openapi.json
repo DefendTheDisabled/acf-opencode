@@ -1465,6 +1465,16 @@
                   "messages": {
                     "type": "array"
                   },
+                  "acfContext": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/AcfContextTransfer.Snapshot"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "location": {
                     "anyOf": [
                       {
@@ -11263,6 +11273,7 @@
                     "session.revert.staged",
                     "session.revert.cleared",
                     "session.revert.committed",
+                    "context.figure",
                     "filesystem.changed",
                     "reference.updated",
                     "permission.asked",
@@ -11375,6 +11386,7 @@
                           "session.revert.staged",
                           "session.revert.cleared",
                           "session.revert.committed",
+                          "context.figure",
                           "filesystem.changed",
                           "reference.updated",
                           "permission.asked",
@@ -17108,6 +17120,940 @@
     "schemas": {
       "AbsolutePath": {
         "type": "string"
+      },
+      "AcfContextFigure.Value": {
+        "type": "object",
+        "properties": {
+          "figure": {
+            "type": "number"
+          },
+          "limit": {
+            "type": "number"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["active", "absent", "incompatible", "failing", "released"]
+          }
+        },
+        "required": ["figure", "limit", "status"],
+        "additionalProperties": false
+      },
+      "AcfContextTransfer.Snapshot": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [1]
+          },
+          "seqs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/Session.Message.ID"
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": ["id", "seq"],
+              "additionalProperties": false
+            }
+          },
+          "session": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "schema_version": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "api_version": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "state_version": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {},
+              "template": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "emit": {
+                        "type": "boolean"
+                      },
+                      "separator": {
+                        "type": "string"
+                      },
+                      "open": {
+                        "type": "string"
+                      },
+                      "prefix": {
+                        "type": "string"
+                      },
+                      "blockPrefix": {
+                        "type": "string"
+                      },
+                      "minDigits": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "close": {
+                        "type": "string"
+                      }
+                    },
+                    "required": ["emit", "separator", "open", "prefix", "blockPrefix", "minDigits", "close"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "released_seq": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "enrolled_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "fork_parent": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Session.ID"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fork_through": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "owner",
+              "schema_version",
+              "api_version",
+              "revision",
+              "state_version",
+              "state",
+              "template",
+              "released_seq",
+              "enrolled_seq",
+              "fork_parent",
+              "fork_through"
+            ],
+            "additionalProperties": false
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "owner": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": ["omit", "carrier", "replace", "dropItem", "hideCarrier"]
+                },
+                "targets": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Session.Message.ID"
+                  }
+                },
+                "body": {
+                  "type": "object",
+                  "properties": {
+                    "record": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "kind": {
+                              "type": "string",
+                              "enum": ["omit"]
+                            },
+                            "intervals": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "lo": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "hi": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  }
+                                },
+                                "required": ["lo", "hi"],
+                                "additionalProperties": false
+                              }
+                            },
+                            "keep": {
+                              "type": "array",
+                              "items": {
+                                "$ref": "#/components/schemas/Session.Message.ID"
+                              }
+                            },
+                            "unit": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "kind", "intervals"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "kind": {
+                              "type": "string",
+                              "enum": ["carrier"]
+                            },
+                            "anchor": {
+                              "$ref": "#/components/schemas/Session.Message.ID"
+                            },
+                            "text": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "kind", "anchor", "text"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "recoverable": {
+                              "type": "boolean",
+                              "enum": [false]
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "kind": {
+                              "type": "string",
+                              "enum": ["replace"]
+                            },
+                            "target": {
+                              "type": "object",
+                              "properties": {
+                                "messageID": {
+                                  "$ref": "#/components/schemas/Session.Message.ID"
+                                },
+                                "callID": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": ["messageID", "callID"],
+                              "additionalProperties": false
+                            },
+                            "field": {
+                              "type": "string",
+                              "enum": ["tool.output"]
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "kind", "target", "field", "value"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "recoverable": {
+                              "type": "boolean",
+                              "enum": [true]
+                            },
+                            "kind": {
+                              "type": "string",
+                              "enum": ["replace"]
+                            },
+                            "target": {
+                              "type": "object",
+                              "properties": {
+                                "messageID": {
+                                  "$ref": "#/components/schemas/Session.Message.ID"
+                                },
+                                "callID": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": ["messageID", "callID"],
+                              "additionalProperties": false
+                            },
+                            "field": {
+                              "type": "string",
+                              "enum": ["tool.output"]
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "recoverable", "kind", "target", "field", "value"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "kind": {
+                              "type": "string",
+                              "enum": ["replace"]
+                            },
+                            "target": {
+                              "type": "object",
+                              "properties": {
+                                "messageID": {
+                                  "$ref": "#/components/schemas/Session.Message.ID"
+                                },
+                                "callID": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": ["messageID", "callID"],
+                              "additionalProperties": false
+                            },
+                            "field": {
+                              "type": "string",
+                              "enum": ["tool.input"]
+                            },
+                            "value": {
+                              "type": "object"
+                            },
+                            "unit": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "kind", "target", "field", "value"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "recoverable": {
+                              "type": "boolean",
+                              "enum": [false]
+                            },
+                            "unit": {
+                              "type": "string"
+                            },
+                            "kind": {
+                              "type": "string",
+                              "enum": ["replace"]
+                            },
+                            "target": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "messageID": {
+                                      "$ref": "#/components/schemas/Session.Message.ID"
+                                    },
+                                    "ordinal": {
+                                      "type": "integer",
+                                      "minimum": 0,
+                                      "maximum": 9007199254740991
+                                    }
+                                  },
+                                  "required": ["messageID", "ordinal"],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "messageID": {
+                                      "$ref": "#/components/schemas/Session.Message.ID"
+                                    }
+                                  },
+                                  "required": ["messageID"],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
+                            "field": {
+                              "type": "string",
+                              "enum": ["text"]
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "kind", "target", "field", "value"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "recoverable": {
+                              "type": "boolean",
+                              "enum": [true]
+                            },
+                            "kind": {
+                              "type": "string",
+                              "enum": ["replace"]
+                            },
+                            "target": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "messageID": {
+                                      "$ref": "#/components/schemas/Session.Message.ID"
+                                    },
+                                    "ordinal": {
+                                      "type": "integer",
+                                      "minimum": 0,
+                                      "maximum": 9007199254740991
+                                    }
+                                  },
+                                  "required": ["messageID", "ordinal"],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "messageID": {
+                                      "$ref": "#/components/schemas/Session.Message.ID"
+                                    }
+                                  },
+                                  "required": ["messageID"],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
+                            "field": {
+                              "type": "string",
+                              "enum": ["text"]
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "recoverable", "kind", "target", "field", "value"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "kind": {
+                              "type": "string",
+                              "enum": ["dropItem"]
+                            },
+                            "target": {
+                              "type": "object",
+                              "properties": {
+                                "messageID": {
+                                  "$ref": "#/components/schemas/Session.Message.ID"
+                                },
+                                "callID": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": ["messageID", "callID"],
+                              "additionalProperties": false
+                            },
+                            "unit": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "kind", "target"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string"
+                            },
+                            "meta": {},
+                            "kind": {
+                              "type": "string",
+                              "enum": ["hideCarrier"]
+                            },
+                            "carrier": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["id", "kind", "carrier"],
+                          "additionalProperties": false
+                        }
+                      ]
+                    },
+                    "keep": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Session.Message.ID"
+                      }
+                    },
+                    "authorMessageID": {
+                      "$ref": "#/components/schemas/Session.Message.ID"
+                    }
+                  },
+                  "required": ["record"],
+                  "additionalProperties": false
+                },
+                "omission": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "intervals": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "lo": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "hi": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              }
+                            },
+                            "required": ["lo", "hi"],
+                            "additionalProperties": false
+                          }
+                        },
+                        "keep": {
+                          "type": "array",
+                          "items": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          }
+                        }
+                      },
+                      "required": ["intervals", "keep"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "author_message_id": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Session.Message.ID"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "author_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "created_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "commit_rev": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "ordinal": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "anchor_seq": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "anchor_time": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "string",
+                      "enum": ["Infinity", "-Infinity", "NaN"]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "unit": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "supersedes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "target_message_id": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Session.Message.ID"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "retired_rev": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "retired_reason": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": ["owner", "closure", "released", "content-changed"]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "content_hash": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "target": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "messageID": {
+                                    "$ref": "#/components/schemas/Session.Message.ID"
+                                  },
+                                  "callID": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": ["messageID", "callID"],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "messageID": {
+                                    "$ref": "#/components/schemas/Session.Message.ID"
+                                  },
+                                  "ordinal": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  }
+                                },
+                                "required": ["messageID", "ordinal"],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "messageID": {
+                                    "$ref": "#/components/schemas/Session.Message.ID"
+                                  }
+                                },
+                                "required": ["messageID"],
+                                "additionalProperties": false
+                              }
+                            ]
+                          },
+                          "hash": {
+                            "type": "string"
+                          }
+                        },
+                        "required": ["target", "hash"],
+                        "additionalProperties": false
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "meta": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "value": {}
+                      },
+                      "required": ["value"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "owner",
+                "kind",
+                "targets",
+                "body",
+                "omission",
+                "author_message_id",
+                "author_seq",
+                "created_seq",
+                "commit_rev",
+                "ordinal",
+                "anchor_seq",
+                "anchor_time",
+                "unit",
+                "supersedes",
+                "target_message_id",
+                "retired_rev",
+                "retired_reason",
+                "content_hash",
+                "meta"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "revision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "author_kind": {
+                  "type": "string",
+                  "enum": ["tool-call", "preparation", "operator", "import"]
+                },
+                "author_message_id": {
+                  "$ref": "#/components/schemas/Session.Message.ID"
+                },
+                "author_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "delta": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "value": {}
+                      },
+                      "required": ["value"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "delta_stale": {
+                  "type": "boolean"
+                },
+                "normalized": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "record": {
+                        "type": "string"
+                      },
+                      "kept": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/Session.Message.ID"
+                        }
+                      }
+                    },
+                    "required": ["record", "kept"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "revision",
+                "author_kind",
+                "author_message_id",
+                "author_seq",
+                "delta",
+                "delta_stale",
+                "normalized"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "readings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "assistant_message_id": {
+                  "$ref": "#/components/schemas/Session.Message.ID"
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "attempt": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": ["assistant_message_id", "revision", "attempt"],
+              "additionalProperties": false
+            }
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "message_id": {
+                  "$ref": "#/components/schemas/Session.Message.ID"
+                },
+                "ordinal": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": ["message_id", "ordinal", "seq"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["version", "seqs", "session", "records", "commits", "readings", "labels"],
+        "additionalProperties": false
       },
       "Agent.Color": {
         "type": "string"
@@ -24068,6 +25014,9 @@
           "revert": {
             "$ref": "#/components/schemas/Session.Revert"
           },
+          "acfContextFigure": {
+            "$ref": "#/components/schemas/AcfContextFigure.Value"
+          },
           "location": {
             "$ref": "#/components/schemas/Location.PublicRef"
           }
@@ -25389,6 +26338,16 @@
             "items": {
               "$ref": "#/components/schemas/Session.Message.Info"
             }
+          },
+          "acfContext": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcfContextTransfer.Snapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": ["info", "messages"],
