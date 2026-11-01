@@ -18,7 +18,7 @@ const binding = (id: string): RealContextAdapter.Contract => ({
   steps: [{ op: "bind", id }],
 })
 
-test("real-Core M1a census includes every frozen tagged case (23 + 11 + 1 + 7), without skips", () => {
+test("real-Core M1a census includes every frozen tagged case (23 + 11 + 1 + 8), without skips", () => {
   expect(
     RealContextAdapter.sources.map((source) => [
       source.file,
@@ -28,10 +28,10 @@ test("real-Core M1a census includes every frozen tagged case (23 + 11 + 1 + 7), 
     ["fixtures.json", 23],
     ["audit-fixtures.json", 11],
     ["consumer-fixtures.json", 1],
-    ["reaudit-fixtures.json", 7],
+    ["reaudit-fixtures.json", 8],
   ])
-  expect(RealContextAdapter.contracts).toHaveLength(42)
-  expect(new Set(RealContextAdapter.contracts.map((item) => item.name)).size).toBe(42)
+  expect(RealContextAdapter.contracts).toHaveLength(43)
+  expect(new Set(RealContextAdapter.contracts.map((item) => item.name)).size).toBe(43)
   expect(RealContextAdapter.contracts.every((item) => item.enroll !== false)).toBe(true)
   expect(
     [...new Set(RealContextAdapter.contracts.flatMap((item) => item.steps.map((step) => step.op)))].sort(),

@@ -59,6 +59,7 @@ for (const fixture of contracts)
         },
       })
       expect(result.name).toBe(fixture.name)
+      if (fixture.name === "drop-emptied-row") expect(result.labelOnly).toBe(1)
       expect(external).toEqual(
         fixture.steps.flatMap((step, index) => (deferred(fixture, step) ? [{ index, op: step.op }] : [])),
       )

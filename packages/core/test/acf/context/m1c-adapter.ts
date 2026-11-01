@@ -663,7 +663,16 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     watermark: undefined as number | undefined,
     retirements: new Map<string, unknown>(),
   }
-  const counts = { commits: 0, imports: 0, forks: 0, reverts: 0, hashChanges: 0, restarts: 0, assertions: 0 }
+  const counts = {
+    commits: 0,
+    imports: 0,
+    forks: 0,
+    reverts: 0,
+    hashChanges: 0,
+    restarts: 0,
+    assertions: 0,
+    labelOnly: 0,
+  }
   for (const [index, step] of fixture.steps.entries()) {
     const name = `${fixture.name}/${index}:${step.op}`
     const host = state.host
@@ -974,6 +983,29 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           step.expect,
           name,
         )
+        // Q-AD is a converted-message promise, not merely a retained row and label plan.
+        for (const row of actual.rows) {
+          if (row.message.type !== "assistant" || row.message.content.length !== 0) continue
+          const original = raw.find((stored) => stored.message.id === row.message.id)?.message
+          if (original?.type !== "assistant" || original.content.length === 0) continue
+          const label = actual.labels.find((label) => label.messageID === row.message.id)
+          const messages = actual.messages.filter((message) => message.id === row.message.id)
+          if (!label) {
+            equal(messages, [], `${name}: unlabeled emptied row has no placeholder`)
+            continue
+          }
+          equal(messages.length, 1, `${name}: drop-emptied row reaches result.messages`)
+          const message = messages[0]!
+          equal(message.role, "assistant", `${name}: label-only turn is assistant`)
+          equal(message.content, [{ type: "text", text: label.text }], `${name}: converted label-only content`)
+          counts.labelOnly++
+        }
+        if (fixture.name === "drop-emptied-row")
+          equal(
+            actual.messages.map((message) => message.id),
+            ["msg_error", "msg_tail"],
+            `${name}: label-only turn keeps row order; originally empty assistant stays omitted`,
+          )
         for (const [message, source] of actual.sources) {
           equal(actual.messages.includes(message), true, `${name}: current converter source`)
           if (source.row.startsWith("ctx_")) equal(source, { row: source.row }, `${name}: carrier has no stored item`)
