@@ -1,0 +1,185 @@
+import { expect } from "bun:test"
+import { asc, eq } from "drizzle-orm"
+import { DateTime, Effect, Schema } from "effect"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
+import { Session } from "@opencode/core/session"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { SessionEvent } from "@opencode/schema/session-event"
+import { SessionTransfer } from "@opencode/core/session/transfer"
+import { SessionHistory } from "@opencode/core/session/history"
+import { SessionMessageTable } from "@opencode/core/session/sql"
+import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionStore } from "@opencode/core/session/store"
+import { SessionExecution } from "@opencode/core/session/execution"
+import { ContextCommit } from "@opencode/core/acf/context/commit"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextSnapshot } from "@opencode/core/acf/context/snapshot"
+import { ContextStore } from "@opencode/core/acf/context/store"
+import { ContextLabelTable, ContextReadingTable } from "@opencode/core/acf/context/sql"
+import { Database } from "@opencode/core/database/database"
+import { Bus } from "@opencode/core/bus"
+import { Project } from "@opencode/core/project"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { ContextFixture } from "./fixture"
+import { equal } from "./suite"
+import { testEffect } from "../../lib/effect"
+import { globalProjectNode } from "../../lib/project"
+import { promptLocationNode } from "../../fixture/prompt-location"
+
+const it = testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([
+      Database.node,
+      Bus.node,
+      SessionProjector.node,
+      SessionStore.node,
+      Session.node,
+      SessionTransfer.node,
+      ContextStore.node,
+    ]),
+    [
+      Project.node.replace(globalProjectNode),
+      LocationServiceMap.node.replace(promptLocationNode),
+      SessionExecution.node.replace(SessionExecution.noopLayer),
+    ],
+  ),
+)
+const template = { emit: true, separator: "\n", open: "[", prefix: "msg", blockPrefix: "b", minDigits: 4, close: "]" }
+const setup = Effect.fn(function* () {
+  const f = yield* ContextFixture.seed()
+  yield* f.owners.register("plugin", ContextFixture.registration())
+  yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template })
+  const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+    Effect.provideService(ContextOwners.Service, f.owners),
+  )
+  const result = yield* commits.commit("plugin", f.id, {
+    base: (yield* f.store.session(f.id))!.revision,
+    author: { kind: "operator" },
+    records: [
+      { kind: "carrier", id: "c", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" },
+      { kind: "omit", id: "o", intervals: [{ lo: f.first.durable.seq, hi: f.first.durable.seq }], unit: "c" },
+    ],
+    state: { version: 1, blob: { through: f.second.durable.seq } },
+  })
+  expect(result.ok).toBe(true)
+  const first = SessionMessage.ID.fromEvent(f.first.id)
+  yield* f.db.insert(ContextLabelTable).values({ session_id: f.id, message_id: first, ordinal: 777 }).run()
+  const tail = SessionMessage.ID.make("msg_tail")
+  yield* ContextFixture.rows(f.id, [
+    {
+      seq: 50,
+      message: {
+        id: tail,
+        type: "assistant",
+        agent: ContextFixture.agent,
+        model: ContextFixture.model,
+        content: [{ type: "text", text: "unfinished evidence" }],
+        time: { created: DateTime.makeUnsafe(10) },
+      },
+    },
+  ])
+  yield* f.db
+    .insert(ContextReadingTable)
+    .values({ session_id: f.id, assistant_message_id: tail, revision: result.ok ? result.revision : 0, attempt: 0 })
+    .run()
+  return { ...f, transfer: yield* SessionTransfer.Service, sessions: yield* Session.Service, first, tail }
+})
+
+it.effect("D-4 roundtrip retains unit, carrier, seq gaps, unsettled assistant, labels and kept slice", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const checkpoint = SessionMessage.ID.make("msg_checkpoint")
+    yield* ContextFixture.rows(f.id, [
+      {
+        seq: 100,
+        message: {
+          id: checkpoint,
+          type: "compaction",
+          status: "completed",
+          reason: "manual",
+          summary: "checkpoint",
+          metadata: { keepID: f.first },
+          time: { created: DateTime.makeUnsafe(100) },
+        },
+      },
+    ])
+    const before = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "latest")
+    expect(JSON.stringify(before.entries)).toContain("summary")
+    const source = yield* f.transfer.export({ sessionID: f.id })
+    expect(source.acfContext?.seqs.some((row) => row.seq === 50)).toBe(true)
+    expect(source.messages.find((row) => row.id === f.tail)).not.toHaveProperty("time.completed")
+    const codec = Schema.fromJsonString(SessionTransfer.Data)
+    const data = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(source))
+    expect(data.acfContext?.records.map((row) => row.id)).toEqual(["c", "o"])
+    yield* f.sessions.remove(f.id)
+    const imported = yield* f.transfer.import({ data, location: source.info.location })
+    expect(imported.id).toBe(source.info.id)
+    expect((yield* f.sessions.messages({ sessionID: f.id, order: "asc" })).map((row) => row.id)).toEqual(
+      source.messages.map((row) => row.id),
+    )
+    const after = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "latest")
+    equal(after.entries, before.entries, "transferred kept slice")
+    equal(after.presentation?.labels, before.presentation?.labels, "transferred labels")
+    equal(yield* ContextSnapshot.read(f.db, f.id), source.acfContext, "transferred unit and durable snapshot")
+    expect((yield* f.store.session(f.id))?.state).toEqual({ version: 1, blob: { through: f.second.durable.seq } })
+    expect(yield* f.store.labels(f.id)).toEqual([{ messageID: f.first, ordinal: 777 }])
+    const next = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "next" })
+    expect(next.durable.seq).toBeGreaterThan(100)
+  }),
+)
+
+it.effect("D-4 drops a unit when its target or author was not exported; sanitize omits snapshot", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const data = yield* f.transfer.export({ sessionID: f.id })
+    const snapshot = data.acfContext!
+    const without = (id: SessionMessage.ID) =>
+      ContextSnapshot.select(snapshot, new Set(data.messages.filter((row) => row.id !== id).map((row) => row.id)))
+    expect(without(f.first).records).toEqual([])
+    expect(without(SessionMessage.ID.fromEvent(f.second.id)).records).toEqual([])
+    const sanitized = yield* f.transfer.export({ sessionID: f.id, sanitize: true })
+    expect(Object.hasOwn(sanitized, "acfContext")).toBe(false)
+    expect(JSON.stringify(Schema.encodeSync(Schema.toCodecJson(SessionTransfer.Data))(sanitized))).not.toContain(
+      "summary",
+    )
+    yield* f.sessions.remove(f.id)
+    yield* f.transfer.import({
+      data: { ...data, messages: data.messages.filter((row) => row.id !== f.first) },
+      location: data.info.location,
+    })
+    expect(yield* f.store.records(f.id)).toEqual([])
+  }),
+)
+
+it.effect(
+  "no-field imports keep the dense upstream sequence and export bytes; malformed managed seqs refuse atomically",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const source = yield* f.transfer.export({ sessionID: f.id })
+      yield* f.sessions.remove(f.id)
+      const bad = yield* f.transfer
+        .import({
+          data: { ...source, acfContext: { ...source.acfContext!, seqs: [] } },
+          location: source.info.location,
+        })
+        .pipe(Effect.flip)
+      expect(bad._tag).toBe("ContextTransfer.InvalidContext")
+      expect(yield* f.raw.get(f.id)).toBeUndefined()
+      const data = { info: source.info, messages: source.messages }
+      yield* f.transfer.import({ data, location: source.info.location })
+      const rows = yield* f.db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(eq(SessionMessageTable.session_id, f.id))
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+      expect(rows.map((row) => row.seq)).toEqual(data.messages.map((_, i) => i + 1))
+      expect(yield* f.store.session(f.id)).toBeUndefined()
+      const exported = yield* f.transfer.export({ sessionID: f.id })
+      expect(Object.hasOwn(exported, "acfContext")).toBe(false)
+      equal(exported.messages, source.messages, "stock transferred message bytes")
+    }),
+)

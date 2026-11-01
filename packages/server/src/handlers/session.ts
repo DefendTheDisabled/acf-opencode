@@ -129,10 +129,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
           return {
             data: yield* transfer
               .import({
-                data: { info: ctx.payload.info, messages: ctx.payload.messages },
+                data: { info: ctx.payload.info, messages: ctx.payload.messages, acfContext: ctx.payload.acfContext },
                 location: ctx.payload.location ?? { directory: AbsolutePath.make(process.cwd()) },
               })
               .pipe(
+                Effect.catchTag(
+                  "ContextTransfer.InvalidContext",
+                  (error) => new InvalidRequestError({ message: error.message }),
+                ),
                 Effect.catchTag("Session.NotFoundError", missingSession),
                 Effect.catchTag(
                   "SessionTransfer.ImportConflictError",

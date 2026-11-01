@@ -23,6 +23,8 @@ import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionProjector } from "./projector.js"
 import { SessionMessageTable, SessionTable } from "./sql.js"
+import { ContextSnapshot } from "../acf/context/snapshot.js"
+import { ContextTransfer } from "../acf/context/transfer.js"
 
 export const Data = SessionTransfer.Data
 export type Data = SessionTransfer.Data
@@ -40,7 +42,7 @@ export interface Interface {
   readonly import: (input: {
     data: Data
     location: Location.Ref
-  }) => Effect.Effect<Session.Info, ImportConflictError | Session.NotFoundError>
+  }) => Effect.Effect<Session.Info, ImportConflictError | Session.NotFoundError | ContextTransfer.InvalidContext>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionTransfer") {}
@@ -57,15 +59,25 @@ const layer = Layer.effect(
     const encodeMessage = Schema.encodeSync(SessionMessage.Info)
 
     return Service.of({
-      export: Effect.fn("SessionTransfer.export")(function* (input) {
-        const data = {
-          info: yield* sessions.get(input.sessionID),
-          messages: (yield* sessions.messages({ sessionID: input.sessionID, order: "asc" })).filter(isSettled),
-        }
-        return input.sanitize ? sanitize(data) : data
-      }),
+      export: Effect.fn("SessionTransfer.export")((input) =>
+        ContextTransfer.exportData(
+          db,
+          input,
+          () =>
+            Effect.gen(function* () {
+              return {
+                info: yield* sessions.get(input.sessionID),
+                messages: (yield* sessions.messages({ sessionID: input.sessionID, order: "asc" })).filter(isSettled),
+              }
+            }),
+          sanitize,
+        ),
+      ),
       import: Effect.fn("SessionTransfer.import")(function* (input) {
         const sessionID = input.data.info.id
+        const context = input.data.acfContext
+          ? yield* ContextTransfer.prepare(input.data.acfContext, input.data.messages.filter(isSettled))
+          : undefined
         const recorded = yield* db
           .select({ id: SessionTable.id })
           .from(SessionTable)
@@ -89,7 +101,7 @@ const layer = Layer.effect(
             id: message.id,
             session_id: sessionID,
             type,
-            seq: index + 1,
+            seq: context ? context.seqs.get(message.id)! : index + 1,
             time_created: DateTime.toEpochMillis(message.time.created),
             data,
           }
@@ -143,8 +155,9 @@ const layer = Layer.effect(
                           ),
                         { discard: true },
                       )
-                    yield* Bus.reserveSequence(db, sessionID, seq + messages.length)
+                    if (!context) yield* Bus.reserveSequence(db, sessionID, seq + messages.length)
                   }
+                  if (context) yield* ContextSnapshot.write(db, sessionID, context.snapshot)
                   yield* db
                     .update(SessionTable)
                     .set({
@@ -190,7 +203,9 @@ const layer = Layer.effect(
                 : Effect.die(defect),
             ),
           )
-        return yield* sessions.get(sessionID).pipe(Effect.orDie)
+        const info = yield* sessions.get(sessionID).pipe(Effect.orDie)
+        if (context) yield* ContextTransfer.notify(instances, info, context.snapshot.session.revision)
+        return info
       }),
     })
   }),
