@@ -178,60 +178,70 @@ for (const active of [true, false])
     }),
   )
 
-it.effect("Q-AF summary replacement follows carrier applicability while withRecentText preserves kept text", () =>
-  Effect.gen(function* () {
-    const raw = fixtureRows()
-    const summary = raw.find((row) => row.message.id === "msg_summary")!.message
-    const kept = raw.find((row) => row.message.id === "msg_kept")!
-    if (summary.type !== "compaction" || summary.status !== "completed") throw new Error("summary fixture")
-    const host = yield* seed([
-      kept,
-      { seq: 40, message: { ...summary, summary: "STORED SUMMARY", native: { fixture: "summary-hook" } } },
-      user("msg_v25_author", 100, "later author"),
-    ])
-    yield* host.bus.publish(AcfContextEvent.Enrolled, {
-      sessionID: host.sessionID,
-      owner: "icm",
-      api: 1,
-      template: null,
-    })
-    expect(
-      (yield* project(host, {
-        author: { kind: "operator" },
-        records: [
-          { kind: "carrier", id: "c", anchor: summary.id, text: "SUMMARY BLOCK" },
-          {
-            kind: "replace",
-            id: "r",
-            unit: "c",
-            field: "text",
-            target: { messageID: summary.id },
-            value: "CHECKPOINT POINTER",
-          },
-        ],
-      })).rejected,
-    ).toEqual([])
-    const active = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
-    expect(active.entries.slice(0, 2).map((row) => row.message.id)).toEqual(["ctx_c", summary.id])
-    expect(active.entries.find((row) => row.message.id === summary.id)?.message).toMatchObject({
-      summary: "CHECKPOINT POINTER",
-      metadata: { recent: SessionRecentText.messageToText(kept.message) },
-    })
-    expect((yield* SessionHistory.load(host.db, host.sessionID, "local"))[0]).toMatchObject({
-      summary: "STORED SUMMARY",
-    })
-    expect(
-      (yield* project(host, {
-        author: { kind: "operator" },
-        records: [{ kind: "carrier", id: "u", anchor: kept.message.id, text: "outside-main consumer" }],
-        supersede: [{ by: "u", ids: ["c"] }],
-      })).rejected,
-    ).toEqual([])
-    const inactive = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
-    expect(inactive.presentation!.population.boundary).toBe(40)
-    expect(inactive.entries.some((row) => row.message.id === "ctx_c" || row.message.id === "ctx_u")).toBe(false)
-    expect(inactive.entries.find((row) => row.message.id === summary.id)?.message).toMatchObject({
-      summary: "STORED SUMMARY",
-    })
-  }),
-)
+for (const value of ["CHECKPOINT POINTER", ""])
+  it.effect(`Q-AF summary replacement follows carrier applicability and kept text (empty=${value === ""})`, () =>
+    Effect.gen(function* () {
+      const raw = fixtureRows()
+      const summary = raw.find((row) => row.message.id === "msg_summary")!.message
+      const kept = raw.find((row) => row.message.id === "msg_kept")!
+      if (summary.type !== "compaction" || summary.status !== "completed") throw new Error("summary fixture")
+      const host = yield* seed([
+        kept,
+        { seq: 40, message: { ...summary, summary: "STORED SUMMARY", native: { fixture: "summary-hook" } } },
+        user("msg_v25_author", 100, "later author"),
+      ])
+      yield* host.bus.publish(AcfContextEvent.Enrolled, {
+        sessionID: host.sessionID,
+        owner: "icm",
+        api: 1,
+        template: null,
+      })
+      expect(
+        (yield* project(host, {
+          author: { kind: "operator" },
+          records: [
+            { kind: "carrier", id: "c", anchor: summary.id, text: "SUMMARY BLOCK" },
+            {
+              kind: "replace",
+              id: "r",
+              unit: "c",
+              field: "text",
+              target: { messageID: summary.id },
+              value,
+            },
+          ],
+        })).rejected,
+      ).toEqual([])
+      const active = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
+      expect(active.entries.slice(0, 2).map((row) => row.message.id)).toEqual(["ctx_c", summary.id])
+      expect(active.entries.find((row) => row.message.id === summary.id)?.message).toMatchObject({
+        summary: value,
+        metadata: { recent: SessionRecentText.messageToText(kept.message) },
+      })
+      expect((yield* SessionHistory.load(host.db, host.sessionID, "local"))[0]).toMatchObject({
+        summary: "STORED SUMMARY",
+      })
+      const converted = toLLMMessages(
+        active.entries.map((row) => row.message),
+        ref,
+      )
+      const checkpoint = converted.find((message) => message.id === summary.id)
+      expect(checkpoint).toBeDefined()
+      expect(checkpoint!.content).toEqual([
+        expect.objectContaining({ text: expect.stringContaining(`<summary>\n${value}\n</summary>`) }),
+      ])
+      expect(
+        (yield* project(host, {
+          author: { kind: "operator" },
+          records: [{ kind: "carrier", id: "u", anchor: kept.message.id, text: "outside-main consumer" }],
+          supersede: [{ by: "u", ids: ["c"] }],
+        })).rejected,
+      ).toEqual([])
+      const inactive = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
+      expect(inactive.presentation!.population.boundary).toBe(40)
+      expect(inactive.entries.some((row) => row.message.id === "ctx_c" || row.message.id === "ctx_u")).toBe(false)
+      expect(inactive.entries.find((row) => row.message.id === summary.id)?.message).toMatchObject({
+        summary: "STORED SUMMARY",
+      })
+    }),
+  )
