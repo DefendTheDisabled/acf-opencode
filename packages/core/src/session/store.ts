@@ -67,6 +67,7 @@ export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   readonly context: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
+  readonly staleTools: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   /** The Session's latest stored message position, or -1 when it has none (CP-ocp-065 C-2). */
   readonly lastSeq: (sessionID: Session.ID) => Effect.Effect<number>
   readonly message: (
@@ -220,6 +221,7 @@ const layer = Layer.effect(
         return yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))
       }),
       context: Effect.fn("SessionStore.context")((sessionID) => SessionHistory.load(db, sessionID, "latest")),
+      staleTools: Effect.fn("SessionStore.staleTools")((sessionID) => SessionHistory.staleTools(db, sessionID)),
       lastSeq: Effect.fn("SessionStore.lastSeq")(function* (sessionID) {
         const row = yield* db
           .select({ seq: sql<number | null>`max(${SessionMessageTable.seq})` })

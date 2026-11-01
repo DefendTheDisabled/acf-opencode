@@ -293,6 +293,43 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
 })
 
+/** Assistant candidates for unfinished-tool settlement in the same window as `load(..., "latest")`. */
+export const staleTools = Effect.fn("SessionHistory.staleTools")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  const compaction = yield* latestCompaction(db, sessionID, "latest")
+  const rows = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "assistant"),
+        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+        // Parts replace inline content. JSON1 can reject deep inputs that the normal decoder accepts.
+        sql`case when exists (
+          select 1 from ${SessionPartTable} where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
+        ) then exists (
+          select 1 from ${SessionPartTable}
+          where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
+            and case when json_valid(${SessionPartTable.data}) then
+              json_extract(${SessionPartTable.data}, '$.type') = 'tool'
+              and json_extract(${SessionPartTable.data}, '$.state.status') in ('streaming', 'running')
+            else 1 end
+        ) else case when json_valid(${SessionMessageTable.data}) then exists (
+          select 1 from json_each(${SessionMessageTable.data}, '$.content') as part
+          where json_extract(part.value, '$.type') = 'tool'
+            and json_extract(part.value, '$.state.status') in ('streaming', 'running')
+        ) else 1 end end`,
+      ),
+    )
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+  return yield* decodeMessageRows(db, rows)
+})
+
 export interface Presented {
   readonly entries: readonly PresentedRow[]
   readonly presentation?: ContextLoad.Presentation
