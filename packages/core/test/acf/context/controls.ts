@@ -646,5 +646,53 @@ export async function runControls() {
   ordered.push("return")
   equal(ordered, ["invalidate", "return"], "invalidation awaited before return")
   passed.push("state-only no invalidation; changed template invalidates before return")
+  const summary = createFake(
+    fixtureRows().filter((row) => ["msg_kept", "msg_summary", "msg_appended"].includes(row.message.id)),
+    { sessionID: SESSION },
+  )
+  await summary.domain.register({ ...scripted().registration, labels: template })
+  await summary.drive.enroll(facts())
+  const initial = await summary.domain.view(SESSION, { presented: false })
+  equal(
+    (
+      await summary.domain.commit(SESSION, {
+        base: initial.revision,
+        author: { kind: "operator" },
+        records: [
+          { kind: "carrier", id: "summary", anchor: id("msg_summary"), text: "summary carrier" },
+          {
+            kind: "replace",
+            id: "summary-text",
+            unit: "summary",
+            field: "text",
+            target: { messageID: id("msg_summary") },
+            value: "persisted summary replacement",
+          },
+        ],
+      })
+    ).ok,
+    true,
+    "summary export control commits only a valid unit",
+  )
+  const view = await summary.domain.view(SESSION, { presented: false, bodies: true })
+  const exported = JSON.parse(JSON.stringify(view.records)) as typeof view.records
+  equal(exported, view.records, "public record metadata and bodies survive JSON export")
+  const snapshot = summary.drive.snapshot()
+  const imported = createFake([], {
+    sessionID: SESSION,
+    snapshot: {
+      ...snapshot,
+      entries: snapshot.entries.map((entry) => {
+        const record = exported.find((item) => item.id === entry.record.id)!.record!
+        return { ...entry, record, effective: record }
+      }),
+    },
+  })
+  equal(
+    await imported.domain.bodies(SESSION, undefined, { presented: true, boundary: "local" }),
+    await summary.domain.bodies(SESSION, undefined, { presented: true, boundary: "local" }),
+    "JSON-roundtripped summary unit bodies restore the same cold fake presentation",
+  )
+  passed.push("summary unit public record JSON roundtrip and cold fake read; native SessionTransfer is outside C0")
   return passed
 }
