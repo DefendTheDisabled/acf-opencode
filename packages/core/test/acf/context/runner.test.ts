@@ -1,5 +1,6 @@
 import { expect } from "bun:test"
 import { Message, type LLMRequest } from "@opencode/ai/effect"
+import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
 import type {
   FloorInput,
   PreRenderFacts,
@@ -34,12 +35,14 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Snapshot } from "@opencode/core/snapshot"
 import { ToolOutput } from "@opencode/core/tool-output"
-import { Context, Effect, Layer } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer } from "effect"
+import { TestClock } from "effect/testing"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { handlerLayer } from "../../../../ai/test/lib/http"
 import { frames, model, outputs } from "../../fixture/cache-hold"
 import { makePluginRunnerTestLayer } from "../../plugin/fixture"
 import { testEffect } from "../../lib/effect"
+import { drain } from "../../lib/clock"
 import { template } from "./suite"
 
 interface RunState {
@@ -513,6 +516,85 @@ for (const missing of [false, true])
         expect(readings[0]!.assistantMessageID).toBe(f.prepared[1]!.assistantMessageID)
         expect(readings[0]!.attempt).toBe(f.prepared[1]!.attempt)
       }),
+  )
+
+it.effect(
+  "a project timeout with a failing owner still takes the counted late recovery and Compacted re-preparation",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      f.run.overflow = 1
+      f.run.model = { ...f.run.model, limit: { context: 500000, input: 200000, output: 10000 } }
+      const started = yield* Deferred.make<void>()
+      const statuses: ContextOwners.Status[] = []
+      f.overrides.project = () =>
+        f.projects.length === 1
+          ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.succeed({ figure: 123, overTrigger: false })
+      // A successful prepared hook would clear the project's failing status and mask the active-only defect.
+      f.overrides.prepared = () => (f.prepared.length === 1 ? Effect.die("prepared also unavailable") : Effect.void)
+      f.overrides.floor = (facts) =>
+        Effect.gen(function* () {
+          statuses.push(f.owners.status(yield* f.store.session(f.session.id)))
+          return {
+            commit: {
+              base: facts.revision,
+              records: [
+                {
+                  id: "timeout-late",
+                  kind: "replace" as const,
+                  field: "text" as const,
+                  target: { messageID: SessionMessage.ID.fromEvent(f.original.id) },
+                  value: "late after timed-out project",
+                },
+              ],
+            },
+          }
+        })
+      yield* f.register()
+      const fiber = yield* f.prompt().pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(started)
+      yield* drain
+      yield* TestClock.adjust(HOOK_BUDGETS.project + 1)
+      const outcome = yield* Fiber.join(fiber)
+      expect(outcome._tag).toBe("Success")
+      expect(statuses).toEqual(["failing"])
+      expect(f.run.requests).toHaveLength(2)
+      expect(f.floors).toHaveLength(1)
+      const floor = f.floors[0]!
+      expect(floor).toMatchObject({ mode: "late", projected: 0, target: 0 })
+      if (floor.mode !== "late") throw new Error("Expected a late floor")
+      expect(floor.counts).toEqual({ input: 210000, limit: 200000, unit: "tokens" })
+      expect(floor.rejected).toBeDefined()
+      expect(f.prepared).toHaveLength(2)
+      expect(f.prepared[1]!.assistantMessageID).not.toBe(f.prepared[0]!.assistantMessageID)
+      expect(f.prepared[1]!.attempt).toBe(f.prepared[0]!.attempt + 1)
+      expect(f.prepared[1]!.floor).toEqual({ mode: "late", accepted: "commit" })
+      expect(text(f.prepared[1]!.request)).toContain("late after timed-out project")
+    }),
+)
+
+for (const status of ["released", "absent"] as const)
+  it.effect(`late recovery skips a ${status} owner after real preparation`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      f.run.overflow = 1
+      const registered = yield* f.register()
+      const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
+      const release = yield* ContextRelease.make().pipe(
+        Effect.provideService(ContextOwners.Service, f.owners),
+        Effect.provideService(ContextHooks.Service, hooks),
+      )
+      f.overrides.prepared = () =>
+        status === "absent" ? registered.dispose() : release.release(f.session.id).pipe(Effect.asVoid)
+      const outcome = yield* f.prompt().pipe(Effect.exit)
+      expect(outcome._tag).toBe("Failure")
+      expect(f.owners.status(yield* f.store.session(f.session.id))).toBe(status)
+      expect(f.projects).toHaveLength(1)
+      expect(f.prepared).toHaveLength(1)
+      expect(f.run.requests).toHaveLength(1)
+      expect(f.floors).toEqual([])
+    }),
   )
 
 it.effect("a second provider overflow is visible and never runs a second late round", () =>

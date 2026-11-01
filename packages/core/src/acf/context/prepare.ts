@@ -59,7 +59,9 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
     late: (input, rejected) =>
       Effect.gen(function* () {
         const state = yield* store.session(input.facts.sessionID)
-        if (!state?.owner || owners.status(state) !== "active") return
+        if (!state?.owner) return
+        const status = owners.status(state)
+        if (status !== "active" && status !== "failing") return
         const owner = owners.get(state.owner)
         if (!owner) return
         const projected = input.projected ?? 0
