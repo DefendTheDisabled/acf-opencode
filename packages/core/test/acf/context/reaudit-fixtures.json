@@ -1,7 +1,7 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.26 Core lead N-1 ruling: suppress only non-abort-errored empty assistant labels; preserve v0.25 presentation and v0.20 unit semantics",
+    "contract": "CP-ocp-097 v0.28 (8bd9b2b4), Q-AJ2: revert reports dropped waiting synthetic IDs; preserves v0.26 N-1 and earlier unit/presentation semantics",
     "producers": [
       "packages/core/src/session/message-updater.ts:176-187,247-289,427-475",
       "packages/core/src/session/projector.ts:189-256,738-748",
@@ -4270,6 +4270,58 @@
               { "ordinal": 6 }
             ]
           }
+        }
+      ]
+    },
+    {
+      "name": "revert-reports-only-deleted-waiting-synthetics-in-enqueue-order",
+      "slice": "M2a",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        {
+          "op": "revert",
+          "boundary": 2,
+          "waiting": [
+            { "id": "msg_notice_after", "type": "synthetic", "enqueuedSeq": 6 },
+            { "id": "msg_waiting_user", "type": "user", "enqueuedSeq": 4 },
+            { "id": "msg_notice_before", "type": "synthetic", "enqueuedSeq": 1 },
+            { "id": "msg_z_notice", "type": "synthetic", "enqueuedSeq": 2 },
+            { "id": "msg_a_other_notice", "type": "synthetic", "enqueuedSeq": 5 },
+            { "id": "msg_waiting_move", "type": "move", "enqueuedSeq": 3 }
+          ]
+        },
+        {
+          "op": "events",
+          "expect": [
+            {
+              "type": "revert",
+              "sessionID": "ses_contract",
+              "boundary": 2,
+              "deletedAssistantIDs": ["msg_text", "msg_tools"],
+              "droppedSyntheticIDs": ["msg_z_notice", "msg_a_other_notice", "msg_notice_after"]
+            }
+          ]
+        },
+        { "op": "view", "expect": { "rows": [{ "id": "msg_user" }] } }
+      ]
+    },
+    {
+      "name": "revert-without-waiting-input-reports-required-empty-synthetic-list",
+      "slice": "M2a",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "revert", "boundary": 2 },
+        {
+          "op": "events",
+          "expect": [
+            {
+              "type": "revert",
+              "sessionID": "ses_contract",
+              "boundary": 2,
+              "deletedAssistantIDs": ["msg_text", "msg_tools"],
+              "droppedSyntheticIDs": []
+            }
+          ]
         }
       ]
     },

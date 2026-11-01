@@ -331,8 +331,12 @@ export type LifecycleEvent =
   | {
       readonly type: "revert"
       readonly sessionID: Session.ID
+      /** First deleted seq, inclusive. */
       readonly boundary: number
       readonly deletedAssistantIDs: readonly SessionMessage.ID[]
+      /** IDs of every synthetic entry still waiting in this session's inbox that the same revert deleted
+       * (enqueued_seq >= boundary), in enqueue order. Unfiltered by producer; [] when none. */
+      readonly droppedSyntheticIDs: readonly SessionMessage.ID[]
     }
   | {
       readonly type: "compaction"
