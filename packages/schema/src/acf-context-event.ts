@@ -78,6 +78,9 @@ export const Committed = Event.durable({
     state: optional(Schema.Struct({ version: Schema.Int, blob: Schema.Unknown })),
     labels: optional(Schema.NullOr(template)),
     delta: optional(Schema.Unknown),
+    // Import-only internal facts. C0's public import API and its validation remain unchanged.
+    enrollment: optional(Schema.Struct({ owner: Schema.String, api: Schema.Int, template: Schema.NullOr(template) })),
+    labelMap: optional(Schema.Array(Schema.Struct({ messageID: SessionMessage.ID, ordinal: Schema.Int }))),
   },
 })
 

@@ -49,7 +49,9 @@ it.effect("label map: upgrade the landed ff09 shape once; preserve map and messa
       { message_id: raw[1]!.message.id, ordinal: 73, seq: 3 },
       { message_id: raw[9]!.message.id, ordinal: 11, seq: 27 },
     ])
-    expect((yield* ContextStore.labels(host.db, host.sessionID)).toSorted((a, b) => a.ordinal - b.ordinal)).toEqual(before)
+    expect((yield* ContextStore.labels(host.db, host.sessionID)).toSorted((a, b) => a.ordinal - b.ordinal)).toEqual(
+      before,
+    )
     expect(yield* host.db.select().from(SessionMessageTable).all()).toEqual(messages)
     const indexes = yield* host.db.all<{ name: string }>(sql`PRAGMA index_list(_acf_context_label)`)
     expect(indexes.map((row) => row.name)).toContain("_acf_context_label_seq_idx")
@@ -60,7 +62,9 @@ it.effect("label map: upgrade the landed ff09 shape once; preserve map and messa
       labels: [{ messageID: raw[1]!.message.id, ordinal: 73 }],
     })
     yield* ContextStore.ensure(host.db)
-    expect((yield* ContextStore.labels(host.db, host.sessionID)).toSorted((a, b) => a.ordinal - b.ordinal)).toEqual(before)
+    expect((yield* ContextStore.labels(host.db, host.sessionID)).toSorted((a, b) => a.ordinal - b.ordinal)).toEqual(
+      before,
+    )
     expect(yield* host.db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
     expect(yield* host.db.all(sql`PRAGMA quick_check`)).toEqual([{ quick_check: "ok" }])
   }),
