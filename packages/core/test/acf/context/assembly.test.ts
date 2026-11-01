@@ -4,6 +4,7 @@ import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import type { ContextDomain, PresentedMessage, View } from "@opencode/plugin/effect/acf-context"
 import type { ContextDomain as PromiseDomain } from "@opencode/plugin/promise/acf-context"
 import { Plugin } from "@opencode/core/plugin"
+import { Agent } from "@opencode/core/agent"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginPromise } from "@opencode/core/plugin/promise"
 import { Bus } from "@opencode/core/bus"
@@ -49,6 +50,8 @@ const setup = Effect.fn(function* () {
   const bus = yield* Bus.Service
   const location = yield* Location.Service
   const sessions = yield* Session.Service
+  const agents = yield* Agent.Service
+  yield* agents.transform((editor) => editor.update(ContextFixture.agent, () => {}))
   yield* db
     .insert(ProjectTable)
     .values({ id: location.project.id, worktree: location.directory, sandboxes: [] })

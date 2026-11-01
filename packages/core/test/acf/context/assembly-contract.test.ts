@@ -66,17 +66,23 @@ for (const fixture of contracts)
     }),
   )
 
-it.effect("assembled driver discriminates a successful real commit from the same false-rejection oracle", () =>
-  Effect.gen(function* () {
-    const positive = contracts.find((fixture) => fixture.name === "at-or-before-omit-upper-bound-positive")!
-    yield* M1cAdapter.run(positive, { assembly: true })
-    const negative = {
-      ...positive,
-      name: "assembly-negative-oracle",
-      steps: positive.steps.map((step) => (step.op === "commit" ? { ...step, expectCodes: ["after-author"] } : step)),
-    }
-    const result = yield* M1cAdapter.run(negative, { assembly: true }).pipe(Effect.exit)
-    expect(Exit.isFailure(result)).toBe(true)
-    if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain("accepted invalid commit")
-  }),
-)
+// Separate test scopes give the same fixed-ID scenario a fresh native DB, not a duplicate-session failure.
+for (const wrong of [false, true])
+  it.effect(`assembled driver discriminates a real commit from a false-rejection oracle (wrong=${wrong})`, () =>
+    Effect.gen(function* () {
+      const positive = contracts.find((fixture) => fixture.name === "at-or-before-omit-upper-bound-positive")!
+      const negative = {
+        ...positive,
+        name: "assembly-negative-oracle",
+        steps: positive.steps.map((step) => (step.op === "commit" ? { ...step, expectCodes: ["after-author"] } : step)),
+      }
+      const result = yield* M1cAdapter.run(wrong ? negative : positive, { assembly: true }).pipe(Effect.exit)
+      if (!wrong) {
+        if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
+        expect(result.value.commits).toBe(1)
+        return
+      }
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain("accepted invalid commit")
+    }),
+  )
