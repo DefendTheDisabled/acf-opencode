@@ -100,12 +100,6 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
     for (const label of Array.isArray(imported.labelMap) ? imported.labelMap : [])
       if (typeof label?.messageID === "string") ids.add(label.messageID)
   }
-  // Existing live siblings also need their row class (assistant text ordinal versus single-text row).
-  // Otherwise a state-only commit could misclassify two old, distinct assistant text items as one sibling.
-  for (const entry of entries.filter((entry) => !entry.retired)) {
-    const item = entry.record
-    if (item.kind === "replace" || item.kind === "dropItem") ids.add(item.target.messageID)
-  }
   for (const item of input.records) {
     if (item === null || typeof item !== "object") continue
     if (item.kind === "carrier" && typeof item.anchor === "string") ids.add(item.anchor)

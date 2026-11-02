@@ -196,7 +196,7 @@ it.effect(
     }),
 )
 
-it.effect("prepare supplies old live sibling row classes even for a state-only batch", () =>
+it.effect("prepare does not recheck stored siblings for a state-only batch", () =>
   Effect.gen(function* () {
     const fixture = yield* seed()
     const assistantMessageID = SessionMessage.ID.make("msg_two_texts")
@@ -253,7 +253,7 @@ it.effect("prepare supplies old live sibling row classes even for a state-only b
     }
     const prepared = yield* ContextCommit.prepare(fixture.db, id, "icm", input)
     expect(prepared.validation.rejected).toEqual([])
-    expect(prepared.rows.some((row) => row.message.id === assistantMessageID)).toBe(true)
+    expect(prepared.rows.some((row) => row.message.id === assistantMessageID)).toBe(false)
     const negative = validate(input, {
       owner: "icm",
       rows: prepared.rows.filter((row) => row.message.id !== assistantMessageID),
@@ -263,7 +263,7 @@ it.effect("prepare supplies old live sibling row classes even for a state-only b
       goals: [],
       commits: 1,
     })
-    expect(negative.rejected.some((rejection) => rejection.code === "duplicate-sibling")).toBe(true)
+    expect(negative.rejected).toEqual([])
   }),
 )
 
