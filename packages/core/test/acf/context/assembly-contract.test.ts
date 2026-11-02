@@ -20,8 +20,8 @@ test("M2 assembly inventory includes every frozen case with no external hook or 
     steps: contracts.reduce((count, fixture) => count + fixture.steps.length, 0),
     imports: contracts.filter((fixture) => fixture.slice === "M3").length,
   }
-  expect(report.cases).toBe(146)
-  expect(report.steps).toBe(607)
+  expect(report.cases).toBe(150)
+  expect(report.steps).toBe(656)
   expect(report.imports).toBe(21)
   console.log(`ASSEMBLY_INVENTORY ${JSON.stringify(report)}`)
 })
