@@ -4342,6 +4342,515 @@
           "expect": { "rows": [{ "id": "msg_native" }, { "id": "msg_after_native_system" }, { "id": "msg_appended" }] }
         }
       ]
+    },
+    {
+      "name": "withholding-retire-revert-tolerates-stored-siblings-not-new-collisions",
+      "slice": "M1c",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "z_distill",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "earlier replacement"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_appended" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "retire": ["z_distill"],
+            "records": [
+              {
+                "kind": "replace",
+                "id": "a_withheld",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "newer withholding",
+                "recoverable": true
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "revert", "boundary": 100 },
+        {
+          "op": "view",
+          "bodies": true,
+          "expect": {
+            "records": [
+              { "id": "z_distill", "masked": false, "retired": "absent" },
+              {
+                "id": "a_withheld",
+                "masked": false,
+                "retired": "absent",
+                "authorMessageID": "absent",
+                "record": { "recoverable": true }
+              }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "after revert" }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "unrelated",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c2" },
+                "value": "other item"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "restart" },
+        {
+          "op": "present",
+          "ids": ["msg_tools"],
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_tools",
+                "tools": [
+                  { "id": "c1", "content": [{ "type": "text", "text": "newer withholding" }] },
+                  { "id": "c2", "content": [{ "type": "text", "text": "other item" }, { "type": "file" }] }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "collision",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "must be refused"
+              }
+            ]
+          },
+          "expectCodes": ["duplicate-sibling"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "fresh-first",
+                "field": "tool.input",
+                "target": { "messageID": "msg_tools", "callID": "c2" },
+                "value": { "path": "first" }
+              },
+              {
+                "kind": "replace",
+                "id": "fresh-second",
+                "field": "tool.input",
+                "target": { "messageID": "msg_tools", "callID": "c2" },
+                "value": { "path": "second" }
+              }
+            ]
+          },
+          "expectCodes": ["duplicate-sibling"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "retire": ["z_distill"],
+            "records": [
+              {
+                "kind": "replace",
+                "id": "still-collides-with-withholding",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "must also be refused"
+              }
+            ]
+          },
+          "expectCodes": ["duplicate-sibling"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "retire": ["unrelated"],
+            "records": [
+              {
+                "kind": "replace",
+                "id": "unrelated-next",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c2" },
+                "value": "replacement after retiring its one live sibling"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "retire": ["z_distill", "a_withheld"],
+            "records": [
+              {
+                "kind": "replace",
+                "id": "after-both-retired",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "replacement after retiring both live siblings"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_tools"],
+          "expect": {
+            "rows": [
+              {
+                "tools": [
+                  { "id": "c1", "content": [{ "text": "replacement after retiring both live siblings" }] },
+                  {
+                    "id": "c2",
+                    "content": [{ "text": "replacement after retiring its one live sibling" }, { "type": "file" }]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "restore-rewithhold-revert-keeps-management-and-newer-presentation",
+      "slice": "M1c",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "z_distill",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "earlier replacement"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_tail" },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["z_distill"] },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_appended" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "a_withheld",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "re-withheld",
+                "recoverable": true
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "revert", "boundary": 24 },
+        {
+          "op": "view",
+          "expect": {
+            "records": [
+              { "id": "z_distill", "retired": "absent", "masked": false },
+              { "id": "a_withheld", "retired": "absent", "masked": false, "authorMessageID": "absent" }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "after restore undo" }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "unrelated",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c2" },
+                "value": "other item after restore undo"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_tools"],
+          "expect": {
+            "rows": [
+              {
+                "tools": [
+                  { "id": "c1", "content": [{ "text": "re-withheld" }] },
+                  { "id": "c2", "content": [{ "text": "other item after restore undo" }, { "type": "file" }] }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "fork-with-stored-withholding-siblings-allows-unrelated-commit",
+      "slice": "M1c",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "z_distill",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "earlier replacement"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_tail" },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["z_distill"] },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_appended" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "a_withheld",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "withholding copied by target",
+                "recoverable": true
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "fork", "input": { "sessionID": "ses_a7_child", "eventID": "evt_a7fork", "through": 3 } },
+        { "op": "restart" },
+        {
+          "op": "view",
+          "bodies": true,
+          "expect": {
+            "records": [
+              { "id": "z_distill", "retired": "absent", "masked": false, "targets": ["msg_a7fork_3"] },
+              {
+                "id": "a_withheld",
+                "retired": "absent",
+                "masked": false,
+                "authorMessageID": "absent",
+                "targets": ["msg_a7fork_3"],
+                "record": { "target": { "messageID": "msg_a7fork_3", "callID": "c1" } }
+              }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "state": { "version": 1, "blob": "fork child" } },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "unrelated",
+                "field": "tool.output",
+                "target": { "messageID": "msg_a7fork_3", "callID": "c2" },
+                "value": "other item in child"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "advanced" },
+        {
+          "op": "present",
+          "ids": ["msg_a7fork_3"],
+          "expect": {
+            "rows": [
+              {
+                "tools": [
+                  { "id": "c1", "content": [{ "text": "withholding copied by target" }] },
+                  { "id": "c2", "content": [{ "text": "other item in child" }, { "type": "file" }] }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "stored-drop-item-still-dominates-newer-withholding-until-retired",
+      "slice": "M1c",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "dropItem", "id": "z_prune", "target": { "messageID": "msg_tools", "callID": "c1" } }]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_tail" },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["z_prune"] },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_appended" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "a_withheld",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c1" },
+                "value": "newer withholding",
+                "recoverable": true
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "revert", "boundary": 24 },
+        {
+          "op": "view",
+          "expect": {
+            "records": [
+              { "id": "z_prune", "retired": "absent", "masked": false },
+              { "id": "a_withheld", "retired": "absent", "masked": false }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "drop plus withholding" }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "unrelated",
+                "field": "tool.output",
+                "target": { "messageID": "msg_tools", "callID": "c2" },
+                "value": "other item remains manageable"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_tools"],
+          "expect": {
+            "rows": [
+              {
+                "tools": [{ "id": "c2", "content": [{ "text": "other item remains manageable" }, { "type": "file" }] }]
+              }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["z_prune"] },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_tools"],
+          "expect": {
+            "rows": [
+              {
+                "tools": [
+                  { "id": "c1", "content": [{ "text": "newer withholding" }] },
+                  { "id": "c2", "content": [{ "text": "other item remains manageable" }, { "type": "file" }] }
+                ]
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
 }

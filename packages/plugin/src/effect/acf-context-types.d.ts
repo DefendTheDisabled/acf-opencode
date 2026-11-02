@@ -143,6 +143,9 @@ export type RejectionCode =
   | "not-local-terminal"
   | "split-row"
   | "duplicate-id"
+  /** A new record may not collide with a live stored sibling or another new record. Stored collisions left
+   * by revert or fork are tolerated. Same-field replacements use the newer commit; an existing live dropItem
+   * removes its whole call regardless of replacement age. */
   | "duplicate-sibling"
   | "anchor-absent"
   | "empty-carrier"
