@@ -524,11 +524,21 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     }
   }
   if (visited.count !== ids.size) add("schema", undefined, "supersede cycle among new records")
+  // Only a NEW record may not collide. Revert or fork can leave two live stored siblings: a target-lived withholding
+  // beside a predecessor whose retirement was undone or not copied. Same-field replacements apply in commit order;
+  // an existing live dropItem still removes its whole call, regardless of replacement age.
+  const fresh = new Set(records.map((entry) => entry.record.id))
+  const touched = new Set(
+    records.flatMap((entry) =>
+      entry.record.kind === "replace" || entry.record.kind === "dropItem" ? [entry.record.target.messageID] : [],
+    ),
+  )
   const candidates = live([...context.entries.filter((entry) => !retire.includes(entry.record.id)), ...records])
   const siblings = new Set<string>()
   for (const entry of candidates) {
     const item = entry.record
     if (item.kind !== "replace" && item.kind !== "dropItem") continue
+    if (!touched.has(item.target.messageID)) continue
     const message = byid.get(item.target.messageID)?.message
     const target =
       item.kind === "dropItem" || item.field.startsWith("tool.")
@@ -539,7 +549,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     const fields = item.kind === "dropItem" ? ["tool.input", "tool.output"] : [item.field]
     for (const field of fields) {
       const key = JSON.stringify([item.target.messageID, target, field])
-      if (siblings.has(key)) add("duplicate-sibling", item.id)
+      if (siblings.has(key) && fresh.has(item.id)) add("duplicate-sibling", item.id)
       siblings.add(key)
     }
   }

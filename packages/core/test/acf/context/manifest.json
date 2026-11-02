@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.28 (8bd9b2b4), Q-AJ2: required dropped waiting synthetic IDs in revert lifecycle; follows db902cbb71 without rebasing",
+  "contract": "CP-ocp-097 v0.38 A7 M-1 ruling: sibling collisions are rejected only when a new record participates; follows 87b2780bda without rebasing",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -21,6 +21,7 @@
   "applicability_build": "A one-file plugin tsconfig.context.json declaration project is referenced by Core source and package-build configs; the Core build script builds it before tsc -p. Core's existing rootDir/output layout is unchanged. shared-runtime.types.ts outside this export checks Core-path type equality plus wrong-value controls. These three build configs, build.ts and the compile-only guard are not portable-runtime inputs.",
   "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq row other than an assistant without time.completed. The old completed-tail override is a negative control through the actual dispatcher. A native in-progress row after the binding necessarily also fails settledness: its omit reports after-author and not-settled. A separate omit reaching into an empty seq gap isolates after-author alone, with no production validation change.",
   "retirement_plan": "validate().retire includes explicit roots and all reached consumers, including already-retired ones, for earlier-author attribution. validate().closure and CommitResult.closure report only newly retired consumers. Apply the internal retire plan, not the public closure report. Permanent released/content-changed stamps are unchanged.",
+  "stored_siblings": "Revert or fork may revive a predecessor beside a target-lived withholding. duplicate-sibling rejects only a pair containing a record new in this commit; stored live collisions are tolerated. Same-commit retire IDs are excluded, and the original new-existing/new-new guards remain. The fake invokes the same validator with all decoded rows; touched is a scope/cost filter, not a separate conflict rule. Existing presentation is unchanged: the newer commit wins same-field replacements, while any live dropItem removes its whole call regardless of replacement age. A record-ID tie-break is not implemented for replacements; valid new-new uniqueness makes equal-revision collisions unreachable.",
   "core_retirement": "Only Core-initiated content-change retirement calls closure(entries, roots, {units:true}): expand every reached unit and continue through consumers transitively. Apply roots plus the returned IDs, upgrading owner/closure stamps to permanent content-changed, preserving existing permanent stamps; lifecycle IDs list only changed stamps. Owner retirement uses the default per-record closure.",
   "fork_units": "The carrier, every linked record and the carrier anchor as a target are copied whole or not at all. Per-record author/target eligibility is computed first, then any ineligible unit member excludes the entire unit. The test-only reopen driver models time.completed being cleared by reused session.step.started, not a full event replay.",
   "v1_presentation_parity": "A drop-emptied assistant row stays empty for the trailing label plan only when template.emit is true; original empty rows are unchanged and stored ordinals never shift. Source stripping includes user.skills[].text when present and standalone skill.text. A text replace on completed compaction.summary without native.messages is the sole keep-only replacement exception: no ordinal, required same-commit carrier unit, all ordinary unit lifetime/applicability rules. Native windows and incomplete/failed compactions remain refused. Stripping precedes replacement; the stored checkpoint and its boundary roles remain intact.",
@@ -51,7 +52,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "d4c75e249c1c226a156eaa29e9938da8b972c407b28f2fee54d4d0ed1d0649dc"
+      "sha256": "945323168fe2fb5488d17f49678b83a91fa9ab3e84843c6fb6dff8b9686af6a5"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -67,7 +68,7 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "961496c3728de80bfbdf624872bb45c8ec35d77b3072c515ab70bb2340fb8a9f"
+      "sha256": "29ab508c99a136954d46835f8cf4a0a3c65a4aaa5c1d007e339aa36d10e5e565"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
@@ -119,7 +120,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "f3c47961904d3d563302fbc1976922465cb215ea6e81286c6c08c384ac1acbc5"
+      "sha256": "636e728f0a23737b4e667883197fd80630250dbce0affd2d7144d7f38346c745"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",
