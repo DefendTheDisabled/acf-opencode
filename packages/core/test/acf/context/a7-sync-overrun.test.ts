@@ -3,8 +3,12 @@ import { expect } from "bun:test"
 import { Effect, Option } from "effect"
 import { TestConsole } from "effect/testing"
 import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
+import { ContextNotice } from "@opencode/core/acf/context/notice"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { SessionMessageTable } from "@opencode/core/session/sql"
 import { ContextFixture } from "./fixture"
 import { testEffect } from "../../lib/effect"
 
@@ -62,6 +66,35 @@ for (const form of ["effect-sync", "promise-sync", "sync-then-await", "control-n
           if (Option.isSome(result)) expect(result.value).toEqual(value)
           expect(warnings[0]).toContain("context-owner hook over budget")
           expect(logged).toContain("elapsed")
-          expect(f.owners.status(state)).toBe(name === "preRender" ? status : "active")
+          expect(f.owners.status(state)).toBe("active")
         }),
       )
+
+it.live("A7 D-1 slow successful preRender recovers a failing owner without storing an inactive notice", () =>
+  Effect.gen(function* () {
+    const f = yield* ContextFixture.seed()
+    const state = yield* ContextFixture.enroll(f)
+    const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
+    const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+      Effect.provideService(ContextOwners.Service, f.owners),
+    )
+    expect(
+      yield* commits.commit("plugin", f.id, {
+        base: state.revision,
+        author: { kind: "preparation" },
+        records: [{ id: "carrier", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" }],
+      }),
+    ).toMatchObject({ ok: true })
+    const current = (yield* f.store.session(f.id))!
+    expect(Option.isNone(yield* hooks.call(current, "project", () => Effect.die("prior owner failure")))).toBe(true)
+    expect(f.owners.status(current)).toBe("failing")
+    const before = yield* f.db.select({ id: SessionMessageTable.id }).from(SessionMessageTable).all()
+    const result = yield* hooks.call(current, "preRender", () => Effect.sync(() => busy(3 * HOOK_BUDGETS.preRender)))
+    expect(Option.isSome(result)).toBe(true)
+    // The runner checks this after loading, before any project hook can clear the failure.
+    const notice = yield* ContextNotice.store(f.db, f.bus, f.owners, current, { reused: false })
+    expect(yield* f.db.select({ id: SessionMessageTable.id }).from(SessionMessageTable).all()).toEqual(before)
+    expect(notice.status).toBe("skipped")
+    expect(f.owners.status(current)).toBe("active")
+  }),
+)

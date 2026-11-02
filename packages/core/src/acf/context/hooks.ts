@@ -62,7 +62,6 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
             budget: HOOK_BUDGETS[hook],
             elapsed,
           })
-          if (hook === "preRender") return result
         }
         owners.succeeded(state.sessionID)
         return result
