@@ -25,8 +25,9 @@ export interface PermissionHooks {
 export type PermissionDomain = Pick<PermissionApi<unknown>, "list" | "get" | "reply"> & {
   readonly hook: Hooks<PermissionHooks>
   /**
-   * Literal-action defaults apply to all agents after user globals, before per-agent rules; later activation/call wins.
-   * A user-global literal matched by the permission evaluator suppresses that action's defaults for every resource.
+   * Literal-action defaults apply to all agents before per-agent rules; later activation/call wins.
+   * A user-global literal for the action with resource `*` suppresses that action's default.
+   * Otherwise insert it before the action's first user-global resource-scoped literal, or after all globals if none.
    * Each call is independent and activation-owned, not caller-scoped: until its `dispose` or activation end.
    * Malformed rules or wildcard actions die; resource wildcards are allowed.
    */
