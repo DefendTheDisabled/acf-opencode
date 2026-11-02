@@ -52,8 +52,13 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
       validation: validate(input, { rows: [], entries: [], owner, newest: -1, goals: [], commits: 0 }),
       records: [],
     }
-  // Duplicate IDs include retired/released records; skipping them would turn a rejection into a SQL PK defect.
-  const entries = yield* ContextStore.entries(db, sessionID)
+  // Record changes need retired/released IDs too; state-only batches need no historical record bodies.
+  const entries = yield* input.records.length > 0 ||
+  (input.retire?.length ?? 0) > 0 ||
+  (input.supersede?.length ?? 0) > 0 ||
+  input.author?.kind === "import"
+    ? ContextStore.entries(db, sessionID)
+    : Effect.succeed([])
   const newest = yield* db
     .select({ seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
