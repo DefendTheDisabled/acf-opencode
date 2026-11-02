@@ -38,6 +38,7 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
     Effect.gen(function* () {
       const owner = state.owner === undefined ? undefined : owners.get(state.owner)
       if (!owner || (state.releasedSeq !== undefined && hook !== "lifecycle")) return Option.none()
+      const started = performance.now()
       const result = yield* Effect.suspend(() => run(owner.input.hooks)).pipe(
         Effect.timeoutOption(HOOK_BUDGETS[hook]),
         Effect.catchCause((cause) => {
@@ -52,6 +53,17 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
         }),
       )
       if (Option.isSome(result)) {
+        const elapsed = performance.now() - started
+        if (elapsed > HOOK_BUDGETS[hook]) {
+          yield* Effect.logWarning("context-owner hook over budget", {
+            sessionID: state.sessionID,
+            owner: state.owner,
+            hook,
+            budget: HOOK_BUDGETS[hook],
+            elapsed,
+          })
+          if (hook === "preRender") return result
+        }
         owners.succeeded(state.sessionID)
         return result
       }
