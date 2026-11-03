@@ -1,4 +1,5 @@
 import { createStore, reconcile } from "solid-js/store"
+import { batch, createSignal } from "solid-js"
 import type { LocationRef } from "@opencode/client"
 import { createSimpleContext } from "./helper"
 import type { PromptInfo } from "../prompt/history"
@@ -34,13 +35,19 @@ export const { use: useRoute, provider: RouteProvider } = createSimpleContext({
     const [store, setStore] = createStore<Route>(
       props.initialRoute ?? initialRoute(startup.initialRoute) ?? { type: "home" },
     )
+    const [origin, setOrigin] = createSignal<string>()
 
     return {
+      origin,
       get data() {
         return store
       },
       navigate(route: Route) {
-        setStore(reconcile(route))
+        batch(() => {
+          if (store.type === "session") setOrigin(store.sessionID)
+          if (route.type === "home") setOrigin(undefined)
+          setStore(reconcile(route))
+        })
       },
     }
   },

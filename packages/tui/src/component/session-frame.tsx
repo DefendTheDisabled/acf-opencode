@@ -6,8 +6,8 @@ import {
   type Renderable,
   type ScrollBoxRenderable,
 } from "@opentui/core"
-import { useRenderer, useTerminalDimensions } from "@opentui/solid"
-import { batch, createEffect, createMemo, createResource, createSignal, on, onCleanup, Show } from "solid-js"
+import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
+import { batch, createEffect, createMemo, createResource, createSignal, on, onCleanup, Show, untrack } from "solid-js"
 import { useConfig } from "../config"
 import { useData } from "../context/data"
 import { Keymap } from "../context/keymap"
@@ -26,7 +26,7 @@ import { useToast } from "../ui/toast"
 import { TerminalPane } from "./terminal-pane"
 import { PanelHost } from "./panel-host"
 
-export function SessionFrame(props: { sessionID: string; verticalTabsWidth: number }) {
+export function SessionFrame(props: { sessionID: string; verticalTabsWidth: number; page?: () => JSX.Element }) {
   const sessions = useSessionTerminals()
   const prompt = usePromptRef()
   const config = useConfig()
@@ -135,6 +135,11 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     setActivePane("session")
     prompt.current?.focus()
   }
+  Keymap.createLayer(() => ({
+    priority: 10,
+    enabled: () => !!props.page && rightPane() === "sidebar" && !wide(),
+    commands: [{ bind: "escape,ctrl+c", title: "Close sidebar", group: "Session", run: toggleSidebar }],
+  }))
   const focusRightPane = () => {
     setActivePane("right")
     if (activePanel()) {
@@ -143,11 +148,12 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     }
     focusTerminal?.()
   }
-  const onFocused = () => {
-    const current = renderer.currentFocusedRenderable
-    if (rightPane() !== "sidebar" && within(current, rightNode)) setActivePane("right")
-    if (!fullscreen() && within(current, sessionNode)) setActivePane("session")
-  }
+  const onFocused = () =>
+    untrack(() => {
+      const current = renderer.currentFocusedRenderable
+      if (rightPane() !== "sidebar" && within(current, rightNode)) setActivePane("right")
+      if (!fullscreen() && within(current, sessionNode)) setActivePane("session")
+    })
   renderer.on(CliRenderEvents.FOCUSED_RENDERABLE, onFocused)
   onCleanup(() => renderer.off(CliRenderEvents.FOCUSED_RENDERABLE, onFocused))
   createEffect(() => {
@@ -285,17 +291,24 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
         }}
       >
         <InteractivityProvider enabled={activePane() === "session" && !fullscreen()}>
-          <Session
-            scrollRef={(value) => (sessionScroll = value)}
-            verticalTabsWidth={props.verticalTabsWidth}
-            promptMuted={activePane() !== "session"}
-            sidebarVisible={rightPane() === "sidebar"}
-            onToggleSidebar={toggleSidebar}
-            terminals={sessions.available()}
-            visibleTerminalID={rightPane() === "terminal" ? selectedTerminal()?.id : undefined}
-            onTerminalPicker={(show) => (showTerminals = show)}
-            width={sessionWidth()}
-          />
+          <Show
+            when={props.page !== undefined}
+            fallback={
+              <Session
+                scrollRef={(value) => (sessionScroll = value)}
+                verticalTabsWidth={props.verticalTabsWidth}
+                promptMuted={activePane() !== "session"}
+                sidebarVisible={rightPane() === "sidebar"}
+                onToggleSidebar={toggleSidebar}
+                terminals={sessions.available()}
+                visibleTerminalID={rightPane() === "terminal" ? selectedTerminal()?.id : undefined}
+                onTerminalPicker={(show) => (showTerminals = show)}
+                width={sessionWidth()}
+              />
+            }
+          >
+            {props.page?.()}
+          </Show>
         </InteractivityProvider>
         <Show when={activePane() === "right"}>
           <box
