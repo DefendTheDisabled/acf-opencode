@@ -1421,6 +1421,19 @@ function App() {
     if (reconnectTimer) clearTimeout(reconnectTimer)
   })
 
+  const framed = createMemo(() => {
+    if (route.data.type === "session") return route.data.sessionID
+    if (route.data.type !== "plugin" || plugins.layout(route.data.id, route.data.name) !== "session") return
+    const id = route.origin()
+    return id && data.session.get(id) ? id : undefined
+  })
+  const page = () => (
+    <PluginRoute
+      fallback={(id, name) => (
+        <PluginRouteMissing id={id} name={name} onHome={() => route.navigate({ type: "home" })} />
+      )}
+    />
+  )
   return (
     <box
       width={dimensions().width}
@@ -1463,23 +1476,18 @@ function App() {
                 <Match when={route.data.type === "home"}>
                   <Home />
                 </Match>
-                <Match when={route.data.type === "session"}>
-                  <Show when={route.data.type === "session" ? route.data.sessionID : undefined} keyed>
+                <Match when={framed()}>
+                  <Show when={framed()} keyed>
                     {(sessionID) => (
                       <SessionFrame
                         sessionID={sessionID}
                         verticalTabsWidth={verticalTabsVisible() ? tabsResize.size() : 0}
+                        page={route.data.type === "plugin" ? page : undefined}
                       />
                     )}
                   </Show>
                 </Match>
-                <Match when={route.data.type === "plugin"}>
-                  <PluginRoute
-                    fallback={(id, name) => (
-                      <PluginRouteMissing id={id} name={name} onHome={() => route.navigate({ type: "home" })} />
-                    )}
-                  />
-                </Match>
+                <Match when={route.data.type === "plugin"}>{page()}</Match>
               </Switch>
             </box>
             <Slot path="app" />

@@ -155,6 +155,8 @@ export type Destination = Route | Omit<Extract<Route, { readonly type: "plugin" 
 
 export interface Page {
   readonly name: string
+  /** Use the originating session's native sidebar layout; full-screen when opened from home. */
+  readonly layout?: "session"
   readonly render: (input: { readonly data?: Record<string, any> }) => JSX.Element
 }
 
