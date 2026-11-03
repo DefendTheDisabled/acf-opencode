@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useKeyboard, useRenderer } from "@opentui/solid"
 import { isDeepEqual } from "remeda"
@@ -7,7 +7,7 @@ import { useClient } from "./client"
 import { locationKey, useData } from "./data"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { useEvent } from "./event"
-import { useRoute } from "./route"
+import { useRoute, type PluginRoute } from "./route"
 import { useConfig } from "../config"
 import { useLocation } from "./location"
 import { useStorage } from "./storage"
@@ -41,6 +41,9 @@ type PersistedState = {
   global: TabsState
   cwd: Record<string, TabsState>
 }
+
+// Presentation keys never enter saved session tabs, retention or server APIs.
+type PluginTab = SessionTab & { route: PluginRoute }
 
 export type ScrollAnchor = {
   target: AnchorTarget
@@ -137,6 +140,30 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       unread: {},
     })
     const current = () => (route.data.type === "session" ? root(route.data.sessionID) : undefined)
+    const [pages, setPages] = createSignal<PluginTab[]>([])
+    const [selected, setSelected] = createSignal<string>()
+    const plugin = (key: string | undefined) => pages().find((tab) => tab.sessionID === key)
+    const tabs = createMemo(() => [...state().tabs, ...pages()])
+    const active = () => (route.data.type === "plugin" ? selected() : current())
+    // Reconcile adopts route data; copy all three transfers so tabs never alias it.
+    const copy = (value: PluginRoute): PluginRoute => JSON.parse(JSON.stringify(value))
+    const show = (tab: PluginTab) =>
+      batch(() => {
+        setSelected(tab.sessionID)
+        route.navigate(copy(tab.route))
+      })
+    createEffect(() => {
+      const tab = plugin(selected())
+      if (route.data.type !== "plugin" || tab?.route.id !== route.data.id) {
+        setSelected(undefined)
+        return
+      }
+      const target = copy(route.data)
+      if (isDeepEqual(tab.route, target)) return
+      setPages((pages) =>
+        pages.map((item) => (item === tab ? { ...tab, route: target, title: target.title ?? target.name } : item)),
+      )
+    })
     createSessionRetention({
       session: data.session,
       current: () =>
@@ -151,6 +178,14 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       return sessionID !== undefined && !state().tabs.some((tab) => tab.sessionID === sessionID)
     }, false)
     const status = (sessionID: string) => {
+      if (plugin(sessionID))
+        return {
+          unread: undefined,
+          promptPulse: 0,
+          attention: false as const,
+          busy: false,
+          renaming: false,
+        }
       const session = root(sessionID)
       const members = family(session)
       return {
@@ -373,8 +408,38 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       if (selected) route.navigate(next ? { type: "session", sessionID: next } : { type: "home" })
     }
 
-    return {
+    function select(sessionID: string) {
+      if (!enabled()) return
+      const tab = plugin(sessionID)
+      if (tab) return show(tab)
+      route.navigate({ type: "session", sessionID: root(sessionID) })
+    }
+
+    const api = {
       enabled,
+      openPlugin(destination: PluginRoute) {
+        if (!enabled()) return false
+        const target = copy(destination)
+        const existing = pages().find((tab) =>
+          isDeepEqual({ ...tab.route, title: undefined }, { ...target, title: undefined }),
+        )
+        const tab = existing ?? {
+          sessionID: `plugin:${createUniqueId()}`,
+          title: target.title ?? target.name,
+          route: target,
+        }
+        if (!existing) setPages((pages) => [...pages, tab])
+        show(tab)
+        return true
+      },
+      scopes() {
+        return {
+          global: store.global.tabs.map((tab) => tab.sessionID),
+          cwd: Object.fromEntries(
+            Object.entries(store.cwd).map(([cwd, value]) => [cwd, value.tabs.map((tab) => tab.sessionID)]),
+          ),
+        }
+      },
       tabs() {
         return state().tabs
       },
@@ -417,10 +482,7 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       setGroupExpanded(sessionID: string, groupID: string, expanded: boolean) {
         setExpandedGroups(sessionID, (current) => ({ ...current, [groupID]: expanded }))
       },
-      select(sessionID: string) {
-        if (!enabled()) return
-        route.navigate({ type: "session", sessionID: root(sessionID) })
-      },
+      select,
       open(sessionID: string) {
         if (!enabled()) return
         const session = root(sessionID)
@@ -446,6 +508,16 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       },
       close(sessionID?: string) {
         if (!enabled()) return
+        const page = plugin(sessionID ?? active())
+        if (page) {
+          const next = closeSessionTab(tabs(), page.sessionID).next
+          const shown = active() === page.sessionID
+          batch(() => {
+            setPages((pages) => pages.filter((tab) => tab !== page))
+            if (shown) next ? select(next) : route.navigate({ type: "home" })
+          })
+          return
+        }
         const target = sessionID ? root(sessionID) : current()
         if (!target) {
           const previous = moveSessionTabHistory(history, state().tabs, undefined, -1)
@@ -473,6 +545,10 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       },
       move(sessionID: string, index: number) {
         if (!enabled()) return
+        if (plugin(sessionID)) {
+          setPages((pages) => moveSessionTab(pages, sessionID, index - state().tabs.length))
+          return
+        }
         const session = root(sessionID)
         if (moveSessionTab(state().tabs, session, index) === state().tabs) return
         update((draft) => {
@@ -481,8 +557,8 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       },
       cycle(direction: 1 | -1) {
         if (!enabled()) return
-        const tab = cycleSessionTab(state().tabs, current(), direction)
-        if (tab) route.navigate({ type: "session", sessionID: tab.sessionID })
+        const tab = cycleSessionTab(tabs(), active(), direction)
+        if (tab) select(tab.sessionID)
       },
       cycleUnread(direction: 1 | -1) {
         if (!enabled()) return
@@ -493,8 +569,19 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       },
       selectIndex(index: number) {
         if (!enabled()) return
-        const tab = state().tabs[index]
-        if (tab) route.navigate({ type: "session", sessionID: tab.sessionID })
+        const tab = tabs()[index]
+        if (tab) select(tab.sessionID)
+      },
+    }
+    return {
+      ...api,
+      strip: {
+        ...api,
+        tabs,
+        current: active,
+        plugin: (key: string) => Boolean(plugin(key)),
+        clamp: (key: string, index: number) =>
+          plugin(key) ? Math.max(state().tabs.length, index) : Math.min(state().tabs.length - 1, index),
       },
     }
   },

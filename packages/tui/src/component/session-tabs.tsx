@@ -116,6 +116,8 @@ export type SessionTabsController = Pick<ContextController, "tabs" | "current" |
   detail?: (sessionID: string) => string | undefined
   rename?: (sessionID: string) => void
   search?: () => void
+  plugin?: (key: string) => boolean
+  clamp?: (key: string, index: number) => number
   status(sessionID: string): SessionTabsStatus
   /** ACF CP-ocp-070 C17: the session on screen, when it may be a subagent of the current tab. */
   viewed?: () => string | undefined
@@ -395,7 +397,7 @@ function TabContextMenu(props: { state: TabContextMenuState; tabs: SessionTabsCo
     const closed = (props.tabs.recentlyClosed?.() ?? []).slice(0, 10)
     return [
       ...(sessionID && props.tabs.add ? [{ title: NEW_SESSION_TAB_TITLE, run: () => props.tabs.add?.() }] : []),
-      ...(sessionID
+      ...(sessionID && !props.tabs.plugin?.(sessionID)
         ? [
             {
               title: "Rename",
@@ -415,9 +417,9 @@ function TabContextMenu(props: { state: TabContextMenuState; tabs: SessionTabsCo
                   .then(() => toast.show({ message: "Session ID copied to clipboard", variant: "info" }))
                   .catch(toast.error),
             })),
-            { title: "Close", run: () => props.tabs.close(sessionID) },
           ]
         : []),
+      ...(sessionID ? [{ title: "Close", run: () => props.tabs.close(sessionID) }] : []),
       ...(!sessionID && props.tabs.reopen
         ? [
             { title: "Recently closed tabs" },
@@ -561,7 +563,7 @@ function VerticalSessionTabs(props: {
   unreadMarker?: TabUnreadMarker
   width?: number
 }) {
-  const tabs: SessionTabsController = props.controller ?? useSessionTabs()
+  const tabs: SessionTabsController = props.controller ?? useSessionTabs().strip
   const data = props.controller ? undefined : useData()
   const dimensions = useTerminalDimensions()
   const renderer = useRenderer()
@@ -699,7 +701,7 @@ function VerticalSessionTabs(props: {
     const source = dragging()
     if (!source) return
     didDrag = true
-    const target = Math.max(
+    const position = Math.max(
       0,
       Math.min(
         tabs.tabs().length - 1,
@@ -709,6 +711,7 @@ function VerticalSessionTabs(props: {
         ),
       ),
     )
+    const target = tabs.clamp?.(source, position) ?? position
     const sourceIndex = items().findIndex((item) => item.sessionID === source)
     if (target !== sourceIndex && preview()?.index !== target) setPreview({ sessionID: source, index: target })
   }
@@ -1293,7 +1296,7 @@ function HorizontalSessionTabs(props: {
   unreadMarker?: TabUnreadMarker
   numbers: boolean
 }) {
-  const tabs = props.controller ?? useSessionTabs()
+  const tabs = props.controller ?? useSessionTabs().strip
   const data = props.controller ? undefined : useData()
   const dimensions = useTerminalDimensions()
   const theme = useTheme()
@@ -1519,7 +1522,8 @@ function HorizontalSessionTabs(props: {
     if (!source || source === NEW_SESSION_TAB.sessionID) return
     didDrag = true
     const slot = slotAt(event.x)
-    const target = slot === undefined ? undefined : Math.min(slot, tabs.tabs().length - 1)
+    const position = slot === undefined ? undefined : Math.min(slot, tabs.tabs().length - 1)
+    const target = position === undefined ? undefined : (tabs.clamp?.(source, position) ?? position)
     const sourceIndex = items().findIndex((item) => item.sessionID === source)
     if (target !== undefined && target !== sourceIndex && preview()?.index !== target) {
       setPreview({ sessionID: source, index: target })
