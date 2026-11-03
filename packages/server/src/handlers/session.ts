@@ -11,7 +11,7 @@ import { SessionContext } from "@opencode/core/session/context"
 import { Database } from "@opencode/core/database/database"
 import { Form } from "@opencode/core/form"
 import { DateTime, Effect, Stream } from "effect"
-import { HttpServerResponse } from "effect/http"
+import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
 import { SessionMediaInboxResponse } from "@opencode/protocol/groups/session"
@@ -33,6 +33,7 @@ import {
 } from "@opencode/protocol/errors"
 import { AbsolutePath } from "@opencode/core/schema"
 import { locationErrors } from "../location"
+import { noLoadMarker, unsupported } from "../no-load"
 import { failedMessageDecode, failedRestore, missingMessage, missingSession } from "./session-error"
 
 function missingForm(id: Form.ID) {
@@ -176,10 +177,18 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.get",
         Effect.fn(function* (ctx) {
+          const request = yield* HttpServerRequest.HttpServerRequest
+          const marker = noLoadMarker(request)
+          if (marker !== undefined && marker !== "1") return unsupported()
           return {
             data: yield* session
               .get(ctx.params.sessionID)
-              .pipe(Effect.flatMap((info) => ContextMeter.attach(instances, info)))
+              // CP-ocp-098: the optional context figure can build a Location, so a no-load read skips it.
+              .pipe(
+                Effect.flatMap((info) =>
+                  marker === "1" ? Effect.succeed(info) : ContextMeter.attach(instances, info),
+                ),
+              )
               .pipe(Effect.catchTag("Session.NotFoundError", missingSession)),
           }
         }),

@@ -5,10 +5,11 @@ import { LocationServiceMap } from "@opencode/core/location-services"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { LocationNotFoundError, InvalidRequestError, ServiceUnavailableError } from "@opencode/protocol/errors"
-import { Effect, Layer, Schema } from "effect"
+import { Effect, Layer, Option, Schema } from "effect"
 import { HttpServerRequest } from "effect/http"
 import { HttpApiMiddleware } from "effect/http-api"
 import { missingSession } from "./handlers/session-error"
+import { noLoadMarker, unloaded, unsupported } from "./no-load"
 
 export type LocationServices = Layer.Success<ReturnType<(typeof LocationServiceMap.Service)["get"]>>
 
@@ -90,10 +91,24 @@ export const layer = Layer.effect(
   LocationMiddleware,
   Effect.gen(function* () {
     const locations = yield* LocationServiceMap.Service
-    return LocationMiddleware.of((effect) =>
+    return LocationMiddleware.of((effect, options) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest
-        return yield* effect.pipe(Effect.provide(locations.get(requestRef(request))), locationErrors)
+        const marker = noLoadMarker(request)
+        if (marker === undefined)
+          return yield* effect.pipe(Effect.provide(locations.get(requestRef(request))), locationErrors)
+        // CP-ocp-098: header-bearing requests only borrow a Location that exists; a miss never reaches the loader.
+        const explicit =
+          new URL(request.url, "http://localhost").searchParams.get("location[directory]") ||
+          request.headers["x-opencode-directory"]
+        if (marker !== "1" || !explicit || options.endpoint.identifier !== "agent.list") return unsupported()
+        return yield* locations.contextEffectOption(requestRef(request)).pipe(
+          Effect.orElseSucceed(() => Option.none()),
+          Effect.flatMap((context) =>
+            Option.isNone(context) ? Effect.succeed(unloaded()) : effect.pipe(Effect.provideContext(context.value)),
+          ),
+          Effect.scoped,
+        )
       }),
     )
   }),

@@ -8,6 +8,7 @@ import { Api } from "../api"
 import { ServerAuth } from "../auth"
 import { ServerInfo } from "../server-info"
 import { ServerPairing } from "../pairing"
+import { echoSupport, noLoadMarker } from "../no-load"
 
 export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handlers) =>
   Effect.gen(function* () {
@@ -17,6 +18,8 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
     return handlers
       .handle("server.info", () =>
         Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest
+          if (noLoadMarker(request) === "1") yield* echoSupport
           const info = yield* ServerInfo.Service
           return {
             version: info.app.version ?? "unknown",
