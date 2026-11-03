@@ -216,6 +216,8 @@ export async function runContracts(
     const state = {
       host: await adapter.create(selected, fixture.enroll !== false),
       watermark: undefined as number | undefined,
+      reservation: undefined as number | undefined,
+      enrollment: undefined as number | undefined,
       retirements: new Map<string, unknown>(),
     }
     for (const [index, step] of (fixture.steps as readonly Step[]).entries()) {
@@ -304,15 +306,16 @@ export async function runContracts(
           ...after.records.map((record) => record.createdSeq),
           ...after.commits.map((commit) => commit.revision),
         )
+        state.reservation = Math.max(state.watermark, after.enrolledSeq ?? 0)
         equal(after.revision >= state.watermark, true, `${name}: child inherits the context watermark`)
         continue
       }
       if (step.op === "advanced") {
         if (state.watermark === undefined) throw new Error(`${name}: capture a fork watermark first`)
         equal(
-          (await host.domain.view(session, { presented: false })).revision > state.watermark,
+          (await host.domain.view(session, { presented: false })).revision > (state.reservation ?? state.watermark),
           true,
-          `${name}: child revision advances past the inherited watermark`,
+          `${name}: child revision advances past the inherited context/enrollment reservation`,
         )
         continue
       }
@@ -339,6 +342,55 @@ export async function runContracts(
       }
       if (step.op === "enroll") {
         match(await host.drive.enroll(facts(0, session)), step.expect, name)
+        continue
+      }
+      // Pure readback assertions, not a new Harness/domain operation or a filter on domain.readings().
+      if (step.op === "enrollment") {
+        const input = step.input as {
+          readonly phase: "absent" | "current" | "same" | "newer"
+          readonly before?: readonly string[]
+          readonly after?: readonly string[]
+          readonly forked?: readonly string[]
+        }
+        equal(["absent", "current", "same", "newer"].includes(input.phase), true, `${name}: known phase`)
+        const raw = await host.domain.view(session, { presented: false })
+        const shown = await host.domain.view(session, { presented: true, boundary: "local" })
+        for (const view of [raw, shown])
+          equal(Object.hasOwn(view, "enrolledSeq"), Object.hasOwn(view, "owner"), `${name}: exact field presence`)
+        equal(raw.owner, shown.owner, `${name}: raw/presented owner`)
+        equal(raw.enrolledSeq, shown.enrolledSeq, `${name}: raw/presented enrollment`)
+        if (input.phase === "absent") {
+          equal(Object.hasOwn(raw, "owner"), false, `${name}: no owner or enrollment field`)
+          continue
+        }
+        equal(raw.owner !== undefined, true, `${name}: enrolled owner`)
+        const seq = raw.enrolledSeq!
+        equal(Number.isInteger(seq) && seq >= 0, true, `${name}: durable enrollment seq`)
+        if (input.phase === "current") equal(seq, raw.revision, `${name}: same enrollment event durable seq`)
+        if (input.phase === "same") equal(seq, state.enrollment, `${name}: retained enrollment seq`)
+        if (input.phase === "newer") {
+          equal(state.enrollment !== undefined, true, `${name}: previous enrollment required`)
+          equal(seq > state.enrollment!, true, `${name}: next enrollment advances`)
+        }
+        const readings = await host.domain.readings(session, {})
+        for (const [ids, after] of [
+          [input.before, false],
+          [input.after, true],
+        ] as const)
+          for (const id of ids ?? []) {
+            const reading = readings.find((reading) => reading.assistantMessageID === id)
+            equal(reading !== undefined, true, `${name}: reading remains available for ${id}`)
+            equal(reading!.seq > seq, after, `${name}: reading enrollment membership ${id}`)
+            if (after && raw.fork && !input.forked?.includes(id))
+              equal(reading!.seq > raw.fork.through, true, `${name}: new child reading beyond fork cut`)
+          }
+        for (const id of input.forked ?? []) {
+          const reading = readings.find((reading) => reading.assistantMessageID === id)
+          equal(raw.fork !== undefined && reading !== undefined, true, `${name}: fork reading exists`)
+          equal(reading!.seq > seq, true, `${name}: copied reading passes enrollment test`)
+          equal(reading!.seq <= raw.fork!.through, true, `${name}: copied reading still excluded by fork.through`)
+        }
+        state.enrollment = seq
         continue
       }
       if (step.op === "reenroll") {

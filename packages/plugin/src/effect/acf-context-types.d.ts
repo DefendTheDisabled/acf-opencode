@@ -207,6 +207,13 @@ export interface ViewRow {
 export interface View {
   readonly revision: Revision
   readonly owner?: string
+  /** The durable seq of the current enrollment. Present exactly when owner is. It shares the session's durable
+   * sequence with rows, commits, revisions and Reading.seq, so a reading belongs to this enrollment exactly when
+   * reading.seq > enrolledSeq. First enrollment, enroll-and-import and each re-enrollment set it; a release keeps
+   * it; a re-enroll clears it with the owner until the next enrollment. A fork child or transfer import copies it.
+   * A reading for a row created before it (including a retried step whose row predates a mid-step enrollment) is
+   * excluded, which is conservative. In a fork child, the View.fork.through rule still applies. */
+  readonly enrolledSeq?: number
   readonly released: boolean
   /** Durable child provenance, independent of the copied latest owner state; -1 means no row was copied.
    * It belongs to the session context field, which a sanitized session export omits in full. */

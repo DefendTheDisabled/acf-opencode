@@ -4851,6 +4851,190 @@
           }
         }
       ]
+    },
+    {
+      "name": "enrollment-seq-survives-release-and-separates-reenrolled-readings",
+      "slice": "M1c",
+      "enroll": false,
+      "rows": ["msg_user", "msg_text", "msg_tail"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        {
+          "op": "reading",
+          "input": {
+            "assistantMessageID": "msg_text",
+            "tokens": { "input": 10, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
+          }
+        },
+        { "op": "enroll", "expect": true },
+        { "op": "enrollment", "input": { "phase": "current", "before": ["msg_text"] } },
+        { "op": "restart" },
+        { "op": "enrollment", "input": { "phase": "same", "before": ["msg_text"] } },
+        { "op": "append", "id": "msg_usage" },
+        { "op": "enrollment", "input": { "phase": "same", "before": ["msg_text"], "after": ["msg_usage"] } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "same enrollment" }
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "enrollment", "input": { "phase": "same", "after": ["msg_usage"] } },
+        { "op": "release" },
+        { "op": "view", "expect": { "owner": "icm", "released": true } },
+        { "op": "enrollment", "input": { "phase": "same", "before": ["msg_text"], "after": ["msg_usage"] } },
+        { "op": "reenroll", "expect": { "ok": true } },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        { "op": "restart" },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        { "op": "enroll", "expect": true },
+        { "op": "enrollment", "input": { "phase": "newer", "before": ["msg_text", "msg_usage"] } },
+        {
+          "op": "reading",
+          "input": {
+            "assistantMessageID": "msg_text",
+            "tokens": { "input": 42, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
+          }
+        },
+        { "op": "append", "id": "msg_unit_tools" },
+        {
+          "op": "reading",
+          "input": {
+            "assistantMessageID": "msg_unit_tools",
+            "tokens": { "input": 24, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
+          }
+        },
+        {
+          "op": "enrollment",
+          "input": { "phase": "same", "before": ["msg_text", "msg_usage"], "after": ["msg_unit_tools"] }
+        }
+      ]
+    },
+    {
+      "name": "enroll-and-import-uses-the-import-event-durable-seq-not-imported-readings",
+      "slice": "M3",
+      "enroll": false,
+      "rows": ["msg_user", "msg_text", "msg_tail"],
+      "steps": [
+        {
+          "op": "reading",
+          "input": {
+            "assistantMessageID": "msg_text",
+            "tokens": { "input": 10, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
+          }
+        },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [],
+            "groups": [],
+            "dryRun": true
+          },
+          "expect": { "ok": true },
+          "unchanged": true
+        },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_tail" },
+            "records": [],
+            "groups": [],
+            "state": { "version": 1, "blob": "imported" }
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "enrollment", "input": { "phase": "current", "before": ["msg_text"] } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 2, "blob": "later commit" }
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "restart" },
+        { "op": "enrollment", "input": { "phase": "same", "before": ["msg_text"] } },
+        { "op": "append", "id": "msg_usage" },
+        { "op": "enrollment", "input": { "phase": "same", "before": ["msg_text"], "after": ["msg_usage"] } }
+      ]
+    },
+    {
+      "name": "already-enrolled-import-retains-the-original-enrollment-seq",
+      "slice": "M3",
+      "rows": ["msg_user", "msg_text", "msg_tail"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "import", "anchor": "msg_tail" }, "records": [], "groups": [] },
+          "expect": { "ok": true }
+        },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "restart" },
+        { "op": "enrollment", "input": { "phase": "same" } }
+      ]
+    },
+    {
+      "name": "fork-without-context-commits-reserves-the-copied-enrollment-seq",
+      "slice": "M1c",
+      "rows": ["msg_user", "msg_text", "msg_tools", "msg_tail"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        { "op": "fork", "input": { "sessionID": "ses_enroll_floor", "eventID": "evt_enroll_floor", "through": 3 } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "child after copied enrollment" }
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "advanced" },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "append", "id": "msg_usage" },
+        { "op": "restart" },
+        { "op": "enrollment", "input": { "phase": "same", "after": ["msg_usage"] } }
+      ]
+    },
+    {
+      "name": "fork-copied-post-enrollment-reading-is-still-excluded-through-the-fork-cut",
+      "slice": "M1c",
+      "rows": ["msg_user", "msg_text", "msg_tail"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        { "op": "append", "id": "msg_usage" },
+        { "op": "enrollment", "input": { "phase": "same", "after": ["msg_usage"] } },
+        { "op": "fork", "input": { "sessionID": "ses_enroll_usage", "eventID": "evt_enroll_usage", "through": 37 } },
+        { "op": "restart" },
+        {
+          "op": "enrollment",
+          "input": { "phase": "same", "after": ["msg_enroll_usage_37"], "forked": ["msg_enroll_usage_37"] }
+        },
+        { "op": "append", "id": "msg_unit_tools" },
+        {
+          "op": "reading",
+          "input": {
+            "assistantMessageID": "msg_unit_tools",
+            "tokens": { "input": 50, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
+          }
+        },
+        {
+          "op": "enrollment",
+          "input": {
+            "phase": "same",
+            "after": ["msg_enroll_usage_37", "msg_unit_tools"],
+            "forked": ["msg_enroll_usage_37"]
+          }
+        }
+      ]
     }
   ]
 }
