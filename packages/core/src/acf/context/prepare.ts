@@ -121,7 +121,10 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
             sources,
           }),
         )
-        input.projected = Option.isSome(projected) ? projected.value.figure : undefined
+        const f = Option.isSome(projected) ? projected.value.figure : 0
+        // A figure that is not finite and positive is no figure (0, unknown); the gauge then shows upstream's.
+        const figure = Number.isFinite(f) && f > 0 ? f : 0
+        input.projected = Option.isSome(projected) ? figure : undefined
         const floor =
           Option.isSome(projected) && projected.value.overTrigger && !input.disabled
             ? yield* ContextFloor.run({
@@ -130,7 +133,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
                 facts: {
                   sessionID: facts.sessionID,
                   revision: facts.revision,
-                  projected: projected.value.figure,
+                  projected: figure,
                   tailSeq: input.presentation.tailSeq,
                   mode: "prepare",
                 },
@@ -170,7 +173,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
         )
         if (Option.isSome(projected))
           yield* figures.set(facts.sessionID, {
-            figure: projected.value.figure,
+            figure,
             limit: facts.capacity.input,
             status: owners.status(state),
           })

@@ -74,7 +74,8 @@ export function contextUsage(
 ):
   | { tokens: number; percent: number | undefined; status?: NonNullable<SessionInfo["acfContextFigure"]>["status"] }
   | undefined {
-  if (figure && figure.status !== "released")
+  // Unknown owner figures use upstream's gauge, absent until an assistant has usage.
+  if (figure && figure.figure > 0 && figure.status !== "released")
     return {
       tokens: figure.figure,
       percent: figure.limit > 0 ? Math.round((figure.figure / figure.limit) * 100) : undefined,

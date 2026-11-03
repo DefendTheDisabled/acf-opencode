@@ -1,11 +1,23 @@
 import { expect } from "bun:test"
-import { Effect, Fiber, Option } from "effect"
+import { Effect, Fiber, Option, Stream } from "effect"
+import { LLMRequest } from "@opencode/ai/effect"
+import { AnthropicMessages } from "@opencode/ai/protocols"
 import { TestClock } from "effect/testing"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import type { SQL } from "drizzle-orm"
-import { HOOK_BUDGETS, type CommitInput, type FloorResult, type OwnerHooks } from "@opencode/plugin/effect/acf-context"
+import {
+  HOOK_BUDGETS,
+  type CommitInput,
+  type FloorInput,
+  type FloorResult,
+  type OwnerHooks,
+} from "@opencode/plugin/effect/acf-context"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { Project } from "@opencode/schema/project"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { Location } from "@opencode/core/location"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
+import { ContextFigure } from "@opencode/core/acf/context/figure"
 import { ContextFloor } from "@opencode/core/acf/context/floor"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextNotice } from "@opencode/core/acf/context/notice"
@@ -36,6 +48,98 @@ const setup = Effect.fn(function* (overrides: Partial<OwnerHooks> = {}) {
     commits.commit("plugin", f.id, { ...input, author: { kind: "preparation" } })
   return { ...f, state, hooks, commit, invalidations }
 })
+
+it.effect(
+  "Q-AH normalizes unknown projections for stored/published figures and both floors, preserving positive figures and overTrigger",
+  () =>
+    Effect.gen(function* () {
+      const projection = { figure: 0, overTrigger: false }
+      const floors: FloorInput[] = []
+      const f = yield* setup({
+        project: () => Effect.succeed({ ...projection }),
+        floor: (input) =>
+          Effect.sync(() => {
+            floors.push(input)
+            return {}
+          }),
+      })
+      const directory = AbsolutePath.make("C:/cp097")
+      const figures = yield* ContextFigure.make().pipe(
+        Effect.provideService(Location.Service, {
+          directory,
+          project: { id: Project.ID.global, directory, canonical: directory },
+        }),
+      )
+      const preparation = yield* ContextPrepare.make(
+        yield* ContextCommit.make(() => Effect.void).pipe(Effect.provideService(ContextOwners.Service, f.owners)),
+        figures,
+      ).pipe(
+        Effect.provideService(ContextOwners.Service, f.owners),
+        Effect.provideService(ContextHooks.Service, f.hooks),
+      )
+      const loaded = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "latest")
+      if (!loaded.presentation) throw new Error("Missing enrolled presentation")
+      const cases = [
+        { figure: NaN, expected: 0 },
+        { figure: -12, expected: 0 },
+        { figure: 0, expected: 0 },
+        { figure: Infinity, expected: 0 },
+        { figure: -Infinity, expected: 0 },
+        { figure: 123.5, expected: 123.5 },
+      ].flatMap((sample) => [false, true].map((overTrigger) => ({ ...sample, overTrigger })))
+      const waiting = yield* f.bus
+        .subscribe(ContextFigure.Updated)
+        .pipe(Stream.take(cases.length), Stream.runCollect, Effect.forkChild({ startImmediately: true }))
+      const observed: { projected?: number; stored?: ContextFigure.Value }[] = []
+      const request = new LLMRequest({
+        model: AnthropicMessages.route.model({ provider: "test", id: "model" }),
+        system: [],
+        messages: [],
+        tools: [],
+      })
+      for (const [index, sample] of cases.entries()) {
+        projection.figure = sample.figure
+        projection.overTrigger = sample.overTrigger
+        const attempt: ContextPrepare.Attempt = {
+          facts: facts(loaded.presentation.revision, f.id),
+          presentation: loaded.presentation,
+          assistantMessageID: SessionMessage.ID.make(`msg_qah_${index}`),
+          attempt: 1,
+          refresh: Effect.void,
+        }
+        yield* preparation.observe(attempt, request, new Map())
+        observed.push({ projected: attempt.projected, stored: figures.get(f.id) })
+        yield* preparation.late(attempt, { type: "context-overflow" })
+      }
+      const events = yield* Fiber.join(waiting)
+      expect(observed).toEqual(
+        cases.map((sample) => ({
+          projected: sample.expected,
+          stored: { figure: sample.expected, limit: 90000, status: "active" },
+        })),
+      )
+      expect(events.map((event) => event.data)).toEqual(
+        cases.map((sample) => ({
+          sessionID: f.id,
+          figure: sample.expected,
+          limit: 90000,
+          status: "active",
+        })),
+      )
+      expect(
+        floors.map((input) => ({
+          mode: input.mode,
+          projected: input.projected,
+          target: input.mode === "late" ? input.target : undefined,
+        })),
+      ).toEqual(
+        cases.flatMap((sample) => [
+          ...(sample.overTrigger ? [{ mode: "prepare" as const, projected: sample.expected, target: undefined }] : []),
+          { mode: "late" as const, projected: sample.expected, target: sample.expected },
+        ]),
+      )
+    }),
+)
 
 it.effect(
   "an unenrolled preparation has no owner hooks or reading writes, and keeps exactly M1's one load PK probe",
