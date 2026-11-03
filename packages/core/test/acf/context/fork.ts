@@ -105,7 +105,10 @@ export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
     ...state,
     fork: { parent: parentID, through: selected.at(-1)?.seq ?? -1 },
     revision,
-    clock: state.rows.reduce((value, row) => (row.seq <= input.through ? Math.max(value, row.seq) : value), revision),
+    clock: state.rows.reduce(
+      (value, row) => (row.seq <= input.through ? Math.max(value, row.seq) : value),
+      Math.max(revision, state.enrolledSeq ?? 0),
+    ),
     rows: selected.map((row) => ({
       ...row,
       message: {

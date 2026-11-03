@@ -8,7 +8,7 @@ import { complement, contains, merge, omitted } from "../../../src/acf/context/i
 import { fromCounts, NUMBERED_TYPES, ordinals, plan, render } from "../../../src/acf/context/labels.js"
 import { applies, lineage, present, stripPattern } from "../../../src/acf/context/present.js"
 import { goals, keepOnly, live, validate } from "../../../src/acf/context/validate.js"
-import { createFake } from "./fake.js"
+import { createFake, type Snapshot } from "./fake.js"
 import { fakeAdapter } from "./fake-adapter.js"
 import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
@@ -694,5 +694,45 @@ export async function runControls() {
     "JSON-roundtripped summary unit bodies restore the same cold fake presentation",
   )
   passed.push("summary unit public record JSON roundtrip and cold fake read; native SessionTransfer is outside C0")
+  const enrolled = createFake(
+    fixtureRows().filter((row) => ["msg_user", "msg_text", "msg_tail"].includes(row.message.id)),
+    { sessionID: SESSION },
+  )
+  await enrolled.domain.register(scripted().registration)
+  await enrolled.drive.enroll(facts())
+  enrolled.drive.append(fixtureRows().find((row) => row.message.id === "msg_usage")!)
+  const enrollment = await enrolled.domain.view(SESSION, { presented: false })
+  equal(JSON.parse(JSON.stringify(enrollment)), enrollment, "enrollment public view JSON roundtrip")
+  const saved = enrolled.drive.snapshot()
+  equal(saved.entries, [], "wire enrollment fixture has no context-record codec requirement")
+  // This roundtrip encodes real stored rows; it is a fake fixture, not a native SessionTransfer codec.
+  const wire = JSON.stringify({
+    ...saved,
+    rows: saved.rows.map((row) => ({ seq: row.seq, message: Schema.encodeSync(MessageSchema.Info)(row.message) })),
+  })
+  const decoded = JSON.parse(wire) as Omit<Snapshot, "rows"> & {
+    readonly rows: readonly { readonly seq: number; readonly message: unknown }[]
+  }
+  const target = "ses_enrollment_transfer" as typeof SESSION
+  const transferred = createFake([], {
+    sessionID: target,
+    snapshot: { ...decoded, rows: decoded.rows.map((row) => ({ seq: row.seq, message: decodeRow(row.message) })) },
+  })
+  const restored = await transferred.domain.view(target, { presented: true, boundary: "local" })
+  equal(restored.owner, enrollment.owner, "fake transfer preserves owner")
+  equal(restored.enrolledSeq, enrollment.enrolledSeq, "fake transfer preserves durable enrollment seq")
+  equal(await transferred.domain.readings(target, {}), await enrolled.domain.readings(SESSION, {}), "copied usage")
+  await enrolled.domain.release(SESSION)
+  equal(enrolled.drive.snapshot().enrolledSeq, saved.enrolledSeq, "release retains enrollment in snapshot")
+  equal(await enrolled.domain.reenroll(SESSION), { ok: true }, "re-enroll opens the unowned window")
+  equal(enrolled.drive.snapshot().owner, undefined, "re-enroll clears snapshot owner")
+  equal(enrolled.drive.snapshot().enrolledSeq, undefined, "re-enroll clears snapshot enrollment, not only view")
+  for (const settings of [{ presented: false }, { presented: true, boundary: "local" }] as const)
+    equal(
+      Object.hasOwn(await enrolled.domain.view(SESSION, settings), "enrolledSeq"),
+      false,
+      "unowned raw/presented view omits the enrollment key",
+    )
+  passed.push("enrollment public/snapshot JSON roundtrip, cold fake transfer copy, and explicit re-enroll clearing")
   return passed
 }

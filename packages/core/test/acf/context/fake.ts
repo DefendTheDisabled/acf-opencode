@@ -35,6 +35,7 @@ export interface Snapshot {
   revision: number
   clock: number
   owner?: string
+  enrolledSeq?: number
   released: boolean
   template: LabelTemplate | null
   state?: OwnerState
@@ -150,7 +151,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const rows = settings.presented ? current({}, settings.boundary) : state.rows
       return {
         revision: state.revision,
-        ...(state.owner ? { owner: state.owner } : {}),
+        ...(state.owner ? { owner: state.owner, enrolledSeq: state.enrolledSeq } : {}),
         released: state.released,
         ...(state.fork ? { fork: state.fork } : {}),
         ...(settings.boundary === undefined ? {} : { population: select(state.rows, settings.boundary) }),
@@ -230,6 +231,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const author = state.rows.find((row) => row.message.id === authorID)!
       state.owner = caller
       state.revision = revision
+      if (importing) state.enrolledSeq = revision
       const retired = new Set(result.retire)
       const authors = new Map(state.commits.map((commit) => [commit.revision, commit.authorSeq]))
       state.entries = [...state.entries, ...result.records.map((entry) => ({ ...entry, createdSeq: revision }))].map(
@@ -299,6 +301,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       state.revision = next()
       state.released = false
       state.owner = undefined
+      state.enrolledSeq = undefined
       state.state = undefined
       state.template = null
       negatives.clear()
@@ -321,6 +324,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         state.owner = owner.owner
         state.template = owner.labels ?? null
         state.revision = next()
+        state.enrolledSeq = state.revision
         runtime.status = "active"
         return true
       }
