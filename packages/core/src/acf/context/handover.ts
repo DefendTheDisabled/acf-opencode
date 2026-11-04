@@ -115,7 +115,7 @@ export const handover = Effect.fn("ContextHandover.handover")(function* (
           base: state.revision,
           newestSeq: shown.presentation!.watermark,
           summary: checkpoint?.summary ?? "Context management handed over to native compaction.",
-          recent: checkpoint?.metadata?.recent,
+          metadata: checkpoint?.metadata,
           model: checkpoint?.model,
           rows: split.map((row) => row.message),
         },

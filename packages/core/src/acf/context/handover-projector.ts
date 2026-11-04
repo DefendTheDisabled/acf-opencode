@@ -39,6 +39,8 @@ export const register = Effect.fn("ContextHandoverProjector.register")(function*
       )
         return yield* Effect.die(new Stale())
       const id = SessionMessage.ID.fromEvent(event.id)
+      const metadata = Object.fromEntries(Object.entries(data.metadata ?? {}).filter(([key]) => key !== "keepID"))
+      const acf = metadata.acf
       const boundary = Schema.encodeSync(SessionMessage.CompactionCompleted)({
         id,
         type: "compaction",
@@ -47,8 +49,8 @@ export const register = Effect.fn("ContextHandoverProjector.register")(function*
         model: data.model,
         summary: data.summary,
         metadata: {
-          ...(data.recent === undefined ? {} : { recent: data.recent }),
-          acf: { handover: { owner: data.owner } },
+          ...metadata,
+          acf: { ...(acf !== null && typeof acf === "object" ? acf : {}), handover: { owner: data.owner } },
         },
         time: { created: DateTime.makeUnsafe(event.created) },
       })

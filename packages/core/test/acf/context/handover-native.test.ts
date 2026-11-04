@@ -95,6 +95,7 @@ const lowered = Effect.fn(function* (rows: readonly PresentedRow[], before?: Ses
       .with({
         endpoint: { baseURL: "https://anthropic.invalid/v1/" },
         auth: Auth.header("x-api-key", "fixture-not-a-credential"),
+        providerMetadataKey: String(ContextFixture.model.providerID),
       })
       .model({ id: "claude-sonnet-4-5" }),
     OpenAIResponses.route
@@ -163,7 +164,7 @@ it.effect("local handover preserves native converter fidelity, edited recent tex
           reason: "manual",
           summary: "head summary",
           model: ContextFixture.model,
-          metadata: { keepID: id("recent") },
+          metadata: { keepID: id("recent"), custom: "keep head metadata", acf: { custom: "keep head acf" } },
           time: time(20),
         },
       },
@@ -343,7 +344,9 @@ it.effect("local handover preserves native converter fidelity, edited recent tex
     ]
     // The one stated order difference: the head precedes its pre-head carrier in the materialized unit.
     expect(sent(after.entries)).toEqual(sent(expected, before))
-    expect(yield* lowered(after.entries)).toEqual(yield* lowered(expected, before))
+    const prior = yield* lowered(expected, before)
+    expect(prior[0]).toContain("reasoning-signature")
+    expect(yield* lowered(after.entries)).toEqual(prior)
     expect(JSON.stringify(sent(after.entries))).toContain("presented output")
     expect(JSON.stringify(sent(after.entries))).not.toContain("dropped output")
     expect(JSON.stringify(sent(after.entries))).not.toContain("withheld original")

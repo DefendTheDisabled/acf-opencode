@@ -112,7 +112,7 @@ export const HandedOver = Event.durable({
     base: Schema.Int,
     newestSeq: Schema.Int,
     summary: Schema.String,
-    recent: optional(Schema.Unknown),
+    metadata: SessionMessage.CompactionCompleted.fields.metadata,
     model: SessionMessage.CompactionCompleted.fields.model,
     // User media stays externalized; no hydrated bytes are retained in the durable event.
     rows: Schema.Array(SessionMessage.MediaInfo),
