@@ -30,6 +30,7 @@ import { ProjectTable } from "../project/sql.js"
 import { SessionChangeLog } from "./change-log.js"
 import { ContextProjector } from "../acf/context/projector.js"
 import { ContextLifecycle } from "../acf/context/lifecycle.js"
+import { ContextHandoverUnit } from "../acf/context/handover-unit.js"
 
 type DatabaseService = Database.Interface["db"]
 type MessageEvent = Exclude<
@@ -152,7 +153,8 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
     .limit(1)
     .get()
     .pipe(Effect.orDie)
-  const copiedSeq = copied?.seq
+  const unit = copied ? yield* ContextHandoverUnit.containing(db, event.data.parentID, copied.seq) : undefined
+  const copiedSeq = unit?.to ?? copied?.seq
 
   const stored = yield* db
     .insert(SessionTable)
@@ -935,14 +937,7 @@ const layer = Layer.effectDiscard(
     )
     yield* bus.project(SessionEvent.RevertEvent.Committed, (event) =>
       Effect.gen(function* () {
-        const boundary = yield* db
-          .select({ seq: SessionMessageTable.seq })
-          .from(SessionMessageTable)
-          .where(
-            and(eq(SessionMessageTable.session_id, event.data.sessionID), eq(SessionMessageTable.id, event.data.to)),
-          )
-          .get()
-          .pipe(Effect.orDie)
+        const boundary = yield* ContextHandoverUnit.normalize(db, event.data.sessionID, event.data.to)
         if (!boundary) return yield* Effect.die(new Error(`Revert boundary message not found: ${event.data.to}`))
         const deleted = yield* ContextLifecycle.beforeRevert(db, event.data.sessionID, boundary.seq)
         yield* db

@@ -164,6 +164,8 @@ it.live("HTTP import/export retains the declared context snapshot and seqs; sani
       seqs: [{ id: messageID, seq: 17 }],
       session: {
         owner: "icm",
+        owner_source: null,
+        handover_id: null,
         schema_version: 1,
         api_version: 1,
         revision: 100,

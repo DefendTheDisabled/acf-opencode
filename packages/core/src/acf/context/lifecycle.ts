@@ -53,6 +53,8 @@ export const fork = Effect.fn("ContextLifecycle.fork")(function* (db: DB, event:
       through: rows.at(-1)?.seq ?? -1,
     },
   )
+  // A native parent has no owner lifecycle, even when the cut precedes its handover boundary.
+  if (snapshot.session.handover_id !== null) return
   const originals = new Map(parent.map((row) => [row.seq, row.id]))
   facts.set(event, {
     type: "fork",

@@ -1,6 +1,6 @@
 export * as AcfContextTransfer from "./acf-context-transfer.js"
 
-import { Schema } from "effect"
+import { Effect, Schema } from "effect"
 import { SessionID } from "./session-id.js"
 import { SessionMessage } from "./session-message.js"
 import { NonNegativeInt, optional } from "./schema.js"
@@ -72,6 +72,7 @@ export const Snapshot = Schema.Struct({
   seqs: Schema.Array(Schema.Struct({ id, seq: NonNegativeInt })),
   session: Schema.Struct({
     owner: nullable(Schema.String),
+    owner_source: nullable(Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
     schema_version: NonNegativeInt,
     api_version: NonNegativeInt,
     revision: NonNegativeInt,
@@ -79,6 +80,7 @@ export const Snapshot = Schema.Struct({
     state: Schema.Unknown,
     template: nullable(template),
     released_seq: nullable(NonNegativeInt),
+    handover_id: nullable(id).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
     enrolled_seq: NonNegativeInt,
     fork_parent: nullable(SessionID),
     fork_through: nullable(Schema.Int),

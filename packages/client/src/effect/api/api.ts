@@ -554,6 +554,7 @@ export type ExperimentalSessionImportInput = {
         readonly seqs: ReadonlyArray<{ readonly id: SessionMessage.ID; readonly seq: number }>
         readonly session: {
           readonly owner: string | null
+          readonly owner_source: string | null
           readonly schema_version: number
           readonly api_version: number
           readonly revision: number
@@ -569,6 +570,7 @@ export type ExperimentalSessionImportInput = {
             readonly close: string
           } | null
           readonly released_seq: number | null
+          readonly handover_id: SessionMessage.ID | null
           readonly enrolled_seq: number
           readonly fork_parent: Session.ID | null
           readonly fork_through: number | null
@@ -728,6 +730,7 @@ export type ExperimentalSessionExportOutput = {
         readonly seqs: ReadonlyArray<{ readonly id: SessionMessage.ID; readonly seq: number }>
         readonly session: {
           readonly owner: string | null
+          readonly owner_source: string | null
           readonly schema_version: number
           readonly api_version: number
           readonly revision: number
@@ -743,6 +746,7 @@ export type ExperimentalSessionExportOutput = {
             readonly close: string
           } | null
           readonly released_seq: number | null
+          readonly handover_id: SessionMessage.ID | null
           readonly enrolled_seq: number
           readonly fork_parent: Session.ID | null
           readonly fork_through: number | null
@@ -2478,6 +2482,7 @@ export type EventSubscribeInput = {
         | "session.archived"
         | "session.unarchived"
         | "session.usage.updated"
+        | "session.context.handover"
         | "session.deleted"
         | "session.forked"
         | "session.inbox.delivered"

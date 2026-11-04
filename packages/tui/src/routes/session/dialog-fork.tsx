@@ -10,6 +10,7 @@ import { errorMessage } from "../../util/error"
 import { Locale } from "../../util/locale"
 import { forkStepWarning } from "../../plugin/steps"
 import { usePromptRestore } from "../../prompt/restore"
+import { isSentPrompt } from "../../acf/handover"
 
 export function DialogFork(props: { sessionID: string; messageID?: string; onMove?: (messageID?: string) => void }) {
   const data = useData()
@@ -70,7 +71,7 @@ export function DialogFork(props: { sessionID: string; messageID?: string; onMov
     },
     ...data.session.message
       .list(props.sessionID)
-      .filter((message) => message.type === "user")
+      .filter(isSentPrompt)
       .toReversed()
       .map((message) => ({
         title: message.text.replace(/\n/g, " "),

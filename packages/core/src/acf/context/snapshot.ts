@@ -49,6 +49,11 @@ export function select(
   const created = records.reduce((seq, row) => Math.max(seq, row.created_seq), -1)
   return {
     ...snapshot,
+    session: {
+      ...snapshot.session,
+      handover_id:
+        snapshot.session.handover_id && ids.has(snapshot.session.handover_id) ? snapshot.session.handover_id : null,
+    },
     seqs: snapshot.seqs.filter((row) => ids.has(row.id)),
     commits,
     records,
@@ -139,6 +144,7 @@ export const write = Effect.fn("ContextSnapshot.write")(function* (
     .values({
       ...snapshot.session,
       session_id: sessionID,
+      handover_id: snapshot.session.handover_id ? remap(snapshot.session.handover_id) : null,
       revision,
       ...(fork ? { fork_parent: fork.parent, fork_through: fork.through } : {}),
     })
@@ -213,7 +219,11 @@ export const write = Effect.fn("ContextSnapshot.write")(function* (
       .run()
       .pipe(Effect.orDie)
   const watermark = fork
-    ? Math.max(inherited, snapshot.session.enrolled_seq)
+    ? Math.max(
+        inherited,
+        snapshot.session.enrolled_seq,
+        snapshot.seqs.reduce((seq, row) => Math.max(seq, row.seq), 0),
+      )
     : Math.max(
         snapshot.seqs.reduce((seq, row) => Math.max(seq, row.seq), revision),
         inherited,

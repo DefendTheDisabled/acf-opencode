@@ -408,7 +408,7 @@ export function createData(config: CreateDataInput) {
   // record. The revert changes such events made are kept here, per Session, until no read is outstanding, so a
   // snapshot cannot undo a staged revert or bring back a cleared or committed one.
   const revertApplied = new Map<string, { epoch: number; revert: SessionInfo["revert"] }>()
-  const figureApplied = new Map<string, NonNullable<SessionInfo["acfContextFigure"]>>()
+  const figureApplied = new Map<string, SessionInfo["acfContextFigure"]>()
   let revertEpoch = 0
   let sessionReads = 0
 
@@ -777,6 +777,16 @@ export function createData(config: CreateDataInput) {
         return
       case "session.deleted":
         markDeleted(event.data.sessionID)
+        return
+      case "session.context.handover":
+        // This owner figure is no longer current, including in an older in-flight session response.
+        if (sessionReads > 0) figureApplied.set(event.data.sessionID, undefined)
+        if (store.session.info[event.data.sessionID])
+          setStore("session", "info", event.data.sessionID, "acfContextFigure", undefined)
+        if (sync.has(`session.message:${event.data.sessionID}`)) {
+          sync.invalidate(`session.message:${event.data.sessionID}`)
+          refresh(() => result.session.message.sync(event.data.sessionID))
+        }
         return
       case "context.figure":
         if (sessionReads > 0)
@@ -1895,7 +1905,7 @@ export function createData(config: CreateDataInput) {
                 return {
                   ...session,
                   ...(applied && applied.epoch > since ? { revert: applied.revert } : {}),
-                  ...(figure ? { acfContextFigure: figure } : {}),
+                  ...(figureApplied.has(session.id) ? { acfContextFigure: figure } : {}),
                 }
               })
             batch(() => {
@@ -1935,6 +1945,7 @@ export function createData(config: CreateDataInput) {
         sync(sessionID: string) {
           return sync.run(`session.message:${sessionID}`, async () => {
             const started = deletionEpoch
+            const tail = store.session.message[sessionID]?.at(-1)?.id
             // A saved revert hides its message and everything after it, so a view can cut only once that message is
             // loaded. Reading the Session alongside (no request while its copy is current) names the message; older
             // pages are read only until it arrives, and everything publishes together.
@@ -1969,8 +1980,16 @@ export function createData(config: CreateDataInput) {
                 item.type === "user" || item.type === "synthetic" ? [item.id] : [],
               ),
             )
-            const local = (store.session.message[sessionID] ?? []).filter(
-              (item) => !ids.has(item.id) && (outbox.has(item.id) || admitted.has(item.id)),
+            // A live step can arrive after this read's snapshot. Preserve newly appended rows, not history
+            // backfilled before the previous tail; otherwise a handover re-read can erase the following assistant.
+            const current = store.session.message[sessionID] ?? []
+            const position = tail === undefined ? -1 : current.findIndex((item) => item.id === tail)
+            const local = current.filter(
+              (item, index) =>
+                !ids.has(item.id) &&
+                (outbox.has(item.id) ||
+                  admitted.has(item.id) ||
+                  ((tail === undefined || position >= 0) && index > position)),
             )
             const messages = local.length === 0 ? fetched : [...fetched, ...local]
             batch(() => {

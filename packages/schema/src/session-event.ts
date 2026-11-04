@@ -179,6 +179,13 @@ export const UsageUpdated = Event.ephemeral({
 })
 export type UsageUpdated = typeof UsageUpdated.Type
 
+// Public invalidation only; the durable context event and its presentation payload remain private.
+export const ContextHandedOver = Event.ephemeral({
+  type: "session.context.handover",
+  schema: Base,
+})
+export type ContextHandedOver = typeof ContextHandedOver.Type
+
 export const Deleted = Event.durable({
   type: "session.deleted",
   durable: {
@@ -699,6 +706,7 @@ export const Definitions = Event.inventory(
   Archived,
   Unarchived,
   UsageUpdated,
+  ContextHandedOver,
   Deleted,
   Forked,
   InboxDelivered,

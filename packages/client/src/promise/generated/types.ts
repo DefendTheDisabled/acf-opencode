@@ -486,6 +486,7 @@ export type AcfContextTransferSnapshot = {
   seqs: Array<{ id: SessionMessageID; seq: number }>
   session: {
     owner: string | null
+    owner_source?: string | null
     schema_version: number
     api_version: number
     revision: number
@@ -501,6 +502,7 @@ export type AcfContextTransferSnapshot = {
       close: string
     } | null
     released_seq: number | null
+    handover_id?: SessionMessageID | null
     enrolled_seq: number
     fork_parent: SessionID | null
     fork_through: number | null
@@ -1918,6 +1920,15 @@ export type SessionUsageUpdated = {
   data: { sessionID: SessionID; cost: MoneyUSD; tokens: TokenUsageInfo }
 }
 
+export type SessionContextHandover = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.context.handover"
+  location?: LocationRef
+  data: { sessionID: SessionID }
+}
+
 export type SessionTextDelta = {
   id: EventID
   created: number
@@ -3084,6 +3095,7 @@ export type V2Event =
   | SessionArchived
   | SessionUnarchived
   | SessionUsageUpdated
+  | SessionContextHandover
   | SessionDeleted
   | SessionForked
   | SessionInboxDelivered
@@ -4106,6 +4118,7 @@ export type ExperimentalSessionImportInput = {
         readonly seqs: ReadonlyArray<{ readonly id: string; readonly seq: number }>
         readonly session: {
           readonly owner: string | null
+          readonly owner_source?: string | null
           readonly schema_version: number
           readonly api_version: number
           readonly revision: number
@@ -4121,6 +4134,7 @@ export type ExperimentalSessionImportInput = {
             readonly close: string
           } | null
           readonly released_seq: number | null
+          readonly handover_id?: string | null
           readonly enrolled_seq: number
           readonly fork_parent: string | null
           readonly fork_through: number | null
@@ -4780,6 +4794,7 @@ export type EventSubscribeInput = {
         | "session.archived"
         | "session.unarchived"
         | "session.usage.updated"
+        | "session.context.handover"
         | "session.deleted"
         | "session.forked"
         | "session.inbox.delivered"

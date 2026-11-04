@@ -144,6 +144,8 @@ import { SessionGroupView } from "./group-view"
 import { useEntryAnchor } from "./anchor-view"
 import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
+import { isCarriedCopy, isSentPrompt } from "../../acf/handover"
+import { HandoverCarried } from "../../acf/handover-view"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -1218,7 +1220,7 @@ export function Session(props: {
       slash: { name: "undo" },
       run: () => {
         const message = messagesBeforeRevert().findLast(
-          (message): message is SessionMessageUser => message.type === "user" && !!message.text.trim(),
+          (message): message is SessionMessageUser => isSentPrompt(message) && !!message.text.trim(),
         )
         if (!message) {
           toast.show({ message: "Nothing to undo", variant: "error", duration: 3000 })
@@ -1342,7 +1344,7 @@ export function Session(props: {
         // Find the most recent user message with non-ignored, non-synthetic text parts
         for (let i = messages.length - 1; i >= 0; i--) {
           const message = messages[i]
-          if (!message || message.type !== "user" || !message.text.trim()) continue
+          if (!message || !isSentPrompt(message) || !message.text.trim()) continue
           {
             jumpToMessage(message.id)
             break
@@ -1817,7 +1819,7 @@ export function Session(props: {
                 <BackgroundToolHint messages={messages()} />
                 <Show when={session()?.revert?.messageID}>
                   <RevertMessage
-                    count={messagesFromRevert().filter((message) => message.type === "user").length}
+                    count={messagesFromRevert().filter(isSentPrompt).length}
                     files={session()!.revert!.files}
                     restoreFiles={session()!.revert!.restoreFiles}
                     messagesOnly={session()!.revert!.messagesOnly}
@@ -1967,6 +1969,9 @@ function SessionEntryView(props: { row: SessionEntry; message: SessionRowViewPro
       </Match>
       <Match when={props.row.type === "compaction-queued"}>
         <CompactionQueued />
+      </Match>
+      <Match when={props.row.type === "handover" ? props.row : undefined}>
+        {(row) => <HandoverCarried count={row().count} />}
       </Match>
       <Match when={props.row.type === "part" ? props.row : undefined}>
         {(row) => <SessionPartView partRef={row().ref} message={props.message} images={props.images} />}
@@ -4251,6 +4256,7 @@ export function formatSessionTranscript(
   // ACF CP-ocp-070 (UI-19): with session.timestamps "show", each heading carries the wall clock.
   const at = (time: number | undefined) => (timestamps && time ? ` · ${Locale.datetime(time)}` : "")
   const body = messages.flatMap((message) => {
+    if (isCarriedCopy(message)) return []
     if (message.type === "user") return [`## User${at(message.time.created)}\n\n${message.text}`]
     if (message.type === "shell")
       return [`## Shell\n\n\`\`\`\n$ ${message.command}\n${message.output?.output ?? ""}\n\`\`\``]

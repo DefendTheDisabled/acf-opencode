@@ -102,5 +102,21 @@ export const Retired = Event.durable({
   ...options,
   schema: { ...base, ids: Schema.Array(Schema.String), reason },
 })
+/** Shared mechanism: an owner-free local presentation becomes one native checkpoint and its row unit. */
+export const HandedOver = Event.durable({
+  type: "context.handedOver",
+  ...options,
+  schema: {
+    ...base,
+    owner: Schema.String,
+    base: Schema.Int,
+    newestSeq: Schema.Int,
+    summary: Schema.String,
+    metadata: SessionMessage.CompactionCompleted.fields.metadata,
+    model: SessionMessage.CompactionCompleted.fields.model,
+    // User media stays externalized; no hydrated bytes are retained in the durable event.
+    rows: Schema.Array(SessionMessage.MediaInfo),
+  },
+})
 // Deliberately absent from SessionEvent.Definitions and the public event manifest.
-export const DurableDefinitions = Event.inventory(Enrolled, Committed, Retired)
+export const DurableDefinitions = Event.inventory(Enrolled, Committed, Retired, HandedOver)
