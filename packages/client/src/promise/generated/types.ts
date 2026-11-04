@@ -4269,7 +4269,12 @@ export type ExperimentalSessionExportOutput = { data: SessionTransferData }["dat
 export type ExperimentalSessionContextStatusInput = { readonly sessionID: string }
 
 export type ExperimentalSessionContextStatusOutput = {
-  data: { enrolled: boolean; owner?: string | undefined; status: "active" | "absent" | "incompatible" | "failing" }
+  data: {
+    enrolled: boolean
+    mode: "managed" | "native"
+    owner?: string | undefined
+    status: "active" | "absent" | "incompatible" | "failing"
+  }
 }["data"]
 
 export type ExperimentalSessionSkillInput = {

@@ -136,19 +136,19 @@ const layer = Layer.effect(
                     entering || !continuing ? "input" : "steer",
                   )
                   if (next?.type === "compaction") {
-                    const mode = yield* restore(
+                    const resolution = yield* restore(
                       Effect.gen(function* () {
                         yield* plugins.awaitActivation
                         const selected = yield* context.select(sessionID)
                         const model = yield* context.resolveServing(selected.session)
                         return yield* ownership.resolve({ sessionID, agent: selected.agent.id, model: model.ref })
                       }),
-                    )
+                    ).pipe(Effect.exit)
                     yield* bus.publishAll([
                       [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
                       [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: next.id }],
                     ])
-                    return { ...next, contextMode: mode }
+                    return { ...next, contextResolution: resolution }
                   }
                   if (next?.type === "move")
                     yield* restore(
@@ -177,8 +177,13 @@ const layer = Layer.effect(
               if (pending?.type === "compaction") {
                 const compacted = yield* restore(
                   Effect.gen(function* () {
-                    if ("contextMode" in pending && pending.contextMode === "managed")
-                      return yield* compaction.refuse({ sessionID, inputID: pending.id })
+                    // Resolve before the marker, but settle its failure through the ordinary admitted-control path.
+                    if ("contextResolution" in pending) {
+                      if (Exit.isFailure(pending.contextResolution))
+                        return yield* Effect.failCause(pending.contextResolution.cause)
+                      if (pending.contextResolution.value === "managed")
+                        return yield* compaction.refuse({ sessionID, inputID: pending.id })
+                    }
                     yield* plugins.awaitActivation
                     const selected = yield* context.select(sessionID)
                     // While a content-filter fallback serves, the compaction sizes and writes on it (CP-ocp-053 DD-1).

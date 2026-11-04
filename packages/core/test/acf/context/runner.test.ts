@@ -21,6 +21,7 @@ import { ContextFigure } from "@opencode/core/acf/context/figure"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextOwnership } from "@opencode/core/acf/context/ownership"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextReadings } from "@opencode/core/acf/context/readings"
@@ -35,7 +36,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Snapshot } from "@opencode/core/snapshot"
 import { ToolOutput } from "@opencode/core/tool-output"
-import { Context, Deferred, Effect, Fiber, Layer } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer, Queue, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { handlerLayer } from "../../../../ai/test/lib/http"
@@ -53,17 +54,25 @@ interface RunState {
   model: SessionRunnerModel.Resolved
   requests: unknown[]
   overflow: number
+  failures: number
   reply?: string
 }
 class Run extends Context.Service<Run, RunState>()("test/context-runner") {}
 const layer = Layer.unwrap(
   Effect.gen(function* () {
-    const run: RunState = { model: model(), requests: [], overflow: 0 }
+    const run: RunState = { model: model(), requests: [], overflow: 0, failures: 0 }
     return makePluginRunnerTestLayer([
       LayerNodePlatform.httpClient.replace(
         handlerLayer((input) =>
           Effect.sync(() => {
             run.requests.push(JSON.parse(input.text))
+            if (run.failures > 0) {
+              run.failures--
+              return input.respond(
+                JSON.stringify({ type: "error", error: { type: "api_error", message: "retryfixture" } }),
+                { status: 500, headers: { "content-type": "application/json" } },
+              )
+            }
             if (run.overflow > 0) {
               run.overflow--
               return input.respond(
@@ -932,5 +941,113 @@ it.effect("rejected late batches leave no next prepared call and take the visibl
     expect(f.prepared).toHaveLength(1)
     expect(f.floors).toHaveLength(1)
     expect(yield* f.store.commits(f.session.id)).toEqual([])
+  }),
+)
+
+interface Seam {
+  readonly resolves: Array<{ readonly resumed: boolean | undefined }>
+  readonly handovers: Array<{ readonly owner: string; readonly newestSeq: number; readonly current: boolean }>
+}
+class OwnershipSeam extends Context.Service<OwnershipSeam, Seam>()("test/context-ownership-seam") {}
+// The runner captures this seam when its layer builds; restore the spy with that layer's scope.
+const seamed = Layer.unwrap(
+  Effect.gen(function* () {
+    const seam: Seam = { resolves: [], handovers: [] }
+    const make = ContextOwnership.make
+    const spy = spyOn(ContextOwnership, "make").mockImplementation((deps) => {
+      const real = make({
+        ...deps,
+        handover: (sessionID, input) =>
+          Effect.gen(function* () {
+            seam.handovers.push({ owner: input.owner, newestSeq: input.newestSeq, current: yield* input.check })
+            return yield* deps.handover(sessionID, input)
+          }),
+      })
+      return {
+        resolve: (input) =>
+          Effect.sync(() => void seam.resolves.push({ resumed: input.resumed })).pipe(
+            Effect.andThen(real.resolve(input)),
+          ),
+      }
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+    return layer.pipe(Layer.provideMerge(Layer.succeed(OwnershipSeam, seam)))
+  }),
+)
+const seamIt = testEffect(seamed)
+
+seamIt.effect("M1 a retry's floor re-render stays resumed; a mid-attempt decline waits for the next fresh step", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const seam = yield* OwnershipSeam
+    const scope = yield* Scope.Scope
+    const asked: number[] = []
+    const swapped = { done: false }
+    f.run.failures = 1
+    f.overrides.project = (facts) => Effect.succeed({ figure: 123, overTrigger: facts.attempt === 1 })
+    f.overrides.floor = (facts) =>
+      Effect.succeed({
+        commit: {
+          base: facts.revision,
+          records: [
+            {
+              id: "short",
+              kind: "replace",
+              field: "text",
+              target: { messageID: SessionMessage.ID.fromEvent(f.original.id) },
+              value: "short replacement",
+            },
+          ],
+        },
+      })
+    yield* f.register()
+    // Replace the registration after retry ownership resolves but before that attempt's project and floor.
+    yield* f.hooks.register("session", "context", () =>
+      Effect.gen(function* () {
+        if (swapped.done || f.run.requests.length !== 1) return
+        swapped.done = true
+        yield* f
+          .register({}, null, () =>
+            Effect.sync(() => {
+              asked.push(seam.resolves.length)
+              return false
+            }),
+          )
+          .pipe(Effect.provideService(Scope.Scope, scope), Effect.orDie)
+      }),
+    )
+    const scheduled = yield* Queue.unbounded<{ readonly id: SessionMessage.ID; readonly at: number }>()
+    yield* f.bus.subscribe(SessionEvent.RetryScheduled).pipe(
+      Stream.runForEach((event) => Queue.offer(scheduled, { id: event.data.assistantMessageID, at: event.data.at })),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+    const assistants = () =>
+      f.sessions
+        .messages({ sessionID: f.session.id, order: "asc" })
+        .pipe(Effect.map((rows) => rows.filter((row) => row.type === "assistant").map((row) => row.id)))
+    const active = yield* f.prompt().pipe(Effect.forkScoped)
+    const retry = yield* Effect.raceFirst(
+      Queue.take(scheduled),
+      Fiber.join(active).pipe(Effect.andThen(Effect.die("runner ended before a retry was scheduled"))),
+    )
+    // The pre-output failure has already written the assistant row; the retry must keep it ahead of any boundary.
+    expect(yield* assistants()).toEqual([retry.id])
+    yield* TestClock.setTime(retry.at)
+    yield* Fiber.join(active)
+
+    expect(yield* assistants()).toEqual([retry.id])
+    expect(f.run.requests).toHaveLength(2)
+    expect(f.contexts.map((item) => item.id)).toEqual([retry.id, retry.id, retry.id])
+    expect(f.projects.map((item) => item.attempt)).toEqual([0, 1])
+    expect(f.floors).toHaveLength(1)
+    expect(JSON.stringify(f.run.requests[1])).toContain("short replacement")
+    expect(asked).toEqual([3])
+    expect(seam.handovers).toEqual([])
+    expect(seam.resolves.map((item) => item.resumed)).toEqual([false, true, true])
+
+    // A fresh step must take the same decline, so the deferral assertions cannot pass vacuously.
+    yield* f.prompt()
+    expect(seam.resolves.map((item) => item.resumed)).toEqual([false, true, true, false])
+    expect(seam.handovers).toMatchObject([{ owner: "icm", current: true }])
   }),
 )

@@ -258,7 +258,7 @@ export const selections = Effect.fn("ContextStore.selections")(function* (db: DB
     .from(ContextRecordTable)
     .where(and(eq(ContextRecordTable.session_id, sessionID), isNull(ContextRecordTable.retired_rev)))
     .all()
-    .pipe(Effect.orDie)
+    .pipe(Effect.orDie, decoding(db, sessionID))
   const masked = new Set(rows.flatMap((row) => row.supersedes))
   return rows
     .sort((a, b) => a.created_seq - b.created_seq || a.ordinal - b.ordinal)

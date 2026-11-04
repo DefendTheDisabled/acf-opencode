@@ -350,13 +350,19 @@ for (const answer of ["true", "false", "throw"] as const)
           const pending = yield* Effect.forkChild(fixture.owners.enroll(fixture.input))
           yield* Deferred.await(started)
           if (replace) yield* fixture.owners.register("icm", ContextFixture.registration())
+          if (replace && answer !== "throw") fixture.owners.failed(fixture.id)
           yield* old.dispose()
           yield* Deferred.succeed(finish, undefined)
           expect(yield* Fiber.join(pending)).toBeUndefined()
           expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
           expect(fixture.owners.mode(undefined, fixture.id)).toBe("native")
-          expect(fixture.owners.status(undefined, fixture.id)).toBe(replace ? "active" : "absent")
-          if (replace) expect((yield* fixture.owners.enroll(fixture.input))?.owner).toBe("icm")
+          expect(fixture.owners.status(undefined, fixture.id)).toBe(
+            replace ? (answer === "throw" ? "active" : "failing") : "absent",
+          )
+          if (replace) {
+            expect((yield* fixture.owners.enroll(fixture.input))?.owner).toBe("icm")
+            expect(fixture.owners.status(yield* fixture.store.session(fixture.id))).toBe("active")
+          }
         }),
     )
 

@@ -306,3 +306,28 @@ for (const reader of ["entries", "records"] as const)
           expect(f.owners.status(state)).toBe(failure === "json" ? "incompatible" : "active")
         }),
     )
+
+for (const failure of ["supersedes", "omission", "storage"] as const)
+  it.effect(`presentation identifies ${failure} JSON or an unrelated storage failure accurately`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+        Effect.provideService(ContextOwners.Service, f.owners),
+      )
+      const state = (yield* f.store.session(f.id))!
+      const committed = yield* commits.commit("icm", f.id, {
+        base: state.revision,
+        author: { kind: "operator" },
+        records: [{ id: "metadata", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "valid" }],
+      })
+      expect(committed.ok).toBe(true)
+      expect(f.owners.status(state)).toBe("active")
+      if (failure === "supersedes")
+        yield* f.db.run(sql`UPDATE _acf_context_record SET supersedes='{' WHERE session_id=${f.id}`)
+      if (failure === "omission")
+        yield* f.db.run(sql`UPDATE _acf_context_record SET omission='{' WHERE session_id=${f.id}`)
+      if (failure === "storage") yield* f.db.run(sql`DROP TABLE _acf_context_record`)
+      expect((yield* ContextLoad.open(f.db, f.id).pipe(Effect.exit))._tag).toBe("Failure")
+      expect(f.owners.status(state)).toBe(failure === "storage" ? "active" : "incompatible")
+    }),
+  )
