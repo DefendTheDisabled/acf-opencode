@@ -68,7 +68,7 @@ it.effect("transfer import lifecycle uses the bounded wrapper and reconciles fai
     const events: string[] = []
     const state = yield* f.store.session(f.id)
     yield* f.owners.register(
-      "plugin",
+      "icm",
       ContextFixture.registration({
         hooks: {
           ...ContextFixture.hooks,

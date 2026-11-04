@@ -36,11 +36,11 @@ it.effect("per-plugin binding uses actual caller authority and activation scope 
       Effect.provideService(ContextOwners.Service, fixture.owners),
     )
     const bind = ContextBinding.make({ owners: fixture.owners, commits, shared })
-    const owner = bind("actual-plugin-a", scope)
+    const owner = bind("icm", scope)
     const foreign = bind("actual-plugin-b", other)
     // Closing this ambient child scope must NOT dispose the activation-owned registration.
     yield* owner.register(ContextFixture.registration()).pipe(Effect.scoped)
-    expect(fixture.owners.owned("actual-plugin-a", "icm")).toBe(true)
+    expect(fixture.owners.owned("icm", "icm")).toBe(true)
     expect(fixture.owners.owned("actual-plugin-b", "icm")).toBe(false)
     const enrolled = yield* fixture.owners.enroll(fixture.input)
     expect(enrolled?.owner).toBe("icm")
@@ -71,7 +71,7 @@ it.effect("binding forwards complete reader methods unchanged", () =>
     const commits = yield* ContextCommit.make(() => Effect.void).pipe(
       Effect.provideService(ContextOwners.Service, fixture.owners),
     )
-    const domain: ContextDomain = ContextBinding.make({ owners: fixture.owners, commits, shared })("plugin", scope)
+    const domain: ContextDomain = ContextBinding.make({ owners: fixture.owners, commits, shared })("icm", scope)
     expect(domain.view).toBe(shared.view)
     expect(domain.bodies).toBe(shared.bodies)
     expect(domain.readings).toBe(shared.readings)
@@ -87,16 +87,16 @@ it.effect("a late registration from a closed activation cannot remove its live r
       Effect.provideService(ContextOwners.Service, fixture.owners),
     )
     const bind = ContextBinding.make({ owners: fixture.owners, commits, shared })
-    const stale = bind("same-plugin", old)
+    const stale = bind("icm", old)
     yield* stale.register(ContextFixture.registration())
     yield* Scope.close(old, Exit.void)
     const input = ContextFixture.registration()
-    yield* bind("same-plugin", live).register(input)
+    yield* bind("icm", live).register(input)
     expect(fixture.owners.get("icm")?.input).toBe(input)
     const exit = yield* stale.register(ContextFixture.registration()).pipe(Effect.exit)
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("closed activation")
     expect(fixture.owners.get("icm")?.input).toBe(input)
-    expect(fixture.owners.owned("same-plugin", "icm")).toBe(true)
+    expect(fixture.owners.owned("icm", "icm")).toBe(true)
   }),
 )

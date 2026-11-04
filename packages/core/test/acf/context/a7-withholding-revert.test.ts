@@ -13,13 +13,13 @@ import { testEffect } from "../../lib/effect"
 const it = testEffect(ContextFixture.layer)
 const setup = Effect.fn(function* () {
   const f = yield* ContextFixture.seed()
-  yield* f.owners.register("plugin", ContextFixture.registration())
+  yield* f.owners.register("icm", ContextFixture.registration())
   const enrolled = (yield* f.owners.enroll(f.input))!
   const commits = yield* ContextCommit.make(() => Effect.void).pipe(
     Effect.provideService(ContextOwners.Service, f.owners),
   )
   const target = SessionMessage.ID.fromEvent(f.first.id)
-  const first = yield* commits.commit("plugin", f.id, {
+  const first = yield* commits.commit("icm", f.id, {
     base: enrolled.revision,
     author: { kind: "preparation" },
     records: [{ id: "A", kind: "replace", target: { messageID: target }, field: "text", value: "distilled" }],
@@ -45,7 +45,7 @@ for (const mode of ["retire", "supersede", "retire-no-revert"] as const)
     Effect.gen(function* () {
       const f = yield* setup()
       const later = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "later turn" })
-      const second = yield* f.commits.commit("plugin", f.id, {
+      const second = yield* f.commits.commit("icm", f.id, {
         base: f.first.revision,
         author: { kind: "preparation" },
         records: [replacement(f.target)],
@@ -65,7 +65,7 @@ for (const mode of ["retire", "supersede", "retire-no-revert"] as const)
       expect(yield* shown(f.db, f.id)).toContain("withheld")
       expect(yield* shown(f.db, f.id)).not.toContain("distilled")
       const state = (yield* f.store.session(f.id))!
-      const next = yield* f.commits.commit("plugin", f.id, {
+      const next = yield* f.commits.commit("icm", f.id, {
         base: state.revision,
         author: { kind: "preparation" },
         records: [],
@@ -74,7 +74,7 @@ for (const mode of ["retire", "supersede", "retire-no-revert"] as const)
       expect(next.ok).toBe(true)
       if (!next.ok) throw new Error(JSON.stringify(next.rejected))
       // A record-bearing commit must also ignore an existing x existing conflict on an unrelated target.
-      const carrier = yield* f.commits.commit("plugin", f.id, {
+      const carrier = yield* f.commits.commit("icm", f.id, {
         base: next.revision,
         author: { kind: "preparation" },
         records: [{ id: "C", kind: "carrier", anchor: f.target, text: "unrelated summary" }],
@@ -87,7 +87,7 @@ it.effect("A7 a separate restore then withholding survives undo of both turns wi
   Effect.gen(function* () {
     const f = yield* setup()
     const restore = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "restore turn" })
-    const retired = yield* f.commits.commit("plugin", f.id, {
+    const retired = yield* f.commits.commit("icm", f.id, {
       base: f.first.revision,
       author: { kind: "operator" },
       records: [],
@@ -95,7 +95,7 @@ it.effect("A7 a separate restore then withholding survives undo of both turns wi
     })
     if (!retired.ok) throw new Error(JSON.stringify(retired.rejected))
     yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "later turn" })
-    const withheld = yield* f.commits.commit("plugin", f.id, {
+    const withheld = yield* f.commits.commit("icm", f.id, {
       base: retired.revision,
       author: { kind: "preparation" },
       records: [replacement(f.target)],
@@ -110,7 +110,7 @@ it.effect("A7 a separate restore then withholding survives undo of both turns wi
       ["B", undefined, false],
     ])
     expect(yield* shown(f.db, f.id)).toContain("withheld")
-    const next = yield* f.commits.commit("plugin", f.id, {
+    const next = yield* f.commits.commit("icm", f.id, {
       base: (yield* f.store.session(f.id))!.revision,
       author: { kind: "preparation" },
       records: [{ id: "C", kind: "carrier", anchor: f.target, text: "unrelated summary" }],
@@ -123,7 +123,7 @@ it.effect("A7 fork copies the withholding but not the later retirement, without 
   Effect.gen(function* () {
     const f = yield* setup()
     yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "restore turn" })
-    const retired = yield* f.commits.commit("plugin", f.id, {
+    const retired = yield* f.commits.commit("icm", f.id, {
       base: f.first.revision,
       author: { kind: "operator" },
       records: [],
@@ -131,7 +131,7 @@ it.effect("A7 fork copies the withholding but not the later retirement, without 
     })
     if (!retired.ok) throw new Error(JSON.stringify(retired.rejected))
     yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "later turn" })
-    const withheld = yield* f.commits.commit("plugin", f.id, {
+    const withheld = yield* f.commits.commit("icm", f.id, {
       base: retired.revision,
       author: { kind: "preparation" },
       records: [replacement(f.target)],
@@ -149,7 +149,7 @@ it.effect("A7 fork copies the withholding but not the later retirement, without 
     ])
     expect(yield* shown(f.db, child)).toContain("withheld")
     for (const id of [child, f.id]) {
-      const next = yield* f.commits.commit("plugin", id, {
+      const next = yield* f.commits.commit("icm", id, {
         base: (yield* f.store.session(id))!.revision,
         author: { kind: "operator" },
         records: [],
@@ -164,7 +164,7 @@ it.effect("A7 two live stored siblings still refuse a new collision and accept a
   Effect.gen(function* () {
     const f = yield* setup()
     const later = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "later turn" })
-    const withheld = yield* f.commits.commit("plugin", f.id, {
+    const withheld = yield* f.commits.commit("icm", f.id, {
       base: f.first.revision,
       author: { kind: "preparation" },
       records: [replacement(f.target)],
@@ -176,7 +176,7 @@ it.effect("A7 two live stored siblings still refuse a new collision and accept a
       to: SessionMessage.ID.fromEvent(later.id),
     })
     const base = (yield* f.store.session(f.id))!.revision
-    const collision = yield* f.commits.commit("plugin", f.id, {
+    const collision = yield* f.commits.commit("icm", f.id, {
       base,
       author: { kind: "operator" },
       records: [{ id: "D", kind: "replace", target: { messageID: f.target }, field: "text", value: "new" }],
@@ -185,7 +185,7 @@ it.effect("A7 two live stored siblings still refuse a new collision and accept a
     if (collision.ok) throw new Error("New collision was accepted")
     expect(collision.rejected).toContainEqual({ code: "duplicate-sibling", record: "D" })
     expect((yield* f.store.session(f.id))!.revision).toBe(base)
-    const superseding = yield* f.commits.commit("plugin", f.id, {
+    const superseding = yield* f.commits.commit("icm", f.id, {
       base,
       author: { kind: "operator" },
       records: [{ id: "E", kind: "replace", target: { messageID: f.target }, field: "text", value: "newest" }],

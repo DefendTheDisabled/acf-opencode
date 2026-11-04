@@ -62,7 +62,7 @@ const setup = Effect.fn(function* (id?: Session.ID) {
   )
   const events: LifecycleEvent[] = []
   yield* fixture.owners.register(
-    "plugin",
+    "icm",
     ContextFixture.registration({
       hooks: {
         ...ContextFixture.hooks,
@@ -78,7 +78,7 @@ const setup = Effect.fn(function* (id?: Session.ID) {
   const commit = (input: Omit<CommitInput, "base" | "author">) =>
     Effect.gen(function* () {
       const state = yield* fixture.store.session(fixture.id)
-      const result = yield* commits.commit("plugin", fixture.id, {
+      const result = yield* commits.commit("icm", fixture.id, {
         base: state!.revision,
         author: { kind: "operator" },
         ...input,
@@ -546,7 +546,7 @@ it.effect("bounded lifecycle timeout sets failing, reconciles on next preparatio
     const started = yield* Deferred.make<void>()
     const slow = { value: true }
     yield* f.owners.register(
-      "plugin",
+      "icm",
       ContextFixture.registration({
         hooks: {
           ...ContextFixture.hooks,
@@ -632,7 +632,7 @@ it.effect("a failed lifecycle delivery leaves the subscriber alive and queues th
     yield* ContextFixture.enroll(f)
     const calls: LifecycleEvent[] = []
     yield* f.owners.register(
-      "plugin",
+      "icm",
       ContextFixture.registration({
         hooks: {
           ...ContextFixture.hooks,
