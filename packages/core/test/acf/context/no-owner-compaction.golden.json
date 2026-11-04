@@ -1,0 +1,4289 @@
+{
+  "lean/native-endpoint-manual": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://openai.test/v1/responses/compact",
+        "headers": {
+          "authorization": "Bearer fixture-key",
+          "content-length": "1589",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"gpt-5.4-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Where are we now?\"}]}],\"instructions\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\nSession instructions\",\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"ses_stock_compaction\"}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "inputID": "msg_000000000064FixtureMessage"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "endpoint retained"
+                    }
+                  ],
+                  "providerMetadata": {
+                    "openai": {
+                      "type": "message"
+                    }
+                  }
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "text": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 1500,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "manual",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "endpoint retained"
+                    }
+                  ],
+                  "providerMetadata": {
+                    "openai": {
+                      "type": "message"
+                    }
+                  }
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "summary": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 20,
+          "tokens_output": 4,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 0,
+          "tokens_cache_write": 0,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/native-precompute-skipped": {
+    "requests": [],
+    "tables": {
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 5,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 150000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 0,
+          "tokens_output": 0,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 0,
+          "tokens_cache_write": 0,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/native-trigger-auto": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://openai.test/v1/responses",
+        "headers": {
+          "authorization": "Bearer fixture-key",
+          "content-length": "1673",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"gpt-5.4-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Where are we now?\"}]},{\"type\":\"compaction_trigger\"}],\"instructions\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\nSession instructions\",\"stream\":true,\"max_output_tokens\":30000,\"store\":false,\"prompt_cache_key\":\"ses_stock_compaction\",\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"}}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "text": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "summary": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 20,
+          "tokens_output": 4,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 0,
+          "tokens_cache_write": 0,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/native-trigger-manual": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://openai.test/v1/responses",
+        "headers": {
+          "authorization": "Bearer fixture-key",
+          "content-length": "1673",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"gpt-5.4-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Where are we now?\"}]},{\"type\":\"compaction_trigger\"}],\"instructions\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\nSession instructions\",\"stream\":true,\"max_output_tokens\":30000,\"store\":false,\"prompt_cache_key\":\"ses_stock_compaction\",\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"}}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "inputID": "msg_000000000064FixtureMessage"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "text": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 1500,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "manual",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "summary": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 20,
+          "tokens_output": 4,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 0,
+          "tokens_cache_write": 0,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/native-trigger-overflow": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://openai.test/v1/responses",
+        "headers": {
+          "authorization": "Bearer fixture-key",
+          "content-length": "1673",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"gpt-5.4-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Where are we now?\"}]},{\"type\":\"compaction_trigger\"}],\"instructions\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\nSession instructions\",\"stream\":true,\"max_output_tokens\":32000,\"store\":false,\"prompt_cache_key\":\"ses_stock_compaction\",\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"}}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "text": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "summary": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 20,
+          "tokens_output": 4,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 0,
+          "tokens_cache_write": 0,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/summary-auto": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "4329",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Session instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where are we now?\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":25315}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- auto summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000005FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- auto summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/summary-manual": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "4329",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Session instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where are we now?\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":30000}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "inputID": "msg_000000000064FixtureMessage"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- manual summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 1500,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000005FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "manual",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- manual summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/summary-overflow": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "4329",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Session instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where are we now?\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":32000}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- overflow summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000005FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- overflow summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "lean/summary-precompute": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "4147",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Session instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":30000}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000002FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 10
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 9,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 10,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- precomputed summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 10,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 150000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000006FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Working on it."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000007FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 7,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Continue."
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 9,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000004FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- precomputed summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "plugins/native-trigger-manual": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://openai.test/v1/responses",
+        "headers": {
+          "authorization": "Bearer fixture-key",
+          "content-length": "3812",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"gpt-5.4-mini\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Where are we now?\"}]},{\"type\":\"compaction_trigger\"}],\"instructions\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n\\nUse clear file paths when referring to files. Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n## Intermediate Commentary\\n\\nAs you work, you send messages to the commentary channel. These are how you collaborate with the user while you work: stating assumptions and providing updates. Keep them concise and quickly scannable, and send them only when they add real information, such as a discovery, a tradeoff, or a blocker. Do not narrate routine reads, searches, or edits.\\n\\nBy default, treat new messages received during ongoing work as steering the active task rather than replacing it. Incorporate corrections and constraints, and answer questions briefly in commentary before continuing. Replace the task only when the user clearly cancels it or requests an incompatible objective.\\n\\nDo not put a final response, such as a blocking or clarifying question, in the commentary channel. The final answer must always be fully self-contained.\\n\\n## Final Answer\\n\\nIn the final answer, lead with the outcome, not the steps you took to reach it. Cover the most important information, use only as much structure as the answer needs, and avoid long-winded explanations unless necessary. Include technical detail only where it helps.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\n# Delegation\\n\\nDo not spawn subagents unless the user or applicable AGENTS.md/skill instructions explicitly ask for subagents, delegation, or parallel agent work.\\n\\n# Destructive actions\\n\\nDo not revert, reset, or discard changes you did not make. Never run destructive commands such as `git reset --hard`, `git checkout --`, or recursive deletes on broad paths unless the user clearly asked for that operation; if the target or scope is unclear, ask first. Prefer non-interactive git commands.\\n\\n# Autonomy\\n\\nDo not infer authorization for work beyond the user's request. Assumptions that help you make progress are fine as long as they stay within the user's intent and the scope of the task.\\n\\n# Your Model\\n- Name: gpt-5.4-mini\\n- Provider ID: openai\\n- Model ID: gpt-5.4-mini\\nSession instructions\\nWhen you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.\",\"stream\":true,\"store\":false,\"prompt_cache_key\":\"ses_stock_compaction\",\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"medium\",\"summary\":\"auto\"}}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "inputID": "msg_000000000064FixtureMessage"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "text": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 1500,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "manual",
+            "model": {
+              "id": "gpt-5.4-mini",
+              "providerID": "openai"
+            },
+            "native": {
+              "messages": [
+                {
+                  "id": "msg_000000000001FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Fix the failing parser test in src/parse.ts"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000003FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Keep the exported names unchanged."
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "id": "msg_000000000005FixtureMessage",
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Where are we now?"
+                    }
+                  ],
+                  "metadata": {}
+                },
+                {
+                  "role": "assistant",
+                  "content": [
+                    {
+                      "type": "compaction",
+                      "provider": "openai",
+                      "id": "cmp_1",
+                      "encrypted": "encrypted_1"
+                    }
+                  ]
+                }
+              ]
+            },
+            "summary": "",
+            "cost": 0,
+            "tokens": {
+              "input": 20,
+              "output": 4,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 20,
+          "tokens_output": 4,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 0,
+          "tokens_cache_write": 0,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "plugins/summary-auto": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "5015",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\n\\n# Code comments\\nBy default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvious from the code itself. Instructions from the user or the project take precedence over this guidance.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"# Your Model\\n- Name: claude-fixture\\n- Provider ID: anthropic\\n- Model ID: claude-fixture\"},{\"type\":\"text\",\"text\":\"Session instructions\"},{\"type\":\"text\",\"text\":\"When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where are we now?\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":25315}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- auto summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000005FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- auto summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "plugins/summary-manual": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "5015",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\n\\n# Code comments\\nBy default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvious from the code itself. Instructions from the user or the project take precedence over this guidance.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"# Your Model\\n- Name: claude-fixture\\n- Provider ID: anthropic\\n- Model ID: claude-fixture\"},{\"type\":\"text\",\"text\":\"Session instructions\"},{\"type\":\"text\",\"text\":\"When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where are we now?\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":30000}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "inputID": "msg_000000000064FixtureMessage"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "manual",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- manual summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 1500,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000064FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000005FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "manual",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- manual summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "plugins/summary-overflow": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "5015",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\n\\n# Code comments\\nBy default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvious from the code itself. Instructions from the user or the project take precedence over this guidance.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"# Your Model\\n- Name: claude-fixture\\n- Provider ID: anthropic\\n- Model ID: claude-fixture\"},{\"type\":\"text\",\"text\":\"Session instructions\"},{\"type\":\"text\",\"text\":\"When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Understood. The change stays internal to the parser.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where are we now?\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":32000}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 8
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 6,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 7,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- overflow summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000001FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000005FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- overflow summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  },
+  "plugins/summary-precompute": {
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://anthropic.test/v1/messages?beta=true",
+        "headers": {
+          "anthropic-beta": "interleaved-thinking-2025-05-14",
+          "anthropic-version": "2023-06-01",
+          "content-length": "4833",
+          "content-type": "application/json",
+          "user-agent": "opencode/unknown/unknown/opencode",
+          "x-api-key": "fixture-key",
+          "x-opencode-client": "opencode",
+          "x-opencode-project": "global",
+          "x-opencode-session": "ses_stock_compaction",
+          "x-opencode-session-id": "ses_stock_compaction",
+          "x-session-affinity": "ses_stock_compaction",
+          "x-session-id": "ses_stock_compaction"
+        },
+        "body": "{\"model\":\"claude-fixture\",\"system\":[{\"type\":\"text\",\"text\":\"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.\\n\\n# Harness\\n- Responses are rendered as GitHub-flavored Markdown.\\n- `<system-reminder>` blocks are harness instructions, not user-authored content. Read and follow them.\\n- Prefer parallelizing independent tool calls.\\n\\n\\n# Communication\\n- Use clear file paths when referring to files.\\n- Keep responses clear and concise, and avoid unnecessary technical jargon.\\n\\n# Working in codebases\\n- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.\\n- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.\\n\\n\\n# Code comments\\nBy default, match the surrounding comment density: where the code has none, add none. Use comments sparingly, only where they are appropriate, such as for behavior that is not obvious from the code itself. Instructions from the user or the project take precedence over this guidance.\\n\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"# Your Model\\n- Name: claude-fixture\\n- Provider ID: anthropic\\n- Model ID: claude-fixture\"},{\"type\":\"text\",\"text\":\"Session instructions\"},{\"type\":\"text\",\"text\":\"When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix the failing parser test in src/parse.ts\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the parser and run the failing test.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Keep the exported names unchanged.\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.\\n\\nSummarize only what the user and the assistant said and did. Leave out instructions and setup the assistant was given rather than told by the user: repository conventions, instruction files such as AGENTS.md, and environment details like the session ID. The next agent receives current versions of all of these separately.\\n\\nYou MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.\\n<template>\\n## Objective\\n- [one or two brief sentences describing what the user is trying to accomplish]\\n\\n## Requirements\\n- [constraints, preferences, requirements, and scope boundaries stated by the user, or \\\"(none)\\\"]\\n\\n## Decisions\\n- [decisions already made and why, or \\\"(none)\\\"]\\n\\n## Work State\\nBreak the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.\\n### Completed\\n- [goals that have been completed; otherwise \\\"(none)\\\"]\\n\\n### Active\\n- [goals currently being worked on; otherwise \\\"(none)\\\"]\\n\\n### Blocked\\n- [anything blocking progress, and why; otherwise \\\"(none)\\\"]\\n\\n## Next Move\\n1. [ordered list of next actions, or \\\"(none)\\\"]\\n\\n## Relevant Files\\nList the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write \\\"(none)\\\".\\n- `[file or directory path]`: [brief reason it matters]\\n\\n## Important Context\\n- [facts the next agent cannot continue without and cannot easily find on its own; or \\\"(none)\\\"]\\n</template>\\n\\nRules:\\n- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.\\n- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.\\n- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.\\n- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.\\n- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.\\n- Do not mention the summary process or that context was compacted.\\n\\nDo not continue the task or call tools.\\n\\nReturn only the structured summary in the requested format. Do not include a preamble, explanation, or other commentary.\"}]}],\"stream\":true,\"max_tokens\":30000}"
+      }
+    ],
+    "tables": {
+      "_acf_message_update": [
+        {
+          "id": "msg_000000000002FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "seq": 10
+        }
+      ],
+      "event": [
+        {
+          "id": "evt_000000000001FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 8,
+          "created": 0,
+          "type": "session.usage.recorded.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "source": "compaction",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        },
+        {
+          "id": "evt_000000000002FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 9,
+          "created": 0,
+          "type": "session.compaction.started.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto"
+          }
+        },
+        {
+          "id": "evt_000000000003FixtureEvent00",
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 10,
+          "created": 0,
+          "type": "session.compaction.ended.1",
+          "data": {
+            "sessionID": "ses_stock_compaction",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "text": "## Objective\n- precomputed summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "event_sequence": [
+        {
+          "aggregate_id": "ses_stock_compaction",
+          "seq": 10,
+          "owner_id": null
+        }
+      ],
+      "session_message": [
+        {
+          "id": "msg_000000000001FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 1,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Fix the failing parser test in src/parse.ts"
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 2,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "I will inspect the parser and run the failing test."
+              }
+            ],
+            "tokens": {
+              "input": 1200,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000003FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 3,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Keep the exported names unchanged."
+          }
+        },
+        {
+          "id": "msg_000000000004FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 4,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Understood. The change stays internal to the parser."
+              }
+            ],
+            "tokens": {
+              "input": 150000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000005FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 5,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Where are we now?"
+          }
+        },
+        {
+          "id": "msg_000000000006FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "assistant",
+          "seq": 6,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0,
+              "completed": 0
+            },
+            "agent": "build",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Working on it."
+              }
+            ],
+            "tokens": {
+              "input": 172000,
+              "output": 2000,
+              "reasoning": 0,
+              "cache": {
+                "read": 0,
+                "write": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "msg_000000000007FixtureMessage",
+          "session_id": "ses_stock_compaction",
+          "type": "user",
+          "seq": 7,
+          "time_created": 0,
+          "data": {
+            "time": {
+              "created": 0
+            },
+            "text": "Continue."
+          }
+        },
+        {
+          "id": "msg_000000000002FixtureEvent00",
+          "session_id": "ses_stock_compaction",
+          "type": "compaction",
+          "seq": 9,
+          "time_created": 0,
+          "data": {
+            "metadata": {
+              "keepID": "msg_000000000004FixtureMessage"
+            },
+            "time": {
+              "created": 0
+            },
+            "status": "completed",
+            "reason": "auto",
+            "model": {
+              "id": "claude-fixture",
+              "providerID": "anthropic"
+            },
+            "summary": "## Objective\n- precomputed summary",
+            "cost": 0,
+            "tokens": {
+              "input": 10,
+              "output": 6,
+              "reasoning": 0,
+              "cache": {
+                "read": 3,
+                "write": 2
+              }
+            }
+          }
+        }
+      ],
+      "session_v2": [
+        {
+          "id": "ses_stock_compaction",
+          "project_id": "global",
+          "workspace_id": null,
+          "parent_id": null,
+          "fork_session_id": null,
+          "fork_boundary": null,
+          "slug": "ses_stock_compaction",
+          "directory": "/project",
+          "path": null,
+          "title": "ses_stock_compaction",
+          "version": "test",
+          "share_url": null,
+          "summary_additions": null,
+          "summary_deletions": null,
+          "summary_files": null,
+          "summary_diffs": null,
+          "metadata": null,
+          "cost": 0,
+          "tokens_input": 10,
+          "tokens_output": 6,
+          "tokens_reasoning": 0,
+          "tokens_cache_read": 3,
+          "tokens_cache_write": 2,
+          "revert": null,
+          "permission": null,
+          "agent": null,
+          "model": null,
+          "time_created": 0,
+          "time_busy": null,
+          "time_idle": null,
+          "time_viewed": null,
+          "idle_outcome": null,
+          "time_compacting": null,
+          "time_archived": null,
+          "time_suspended": null,
+          "resume_attempts": 0
+        }
+      ]
+    }
+  }
+}
