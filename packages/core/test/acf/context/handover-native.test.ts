@@ -59,15 +59,21 @@ const perform = Effect.fn(function* (f: Host, check: Effect.Effect<boolean> = Ef
 const all = (f: Host) => f.raw.messages({ sessionID: f.id, order: "asc" })
 const messages = (rows: readonly PresentedRow[], before?: SessionHistory.Presented) =>
   convert({ rows, labels: [], model: ContextFixture.model, items: before?.presentation?.items ?? new Map() }).messages
-// §17.16: exactly these three host-metadata exclusions. Content/provider metadata is never filtered.
+const object = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === "object" &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+// §17.16/17.18(8): three named exclusions plus a non-object SOURCE acf. `before` identifies that source side.
+// Output arrays/scalars are never coerced or excluded, and content/provider metadata is never filtered.
 const sent = (rows: readonly PresentedRow[], before?: SessionHistory.Presented) => {
   const head = rows.find((row) => row.message.type === "compaction" && row.message.status === "completed")?.message.id
   return messages(rows, before).map((message) => {
     const metadata = message.metadata
     const acf = metadata?.acf
-    const fields =
-      acf !== null && typeof acf === "object"
-        ? Object.fromEntries(Object.entries(acf).filter(([key]) => key !== "copyOf" && key !== "handover"))
+    const fields = object(acf)
+      ? Object.fromEntries(Object.entries(acf).filter(([key]) => key !== "copyOf" && key !== "handover"))
+      : before
+        ? undefined
         : acf
     const kept =
       metadata === undefined
@@ -80,10 +86,7 @@ const sent = (rows: readonly PresentedRow[], before?: SessionHistory.Presented) 
         ? undefined
         : {
             ...kept,
-            ...(fields === undefined ||
-            (typeof fields === "object" && fields !== null && Object.keys(fields).length === 0)
-              ? {}
-              : { acf: fields }),
+            ...(fields === undefined || (object(fields) && Object.keys(fields).length === 0) ? {} : { acf: fields }),
           }
     // Removing the last excluded field also removes its empty administrative container.
     return { ...message, id: undefined, metadata: result && Object.keys(result).length > 0 ? result : undefined }
@@ -150,6 +153,71 @@ it.effect("an empty managed history hands over to exactly one completed summary"
     })
   }),
 )
+
+it.effect("the canonical oracle preserves output acf array values and container types", () =>
+  Effect.sync(() => {
+    for (const acf of [["keep"], []]) {
+      const rows: PresentedRow[] = [
+        {
+          seq: 1,
+          message: { type: "user", id: id("oracle-array"), text: "request", metadata: { acf }, time: time(1) },
+        },
+      ]
+      expect(sent(rows)[0]?.metadata?.acf).toEqual(acf)
+    }
+  }),
+)
+
+for (const entry of [
+  {
+    name: "object",
+    acf: { custom: "keep", nested: ["keep array value"] },
+    fields: { custom: "keep", nested: ["keep array value"] },
+  },
+  { name: "scalar", acf: "replace reserved scalar", fields: {} },
+  { name: "array", acf: ["replace reserved array"], fields: {} },
+])
+  it.effect(`handover keeps object acf keys and replaces non-object namespaces: ${entry.name}`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup([
+        {
+          seq: 10,
+          message: {
+            type: "compaction",
+            id: id("namespace-head"),
+            status: "completed",
+            reason: "manual",
+            summary: "namespace checkpoint",
+            metadata: { other: "keep head", acf: entry.acf },
+            time: time(10),
+          },
+        },
+        {
+          seq: 20,
+          message: {
+            type: "user",
+            id: id("namespace-user"),
+            text: "namespace request",
+            metadata: { other: "keep user", acf: entry.acf },
+            time: time(20),
+          },
+        },
+      ])
+      const before = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "local")
+      expect(yield* perform(f)).toBe("handed-over")
+      const after = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "local")
+      expect(after.entries[0]!.message.metadata).toEqual({
+        other: "keep head",
+        acf: { ...entry.fields, handover: { owner: "icm" } },
+      })
+      expect(after.entries[1]!.message.metadata).toEqual({
+        other: "keep user",
+        acf: { ...entry.fields, copyOf: id("namespace-user") },
+      })
+      expect(sent(after.entries)).toEqual(sent(before.entries, before))
+      expect(yield* lowered(after.entries)).toEqual(yield* lowered(before.entries, before))
+    }),
+  )
 
 it.effect("local handover preserves native converter fidelity, edited recent text, media and copy authority", () =>
   Effect.gen(function* () {

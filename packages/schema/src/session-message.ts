@@ -30,6 +30,8 @@ export type ID = typeof ID.Type
 
 const Base = {
   id: ID,
+  /** `acf` is ACF Core's reserved object namespace. Handover keeps its plain-object keys and replaces other values,
+   * including arrays; the other metadata keys remain extensible. */
   metadata: Schema.Record(Schema.String, Schema.Unknown).pipe(optional),
   time: Schema.Struct({ created: DateTimeUtcFromMillis }),
 }

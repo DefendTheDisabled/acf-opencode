@@ -103,6 +103,8 @@ export interface SessionCompactionResult {
   summary: string
   /** `native.messages`, when set, must be a provider replacement window; it replays instead of `summary`. */
   native?: SessionMessage.Native
+  /** `acf` is ACF Core's reserved object namespace. Handover keeps its plain-object keys and replaces other values,
+   * including arrays; the other metadata keys remain extensible. */
   metadata?: Record<string, unknown>
   tokens?: TokenUsage.Info
 }

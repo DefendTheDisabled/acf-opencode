@@ -35,12 +35,18 @@ export const copies = (rows: readonly PresentedRow[], eventID: Event.ID) => {
     .flatMap((row): SessionMessage.Info[] => {
       const message = row.message
       const acf = message.metadata?.acf
+      const fields =
+        acf !== null &&
+        typeof acf === "object" &&
+        (Object.getPrototypeOf(acf) === Object.prototype || Object.getPrototypeOf(acf) === null)
+          ? acf
+          : {}
       const copy: SessionMessage.Info = {
         ...message,
         id: SessionMessage.ID.fromEvent(eventID),
         metadata: {
           ...message.metadata,
-          acf: { ...(acf !== null && typeof acf === "object" ? acf : {}), copyOf: message.id },
+          acf: { ...fields, copyOf: message.id },
         },
         ...(message.type === "assistant" || (message.type === "compaction" && message.status !== "running")
           ? { cost: Money.USD.make(0), tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }
