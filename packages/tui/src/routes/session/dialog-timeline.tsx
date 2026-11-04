@@ -4,6 +4,7 @@ import { DialogSelect, type DialogSelectOption } from "../../ui/dialog-select"
 import { Locale } from "../../util/locale"
 import { DialogMessage } from "./dialog-message"
 import { useDialog } from "../../ui/dialog"
+import { isSentPrompt } from "../../acf/handover"
 
 export function DialogTimeline(props: { sessionID: string; onMove: (messageID: string) => void }) {
   const data = useData()
@@ -17,7 +18,7 @@ export function DialogTimeline(props: { sessionID: string; onMove: (messageID: s
     const messages = data.session.message.list(props.sessionID)
     const result = [] as DialogSelectOption<string>[]
     for (const message of messages) {
-      if (message.type !== "user") continue
+      if (!isSentPrompt(message)) continue
       result.push({
         title: message.text.replace(/\n/g, " "),
         value: message.id,
