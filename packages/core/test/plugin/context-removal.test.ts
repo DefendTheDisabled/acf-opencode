@@ -1,7 +1,7 @@
 // CP-ocp-097 audit S-1: real configuration scan, supervisor, registry, resolver and handover writer.
 import { expect, setDefaultTimeout } from "bun:test"
 import path from "node:path"
-import { Duration, Effect, Layer, LayerMap } from "effect"
+import { Deferred, Duration, Effect, Layer, LayerMap } from "effect"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -31,11 +31,31 @@ import { testEffect } from "../lib/effect"
 
 setDefaultTimeout(30_000)
 
+interface Package {
+  readonly directory: string
+  readonly name?: string
+  readonly resolved?: string
+  readonly fail?: boolean
+  readonly pending?: { readonly started: Deferred.Deferred<void>; readonly finish: Deferred.Deferred<void> }
+}
+const packages = new Map<string, Package>()
 const npm = Layer.succeed(
   Npm.Service,
   Npm.Service.of({
-    add: (name) => Effect.succeed({ directory: "", name }),
-    resolve: (name) => Effect.succeed({ directory: "", name }),
+    add: (name) =>
+      Effect.gen(function* () {
+        const input = packages.get(name)
+        if (input?.pending) {
+          yield* Deferred.succeed(input.pending.started, undefined)
+          yield* Deferred.await(input.pending.finish)
+        }
+        if (input?.fail) return yield* new Npm.InstallFailedError({ dir: input.directory, add: [name] })
+        return { directory: input?.directory ?? "", name: input?.name ?? name }
+      }),
+    resolve: (name) => {
+      const input = packages.get(name)
+      return Effect.succeed({ directory: input?.resolved ?? input?.directory ?? "", name: input?.name ?? name })
+    },
     check: () => Effect.succeed(false),
     update: (name) => Effect.succeed({ directory: "", name }),
     which: () => Effect.undefined,
@@ -137,6 +157,14 @@ for (const scenario of [
     unknown: true,
     disabled: true,
   },
+  {
+    // §17.2's disclosed changed-local-path residual: a failed module cannot declare which owner ID it replaces.
+    name: "a different-source re-add failing before its ID retains the disclosed handover residual",
+    entries: (root: string) => [root, "-icm", path.join(root, "..", "owner-dev")],
+    native: true,
+    disabled: true,
+    residual: true,
+  },
 ])
   it.live(`configuration removal: ${scenario.name}`, () =>
     Effect.gen(function* () {
@@ -144,6 +172,11 @@ for (const scenario of [
       const root = path.join(directory.path, "owner")
       yield* Effect.promise(async () => {
         await Bun.write(path.join(root, "index.ts"), owner)
+        if (scenario.residual)
+          await Bun.write(
+            path.join(directory.path, "owner-dev/index.ts"),
+            'throw new Error("dev build failed before declaring its ID"); export default {}',
+          )
         await Bun.write(
           path.join(directory.path, ".opencode/opencode.json"),
           JSON.stringify({ plugins: scenario.entries(root) }),
@@ -180,6 +213,146 @@ for (const scenario of [
       )
     }),
   )
+
+for (const failed of [true, false])
+  it.live(`configuration removal: ${failed ? "failed" : "successful"} same-source package upgrade stays managed`, () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const current = path.join(directory.path, "icm-3")
+      const next = path.join(directory.path, "icm-3.2")
+      packages.set("icm@3", { directory: current, name: "icm" })
+      packages.set("icm@3.2", {
+        directory: next,
+        name: "icm",
+        resolved: failed ? path.join(directory.path, "missing") : next,
+        fail: failed,
+      })
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          packages.delete("icm@3")
+          packages.delete("icm@3.2")
+        }),
+      )
+      yield* Effect.promise(async () => {
+        await Bun.write(path.join(current, "index.ts"), owner)
+        await Bun.write(path.join(next, "index.ts"), owner)
+        for (const root of [current, next])
+          await Bun.write(
+            path.join(root, "package.json"),
+            JSON.stringify({ name: "icm", exports: { "./server": "./index.ts" } }),
+          )
+        await Bun.write(path.join(directory.path, "opencode.json"), JSON.stringify({ plugins: ["icm@3"] }))
+        await Bun.write(
+          path.join(directory.path, ".opencode/opencode.json"),
+          JSON.stringify({ plugins: ["-icm", "icm@3.2"] }),
+        )
+      })
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* plugins.awaitActivation
+        const inventory = plugins.contextInventory!()
+        expect(inventory.complete).toBe(true)
+        expect(inventory.requested.has("icm")).toBe(true)
+        expect(inventory.loaded.has("icm")).toBe(!failed)
+        const f = yield* prepare("icm")
+        // A version change keeps the same source identity; even a failed install is a re-add, not an uninstall.
+        expect(yield* f.resolve()).toBe("managed")
+        expect(inventory.disabled?.has("icm") ?? false).toBe(false)
+        expect((yield* f.store.session(f.session.id))?.handoverID).toBeUndefined()
+        expect((yield* f.rows()).filter((row) => row.type === "compaction")).toEqual([])
+        expect(yield* f.resolve()).toBe("managed")
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+      )
+    }),
+  )
+
+it.live("configuration removal: an unrelated failed add does not cancel deliberate -icm", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const root = path.join(directory.path, "owner")
+    packages.set("other@1", { directory: path.join(directory.path, "missing"), name: "other", fail: true })
+    yield* Effect.addFinalizer(() => Effect.sync(() => packages.delete("other@1")))
+    yield* Effect.promise(async () => {
+      await Bun.write(path.join(root, "index.ts"), owner)
+      await Bun.write(
+        path.join(directory.path, ".opencode/opencode.json"),
+        JSON.stringify({ plugins: [root, "-icm", "other@1"] }),
+      )
+    })
+    const locations = yield* LocationServiceMap.Service
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* plugins.awaitActivation
+      expect(plugins.contextInventory!().complete).toBe(true)
+      expect(plugins.contextInventory!().disabled?.has("icm")).toBe(true)
+      const f = yield* prepare(ContextInventory.source(root))
+      expect(yield* f.resolve()).toBe("native")
+      expect((yield* f.rows()).filter((row) => row.type === "compaction")).toHaveLength(1)
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+    )
+  }),
+)
+
+it.live("configuration removal: a pending install suppresses evidence until the final activation hands over", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const root = path.join(directory.path, "owner")
+    const pending = path.join(directory.path, "pending")
+    const started = yield* Deferred.make<void>()
+    const finish = yield* Deferred.make<void>()
+    packages.set("pending@1", {
+      directory: pending,
+      name: "pending",
+      resolved: path.join(directory.path, "missing"),
+      pending: { started, finish },
+    })
+    yield* Effect.addFinalizer(() =>
+      Deferred.succeed(finish, undefined).pipe(
+        Effect.andThen(Effect.sync(() => packages.delete("pending@1"))),
+        Effect.asVoid,
+      ),
+    )
+    yield* Effect.promise(async () => {
+      await Bun.write(path.join(root, "index.ts"), owner)
+      await Bun.write(path.join(pending, "index.ts"), 'export default { id: "pending", async setup() {} }')
+      await Bun.write(
+        path.join(pending, "package.json"),
+        JSON.stringify({ name: "pending", exports: { "./server": "./index.ts" } }),
+      )
+      await Bun.write(
+        path.join(directory.path, ".opencode/opencode.json"),
+        JSON.stringify({ plugins: [root, "-icm", "pending@1"] }),
+      )
+    })
+    const locations = yield* LocationServiceMap.Service
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* Deferred.await(started)
+      const f = yield* prepare(ContextInventory.source(root))
+      expect(plugins.contextInventory!().complete).toBe(false)
+      expect(plugins.contextInventory!().disabled).toBeUndefined()
+      expect(yield* f.resolve()).toBe("managed")
+      expect((yield* f.rows()).filter((row) => row.type === "compaction")).toEqual([])
+      yield* Deferred.succeed(finish, undefined)
+      yield* plugins.awaitActivation
+      expect(plugins.contextInventory!().complete).toBe(true)
+      expect(plugins.contextInventory!().disabled?.has("icm")).toBe(true)
+      expect(yield* f.resolve()).toBe("native")
+      const rows = yield* f.rows()
+      expect(rows.filter((row) => row.type === "compaction")).toHaveLength(1)
+      expect(yield* f.resolve()).toBe("native")
+      expect((yield* f.rows()).map((row) => row.id)).toEqual(rows.map((row) => row.id))
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+    )
+  }),
+)
 
 for (const held of [false, true])
   it.live(`incomplete removal evidence cannot hand over (activation held=${held})`, () =>

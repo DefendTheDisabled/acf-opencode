@@ -4,6 +4,7 @@ import { Event } from "@opencode/schema/config"
 import { Cause, Effect, Layer, Queue, Stream } from "effect"
 import path from "path"
 import { ConfigPluginSource } from "../config/plugin/source.js"
+import { ContextInventory } from "../acf/context/inventory.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Bus } from "../bus.js"
 import { Npm } from "@opencode/util/npm"
@@ -35,6 +36,8 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
   >()
   const plugins = () => [...definitions, ...packages.values()]
   const disabled = new Set<string>()
+  // Stable source identities of the generations each removal disabled, including earlier versions.
+  const origins = new Map<string, Set<string>>()
 
   for (const operation of operations) {
     if (operation.type === "remove") {
@@ -44,6 +47,8 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
         .forEach((plugin) => {
           enabled.delete(plugin.id)
           disabled.add(plugin.id)
+          const source = ContextInventory.source(plugin.source)
+          if (source) origins.set(plugin.id, (origins.get(plugin.id) ?? new Set()).add(source))
         })
       continue
     }
@@ -87,6 +92,9 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
       })
       // The new revision never became a generation, so the one already running keeps its place.
       const retained = packages.get(operation.target) ?? running.get(operation.target)
+      // A failed same-source re-add is an upgrade attempt, not evidence of uninstall (§17.2 D1).
+      const source = ContextInventory.source(operation.target)
+      if (source) for (const [id, sources] of origins) if (sources.has(source)) disabled.delete(id)
       if (!retained) continue
       packages.set(operation.target, retained)
       enabled.add(retained.id)
