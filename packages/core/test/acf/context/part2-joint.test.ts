@@ -30,6 +30,7 @@ import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { Session } from "@opencode/core/session"
 import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionContext } from "@opencode/core/session/context"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -718,6 +719,32 @@ it.effect(
       const deferred = yield* held(f)
       const answered = deferred.rows.find((row) => row.message.id === retry.id)!
       expect(answered.message).toMatchObject({ type: "assistant" })
+      // M-6: the handover is owed and was deferred by the runner's own resolve (resumed retry). The real resolver,
+      // asked for that resumed continuation, still defers without writing.
+      const direct = ContextOwnership.make({
+        db: f.db,
+        owners: f.owners,
+        store: f.store,
+        inventory: () => f.plugins.contextInventory!(),
+        handover: f.handover,
+      })
+      expect(yield* direct.resolve({ ...f.input, resumed: true })).toBe("managed")
+      // The shared Core gate must refuse a real native entry now. Automatic compaction is switched on, so a skip
+      // can come only from the gate, never from auto:false (compaction.ts skips overflow when auto is off).
+      const compaction = yield* SessionCompaction.Service
+      const context = yield* SessionContext.Service
+      yield* compaction.transform((editor) => editor.configure({ auto: true, buffer: "20%" }))
+      const selected = yield* context.select(f.session.id)
+      const loaded = yield* context.load(selected, yield* context.serving(selected.session))
+      expect(loaded.presentation?.state.owner).toBe("icm")
+      const requests = f.run.requests.length
+      const compactions = deferred.rows.filter((row) => row.message.type === "compaction").length
+      expect(yield* compaction.compact({ reason: "overflow", context: loaded })).toEqual({ status: "skipped" })
+      expect(f.run.requests).toHaveLength(requests)
+      const gated = yield* held(f)
+      expect(gated.rows.filter((row) => row.message.type === "compaction")).toHaveLength(compactions)
+      expect(gated.rows.map((row) => row.message.id)).toEqual(deferred.rows.map((row) => row.message.id))
+      yield* compaction.transform((editor) => editor.configure({ auto: false, buffer: "20%" }))
       yield* f.prompt()
       const unit = yield* handedOver(f)
       expect(answered.seq).toBeLessThan(unit.boundary.seq)
