@@ -18,7 +18,7 @@ const it = testEffect(ContextFixture.layer)
 it.effect("A7 state-only commit reads zero record bodies with 200 live and 200 retired replacements", () =>
   Effect.gen(function* () {
     const f = yield* ContextFixture.seed()
-    yield* f.owners.register("plugin", ContextFixture.registration())
+    yield* f.owners.register("icm", ContextFixture.registration())
     const enrolled = (yield* f.owners.enroll(f.input))!
     const queries: SQL[] = []
     const db = observe(f.db, queries)
@@ -39,20 +39,20 @@ it.effect("A7 state-only commit reads zero record bodies with 200 live and 200 r
         field: "text" as const,
         value: `${prefix} replacement ${index} `.repeat(20),
       }))
-    const first = yield* commits.commit("plugin", f.id, {
+    const first = yield* commits.commit("icm", f.id, {
       base: enrolled.revision,
       author: { kind: "preparation" },
       records: replace("old-"),
     })
     if (!first.ok) throw new Error(JSON.stringify(first.rejected))
-    const retired = yield* commits.commit("plugin", f.id, {
+    const retired = yield* commits.commit("icm", f.id, {
       base: first.revision,
       author: { kind: "preparation" },
       records: [],
       retire: targets.map((_, index) => `old-${index}`),
     })
     if (!retired.ok) throw new Error(JSON.stringify(retired.rejected))
-    const second = yield* commits.commit("plugin", f.id, {
+    const second = yield* commits.commit("icm", f.id, {
       base: retired.revision,
       author: { kind: "preparation" },
       records: replace("new-"),
@@ -69,7 +69,7 @@ it.effect("A7 state-only commit reads zero record bodies with 200 live and 200 r
     expect(entries.filter((entry) => entry.retired)).toHaveLength(200)
     expect(bodies()).toHaveLength(1)
     queries.length = 0
-    const state = yield* commits.commit("plugin", f.id, {
+    const state = yield* commits.commit("icm", f.id, {
       base: second.revision,
       author: { kind: "preparation" },
       records: [],
@@ -81,7 +81,7 @@ it.effect("A7 state-only commit reads zero record bodies with 200 live and 200 r
     // A non-state-only batch still reads stored bodies and rejects a reused historical ID.
     if (!state.ok) throw new Error(JSON.stringify(state.rejected))
     queries.length = 0
-    const duplicate = yield* commits.commit("plugin", f.id, {
+    const duplicate = yield* commits.commit("icm", f.id, {
       base: state.revision,
       author: { kind: "preparation" },
       records: [{ id: "old-0", kind: "carrier", anchor: targets[0]!, text: "duplicate" }],

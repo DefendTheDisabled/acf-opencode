@@ -24,7 +24,7 @@ for (const form of ["effect-sync", "promise-sync", "sync-then-await", "control-n
       it.live(`A7 ${form} ${name} reports its budget without misclassifying a ${status} owner`, () =>
         Effect.gen(function* () {
           const f = yield* ContextFixture.seed()
-          yield* f.owners.register("plugin", ContextFixture.registration())
+          yield* f.owners.register("icm", ContextFixture.registration())
           const state = (yield* f.owners.enroll(f.input))!
           const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
           if (status === "failing") f.owners.failed(f.id)
@@ -79,7 +79,7 @@ it.live("A7 D-1 slow successful preRender recovers a failing owner without stori
       Effect.provideService(ContextOwners.Service, f.owners),
     )
     expect(
-      yield* commits.commit("plugin", f.id, {
+      yield* commits.commit("icm", f.id, {
         base: state.revision,
         author: { kind: "preparation" },
         records: [{ id: "carrier", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" }],

@@ -94,7 +94,7 @@ it.effect("A7 PR07 a labelled Plan reminder stays single-part for hooks and is n
       }),
     )
     const owners = yield* ContextOwners.Service
-    yield* owners.register("fixture", ContextFixture.registration({ labels: template }))
+    yield* owners.register("icm", ContextFixture.registration({ labels: template }))
     const runner = yield* SessionRunner.Service
     for (const _ of [1, 2, 3]) {
       yield* sessions.prompt({ sessionID: session.id, text: "continue", resume: false })
