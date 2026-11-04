@@ -49,7 +49,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/ac
 // Keep graph wiring outside the operations so the frozen scenarios exercise these same operations on native DBs.
 export const make = Effect.fn("ContextPrepare.make")(function* (
   commits: ContextCommit.Interface,
-  figures: ContextFigure.Interface,
+  figures: Pick<ContextFigure.Interface, "get" | "set">,
 ) {
   const db = (yield* Database.Service).db
   const owners = yield* ContextOwners.Service

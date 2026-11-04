@@ -14,6 +14,7 @@ export type Value = AcfContextFigure.Value
 export interface Interface {
   readonly get: (sessionID: Session.ID) => Value | undefined
   readonly set: (sessionID: Session.ID, value: Value) => Effect.Effect<void>
+  readonly delete: (sessionID: Session.ID) => void
 }
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/ContextFigure") {}
 
@@ -23,6 +24,7 @@ export const make = Effect.fn("ContextFigure.make")(function* () {
   const figures = new Map<Session.ID, Value>()
   return Service.of({
     get: (sessionID) => figures.get(sessionID),
+    delete: (sessionID) => void figures.delete(sessionID),
     set: (sessionID, value) =>
       Effect.gen(function* () {
         figures.set(sessionID, value)

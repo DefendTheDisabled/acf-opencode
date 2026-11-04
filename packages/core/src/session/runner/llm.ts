@@ -50,6 +50,7 @@ import { ContextOwnership } from "../../acf/context/ownership.js"
 import { ContextHandover } from "../../acf/context/handover.js"
 import { ContextStore } from "../../acf/context/store.js"
 import { ContextCommit } from "../../acf/context/commit.js"
+import { ContextFigure } from "../../acf/context/figure.js"
 import type { FloorOutcome } from "@opencode/plugin/effect/acf-context"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
@@ -80,6 +81,7 @@ const layer = Layer.effect(
     const owners = yield* ContextOwners.Service
     const managedContext = yield* ContextPrepare.Service
     const contextStore = yield* ContextStore.Service
+    const figures = yield* ContextFigure.Service
     const incomplete = {
       complete: false,
       requested: new Set<string>(),
@@ -95,6 +97,7 @@ const layer = Layer.effect(
         ContextHandover.handover(sessionID, input).pipe(
           Effect.provideService(Database.Service, database),
           Effect.provideService(Bus.Service, bus),
+          Effect.provideService(ContextFigure.Service, figures),
         ),
     })
     // Title generation starts once input is visible and must not delay model execution.
@@ -821,5 +824,6 @@ export const node = makeLocationNode({
     ContextOwners.node,
     ContextPrepare.node,
     ContextStore.node,
+    ContextFigure.node,
   ],
 })

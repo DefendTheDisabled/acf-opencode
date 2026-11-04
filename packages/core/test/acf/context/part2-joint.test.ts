@@ -846,8 +846,8 @@ it.effect("status mode and the fresh-attach meter follow the actual handover and
     yield* handedOver(f)
     const native = yield* meter(f)
     expect(native.status).toEqual({ enrolled: true, mode: "native", owner: "icm", status: "absent" })
-    // The cached owner figure is still there; the mode, not its absence, keeps it out of the fresh attach.
-    expect(native.cached?.figure).toBe(123)
+    // The successful handover discards it, so even a return without preparation cannot resurrect it.
+    expect(native.cached).toBeUndefined()
     expect(Object.hasOwn(native.attached, "acfContextFigure")).toBe(false)
     // A deliberate decline from the registered owner keeps the session native for the gate and the meter.
     f.behaviour.owns = () => Effect.succeed(false)
@@ -863,5 +863,40 @@ it.effect("status mode and the fresh-attach meter follow the actual handover and
     const returned = yield* meter(f)
     expect(returned.status).toEqual({ enrolled: true, mode: "managed", owner: "icm", status: "active" })
     expect(returned.attached.acfContextFigure?.figure).toBe(456)
+  }),
+)
+
+it.effect("a manual return without preparation cannot resurrect the handover's cached owner figure", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    expect((yield* meter(f)).attached.acfContextFigure?.figure).toBe(123)
+    yield* f.settle([], [])
+    yield* f.prompt()
+    yield* handedOver(f)
+    yield* f.settle([f.owner({ revision: "2" })], ["icm"])
+    const requests = f.run.requests.length
+    const projects = f.calls.project
+    const hooks = f.calls.preRender.length
+    yield* f.sessions.compact({ sessionID: f.session.id })
+    yield* f.runner.drain({ sessionID: f.session.id, force: false })
+    const returned = yield* meter(f)
+    const rows = yield* ledger(f)
+    expect(rows.rows.filter((row) => row.message.type === "compaction").at(-1)?.message).toMatchObject({
+      type: "compaction",
+      status: "failed",
+      error: { type: "context-managed" },
+    })
+    expect(f.run.requests).toHaveLength(requests)
+    expect(f.calls.project).toBe(projects)
+    expect(f.calls.preRender).toHaveLength(hooks)
+    expect(returned.status).toEqual({ enrolled: true, mode: "managed", owner: "icm", status: "active" })
+    expect(Object.hasOwn(returned.attached, "acfContextFigure")).toBe(false)
+    expect(returned.cached).toBeUndefined()
+    // The ordinary managed preparation still supplies its new observation, rather than suppressing all figures.
+    f.behaviour.project = () => Effect.succeed({ figure: 456, overTrigger: false })
+    yield* f.prompt()
+    const fresh = yield* meter(f)
+    expect(fresh.attached.acfContextFigure?.figure).toBe(456)
+    expect(fresh.cached?.figure).toBe(456)
   }),
 )

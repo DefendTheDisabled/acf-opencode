@@ -38,6 +38,9 @@ it.live("HTTP session.get delivers the cached figure to a fresh client without o
     const figures: ContextFigure.Interface = {
       get: () => ({ figure: 42, limit: 100, status: "absent" }),
       set: () => Effect.die("reading a meter must never update it"),
+      delete: () => {
+        throw new Error("reading a meter must never delete it")
+      },
     }
     const instances: Instance.Interface = {
       live: () => Effect.succeed(true),

@@ -2,6 +2,7 @@ import { expect } from "bun:test"
 import { Effect, Fiber, Stream } from "effect"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Project } from "@opencode/schema/project"
+import { Session } from "@opencode/schema/session"
 import { ContextFigure } from "@opencode/core/acf/context/figure"
 import { Location } from "@opencode/core/location"
 import { ContextFixture } from "./fixture"
@@ -35,6 +36,11 @@ it.effect("figure keeps the latest session value and publishes only a located ep
       { sessionID: f.id, ...last },
     ])
     expect(events.every((event) => event.durable === undefined && event.location?.directory === directory)).toBe(true)
+    const other = Session.ID.make("ses_figure_other")
+    yield* figures.set(other, first)
+    figures.delete(f.id)
+    expect(figures.get(f.id)).toBeUndefined()
+    expect(figures.get(other)).toEqual(first)
     expect(yield* f.store.session(f.id)).toEqual(revision)
   }),
 )

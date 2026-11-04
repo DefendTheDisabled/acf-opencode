@@ -1,7 +1,7 @@
 export * as ContextHandover from "./handover.js"
 
 import { desc, eq } from "drizzle-orm"
-import { Cause, Effect, Schema } from "effect"
+import { Cause, Effect, Option, Schema } from "effect"
 import type { PresentedRow } from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Event } from "@opencode/schema/event"
@@ -17,6 +17,7 @@ import { SessionHistory } from "../../session/history.js"
 import { SessionMessageTable } from "../../session/sql.js"
 import { SessionSnapshot } from "../../session/snapshot-coverage.js"
 import { ContextHandoverProjector } from "./handover-projector.js"
+import { ContextFigure } from "./figure.js"
 
 export interface Input {
   readonly owner: string
@@ -156,6 +157,9 @@ export const handover = Effect.fn("ContextHandover.handover")(function* (
         ),
       )
     if (published) {
+      // A return may run only /compact, with no project hook to replace an old owner observation.
+      const figures = Option.getOrUndefined(yield* Effect.serviceOption(ContextFigure.Service))
+      figures?.delete(sessionID)
       // Follow the committed unit; never publish recursively from its projector or expose its private payload.
       yield* bus.publish(SessionEvent.ContextHandedOver, { sessionID })
       return "handed-over"
