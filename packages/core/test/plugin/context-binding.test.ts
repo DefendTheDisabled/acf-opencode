@@ -27,7 +27,7 @@ it.effect(
 
       // These are TEST implementations of complete parts. Real owner/commit authority is tested in binding.test.ts.
       const calls: string[] = []
-      const view: View = { revision: 0, released: false, rows: [], records: [], commits: [], template: null }
+      const view: View = { revision: 0, rows: [], records: [], commits: [], template: null }
       const parts: ContextBinding.Input = {
         owners: {
           register: (caller, input) =>
@@ -36,7 +36,6 @@ it.effect(
               yield* Effect.addFinalizer(() => Effect.sync(() => calls.push(`dispose:${caller}`)))
               return { dispose: () => Effect.void }
             }),
-          reenroll: () => Effect.succeed({ ok: true }),
         },
         commits: {
           commit: (caller) =>
@@ -49,7 +48,6 @@ it.effect(
           view: () => Effect.succeed(view),
           bodies: () => Effect.succeed([]),
           readings: () => Effect.succeed([]),
-          release: () => Effect.void,
         },
       }
       const host = yield* PluginHost.make({ list: () => Effect.succeed([]) }, "host", parts)

@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { LanguageModel } from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
-import type { ContextDomain, PresentedMessage, View } from "@opencode/plugin/effect/acf-context"
+import type { ContextDomain } from "@opencode/plugin/effect/acf-context"
 import type { ContextDomain as PromiseDomain } from "@opencode/plugin/promise/acf-context"
 import { Plugin } from "@opencode/core/plugin"
 import { Agent } from "@opencode/core/agent"
@@ -18,7 +18,6 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { ProjectTable } from "@opencode/core/project/sql"
-import { Money } from "@opencode/schema/money"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextNotice } from "@opencode/core/acf/context/notice"
@@ -78,7 +77,7 @@ const setup = Effect.fn(function* () {
 })
 
 it.effect(
-  "one Location registry joins actual plugin activation, load enrollment, hooks, commit, fork, revert and release",
+  "one Location registry joins actual plugin activation, load enrollment, hooks, commit, fork and revert",
   () =>
     Effect.gen(function* () {
       const f = yield* setup()
@@ -177,68 +176,7 @@ it.effect(
       yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: child, to: tail })
       expect((yield* domain.view(child, { presented: false })).records).toEqual([])
       expect((yield* f.load(child)).messages.some((row) => row.id.endsWith("_2"))).toBe(true)
-      yield* domain.release(f.session.id)
-      const released = yield* f.load()
-      expect(released.presentation).toBeUndefined()
-      expect(released.messages).toEqual(yield* SessionHistory.load(f.db, f.session.id, model.ref))
-      expect(yield* domain.reenroll(f.session.id)).toEqual({ ok: true })
-      expect((yield* f.load()).presentation).toBeDefined()
-      expect(claims).toEqual([f.session.id, f.session.id])
-      expect(events).toContain("release")
     }),
-)
-
-it.effect("a compaction owner callback's fresh composed view sees the completed native row and boundary", () =>
-  Effect.gen(function* () {
-    const f = yield* setup()
-    const seen: Array<{ view: View; bodies: readonly PresentedMessage[] }> = []
-    yield* f.plugins.activate([
-      {
-        id: "compaction-owner",
-        revision: "1",
-        effect: (ctx) =>
-          Effect.gen(function* () {
-            const domain = ctx.context!
-            yield* domain
-              .register(
-                ContextFixture.registration({
-                  labels: template,
-                  hooks: {
-                    ...ContextFixture.hooks,
-                    lifecycle: (event) =>
-                      event.type !== "compaction"
-                        ? Effect.void
-                        : Effect.gen(function* () {
-                            const view = yield* domain.view(event.sessionID, { presented: true, boundary: "latest" })
-                            const bodies = yield* domain.bodies(event.sessionID, undefined, {
-                              presented: true,
-                              boundary: "latest",
-                            })
-                            seen.push({ view, bodies })
-                          }),
-                  },
-                }),
-              )
-              .pipe(Effect.orDie)
-          }),
-      },
-    ])
-    yield* f.load()
-    const event = yield* f.bus.publish(SessionEvent.Compaction.Ended, {
-      sessionID: f.session.id,
-      reason: "manual",
-      text: "fresh summary",
-      model: model.ref,
-      cost: Money.USD.make(0),
-      tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
-    })
-    yield* advance(() => seen.length === 1)
-    expect(seen[0]?.view.population?.boundary).toBe(event.durable.seq)
-    expect(seen[0]?.view.rows[0]?.id).toBe(SessionMessage.ID.fromEvent(event.id))
-    expect(seen[0]?.bodies[0]?.type).toBe("compaction")
-    const completed = seen[0]?.bodies[0]
-    expect(completed?.type === "compaction" && completed.status).toBe("completed")
-  }),
 )
 
 it.effect("ordinary plugin activation exposes ctx.context without enrollment or changing the actual runner load", () =>
@@ -301,9 +239,6 @@ it.effect("the Promise adapter exposes the same complete assembled domain and en
       (yield* Effect.promise(() => domain.bodies(f.session.id, undefined, { presented: false }))).length,
     ).toBeGreaterThan(0)
     expect(yield* Effect.promise(() => domain.readings(f.session.id, {}))).toEqual([])
-    yield* Effect.promise(() => domain.release(f.session.id))
-    expect((yield* f.load()).presentation).toBeUndefined()
-    expect(yield* Effect.promise(() => domain.reenroll(f.session.id))).toEqual({ ok: true })
   }),
 )
 

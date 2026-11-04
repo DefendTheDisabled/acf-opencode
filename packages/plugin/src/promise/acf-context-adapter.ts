@@ -7,6 +7,7 @@ import type { ContextDomain } from "./acf-context.js"
 export function contextFromEffect(host: HostContext, runtime: Context.Context<Scope.Scope>): ContextDomain {
   const run = <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) => Effect.runPromiseWith(runtime)(effect)
   return {
+    api: host.api,
     register: async (input) => {
       const registration = await run(
         host.register({
@@ -27,7 +28,5 @@ export function contextFromEffect(host: HostContext, runtime: Context.Context<Sc
     bodies: (id, ids, options) => run(host.bodies(id, ids, options)),
     commit: (id, input) => run(host.commit(id, input)),
     readings: (id, options) => run(host.readings(id, options)),
-    release: (id) => run(host.release(id)),
-    reenroll: (id) => run(host.reenroll(id)),
   }
 }

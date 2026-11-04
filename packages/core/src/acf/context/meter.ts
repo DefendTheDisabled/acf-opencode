@@ -19,11 +19,10 @@ export const attach = Effect.fn("ContextMeter.attach")(function* (
     if (!figure) return session
     const release = yield* Effect.serviceOption(ContextRelease.Service)
     const current = Option.isSome(release) ? yield* release.value.status(session.id) : undefined
-    // Re-enroll clears the owner. Until a preparation enrolls it again, the old figure remains obsolete.
+    // No enrollment means that no managed preparation can have supplied this figure.
     if (current && !current.enrolled) return session
     const status = current?.status ?? figure.status
-    // A released projection is no longer the next request. Absence deliberately selects the upstream gauge.
-    return status === "released" ? session : { ...session, acfContextFigure: { ...figure, status } }
+    return { ...session, acfContextFigure: { ...figure, status } }
   }).pipe(
     instances.provide(session),
     Effect.catch((error) =>

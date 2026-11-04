@@ -93,10 +93,6 @@ import type {
   ExperimentalSessionExportOutput,
   ExperimentalSessionContextStatusInput,
   ExperimentalSessionContextStatusOutput,
-  ExperimentalSessionContextReleaseInput,
-  ExperimentalSessionContextReleaseOutput,
-  ExperimentalSessionContextReenrollInput,
-  ExperimentalSessionContextReenrollOutput,
   ExperimentalSessionSkillInput,
   ExperimentalSessionSkillOutput,
   ExperimentalSessionWaitInput,
@@ -1112,29 +1108,6 @@ export function make(options: ClientOptions) {
             {
               method: "GET",
               path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/context/status`,
-              successStatus: 200,
-              declaredStatuses: [400, 401, 404, 503],
-              empty: false,
-            },
-            requestOptions,
-          ).then((value) => value.data),
-        contextRelease: (input: ExperimentalSessionContextReleaseInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: ExperimentalSessionContextReleaseOutput }>(
-            {
-              method: "POST",
-              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/context/release`,
-              body: { mode: input["mode"] },
-              successStatus: 200,
-              declaredStatuses: [400, 401, 404, 503],
-              empty: false,
-            },
-            requestOptions,
-          ).then((value) => value.data),
-        contextReenroll: (input: ExperimentalSessionContextReenrollInput, requestOptions?: RequestOptions) =>
-          request<{ readonly data: ExperimentalSessionContextReenrollOutput }>(
-            {
-              method: "POST",
-              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/context/reenroll`,
               successStatus: 200,
               declaredStatuses: [400, 401, 404, 503],
               empty: false,
@@ -2742,10 +2715,6 @@ export function make(options: ClientOptions) {
       export: client.experimental.session.export,
       /** @deprecated Use `client.experimental.session.contextStatus`. Removed in the next minor. */
       contextStatus: client.experimental.session.contextStatus,
-      /** @deprecated Use `client.experimental.session.contextRelease`. Removed in the next minor. */
-      contextRelease: client.experimental.session.contextRelease,
-      /** @deprecated Use `client.experimental.session.contextReenroll`. Removed in the next minor. */
-      contextReenroll: client.experimental.session.contextReenroll,
       /** @deprecated Use `client.experimental.session.skill`. Removed in the next minor. */
       skill: client.experimental.session.skill,
       /** @deprecated Use `client.experimental.session.wait`. Removed in the next minor. */

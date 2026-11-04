@@ -1,22 +1,15 @@
 import { expect } from "bun:test"
 import { DateTime, Effect } from "effect"
-import type { SQL } from "drizzle-orm"
-import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { StoredRow } from "@opencode/plugin/effect/acf-context"
-import { ContextKept } from "@opencode/core/acf/context/kept"
 import { SessionHistory } from "@opencode/core/session/history"
-import { SessionRecentText } from "@opencode/core/session/recent-text"
-import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
-import { Model } from "@opencode/schema/model"
-import { Provider } from "@opencode/schema/provider"
 import { testEffect } from "../../lib/effect"
-import { append, graph, observe, project, seed } from "./real-fixture"
+import { graph, project, seed } from "./real-fixture"
 import { fixtureRows } from "./suite"
 
-// Q4 acceptance: metadata-only validity, then the actual later kept-reader.
-// The pinned checkpoint insertion is not a simulation of a native writer.
+// A pre-enrollment checkpoint still needs kept-slice lineage after D26 cut/carry is gone.
+// This seeds stored history, not compaction under an owner.
 const it = testEffect(graph)
 const user = (id: string, seq: number, text: string): StoredRow => ({
   seq,
@@ -26,13 +19,14 @@ const anchor = SessionMessage.ID.make("msg_q4_anchor")
 const consumer = SessionMessage.ID.make("msg_q4_consumer")
 const keep = SessionMessage.ID.make("msg_q4_keep")
 const omitted = "Q4 deliberately omitted original"
-const dialect = new SQLiteDialect()
 
 for (const mode of ["visible", "hidden", "retired", "consumed", "consumed-crossing"] as const)
-  it.effect(`Q4 D26 cut resolves and kept text never revives omitted rows (${mode})`, () =>
+  it.effect(`pre-enrollment kept text honors Q4 lineage and never revives omitted rows (${mode})`, () =>
     Effect.gen(function* () {
       const raw = fixtureRows()
       const assistant = raw.find((row) => row.message.id === "msg_text")!
+      const checkpoint = raw.find((row) => row.message.id === "msg_summary")!.message
+      if (checkpoint.type !== "compaction" || checkpoint.status !== "completed") throw new Error("fixture checkpoint")
       const host = yield* seed([
         user("msg_q4_before", 1, "old prefix"),
         user(anchor, 10, "omitted anchor"),
@@ -50,6 +44,10 @@ for (const mode of ["visible", "hidden", "retired", "consumed", "consumed-crossi
         user(keep, 15, "retained request"),
         user("msg_q4_omitted", 16, omitted),
         { seq: 30, message: { ...assistant.message, id: SessionMessage.ID.make("msg_q4_author") } },
+        {
+          seq: 40,
+          message: { ...checkpoint, id: SessionMessage.ID.make("msg_q4_checkpoint"), metadata: { keepID: anchor } },
+        },
       ])
       yield* host.bus.publish(AcfContextEvent.Enrolled, {
         sessionID: host.sessionID,
@@ -104,56 +102,16 @@ for (const mode of ["visible", "hidden", "retired", "consumed", "consumed-crossi
           })).rejected,
         ).toEqual([])
 
-      const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
-      expect(loaded.entries.some((row) => row.message.id === "msg_q4_omitted")).toBe(false)
-      expect(
-        (yield* SessionHistory.load(host.db, host.sessionID, "local")).some((row) => row.id === "msg_q4_omitted"),
-      ).toBe(true)
-      const first = loaded.entries.find((row) => row.message.id === keep)!.message
-      const queries: SQL[] = []
-      const carried = loaded.entries
-        .filter((row) => SessionRecentText.messageToText(row.message))
-        .map((row) => row.message.id)
-      const cut = yield* ContextKept.cut(
-        observe(host.db, queries),
-        host.sessionID,
-        first,
-        carried,
-        loaded.presentation?.kept,
-      )
-      expect(queries).toHaveLength(mode === "retired" ? 1 : 0)
-      for (const query of queries) {
-        const statement = dialect.sqlToQuery(query).sql
-        expect(statement).toMatch(/^select "id" from "session_message"/)
-        expect(statement).not.toMatch(/\b(data|body|session_part)\b/)
-      }
-      expect(cut.candidates).toBe(mode === "consumed-crossing" ? 3 : 2)
-      expect(cut.keepID).toBe(mode === "consumed" || mode === "consumed-crossing" ? consumer : anchor)
-      expect(cut.cutID).toBe(
-        mode === "hidden" || mode === "retired"
-          ? keep
-          : mode === "consumed" || mode === "consumed-crossing"
-            ? "ctx_u"
-            : "ctx_p",
-      )
-      // Visible p is the confusable positive. A hidden product must not create an unresolvable request cut.
-      expect(loaded.entries.some((row) => row.message.id === cut.cutID)).toBe(true)
-      expect(loaded.entries.some((row) => row.message.id === "msg_q4_notice")).toBe(true)
-      const request = toLLMMessages(
-        loaded.entries.map((row) => row.message),
-        Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("q4") }),
-      )
-      expect(request.some((message) => message.id === cut.cutID)).toBe(true)
-      expect(request.some((message) => message.id === "msg_q4_notice")).toBe(false)
-      const checkpoint = raw.find((row) => row.message.id === "msg_summary")!.message
-      if (checkpoint.type !== "compaction" || checkpoint.status !== "completed") throw new Error("fixture checkpoint")
-      yield* append(host, {
-        seq: 40,
-        message: { ...checkpoint, id: SessionMessage.ID.make("msg_q4_checkpoint"), metadata: { keepID: cut.keepID } },
-      })
       const later = yield* SessionHistory.loadPresentedEntries(host.db, host.sessionID, "local")
       const summary = later.entries[0]!.message
       if (summary.type !== "compaction") throw new Error("missing checkpoint")
+      const recent = summary.metadata?.recent
+      if (typeof recent !== "string") throw new Error("missing rebuilt recent text")
       expect(summary.metadata?.recent).not.toContain(omitted)
+      expect(summary.metadata?.recent).toContain("retained request")
+      expect(later.presentation?.population.kept).toEqual({ from: 10, to: 40 })
+      expect(recent.includes("unit summary")).toBe(mode === "visible")
+      expect(recent.includes("consuming summary")).toBe(mode.startsWith("consumed"))
+      expect((yield* SessionHistory.load(host.db, host.sessionID, "local"))[0]?.metadata?.recent).toContain(omitted)
     }),
   )

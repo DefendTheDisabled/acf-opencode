@@ -95,7 +95,6 @@ const layer = Layer.effect(
         view: (sessionID, options) => ContextView.view(db, sessionID, options),
         bodies: (sessionID, ids, options) => ContextView.bodies(db, sessionID, ids, options),
         readings: release.readings,
-        release: release.release,
       },
     })
     const load = Effect.fnUntraced(function* (plugin: Generation) {

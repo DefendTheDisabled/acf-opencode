@@ -218,7 +218,6 @@ export const write = Effect.fn("ContextSnapshot.write")(function* (
         snapshot.seqs.reduce((seq, row) => Math.max(seq, row.seq), revision),
         inherited,
         snapshot.session.enrolled_seq,
-        snapshot.session.released_seq ?? 0,
         snapshot.readings.reduce((seq, row) => Math.max(seq, row.revision), 0),
         snapshot.records.reduce((seq, row) => Math.max(seq, row.retired_rev ?? 0), 0),
       )

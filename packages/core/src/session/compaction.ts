@@ -42,7 +42,6 @@ import { SessionRecentText } from "./recent-text.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
-import { ContextKept } from "../acf/context/kept.js"
 
 export type Settings = {
   auto: boolean
@@ -416,11 +415,7 @@ export const layer = Layer.effect(
         context.model.compaction?.type !== "native" &&
         index >= 0 &&
         tailTokens(context, index) <= tailLimit(settings.keep, budget)
-      const retained =
-        usable && context.presentation
-          ? yield* ContextKept.cut(db, context.session.id, context.messages[index], [], context.presentation.kept)
-          : undefined
-      if (!usable || (retained && retained.keepID !== held.keepID)) {
+      if (!usable) {
         yield* Fiber.interrupt(held.fiber)
         return undefined
       }
@@ -471,13 +466,7 @@ export const layer = Layer.effect(
     ): Effect.fn.Return<Result, Failure> {
       const context = trigger.context
       const messages = background?.messages ?? context.messages
-      const split = yield* splitConversation(
-        db,
-        context.session.id,
-        messages,
-        keep,
-        background ? undefined : context.presentation?.kept,
-      )
+      const split = splitConversation(messages, keep)
       if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
       const keepID = background ? undefined : split.keepID
@@ -573,16 +562,12 @@ export const layer = Layer.effect(
         trigger.reason === "overflow"
           ? budget
           : Math.max(budget, summaryRoom(context.model.limit, prepared.request.generation?.maxTokens))
-      const cut =
-        !background && context.presentation
-          ? ContextKept.carry(split.cutID, context.presentation.kept, prepared.request.messages.map((message) => message.id))
-          : split.cutID
       const result = yield* deliver(
         trigger,
         prepared,
         budget - overhead,
         send,
-        { fit: fit - overhead, history: withoutTail(prepared.request, background ? undefined : cut), measured },
+        { fit: fit - overhead, history: withoutTail(prepared.request, keepID), measured },
         () => Ref.get(started),
         background,
       )
@@ -626,7 +611,7 @@ export const layer = Layer.effect(
       const send = (request: LLMRequest) => {
         if (ai.canCompact(request, { mechanism: "trigger" })) {
           return Effect.gen(function* () {
-            const history = yield* SessionHistory.loadPresented(db, context.session.id, "local")
+            const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
             const retained = recentUserMessages(history, context.model, keep)
             const response = yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
@@ -795,12 +780,8 @@ export const layer = Layer.effect(
           .map((message) => flattenMessage(message, level))
           .filter(Boolean)
           .join("\n")
-      const exchanges = [
-        ...(summary
-          ? request.messages.slice(0, Math.max(0, end - 1)).filter((message) => message.id?.startsWith("ctx_"))
-          : []),
-        ...request.messages.slice(end),
-      ]
+      const exchanges = request.messages
+        .slice(end)
         .reduce<Message[][]>((groups, message) => {
           if ((message.role === "user" && message.requestOnly !== true) || groups.length === 0) groups.push([message])
           else groups[groups.length - 1].push(message)
@@ -968,7 +949,6 @@ export const layer = Layer.effect(
         messages: base.messages,
         sources: base.sources,
         identities: base.identities,
-        labels: context.presentation?.labels,
         webSocket,
         inputTokens: { measured: budget, estimated: 0 },
       })
@@ -1103,7 +1083,7 @@ const tailLimit = (keep: number, budget: number) =>
 
 /** History loads from the latest completed compaction, so a previous one is always the first stored message. */
 const previousCompaction = (messages: ReadonlyArray<PresentedMessage>) => {
-  const first = messages.find((message) => !message.id.startsWith("ctx_"))
+  const first = messages[0]
   return first?.type === "compaction" && first.status === "completed" ? first : undefined
 }
 
@@ -1123,13 +1103,7 @@ const transcript = (context: SessionContext.Loaded, messages: ReadonlyArray<Pres
  * The newest messages within `keep` tokens, from `keepID` on, are kept verbatim beside the summary.
  * Undefined when there is nothing to compact.
  */
-const splitConversation = Effect.fnUntraced(function* (
-  db: Database.Interface["db"],
-  sessionID: SessionContext.Loaded["session"]["id"],
-  messages: ReadonlyArray<PresentedMessage>,
-  keep: number,
-  facts?: ContextKept.Facts,
-) {
+const splitConversation = (messages: ReadonlyArray<PresentedMessage>, keep: number) => {
   const entries = messages.flatMap((message) => {
     const text = SessionRecentText.messageToText(message)
     return text ? [{ message, text }] : []
@@ -1137,8 +1111,8 @@ const splitConversation = Effect.fnUntraced(function* (
   if (entries.length === 0) return undefined
 
   const first = entries[recentStart(entries, keep, previousCompaction(messages))]
-  return yield* ContextKept.cut(db, sessionID, first?.message, entries.map((entry) => entry.message.id), facts)
-})
+  return { keepID: first?.message.id as SessionMessage.ID | undefined }
+}
 
 /** The request without the retained tail, which starts at the message with ID `from`. */
 const withoutTail = (request: LLMRequest, from: PresentedMessage["id"] | undefined) => {

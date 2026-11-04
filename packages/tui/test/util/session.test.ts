@@ -110,7 +110,7 @@ describe("util.session context usage", () => {
     expect(usage({ context: 400_000, output: 128_000 })).toEqual({ tokens: 232_005, percent: 58 })
   })
 
-  test("Q-AH uses upstream usage for an unknown owner figure, but keeps positive and released behavior", () => {
+  test("Q-AH uses upstream usage for an unknown owner figure, but keeps positive behavior", () => {
     const messages = [
       {
         id: "msg_qah",
@@ -125,11 +125,8 @@ describe("util.session context usage", () => {
     >[1]
     const positive = { figure: 75, limit: 500, status: "active" } as const
     const unknown = { ...positive, figure: 0 }
-    const released = { ...positive, status: "released" } as const
     expect(contextUsage([], models, undefined, positive)).toEqual({ tokens: 75, percent: 15, status: "active" })
     expect(contextUsage(messages, models, undefined, positive)).toEqual({ tokens: 75, percent: 15, status: "active" })
-    expect(contextUsage([], models, undefined, released)).toBeUndefined()
-    expect(contextUsage(messages, models, undefined, released)).toEqual({ tokens: 200, percent: 20 })
     // Collect both unknown-figure cases so the old-code failure displays both wrong results.
     expect([contextUsage([], models, undefined, unknown), contextUsage(messages, models, undefined, unknown)]).toEqual([
       undefined,

@@ -229,7 +229,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
 
 // Shared across plugin facades/Locations in this process. The native mutex removes idle keys.
 const locks = KeyedMutex.makeUnsafe<Session.ID>()
-const rejected = (code: "not-owner" | "released" | "stale-base"): CommitResult => ({ ok: false, rejected: [{ code }] })
+const rejected = (code: "not-owner" | "stale-base"): CommitResult => ({ ok: false, rejected: [{ code }] })
 export interface Interface {
   readonly commit: (
     caller: string,
@@ -253,7 +253,6 @@ export const make = Effect.fn("ContextCommit.make")(function* (
           Effect.gen(function* () {
             const state = yield* store.session(sessionID)
             if (input?.base !== (state?.revision ?? 0)) return rejected("stale-base")
-            if (state?.releasedSeq !== undefined) return rejected("released")
             const owner = state?.owner ? owners.get(state.owner) : !normal(input) ? owners.forCaller(caller) : undefined
             if (!owner || owner.caller !== caller) return rejected("not-owner")
             const prepared = yield* prepare(

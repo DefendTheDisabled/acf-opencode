@@ -15,12 +15,11 @@ export interface EnrollmentInput {
   readonly agent: Agent.ID
   readonly model: Model.Ref
 }
-/** A released/reset row is returned, not silently reenrolled; explicit reenroll permits a later claim.
- * undefined means unenrolled or not checked (no registered owner or a cached negative).
+/** undefined means unenrolled or not checked (no registered owner or a cached negative).
  * Status must come from the stored row; the history load reads it independently.
  */
 export type EnrollmentResult = ContextStore.SessionState | undefined
-export type Status = "active" | "absent" | "incompatible" | "failing" | "released"
+export type Status = "active" | "absent" | "incompatible" | "failing"
 export interface Owner {
   readonly caller: string
   readonly input: RegisterInput
@@ -44,9 +43,6 @@ export interface Interface {
   readonly succeeded: (sessionID: Session.ID) => void
   /** At M1b's pre-render load point, before choosing raw versus presented history. */
   readonly enroll: (input: EnrollmentInput) => Effect.Effect<EnrollmentResult>
-  readonly reenroll: (
-    sessionID: Session.ID,
-  ) => Effect.Effect<{ readonly ok: true } | { readonly ok: false; readonly reason: "not-released" }>
 }
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/ContextOwners") {}
 
@@ -89,15 +85,13 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     forCaller: (caller) => [...owners.values()].find((owner) => owner.caller === caller),
     owned: (caller, id) => owners.get(id)?.caller === caller,
     status: (state) =>
-      state?.releasedSeq !== undefined
-        ? "released"
-        : !state?.owner || !owners.has(state.owner)
-          ? state?.owner && incompatible.has(state.owner)
-            ? "incompatible"
-            : "absent"
-          : failures.has(state.sessionID)
-            ? "failing"
-            : "active",
+      !state?.owner || !owners.has(state.owner)
+        ? state?.owner && incompatible.has(state.owner)
+          ? "incompatible"
+          : "absent"
+        : failures.has(state.sessionID)
+          ? "failing"
+          : "active",
     failed: (id) => void failures.add(id),
     succeeded: (id) => void failures.delete(id),
     enroll: Effect.fn("ContextOwners.enroll")(function* (input) {
@@ -105,7 +99,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
       const key = JSON.stringify([input.sessionID, input.agent, input.model])
       if (negative.has(key)) return
       const state = yield* store.session(input.sessionID)
-      if (state?.owner !== undefined || state?.releasedSeq !== undefined) return state
+      if (state?.owner !== undefined) return state
       const epoch = generation.value
       const failed = { value: false }
       for (const owner of [...owners.values()]) {
@@ -134,16 +128,6 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
       // An exception isn't a cached negative answer: retry a recovered predicate on the next preparation.
       if (!failed.value && generation.value === epoch) negative.add(key)
       return state
-    }),
-    reenroll: Effect.fn("ContextOwners.reenroll")(function* (sessionID) {
-      const state = yield* store.session(sessionID)
-      if (state?.releasedSeq === undefined) return { ok: false, reason: "not-released" } as const
-      const event = yield* bus.publish(AcfContextEvent.Reenrolled, { sessionID, owner: state.owner! })
-      const reset = yield* store.session(sessionID)
-      if (reset?.revision !== event.durable.seq) return { ok: false, reason: "not-released" } as const
-      clear()
-      failures.delete(sessionID)
-      return { ok: true } as const
     }),
   })
 })

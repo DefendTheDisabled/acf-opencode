@@ -13,17 +13,21 @@ import { testEffect } from "../../lib/effect"
 const it = testEffect(ContextFixture.layer)
 const rows = () => fixtureRows().filter((row) => ["msg_user", "msg_text", "msg_tail"].includes(row.message.id))
 
-it.effect("Q-AK readback follows enrollment, release and the cold re-enroll window without filtering readings", () =>
+// Lost evidence: this control used to drive release -> re-enroll -> cold re-enroll and then require the SECOND
+// enrollment's enrolledSeq to be past the first and to equal its revision, with earlier readings below it and a
+// delayed usage update unable to move an old row into it. Release and re-enroll are removed (CP-ocp-097 17.5), and
+// the only remaining way to enroll a second time is the P2-1 return (new enrolledSeq, owner state kept). That
+// second-enrollment readback is therefore owed to the return coverage in P2-1/P2-2, not invented here.
+it.effect("Q-AK readback follows the first enrollment and a cold restart without filtering readings", () =>
   Effect.gen(function* () {
     const host = yield* M1cAdapter.create(rows(), false)
-    const check = Effect.fn(function* (enrolledSeq?: number, released = false) {
+    const check = Effect.fn(function* (enrolledSeq?: number) {
       for (const presented of [false, true]) {
         const view = yield* ContextView.view(host.db, host.id, { presented, boundary: "latest" })
         expect(Object.hasOwn(view, "owner")).toBe(enrolledSeq !== undefined)
         expect(Object.hasOwn(view, "enrolledSeq")).toBe(enrolledSeq !== undefined)
         expect(view.owner).toBe(enrolledSeq === undefined ? undefined : "icm")
         expect(view.enrolledSeq).toBe(enrolledSeq)
-        expect(view.released).toBe(released)
       }
     })
     const usage = (assistantMessageID: SessionMessage.ID) =>
@@ -56,31 +60,22 @@ it.effect("Q-AK readback follows enrollment, release and the cold re-enroll wind
     const before = yield* host.release.readings(host.id, {})
     expect(before.find((reading) => reading.assistantMessageID === "msg_text")!.seq).toBeLessThan(first.enrolledSeq)
     expect(before.find((reading) => reading.assistantMessageID === measured)!.seq).toBeGreaterThan(first.enrolledSeq)
-    yield* host.release.release(host.id)
-    yield* check(first.enrolledSeq, true)
-    expect((yield* host.release.reenroll(host.id)).ok).toBe(true)
-    yield* check()
+    // A cold restart reads the same durable enrollment and the same readings, none filtered by enrollment.
     const cold = yield* M1cAdapter.restart(host)
-    yield* check()
-    const next = yield* cold.owners.enroll(cold.input)
-    if (!next) throw new Error("Expected next enrollment")
-    expect(next.enrolledSeq).toBeGreaterThan(first.enrolledSeq)
-    expect(next.enrolledSeq).toBe(next.revision)
-    yield* check(next.enrolledSeq)
+    yield* check(first.enrolledSeq)
     expect(yield* cold.release.readings(cold.id, {})).toEqual(before)
-    expect(before.every((reading) => reading.seq < next.enrolledSeq)).toBe(true)
-    // A delayed usage update does not move its old row into the new enrollment.
+    // A delayed usage update does not move its old row into the enrollment.
     yield* usage(SessionMessage.ID.make("msg_text"))
     expect(
       (yield* cold.release.readings(cold.id, {})).find((reading) => reading.assistantMessageID === "msg_text")!.seq,
-    ).toBeLessThan(next.enrolledSeq)
-    const current = yield* append("msg_qak_next_reading")
+    ).toBeLessThan(first.enrolledSeq)
+    const current = yield* append("msg_qak_cold_reading")
     expect(
       (yield* cold.release.readings(cold.id, {}))
-        .filter((reading) => reading.seq > next.enrolledSeq)
+        .filter((reading) => reading.seq > first.enrolledSeq)
         .map((reading) => reading.assistantMessageID),
-    ).toEqual([current])
-    yield* check(next.enrolledSeq)
+    ).toEqual([measured, current])
+    yield* check(first.enrolledSeq)
   }),
 )
 

@@ -8,6 +8,7 @@ import { SessionNotice } from "../../session/notice.js"
 import type { ContextOwners } from "./owners.js"
 import type { ContextStore } from "./store.js"
 import { ContextRecordTable } from "./sql.js"
+import { WARNING } from "./release.js"
 
 export const store = Effect.fn("ContextNotice.store")(function* (
   db: Database.Interface["db"],
@@ -16,7 +17,8 @@ export const store = Effect.fn("ContextNotice.store")(function* (
   state: ContextStore.SessionState | undefined,
   options: { readonly reused: boolean },
 ) {
-  if (!state?.owner || state.releasedSeq !== undefined) return { status: "skipped" } as const
+  // P2-1 merge: accept options.sessionID for no-row failing owns, and use durable owners.reason in text/key.
+  if (!state?.owner) return { status: "skipped" } as const
   const status = owners.status(state)
   if (status === "active") return { status: "skipped" } as const
   const live = yield* db
@@ -38,7 +40,7 @@ export const store = Effect.fn("ContextNotice.store")(function* (
     bus,
     state.sessionID,
     { producer: "acf.context", key: `${state.enrolledSeq}:${status}:${state.revision}`, kind: "context" },
-    `Context management is inactive (${reason}). Earlier management stays in force; no new decisions or overflow protection. Re-enable ${state.owner}, turn on automatic compaction, or run /compact.`,
+    `Context management is inactive (${reason}). Earlier management stays in force; no new decisions or overflow protection. ${WARNING}`,
     options,
   )
 })

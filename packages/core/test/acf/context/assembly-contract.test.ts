@@ -20,30 +20,34 @@ test("M2 assembly inventory includes every frozen case with no external hook or 
     steps: contracts.reduce((count, fixture) => count + fixture.steps.length, 0),
     imports: contracts.filter((fixture) => fixture.slice === "M3").length,
   }
-  expect(report.cases).toBe(155)
-  expect(report.steps).toBe(713)
+  expect(report.cases).toBe(162)
+  expect(report.steps).toBe(804)
   expect(report.imports).toBe(23)
   console.log(`ASSEMBLY_INVENTORY ${JSON.stringify(report)}`)
 })
 
-// One native run: actual M3 commits and actual M2 preparation operations, no external steps.
+// P2 assembly owns the ten Part2 drivers. Until all slices are joined, those exact identities fail openly;
+// no external fake pass or skip is substituted for native evidence.
+// Other cases use actual M3 commits and actual M2 preparation operations, no external steps.
 // The three user/synthetic content edits retain the disclosed internal native guard stimulus, not public edit ingress.
 for (const fixture of contracts)
-  it.effect(`assembled real C0 ${fixture.file}/${fixture.name}`, () =>
-    Effect.gen(function* () {
-      const external: Array<{ index: number; op: string }> = []
-      const result = yield* M1cAdapter.run(fixture, {
-        assembly: true,
-        m2a: true,
-        internalGuard: true,
-        external: (index, op) => {
-          external.push({ index, op })
-        },
-      })
-      expect(result.name).toBe(fixture.name)
-      if (fixture.name === "drop-emptied-row") expect(result.labelOnly).toBe(1)
-      expect(external).toEqual([])
-    }),
+  it.effect(
+    `${fixture.slice === "Part2" ? "BLOCKED by P2 assembly (not fixture pass)" : "assembled real C0"} ${fixture.file}/${fixture.name}`,
+    () =>
+      Effect.gen(function* () {
+        const external: Array<{ index: number; op: string }> = []
+        const result = yield* M1cAdapter.run(fixture, {
+          assembly: true,
+          m2a: true,
+          internalGuard: true,
+          external: (index, op) => {
+            external.push({ index, op })
+          },
+        })
+        expect(result.name).toBe(fixture.name)
+        if (fixture.name === "drop-emptied-row") expect(result.labelOnly).toBe(1)
+        expect(external).toEqual([])
+      }),
   )
 
 // Separate test scopes give the same fixed-ID scenario a fresh native DB, not a duplicate-session failure.

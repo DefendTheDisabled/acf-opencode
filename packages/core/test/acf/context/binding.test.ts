@@ -9,21 +9,19 @@ import { testEffect } from "../../lib/effect"
 
 const it = testEffect(ContextFixture.layer)
 
-// Complete TEST implementations of the reader/lifecycle pieces, not production M1b/M1c acceptance.
-const view: View = { revision: 0, released: false, rows: [], records: [], commits: [], template: null }
+// Complete TEST implementations of the reader pieces, not production M1b/M1c acceptance.
+const view: View = { revision: 0, rows: [], records: [], commits: [], template: null }
 const shared: ContextBinding.Input["shared"] = {
   view: () => Effect.succeed(view),
   bodies: () => Effect.succeed([]),
   readings: () => Effect.succeed([]),
-  release: () => Effect.void,
 }
 
 const complete = (input: ContextBinding.Input) => {
-  // @ts-expect-error Joint M1 composition must supply the release implementation too, not a partial facade.
+  // @ts-expect-error Joint M1 composition must supply every reader (here: readings), not a partial facade.
   const missing: ContextBinding.Input["shared"] = {
     view: input.shared.view,
     bodies: input.shared.bodies,
-    readings: input.shared.readings,
   }
   return missing
 }
@@ -66,7 +64,7 @@ it.effect("per-plugin binding uses actual caller authority and activation scope 
   }),
 )
 
-it.effect("binding forwards complete reader/lifecycle methods unchanged and reenrolls through actual owners", () =>
+it.effect("binding forwards complete reader methods unchanged", () =>
   Effect.gen(function* () {
     const fixture = yield* ContextFixture.seed()
     const scope = yield* Effect.acquireRelease(Scope.make(), (scope) => Scope.close(scope, Exit.void))
@@ -77,15 +75,6 @@ it.effect("binding forwards complete reader/lifecycle methods unchanged and reen
     expect(domain.view).toBe(shared.view)
     expect(domain.bodies).toBe(shared.bodies)
     expect(domain.readings).toBe(shared.readings)
-    expect(domain.release).toBe(shared.release)
-    expect(domain.reenroll).toBe(fixture.owners.reenroll)
-    yield* domain.register(ContextFixture.registration())
-    yield* fixture.owners.enroll(fixture.input)
-    expect(yield* domain.reenroll(fixture.id)).toEqual({ ok: false, reason: "not-released" })
-    yield* ContextFixture.release(fixture)
-    expect(yield* domain.reenroll(fixture.id)).toEqual({ ok: true })
-    expect((yield* fixture.store.session(fixture.id))?.owner).toBeUndefined()
-    expect((yield* fixture.store.session(fixture.id))?.releasedSeq).toBeUndefined()
   }),
 )
 

@@ -60,7 +60,9 @@ const records = (): ContextRecord[] => [
   { kind: "dropItem", id: "d", target: { messageID: target, callID: "c2" }, unit: "c" },
 ]
 
-for (const stock of ["unenrolled", "released", "null-template"] as const) {
+// The former "released" variant is removed with release itself: a stored released marker no longer selects the stock
+// loader. A legacy row is treated as owned and presented, so its stock equivalence is not a property to assert here.
+for (const stock of ["unenrolled", "null-template"] as const) {
   it.effect(`default loaders are stock-equal: ${stock}`, () =>
     Effect.gen(function* () {
       const input = rows().map((row) =>
@@ -74,10 +76,8 @@ for (const stock of ["unenrolled", "released", "null-template"] as const) {
           sessionID: host.sessionID,
           owner: "icm",
           api: 1,
-          template: stock === "released" ? template : null,
+          template: null,
         })
-      if (stock === "released")
-        yield* host.bus.publish(AcfContextEvent.Released, { sessionID: host.sessionID, owner: "icm" })
       for (const boundary of [a, b, "latest", "local"] as const) {
         const raw = yield* SessionHistory.messageEntries(host.db, host.sessionID, boundary)
         const expected = raw.map((row) => row.message)
