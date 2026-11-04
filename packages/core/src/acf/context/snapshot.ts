@@ -213,7 +213,7 @@ export const write = Effect.fn("ContextSnapshot.write")(function* (
       .run()
       .pipe(Effect.orDie)
   const watermark = fork
-    ? inherited
+    ? Math.max(inherited, snapshot.session.enrolled_seq)
     : Math.max(
         snapshot.seqs.reduce((seq, row) => Math.max(seq, row.seq), revision),
         inherited,

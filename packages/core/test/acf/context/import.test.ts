@@ -50,14 +50,14 @@ const snapshot = Effect.fn(function* (host: M1cAdapter.Host) {
   }
 })
 
-test("M3 census: every frozen case (7+7+1+6), with no skipped/arranged import", () => {
+test("M3 census: every frozen case (7+7+1+8), with no skipped/arranged import", () => {
   expect(M1cAdapter.sources.map((source) => source.cases.filter((item) => item.slice === "M3").length)).toEqual([
-    7, 7, 1, 6,
+    7, 7, 1, 8,
   ])
-  expect(contracts).toHaveLength(21)
+  expect(contracts).toHaveLength(23)
 })
 test("M3 frozen expectations also pass on the unchanged C0 fake", async () => {
-  expect((await runContracts(fakeAdapter(), "M3")).passed).toHaveLength(21)
+  expect((await runContracts(fakeAdapter(), "M3")).passed).toHaveLength(23)
 })
 for (const fixture of contracts)
   it.effect(`real-Core M3 frozen/${fixture.name}`, () => M1cAdapter.run(fixture, { assembly: true }))
@@ -88,6 +88,11 @@ it.effect(
       const state = yield* host.store.session(host.id)
       expect(state?.owner).toBe("icm")
       expect(state?.enrolledSeq).toBe(result.revision)
+      for (const presented of [false, true])
+        expect(yield* ContextView.view(host.db, host.id, { presented, boundary: "latest" })).toMatchObject({
+          owner: "icm",
+          enrolledSeq: result.revision,
+        })
       expect(state?.state).toEqual(batch(0).state)
       expect(state?.template).toEqual(owner.input.labels ?? null)
       expect(

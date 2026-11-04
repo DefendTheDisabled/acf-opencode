@@ -133,6 +133,12 @@ it.effect("M2 assembly roundtrips M3 records and nonmonotonic map, then forks wi
     )
     expect(presentation.labels.find((label) => label.messageID === last)?.text).toBe("\n[msg0778]")
     const source = yield* transfer.export({ sessionID: f.id })
+    const enrolledSeq = source.acfContext!.session.enrolled_seq
+    for (const presented of [false, true])
+      expect(yield* ContextView.view(f.db, f.id, { presented, boundary: "latest" })).toMatchObject({
+        owner: "icm",
+        enrolledSeq,
+      })
     expect(source.acfContext?.records.map((record) => [record.id, record.unit, record.anchor_seq])).toEqual([
       ["m3c", null, f.first.durable.seq],
       ["m3o", "m3c", f.first.durable.seq],
@@ -141,6 +147,11 @@ it.effect("M2 assembly roundtrips M3 records and nonmonotonic map, then forks wi
     const data = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(source))
     yield* sessions.remove(f.id)
     yield* transfer.import({ data, location: data.info.location })
+    for (const presented of [false, true])
+      expect(yield* ContextView.view(f.db, f.id, { presented, boundary: "latest" })).toMatchObject({
+        owner: "icm",
+        enrolledSeq,
+      })
     equal(
       yield* ContextSnapshot.read(f.db, f.id),
       source.acfContext,

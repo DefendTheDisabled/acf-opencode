@@ -133,7 +133,7 @@ export const view = Effect.fn("ContextView.view")(function* (
             : (yield* ContextPopulation.select(db, sessionID, options.boundary, raw)).population
         return {
           revision: state?.revision ?? 0,
-          ...(state?.owner ? { owner: state.owner } : {}),
+          ...(state?.owner ? { owner: state.owner, enrolledSeq: state.enrolledSeq } : {}),
           released: state?.releasedSeq !== undefined,
           ...(state?.fork ? { fork: state.fork } : {}),
           ...(population ? { population } : {}),

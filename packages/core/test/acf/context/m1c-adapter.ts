@@ -200,6 +200,7 @@ export const view = Effect.fn(function* (host: Host, bodies = false) {
   return {
     revision: state?.revision ?? 0,
     owner: state?.owner,
+    ...(state?.owner ? { enrolledSeq: state.enrolledSeq } : {}),
     released: state?.releasedSeq !== undefined,
     fork: state?.fork,
     state: state?.state,
@@ -576,7 +577,7 @@ export const fork = Effect.fn(function* (host: Host, input: ForkInput) {
   equal(child.events[0], fact, "actual owner callback receives projected fact")
   if (input.failCallback)
     equal(child.owners.status(yield* child.store.session(child.id)), "failing", "failed native callback")
-  return { host: child, watermark }
+  return { host: child, watermark, reservation: Math.max(watermark, after.enrolledSeq ?? 0) }
 })
 
 /** Service restart, same native SQLite DB: closes old callbacks, reconstructs services, never copies context tables. */
@@ -599,6 +600,8 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       fixture.enroll !== false,
     ),
     watermark: undefined as number | undefined,
+    reservation: undefined as number | undefined,
+    enrollment: undefined as number | undefined,
     retirements: new Map<string, unknown>(),
     floor: undefined as FloorOutcome | undefined,
   }
@@ -749,11 +752,17 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       const result = yield* fork(host, step.input as ForkInput)
       state.host = result.host
       state.watermark = result.watermark
+      state.reservation = result.reservation
       counts.forks++
       continue
     }
     if (step.op === "advanced") {
-      equal((yield* host.store.session(host.id))!.revision > state.watermark!, true, name)
+      if (state.watermark === undefined) throw new Error(`${name}: capture a fork watermark first`)
+      equal(
+        (yield* host.store.session(host.id))!.revision > (state.reservation ?? state.watermark),
+        true,
+        `${name}: child revision advances past the inherited context/enrollment reservation`,
+      )
       counts.assertions++
       continue
     }
@@ -892,8 +901,11 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           .where(and(eq(SessionMessageTable.session_id, host.id), eq(SessionMessageTable.id, input.assistantMessageID)))
           .run()
       equal((yield* host.raw.message(input.assistantMessageID))?.message.type, "assistant", "native S10 row")
+      // Witness this write without assuming it is the session's only usage reading.
       match(
-        yield* host.release.readings(host.id, {}),
+        (yield* host.release.readings(host.id, {})).filter(
+          (reading) => reading.assistantMessageID === input.assistantMessageID,
+        ),
         [{ ...input, seq: (yield* rows(host)).find((row) => row.message.id === input.assistantMessageID)!.seq }],
         "native S10/binding join",
       )
@@ -909,6 +921,57 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       const result = yield* host.release.reenroll(host.id)
       match(result, step.expect, name)
       if (!result.ok) equal(yield* snapshot(host), before, "nonreleased reenroll changes nothing")
+      continue
+    }
+    // Q-AK is a pure assertion over public native readback; it adds no domain/driver API or reading filter.
+    if (step.op === "enrollment") {
+      const input = step.input as {
+        readonly phase: "absent" | "current" | "same" | "newer"
+        readonly before?: readonly string[]
+        readonly after?: readonly string[]
+        readonly forked?: readonly string[]
+      }
+      equal(["absent", "current", "same", "newer"].includes(input.phase), true, `${name}: known phase`)
+      const raw = yield* ContextView.view(host.db, host.id, { presented: false })
+      const shown = yield* ContextView.view(host.db, host.id, { presented: true, boundary: "local" })
+      for (const view of [raw, shown])
+        equal(Object.hasOwn(view, "enrolledSeq"), Object.hasOwn(view, "owner"), `${name}: exact field presence`)
+      equal(raw.owner, shown.owner, `${name}: raw/presented owner`)
+      equal(raw.enrolledSeq, shown.enrolledSeq, `${name}: raw/presented enrollment`)
+      if (input.phase === "absent") {
+        equal(Object.hasOwn(raw, "owner"), false, `${name}: no owner or enrollment field`)
+        counts.assertions++
+        continue
+      }
+      equal(raw.owner !== undefined, true, `${name}: enrolled owner`)
+      const seq = raw.enrolledSeq!
+      equal(Number.isInteger(seq) && seq >= 0, true, `${name}: durable enrollment seq`)
+      if (input.phase === "current") equal(seq, raw.revision, `${name}: same enrollment event durable seq`)
+      if (input.phase === "same") equal(seq, state.enrollment, `${name}: retained enrollment seq`)
+      if (input.phase === "newer") {
+        equal(state.enrollment !== undefined, true, `${name}: previous enrollment required`)
+        equal(seq > state.enrollment!, true, `${name}: next enrollment advances`)
+      }
+      const readings = yield* host.release.readings(host.id, {})
+      for (const [ids, after] of [
+        [input.before, false],
+        [input.after, true],
+      ] as const)
+        for (const id of ids ?? []) {
+          const reading = readings.find((reading) => reading.assistantMessageID === id)
+          equal(reading !== undefined, true, `${name}: reading remains available for ${id}`)
+          equal(reading!.seq > seq, after, `${name}: reading enrollment membership ${id}`)
+          if (after && raw.fork && !input.forked?.includes(id))
+            equal(reading!.seq > raw.fork.through, true, `${name}: new child reading beyond fork cut`)
+        }
+      for (const id of input.forked ?? []) {
+        const reading = readings.find((reading) => reading.assistantMessageID === id)
+        equal(raw.fork !== undefined && reading !== undefined, true, `${name}: fork reading exists`)
+        equal(reading!.seq > seq, true, `${name}: copied reading passes enrollment test`)
+        equal(reading!.seq <= raw.fork!.through, true, `${name}: copied reading still excluded by fork.through`)
+      }
+      state.enrollment = seq
+      counts.assertions++
       continue
     }
     if (step.op === "enroll") {

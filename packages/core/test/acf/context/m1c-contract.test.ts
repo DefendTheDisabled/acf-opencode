@@ -22,12 +22,12 @@ const blocked = new Map([
   ["repeated-retirement-never-weakens-content-changed-state", "retire(old)"],
 ])
 
-test("M1c frozen fixture inventory is exact (2 + 4 + 4 + 25), no dropped/duplicated cases", () => {
+test("M1c frozen fixture inventory is exact (2 + 4 + 4 + 28), no dropped/duplicated cases", () => {
   expect(M1cAdapter.sources.map((source) => source.cases.filter((fixture) => fixture.slice === "M1c").length)).toEqual([
-    2, 4, 4, 25,
+    2, 4, 4, 28,
   ])
-  expect(M1cAdapter.contracts).toHaveLength(35)
-  expect(new Set(M1cAdapter.contracts.map((fixture) => fixture.name)).size).toBe(35)
+  expect(M1cAdapter.contracts).toHaveLength(38)
+  expect(new Set(M1cAdapter.contracts.map((fixture) => fixture.name)).size).toBe(38)
 })
 
 for (const fixture of M1cAdapter.contracts) {
