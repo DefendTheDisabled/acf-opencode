@@ -9,10 +9,18 @@ export const names = ["plugin", "plugins"] as const
 export const discover = Effect.fn("PluginSourceDirectory.discover")(function* (
   fs: FSUtil.Interface,
   directory: string,
+  unreadable?: (directory: string) => void,
 ) {
   const children = (yield* Effect.forEach(names, (source) =>
     fs.readDirectoryEntries(path.join(directory, source)).pipe(
-      Effect.orElseSucceed(() => []),
+      Effect.orElseSucceed((error) => {
+        const missing =
+          error._tag === "FileSystemError"
+            ? error.cause instanceof Error && "code" in error.cause && error.cause.code === "ENOENT"
+            : error.reason._tag === "NotFound"
+        if (!missing) unreadable?.(path.join(directory, source))
+        return []
+      }),
       Effect.map((entries) => entries.map((entry) => ({ ...entry, target: path.join(directory, source, entry.name) }))),
     ),
   ))
@@ -24,8 +32,13 @@ export const discover = Effect.fn("PluginSourceDirectory.discover")(function* (
       if (entry.type === "file" && source) return Option.some(entry.target)
       if (entry.type === "directory") return Option.some(entry.target)
       if (entry.type !== "symlink") return Option.none<string>()
-      if (source && (yield* fs.isFile(entry.target))) return Option.some(entry.target)
-      if (yield* fs.isDir(entry.target)) return Option.some(entry.target)
+      const target = yield* fs.stat(entry.target).pipe(
+        Effect.orElseSucceed(() => {
+          unreadable?.(entry.target)
+          return undefined
+        }),
+      )
+      if (target?.type === "Directory" || (source && target?.type === "File")) return Option.some(entry.target)
       return Option.none<string>()
     }),
   )
