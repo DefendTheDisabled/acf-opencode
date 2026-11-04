@@ -8,7 +8,9 @@ import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { Effect, Scope } from "effect"
 
 export type Revision = number
-/** Shared mechanism: a changed meaning needs another major; additive capabilities are named features. */
+/** Shared mechanism: a changed meaning needs another major; additive capabilities are named features.
+ * Presentation-changing record additions require a new kind or a new major, never an optional field on an
+ * existing kind. Optional record fields carry only non-presentation information. */
 export interface ContextApi {
   readonly major: number
   readonly features: readonly string[]
@@ -79,7 +81,9 @@ interface RecordBase {
 type ReplacementLifetime =
   | { readonly recoverable?: false; readonly unit?: string }
   | { readonly recoverable: true; readonly unit?: never }
-/** Shared mechanism: generic omissions, insertions, replacements and whole-call/carrier hiding. */
+/** Shared mechanism: generic omissions, insertions, replacements and whole-call/carrier hiding.
+ * A presentation-changing addition must be a new record kind or a new major, never an optional field on an
+ * existing kind. Optional fields carry only non-presentation information, so older decoders may ignore them. */
 export type ContextRecord = RecordBase &
   (
     | {
@@ -176,6 +180,8 @@ export type RejectionCode =
   | "stale-base"
   /** Shared mechanism / host integrity: only the session's owner may write its records. */
   | "not-owner"
+  /** Host integrity: refuse all writes, including state-only commits, while a handover selects native history. */
+  | "handed-over"
   /** Host integrity: an author must be an existing eligible host row/item. */
   | "unknown-author"
   /** Host integrity: targets and anchors must exist. */
@@ -476,6 +482,8 @@ export interface RegisterInput {
   readonly requires?: readonly string[]
   /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
    * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
+   * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
+   * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Effect.Effect<boolean>
   readonly labels?: LabelTemplate | null

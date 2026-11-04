@@ -5053,6 +5053,10 @@
             "labels": []
           }
         },
+        { "op": "configure", "input": { "owns": "throw" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "owner": "icm", "mode": "native", "status": "failing" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
         { "op": "configure", "input": { "owns": true } },
         { "op": "enroll", "expect": true },
         { "op": "enrollment", "input": { "phase": "newer", "before": ["msg_handover_5_7", "msg_handover_5_8"] } },
@@ -5247,6 +5251,133 @@
           "op": "view",
           "expect": { "revision": 4, "rows": [{ "id": "msg_user" }, { "id": "msg_text" }, { "id": "msg_tools" }] }
         }
+      ]
+    },
+    {
+      "name": "part2-handed-over-commits-are-atomic-refusals-and-the-handover-race-is-stale",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "before handover" }
+          },
+          "expect": { "ok": true, "revision": 5 }
+        },
+        { "op": "handover", "input": { "eventID": "evt_refusal" }, "expect": { "boundary": { "seq": 6 } } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        {
+          "op": "commit",
+          "base": 5,
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "raced handover" }
+          },
+          "expectCodes": ["stale-base"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "denied", "anchor": "msg_user", "text": "latent edit" }]
+          },
+          "expectCodes": ["handed-over"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "denied state-only" }
+          },
+          "expectCodes": ["handed-over"]
+        },
+        {
+          "op": "commit",
+          "caller": "other",
+          "input": { "author": { "kind": "operator" }, "records": [] },
+          "expectCodes": ["not-owner"]
+        },
+        {
+          "op": "view",
+          "expect": {
+            "revision": 6,
+            "records": [],
+            "state": { "blob": "before handover" },
+            "commits": [{ "revision": 5 }]
+          }
+        },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "return", "expect": true },
+        { "op": "enrollment", "input": { "phase": "newer" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "after-return", "anchor": "msg_user", "text": "accepted" }],
+            "state": { "version": 1, "blob": "after return" }
+          },
+          "expect": { "ok": true, "revision": 10 }
+        },
+        { "op": "view", "expect": { "records": [{ "id": "after-return" }], "state": { "blob": "after return" } } },
+        { "op": "revert", "boundary": 6 },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "handover", "input": { "eventID": "evt_refusal_again" }, "expect": { "boundary": { "seq": 12 } } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "denied after second handover" }
+          },
+          "expectCodes": ["handed-over"]
+        },
+        { "op": "status", "expect": { "mode": "native" } },
+        { "op": "view", "expect": { "revision": 12, "records": [], "state": { "blob": "after return" } } }
+      ]
+    },
+    {
+      "name": "part2-owns-failures-gate-managed-without-enrolling-and-retry-before-acceptance",
+      "slice": "Part2",
+      "enroll": false,
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "native" } },
+        { "op": "configure", "input": { "owns": "timeout" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "managed" } },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        { "op": "configure", "input": { "owns": "throw" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "managed", "status": "failing" } },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "enroll", "expect": true },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "current" } },
+        { "op": "configure", "input": { "owns": "timeout" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": "throw" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "failing" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "native" } },
+        { "op": "enrollment", "input": { "phase": "same" } }
       ]
     }
   ]

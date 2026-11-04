@@ -2,12 +2,21 @@ import type { RecordView, SeqInterval } from "./acf-context-types.js"
 
 export type * from "./acf-context-types.js"
 
-/** Shared mechanism: the ACF context API major, independent of the OpenCode base version. */
+/** Shared mechanism: the ACF context API major, independent of the OpenCode base version.
+ * Presentation-changing record additions need a new kind or a new major, never an optional field on an existing
+ * kind. Optional record fields carry only non-presentation information. */
 export const CONTEXT_API_VERSION = 1
 /** Shared mechanism: everything in the first publication is baseline; later optional additions get names. */
 export const CONTEXT_API_FEATURES: readonly string[] = Object.freeze([])
 /** Host integrity: asynchronous wait budgets in ms; they cannot pre-empt synchronous owner work. */
-export const HOOK_BUDGETS = { preRender: 50, project: 100, floor: 100, prepared: 25, lifecycle: 1000 } as const
+export const HOOK_BUDGETS = {
+  owns: 50,
+  preRender: 50,
+  project: 100,
+  floor: 100,
+  prepared: 25,
+  lifecycle: 1000,
+} as const
 
 export const contains = (intervals: readonly SeqInterval[], seq: number) =>
   intervals.some((item) => item.lo <= seq && seq <= item.hi)

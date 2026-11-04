@@ -24,6 +24,8 @@ const id = (value: string) => value as SessionMessage.ID
 export async function runControls() {
   const passed: string[] = []
   const rows = fixtureRows().filter((row) => row.seq <= 25)
+  equal(shared.HOOK_BUDGETS.owns, 50, "the real owns wait budget is 50 ms")
+  equal(promise.HOOK_BUDGETS === shared.HOOK_BUDGETS, true, "both SDK forms export the same budget object")
   equal(
     {
       contains: contains === shared.contains,
@@ -551,7 +553,7 @@ export async function runControls() {
   equal(unreadable.drive.snapshot(), corrupted, "the failed decode retains every stored record")
   passed.push("unknown stored record refuses presentation with incompatible status, without dropping data")
 
-  const eligibility = createFake(rows, { sessionID: SESSION, ownsBudget: 2 })
+  const eligibility = createFake(rows, { sessionID: SESSION })
   const checks = { count: 0, declines: 0, throws: true }
   await eligibility.domain.register({
     ...owner.registration,
@@ -583,8 +585,9 @@ export async function runControls() {
   equal(checks.count, 5, "a recovered predicate is consulted")
   await eligibility.domain.register({ ...owner.registration, owns: () => new Promise<boolean>(() => {}) })
   await eligibility.drive.enroll(facts())
-  equal(eligibility.drive.status().status, "failing", "explicit fake owns wait overrun is failure")
+  equal(eligibility.drive.status().status, "active", "owns wait overrun preserves the active status")
   equal(eligibility.drive.status().mode, "managed", "timeout is not decline")
+  equal(eligibility.drive.warnings(), [{ hook: "owns", budget: 50 }], "owns overrun records a warning")
   await eligibility.domain.register({
     ...owner.registration,
     owns: async () => {
@@ -623,9 +626,108 @@ export async function runControls() {
     { text: "native echo " },
     "stored template resumes stripping after return",
   )
-  passed.push("owns input/generation caching, throw/explicit-timeout distinction, one handover and return")
+  passed.push("owns input/generation caching, throw/real-budget timeout distinction, one handover and return")
 
-  const reload = createFake(rows, { sessionID: SESSION })
+  for (const enrolled of [false, true]) {
+    for (const outcome of [false, "throw", "timeout"] as const) {
+      const subject = createFake(rows, { sessionID: SESSION })
+      await subject.domain.register(owner.registration)
+      if (enrolled) await subject.drive.enroll(facts())
+      const action: { value: boolean | "throw" | "timeout"; count: number; finish: ((value: boolean) => void)[] } = {
+        value: outcome,
+        count: 0,
+        finish: [],
+      }
+      await subject.domain.register({
+        ...owner.registration,
+        owns: async () => {
+          action.count++
+          if (action.value === "throw") throw new Error("owns failed")
+          if (action.value === "timeout") return new Promise<boolean>((resolve) => action.finish.push(resolve))
+          return action.value
+        },
+      })
+      const before = subject.drive.snapshot()
+      const status = subject.drive.status().status
+      equal(await subject.drive.enroll(facts()), false, "a decline or failed predicate does not enroll")
+      if (outcome === false) {
+        equal(subject.drive.status().mode, "native", "explicit false selects native with or without a context row")
+        equal(subject.drive.status().enrolled, enrolled, "decline does not create or remove the durable owner")
+        const declined = subject.drive.snapshot()
+        await subject.drive.enroll(facts())
+        equal(action.count, 1, "false is cached in both enrollment states")
+        equal(subject.drive.snapshot(), declined, "a cached decline has no new side effect")
+        continue
+      }
+      equal(subject.drive.snapshot(), before, "owns failure changes no durable field, row, revision or clock")
+      equal(subject.drive.status().enrolled, enrolled, "failed owns does not enroll an empty context")
+      equal(subject.drive.status().mode, "managed", "owns failure blocks native compaction in both enrollment states")
+      equal(subject.drive.status().status, outcome === "throw" ? "failing" : status, "throw and overrun differ")
+      await subject.drive.enroll(facts())
+      equal(action.count, 2, "neither throw nor timeout is cached")
+      equal(subject.drive.snapshot(), before, "retrying a failure still changes no durable state")
+      equal(
+        subject.drive.warnings(),
+        outcome === "timeout"
+          ? [
+              { hook: "owns", budget: 50 },
+              { hook: "owns", budget: 50 },
+            ]
+          : [],
+        "each owns overrun warns at the real budget",
+      )
+      for (const finish of action.finish) finish(false)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      equal(subject.drive.status().mode, "managed", "late false after a timeout is discarded, not a decline")
+      equal(subject.drive.snapshot(), before, "late owns results cannot publish a handover")
+      action.value = true
+      equal(
+        await subject.drive.enroll(facts()),
+        !enrolled,
+        "a later true enrolls only the previously unenrolled session",
+      )
+      equal(action.count, 3, "recovery is asked of the same registration after either failure")
+      equal(subject.drive.status(), { enrolled: true, owner: "icm", status: "active", mode: "managed" }, "recovery")
+    }
+  }
+  passed.push(
+    "real owns50ms false/throw/timeout matrix, no durable failure effects, late discard and same-generation recovery",
+  )
+
+  const inputs = createFake(rows, { sessionID: SESSION })
+  const counts = { declined: 0, failed: 0, timeout: false }
+  const previous = await inputs.domain.register(owner.registration)
+  await inputs.domain.register({
+    ...owner.registration,
+    owns: async (_session, _agent, model) => {
+      if (model.id === "declined") {
+        counts.declined++
+        return false
+      }
+      counts.failed++
+      if (counts.timeout) return new Promise<boolean>(() => {})
+      throw new Error("model-specific owns failure")
+    },
+  })
+  const declined = { ...facts(), model: { id: "declined", providerID: "test" } as PreRenderFacts["model"] }
+  await inputs.drive.enroll(declined)
+  equal(inputs.drive.status().mode, "native", "declined input selects native")
+  await inputs.drive.enroll(facts())
+  equal(inputs.drive.status().mode, "managed", "another input's false cannot leak into a failed resolution")
+  await previous.dispose()
+  equal(inputs.drive.status().mode, "managed", "a stale disposer cannot clear the replacement's failed-resolution gate")
+  await inputs.drive.enroll(declined)
+  equal(inputs.drive.status().mode, "native", "a cached false resets a previous failed-resolution gate")
+  equal(counts.declined, 1, "a stale disposer does not clear the replacement's cached false")
+  await inputs.drive.enroll(facts())
+  equal(counts.failed, 2, "the failing input is asked again")
+  counts.timeout = true
+  await inputs.drive.enroll(facts())
+  equal(inputs.drive.status().status, "failing", "owns timeout also preserves an already-failing status")
+  equal(inputs.drive.status().mode, "managed", "timeout retains the no-row managed gate")
+  passed.push("owns gate is the latest input's resolution, cache hits reset it and stale disposal cannot clear it")
+
+  const reload = createFake(rows, { sessionID: SESSION, budgets: { owns: 5000 } })
   await reload.domain.register(owner.registration)
   await reload.drive.enroll(facts())
   const signal = { start: () => {}, finish: (_value: boolean) => {} }
@@ -650,6 +752,76 @@ export async function runControls() {
   equal(reload.drive.status().mode, "managed", "a stale generation's false is not a decline")
   equal(reload.drive.snapshot().rows.length, rows.length, "stale owns result writes no handover")
   passed.push("registration replacement invalidates a pending old-generation decline")
+
+  const obsolete = createFake(rows, { sessionID: SESSION, budgets: { owns: 5000 } })
+  await obsolete.domain.register(owner.registration)
+  await obsolete.drive.enroll(facts())
+  const signals = { old: () => {}, fail: (_error: Error) => {}, current: () => {}, finish: (_value: boolean) => {} }
+  const old = new Promise<void>((resolve) => {
+    signals.old = resolve
+  })
+  const current = new Promise<void>((resolve) => {
+    signals.current = resolve
+  })
+  await obsolete.domain.register({
+    ...owner.registration,
+    owns: () => {
+      signals.old()
+      return new Promise<boolean>((_resolve, reject) => {
+        signals.fail = reject
+      })
+    },
+  })
+  const resolvingOld = obsolete.drive.enroll(facts())
+  await old
+  await obsolete.domain.register({
+    ...owner.registration,
+    owns: () => {
+      signals.current()
+      return new Promise<boolean>((resolve) => {
+        signals.finish = resolve
+      })
+    },
+  })
+  signals.fail(new Error("obsolete owns throw"))
+  await current
+  equal(obsolete.drive.status().status, "active", "stale throw cannot mark the replacement failing while it decides")
+  signals.finish(true)
+  equal(await resolvingOld, false, "the replacement was asked and the existing enrollment is retained")
+  passed.push("stale owns failure is discarded before status settlement, not merely before caching or decline")
+
+  const disposed = createFake(rows, { sessionID: SESSION, budgets: { owns: 5000 } })
+  const disposing = { count: 0, start: () => {}, fail: (_error: Error) => {} }
+  const waiting = new Promise<void>((resolve) => {
+    disposing.start = resolve
+  })
+  const disposable = await disposed.domain.register({
+    ...owner.registration,
+    owns: () => {
+      disposing.count++
+      if (disposing.count === 1) throw new Error("initial owns failure")
+      disposing.start()
+      return new Promise<boolean>((_resolve, reject) => {
+        disposing.fail = reject
+      })
+    },
+  })
+  const unchanged = disposed.drive.snapshot()
+  await disposed.drive.enroll(facts())
+  equal(disposed.drive.status().mode, "managed", "failed no-row resolution sets the transient gate")
+  const interrupted = disposed.drive.enroll(facts())
+  await waiting
+  await disposable.dispose()
+  disposing.fail(new Error("disposed owns failure"))
+  await interrupted
+  equal(disposing.count, 2, "the disposed predicate was genuinely pending after an uncached failure")
+  equal(
+    disposed.drive.status(),
+    { enrolled: false, status: "failing", mode: "native" },
+    "current disposal clears the gate; a stale result cannot set it again without a registration",
+  )
+  equal(disposed.drive.snapshot(), unchanged, "dispose and its late result change no durable state")
+  passed.push("current disposal clears a no-row gate before a stale pending failure, leaving no-owner native")
 
   // These are decoded presentation facts, not extra stored JSON fixture rows. The head recent text is the
   // upstream withRecentText output; materialization must preserve it without rebuilding it from keepID.
@@ -905,7 +1077,7 @@ export async function runControls() {
   await slow.drive.preRender(facts())
   equal(slow.drive.status().status, "failing", "throw degrades status")
   await slow.drive.preRender(facts())
-  equal(slow.drive.status().status, "failing", "timeout degrades status")
+  equal(slow.drive.status().status, "failing", "preRender timeout leaves an already-failing status unchanged")
   await slow.drive.lifecycle({
     type: "revert",
     sessionID: SESSION,
@@ -932,6 +1104,27 @@ export async function runControls() {
     attempt: 1,
     request,
     sources: new Map(),
+  }
+  for (const hook of ["project", "floor", "prepared", "lifecycle"] as const) {
+    const protection = createFake(rows, { sessionID: SESSION, budgets: { [hook]: 2 } })
+    const unavailable = scripted({ [hook]: [{ kind: "timeout" }] })
+    await protection.domain.register(unavailable.registration)
+    await protection.drive.enroll(facts())
+    if (hook === "project") await protection.drive.project(project)
+    if (hook === "floor")
+      await protection.drive.floor({ mode: "prepare", sessionID: SESSION, revision: 0, projected: 0, tailSeq: 25 })
+    if (hook === "prepared")
+      await protection.drive.prepared({
+        sessionID: SESSION,
+        assistantMessageID: id("msg_next"),
+        revision: 0,
+        attempt: 1,
+        boundary: "local",
+        request,
+      })
+    if (hook === "lifecycle") await protection.drive.lifecycle({ type: "reconcile", sessionID: SESSION })
+    equal(protection.drive.status().status, "failing", `${hook} timeout still fails; only owns/preRender are warn-only`)
+    equal(protection.drive.warnings(), [{ hook, budget: 2 }], "other hook timeouts also warn")
   }
   await slow.drive.project(project)
   equal(
@@ -1007,6 +1200,8 @@ export async function runControls() {
     hooks: { ...delayedOwner.registration.hooks, preRender },
   })
   await delayed.drive.preRender(facts())
+  equal(delayed.drive.status().status, "active", "preRender overrun from active does not announce inactivity")
+  equal(delayed.drive.warnings(), [{ hook: "preRender", budget: 2 }], "preRender overrun warns")
   const before = await delayed.domain.view(SESSION, { presented: false })
   await delayed.domain.commit(SESSION, {
     base: before.revision,

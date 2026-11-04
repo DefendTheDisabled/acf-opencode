@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 Part 2, v0.46 at 733344a0: caller-bound single Location owner, major/features, removals, rule classes, monotone append and handover/return; follows aaebf606f5 without rebasing",
+  "contract": "CP-ocp-097 Part 2 follow-up, v0.47 section17.15 at99eabb8e: handed-over commit refusal, shared owns50ms wrapper/failure/gate rules and non-presentation-only optional record fields; follows f24ace1c49 without rebasing",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -29,13 +29,13 @@
   "revert_waiting_synthetics": "LifecycleEvent.revert requires droppedSyntheticIDs beside deletedAssistantIDs. It lists every waiting synthetic entry deleted by that same revert (enqueued_seq >= boundary), unfiltered by producer; [] when none. boundary is the first deleted seq. The shared declaration is exported by Effect and Promise. Test-only drive.revert(boundary, waiting?) accepts minimal id/SessionInbox.Info.type/enqueuedSeq metadata, orders selected IDs by their session-unique enqueuedSeq, and changes no stored-row deletion semantics. The equality sample pins the literal CP/upstream >= comparison; live message and enqueue events have distinct durable seqs, so equality is not a producer-reachable state. M2a owns real-Core capture and its adapter's waiting seed; the two new M2a cases do not change frozen M1 case censuses.",
   "enrollment_readings": "View.enrolledSeq is optional and appears exactly with owner, on raw and presented reads. Normal enrollment and atomic enroll-and-import stamp the fake's shared durable counter; an import by an already enrolled owner keeps the original stamp. Handover retains it; return advances it while keeping K-8 and the stored template. Fork/snapshot transfer copy it. Reading membership is reading.seq > enrolledSeq; a late usage write never changes its row seq, and inherited fork rows still cannot be credited through View.fork.through. Copies have zero usage and can appear as zero readings, but the return's new enrolledSeq excludes them. Fake fork clock reservation includes copied enrolledSeq without changing the inherited context revision. The enrollment fixture step is a pure readback assertion, not a new Harness/domain method; native fixture drivers must adopt it AND capture max(context watermark, child enrolledSeq) for advanced, or they lose the reservation discriminator. The JSON roundtrip covers this fake snapshot with real encoded/decoded rows and no context records, not native SessionTransfer.",
   "part2": {
-    "scope": "Defined mechanisms for ICM testing, not whole Part 2 gate readiness: caller-ID registration, first Location owner, same-ID generation replacement, major/features negotiation, owns cache/discrimination, monotone append, removals and explicit handover/return drivers. One fake represents one Location/session; asOwner shares its registration slot among callers. There is no plugin inventory or production ownership resolver here.",
-    "owns": "Only current boolean false declines; throws/non-booleans and an explicitly configured FakeOptions.ownsBudget overrun are failing and not cached. The private ownsBudget is test instrumentation, not a chosen production deadline or a new exported HOOK_BUDGETS key. The lead still owes the production deadline, failure/status semantics and the mode of an unenrolled session on owns failure.",
+    "scope": "The C0 mechanisms and the three formerly open facets are ruled by v0.47: caller-ID registration, first Location owner, same-ID generation replacement, major/features negotiation, owns cache/discrimination, monotone append, removals and explicit handover/return drivers. One fake represents one Location/session; asOwner shares its registration slot among callers. There is no plugin inventory or production ownership resolver here, and no whole-Core acceptance claim.",
+    "owns": "HOOK_BUDGETS.owns=50ms, exported through both SDK forms. The same wrapper serves owns and the other hooks: a throw marks failing; owns and preRender overruns warn without changing status, while other hook timeouts remain failing. Failed owns is neither a decline nor a cached answer. Only current boolean false declines; generation and session/agent/model inputs still scope boolean caching. Failure keeps an existing managed row managed; an unenrolled session is managed for the gate but is not enrolled, and is retried at the next load. A handed-over session still returns only after true. The private ownsBudget option is removed. The no-row gate flag is runtime-only, tracks the latest non-stale input resolution including cache hits, and is not a Snapshot field. Wait budgets cannot pre-empt synchronous work.",
     "handover": "Materialize the already-selected local presentation, preserving presented summary/recent and body model/error/time/native parts, copying pre-head carriers first, skipping exactly rebaselinable instruction updates, retaining date/mixed/rebaselined rows, fresh msg_ IDs/copyOf, zero usage/cost on every token-bearing assistant or completed/failed compaction copy, and no assistant snapshot. Failed compactions can carry usage (compaction.ts899-906; message-updater.ts460-472), so zeroing only assistants is insufficient. It does not rebuild upstream withRecentText/media or construct a provider request. Native mode suppresses records, stripping, labels and owner hooks without clearing the stored template. Return clears the active pointer and advances enrolledSeq, retaining state and records.",
     "units": "The marked boundary and contiguous copies form one administrative row unit, distinct from coverage-record units. A fork at/inside extends through its end and remaps the pointer to the child boundary; before excludes it. Revert at/inside normalizes to the boundary, even after return. Row marks survive return/restart; raw View keys plus raw bodies are sufficient for latest-handover discovery, so View has no new field. copyOf is opaque provenance and is not remapped.",
-    "decoder_limit": "The current gate applies the baseline structural body schema to committed and effective records. It refuses unknown kinds and schema failures, but accepts extra fields and does not decode entry metadata/retirement reasons. It is not a future-feature capability envelope. A downgrade/transfer policy for presentation-changing optional fields is unruled; no strictification of previously accepted data was invented.",
-    "native_commit_policy": "UNRULED: removing released leaves existing durable-owner commit authorization. The fake adds no native-mode refusal code; a commit can be stored while native, is not presented there, and may apply on return or revert. This facet needs a lead ruling, not an inferred handed-over/not-owner rejection.",
-    "native_obligations": "Core owns activation/source inventory and the actual resolver/gate/deadline, atomic event publication/delta check, upstream local loader and withRecentText/media/provider fidelity, clearing host-only coverage/notice authority, instruction epoch advancement, stats/copy exclusion, handover pointer/whole-unit fork reservation and real transfer. Native adapters must adopt Domain.api and configure/status/handover/returned drivers; code count is now 15, M1c pre-Part2 census [0,4,4,27], and converted retirement cases need a native row-update stimulus rather than silent coverage loss. No runtime, deployment or native execution proof is claimed."
+    "decoder_limit": "The gate still applies the baseline structural body schema to committed and effective records: unknown kinds and schema failures refuse, extras are accepted, and entry metadata/retirement reasons are outside this body predicate. By v0.47, presentation-changing additions must be a new kind or a new major, never an optional field on an existing kind; optional record fields carry only non-presentation information. No strictification or per-record capability envelope is added. Rollback across a context-schema change restores the pre-deploy backup.",
+    "native_commit_policy": "After CAS and caller authorization, an active handover refuses every commit, state-only included, with handed-over and no effect. Handover advances the revision, so a racing old-base commit is stale-base. Return clears the active pointer and permits commits again; a later handover refuses them again. Historical marks alone do not prohibit writes after return.",
+    "native_obligations": "Core owns activation/source inventory and the actual resolver/gate using owns50ms and the ruled failure semantics, atomic event publication/delta check, upstream local loader and withRecentText/media/provider fidelity, clearing host-only coverage/notice authority, instruction epoch advancement, stats/copy exclusion, handover pointer/whole-unit fork reservation and real transfer. Native adapters must adopt Domain.api and configure/status/handover/returned drivers; code count is now16, M1c pre-Part2 census [0,4,4,27] is unchanged, and the Part2 census includes the new refusal/failure scenarios. Mid-call registration/disposal and cross-input gate controls are fake-only, so native needs its own tests for those properties beyond the JSON suite. Converted retirement cases need a native row-update stimulus rather than silent coverage loss. No runtime, deployment or native execution proof is claimed."
   },
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
@@ -63,15 +63,15 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "933d609901e7cc552118cfdd4f836eb6b0cc93614082fe949a4825265099717d"
+      "sha256": "0e0d792559a20efa942dd3d6c7205b3e8d09c10326d3b8ac34825b09608bdffc"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
-      "sha256": "c1a52c37bbbc3b43039704588f5ead86a5492826f501aaca62a3f3910e12d291"
+      "sha256": "8ad4f00253ac70771f83c997ae355fa59b4c5667881fd43c630370e8d81664ca"
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "290b1a6ffd904013dc8842a5c94909bd69a239e0d1b18cb4861ddbf7edc1e123"
+      "sha256": "a9818c123ba3be3c39dda1fbba365e80c3ba9c2ea21fee9b7c1b721c8a653c85"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
@@ -91,7 +91,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "aefdb0f2e403ff645fe9124607315049d680a04814647158e7d3cb699ac9c532"
+      "sha256": "37f61a2f8e9a66afffd7a8be687b7155b00d9b098d6ad8d8ac5c618bdea7abb8"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -119,7 +119,7 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "c6fc1841987290015afd23071cc5b9f1bd77f91aad257aab94796aee14030bf4"
+      "sha256": "3052426a97ccb045ed68a375d53c53796a226a8551644bc99024f257192eee3f"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -135,7 +135,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "b836ca12a862d9f0a383e267ac070c76823d3a2a5270c75f26f62f4018a6b48a"
+      "sha256": "939dbfb3fa81dc52a412dc6005cf73e6c6b98dbca5ae11da1e708ffef9232f41"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

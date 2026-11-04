@@ -67,8 +67,6 @@ export interface FakeOptions {
   /** Test instrumentation only; real budgets remain HOOK_BUDGETS. */
   readonly budgets?: Partial<{ readonly [Key in keyof typeof HOOK_BUDGETS]: number }>
   readonly invalidate?: () => Promise<void>
-  /** Explicit test wait for owns; no production owns deadline is specified by CP v0.46. */
-  readonly ownsBudget?: number
 }
 
 export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
@@ -90,6 +88,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     reconcile: false,
     floor: undefined as FloorOutcome | undefined,
     conflicts: [] as ContextOwnerConflict[],
+    warnings: [] as { readonly hook: keyof typeof HOOK_BUDGETS; readonly budget: number }[],
+    gate: false,
   }
   // One fake models one Location and one session; asOwner supplies its distinct plugin bindings.
   const registry = new Map<string, { readonly input: RegisterInput; readonly generation: number }>()
@@ -107,8 +107,13 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     runtime.status = "incompatible"
     throw new Error("Stored context record is incompatible; presentation was refused")
   }
-  const call = async <T>(name: keyof typeof HOOK_BUDGETS, fn: () => Promise<T>): Promise<T | undefined> => {
+  const call = async <T>(
+    name: keyof typeof HOOK_BUDGETS,
+    fn: () => Promise<T>,
+    valid: () => boolean = () => true,
+  ): Promise<T | undefined> => {
     const timer = { id: undefined as ReturnType<typeof setTimeout> | undefined }
+    const budget = options.budgets?.[name] ?? HOOK_BUDGETS[name]
     const failure = () => {
       runtime.status = "failing"
       if (name === "lifecycle") runtime.reconcile = true
@@ -117,17 +122,23 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     const pending = Promise.resolve()
       .then(fn)
       .then(
-        (value) => ({ ok: true as const, value }),
-        () => ({ ok: false as const }),
+        (value) => ({ kind: "returned" as const, value }),
+        () => ({ kind: "failed" as const }),
       )
     const result = await Promise.race([
       pending,
-      new Promise<{ ok: false }>((resolve) => {
-        timer.id = setTimeout(() => resolve({ ok: false }), options.budgets?.[name] ?? HOOK_BUDGETS[name])
+      new Promise<{ kind: "timeout" }>((resolve) => {
+        timer.id = setTimeout(() => resolve({ kind: "timeout" }), budget)
       }),
     ])
     if (timer.id !== undefined) clearTimeout(timer.id)
-    if (!result.ok) return failure()
+    if (!valid()) return undefined
+    if (result.kind === "timeout") {
+      runtime.warnings.push({ hook: name, budget })
+      if (name !== "owns" && name !== "preRender") return failure()
+      return undefined
+    }
+    if (result.kind === "failed") return failure()
     runtime.status = "active"
     return result.value
   }
@@ -180,12 +191,14 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       registry.set(input.owner, registration)
       incompatible.delete(input.owner)
       decisions.clear()
-      if (input.owner === state.owner) runtime.status = "active"
+      runtime.gate = false
+      if (state.owner === undefined || input.owner === state.owner) runtime.status = "active"
       return {
         async dispose() {
           const removed = registry.get(input.owner) === registration
           if (removed) registry.delete(input.owner)
-          decisions.clear()
+          if (removed) decisions.clear()
+          if (removed) runtime.gate = false
           if (removed && input.owner === state.owner) runtime.status = "absent"
         },
       }
@@ -252,6 +265,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const importing = input.author?.kind === "import" && state.owner === undefined
       if (state.owner !== caller && !importing) return { ok: false, rejected: [{ code: "not-owner" }] }
       if (importing && !registry.has(caller)) return { ok: false, rejected: [{ code: "not-owner" }] }
+      if (state.handoverID !== undefined) return { ok: false, rejected: [{ code: "handed-over" }] }
       const bound = runtime.bound
         ? state.rows.find((row) => row.message.id === runtime.bound)
         : state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
@@ -340,30 +354,20 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         const owner = registration.input
         if (state.owner !== undefined && state.owner !== owner.owner) continue
         const key = JSON.stringify([registration.generation, facts.sessionID, facts.agent, facts.model])
-        const timer = { id: undefined as ReturnType<typeof setTimeout> | undefined }
-        const decide = () =>
-          Promise.resolve()
-            .then(() => owner.owns(facts.sessionID, facts.agent, facts.model))
-            .then(
-              (value) => (typeof value === "boolean" ? value : undefined),
-              () => undefined,
-            )
         const owns = decisions.has(key)
           ? decisions.get(key)
-          : options.ownsBudget === undefined
-            ? await decide()
-            : await Promise.race([
-                decide(),
-                new Promise<undefined>((resolve) => {
-                  timer.id = setTimeout(() => resolve(undefined), options.ownsBudget)
-                }),
-              ])
-        if (timer.id !== undefined) clearTimeout(timer.id)
+          : await call(
+              "owns",
+              async () => {
+                const value = await owner.owns(facts.sessionID, facts.agent, facts.model)
+                if (typeof value !== "boolean") throw new Error("owns must return a boolean")
+                return value
+              },
+              () => registry.get(owner.owner) === registration,
+            )
         if (registry.get(owner.owner) !== registration) return drive.enroll(facts)
-        if (owns === undefined) {
-          runtime.status = "failing"
-          return false
-        }
+        runtime.gate = state.owner === undefined && owns === undefined
+        if (owns === undefined) return false
         decisions.set(key, owns)
         if (owns === false) {
           if (state.owner !== undefined && state.handoverID === undefined) await drive.handover({}, facts)
@@ -627,11 +631,21 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         enrolled: state.owner !== undefined,
         ...(state.owner === undefined ? {} : { owner: state.owner }),
         status,
-        mode: state.owner !== undefined && state.handoverID === undefined ? "managed" : "native",
+        mode:
+          state.owner === undefined
+            ? runtime.gate
+              ? "managed"
+              : "native"
+            : state.handoverID === undefined
+              ? "managed"
+              : "native",
       }
     },
     diagnostics(): readonly ContextOwnerConflict[] {
       return [...runtime.conflicts]
+    },
+    warnings(): readonly { readonly hook: keyof typeof HOOK_BUDGETS; readonly budget: number }[] {
+      return [...runtime.warnings]
     },
     snapshot(): Snapshot {
       return {
