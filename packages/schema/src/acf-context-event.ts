@@ -22,7 +22,13 @@ const template = Schema.Struct({
 export const Enrolled = Event.durable({
   type: "context.enrolled",
   ...options,
-  schema: { ...base, owner: Schema.String, api: Schema.Int, template: Schema.NullOr(template) },
+  schema: {
+    ...base,
+    owner: Schema.String,
+    api: Schema.Int,
+    template: Schema.NullOr(template),
+    source: optional(Schema.String),
+  },
 })
 
 // The service has already validated these records with the frozen C0 validator.
@@ -79,7 +85,14 @@ export const Committed = Event.durable({
     labels: optional(Schema.NullOr(template)),
     delta: optional(Schema.Unknown),
     // Import-only internal facts. C0's public import API and its validation remain unchanged.
-    enrollment: optional(Schema.Struct({ owner: Schema.String, api: Schema.Int, template: Schema.NullOr(template) })),
+    enrollment: optional(
+      Schema.Struct({
+        owner: Schema.String,
+        api: Schema.Int,
+        template: Schema.NullOr(template),
+        source: optional(Schema.String),
+      }),
+    ),
     labelMap: optional(Schema.Array(Schema.Struct({ messageID: SessionMessage.ID, ordinal: Schema.Int }))),
   },
 })
