@@ -778,6 +778,12 @@ export function createData(config: CreateDataInput) {
       case "session.deleted":
         markDeleted(event.data.sessionID)
         return
+      case "session.context.handover":
+        if (sync.has(`session.message:${event.data.sessionID}`)) {
+          sync.invalidate(`session.message:${event.data.sessionID}`)
+          refresh(() => result.session.message.sync(event.data.sessionID))
+        }
+        return
       case "context.figure":
         if (sessionReads > 0)
           figureApplied.set(event.data.sessionID, {
@@ -1935,6 +1941,7 @@ export function createData(config: CreateDataInput) {
         sync(sessionID: string) {
           return sync.run(`session.message:${sessionID}`, async () => {
             const started = deletionEpoch
+            const tail = store.session.message[sessionID]?.at(-1)?.id
             // A saved revert hides its message and everything after it, so a view can cut only once that message is
             // loaded. Reading the Session alongside (no request while its copy is current) names the message; older
             // pages are read only until it arrives, and everything publishes together.
@@ -1969,8 +1976,16 @@ export function createData(config: CreateDataInput) {
                 item.type === "user" || item.type === "synthetic" ? [item.id] : [],
               ),
             )
-            const local = (store.session.message[sessionID] ?? []).filter(
-              (item) => !ids.has(item.id) && (outbox.has(item.id) || admitted.has(item.id)),
+            // A live step can arrive after this read's snapshot. Preserve newly appended rows, not history
+            // backfilled before the previous tail; otherwise a handover re-read can erase the following assistant.
+            const current = store.session.message[sessionID] ?? []
+            const position = tail === undefined ? -1 : current.findIndex((item) => item.id === tail)
+            const local = current.filter(
+              (item, index) =>
+                !ids.has(item.id) &&
+                (outbox.has(item.id) ||
+                  admitted.has(item.id) ||
+                  ((tail === undefined || position >= 0) && index > position)),
             )
             const messages = local.length === 0 ? fetched : [...fetched, ...local]
             batch(() => {

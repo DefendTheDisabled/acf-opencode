@@ -8,6 +8,7 @@ import { Event } from "@opencode/schema/event"
 import { Money } from "@opencode/schema/money"
 import type { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { SessionEvent } from "@opencode/schema/session-event"
 import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
 import { InstructionState } from "../../session/instruction-state.js"
@@ -148,7 +149,11 @@ export const handover = Effect.fn("ContextHandover.handover")(function* (
             : Effect.failCause(cause),
         ),
       )
-    if (published) return "handed-over"
+    if (published) {
+      // Follow the committed unit; never publish recursively from its projector or expose its private payload.
+      yield* bus.publish(SessionEvent.ContextHandedOver, { sessionID })
+      return "handed-over"
+    }
   }
   return "stale"
 })
