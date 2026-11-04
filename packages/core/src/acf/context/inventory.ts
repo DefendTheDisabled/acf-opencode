@@ -31,10 +31,11 @@ export function source(input: Plugin.Source | string | undefined): string | unde
     const normalized = path.resolve(target)
     return process.platform === "win32" ? normalized.toLowerCase() : normalized
   }
-  // Registry name, optionally followed by a version, range or tag. Other source forms stay exact.
+  // Only these registry forms have an earned stable identity. In particular, a Git ref is not
+  // an uninstall signal: leave unfamiliar source forms unknown rather than recording their mutable target.
   return /^(?:@[\w.-]+\/)?[\w.-]+(?:@[^/\\]*)?$/.test(target)
     ? target.slice(0, target.indexOf("@", 1) === -1 ? undefined : target.indexOf("@", 1))
-    : target
+    : undefined
 }
 
 export function snapshot(input: Snapshot): Snapshot {

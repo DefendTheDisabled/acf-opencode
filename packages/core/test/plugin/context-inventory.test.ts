@@ -22,10 +22,20 @@ test.each([
   ["@acf/icm", "@acf/icm"],
   ["@acf/icm@~3.1", "@acf/icm"],
   ["@acf/icm@latest", "@acf/icm"],
-  ["git+https://example.invalid/acf/icm.git#v3", "git+https://example.invalid/acf/icm.git#v3"],
 ])("stable source identity for %s", (target, expected) => {
   expect(ContextInventory.source(target)).toBe(expected)
   expect(ContextInventory.source({ type: "package", target })).toBe(expected)
+})
+
+test("unrecognized Git source revisions stay unknown rather than proving a failed upgrade was an uninstall", () => {
+  for (const target of [
+    "git+https://example.invalid/acf/icm.git#v3",
+    "git+https://example.invalid/acf/icm.git#v4",
+    "github:acf/icm#main",
+  ]) {
+    expect(ContextInventory.source(target)).toBeUndefined()
+    expect(ContextInventory.source({ type: "package", target })).toBeUndefined()
+  }
 })
 
 test("local source identity normalizes file URLs, dot segments and trailing separators", () => {
