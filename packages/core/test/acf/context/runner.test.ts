@@ -8,6 +8,8 @@ import type {
   ProjectInput,
   OwnerHooks,
   LabelTemplate,
+  CommitResult,
+  FloorBatch,
 } from "@opencode/plugin/effect/acf-context"
 import type { Instance } from "@opencode/core/instance/service"
 import { Bus } from "@opencode/core/bus"
@@ -22,12 +24,14 @@ import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextOwnership } from "@opencode/core/acf/context/ownership"
+import { ContextHandover } from "@opencode/core/acf/context/handover"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextReadings } from "@opencode/core/acf/context/readings"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { Session } from "@opencode/core/session"
 import { SessionHistory } from "@opencode/core/session/history"
+import { SessionContext } from "@opencode/core/session/context"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -36,7 +40,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Snapshot } from "@opencode/core/snapshot"
 import { ToolOutput } from "@opencode/core/tool-output"
-import { Context, Deferred, Effect, Fiber, Layer, Queue, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Queue, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { handlerLayer } from "../../../../ai/test/lib/http"
@@ -195,6 +199,18 @@ const text = (request: LLMRequest) =>
   request.messages
     .flatMap((message) => message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
     .join("\n")
+const shorten = (f: Effect.Success<ReturnType<typeof setup>>, facts: FloorInput): FloorBatch => ({
+  base: facts.revision,
+  records: [
+    {
+      id: "floor-short",
+      kind: "replace",
+      field: "text",
+      target: { messageID: SessionMessage.ID.fromEvent(f.original.id) },
+      value: "short measured content",
+    },
+  ],
+})
 
 it.effect("W-1 real return advances the next PreRenderFacts revision and preserves the owner's state", () =>
   Effect.gen(function* () {
@@ -511,8 +527,11 @@ it.effect("XR-1 a continuing decline after import is rechecked and hands over ex
       { id: state.handoverID, status: "completed", metadata: { acf: { handover: { owner: "icm" } } } },
     ])
     yield* f.prompt()
-    expect((yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })).filter((row) => row.type === "compaction"))
-      .toHaveLength(1)
+    expect(
+      (yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })).filter(
+        (row) => row.type === "compaction",
+      ),
+    ).toHaveLength(1)
     expect(f.run.requests).toHaveLength(3)
     expect(events).toEqual([])
     expect(f.before).toHaveLength(0)
@@ -656,6 +675,337 @@ it.effect(
       expect(readings[0]!.attempt).toBe(f.prepared[0]!.attempt)
       expect((yield* ContextFigure.Service).get(f.session.id)?.figure).toBe(f.projects[1] ? 998 : -1)
     }),
+)
+
+for (const writer of ["preRender", "background", "state"] as const)
+  it.effect(`Q-AL ${writer} during the real floor re-render cannot add unmeasured presentation`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const opened = yield* Deferred.make<void>()
+      const done = yield* Deferred.make<void>()
+      const results: CommitResult[] = []
+      const write = Effect.gen(function* () {
+        const state = (yield* f.store.session(f.session.id))!
+        results.push(
+          yield* f.commits.commit("icm", f.session.id, {
+            base: state.revision,
+            author: { kind: writer === "preRender" ? "preparation" : "operator" },
+            records:
+              writer === "state"
+                ? []
+                : [
+                    {
+                      id: "unmeasured",
+                      kind: "carrier",
+                      anchor: SessionMessage.ID.fromEvent(f.original.id),
+                      text: "UNMEASURED BACKGROUND EXPANSION",
+                    },
+                  ],
+            ...(writer === "state" ? { state: { version: 1, blob: "memo in window" } } : {}),
+          }),
+        )
+      })
+      const background =
+        writer === "background"
+          ? yield* Deferred.await(opened).pipe(
+              Effect.andThen(write),
+              Effect.ensuring(Deferred.succeed(done, undefined)),
+              Effect.forkChild,
+            )
+          : undefined
+      f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+      f.overrides.floor = (facts) => Effect.succeed({ commit: shorten(f, facts) })
+      f.overrides.preRender = () =>
+        f.before.length === 2
+          ? writer === "background"
+            ? Deferred.succeed(opened, undefined).pipe(Effect.andThen(Deferred.await(done)))
+            : write
+          : Effect.void
+      yield* f.register()
+      yield* f.prompt()
+      if (background) yield* Fiber.join(background)
+      expect(f.before).toHaveLength(2)
+      expect(results).toHaveLength(1)
+      expect(results[0]!.ok).toBe(writer === "state")
+      if (writer !== "state") expect(results[0]).toEqual({ ok: false, rejected: [{ code: "floor-window" }] })
+      if (writer === "state")
+        expect((yield* f.store.session(f.session.id))?.state).toEqual({ version: 1, blob: "memo in window" })
+      expect(f.prepared[0]!.floor).toEqual({ mode: "prepare", accepted: "commit" })
+      expect(text(f.prepared[0]!.request)).toContain("short measured content")
+      expect(JSON.stringify(f.run.requests)).not.toContain("UNMEASURED BACKGROUND EXPANSION")
+      expect((yield* f.store.records(f.session.id)).some((record) => record.id === "unmeasured")).toBe(false)
+    }),
+  )
+
+it.effect("Q-AL a floor window belongs to its session, not the owner or the process", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.register()
+    const location = yield* Location.Service
+    const other = yield* f.sessions.create({ title: "other window control", location })
+    const anchor = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: other.id, text: "other original" })
+    yield* f.owners.enroll({ sessionID: other.id, agent: Agent.defaultID, model: f.run.model.ref })
+    const results: CommitResult[] = []
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.floor = (facts) => Effect.succeed({ commit: shorten(f, facts) })
+    f.overrides.preRender = () =>
+      f.before.length !== 2
+        ? Effect.void
+        : Effect.gen(function* () {
+            const state = (yield* f.store.session(other.id))!
+            results.push(
+              yield* f.commits.commit("icm", other.id, {
+                base: state.revision,
+                author: { kind: "operator" },
+                records: [
+                  {
+                    id: "other-write",
+                    kind: "carrier",
+                    anchor: SessionMessage.ID.fromEvent(anchor.id),
+                    text: "other summary",
+                  },
+                ],
+              }),
+            )
+          })
+    yield* f.prompt()
+    expect(results).toMatchObject([{ ok: true }])
+    expect((yield* f.store.records(other.id)).map((record) => record.id)).toEqual(["other-write"])
+  }),
+)
+
+for (const ending of ["prepared", "failure", "interruption"] as const)
+  it.effect(`Q-AL the whole render-loop cleanup closes the window after ${ending}`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const context = yield* SessionContext.Service
+      const opened = yield* Deferred.make<void>()
+      const inside: CommitResult[] = []
+      const reload: { restore?: () => void } = {}
+      f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+      f.overrides.floor = (facts) =>
+        Effect.sync(() => {
+          if (ending !== "prepared") {
+            const mock = spyOn(context, "load").mockImplementation(() =>
+              ending === "failure"
+                ? Effect.die("Q-AL deliberate re-render load failure")
+                : Deferred.succeed(opened, undefined).pipe(Effect.andThen(Effect.never)),
+            )
+            reload.restore = () => mock.mockRestore()
+          }
+          return { commit: shorten(f, facts) }
+        })
+      f.overrides.prepared = () =>
+        Effect.gen(function* () {
+          const state = (yield* f.store.session(f.session.id))!
+          inside.push(
+            yield* f.commits.commit("icm", f.session.id, {
+              base: state.revision,
+              author: { kind: "operator" },
+              records: [
+                {
+                  id: "inside-prepared",
+                  kind: "carrier",
+                  anchor: SessionMessage.ID.fromEvent(f.original.id),
+                  text: "too early",
+                },
+              ],
+            }),
+          )
+        })
+      yield* f.register()
+      const result = yield* Effect.gen(function* () {
+        if (ending !== "interruption") return yield* f.prompt().pipe(Effect.exit)
+        const fiber = yield* f.prompt().pipe(Effect.forkChild)
+        yield* Deferred.await(opened)
+        yield* Fiber.interrupt(fiber)
+        return yield* Fiber.await(fiber)
+      }).pipe(Effect.ensuring(Effect.sync(() => reload.restore?.())))
+      expect(Exit.isSuccess(result)).toBe(ending === "prepared")
+      if (Exit.isFailure(result))
+        expect(
+          ending === "interruption"
+            ? Cause.hasInterruptsOnly(result.cause)
+            : Cause.pretty(result.cause).includes("Q-AL deliberate re-render load failure"),
+        ).toBe(true)
+      if (ending === "prepared") expect(inside).toEqual([{ ok: false, rejected: [{ code: "floor-window" }] }])
+      const state = (yield* f.store.session(f.session.id))!
+      const after = yield* f.commits.commit("icm", f.session.id, {
+        base: state.revision,
+        author: { kind: "operator" },
+        records: [
+          {
+            id: "after-render",
+            kind: "carrier",
+            anchor: SessionMessage.ID.fromEvent(f.original.id),
+            text: "next preparation",
+          },
+        ],
+      })
+      expect(after.ok).toBe(true)
+      expect((yield* f.store.records(f.session.id)).some((record) => record.id === "floor-short")).toBe(true)
+    }),
+  )
+
+it.effect("Q-AL an unaccepted floor closes its window before prepared and send", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const results: CommitResult[] = []
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.prepared = () =>
+      Effect.gen(function* () {
+        const state = (yield* f.store.session(f.session.id))!
+        results.push(
+          yield* f.commits.commit("icm", f.session.id, {
+            base: state.revision,
+            author: { kind: "operator" },
+            records: [
+              {
+                id: "after-none",
+                kind: "carrier",
+                anchor: SessionMessage.ID.fromEvent(f.original.id),
+                text: "future preparation",
+              },
+            ],
+          }),
+        )
+      })
+    yield* f.register()
+    yield* f.prompt()
+    expect(f.before).toHaveLength(1)
+    expect(results).toMatchObject([{ ok: true }])
+    expect(f.prepared[0]!.floor).toEqual({ mode: "prepare", accepted: "none" })
+    expect(f.run.requests).toHaveLength(1)
+  }),
+)
+
+it.effect("Q-AL an accepted prepare floor still permits the same step's late floor", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.run.overflow = 1
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: f.projects.length === 1 })
+    f.overrides.floor = (facts) =>
+      Effect.succeed({
+        commit: {
+          base: facts.revision,
+          records: [
+            {
+              id: `round-${facts.mode}`,
+              kind: "carrier",
+              anchor: SessionMessage.ID.fromEvent(f.original.id),
+              text: `${facts.mode} summary`,
+            },
+          ],
+        },
+      })
+    yield* f.register()
+    yield* f.prompt()
+    expect(f.floors.map((facts) => facts.mode)).toEqual(["prepare", "late"])
+    expect((yield* f.store.records(f.session.id)).map((record) => record.id)).toEqual(["round-prepare", "round-late"])
+    expect(f.run.requests).toHaveLength(2)
+  }),
+)
+
+it.effect("Q-AL the floor's fallback keeps its private exemption and loaded-tail binding", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.floor = (facts) =>
+      Effect.gen(function* () {
+        yield* f.bus.publish(SessionEvent.Synthetic, {
+          sessionID: f.session.id,
+          text: "arrived after the measured load",
+        })
+        return {
+          commit: {
+            base: facts.revision,
+            records: [
+              {
+                id: "invalid",
+                kind: "carrier" as const,
+                anchor: SessionMessage.ID.make("msg_missing"),
+                text: "invalid",
+              },
+            ],
+          },
+          fallback: shorten(f, facts),
+        }
+      })
+    yield* f.register()
+    yield* f.prompt()
+    expect(f.prepared[0]!.floor).toMatchObject({
+      mode: "prepare",
+      accepted: "fallback",
+      rejected: [{ batch: "commit" }],
+    })
+    expect(
+      (yield* f.store.records(f.session.id)).map((record) => ({ id: record.id, author: record.authorSeq })),
+    ).toEqual([{ id: "floor-short", author: f.floors[0]!.tailSeq }])
+    expect(text(f.prepared[0]!.request)).toContain("short measured content")
+  }),
+)
+
+it.effect("Q-AL a real ownership handover writes through an accepted floor window and takes the native return", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const database = yield* Database.Service
+    const scope = yield* Effect.context<Scope.Scope>()
+    const ownership = ContextOwnership.make({
+      db: f.db,
+      owners: f.owners,
+      store: f.store,
+      inventory: () => ({ complete: false, requested: new Set<string>(), loaded: new Set<string>() }),
+      handover: (id, input) =>
+        ContextHandover.handover(id, input).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.provideService(Bus.Service, f.bus),
+        ),
+    })
+    const resolved: ContextOwners.Mode[] = []
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.floor = (facts) => Effect.succeed({ commit: shorten(f, facts) })
+    f.overrides.preRender = () =>
+      f.before.length !== 2
+        ? Effect.void
+        : Effect.gen(function* () {
+            yield* f.register({}, null, () => Effect.succeed(false)).pipe(Effect.provide(scope), Effect.orDie)
+            resolved.push(
+              yield* ownership.resolve({ sessionID: f.session.id, agent: Agent.defaultID, model: f.run.model.ref }),
+            )
+          })
+    yield* f.register()
+    yield* f.prompt()
+    expect(resolved).toEqual(["native"])
+    const state = (yield* f.store.session(f.session.id))!
+    expect(state.handoverID).toBeDefined()
+    expect(
+      (yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })).filter(
+        (row) => row.type === "compaction",
+      ),
+    ).toMatchObject([{ id: state.handoverID, metadata: { acf: { handover: { owner: "icm" } } } }])
+    expect(f.run.requests).toHaveLength(1)
+    expect(JSON.stringify(f.run.requests)).toContain("short measured content")
+    // The native early return still executes the runner's cleanup. Return to the same owner then permits a commit.
+    yield* f.register()
+    expect(yield* ownership.resolve({ sessionID: f.session.id, agent: Agent.defaultID, model: f.run.model.ref })).toBe(
+      "managed",
+    )
+    const current = (yield* f.store.session(f.session.id))!
+    expect(
+      (yield* f.commits.commit("icm", f.session.id, {
+        base: current.revision,
+        author: { kind: "operator" },
+        records: [
+          {
+            id: "after-native-return",
+            kind: "carrier",
+            anchor: current.handoverID ?? state.handoverID!,
+            text: "next use",
+          },
+        ],
+      })).ok,
+    ).toBe(true)
+  }),
 )
 
 it.effect("unknown-window facts and serving notice policy match the actual context event", () =>

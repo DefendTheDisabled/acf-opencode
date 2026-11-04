@@ -1,6 +1,6 @@
 export * as ContextPrepare from "./prepare.js"
 
-import { Context, Effect, Layer, Option } from "effect"
+import { Context, Effect, Exit, Layer, Option } from "effect"
 import type { LLMRequest } from "@opencode/ai/effect"
 import type { Boundary, FloorOutcome, PreRenderFacts, Reading, Sources } from "@opencode/plugin/effect/acf-context"
 import type { SessionMessage } from "@opencode/schema/session-message"
@@ -127,28 +127,38 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
         input.projected = Option.isSome(projected) ? figure : undefined
         const floor =
           Option.isSome(projected) && projected.value.overTrigger && !input.disabled
-            ? yield* ContextFloor.run({
-                state,
-                hooks,
-                facts: {
-                  sessionID: facts.sessionID,
-                  revision: facts.revision,
-                  projected: figure,
-                  tailSeq: input.presentation.tailSeq,
-                  mode: "prepare",
-                },
-                commit: (batch) => {
-                  const owner = state.owner && owners.get(state.owner)
-                  return owner
-                    ? commits.commit(
-                        owner.caller,
-                        facts.sessionID,
-                        { ...batch, author: { kind: "preparation" } },
-                        input.presentation.tailSeq,
-                      )
-                    : Effect.succeed({ ok: false, rejected: [{ code: "not-owner" }] } as const)
-                },
-              })
+            ? yield* Effect.sync(() => ContextCommit.openFloor(facts.sessionID)).pipe(
+                Effect.andThen(
+                  ContextFloor.run({
+                    state,
+                    hooks,
+                    facts: {
+                      sessionID: facts.sessionID,
+                      revision: facts.revision,
+                      projected: figure,
+                      tailSeq: input.presentation.tailSeq,
+                      mode: "prepare",
+                    },
+                    commit: (batch) => {
+                      const owner = state.owner && owners.get(state.owner)
+                      return owner
+                        ? commits.commit(
+                            owner.caller,
+                            facts.sessionID,
+                            { ...batch, author: { kind: "preparation" } },
+                            input.presentation.tailSeq,
+                            { floor: true },
+                          )
+                        : Effect.succeed({ ok: false, rejected: [{ code: "not-owner" }] } as const)
+                    },
+                  }),
+                ),
+                Effect.onExit((exit) =>
+                  Exit.isFailure(exit) || exit.value.accepted === "none"
+                    ? Effect.sync(() => ContextCommit.closeFloor(facts.sessionID))
+                    : Effect.void,
+                ),
+              )
             : undefined
         if (floor && floor.accepted !== "none") return { rerender: floor }
         yield* input.refresh

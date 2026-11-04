@@ -49,6 +49,7 @@ import { ContextHold } from "../../acf/context/hold.js"
 import { ContextOwnership } from "../../acf/context/ownership.js"
 import { ContextHandover } from "../../acf/context/handover.js"
 import { ContextStore } from "../../acf/context/store.js"
+import { ContextCommit } from "../../acf/context/commit.js"
 import type { FloorOutcome } from "@opencode/plugin/effect/acf-context"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
@@ -522,7 +523,7 @@ const layer = Layer.effect(
             loaded = next.loaded
             rendering.facts = next.facts
           }
-        })
+        }).pipe(Effect.ensuring(Effect.sync(() => ContextCommit.closeFloor(sessionID))))
         lateFloor = undefined
         const prepared = rendered.prepared
         const recovery = Effect.suspend(() =>

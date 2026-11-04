@@ -229,6 +229,17 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
 
 // Shared across plugin facades/Locations in this process. The native mutex removes idle keys.
 const locks = KeyedMutex.makeUnsafe<Session.ID>()
+// One preparation per session in this process. Neither the window nor its floor exemption is a plugin API.
+const windows = new Set<Session.ID>()
+export const openFloor = (sessionID: Session.ID) => {
+  windows.add(sessionID)
+}
+export const closeFloor = (sessionID: Session.ID) => {
+  windows.delete(sessionID)
+}
+interface Options {
+  readonly floor?: boolean
+}
 const rejected = (code: "not-owner" | "handed-over" | "stale-base"): CommitResult => ({
   ok: false,
   rejected: [{ code }],
@@ -239,6 +250,7 @@ export interface Interface {
     sessionID: Session.ID,
     input: CommitInput | ImportCommitInput,
     boundSeq?: number,
+    options?: Options,
   ) => Effect.Effect<CommitResult>
 }
 const normal = (input: CommitInput | ImportCommitInput): input is CommitInput => input?.author?.kind !== "import"
@@ -250,7 +262,7 @@ export const make = Effect.fn("ContextCommit.make")(function* (
   const store = yield* ContextStore.Service
   const owners = yield* ContextOwners.Service
   return {
-    commit: (caller, sessionID, input, boundSeq?: number) =>
+    commit: (caller, sessionID, input, boundSeq?: number, options?: Options) =>
       locks
         .withLock(sessionID)(
           Effect.gen(function* () {
@@ -264,10 +276,18 @@ export const make = Effect.fn("ContextCommit.make")(function* (
               sessionID,
               owner.input.owner,
               input,
-              input.author?.kind === "preparation" ? boundSeq : undefined,
+              input.author?.kind === "preparation" && (!windows.has(sessionID) || options?.floor)
+                ? boundSeq
+                : undefined,
             )
             const result = prepared.validation
-            if (result.rejected.length > 0) return { ok: false, rejected: result.rejected } as const
+            const changing =
+              input?.records?.length || input?.retire?.length || input?.supersede?.length || input?.labels !== undefined
+            const refusals = [
+              ...(windows.has(sessionID) && !options?.floor && changing ? [{ code: "floor-window" as const }] : []),
+              ...result.rejected,
+            ]
+            if (refusals.length > 0) return { ok: false, rejected: refusals } as const
             if (!normal(input))
               return yield* ContextImport.commit(
                 bus,
