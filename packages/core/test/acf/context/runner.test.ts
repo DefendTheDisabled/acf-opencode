@@ -726,13 +726,14 @@ for (const writer of ["preRender", "background", "state"] as const)
       if (background) yield* Fiber.join(background)
       expect(f.before).toHaveLength(2)
       expect(results).toHaveLength(1)
+      // The old-code calibration must expose the actual expanded provider body, not just a rejected-result mismatch.
+      expect(JSON.stringify(f.run.requests)).not.toContain("UNMEASURED BACKGROUND EXPANSION")
       expect(results[0]!.ok).toBe(writer === "state")
       if (writer !== "state") expect(results[0]).toEqual({ ok: false, rejected: [{ code: "floor-window" }] })
       if (writer === "state")
         expect((yield* f.store.session(f.session.id))?.state).toEqual({ version: 1, blob: "memo in window" })
       expect(f.prepared[0]!.floor).toEqual({ mode: "prepare", accepted: "commit" })
       expect(text(f.prepared[0]!.request)).toContain("short measured content")
-      expect(JSON.stringify(f.run.requests)).not.toContain("UNMEASURED BACKGROUND EXPANSION")
       expect((yield* f.store.records(f.session.id)).some((record) => record.id === "unmeasured")).toBe(false)
     }),
   )
@@ -1005,6 +1006,84 @@ it.effect("Q-AL a real ownership handover writes through an accepted floor windo
         ],
       })).ok,
     ).toBe(true)
+  }),
+)
+
+it.effect("Q-AL the window opens before the floor computes, not after its batch is accepted", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const results: CommitResult[] = []
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.floor = (facts) =>
+      Effect.gen(function* () {
+        results.push(
+          yield* f.commits.commit("icm", f.session.id, {
+            base: facts.revision,
+            author: { kind: "operator" },
+            records: [
+              {
+                id: "during-compute",
+                kind: "carrier",
+                anchor: SessionMessage.ID.fromEvent(f.original.id),
+                text: "not measured",
+              },
+            ],
+          }),
+        )
+        return { commit: shorten(f, facts) }
+      })
+    yield* f.register()
+    yield* f.prompt()
+    expect(results).toEqual([{ ok: false, rejected: [{ code: "floor-window" }] }])
+    expect(f.prepared[0]!.floor).toEqual({ mode: "prepare", accepted: "commit" })
+    expect((yield* f.store.records(f.session.id)).map((record) => record.id)).toEqual(["floor-short"])
+  }),
+)
+
+it.effect("Q-AL a public preparation memo gets no private floor tail and may stale both returned batches", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const results: CommitResult[] = []
+    const tails: number[] = []
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.floor = (facts) =>
+      Effect.gen(function* () {
+        const arrived = yield* f.bus.publish(SessionEvent.Synthetic, {
+          sessionID: f.session.id,
+          text: "new public tail",
+        })
+        tails.push(arrived.durable.seq)
+        results.push(
+          yield* f.commits.commit(
+            "icm",
+            f.session.id,
+            {
+              base: facts.revision,
+              author: { kind: "preparation" },
+              records: [],
+              state: { version: 1, blob: "legal memo during compute" },
+            },
+            facts.tailSeq,
+          ),
+        )
+        return { commit: shorten(f, facts), fallback: shorten(f, facts) }
+      })
+    yield* f.register()
+    yield* f.prompt()
+    expect(results).toMatchObject([{ ok: true }])
+    const view = yield* ContextView.view(f.db, f.session.id, { presented: false })
+    expect(view.commits.map((commit) => commit.authorSeq)).toEqual(tails)
+    expect(tails[0]!).toBeGreaterThan(f.floors[0]!.tailSeq)
+    expect(f.prepared[0]!.floor).toEqual({
+      mode: "prepare",
+      accepted: "none",
+      rejected: [
+        { batch: "commit", rejections: [{ code: "stale-base" }] },
+        { batch: "fallback", rejections: [{ code: "stale-base" }] },
+      ],
+    })
+    expect(f.before).toHaveLength(1)
+    expect(view.records).toHaveLength(0)
   }),
 )
 
