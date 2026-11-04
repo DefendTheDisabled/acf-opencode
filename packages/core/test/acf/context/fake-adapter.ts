@@ -1,5 +1,6 @@
 import type { StoredRow } from "../../../../plugin/src/promise/acf-context.js"
 import type { FloorResult, LifecycleEvent } from "../../../../plugin/src/promise/acf-context.js"
+import { HOOK_BUDGETS } from "../../../../plugin/src/promise/acf-context.js"
 import type { Session } from "@opencode/schema/session"
 import type { ForkInput } from "./fork.js"
 import { createFake } from "./fake.js"
@@ -16,9 +17,11 @@ export function fakeAdapter(): ContractAdapter {
     fail = false,
   ): Promise<Harness> => {
     const observed = { invalidations: 0 }
+    const time = { now: 0 }
     const host = createFake(rows, {
       sessionID,
       snapshot,
+      now: () => time.now,
       invalidate: async () => {
         observed.invalidations++
       },
@@ -40,6 +43,7 @@ export function fakeAdapter(): ContractAdapter {
       drive: {
         ...host.drive,
         configure: async (input) => {
+          const calls = { owns: 0 }
           await host.asOwner(input.caller ?? "icm").register({
             ...owner.registration,
             owner: input.owner ?? "icm",
@@ -49,6 +53,11 @@ export function fakeAdapter(): ContractAdapter {
             owns: async () => {
               if (input.owns === "throw") throw new Error("scripted owns")
               if (input.owns === "timeout") return new Promise<boolean>(() => {})
+              if (input.owns === "overrun-false") {
+                if (calls.owns++ > 0) return true
+                time.now += HOOK_BUDGETS.owns + 1
+                return false
+              }
               return input.owns ?? true
             },
             hooks: { ...owner.registration.hooks, floor: async () => script.floor },

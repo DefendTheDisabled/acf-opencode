@@ -66,6 +66,8 @@ export interface FakeOptions {
   readonly snapshot?: Snapshot
   /** Test instrumentation only; real budgets remain HOOK_BUDGETS. */
   readonly budgets?: Partial<{ readonly [Key in keyof typeof HOOK_BUDGETS]: number }>
+  /** Test invocation clock, separate from the durable session sequence. Defaults to monotonic performance.now. */
+  readonly now?: () => number
   readonly invalidate?: () => Promise<void>
 }
 
@@ -87,6 +89,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     status: "absent" as ContextStatus["status"],
     reconcile: false,
     floor: undefined as FloorOutcome | undefined,
+    floorWindow: false,
     conflicts: [] as ContextOwnerConflict[],
     warnings: [] as { readonly hook: keyof typeof HOOK_BUDGETS; readonly budget: number }[],
     gate: false,
@@ -97,6 +100,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   const incompatible = new Set<string>()
   const decisions = new Map<string, boolean>()
   const next = () => ++state.clock
+  const now = options.now ?? (() => performance.now())
   const active = () => (state.owner ? registry.get(state.owner)?.input : undefined)
   const checkSession = (session: Session.ID) => {
     if (session !== options.sessionID) throw new Error("unknown fake session")
@@ -114,6 +118,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   ): Promise<T | undefined> => {
     const timer = { id: undefined as ReturnType<typeof setTimeout> | undefined }
     const budget = options.budgets?.[name] ?? HOOK_BUDGETS[name]
+    const started = name === "owns" ? now() : 0
     const failure = () => {
       runtime.status = "failing"
       if (name === "lifecycle") runtime.reconcile = true
@@ -133,7 +138,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     ])
     if (timer.id !== undefined) clearTimeout(timer.id)
     if (!valid()) return undefined
-    if (result.kind === "timeout") {
+    const expired = name === "owns" && result.kind === "returned" && now() - started > budget
+    if (result.kind === "timeout" || expired) {
       runtime.warnings.push({ hook: name, budget })
       if (name !== "owns" && name !== "preRender") return failure()
       return undefined
@@ -166,7 +172,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       },
     )
   }
-  const domainFor = (caller: string): ContextDomain => ({
+  const domainFor = (caller: string, floor?: { readonly bound: SessionMessage.ID }): ContextDomain => ({
     api: Object.freeze({ major: CONTEXT_API_VERSION, features: CONTEXT_API_FEATURES }),
     async register(input) {
       if (input.owner !== caller) throw { _tag: "ContextOwnerMismatch", caller, owner: input.owner }
@@ -266,8 +272,9 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       if (state.owner !== caller && !importing) return { ok: false, rejected: [{ code: "not-owner" }] }
       if (importing && !registry.has(caller)) return { ok: false, rejected: [{ code: "not-owner" }] }
       if (state.handoverID !== undefined) return { ok: false, rejected: [{ code: "handed-over" }] }
-      const bound = runtime.bound
-        ? state.rows.find((row) => row.message.id === runtime.bound)
+      const binding = floor?.bound ?? runtime.bound
+      const bound = binding
+        ? state.rows.find((row) => row.message.id === binding)
         : state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
       const result = validate(input, {
         rows: state.rows,
@@ -278,7 +285,14 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         goals: goals(state.rows),
         commits: state.commits.length,
       })
-      if (result.rejected.length) return { ok: false, rejected: result.rejected }
+      const changing = Boolean(
+        input.records?.length || input.retire?.length || input.supersede?.length || input.labels !== undefined,
+      )
+      const rejected = [
+        ...(runtime.floorWindow && !floor && changing ? [{ code: "floor-window" as const }] : []),
+        ...result.rejected,
+      ]
+      if (rejected.length) return { ok: false, rejected }
       const imported = input.author.kind === "import" ? (input as ImportCommitInput) : undefined
       if (imported?.dryRun)
         return { ok: true, revision: state.revision, normalized: result.normalized, closure: result.closure }
@@ -326,8 +340,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           normalized: result.normalized,
         },
       ]
-      if (input.records.length || input.retire?.length || input.supersede?.length || input.labels !== undefined)
-        await options.invalidate?.()
+      if (changing) await options.invalidate?.()
       return { ok: true, revision, normalized: result.normalized, closure: result.closure }
     },
     async readings(session, settings) {
@@ -438,70 +451,76 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const owner = active()
       const rejected: NonNullable<FloorOutcome["rejected"]>[number][] = []
       const finish = (accepted: FloorOutcome["accepted"], results: CommitResult[]) => {
+        if (input.mode === "prepare" && accepted === "none") runtime.floorWindow = false
         const floor: FloorOutcome = { mode: input.mode, accepted, ...(rejected.length ? { rejected } : {}) }
         runtime.floor = floor
         return { accepted: accepted === "none" ? 0 : 1, results, floor }
       }
       if (!owner || state.handoverID !== undefined || !readable()) return finish("none", [])
+      if (input.mode === "prepare") runtime.floorWindow = true
       const result = await call<FloorResult>("floor", () => owner.hooks.floor(input))
       const results: CommitResult[] = []
       if (!result) return finish("none", results)
       const bound = state.rows.find((row) => row.seq === input.tailSeq)?.message.id
       if (!bound) return finish("none", results)
-      runtime.bound = bound
       for (const [name, batch] of [
         ["commit", result.commit],
         ["fallback", result.fallback],
       ] as const) {
         if (!batch) continue
-        const accepted = await domainFor(owner.owner).commit(input.sessionID, {
-          ...batch,
-          author: { kind: "preparation" },
-        })
+        // Only these returned floor batches receive the private exemption, never concurrent public commits.
+        const accepted = await domainFor(owner.owner, { bound })
+          .commit(input.sessionID, { ...batch, author: { kind: "preparation" } })
+          .catch((error) => {
+            if (input.mode === "prepare") runtime.floorWindow = false
+            throw error
+          })
         results.push(accepted)
         if (accepted.ok) {
-          runtime.bound = undefined
           return finish(name, results)
         }
         rejected.push({ batch: name, rejections: accepted.rejected })
       }
-      runtime.bound = undefined
       return finish("none", results)
     },
     async prepared(input: Omit<PreparedInput, "population" | "intervals">) {
-      if (state.owner === undefined || state.handoverID !== undefined || !readable()) return
-      state.bindings = [
-        ...state.bindings.filter((row) => row.assistantMessageID !== input.assistantMessageID),
-        { assistantMessageID: input.assistantMessageID, revision: input.revision, attempt: input.attempt },
-      ]
-      const owner = active()
-      const population = select(state.rows, input.boundary)
-      const range = { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER }
-      const resolved = lineage(state.entries.map(metadata), range)
-      const seqs = new Map(state.rows.map((row) => [row.message.id, row.seq]))
-      const omissions = omitted(
-        live(state.entries)
-          .filter((entry) => applies(entry, range, resolved))
-          .flatMap((entry) =>
-            entry.effective.kind === "omit"
-              ? [
-                  {
-                    intervals: entry.effective.intervals,
-                    keep: (entry.effective.keep ?? []).flatMap((id) => (seqs.has(id) ? [seqs.get(id)!] : [])),
-                  },
-                ]
-              : [],
-          ),
-      )
-      const prepared: PreparedInput = {
-        ...input,
-        population,
-        intervals: complement(omissions, population.boundary, state.rows.at(-1)?.seq ?? -1),
-        ...((input.floor ?? runtime.floor) ? { floor: input.floor ?? runtime.floor } : {}),
-      }
-      runtime.floor = undefined
-      if (owner) await call("prepared", () => owner.hooks.prepared(prepared))
-      return prepared
+      return (async () => {
+        if (state.owner === undefined || state.handoverID !== undefined || !readable()) return
+        state.bindings = [
+          ...state.bindings.filter((row) => row.assistantMessageID !== input.assistantMessageID),
+          { assistantMessageID: input.assistantMessageID, revision: input.revision, attempt: input.attempt },
+        ]
+        const owner = active()
+        const population = select(state.rows, input.boundary)
+        const range = { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER }
+        const resolved = lineage(state.entries.map(metadata), range)
+        const seqs = new Map(state.rows.map((row) => [row.message.id, row.seq]))
+        const omissions = omitted(
+          live(state.entries)
+            .filter((entry) => applies(entry, range, resolved))
+            .flatMap((entry) =>
+              entry.effective.kind === "omit"
+                ? [
+                    {
+                      intervals: entry.effective.intervals,
+                      keep: (entry.effective.keep ?? []).flatMap((id) => (seqs.has(id) ? [seqs.get(id)!] : [])),
+                    },
+                  ]
+                : [],
+            ),
+        )
+        const prepared: PreparedInput = {
+          ...input,
+          population,
+          intervals: complement(omissions, population.boundary, state.rows.at(-1)?.seq ?? -1),
+          ...((input.floor ?? runtime.floor) ? { floor: input.floor ?? runtime.floor } : {}),
+        }
+        runtime.floor = undefined
+        if (owner) await call("prepared", () => owner.hooks.prepared(prepared))
+        return prepared
+      })().finally(() => {
+        runtime.floorWindow = false
+      })
     },
     async lifecycle(event: LifecycleEvent) {
       const owner = active()
@@ -658,7 +677,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       }
     },
   }
-  return { domain, asOwner: domainFor, drive }
+  return { domain, asOwner: (owner: string) => domainFor(owner), drive }
 }
 
 function targets(record: RecordEntry["record"], rows: readonly StoredRow[]) {

@@ -5379,6 +5379,326 @@
         { "op": "status", "expect": { "enrolled": true, "mode": "native" } },
         { "op": "enrollment", "input": { "phase": "same" } }
       ]
+    },
+    {
+      "name": "qal-prepare-floor-refuses-background-writes-allows-state-and-closes-after-prepared",
+      "slice": "QAL",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        {
+          "op": "floor",
+          "input": {
+            "commit": {
+              "records": [{ "kind": "carrier", "id": "floor", "anchor": "msg_user", "text": "floor summary" }]
+            }
+          },
+          "expect": { "accepted": 1, "floor": { "mode": "prepare", "accepted": "commit" } }
+        },
+        { "op": "invalidations", "expect": 1 },
+        {
+          "op": "commit",
+          "base": 4,
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "raced", "anchor": "msg_user", "text": "old base" }]
+          },
+          "expectCodes": ["stale-base"]
+        },
+        {
+          "op": "commit",
+          "caller": "other",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "other", "anchor": "msg_user", "text": "not the owner" }]
+          },
+          "expectCodes": ["not-owner"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "background", "anchor": "msg_user", "text": "unchecked restoration" }
+            ]
+          },
+          "expectCodes": ["floor-window"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "allowed in window" },
+            "delta": { "memo": true }
+          },
+          "expect": { "ok": true, "revision": 6 }
+        },
+        { "op": "invalidations", "expect": 1 },
+        {
+          "op": "view",
+          "expect": {
+            "revision": 6,
+            "records": [{ "id": "floor" }],
+            "commits": [{ "revision": 5 }, { "revision": 6 }],
+            "state": { "blob": "allowed in window" }
+          }
+        },
+        {
+          "op": "prepared",
+          "id": "msg_tools",
+          "boundary": "local",
+          "expect": { "revision": 6, "floor": { "mode": "prepare", "accepted": "commit" } }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "after", "anchor": "msg_user", "text": "next preRender may retry" }]
+          },
+          "expect": { "ok": true, "revision": 7 }
+        },
+        { "op": "invalidations", "expect": 2 }
+      ]
+    },
+    {
+      "name": "qal-floor-fallback-is-exempt-after-a-rejected-primary",
+      "slice": "QAL",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        {
+          "op": "floor",
+          "input": {
+            "commit": { "base": -1, "records": [] },
+            "fallback": {
+              "records": [{ "kind": "carrier", "id": "fallback", "anchor": "msg_user", "text": "safe fallback" }]
+            }
+          },
+          "expect": {
+            "accepted": 1,
+            "floor": {
+              "mode": "prepare",
+              "accepted": "fallback",
+              "rejected": [{ "batch": "commit", "rejections": [{ "code": "stale-base" }] }]
+            }
+          }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "labels": null },
+          "expectCodes": ["floor-window"]
+        },
+        { "op": "prepared", "id": "msg_tools", "boundary": "local" },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["fallback"] },
+          "expect": { "ok": true }
+        }
+      ]
+    },
+    {
+      "name": "qal-no-accepted-floor-closes-the-window-before-the-send",
+      "slice": "QAL",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        {
+          "op": "floor",
+          "input": { "commit": { "base": -1, "records": [] }, "fallback": { "base": -2, "records": [] } },
+          "expect": { "accepted": 0, "floor": { "mode": "prepare", "accepted": "none" } }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "after-rejection", "anchor": "msg_user", "text": "not a re-render" }]
+          },
+          "expect": { "ok": true, "revision": 5 }
+        },
+        { "op": "floor", "input": {}, "expect": { "accepted": 0, "floor": { "accepted": "none" } } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "after-empty", "anchor": "msg_user", "text": "still no re-render" }]
+          },
+          "expect": { "ok": true, "revision": 6 }
+        }
+      ]
+    },
+    {
+      "name": "qal-late-floor-opens-no-window",
+      "slice": "QAL",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        {
+          "op": "floor",
+          "mode": "late",
+          "input": {
+            "commit": {
+              "records": [{ "kind": "carrier", "id": "late", "anchor": "msg_user", "text": "late recovery" }]
+            }
+          },
+          "expect": { "accepted": 1, "floor": { "mode": "late", "accepted": "commit" } }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "next-attempt", "anchor": "msg_user", "text": "a full new preparation" }
+            ]
+          },
+          "expect": { "ok": true, "revision": 6 }
+        }
+      ]
+    },
+    {
+      "name": "qal-floor-window-collects-other-rejections-and-covers-every-presentation-operation",
+      "slice": "QAL",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "old", "anchor": "msg_user", "text": "existing" }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "floor",
+          "input": {
+            "commit": { "records": [{ "kind": "carrier", "id": "floor", "anchor": "msg_user", "text": "safe" }] }
+          },
+          "expect": { "accepted": 1 }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["old"] },
+          "expectCodes": ["floor-window"]
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "labels": null },
+          "expectCodes": ["floor-window"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "preparation" },
+            "records": [
+              {
+                "kind": "carrier",
+                "id": "not-internal",
+                "anchor": "msg_user",
+                "text": "public preparation is not exempt"
+              }
+            ]
+          },
+          "expectCodes": ["floor-window"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "tool-call", "messageID": "msg_tools", "callID": "c1" },
+            "records": [{ "kind": "carrier", "id": "tool", "anchor": "msg_user", "text": "tool call is not exempt" }]
+          },
+          "expectCodes": ["floor-window"]
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["missing"] },
+          "expectCodes": ["floor-window", "unknown-target"],
+          "expect": {
+            "ok": false,
+            "rejected": [{ "code": "floor-window" }, { "code": "unknown-target", "record": "missing" }]
+          }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [{ "kind": "future", "id": "unknown-kind" }] },
+          "expectCodes": ["floor-window", "schema"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "supersede": [{ "by": "old", "ids": ["floor"] }]
+          },
+          "expectCodes": ["floor-window", "unknown-target"],
+          "expect": {
+            "ok": false,
+            "rejected": [{ "code": "floor-window" }, { "code": "unknown-target", "record": "old" }]
+          }
+        },
+        { "op": "prepared", "id": "msg_tools", "boundary": "local" },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["old"], "labels": null },
+          "expect": { "ok": true }
+        }
+      ]
+    },
+    {
+      "name": "qal-handed-over-priority-and-early-prepared-exit-release-the-window",
+      "slice": "QAL",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        {
+          "op": "floor",
+          "input": {
+            "commit": { "records": [{ "kind": "carrier", "id": "floor", "anchor": "msg_user", "text": "safe" }] }
+          },
+          "expect": { "accepted": 1 }
+        },
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "enroll", "expect": false },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "denied", "anchor": "msg_user", "text": "native wins" }]
+          },
+          "expectCodes": ["handed-over"]
+        },
+        { "op": "prepared", "id": "msg_tools", "boundary": "local", "expect": "absent" },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "enroll", "expect": true },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "after-return", "anchor": "msg_user", "text": "no leaked window" }]
+          },
+          "expect": { "ok": true }
+        }
+      ]
+    },
+    {
+      "name": "part2-synchronous-late-owns-false-is-not-a-decline-or-cached-answer",
+      "slice": "Part2",
+      "enroll": false,
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        { "op": "configure", "input": { "owns": "overrun-false" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        { "op": "enroll", "expect": true },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "current" } },
+        { "op": "configure", "input": { "owns": "overrun-false" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "native" } },
+        { "op": "enrollment", "input": { "phase": "same" } }
+      ]
     }
   ]
 }

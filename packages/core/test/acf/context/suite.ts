@@ -139,7 +139,8 @@ export interface RegistrationInput {
   readonly caller?: string
   readonly api?: number
   readonly requires?: readonly string[]
-  readonly owns?: boolean | "throw" | "timeout"
+  /** overrun-false moves a mocked invocation clock past owns' budget on its first call, then returns true. */
+  readonly owns?: boolean | "throw" | "timeout" | "overrun-false"
 }
 export interface ContractAdapter {
   readonly create: (rows: readonly StoredRow[], enroll: boolean) => Promise<Harness>
@@ -446,7 +447,9 @@ export async function runContracts(
         const tailSeq = Math.max(...view.rows.map((row) => row.seq))
         match(
           await host.drive.floor({
-            mode: "prepare",
+            ...(step.mode === "late"
+              ? { mode: "late" as const, target: 100, rejected: { message: "fixture provider overflow" } }
+              : { mode: "prepare" as const }),
             sessionID: session,
             revision: view.revision,
             projected: 100,
