@@ -43,6 +43,9 @@ import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { ContextKept } from "../acf/context/kept.js"
+import { ContextCompactionGate } from "../acf/context/gate.js"
+import { ContextOwners } from "../acf/context/owners.js"
+import { ContextStore } from "../acf/context/store.js"
 
 export type Settings = {
   auto: boolean
@@ -262,6 +265,7 @@ export const layer = Layer.effect(
     const db = (yield* Database.Service).db
     const requests = yield* SessionModelRequest.Service
     const retries = yield* SessionRetrySettings.Service
+    const gate = ContextCompactionGate.make(yield* ContextOwners.Service, yield* ContextStore.Service)
 
     const scope = yield* Scope.Scope
     const precomputed = new Map<SessionContext.Loaded["session"]["id"], Precomputed>()
@@ -300,6 +304,20 @@ export const layer = Layer.effect(
     const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
       const settings = state.get()
       const context = trigger.context
+      if (yield* gate.managed(context.session.id, context.presentation?.state)) {
+        const held = precomputed.get(context.session.id)
+        precomputed.delete(context.session.id)
+        if (held) yield* Fiber.interrupt(held.fiber)
+        if (trigger.reason !== "manual") return { status: "skipped" }
+        const error = { type: "context-managed", message: ContextCompactionGate.MESSAGE }
+        yield* bus.publish(SessionEvent.Compaction.Failed, {
+          sessionID: context.session.id,
+          reason: "manual",
+          inputID: trigger.inputID,
+          error,
+        })
+        return { status: "failed", error }
+      }
 
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
@@ -351,6 +369,12 @@ export const layer = Layer.effect(
       const settings = state.get()
       if (!settings.precompute || !settings.auto) return
       const context = yield* load
+      if (yield* gate.managed(context.session.id, context.presentation?.state)) {
+        const held = precomputed.get(context.session.id)
+        precomputed.delete(context.session.id)
+        if (held) yield* Fiber.interrupt(held.fiber)
+        return
+      }
       if (context.model.compaction?.type === "native") return
       const ceiling = calculateCeiling(context.model.limit, settings.buffer)
       if (!Number.isFinite(ceiling)) return
@@ -1080,6 +1104,8 @@ export const node = makeLocationNode({
     SessionModelRequest.node,
     SessionRunnerModel.node,
     SessionRetrySettings.node,
+    ContextOwners.node,
+    ContextStore.node,
   ],
 })
 

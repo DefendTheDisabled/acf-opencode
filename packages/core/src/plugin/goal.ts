@@ -11,6 +11,9 @@ import CONTINUATION from "./goal/continuation.txt"
 import JUDGE from "./goal/judge.txt"
 import KICKOFF from "./goal/kickoff.txt"
 import REMINDER from "./goal/reminder.txt"
+import { ContextCompactionGate } from "../acf/context/gate.js"
+import { ContextOwners } from "../acf/context/owners.js"
+import { ContextStore } from "../acf/context/store.js"
 
 export const MAX_OBJECTIVE = 4_000
 export const MAX_ROUNDS = 50
@@ -40,6 +43,7 @@ const USAGE = "Usage: /goal <objective> | pause | resume | clear"
 export const Plugin = define({
   id: "opencode.goal",
   effect: Effect.fn(function* (ctx) {
+    const gate = ContextCompactionGate.make(yield* ContextOwners.Service, yield* ContextStore.Service)
     const read = Effect.fn("GoalPlugin.read")(function* (sessionID: string) {
       return Option.getOrUndefined(decodeState(yield* ctx.storage.get(PREFIX + sessionID)))
     })
@@ -165,6 +169,13 @@ export const Plugin = define({
       const latest = yield* read(sessionID)
       if (latest?.id !== goal.id || latest.status !== "active") return
       if (verdict === "overflow") {
+        if (yield* gate.managed(sessionID))
+          return yield* settle(
+            sessionID,
+            latest,
+            "paused",
+            "The goal reviewer's request is too large for the model; native compaction is disabled while context management is active",
+          )
         const key = `${latest.id}:${latest.rounds}`
         if (compacted.get(sessionID) === key) {
           compacted.delete(sessionID)

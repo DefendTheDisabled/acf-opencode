@@ -1,7 +1,7 @@
 export * as ContextStore from "./store.js"
 
 import { and, asc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm"
-import { Context, DateTime, Effect, Layer } from "effect"
+import { Context, DateTime, Effect, Layer, Schema } from "effect"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type {
@@ -14,10 +14,27 @@ import type {
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Database } from "../../database/database.js"
 import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable, type Omission } from "./sql.js"
-import type { RecordEntry } from "./validate.js"
+import { decodable, type RecordEntry } from "./validate.js"
 
 type DB = Database.Interface["db"]
 export const CONTEXT_SCHEMA_VERSION = 1
+const unreadable = new WeakMap<DB, Set<Session.ID>>()
+export class ContextRecordIncompatible extends Schema.TaggedError<ContextRecordIncompatible>()(
+  "ContextRecordIncompatible",
+  {
+    sessionID: Schema.String,
+    recordID: Schema.String,
+  },
+) {}
+export const incompatible = (db: DB, sessionID: Session.ID) => unreadable.get(db)?.has(sessionID) ?? false
+export const retry = (db: DB, sessionID: Session.ID) => void unreadable.get(db)?.delete(sessionID)
+const refuse = (db: DB, sessionID: Session.ID, recordID: string): never => {
+  const sessions = unreadable.get(db) ?? new Set<Session.ID>()
+  unreadable.set(db, sessions)
+  sessions.add(sessionID)
+  throw new ContextRecordIncompatible({ sessionID, recordID })
+}
+const kinds = new Set(["omit", "carrier", "replace", "dropItem", "hideCarrier"])
 
 // CP-ocp-097: private, lazily ensured tables, outside upstream's migration chain.
 export const ensure = (db: DB) =>
@@ -130,20 +147,23 @@ type EntryRow = Pick<
   | "retired_rev"
   | "retired_reason"
 >
-const entry = (row: EntryRow): RecordEntry => ({
-  record: row.body.record,
-  effective:
-    row.body.record.kind === "omit" && row.body.keep ? { ...row.body.record, keep: row.body.keep } : row.body.record,
-  owner: row.owner,
-  authorMessageID: row.author_message_id ?? row.body.authorMessageID!,
-  authorSeq: row.author_seq,
-  createdSeq: row.created_seq,
-  supersedes: row.supersedes,
-  ...(row.anchor_seq === null ? {} : { anchorSeq: row.anchor_seq }),
-  ...(row.unit === null ? {} : { unit: row.unit }),
-  ...(row.anchor_time === null ? {} : { anchorTime: DateTime.makeUnsafe(row.anchor_time) }),
-  ...(row.retired_rev === null ? {} : { retired: { reason: row.retired_reason!, rev: row.retired_rev } }),
-})
+const entry = (row: EntryRow, db: DB, sessionID: Session.ID): RecordEntry => {
+  if (!row.body || !decodable(row.body.record)) refuse(db, sessionID, row.body?.record?.id ?? "unknown")
+  return {
+    record: row.body.record,
+    effective:
+      row.body.record.kind === "omit" && row.body.keep ? { ...row.body.record, keep: row.body.keep } : row.body.record,
+    owner: row.owner,
+    authorMessageID: row.author_message_id ?? row.body.authorMessageID!,
+    authorSeq: row.author_seq,
+    createdSeq: row.created_seq,
+    supersedes: row.supersedes,
+    ...(row.anchor_seq === null ? {} : { anchorSeq: row.anchor_seq }),
+    ...(row.unit === null ? {} : { unit: row.unit }),
+    ...(row.anchor_time === null ? {} : { anchorTime: DateTime.makeUnsafe(row.anchor_time) }),
+    ...(row.retired_rev === null ? {} : { retired: { reason: row.retired_reason!, rev: row.retired_rev } }),
+  }
+}
 
 /** Exactly one PK read; undefined means never enrolled, not merely an absent owner. */
 export const session = Effect.fn("ContextStore.session")(function* (db: DB, sessionID: Session.ID) {
@@ -197,6 +217,8 @@ export const records = Effect.fn("ContextStore.records")(function* (
     .map((row): StoredRecord => {
       const payload = row.body
       const record = payload?.record
+      if (!kinds.has(row.kind)) refuse(db, sessionID, row.id)
+      const decoded = options.bodies ? entry({ ...row, body: payload! }, db, sessionID) : undefined
       return {
         ...describe(row, masked),
         targets: row.targets,
@@ -204,7 +226,7 @@ export const records = Effect.fn("ContextStore.records")(function* (
         ...(record && payload
           ? {
               record,
-              entry: entry({ ...row, body: payload }),
+              entry: decoded,
             }
           : {}),
       }
@@ -229,12 +251,13 @@ export const selections = Effect.fn("ContextStore.selections")(function* (db: DB
   const masked = new Set(rows.flatMap((row) => row.supersedes))
   return rows
     .sort((a, b) => a.created_seq - b.created_seq || a.ordinal - b.ordinal)
-    .map(
-      (row): SelectionRecord => ({
+    .map((row): SelectionRecord => {
+      if (!kinds.has(row.kind)) refuse(db, sessionID, row.id)
+      return {
         ...describe(row, masked),
         ...(row.target_message_id === null ? {} : { target: row.target_message_id }),
-      }),
-    )
+      }
+    })
 })
 
 /** Selected bodies after load filtering; undefined reads all entries for commit validation, [] performs no query. */
@@ -270,7 +293,7 @@ export const entries = (
         .all()
         .pipe(
           Effect.orDie,
-          Effect.map((rows) => rows.map(entry)),
+          Effect.map((rows) => rows.map((row) => entry(row, db, sessionID))),
         )
 
 export const labels = (db: DB, sessionID: Session.ID): Effect.Effect<readonly LabelOrdinal[]> =>
@@ -304,6 +327,7 @@ export const commits = (db: DB, sessionID: Session.ID): Effect.Effect<readonly C
     )
 
 export interface Interface {
+  readonly incompatible?: (sessionID: Session.ID) => boolean
   readonly session: (sessionID: Session.ID) => Effect.Effect<SessionState | undefined>
   readonly selections: (sessionID: Session.ID) => Effect.Effect<readonly SelectionRecord[]>
   readonly records: (
@@ -324,6 +348,7 @@ export const node = makeGlobalNode({
       const db = (yield* Database.Service).db
       yield* ensure(db)
       return {
+        incompatible: (id) => incompatible(db, id),
         session: (id) => session(db, id),
         selections: (id) => selections(db, id),
         records: (id, options) => records(db, id, options),

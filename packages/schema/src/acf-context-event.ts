@@ -27,7 +27,7 @@ export const Enrolled = Event.durable({
     owner: Schema.String,
     api: Schema.Int,
     template: Schema.NullOr(template),
-    source: optional(Schema.String),
+    source: optional(Schema.NullOr(Schema.String)),
   },
 })
 
@@ -90,7 +90,7 @@ export const Committed = Event.durable({
         owner: Schema.String,
         api: Schema.Int,
         template: Schema.NullOr(template),
-        source: optional(Schema.String),
+        source: optional(Schema.NullOr(Schema.String)),
       }),
     ),
     labelMap: optional(Schema.Array(Schema.Struct({ messageID: SessionMessage.ID, ordinal: Schema.Int }))),

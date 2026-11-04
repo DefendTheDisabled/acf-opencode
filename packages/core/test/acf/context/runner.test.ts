@@ -42,6 +42,9 @@ import { handlerLayer } from "../../../../ai/test/lib/http"
 import { frames, model, outputs } from "../../fixture/cache-hold"
 import { makePluginRunnerTestLayer } from "../../plugin/fixture"
 import { testEffect } from "../../lib/effect"
+import { eq } from "drizzle-orm"
+import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { SessionNotice } from "@opencode/core/session/notice"
 import { drain } from "../../lib/clock"
 import { template } from "./suite"
 
@@ -181,6 +184,120 @@ const text = (request: LLMRequest) =>
   request.messages
     .flatMap((message) => message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
     .join("\n")
+
+it.effect("W-1 real return advances the next PreRenderFacts revision and preserves the owner's state", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.register()
+    yield* f.prompt()
+    expect(f.before).toHaveLength(1)
+    const before = f.before[0]!.revision
+    yield* f.db
+      .update(ContextSessionTable)
+      .set({
+        handover_id: SessionMessage.ID.fromEvent(f.original.id),
+        state_version: 7,
+        state: false,
+      })
+      .where(eq(ContextSessionTable.session_id, f.session.id))
+      .run()
+    yield* f.prompt()
+    expect(f.before).toHaveLength(2)
+    const returned = (yield* f.store.session(f.session.id))!
+    expect(f.before[1]!.revision).toBe(returned.revision)
+    expect(f.before[1]!.revision).toBeGreaterThan(before)
+    expect(returned.handoverID).toBeUndefined()
+    expect(returned.state).toEqual({ version: 7, blob: false })
+  }),
+)
+
+for (const failure of ["throw", "timeout"] as const)
+  it.effect(
+    `no-row owns ${failure} is asked once per load; only a throw stores one failing notice, then enrollment recovers`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* setup()
+        const started = yield* Deferred.make<void>()
+        const calls = { count: 0 }
+        yield* f.register({}, null, () =>
+          Effect.suspend(() => {
+            calls.count++
+            if (calls.count > 1) return Effect.succeed(true)
+            return Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(failure === "throw" ? Effect.die("owns temporarily failed") : Effect.never),
+            )
+          }),
+        )
+        const pending = yield* Effect.forkChild(f.prompt())
+        yield* Deferred.await(started)
+        if (failure === "timeout") yield* TestClock.adjust(HOOK_BUDGETS.owns)
+        yield* Fiber.join(pending)
+        expect(calls.count).toBe(1)
+        expect(yield* f.store.session(f.session.id)).toBeUndefined()
+        expect(f.owners.mode(undefined, f.session.id)).toBe("managed")
+        const notices = (yield* SessionHistory.load(f.db, f.session.id, f.run.model.ref)).filter(
+          (row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context",
+        )
+        expect(notices).toHaveLength(failure === "throw" ? 1 : 0)
+        yield* f.prompt()
+        expect(calls.count).toBe(2)
+        expect((yield* f.store.session(f.session.id))?.owner).toBe("icm")
+      }),
+  )
+
+for (const status of ["first-action", "active", "failing", "incompatible", "absent", "no-row-failing"] as const)
+  it.effect(`manual /compact is terminal context-managed for ${status}, and resolves before its running marker`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const markers: boolean[] = []
+      const registered = yield* f.register({}, null, () =>
+        Effect.gen(function* () {
+          markers.push(
+            (yield* SessionHistory.load(f.db, f.session.id, "latest")).some(
+              (row) => row.type === "compaction" && row.status === "running",
+            ),
+          )
+          if (status === "no-row-failing") return yield* Effect.die("owns failed")
+          return true
+        }),
+      )
+      if (status !== "first-action" && status !== "no-row-failing") yield* f.prompt()
+      if (status === "failing") f.owners.failed(f.session.id)
+      if (status === "absent" || status === "incompatible") yield* registered.dispose()
+      if (status === "incompatible")
+        yield* f.owners
+          .register("icm", {
+            owner: "icm",
+            api: 2,
+            owns: () => Effect.succeed(true),
+            hooks: {
+              preRender: () => Effect.void,
+              project: () => Effect.succeed({ figure: 0, overTrigger: false }),
+              floor: () => Effect.succeed({}),
+              prepared: () => Effect.void,
+              lifecycle: () => Effect.void,
+            },
+          })
+          .pipe(Effect.exit)
+      const requests = f.run.requests.length
+      yield* f.sessions.compact({ sessionID: f.session.id })
+      yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+      expect(f.run.requests).toHaveLength(requests)
+      expect(markers.every((running) => !running)).toBe(true)
+      const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
+      const compactions = rows.filter((row) => row.type === "compaction")
+      expect(compactions).toHaveLength(1)
+      expect(compactions[0]).toMatchObject({
+        status: "failed",
+        error: {
+          type: "context-managed",
+          message: "/compact is disabled while a context-management plugin is active.",
+        },
+      })
+      if (status === "first-action") expect((yield* f.store.session(f.session.id))?.owner).toBe("icm")
+      if (status === "no-row-failing") expect(yield* f.store.session(f.session.id)).toBeUndefined()
+    }),
+  )
 
 it.effect("XR-1 import after a cached no still reconciles and pre-renders the next native prompt", () =>
   Effect.gen(function* () {

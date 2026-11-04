@@ -24,12 +24,14 @@ import { tempGlobalLayer } from "../fixture/global"
 import { offlineModels } from "../fixture/models"
 import { tmpdirScoped } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
+import { Bus } from "@opencode/core/bus"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 
 const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Working on it", "work") })
 const it = testEffect(
   Layer.merge(
     llmLayer,
-    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node]), [
+    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node, Bus.node]), [
       Global.node.replace(tempGlobalLayer),
       offlineModels,
       Watcher.node.replace(Watcher.configured({ enabled: false })),
@@ -327,6 +329,37 @@ describe("goal plugin", () => {
           (message) => message.type === "synthetic" && message.text.includes("Keep working toward it."),
         ),
       ).toBe(false)
+    }),
+  )
+
+  it.live("Part2 pauses a managed goal on reviewer overflow without ever queuing compaction", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      // Stored ownership with unknown historical provenance is managed even while the owner is absent.
+      // Seed through the real projector; a different Location's runtime registration would be irrelevant here.
+      yield* (yield* Bus.Service).publish(AcfContextEvent.Enrolled, {
+        sessionID: session.id,
+        owner: "icm",
+        api: 1,
+        template: null,
+      })
+      const reviews = { count: 0 }
+      yield* serve((request) => {
+        if (!isReview(request)) return TestLLM.text("Working on it", "work")
+        reviews.count++
+        return overflow()
+      })
+      yield* sessions.command({ sessionID: session.id, command: "goal", text: "Make CI green" })
+      yield* sessions.wait(session.id)
+      expect(reviews.count).toBe(1)
+      expect(yield* goal(session.id)).toMatchObject({
+        status: "paused",
+        reason: expect.stringContaining("native compaction is disabled"),
+      })
+      expect(
+        (yield* sessions.messages({ sessionID: session.id, order: "asc" })).filter((row) => row.type === "compaction"),
+      ).toEqual([])
     }),
   )
 

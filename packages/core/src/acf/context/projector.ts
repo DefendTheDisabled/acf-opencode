@@ -41,7 +41,7 @@ export const register = Effect.fn("ContextProjector.register")(function* (
         yield* db
           .update(ContextSessionTable)
           .set({
-            owner_source: enrollment.source ?? current.ownerSource,
+            owner_source: enrollment.source === undefined ? current.ownerSource : enrollment.source,
             revision: seq,
             ...(current.handoverID === undefined ? {} : { handover_id: null, enrolled_seq: seq }),
           })

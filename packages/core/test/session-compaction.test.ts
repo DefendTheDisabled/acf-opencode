@@ -50,6 +50,10 @@ import { Shell } from "@opencode/schema/shell"
 import { DateTime, Deferred, Effect, Fiber, Layer, Logger, Schema, Stream } from "effect"
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { ContextFixture } from "./acf/context/fixture"
+import { drain } from "./lib/clock"
 
 let requests: LLMRequest[] = []
 const replies = { values: undefined as Array<string | AIError> | undefined }
@@ -120,6 +124,7 @@ const it = testEffect(
       SessionCompaction.node,
       SessionModelRequest.node,
       PluginHooks.node,
+      ContextOwners.node,
     ]),
     [
       Bus.node.replace(Bus.configured({ persist: true })),
@@ -887,29 +892,64 @@ for (const mode of ["hidden", "retired", "consumed", "empty-user", "empty-synthe
       const kept = textUser(`retained Q4 request ${"x".repeat(760_000)}`)
       const omitted = textUser("Q4 original must stay omitted")
       const answer = measured("retained Q4 answer", 0)
-      const notice = mode === "empty-user" ? textUser("") : mode === "empty-synthetic"
-        ? SessionMessage.Synthetic.make({ id: SessionMessage.ID.create(), type: "synthetic", text: "", time: { created: DateTime.makeUnsafe(0) } })
-        : mode === "empty-assistant" ? measured("", 0) : SessionMessage.System.make({
-          id: SessionMessage.ID.create(), type: "system", text: "Q4 kept system notice", time: { created: DateTime.makeUnsafe(0) },
-        })
+      const notice =
+        mode === "empty-user"
+          ? textUser("")
+          : mode === "empty-synthetic"
+            ? SessionMessage.Synthetic.make({
+                id: SessionMessage.ID.create(),
+                type: "synthetic",
+                text: "",
+                time: { created: DateTime.makeUnsafe(0) },
+              })
+            : mode === "empty-assistant"
+              ? measured("", 0)
+              : SessionMessage.System.make({
+                  id: SessionMessage.ID.create(),
+                  type: "system",
+                  text: "Q4 kept system notice",
+                  time: { created: DateTime.makeUnsafe(0) },
+                })
       yield* storeMessages(id, [first, anchor, consumer, notice, kept, omitted, answer])
       yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
       const host = { db, bus, sessionID: id, rows: [] }
-      expect((yield* projectContext(host, { author: { kind: "operator" }, records: [
-        { kind: "carrier", id: "p", anchor: anchor.id, text: "old p summary" },
-        { kind: "omit", id: "po", intervals: [{ lo: 2, hi: 6 }], keep: [notice.id, kept.id], unit: "p" },
-      ] })).rejected).toEqual([])
-      expect((yield* projectContext(host, mode === "hidden" || mode.startsWith("empty-") ? {
-        author: { kind: "operator" }, records: [{ kind: "hideCarrier", id: "h", carrier: "p" }],
-      } : mode === "retired" ? {
-        author: { kind: "operator" }, records: [], retire: ["p"],
-      } : {
-        author: { kind: "operator" }, records: [{ kind: "carrier", id: "u", anchor: consumer.id, text: "new u summary" }],
-        supersede: [{ by: "u", ids: ["p"] }],
-      })).rejected).toEqual([])
+      expect(
+        (yield* projectContext(host, {
+          author: { kind: "operator" },
+          records: [
+            { kind: "carrier", id: "p", anchor: anchor.id, text: "old p summary" },
+            { kind: "omit", id: "po", intervals: [{ lo: 2, hi: 6 }], keep: [notice.id, kept.id], unit: "p" },
+          ],
+        })).rejected,
+      ).toEqual([])
+      expect(
+        (yield* projectContext(
+          host,
+          mode === "hidden" || mode.startsWith("empty-")
+            ? {
+                author: { kind: "operator" },
+                records: [{ kind: "hideCarrier", id: "h", carrier: "p" }],
+              }
+            : mode === "retired"
+              ? {
+                  author: { kind: "operator" },
+                  records: [],
+                  retire: ["p"],
+                }
+              : {
+                  author: { kind: "operator" },
+                  records: [{ kind: "carrier", id: "u", anchor: consumer.id, text: "new u summary" }],
+                  supersede: [{ by: "u", ids: ["p"] }],
+                },
+        )).rejected,
+      ).toEqual([])
       const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
       const context: SessionContext.Loaded = {
-        ...loaded(session, shown.entries.map((entry) => entry.message)), presentation: shown.presentation,
+        ...loaded(
+          session,
+          shown.entries.map((entry) => entry.message),
+        ),
+        presentation: shown.presentation,
       }
       const inputID = SessionMessage.ID.create()
       yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
@@ -939,14 +979,26 @@ it.effect("D26 Q4 no-cut keeps no tail and summarizes the whole shown exchange",
     const answer = measured("whole shown answer", 0)
     yield* storeMessages(id, [anchor, kept, answer])
     yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
-    expect((yield* projectContext({ db, bus, sessionID: id, rows: [] }, { author: { kind: "operator" }, records: [
-      { kind: "carrier", id: "p", anchor: anchor.id, text: "hidden summary" },
-      { kind: "omit", id: "po", intervals: [{ lo: 1, hi: 2 }], keep: [kept.id], unit: "p" },
-      { kind: "hideCarrier", id: "h", carrier: "p" },
-    ] })).rejected).toEqual([])
+    expect(
+      (yield* projectContext(
+        { db, bus, sessionID: id, rows: [] },
+        {
+          author: { kind: "operator" },
+          records: [
+            { kind: "carrier", id: "p", anchor: anchor.id, text: "hidden summary" },
+            { kind: "omit", id: "po", intervals: [{ lo: 1, hi: 2 }], keep: [kept.id], unit: "p" },
+            { kind: "hideCarrier", id: "h", carrier: "p" },
+          ],
+        },
+      )).rejected,
+    ).toEqual([])
     const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
     const context: SessionContext.Loaded = {
-      ...loaded(session, shown.entries.map((entry) => entry.message)), presentation: shown.presentation,
+      ...loaded(
+        session,
+        shown.entries.map((entry) => entry.message),
+      ),
+      presentation: shown.presentation,
     }
     const inputID = SessionMessage.ID.create()
     yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
@@ -967,26 +1019,65 @@ for (const mode of ["keep-all", "flatten", "shorten", "summary-replaced", "summa
       const id = Session.ID.make(`ses_boundary_carrier_${mode}`)
       const session = yield* insertSession(id)
       const checkpoint = SessionMessage.CompactionCompleted.make({
-        id: SessionMessage.ID.create(), type: "compaction", status: "completed", reason: "manual",
-        summary: "PREVIOUS COVERAGE must remain the lead", metadata: { recent: "old verbatim" },
+        id: SessionMessage.ID.create(),
+        type: "compaction",
+        status: "completed",
+        reason: "manual",
+        summary: "PREVIOUS COVERAGE must remain the lead",
+        metadata: { recent: "old verbatim" },
         time: { created: DateTime.makeUnsafe(0) },
       })
-      const messages = [checkpoint, textUser("covered old input"), ...(mode === "keep-all"
-        ? [measured("retained answer", 0)]
-        : [textUser(`older ${"o".repeat(mode === "shorten" ? 200_000 : 900_000)}`), textUser(`newest ${"n".repeat(mode === "shorten" ? 100_000 : 800_000)}`), measured("answer", 0)])]
+      const messages = [
+        checkpoint,
+        textUser("covered old input"),
+        ...(mode === "keep-all"
+          ? [measured("retained answer", 0)]
+          : [
+              textUser(`older ${"o".repeat(mode === "shorten" ? 200_000 : 900_000)}`),
+              textUser(`newest ${"n".repeat(mode === "shorten" ? 100_000 : 800_000)}`),
+              measured("answer", 0),
+            ]),
+      ]
       yield* storeMessages(id, messages)
       yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template: null })
-      expect((yield* projectContext({ db, bus, sessionID: id, rows: [] }, { author: { kind: "operator" }, records: [
-        { kind: "carrier", id: "c", anchor: checkpoint.id, text: `BOUNDARY BLOCK SUMMARY${mode === "shorten" ? "b".repeat(600_000) : ""}` },
-        { kind: "omit", id: "o", intervals: [{ lo: 1, hi: 2 }], unit: "c" },
-        ...(mode === "summary-replaced" || mode === "summary-emptied"
-          ? [{ kind: "replace" as const, id: "r", unit: "c", field: "text" as const,
-              target: { messageID: checkpoint.id }, value: mode === "summary-emptied" ? "" : "CHECKPOINT POINTER" }]
-          : []),
-      ] })).rejected).toEqual([])
+      expect(
+        (yield* projectContext(
+          { db, bus, sessionID: id, rows: [] },
+          {
+            author: { kind: "operator" },
+            records: [
+              {
+                kind: "carrier",
+                id: "c",
+                anchor: checkpoint.id,
+                text: `BOUNDARY BLOCK SUMMARY${mode === "shorten" ? "b".repeat(600_000) : ""}`,
+              },
+              { kind: "omit", id: "o", intervals: [{ lo: 1, hi: 2 }], unit: "c" },
+              ...(mode === "summary-replaced" || mode === "summary-emptied"
+                ? [
+                    {
+                      kind: "replace" as const,
+                      id: "r",
+                      unit: "c",
+                      field: "text" as const,
+                      target: { messageID: checkpoint.id },
+                      value: mode === "summary-emptied" ? "" : "CHECKPOINT POINTER",
+                    },
+                  ]
+                : []),
+            ],
+          },
+        )).rejected,
+      ).toEqual([])
       const shown = yield* SessionHistory.loadPresentedEntries(db, id, "latest")
       expect(shown.entries.slice(0, 2).map((row) => row.message.id)).toEqual(["ctx_c", checkpoint.id])
-      const context: SessionContext.Loaded = { ...loaded(session, shown.entries.map((row) => row.message)), presentation: shown.presentation }
+      const context: SessionContext.Loaded = {
+        ...loaded(
+          session,
+          shown.entries.map((row) => row.message),
+        ),
+        presentation: shown.presentation,
+      }
       const inputID = SessionMessage.ID.create()
       yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "manual", inputID })
       expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
@@ -1008,7 +1099,7 @@ for (const mode of ["keep-all", "flatten", "shorten", "summary-replaced", "summa
       expect(JSON.stringify(requests[0]!.messages[0])).not.toContain("old verbatim")
       const flattened = requests[0]!.messages[1]
       expect(flattened?.id).toBeUndefined()
-      const text = flattened!.content.map((part) => part.type === "text" ? part.text : "").join("")
+      const text = flattened!.content.map((part) => (part.type === "text" ? part.text : "")).join("")
       expect(text).toContain("[User]: older")
       expect(text).toContain("BOUNDARY BLOCK SUMMARY")
       expect(text.indexOf("BOUNDARY BLOCK SUMMARY")).toBeLessThan(text.indexOf("[User]: older"))
@@ -1026,18 +1117,36 @@ it.effect("stock flatten ignores non-ctx hook prefixes exactly as the 56e slice(
     const compaction = yield* SessionCompaction.Service
     const session = yield* insertSession(Session.ID.make("ses_stock_flatten_prefix"))
     const checkpoint = SessionMessage.CompactionCompleted.make({
-      id: SessionMessage.ID.create(), type: "compaction", status: "completed", reason: "manual",
-      summary: "stock previous coverage", metadata: { recent: "stock old recent" }, time: { created: DateTime.makeUnsafe(0) },
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "stock previous coverage",
+      metadata: { recent: "stock old recent" },
+      time: { created: DateTime.makeUnsafe(0) },
     })
-    const messages = [checkpoint, textUser(`older ${"o".repeat(900_000)}`), textUser(`newest ${"n".repeat(800_000)}`), measured("answer", 0)]
+    const messages = [
+      checkpoint,
+      textUser(`older ${"o".repeat(900_000)}`),
+      textUser(`newest ${"n".repeat(800_000)}`),
+      measured("answer", 0),
+    ]
     yield* storeMessages(session.id, messages)
     const context = loaded(session, messages)
     for (const prefix of [false, true]) {
-      if (prefix) yield* hooks.register("session", "compaction", (event) => Effect.sync(() => {
-        event.messages.unshift(Message.user("IDLESS STOCK PREFIX"), Message.make({
-          id: "not_ctx_prefix", role: "user", content: "NON-CARRIER STOCK PREFIX",
-        }))
-      }))
+      if (prefix)
+        yield* hooks.register("session", "compaction", (event) =>
+          Effect.sync(() => {
+            event.messages.unshift(
+              Message.user("IDLESS STOCK PREFIX"),
+              Message.make({
+                id: "not_ctx_prefix",
+                role: "user",
+                content: "NON-CARRIER STOCK PREFIX",
+              }),
+            )
+          }),
+        )
       const inputID = SessionMessage.ID.create()
       yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "manual", inputID })
       expect(yield* compaction.compact({ reason: "manual", context, inputID })).toEqual({ status: "completed" })
@@ -1423,6 +1532,39 @@ const enablePrecompute = Effect.gen(function* () {
   yield* compaction.transform((editor) => editor.configure({ precompute: true }))
   return compaction
 })
+
+for (const status of ["active", "failing", "incompatible", "absent"] as const)
+  it.effect(`Part2 gate skips due auto, forced overflow and eligible precompute for a ${status} owner`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const session = yield* insertSession(Session.ID.make(`ses_gate_${status}`))
+      const history = precomputeHistory()
+      yield* storeMessages(session.id, history.near)
+      const owners = yield* ContextOwners.Service
+      const registration = yield* owners.register("icm", ContextFixture.registration())
+      yield* owners.enroll({ sessionID: session.id, agent: Agent.defaultID, model: resolved.ref })
+      if (status === "failing") owners.failed(session.id)
+      if (status === "absent") yield* registration.dispose()
+      if (status === "incompatible")
+        yield* (yield* Database.Service).db
+          .update(ContextSessionTable)
+          .set({ api_version: 2 })
+          .where(eq(ContextSessionTable.session_id, session.id))
+          .run()
+      const compaction = yield* enablePrecompute
+      const context = loaded(session, history.near)
+      expect(
+        yield* compaction.compact({ reason: "auto", context, estimate: { measured: 190_000, estimated: 0 } }),
+      ).toEqual({ status: "skipped" })
+      expect(yield* compaction.compact({ reason: "overflow", context })).toEqual({ status: "skipped" })
+      yield* compaction.precompute(Effect.succeed(context))
+      yield* drain
+      expect(requests).toEqual([])
+      expect((yield* (yield* SessionStore.Service).context(session.id)).some((row) => row.type === "compaction")).toBe(
+        false,
+      )
+    }),
+  )
 
 const policyFixture = (messages: ReadonlyArray<SessionMessage.Info> = [textUser("Earlier"), textUser("Latest")]) =>
   Effect.acquireRelease(
@@ -1961,12 +2103,33 @@ it.effect("a held summary is rejected when a new unit makes its kept start inval
     yield* Deferred.await(started)
     beforeResponse = Effect.void
     yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: session.id, owner: "icm", api: 1, template: null })
-    expect((yield* projectContext({ db, bus, sessionID: session.id, rows: [] }, { author: { kind: "operator" }, records: [
-      { kind: "carrier", id: "p", anchor: history.near[2]!.id, text: "operator summary" },
-      { kind: "replace", id: "r", target: { messageID: history.anchor.id, ordinal: 0 }, field: "text", value: "pruned anchor text", unit: "p" },
-    ] })).rejected).toEqual([])
+    expect(
+      (yield* projectContext(
+        { db, bus, sessionID: session.id, rows: [] },
+        {
+          author: { kind: "operator" },
+          records: [
+            { kind: "carrier", id: "p", anchor: history.near[2]!.id, text: "operator summary" },
+            {
+              kind: "replace",
+              id: "r",
+              target: { messageID: history.anchor.id, ordinal: 0 },
+              field: "text",
+              value: "pruned anchor text",
+              unit: "p",
+            },
+          ],
+        },
+      )).rejected,
+    ).toEqual([])
     const shown = yield* SessionHistory.loadPresentedEntries(db, session.id, "latest")
-    const context: SessionContext.Loaded = { ...loaded(session, shown.entries.map((row) => row.message)), presentation: shown.presentation }
+    const context: SessionContext.Loaded = {
+      ...loaded(
+        session,
+        shown.entries.map((row) => row.message),
+      ),
+      presentation: shown.presentation,
+    }
     expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "completed" })
     expect(requests).toHaveLength(2)
     expect(JSON.stringify(requests[1]!.messages)).toContain("Third answer")

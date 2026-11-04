@@ -59,7 +59,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
     late: (input, rejected) =>
       Effect.gen(function* () {
         const state = yield* store.session(input.facts.sessionID)
-        if (!state?.owner) return
+        if (!state?.owner || !owners.allowed(state)) return
         const status = owners.status(state)
         if (status !== "active" && status !== "failing") return
         const owner = owners.get(state.owner)
@@ -96,9 +96,9 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
     before: (input) =>
       Effect.gen(function* () {
         if (!owners.registered()) return
-        // A negative owns cache skips the read, but M3 import may since have enrolled this session.
-        const enrolled = (yield* owners.enroll(input)) ?? (yield* store.session(input.sessionID))
-        if (!enrolled?.owner || enrolled.releasedSeq !== undefined || !owners.get(enrolled.owner)) return
+        // The runner resolved ownership once for this load. Failed owns must wait for the NEXT load, not retry here.
+        const enrolled = yield* store.session(input.sessionID)
+        if (!enrolled?.owner || !owners.allowed(enrolled) || !owners.get(enrolled.owner)) return
         yield* hooks.reconcile(enrolled)
         const state = yield* store.session(input.sessionID)
         if (!state) return

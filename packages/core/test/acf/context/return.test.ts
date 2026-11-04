@@ -60,11 +60,24 @@ it.effect("same-owner Enrolled returns atomically with new revision/floor and pr
     expect(current.template).toEqual(template)
     yield* f.bus.publish(AcfContextEvent.Enrolled, {
       sessionID: f.id,
+      owner: "icm",
+      api: 1,
+      template: null,
+      source: null,
+    })
+    const unknown = (yield* f.store.session(f.id))!
+    expect(unknown.ownerSource).toBeUndefined()
+    expect(unknown.enrolledSeq).toBe(current.enrolledSeq)
+    yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template: null })
+    const historical = (yield* f.store.session(f.id))!
+    expect(historical.ownerSource).toBeUndefined()
+    yield* f.bus.publish(AcfContextEvent.Enrolled, {
+      sessionID: f.id,
       owner: "other",
       api: 1,
       template: null,
       source: "other-source",
     })
-    expect(yield* f.store.session(f.id)).toEqual(current)
+    expect(yield* f.store.session(f.id)).toEqual(historical)
   }),
 )

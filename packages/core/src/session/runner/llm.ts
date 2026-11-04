@@ -46,6 +46,9 @@ import { ContextOwners } from "../../acf/context/owners.js"
 import { ContextNotice } from "../../acf/context/notice.js"
 import { ContextPrepare } from "../../acf/context/prepare.js"
 import { ContextHold } from "../../acf/context/hold.js"
+import { ContextOwnership } from "../../acf/context/ownership.js"
+import { ContextHandover } from "../../acf/context/handover-unassembled.js"
+import { ContextStore } from "../../acf/context/store.js"
 import type { FloorOutcome } from "@opencode/plugin/effect/acf-context"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
@@ -74,6 +77,20 @@ const layer = Layer.effect(
     const holds = yield* CacheHold.Service
     const owners = yield* ContextOwners.Service
     const managedContext = yield* ContextPrepare.Service
+    const contextStore = yield* ContextStore.Service
+    const incomplete = {
+      complete: false,
+      requested: new Set<string>(),
+      loaded: new Set<string>(),
+      reason: "plugin inventory is unavailable",
+    }
+    const ownership = ContextOwnership.make({
+      db,
+      owners,
+      store: contextStore,
+      inventory: () => plugins.contextInventory?.() ?? incomplete,
+      handover: ContextHandover.unassembled,
+    })
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
@@ -118,11 +135,20 @@ const layer = Layer.effect(
                     sessionID,
                     entering || !continuing ? "input" : "steer",
                   )
-                  if (next?.type === "compaction")
+                  if (next?.type === "compaction") {
+                    yield* restore(
+                      Effect.gen(function* () {
+                        yield* plugins.awaitActivation
+                        const selected = yield* context.select(sessionID)
+                        const model = yield* context.resolveServing(selected.session)
+                        yield* ownership.resolve({ sessionID, agent: selected.agent.id, model: model.ref })
+                      }),
+                    )
                     yield* bus.publishAll([
                       [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
                       [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: next.id }],
                     ])
+                  }
                   if (next?.type === "move")
                     yield* restore(
                       Effect.gen(function* () {
@@ -274,8 +300,15 @@ const layer = Layer.effect(
     const loadContext = Effect.fn("SessionRunner.loadContext")(function* (
       selection: SessionContext.Selection,
       prepared?: SessionContext.Serving,
+      resumed = false,
     ) {
       const serving = prepared ?? (yield* context.serving(selection.session))
+      yield* ownership.resolve({
+        sessionID: selection.session.id,
+        agent: selection.agent.id,
+        model: serving.served.ref,
+        resumed,
+      })
       const settings = yield* compaction.settings
       const facts: ContextPrepare.Facts = {
         sessionID: selection.session.id,
@@ -336,7 +369,7 @@ const layer = Layer.effect(
                 yield* SessionInbox.promoteNotices(db, bus, sessionID)
                 yield* InstructionState.prepare(db, bus, selection.instructions, sessionID)
               }
-              return { ...(yield* loadContext(selection, serving)), reused, attempt }
+              return { ...(yield* loadContext(selection, serving, reused)), reused, attempt }
             })
         let loaded = preparation.loaded
         initial = undefined
@@ -364,6 +397,7 @@ const layer = Layer.effect(
             const rows = [...loaded.messages]
             const stored = yield* ContextNotice.store(db, bus, owners, loaded.presentation?.state, {
               reused: preparation.reused,
+              sessionID,
             })
             if (stored.status === "stored") rows.push(stored.row)
             if (refusing) {
@@ -774,5 +808,6 @@ export const node = makeLocationNode({
     CacheHold.node,
     ContextOwners.node,
     ContextPrepare.node,
+    ContextStore.node,
   ],
 })
