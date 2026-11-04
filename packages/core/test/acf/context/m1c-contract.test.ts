@@ -36,8 +36,10 @@ test("M1c frozen fixture inventory is exact (0 + 4 + 4 + 27), no dropped/duplica
 
 for (const fixture of M1cAdapter.contracts) {
   const blocker = blocked.get(fixture.name)
+  // CP17.18: remove this temporary label when the supplied C0 pin retargets the omit's unit-closure stimulus.
+  const pending = fixture.name === "content-change-overrides-owner-retirement-before-revert"
   it.effect(
-    `${blocker ? "BLOCKED native stimulus (not a fixture pass)" : "native C0"}: ${fixture.file}/${fixture.name}`,
+    `${pending ? "AWAITING C0 pin (not a fixture pass)" : blocker ? "BLOCKED native stimulus (not a fixture pass)" : "native C0"}: ${fixture.file}/${fixture.name}`,
     () =>
       Effect.gen(function* () {
         const result = yield* M1cAdapter.run(fixture).pipe(Effect.exit)

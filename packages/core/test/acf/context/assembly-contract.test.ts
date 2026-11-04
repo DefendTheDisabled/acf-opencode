@@ -32,7 +32,7 @@ test("M2 assembly inventory includes every frozen case with no external hook or 
 // The three user/synthetic content edits retain the disclosed internal native guard stimulus, not public edit ingress.
 for (const fixture of contracts)
   it.effect(
-    `${fixture.slice === "Part2" ? "BLOCKED by P2 assembly (not fixture pass)" : "assembled real C0"} ${fixture.file}/${fixture.name}`,
+    `${fixture.name === "content-change-overrides-owner-retirement-before-revert" ? "AWAITING C0 pin (not fixture pass)" : fixture.slice === "Part2" ? "BLOCKED by P2 assembly (not fixture pass)" : "assembled real C0"} ${fixture.file}/${fixture.name}`,
     () =>
       Effect.gen(function* () {
         const external: Array<{ index: number; op: string }> = []
