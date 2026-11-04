@@ -85,6 +85,27 @@ it.effect("major and required feature errors do not destroy the current registra
   }),
 )
 
+it.effect("incompatible absent failing and active statuses reflect registry and per-session state", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ContextFixture.seed()
+    const registration = yield* fixture.owners.register("icm", ContextFixture.registration())
+    const state = yield* fixture.owners.enroll(fixture.input)
+    expect(fixture.owners.status(state)).toBe("active")
+    fixture.owners.failed(fixture.id)
+    expect(fixture.owners.status(state)).toBe("failing")
+    fixture.owners.succeeded(fixture.id)
+    expect(fixture.owners.status(state)).toBe("active")
+    yield* registration.dispose()
+    expect(fixture.owners.status(state)).toBe("absent")
+    expect(
+      yield* fixture.owners.register("icm", ContextFixture.registration({ api: 2 })).pipe(Effect.flip),
+    ).toMatchObject({ _tag: "ContextApiIncompatible", core: 1, plugin: 2 })
+    expect(fixture.owners.status(state)).toBe("incompatible")
+    yield* fixture.owners.register("icm", ContextFixture.registration())
+    expect(fixture.owners.status(state)).toBe("active")
+  }),
+)
+
 it.effect(
   "both owns answers are cached per registration session agent and model, including already-enrolled rows",
   () =>
@@ -176,6 +197,7 @@ it.effect("owns uses the exported 50ms deadline, warns without failure, and disc
     yield* TestClock.adjust(49)
     expect(pending.pollUnsafe()).toBeUndefined()
     yield* TestClock.adjust(1)
+    expect(pending.pollUnsafe()).toBeDefined()
     expect(yield* Fiber.join(pending)).toBeUndefined()
     expect(fixture.owners.mode(undefined, fixture.id)).toBe("managed")
     expect(fixture.owners.status(undefined, fixture.id)).toBe("active")
@@ -186,6 +208,53 @@ it.effect("owns uses the exported 50ms deadline, warns without failure, and disc
     expect(fixture.owners.mode(undefined, fixture.id)).toBe("native")
   }),
 )
+
+for (const answer of [true, false])
+  for (const failing of [false, true])
+    it.effect(
+      `synchronous late owns ${answer} leaves status ${failing ? "failing" : "active"}, no row/cache; an in-budget answer is cached`,
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* ContextFixture.seed()
+          const clock = { value: 0, late: true, calls: 0 }
+          yield* fixture.owners.register(
+            "icm",
+            ContextFixture.registration({
+              owns: () =>
+                Effect.sync(() => {
+                  clock.calls++
+                  clock.value = clock.late ? 51 : 49
+                  return answer
+                }),
+            }),
+          )
+          if (failing) fixture.owners.failed(fixture.id)
+          const original = Object.getOwnPropertyDescriptor(performance, "now")
+          Object.defineProperty(performance, "now", { configurable: true, value: () => clock.value })
+          yield* Effect.gen(function* () {
+            expect(yield* fixture.owners.enroll(fixture.input)).toBeUndefined()
+            expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
+            expect(fixture.owners.mode(undefined, fixture.id)).toBe("managed")
+            expect(fixture.owners.status(undefined, fixture.id)).toBe(failing ? "failing" : "active")
+            expect(fixture.owners.reason(fixture.id)).toBeUndefined()
+            clock.value = 0
+            clock.late = false
+            const state = yield* fixture.owners.enroll(fixture.input)
+            expect(state?.owner).toBe(answer ? "icm" : undefined)
+            expect(fixture.owners.mode(state, fixture.id)).toBe(answer ? "managed" : "native")
+            expect(fixture.owners.status(state, fixture.id)).toBe("active")
+            yield* fixture.owners.enroll(fixture.input)
+            expect(clock.calls).toBe(2)
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (original) Object.defineProperty(performance, "now", original)
+                if (!original) Reflect.deleteProperty(performance, "now")
+              }),
+            ),
+          )
+        }),
+    )
 
 it.effect("cached inputs update the no-row failure gate and stale disposal never clears it", () =>
   Effect.gen(function* () {

@@ -201,7 +201,6 @@ export const view = Effect.fn(function* (host: Host, bodies = false) {
     revision: state?.revision ?? 0,
     owner: state?.owner,
     ...(state?.owner ? { enrolledSeq: state.enrolledSeq } : {}),
-    released: state?.releasedSeq !== undefined,
     fork: state?.fork,
     state: state?.state,
     template: state?.template ?? null,
@@ -671,10 +670,6 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       equal((yield* host.store.session(host.id))!.revision, revision, "native reopen preserves context revision")
       continue
     }
-    if (step.op === "release") {
-      yield* host.release.release(host.id)
-      continue
-    }
     if (step.op === "revert") {
       const raw = yield* rows(host)
       const boundary = raw.find((row) => row.seq >= Number(step.boundary))
@@ -916,13 +911,6 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       counts.assertions++
       continue
     }
-    if (step.op === "reenroll") {
-      const before = yield* snapshot(host)
-      const result = yield* host.release.reenroll(host.id)
-      match(result, step.expect, name)
-      if (!result.ok) equal(yield* snapshot(host), before, "nonreleased reenroll changes nothing")
-      continue
-    }
     // Q-AK is a pure assertion over public native readback; it adds no domain/driver API or reading filter.
     if (step.op === "enrollment") {
       const input = step.input as {
@@ -977,11 +965,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     if (step.op === "enroll") {
       const before = yield* host.store.session(host.id)
       const current = yield* host.owners.enroll(host.input)
-      match(
-        current?.owner !== undefined && before?.owner === undefined && before?.releasedSeq === undefined,
-        step.expect,
-        name,
-      )
+      match(current?.owner !== undefined && before?.owner === undefined, step.expect, name)
       continue
     }
     if (step.op === "view") {

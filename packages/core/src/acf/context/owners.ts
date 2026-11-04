@@ -71,9 +71,6 @@ export interface Interface {
   readonly succeeded: (sessionID: Session.ID) => void
   /** At M1b's pre-render load point, before choosing raw versus presented history. */
   readonly enroll: (input: EnrollmentInput) => Effect.Effect<EnrollmentResult>
-  readonly reenroll: (
-    sessionID: Session.ID,
-  ) => Effect.Effect<{ readonly ok: true } | { readonly ok: false; readonly reason: "not-released" }>
 }
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/ContextOwners") {}
 
@@ -98,7 +95,13 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
   const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected) {
     const owner = slot.owner
     if (!owner || (expected !== undefined && expected !== owner.input.owner)) return
-    const key = JSON.stringify([input.sessionID, input.agent, input.model])
+    const key = JSON.stringify([
+      input.sessionID,
+      input.agent,
+      input.model.providerID,
+      input.model.id,
+      input.model.variant,
+    ])
     const cached = answers.get(key)
     const answer =
       cached === undefined
@@ -221,16 +224,6 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
         return yield* store.session(input.sessionID)
       }
       return state
-    }),
-    reenroll: Effect.fn("ContextOwners.reenroll")(function* (sessionID) {
-      const state = yield* store.session(sessionID)
-      if (state?.releasedSeq === undefined) return { ok: false, reason: "not-released" } as const
-      const event = yield* bus.publish(AcfContextEvent.Reenrolled, { sessionID, owner: state.owner! })
-      const reset = yield* store.session(sessionID)
-      if (reset?.revision !== event.durable.seq) return { ok: false, reason: "not-released" } as const
-      clear()
-      failures.delete(sessionID)
-      return { ok: true } as const
     }),
   }
   return Service.of(service)

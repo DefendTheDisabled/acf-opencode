@@ -103,7 +103,6 @@ export const view = Effect.fn(function* (host: Host, bodies = false) {
   return {
     revision: state?.revision ?? 0,
     owner: state?.owner,
-    released: state?.releasedSeq !== undefined,
     state: state?.state,
     template: state?.template ?? null,
     rows: (yield* rows(host)).map((row) => ({ id: row.message.id, type: row.message.type, seq: row.seq })),

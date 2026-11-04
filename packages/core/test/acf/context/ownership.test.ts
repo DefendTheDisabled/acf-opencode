@@ -181,6 +181,46 @@ it.effect(
     }),
 )
 
+it.effect("a synchronous late false cannot hand over an enrolled session; an in-budget false does once", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const clock = { value: 0, late: true, calls: 0 }
+    yield* f.owners.register(
+      "icm",
+      ContextFixture.registration({
+        owns: () =>
+          Effect.sync(() => {
+            clock.calls++
+            clock.value = clock.late ? 51 : 49
+            return false
+          }),
+      }),
+      "icm-package",
+    )
+    const original = Object.getOwnPropertyDescriptor(performance, "now")
+    Object.defineProperty(performance, "now", { configurable: true, value: () => clock.value })
+    yield* Effect.gen(function* () {
+      expect(yield* f.owner.resolve(f.input)).toBe("managed")
+      expect(f.calls).toHaveLength(0)
+      expect(f.owners.status(yield* f.store.session(f.id))).toBe("active")
+      clock.value = 0
+      clock.late = false
+      expect(yield* f.owner.resolve(f.input)).toBe("native")
+      expect(f.calls).toHaveLength(1)
+      expect(yield* f.owner.resolve(f.input)).toBe("native")
+      expect(f.calls).toHaveLength(1)
+      expect(clock.calls).toBe(2)
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (original) Object.defineProperty(performance, "now", original)
+          if (!original) Reflect.deleteProperty(performance, "now")
+        }),
+      ),
+    )
+  }),
+)
+
 for (const trigger of ["decline", "uninstall"] as const)
   it.effect(
     `the ${trigger} signal is rechecked after the presentation read and stale publication remains managed`,

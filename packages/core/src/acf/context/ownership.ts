@@ -59,7 +59,7 @@ export const resolve = Effect.fn("ContextOwnership.resolve")(function* (deps: De
   if (!declined && !removed()) {
     const reason =
       deps.owners.get(state.owner) !== undefined
-        ? `${state.owner} registration changed during ownership resolution`
+        ? undefined
         : !state.ownerSource
           ? `${state.owner} not loaded; its installation source is not recorded`
           : !inventory.complete
@@ -73,7 +73,7 @@ export const resolve = Effect.fn("ContextOwnership.resolve")(function* (deps: De
   if (input.resumed) {
     deps.owners.unavailable(
       input.sessionID,
-      "context handover is deferred until the next step while an assistant row is resumed",
+      deps.owners.status(state, input.sessionID) === "absent" ? `${state.owner} not loaded` : undefined,
     )
     return "managed" as const
   }
@@ -97,7 +97,9 @@ export const resolve = Effect.fn("ContextOwnership.resolve")(function* (deps: De
   })
   deps.owners.unavailable(
     input.sessionID,
-    result === "handed-over" ? undefined : "context handover is deferred; native compaction is not yet available",
+    result === "handed-over" || deps.owners.status(state, input.sessionID) !== "absent"
+      ? undefined
+      : `${state.owner} not loaded`,
   )
   return result === "handed-over" ? ("native" as const) : ("managed" as const)
 })

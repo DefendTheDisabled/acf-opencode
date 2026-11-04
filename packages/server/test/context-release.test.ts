@@ -16,17 +16,14 @@ import { it } from "../../core/test/lib/effect"
 import { createRoutes } from "../src/routes"
 
 const status = Schema.Struct({
-  data: Schema.Struct({ enrolled: Schema.Boolean, released: Schema.Boolean, status: Schema.String }),
-})
-const outcome = Schema.Struct({
-  data: Schema.Struct({ ok: Schema.Boolean, reason: Schema.optionalKey(Schema.String) }),
+  data: Schema.Struct({ enrolled: Schema.Boolean, status: Schema.String }),
 })
 const decode = <S extends Schema.Top>(schema: S, response: Response) =>
   Effect.promise(() => response.json().then((value: unknown) => value)).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(schema)),
   )
 
-it.live("context routes are explicit, session-located and available without an owner; raw context stays raw", () =>
+it.live("context status stays session-located without an owner; removed mutators leave raw context unchanged", () =>
   Effect.gen(function* () {
     const tmp = yield* tmpdirScoped("opencode-context-api-")
     const context = yield* Layer.build(
@@ -69,13 +66,9 @@ it.live("context routes are explicit, session-located and available without an o
     )
     expect((yield* decode(status, yield* request("GET", `${path}/status`))).data).toEqual({
       enrolled: false,
-      released: false,
       status: "absent",
     })
-    expect((yield* decode(outcome, yield* request("POST", `${path}/reenroll`))).data).toEqual({
-      ok: false,
-      reason: "not-released",
-    })
+    expect((yield* request("POST", `${path}/reenroll`)).status).toBe(404)
     yield* bus.publish(AcfContextEvent.Enrolled, {
       sessionID: session.id,
       owner: "unloaded-owner",
@@ -83,21 +76,17 @@ it.live("context routes are explicit, session-located and available without an o
       template: null,
     })
     const before = yield* ContextStore.session(db, session.id)
-    expect((yield* request("POST", `${path}/release`, {})).status).toBe(400)
-    expect((yield* request("POST", `${path}/release`, { mode: "preview" })).status).toBe(400) // explicitly unconfigured model, never a fallback model call
+    expect((yield* request("POST", `${path}/release`, {})).status).toBe(404)
+    expect((yield* request("POST", `${path}/release`, { mode: "preview" })).status).toBe(404)
     expect(yield* ContextStore.session(db, session.id)).toEqual(before)
     const confirmed = yield* request("POST", `${path}/release`, { mode: "confirm" })
-    expect(confirmed.status).toBe(200)
+    expect(confirmed.status).toBe(404)
     expect((yield* decode(status, yield* request("GET", `${path}/status`))).data).toEqual({
       enrolled: true,
-      released: true,
-      status: "released",
+      status: "absent",
     })
-    expect((yield* decode(outcome, yield* request("POST", `${path}/reenroll`))).data).toEqual({ ok: true })
-    expect((yield* decode(outcome, yield* request("POST", `${path}/reenroll`))).data).toEqual({
-      ok: false,
-      reason: "not-released",
-    })
+    expect((yield* request("POST", `${path}/reenroll`)).status).toBe(404)
+    expect(yield* ContextStore.session(db, session.id)).toEqual(before)
     expect(
       yield* request("GET", `/api/session/${session.id}/context`).pipe(
         Effect.flatMap((reply) => Effect.promise(() => reply.text())),

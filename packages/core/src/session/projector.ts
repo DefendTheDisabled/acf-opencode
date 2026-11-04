@@ -215,7 +215,10 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       .orderBy(asc(SessionMessageTable.seq))
       .limit(ForkBatchSize)
       .all()
-      .pipe(Effect.orDie, Effect.flatMap((rows) => SessionHistory.withParts(db, rows)))
+      .pipe(
+        Effect.orDie,
+        Effect.flatMap((rows) => SessionHistory.withParts(db, rows)),
+      )
     if (rows.length === 0) break
 
     const values = yield* Effect.forEach(rows, (row) =>
@@ -905,7 +908,6 @@ const layer = Layer.effectDiscard(
       Effect.gen(function* () {
         yield* run(db, event)
         yield* InstructionState.advanceEpoch(db, event.data.sessionID, event.durable.seq)
-        yield* ContextLifecycle.compaction(db, event)
       }),
     )
     yield* bus.project(SessionEvent.Compaction.Failed, (event) => run(db, event))

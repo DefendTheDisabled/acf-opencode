@@ -50,13 +50,14 @@ it.live("Promise context forwards all methods and hook values by reference and r
         disposed.count++
       }
     })
-    const view: View = { revision: 8, released: false, rows: [], records: [], commits: [], template: null }
+    const view: View = { revision: 8, rows: [], records: [], commits: [], template: null }
     const forward = <A>(name: string, args: unknown[], result: A) =>
       Effect.sync(() => {
         calls.push([name, ...args])
         return result
       })
     const domain: ContextDomain = {
+      api: { major: 1, features: [] },
       register: (input) =>
         Effect.gen(function* () {
           captured.input = input
@@ -67,8 +68,6 @@ it.live("Promise context forwards all methods and hook values by reference and r
       bodies: (...args) => forward("bodies", args, []),
       commit: (...args) => forward("commit", args, { ok: true, revision: 9 } as const),
       readings: (...args) => forward("readings", args, []),
-      release: (...args) => forward("release", args, undefined),
-      reenroll: (...args) => forward("reenroll", args, { ok: true } as const),
     }
     const projection = { figure: 7, overTrigger: true }
     const floor = {}
@@ -138,7 +137,7 @@ it.live("Promise context forwards all methods and hook values by reference and r
       intervals: [{ lo: 0, hi: 2 }],
     }
     yield* input.hooks.prepared(prepared)
-    const lifecycle = { type: "release", sessionID: initial.sessionID } as const
+    const lifecycle = { type: "reconcile", sessionID: initial.sessionID } as const
     yield* input.hooks.lifecycle(lifecycle)
     expect(hooks.map((entry) => entry[0])).toEqual(["owns", "preRender", "project", "floor", "prepared", "lifecycle"])
     expect(hooks[0]?.[3]).toBe(initial.model)
@@ -154,10 +153,11 @@ it.live("Promise context forwards all methods and hook values by reference and r
       await api.bodies(initial.sessionID, undefined, body)
       await api.commit(initial.sessionID, commit)
       await api.readings(initial.sessionID, since)
-      await api.release(initial.sessionID)
-      expect(await api.reenroll(initial.sessionID)).toEqual({ ok: true })
     })
-    expect(calls.map((entry) => entry[0])).toEqual(["view", "bodies", "commit", "readings", "release", "reenroll"])
+    expect(calls.map((entry) => entry[0])).toEqual(["view", "bodies", "commit", "readings"])
+    expect(api.api).toBe(domain.api)
+    expect(Object.hasOwn(api, "release")).toBe(false)
+    expect(Object.hasOwn(api, "reenroll")).toBe(false)
     expect(calls[0]?.[2]).toBe(options)
     expect(calls[1]?.[2]).toBeUndefined()
     expect(calls[1]?.[3]).toBe(body)

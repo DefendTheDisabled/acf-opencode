@@ -8,9 +8,11 @@ import { Goal } from "@opencode/schema/goal"
 import { GoalPlugin } from "@opencode/core/plugin/goal"
 import { Session } from "@opencode/core/session"
 import type { SessionEvent } from "@opencode/core/session/event"
-import { it } from "../lib/effect"
+import { testEffect } from "../lib/effect"
+import { nativeContext } from "../fixture/context-gate"
 import { host } from "./host"
 
+const it = testEffect(nativeContext)
 const sessionID = Session.ID.make("ses_goal_watchdog")
 // A subagent working for the goal Session, and the subagent's own subagent.
 const child = Session.ID.make("ses_goal_watchdog_child")

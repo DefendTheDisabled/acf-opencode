@@ -280,9 +280,8 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           data: Schema.Struct({
             enrolled: Schema.Boolean,
             mode: Schema.Literals(["managed", "native"]),
-            released: Schema.Boolean,
             owner: Schema.String.pipe(Schema.optional),
-            status: Schema.Literals(["active", "absent", "incompatible", "failing", "released"]),
+            status: Schema.Literals(["active", "absent", "incompatible", "failing"]),
           }),
         }),
         error: [SessionNotFoundError, LocationNotFoundError, ServiceUnavailableError],
@@ -293,55 +292,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
             identifier: "experimental.session.contextStatus",
             summary: "Get context-management status",
             description:
-              "Experimental: may change without compatibility guarantees. Read enrollment and release status without loading conversation bodies.",
-          }),
-        ),
-    )
-    .add(
-      HttpApiEndpoint.post("session.contextRelease", "/api/experimental/session/:sessionID/context/release", {
-        params: { sessionID: Session.ID },
-        payload: Schema.Struct({ mode: Schema.Literals(["preview", "confirm"]) }),
-        success: Schema.Struct({
-          data: Schema.Union([
-            Schema.Struct({
-              mode: Schema.Literal("preview"),
-              tokens: Schema.Number,
-              limit: Schema.Number,
-              warning: Schema.String,
-            }),
-            Schema.Struct({ mode: Schema.Literal("confirm"), released: Schema.Boolean }),
-          ]),
-        }),
-        error: [SessionNotFoundError, InvalidRequestError, LocationNotFoundError, ServiceUnavailableError],
-      })
-        .middleware(sessionLocationMiddleware)
-        .annotateMerge(
-          OpenApi.annotations({
-            identifier: "experimental.session.contextRelease",
-            summary: "Release context management",
-            description:
-              "Experimental: may change without compatibility guarantees. Preview the raw prompt size without changing management, then explicitly confirm release. The next load is raw; an already prepared request is unchanged.",
-          }),
-        ),
-    )
-    .add(
-      HttpApiEndpoint.post("session.contextReenroll", "/api/experimental/session/:sessionID/context/reenroll", {
-        params: { sessionID: Session.ID },
-        success: Schema.Struct({
-          data: Schema.Union([
-            Schema.Struct({ ok: Schema.Literal(true) }),
-            Schema.Struct({ ok: Schema.Literal(false), reason: Schema.Literal("not-released") }),
-          ]),
-        }),
-        error: [SessionNotFoundError, LocationNotFoundError, ServiceUnavailableError],
-      })
-        .middleware(sessionLocationMiddleware)
-        .annotateMerge(
-          OpenApi.annotations({
-            identifier: "experimental.session.contextReenroll",
-            summary: "Re-enroll context management",
-            description:
-              "Experimental: may change without compatibility guarantees. Reset a released session so an available owner can enroll it at the next preparation. An active or never-enrolled session is unchanged.",
+              "Experimental: may change without compatibility guarantees. Read enrollment and owner status without loading conversation bodies.",
           }),
         ),
     )

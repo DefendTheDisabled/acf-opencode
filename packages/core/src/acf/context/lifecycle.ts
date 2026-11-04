@@ -149,7 +149,7 @@ export const update = Effect.fn("ContextLifecycle.update")(function* (
 ) {
   const state = yield* ContextStore.session(db, event.data.sessionID)
   // A record cannot target a row created after the latest context revision. Ordinary streaming rows take only the PK read.
-  if (!state || state.releasedSeq !== undefined || seq > state.revision) return
+  if (!state || seq > state.revision) return
   const targets = yield* db
     .select({ id: ContextRecordTable.id, hashes: ContextRecordTable.content_hash })
     .from(ContextRecordTable)
@@ -194,21 +194,6 @@ export const update = Effect.fn("ContextLifecycle.update")(function* (
     .run()
     .pipe(Effect.orDie)
   facts.set(event, { type: "retired", sessionID: event.data.sessionID, ids, reason: "content-changed" })
-})
-
-export const compaction = Effect.fn("ContextLifecycle.compaction")(function* (
-  db: DB,
-  event: typeof SessionEvent.Compaction.Ended.Type,
-) {
-  if (!(yield* ContextStore.session(db, event.data.sessionID))) return
-  const row = yield* db
-    .select({ seq: SessionMessageTable.seq })
-    .from(SessionMessageTable)
-    .where(and(eq(SessionMessageTable.session_id, event.data.sessionID), eq(SessionMessageTable.type, "compaction")))
-    .orderBy(sql`${SessionMessageTable.seq} DESC`)
-    .get()
-    .pipe(Effect.orDie)
-  if (row) facts.set(event, { type: "compaction", sessionID: event.data.sessionID, boundary: row.seq })
 })
 
 /** Publish only from the committed live stream, never recursively from a projector or PublishOptions.commit. */

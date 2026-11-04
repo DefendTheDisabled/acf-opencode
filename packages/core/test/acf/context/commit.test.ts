@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { eq, sql } from "drizzle-orm"
-import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Schema } from "effect"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -15,6 +15,7 @@ import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sq
 import { SessionHistory } from "@opencode/core/session/history"
 import { ContextFixture } from "./fixture"
 import { equal, fixtureRows } from "./suite"
+import { drain } from "../../lib/clock"
 import { testEffect } from "../../lib/effect"
 
 const it = testEffect(ContextFixture.layer)
@@ -244,28 +245,40 @@ it.effect("only the projector's tagged stale-base defect becomes a rejection; it
 it.effect("retired IDs remain known and permanent retirements remain permanent across a real redundant commit", () =>
   Effect.gen(function* () {
     const fixture = yield* setup()
-    const record = {
-      id: "old",
-      kind: "carrier",
-      anchor: SessionMessage.ID.fromEvent(fixture.first.id),
-      text: "summary",
-    } as const
+    // The permanent stamp comes from a real upstream content rewrite of the carrier's anchor, which the native hash
+    // guard retires as content-changed. It used to come from release, which no longer exists.
+    const source = fixtureRows().find(
+      (row) =>
+        row.message.type === "assistant" &&
+        row.message.content.some((item) => item.type === "tool" && item.state.status === "completed"),
+    )
+    if (!source || source.message.type !== "assistant") throw new Error("Missing real-schema assistant fixture")
+    yield* ContextFixture.rows(fixture.id, [{ ...source, seq: 100 }])
+    const record = { id: "old", kind: "carrier", anchor: source.message.id, text: "summary" } as const
     const first = yield* fixture.commits.commit("icm", fixture.id, { ...fixture.batch, records: [record] })
     if (!first.ok) throw new Error("Expected initial commit")
-    yield* ContextFixture.release(fixture)
-    yield* fixture.owners.reenroll(fixture.id)
-    const enrolled = yield* fixture.owners.enroll(fixture.input)
+    const changed = yield* fixture.bus.publish(SessionEvent.MessageContentUpdated, {
+      sessionID: fixture.id,
+      messageID: source.message.id,
+      content: Schema.encodeSync(SessionMessage.Assistant)(source.message).content.filter(
+        (item) => item.type !== "tool",
+      ),
+    })
+    // Let the observer's follow-on event settle before reading the revision used as the next commit base.
+    yield* drain
+    const retired = (yield* fixture.store.records(fixture.id))[0]!.retired
+    expect(retired).toEqual({ reason: "content-changed", rev: changed.durable.seq })
+    const current = yield* fixture.store.session(fixture.id)
     const duplicate = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
-      base: enrolled!.revision,
+      base: current!.revision,
       records: [record],
     })
     expect(duplicate.ok).toBe(false)
     if (!duplicate.ok) expect(duplicate.rejected.some((item) => item.code === "duplicate-id")).toBe(true)
-    const retired = (yield* fixture.store.records(fixture.id))[0]!.retired
     const result = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
-      base: enrolled!.revision,
+      base: current!.revision,
       retire: ["old"],
     })
     expect(result.ok).toBe(true)

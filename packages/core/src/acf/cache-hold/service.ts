@@ -85,8 +85,6 @@ const invalidations = [
   SessionEvent.Moved,
   SessionEvent.Deleted,
   AcfContextEvent.Retired,
-  AcfContextEvent.Released,
-  AcfContextEvent.Reenrolled,
 ] as const
 const baseline = Schema.is(Schema.Struct({ initial: Schema.Literal(true) }))
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))

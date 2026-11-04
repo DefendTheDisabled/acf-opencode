@@ -36,7 +36,7 @@ export const call = <A>(input: {
     if (!input.current()) return Option.none()
     if (Option.isSome(result)) {
       const elapsed = performance.now() - started
-      if (elapsed > budget)
+      if (elapsed > budget) {
         yield* Effect.logWarning("context-owner hook over budget", {
           sessionID: input.sessionID,
           owner: input.owner,
@@ -44,6 +44,9 @@ export const call = <A>(input: {
           budget,
           elapsed,
         })
+        // A synchronous predicate cannot be preempted, but its late answer is still not ownership evidence.
+        if (input.hook === "owns") return Option.none()
+      }
       input.succeeded()
       return result
     }

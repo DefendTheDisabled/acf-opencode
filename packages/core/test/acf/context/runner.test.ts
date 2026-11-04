@@ -219,6 +219,28 @@ for (const failure of ["throw", "timeout"] as const)
         const f = yield* setup()
         const started = yield* Deferred.make<void>()
         const calls = { count: 0 }
+        const observed: Array<{
+          calls: number
+          enrolled: boolean
+          mode: ContextOwners.Mode
+          notices: number
+          before: number
+        }> = []
+        yield* f.hooks.register("session", "context", () =>
+          Effect.gen(function* () {
+            const state = yield* f.store.session(f.session.id)
+            const rows = yield* SessionHistory.load(f.db, f.session.id, f.run.model.ref).pipe(Effect.orDie)
+            observed.push({
+              calls: calls.count,
+              enrolled: state?.owner !== undefined,
+              mode: f.owners.mode(state, f.session.id),
+              before: f.before.length,
+              notices: rows.filter(
+                (row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context",
+              ).length,
+            })
+          }),
+        )
         yield* f.register({}, null, () =>
           Effect.suspend(() => {
             calls.count++
@@ -232,9 +254,13 @@ for (const failure of ["throw", "timeout"] as const)
         yield* Deferred.await(started)
         if (failure === "timeout") yield* TestClock.adjust(HOOK_BUDGETS.owns)
         yield* Fiber.join(pending)
-        expect(calls.count).toBe(1)
-        expect(yield* f.store.session(f.session.id)).toBeUndefined()
-        expect(f.owners.mode(undefined, f.session.id)).toBe("managed")
+        expect(observed[0]).toEqual({
+          calls: 1,
+          enrolled: false,
+          mode: "managed",
+          before: 0,
+          notices: failure === "throw" ? 1 : 0,
+        })
         const notices = (yield* SessionHistory.load(f.db, f.session.id, f.run.model.ref)).filter(
           (row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context",
         )
@@ -253,7 +279,7 @@ for (const status of ["first-action", "active", "failing", "incompatible", "abse
       const registered = yield* f.register({}, null, () =>
         Effect.gen(function* () {
           markers.push(
-            (yield* SessionHistory.load(f.db, f.session.id, "latest")).some(
+            (yield* SessionHistory.load(f.db, f.session.id, "latest").pipe(Effect.orDie)).some(
               (row) => row.type === "compaction" && row.status === "running",
             ),
           )
@@ -308,7 +334,7 @@ it.effect("XR-1 import after a cached no still reconciles and pre-renders the ne
       {
         lifecycle: (event) => {
           events.push(event.type)
-          return event.type === "compaction" ? Effect.die("pending reconcile") : Effect.void
+          return event.type === "retired" ? Effect.die("pending reconcile") : Effect.void
         },
       },
       null,
@@ -332,10 +358,10 @@ it.effect("XR-1 import after a cached no still reconciles and pre-renders the ne
     expect(imported.ok).toBe(true)
     if (!imported.ok) throw new Error(JSON.stringify(imported.rejected))
     const hooks = yield* ContextHooks.Service
-    yield* hooks.lifecycle({ type: "compaction", sessionID: f.session.id, boundary: f.original.durable.seq })
+    yield* hooks.lifecycle({ type: "retired", sessionID: f.session.id, ids: ["stale"], reason: "content-changed" })
     yield* f.prompt()
     expect(checked.owns).toBe(1)
-    expect(events).toEqual(["compaction", "reconcile"])
+    expect(events).toEqual(["retired", "reconcile"])
     expect(f.before).toHaveLength(1)
     expect(f.before[0]!.revision).toBe(imported.revision)
     expect(f.projects).toHaveLength(1)
@@ -344,7 +370,7 @@ it.effect("XR-1 import after a cached no still reconciles and pre-renders the ne
   }),
 )
 
-it.effect("M2 assembly imports a frozen map, prepares and floors it, then meters release and fresh re-enrollment", () =>
+it.effect("M2 assembly imports a frozen map, prepares and floors it, then meters the prepared figure", () =>
   Effect.gen(function* () {
     const f = yield* setup("M3 imported original")
     const second = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.session.id, text: "M3 kept original" })
@@ -419,11 +445,7 @@ it.effect("M2 assembly imports a frozen map, prepares and floors it, then meters
     expect(readings[0]!.revision).toBe(f.prepared[0]!.revision)
     expect(readings[0]!.attempt).toBe(f.prepared[0]!.attempt)
     const figures = yield* ContextFigure.Service
-    const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
-    const release = yield* ContextRelease.make().pipe(
-      Effect.provideService(ContextOwners.Service, f.owners),
-      Effect.provideService(ContextHooks.Service, hooks),
-    )
+    const release = yield* ContextRelease.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
     const instances: Instance.Interface = {
       live: () => Effect.succeed(true),
       provide: () => (effect) =>
@@ -433,14 +455,9 @@ it.effect("M2 assembly imports a frozen map, prepares and floors it, then meters
         ) as never,
     }
     expect((yield* ContextMeter.attach(instances, f.session)).acfContextFigure?.figure).toBe(998)
-    yield* release.release(f.session.id)
-    expect((yield* release.reenroll(f.session.id)).ok).toBe(true)
-    // The cache deliberately still contains 998; only the current enrollment gate prevents its resurrection.
-    expect(figures.get(f.session.id)?.figure).toBe(998)
-    expect((yield* ContextMeter.attach(instances, f.session)).acfContextFigure).toBeUndefined()
-    f.overrides.project = () => Effect.succeed({ figure: 321, overTrigger: false })
-    yield* f.prompt()
-    expect((yield* ContextMeter.attach(instances, f.session)).acfContextFigure?.figure).toBe(321)
+    // Lost evidence: the old tail released and re-enrolled the session to show the cached 998 was not resurrected
+    // until a fresh preparation (321). That reset path no longer exists; the unenrolled-figure gate itself is
+    // covered in meter.test.ts.
   }),
 )
 
@@ -740,28 +757,22 @@ it.effect(
     }),
 )
 
-for (const status of ["released", "absent"] as const)
-  it.effect(`late recovery skips a ${status} owner after real preparation`, () =>
-    Effect.gen(function* () {
-      const f = yield* setup()
-      f.run.overflow = 1
-      const registered = yield* f.register()
-      const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
-      const release = yield* ContextRelease.make().pipe(
-        Effect.provideService(ContextOwners.Service, f.owners),
-        Effect.provideService(ContextHooks.Service, hooks),
-      )
-      f.overrides.prepared = () =>
-        status === "absent" ? registered.dispose() : release.release(f.session.id).pipe(Effect.asVoid)
-      const outcome = yield* f.prompt().pipe(Effect.exit)
-      expect(outcome._tag).toBe("Failure")
-      expect(f.owners.status(yield* f.store.session(f.session.id))).toBe(status)
-      expect(f.projects).toHaveLength(1)
-      expect(f.prepared).toHaveLength(1)
-      expect(f.run.requests).toHaveLength(1)
-      expect(f.floors).toEqual([])
-    }),
-  )
+// The former "released" status case is removed with release; only an absent owner can still be skipped here.
+it.effect("late recovery skips an absent owner after real preparation", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.run.overflow = 1
+    const registered = yield* f.register()
+    f.overrides.prepared = () => registered.dispose()
+    const outcome = yield* f.prompt().pipe(Effect.exit)
+    expect(outcome._tag).toBe("Failure")
+    expect(f.owners.status(yield* f.store.session(f.session.id))).toBe("absent")
+    expect(f.projects).toHaveLength(1)
+    expect(f.prepared).toHaveLength(1)
+    expect(f.run.requests).toHaveLength(1)
+    expect(f.floors).toEqual([])
+  }),
+)
 
 it.effect("a second provider overflow is visible and never runs a second late round", () =>
   Effect.gen(function* () {
