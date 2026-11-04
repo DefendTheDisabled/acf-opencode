@@ -8,6 +8,7 @@ import type { Bus } from "../../bus.js"
 import type { Database } from "../../database/database.js"
 import { ContextStore } from "./store.js"
 import { ContextLabelMap } from "./label-map.js"
+import { ContextHandoverProjector } from "./handover-projector.js"
 import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
 
 export class ContextStaleBase extends Schema.TaggedError<ContextStaleBase>()("ContextStaleBase", {
@@ -27,6 +28,7 @@ export const register = Effect.fn("ContextProjector.register")(function* (
   bus: Bus.Interface,
 ) {
   yield* ContextStore.ensure(db)
+  yield* ContextHandoverProjector.register(db, bus)
   // The same enrollment writer serves normal enrollment and the atomic import transaction.
   const enroll = (
     sessionID: typeof AcfContextEvent.Enrolled.data.Type.sessionID,

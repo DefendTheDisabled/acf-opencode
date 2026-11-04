@@ -85,6 +85,7 @@ const invalidations = [
   SessionEvent.Moved,
   SessionEvent.Deleted,
   AcfContextEvent.Retired,
+  AcfContextEvent.HandedOver,
   AcfContextEvent.Released,
   AcfContextEvent.Reenrolled,
 ] as const

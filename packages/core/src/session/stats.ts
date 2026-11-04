@@ -91,6 +91,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
         FROM ${SessionMessageTable} AS message
         JOIN ${SessionTable} AS session ON session.id = message.session_id
         WHERE message.type IN ('user', 'assistant')
+          AND json_type(message.data, '$.metadata.acf.copyOf') IS NOT 'text'
           AND message.time_created < ${to}
           AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
           ${project}
@@ -137,6 +138,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
           FROM ${SessionMessageTable} AS message
           JOIN ${SessionTable} AS session ON session.id = message.session_id
           WHERE message.type IN ('user', 'assistant')
+            AND json_type(message.data, '$.metadata.acf.copyOf') IS NOT 'text'
             AND message.time_created >= ${range.from}
             AND message.time_created < ${range.to}
             AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
@@ -198,6 +200,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
               JOIN ${SessionMessageTable} AS message ON message.id = part.message_id
               JOIN ${SessionTable} AS session ON session.id = message.session_id
               WHERE message.type = 'assistant'
+                AND json_type(message.data, '$.metadata.acf.copyOf') IS NOT 'text'
                 AND message.time_created >= ${range.from}
                 AND message.time_created < ${range.to}
                 AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
@@ -209,6 +212,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
               JOIN ${SessionTable} AS session ON session.id = message.session_id,
                 json_each(message.data, '$.content') AS content
               WHERE message.type = 'assistant'
+                AND json_type(message.data, '$.metadata.acf.copyOf') IS NOT 'text'
                 AND message.time_created >= ${range.from}
                 AND message.time_created < ${range.to}
                 AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
@@ -252,6 +256,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
           JOIN ${SessionMessageTable} AS message ON message.id = part.message_id
           JOIN ${SessionTable} AS session ON session.id = message.session_id
           WHERE message.type = 'assistant'
+            AND json_type(message.data, '$.metadata.acf.copyOf') IS NOT 'text'
             AND message.time_created >= ${range.from}
             AND message.time_created < ${range.to}
             AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)
@@ -270,6 +275,7 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
           JOIN ${SessionTable} AS session ON session.id = message.session_id,
             json_each(message.data, '$.content') AS content
           WHERE message.type = 'assistant'
+            AND json_type(message.data, '$.metadata.acf.copyOf') IS NOT 'text'
             AND message.time_created >= ${range.from}
             AND message.time_created < ${range.to}
             AND (session.fork_session_id IS NULL OR message.time_created >= session.time_created)

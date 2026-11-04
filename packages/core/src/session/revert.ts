@@ -1,6 +1,6 @@
 export * as SessionRevert from "./revert.js"
 
-import { and, asc, eq, gte, lt } from "drizzle-orm"
+import { and, asc, eq, gte, lt, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
@@ -15,6 +15,7 @@ import { SessionHistory } from "./history.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessageTable } from "./sql.js"
 import { SessionStore } from "./store.js"
+import { ContextHandoverUnit } from "../acf/context/handover-unit.js"
 
 interface BoundaryInput {
   readonly sessionID: SessionSchema.ID
@@ -58,7 +59,7 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
             return yield* snapshot.diff({ from: original, to, paths })
           }).pipe(Effect.catchTag("Snapshot.Error", () => Effect.undefined))
     const revert = {
-      messageID: input.messageID,
+      messageID: next.messageID,
       snapshot: original,
       files,
       restoreFiles: paths,
@@ -109,10 +110,12 @@ export const commitUnlocked = Effect.fn("SessionRevert.commitUnlocked")(function
   if (!session.revert) return
   yield* saved(session.revert, "unresolved_marker")
   const database = yield* Database.Service
-  yield* plan(database.db, { sessionID: session.id, messageID: session.revert.messageID }, "unresolved_marker").pipe(
-    Effect.catchTag("Session.MessageNotFoundError", () => refused("unresolved_marker")),
-  )
-  yield* bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: session.id, to: session.revert.messageID })
+  const next = yield* plan(
+    database.db,
+    { sessionID: session.id, messageID: session.revert.messageID },
+    "unresolved_marker",
+  ).pipe(Effect.catchTag("Session.MessageNotFoundError", () => refused("unresolved_marker")))
+  yield* bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: session.id, to: next.messageID })
 })
 
 export const refused = (reason: Snapshot.Refusal["reason"]) =>
@@ -128,12 +131,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
   input: BoundaryInput,
   reason: Snapshot.Refusal["reason"] = "incomplete_coverage",
 ) {
-  const boundary = yield* db
-    .select({ seq: SessionMessageTable.seq })
-    .from(SessionMessageTable)
-    .where(and(eq(SessionMessageTable.session_id, input.sessionID), eq(SessionMessageTable.id, input.messageID)))
-    .get()
-    .pipe(Effect.orDie)
+  const boundary = yield* ContextHandoverUnit.normalize(db, input.sessionID, input.messageID)
   if (!boundary) return yield* new MessageNotFoundError(input)
   const rows = yield* db
     .select()
@@ -143,6 +141,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
         eq(SessionMessageTable.session_id, input.sessionID),
         eq(SessionMessageTable.type, "assistant"),
         gte(SessionMessageTable.seq, boundary.seq),
+        sql`json_type(${SessionMessageTable.data}, '$.metadata.acf.copyOf') IS NOT 'text'`,
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
@@ -177,6 +176,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
           eq(SessionMessageTable.session_id, input.sessionID),
           eq(SessionMessageTable.type, "assistant"),
           lt(SessionMessageTable.seq, boundary.seq),
+          sql`json_type(${SessionMessageTable.data}, '$.metadata.acf.copyOf') IS NOT 'text'`,
         ),
       )
       .all()
@@ -197,5 +197,5 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
     if (message.type !== "assistant" || !message.snapshot?.start) continue
     for (const file of message.snapshot.files ?? []) if (!files.has(file)) files.set(file, message.snapshot.start)
   }
-  return { files, messagesOnly: unavailable }
+  return { files, messagesOnly: unavailable, messageID: boundary.id }
 })
