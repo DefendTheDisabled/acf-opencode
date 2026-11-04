@@ -106,6 +106,12 @@ describe("public event manifest", () => {
   test("derives durable definitions from explicit definition durability", () => {
     expect(Array.from(EventManifest.Durable.keys()).toSorted()).toEqual(
       [
+        "context.enrolled.1",
+        "context.committed.1",
+        "context.retired.1",
+        "context.handedOver.1",
+        "context.released.1",
+        "context.reenrolled.1",
         "session.created.1",
         "session.deleted.2",
         "session.agent.selected.1",
@@ -177,6 +183,24 @@ describe("public event manifest", () => {
     expect(EventManifest.Durable.has("session.compaction.delta.1")).toBe(false)
     expect(EventManifest.ServerDefinitions).toContain(SessionEvent.UsageUpdated)
     expect(EventManifest.Definitions.every((definition) => definition.durability !== undefined)).toBe(true)
+  })
+
+  test("keeps current and historical context codecs outside the public event surface", () => {
+    for (const key of [
+      "context.enrolled.1",
+      "context.committed.1",
+      "context.retired.1",
+      "context.handedOver.1",
+      "context.released.1",
+      "context.reenrolled.1",
+    ]) {
+      const definition = EventManifest.Durable.get(key)!
+      expect(definition).toBeDefined()
+      expect(definition.durability).toBe("durable")
+      expect(EventManifest.Server.has(definition.type)).toBe(false)
+      expect(EventManifest.Latest.has(definition.type)).toBe(false)
+      expect(EventManifest.ServerDefinitions).not.toContain(definition)
+    }
   })
 
   test("uses the current Session skill event as durable version 1", () => {
