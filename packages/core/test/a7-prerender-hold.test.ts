@@ -156,7 +156,7 @@ for (const kind of ["presentation", "state-only"] as const)
       })
       const commits = yield* ContextCommit.make(holds.invalidate)
       const owners = yield* ContextOwners.Service
-      yield* owners.register("fixture", {
+      yield* owners.register("icm", {
         owner: "icm",
         api: 1,
         owns: (id) => Effect.succeed(id === current.root.id),
@@ -167,7 +167,7 @@ for (const kind of ["presentation", "state-only"] as const)
               observed.preRender++
               if (observed.preRender !== 1) return
               observed.before = holds.epoch(current.root.id) ?? -1
-              const result = yield* commits.commit("fixture", current.root.id, {
+              const result = yield* commits.commit("icm", current.root.id, {
                 base: facts.revision,
                 author: { kind: "preparation" },
                 records:

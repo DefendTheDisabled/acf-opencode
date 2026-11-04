@@ -159,7 +159,7 @@ it.effect(
       )
       const calls: string[] = []
       yield* f.owners.register(
-        "not-owner",
+        "icm",
         ContextFixture.registration({
           owns: () => Effect.succeed(false),
           hooks: {

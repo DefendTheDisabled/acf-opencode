@@ -1,7 +1,12 @@
 export * as ContextOwners from "./owners.js"
 
-import { Cause, Context, Effect, Layer, Schema, Scope } from "effect"
-import { CONTEXT_API_VERSION, type RegisterInput, type Registration } from "@opencode/plugin/effect/acf-context"
+import { Context, Effect, Layer, Option, Schema, Scope } from "effect"
+import {
+  CONTEXT_API_FEATURES,
+  CONTEXT_API_VERSION,
+  type RegisterInput,
+  type Registration,
+} from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { Agent } from "@opencode/schema/agent"
@@ -9,36 +14,61 @@ import type { Model } from "@opencode/schema/model"
 import type { Session } from "@opencode/schema/session"
 import { Bus } from "../../bus.js"
 import { ContextStore } from "./store.js"
+import { ContextInvoke } from "./invoke.js"
 
 export interface EnrollmentInput {
   readonly sessionID: Session.ID
   readonly agent: Agent.ID
   readonly model: Model.Ref
 }
-/** undefined means unenrolled or not checked (no registered owner or a cached negative).
- * Status must come from the stored row; the history load reads it independently.
- */
 export type EnrollmentResult = ContextStore.SessionState | undefined
 export type Status = "active" | "absent" | "incompatible" | "failing"
+export type Mode = "managed" | "native"
 export interface Owner {
   readonly caller: string
   readonly input: RegisterInput
+  readonly source?: string
+}
+export interface Decision {
+  readonly owner: Owner
+  /** None is a failed predicate, never a decline. */
+  readonly answer: Option.Option<boolean>
+  /** Recheck after any presentation read, immediately before publishing a handover. */
+  readonly current: () => boolean
 }
 export class ContextApiIncompatible extends Schema.TaggedError<ContextApiIncompatible>()("ContextApiIncompatible", {
   core: Schema.Int,
   plugin: Schema.Int,
+  missing: Schema.optional(Schema.Array(Schema.String)),
+}) {}
+export class ContextOwnerMismatch extends Schema.TaggedError<ContextOwnerMismatch>()("ContextOwnerMismatch", {
+  caller: Schema.String,
+  owner: Schema.String,
+}) {}
+export class ContextOwnerConflict extends Schema.TaggedError<ContextOwnerConflict>()("ContextOwnerConflict", {
+  owner: Schema.String,
+  current: Schema.String,
 }) {}
 export interface Interface {
   readonly register: (
     caller: string,
     input: RegisterInput,
-  ) => Effect.Effect<Registration, ContextApiIncompatible, Scope.Scope>
+    source?: string,
+  ) => Effect.Effect<Registration, ContextApiIncompatible | ContextOwnerMismatch | ContextOwnerConflict, Scope.Scope>
   readonly registered: () => boolean
+  readonly current: () => Owner | undefined
   readonly get: (owner: string) => Owner | undefined
   /** Import enrollment selects the registered plugin caller directly; it runs outside a serving request. */
   readonly forCaller: (caller: string) => Owner | undefined
   readonly owned: (caller: string, owner: string) => boolean
-  readonly status: (state: EnrollmentResult) => Status
+  readonly status: (state: EnrollmentResult, sessionID?: Session.ID) => Status
+  readonly mode: (state: EnrollmentResult, sessionID: Session.ID) => Mode
+  readonly reason: (sessionID: Session.ID) => string | undefined
+  readonly unavailable: (sessionID: Session.ID, reason?: string) => void
+  readonly allowed: (state: ContextStore.SessionState) => boolean
+  /** An external enrollment changes policy inputs even when the session, agent and model stay the same. */
+  readonly refresh: (state: EnrollmentResult, sessionID: Session.ID) => void
+  readonly decide: (input: EnrollmentInput, expected?: string) => Effect.Effect<Decision | undefined>
   readonly failed: (sessionID: Session.ID) => void
   readonly succeeded: (sessionID: Session.ID) => void
   /** At M1b's pre-render load point, before choosing raw versus presented history. */
@@ -50,86 +80,177 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/ac
 export const make = Effect.fn("ContextOwners.make")(function* () {
   const store = yield* ContextStore.Service
   const bus = yield* Bus.Service
-  const owners = new Map<string, Owner>()
+  const slot: { owner?: Owner } = {}
   const incompatible = new Set<string>()
-  const negative = new Set<string>()
-  const generation = { value: 0 }
-  const clear = () => {
-    negative.clear()
-    generation.value++
-  }
+  const answers = new Map<Session.ID, Map<string, boolean>>()
+  const enrollments = new Map<Session.ID, number | undefined>()
+  const last = new Map<Session.ID, boolean>()
+  const gated = new Set<Session.ID>()
+  const reasons = new Map<Session.ID, string>()
   const failures = new Set<Session.ID>()
-  return Service.of({
-    register: (caller, input) =>
+  const refresh: Interface["refresh"] = (state, sessionID) => {
+    if (!slot.owner && !enrollments.has(sessionID)) return
+    const enrollment = state?.enrolledSeq
+    if (enrollments.has(sessionID) && enrollments.get(sessionID) !== enrollment) {
+      answers.delete(sessionID)
+      last.delete(sessionID)
+      gated.delete(sessionID)
+    }
+    enrollments.set(sessionID, enrollment)
+  }
+  const clear = () => {
+    answers.clear()
+    enrollments.clear()
+    last.clear()
+    gated.clear()
+    failures.clear()
+    reasons.clear()
+  }
+  const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected) {
+    const owner = slot.owner
+    if (!owner || (expected !== undefined && expected !== owner.input.owner)) return
+    const enrollment = enrollments.get(input.sessionID)
+    const key = JSON.stringify([input.agent, input.model.providerID, input.model.id, input.model.variant])
+    const cached = answers.get(input.sessionID)?.get(key)
+    const answer =
+      cached === undefined
+        ? yield* ContextInvoke.call({
+            sessionID: input.sessionID,
+            owner: owner.input.owner,
+            hook: "owns",
+            current: () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment,
+            failed: () => {
+              failures.add(input.sessionID)
+              reasons.set(input.sessionID, `${owner.input.owner} owns failed; it will be retried on the next load`)
+            },
+            succeeded: () => void failures.delete(input.sessionID),
+            run: () =>
+              owner.input
+                .owns(input.sessionID, input.agent, input.model)
+                .pipe(
+                  Effect.flatMap((answer) =>
+                    typeof answer === "boolean"
+                      ? Effect.succeed(answer)
+                      : Effect.die(new Error("Context owner owns must return a boolean")),
+                  ),
+                ),
+          })
+        : Option.some(cached)
+    if (slot.owner !== owner || enrollments.get(input.sessionID) !== enrollment) return
+    if (Option.isSome(answer)) {
+      const session = answers.get(input.sessionID) ?? new Map<string, boolean>()
+      session.set(key, answer.value)
+      answers.set(input.sessionID, session)
+      last.set(input.sessionID, answer.value)
+    }
+    if (Option.isNone(answer)) last.delete(input.sessionID)
+    // This is runtime-only. Even a cached answer must update the gate after a different input was resolved.
+    if (Option.isNone(answer) || answer.value) gated.add(input.sessionID)
+    else gated.delete(input.sessionID)
+    return {
+      owner,
+      answer,
+      current: () =>
+        slot.owner === owner &&
+        enrollments.get(input.sessionID) === enrollment &&
+        Option.isSome(answer) &&
+        answers.get(input.sessionID)?.get(key) === answer.value,
+    }
+  })
+  const service: Interface = {
+    register: (caller, input, source) =>
       Effect.gen(function* () {
         const scope = yield* Scope.Scope
         if (scope.state._tag === "Closed")
           return yield* Effect.die(new Error("Cannot register a context owner in a closed activation"))
-        clear()
-        if (input.api !== CONTEXT_API_VERSION) {
-          incompatible.add(input.owner)
-          return yield* new ContextApiIncompatible({ core: CONTEXT_API_VERSION, plugin: input.api })
+        if (input.owner !== caller) return yield* new ContextOwnerMismatch({ caller, owner: input.owner })
+        if (slot.owner && slot.owner.caller !== caller) {
+          const error = new ContextOwnerConflict({ owner: input.owner, current: slot.owner.input.owner })
+          yield* Effect.logError("context-owner registration conflict", { ...error })
+          return yield* error
         }
-        const owner: Owner = { caller, input }
-        owners.set(input.owner, owner)
+        const missing = (input.requires ?? []).filter((feature) => !CONTEXT_API_FEATURES.includes(feature))
+        if (input.api !== CONTEXT_API_VERSION || missing.length) {
+          incompatible.add(input.owner)
+          return yield* new ContextApiIncompatible({
+            core: CONTEXT_API_VERSION,
+            plugin: input.api,
+            ...(input.api === CONTEXT_API_VERSION ? { missing } : {}),
+          })
+        }
+        clear()
+        const owner: Owner = { caller, input, ...(source === undefined ? {} : { source }) }
+        slot.owner = owner
         incompatible.delete(input.owner)
         const dispose = Effect.sync(() => {
-          if (owners.get(input.owner) === owner) owners.delete(input.owner)
+          if (slot.owner !== owner) return
+          slot.owner = undefined
           clear()
         })
         yield* Effect.addFinalizer(() => dispose)
         return { dispose: () => dispose }
       }).pipe(Effect.uninterruptible),
-    registered: () => owners.size > 0,
-    get: (id) => owners.get(id),
-    forCaller: (caller) => [...owners.values()].find((owner) => owner.caller === caller),
-    owned: (caller, id) => owners.get(id)?.caller === caller,
-    status: (state) =>
-      !state?.owner || !owners.has(state.owner)
-        ? state?.owner && incompatible.has(state.owner)
-          ? "incompatible"
-          : "absent"
-        : failures.has(state.sessionID)
-          ? "failing"
-          : "active",
+    registered: () => slot.owner !== undefined,
+    current: () => slot.owner,
+    get: (id) => (slot.owner?.input.owner === id ? slot.owner : undefined),
+    forCaller: (caller) => (slot.owner?.caller === caller ? slot.owner : undefined),
+    owned: (caller, id) => slot.owner?.caller === caller && slot.owner.input.owner === id,
+    status: (state, sessionID = state?.sessionID) =>
+      (sessionID !== undefined && store.incompatible?.(sessionID)) ||
+      (state !== undefined &&
+        (state.apiVersion !== CONTEXT_API_VERSION || state.schemaVersion !== ContextStore.CONTEXT_SCHEMA_VERSION))
+        ? "incompatible"
+        : !slot.owner || (state?.owner !== undefined && slot.owner.input.owner !== state.owner)
+          ? state?.owner && incompatible.has(state.owner)
+            ? "incompatible"
+            : "absent"
+          : sessionID !== undefined && failures.has(sessionID)
+            ? "failing"
+            : "active",
+    mode: (state, sessionID) =>
+      state?.owner !== undefined
+        ? state.handoverID === undefined
+          ? "managed"
+          : "native"
+        : gated.has(sessionID)
+          ? "managed"
+          : "native",
+    reason: (sessionID) => reasons.get(sessionID),
+    unavailable: (sessionID, reason) =>
+      reason === undefined ? void reasons.delete(sessionID) : void reasons.set(sessionID, reason),
+    allowed: (state) => {
+      // Post-import lifecycle facts may arrive before the next runner load. The old decline no longer applies.
+      refresh(state, state.sessionID)
+      return state.handoverID === undefined && last.get(state.sessionID) !== false
+    },
+    refresh,
+    decide,
     failed: (id) => void failures.add(id),
     succeeded: (id) => void failures.delete(id),
     enroll: Effect.fn("ContextOwners.enroll")(function* (input) {
-      if (owners.size === 0) return
-      const key = JSON.stringify([input.sessionID, input.agent, input.model])
-      if (negative.has(key)) return
+      if (!slot.owner) return
       const state = yield* store.session(input.sessionID)
-      if (state?.owner !== undefined) return state
-      const epoch = generation.value
-      const failed = { value: false }
-      for (const owner of [...owners.values()]) {
-        const owns = yield* Effect.suspend(() => owner.input.owns(input.sessionID, input.agent, input.model)).pipe(
-          Effect.catchCause((cause) => {
-            if (Cause.hasInterrupts(cause)) return Effect.failCause(cause)
-            failed.value = true
-            failures.add(input.sessionID)
-            return Effect.logWarning("context-owner owns failed", { owner: owner.input.owner, cause }).pipe(
-              Effect.as(false),
-            )
-          }),
-        )
-        if (!owns || owners.get(owner.input.owner) !== owner) continue
+      refresh(state, input.sessionID)
+      const decision = yield* decide(input, state?.owner)
+      if (!decision || Option.isNone(decision.answer) || !decision.answer.value || !decision.current()) return state
+      const owner = decision.owner
+      if (!state?.owner || state.handoverID !== undefined || owner.source !== state.ownerSource) {
         yield* bus.publish(AcfContextEvent.Enrolled, {
           sessionID: input.sessionID,
           owner: owner.input.owner,
           api: owner.input.api,
           template: owner.input.labels ?? null,
+          source: owner.source ?? null,
         })
-        // Enrolled may be a transactional no-op after another preparation won. Never guess its revision/owner.
         const enrolled = yield* store.session(input.sessionID)
-        if (enrolled?.owner === owner.input.owner) failures.delete(input.sessionID)
+        // This decision authorized enrollment/return: retain it, unlike an external import enrollment.
+        if (slot.owner === owner) enrollments.set(input.sessionID, enrolled?.enrolledSeq)
         return enrolled
       }
-      // An exception isn't a cached negative answer: retry a recovered predicate on the next preparation.
-      if (!failed.value && generation.value === epoch) negative.add(key)
       return state
     }),
-  })
+  }
+  return Service.of(service)
 })
 
 export const node = makeLocationNode({

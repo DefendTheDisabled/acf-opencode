@@ -22,6 +22,8 @@ import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextNotice } from "@opencode/core/acf/context/notice"
 import { ContextStore } from "@opencode/core/acf/context/store"
+import { ContextOwnership } from "@opencode/core/acf/context/ownership"
+import { ContextHandover } from "@opencode/core/acf/context/handover-unassembled"
 import { convert } from "./a1.js"
 import { ContextFixture } from "./fixture.js"
 import { fixtureRows, template } from "./suite.js"
@@ -67,13 +69,24 @@ const setup = Effect.fn(function* () {
     fixtureRows().filter((row) => ["msg_user", "msg_text", "msg_tail"].includes(row.message.id)),
   )
   const context = yield* SessionContext.Service
+  const plugins = yield* Plugin.Service
+  const ownership = ContextOwnership.make({
+    db,
+    owners: yield* ContextOwners.Service,
+    store: yield* ContextStore.Service,
+    inventory: () => plugins.contextInventory!(),
+    handover: ContextHandover.unassembled,
+  })
   const load = (id = session.id) =>
     Effect.gen(function* () {
+      yield* plugins.awaitActivation
       const selected = yield* context.select(id)
       yield* InstructionState.prepare(db, bus, selected.instructions, id)
+      const serving = yield* context.serving(selected.session)
+      yield* ownership.resolve({ sessionID: id, agent: selected.agent.id, model: serving.served.ref })
       return yield* context.load(selected)
     })
-  return { db, bus, sessions, session, context, load, plugins: yield* Plugin.Service }
+  return { db, bus, sessions, session, context, load, plugins }
 })
 
 it.effect(
@@ -121,6 +134,7 @@ it.effect(
       expect((yield* f.plugins.list())[0]?.state.status).toBe("active")
       const domain = domains[0]!
       const owners = yield* ContextOwners.Service
+      expect(domain.api).toEqual({ major: 1, features: [] })
       const hooks = yield* ContextHooks.Service
       expect(owners.owned("icm", "icm")).toBe(true)
       const first = yield* f.load()
@@ -234,6 +248,7 @@ it.effect("the Promise adapter exposes the same complete assembled domain and en
     yield* f.plugins.activate([{ id: plugin.id, revision: "1", effect: plugin.effect }])
     expect((yield* f.load()).presentation).toBeDefined()
     const domain = domains[0]!
+    expect(domain.api).toEqual({ major: 1, features: [] })
     expect((yield* Effect.promise(() => domain.view(f.session.id, { presented: false }))).owner).toBe("icm")
     expect(
       (yield* Effect.promise(() => domain.bodies(f.session.id, undefined, { presented: false }))).length,

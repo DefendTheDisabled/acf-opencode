@@ -1,7 +1,8 @@
 export * as ContextStore from "./store.js"
 
 import { and, asc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm"
-import { Context, DateTime, Effect, Layer } from "effect"
+import { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
+import { Cause, Context, DateTime, Effect, Layer, Schema } from "effect"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type {
@@ -14,10 +15,39 @@ import type {
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Database } from "../../database/database.js"
 import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable, type Omission } from "./sql.js"
-import type { RecordEntry } from "./validate.js"
+import { decodable, type RecordEntry } from "./validate.js"
 
 type DB = Database.Interface["db"]
 export const CONTEXT_SCHEMA_VERSION = 1
+const unreadable = new WeakMap<DB, Set<Session.ID>>()
+export class ContextRecordIncompatible extends Schema.TaggedError<ContextRecordIncompatible>()(
+  "ContextRecordIncompatible",
+  {
+    sessionID: Schema.String,
+    recordID: Schema.String,
+  },
+) {}
+export const incompatible = (db: DB, sessionID: Session.ID) => unreadable.get(db)?.has(sessionID) ?? false
+export const retry = (db: DB, sessionID: Session.ID) => void unreadable.get(db)?.delete(sessionID)
+const mark = (db: DB, sessionID: Session.ID) => {
+  const sessions = unreadable.get(db) ?? new Set<Session.ID>()
+  unreadable.set(db, sessions)
+  sessions.add(sessionID)
+}
+const refuse = (db: DB, sessionID: Session.ID, recordID: string): never => {
+  mark(db, sessionID)
+  throw new ContextRecordIncompatible({ sessionID, recordID })
+}
+/** The driver's JSON decoder can fail before entry validation. Storage failures are not incompatibility. */
+const decoding = (db: DB, sessionID: Session.ID) =>
+  Effect.catchCause((cause: Cause.Cause<never>) => {
+    const error = Cause.squash(cause)
+    const failure =
+      error instanceof EffectDrizzleQueryError && Cause.isCause(error.cause) ? Cause.squash(error.cause) : error
+    if (failure instanceof SyntaxError) mark(db, sessionID)
+    return Effect.failCause(cause)
+  })
+const kinds = new Set(["omit", "carrier", "replace", "dropItem", "hideCarrier"])
 
 // CP-ocp-097: private, lazily ensured tables, outside upstream's migration chain.
 export const ensure = (db: DB) =>
@@ -27,7 +57,7 @@ export const ensure = (db: DB) =>
         Effect.gen(function* () {
           yield* Effect.forEach(
             [
-              "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
+              "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, owner_source TEXT, handover_id TEXT REFERENCES session_message(id) ON DELETE SET NULL, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
               "CREATE TABLE IF NOT EXISTS _acf_context_record (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, id TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, targets TEXT NOT NULL, body TEXT NOT NULL, omission TEXT, author_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, created_seq INTEGER NOT NULL, commit_rev INTEGER NOT NULL, ordinal INTEGER NOT NULL, anchor_seq INTEGER, anchor_time INTEGER, unit TEXT, supersedes TEXT NOT NULL, target_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, retired_rev INTEGER, retired_reason TEXT, content_hash TEXT, meta TEXT, PRIMARY KEY(session_id, id))",
               "CREATE INDEX IF NOT EXISTS _acf_context_record_author_idx ON _acf_context_record(session_id, author_seq)",
               "CREATE INDEX IF NOT EXISTS _acf_context_record_target_idx ON _acf_context_record(session_id, target_message_id)",
@@ -42,6 +72,14 @@ export const ensure = (db: DB) =>
             (statement) => db.run(sql.raw(statement)),
             { discard: true },
           )
+          // Part 2 extends the landed 1239 table in place; old provenance is unknown, never an uninstall signal.
+          const session = yield* db.all<{ name: string }>(sql`PRAGMA table_info(_acf_context_session)`)
+          if (!session.some((column) => column.name === "owner_source"))
+            yield* db.run(sql`ALTER TABLE _acf_context_session ADD COLUMN owner_source TEXT`)
+          if (!session.some((column) => column.name === "handover_id"))
+            yield* db.run(
+              sql`ALTER TABLE _acf_context_session ADD COLUMN handover_id TEXT REFERENCES session_message(id) ON DELETE SET NULL`,
+            )
           // ff09's landed table has no seq. Derive only that new column, once, without changing the frozen map.
           const columns = yield* db.all<{ name: string }>(sql`PRAGMA table_info(_acf_context_label)`)
           if (!columns.some((column) => column.name === "seq")) {
@@ -63,6 +101,8 @@ export const ensure = (db: DB) =>
 export interface SessionState {
   readonly sessionID: Session.ID
   readonly owner?: string
+  readonly ownerSource?: string
+  readonly handoverID?: SessionMessage.ID
   readonly schemaVersion: number
   readonly apiVersion: number
   readonly revision: number
@@ -119,20 +159,23 @@ type EntryRow = Pick<
   | "retired_rev"
   | "retired_reason"
 >
-const entry = (row: EntryRow): RecordEntry => ({
-  record: row.body.record,
-  effective:
-    row.body.record.kind === "omit" && row.body.keep ? { ...row.body.record, keep: row.body.keep } : row.body.record,
-  owner: row.owner,
-  authorMessageID: row.author_message_id ?? row.body.authorMessageID!,
-  authorSeq: row.author_seq,
-  createdSeq: row.created_seq,
-  supersedes: row.supersedes,
-  ...(row.anchor_seq === null ? {} : { anchorSeq: row.anchor_seq }),
-  ...(row.unit === null ? {} : { unit: row.unit }),
-  ...(row.anchor_time === null ? {} : { anchorTime: DateTime.makeUnsafe(row.anchor_time) }),
-  ...(row.retired_rev === null ? {} : { retired: { reason: row.retired_reason!, rev: row.retired_rev } }),
-})
+const entry = (row: EntryRow, db: DB, sessionID: Session.ID): RecordEntry => {
+  if (!row.body || !decodable(row.body.record)) refuse(db, sessionID, row.body?.record?.id ?? "unknown")
+  return {
+    record: row.body.record,
+    effective:
+      row.body.record.kind === "omit" && row.body.keep ? { ...row.body.record, keep: row.body.keep } : row.body.record,
+    owner: row.owner,
+    authorMessageID: row.author_message_id ?? row.body.authorMessageID!,
+    authorSeq: row.author_seq,
+    createdSeq: row.created_seq,
+    supersedes: row.supersedes,
+    ...(row.anchor_seq === null ? {} : { anchorSeq: row.anchor_seq }),
+    ...(row.unit === null ? {} : { unit: row.unit }),
+    ...(row.anchor_time === null ? {} : { anchorTime: DateTime.makeUnsafe(row.anchor_time) }),
+    ...(row.retired_rev === null ? {} : { retired: { reason: row.retired_reason!, rev: row.retired_rev } }),
+  }
+}
 
 /** Exactly one PK read; undefined means never enrolled, not merely an absent owner. */
 export const session = Effect.fn("ContextStore.session")(function* (db: DB, sessionID: Session.ID) {
@@ -149,6 +192,8 @@ export const session = Effect.fn("ContextStore.session")(function* (db: DB, sess
     apiVersion: row.api_version,
     revision: row.revision,
     ...(row.owner === null ? {} : { owner: row.owner }),
+    ...(row.owner_source === null ? {} : { ownerSource: row.owner_source }),
+    ...(row.handover_id === null ? {} : { handoverID: row.handover_id }),
     ...(row.state_version === null ? {} : { state: { version: row.state_version, blob: row.state } }),
     template: row.template,
     enrolledSeq: row.enrolled_seq,
@@ -176,13 +221,15 @@ export const records = Effect.fn("ContextStore.records")(function* (
       ),
     )
     .all()
-    .pipe(Effect.orDie)
+    .pipe(Effect.orDie, decoding(db, sessionID))
   const masked = new Set(rows.filter((row) => row.retired_rev === null).flatMap((row) => row.supersedes))
   return rows
     .sort((a, b) => a.created_seq - b.created_seq || a.ordinal - b.ordinal)
     .map((row): StoredRecord => {
       const payload = row.body
       const record = payload?.record
+      if (!kinds.has(row.kind)) refuse(db, sessionID, row.id)
+      const decoded = options.bodies ? entry({ ...row, body: payload! }, db, sessionID) : undefined
       return {
         ...describe(row, masked),
         targets: row.targets,
@@ -190,7 +237,7 @@ export const records = Effect.fn("ContextStore.records")(function* (
         ...(record && payload
           ? {
               record,
-              entry: entry({ ...row, body: payload }),
+              entry: decoded,
             }
           : {}),
       }
@@ -211,16 +258,17 @@ export const selections = Effect.fn("ContextStore.selections")(function* (db: DB
     .from(ContextRecordTable)
     .where(and(eq(ContextRecordTable.session_id, sessionID), isNull(ContextRecordTable.retired_rev)))
     .all()
-    .pipe(Effect.orDie)
+    .pipe(Effect.orDie, decoding(db, sessionID))
   const masked = new Set(rows.flatMap((row) => row.supersedes))
   return rows
     .sort((a, b) => a.created_seq - b.created_seq || a.ordinal - b.ordinal)
-    .map(
-      (row): SelectionRecord => ({
+    .map((row): SelectionRecord => {
+      if (!kinds.has(row.kind)) refuse(db, sessionID, row.id)
+      return {
         ...describe(row, masked),
         ...(row.target_message_id === null ? {} : { target: row.target_message_id }),
-      }),
-    )
+      }
+    })
 })
 
 /** Selected bodies after load filtering; undefined reads all entries for commit validation, [] performs no query. */
@@ -256,7 +304,8 @@ export const entries = (
         .all()
         .pipe(
           Effect.orDie,
-          Effect.map((rows) => rows.map(entry)),
+          decoding(db, sessionID),
+          Effect.map((rows) => rows.map((row) => entry(row, db, sessionID))),
         )
 
 export const labels = (db: DB, sessionID: Session.ID): Effect.Effect<readonly LabelOrdinal[]> =>
@@ -290,6 +339,7 @@ export const commits = (db: DB, sessionID: Session.ID): Effect.Effect<readonly C
     )
 
 export interface Interface {
+  readonly incompatible?: (sessionID: Session.ID) => boolean
   readonly session: (sessionID: Session.ID) => Effect.Effect<SessionState | undefined>
   readonly selections: (sessionID: Session.ID) => Effect.Effect<readonly SelectionRecord[]>
   readonly records: (
@@ -310,6 +360,7 @@ export const node = makeGlobalNode({
       const db = (yield* Database.Service).db
       yield* ensure(db)
       return {
+        incompatible: (id) => incompatible(db, id),
         session: (id) => session(db, id),
         selections: (id) => selections(db, id),
         records: (id, options) => records(db, id, options),

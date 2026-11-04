@@ -48,6 +48,10 @@ import { Shell } from "@opencode/schema/shell"
 import { DateTime, Deferred, Effect, Fiber, Layer, Logger, Schema, Stream } from "effect"
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
+import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { ContextFixture } from "./acf/context/fixture"
+import { drain } from "./lib/clock"
 
 let requests: LLMRequest[] = []
 const replies = { values: undefined as Array<string | AIError> | undefined }
@@ -118,6 +122,7 @@ const it = testEffect(
       SessionCompaction.node,
       SessionModelRequest.node,
       PluginHooks.node,
+      ContextOwners.node,
     ]),
     [
       Bus.node.replace(Bus.configured({ persist: true })),
@@ -1226,6 +1231,39 @@ const enablePrecompute = Effect.gen(function* () {
   yield* compaction.transform((editor) => editor.configure({ precompute: true }))
   return compaction
 })
+
+for (const status of ["active", "failing", "incompatible", "absent"] as const)
+  it.effect(`Part2 gate skips due auto, forced overflow and eligible precompute for a ${status} owner`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const session = yield* insertSession(Session.ID.make(`ses_gate_${status}`))
+      const history = precomputeHistory()
+      yield* storeMessages(session.id, history.near)
+      const owners = yield* ContextOwners.Service
+      const registration = yield* owners.register("icm", ContextFixture.registration())
+      yield* owners.enroll({ sessionID: session.id, agent: Agent.defaultID, model: resolved.ref })
+      if (status === "failing") owners.failed(session.id)
+      if (status === "absent") yield* registration.dispose()
+      if (status === "incompatible")
+        yield* (yield* Database.Service).db
+          .update(ContextSessionTable)
+          .set({ api_version: 2 })
+          .where(eq(ContextSessionTable.session_id, session.id))
+          .run()
+      const compaction = yield* enablePrecompute
+      const context = loaded(session, history.near)
+      expect(
+        yield* compaction.compact({ reason: "auto", context, estimate: { measured: 190_000, estimated: 0 } }),
+      ).toEqual({ status: "skipped" })
+      expect(yield* compaction.compact({ reason: "overflow", context })).toEqual({ status: "skipped" })
+      yield* compaction.precompute(Effect.succeed(context))
+      yield* drain
+      expect(requests).toEqual([])
+      expect((yield* (yield* SessionStore.Service).context(session.id)).some((row) => row.type === "compaction")).toBe(
+        false,
+      )
+    }),
+  )
 
 const policyFixture = (messages: ReadonlyArray<SessionMessage.Info> = [textUser("Earlier"), textUser("Latest")]) =>
   Effect.acquireRelease(

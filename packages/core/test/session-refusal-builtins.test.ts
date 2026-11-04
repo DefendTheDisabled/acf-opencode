@@ -66,6 +66,7 @@ import { DateTime, Duration, Effect, FileSystem, Layer, Stream, Types } from "ef
 import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
+import { nativeContext } from "./fixture/context-gate"
 import { agentHost, host, modelHost } from "./plugin/host"
 
 type Slot = readonly [id: string, ordinal: number, provider: string | null]
@@ -148,6 +149,7 @@ const privateGlobal = Layer.effect(
 const memory = Environment.makeMemoryDriver()
 const it = testEffect(
   Layer.mergeAll(
+    nativeContext,
     privateGlobal,
     Config.testLayer(),
     LayerNode.compile(PluginHooks.node),

@@ -4,6 +4,8 @@ import { LLMClient } from "@opencode/ai/effect"
 import { AcfDelegation } from "../acf/delegation/plugin.js"
 import { AcfPermission } from "../acf/permission/plugin.js"
 import { AcfSpeed } from "../acf/speed/plugin.js"
+import { ContextOwners } from "../acf/context/owners.js"
+import { ContextStore } from "../acf/context/store.js"
 import type { Plugin } from "@opencode/plugin/effect/plugin"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
@@ -176,6 +178,8 @@ const services = [
   WellKnown.Service,
   Worktree.Service,
   WorktreeStrategies.Service,
+  ContextOwners.Service,
+  ContextStore.Service,
 ] as const
 
 export type Requirements = Context.Service.Identifier<(typeof services)[number]>
@@ -235,6 +239,8 @@ export const requirements = LayerNode.group([
   WellKnown.node,
   Worktree.node,
   WorktreeStrategies.node,
+  ContextOwners.node,
+  ContextStore.node,
 ])
 
 export type InternalPlugin = Plugin<Requirements | Scope.Scope>

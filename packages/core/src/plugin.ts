@@ -17,6 +17,7 @@ import { State } from "./state.js"
 import { CacheHold } from "./acf/cache-hold/service.js"
 import { CacheHoldInvalidation } from "./acf/cache-hold/invalidation.js"
 import { ContextCommit } from "./acf/context/commit.js"
+import { ContextInventory } from "./acf/context/inventory.js"
 import { ContextOwners } from "./acf/context/owners.js"
 import { ContextRelease } from "./acf/context/release.js"
 import { ContextStore } from "./acf/context/store.js"
@@ -42,16 +43,37 @@ const layer = Layer.effect(
     const ready = yield* Latch.make(true)
     const pending = new Set<object>()
     let closed = false
+    let evidence: ContextInventory.Requests = {
+      complete: false,
+      requested: new Set(),
+      reason: "Plugin activation has not completed",
+    }
+    let observation = ContextInventory.snapshot({ ...evidence, loaded: new Set() })
+    const observe = () => {
+      observation = ContextInventory.snapshot({
+        ...evidence,
+        complete: evidence.complete && pending.size === 0 && !closed,
+        ...(pending.size ? { reason: "Plugin activation is pending" } : {}),
+        loaded: new Set(active.keys()),
+      })
+    }
     const holdUnsafe = () => {
       if (closed) return Effect.void
       const token = {}
       pending.add(token)
       ready.closeUnsafe()
+      observe()
       return Effect.sync(() => {
-        if (pending.delete(token) && pending.size === 0) ready.openUnsafe()
+        if (!pending.delete(token)) return
+        observe()
+        if (pending.size === 0) ready.openUnsafe()
       })
     }
-    const hold = () => Effect.sync(holdUnsafe)
+    const hold = () =>
+      Effect.sync(() => {
+        evidence = { ...evidence, complete: false, reason: "Plugin activation has not completed successfully" }
+        return holdUnsafe()
+      })
     const pendingFailures = yield* Queue.unbounded<PendingFailure>()
     let discovered: readonly Failure[] = []
     let inventory: Plugin.Info[] = []
@@ -120,6 +142,7 @@ const layer = Layer.effect(
             host,
             {
               pluginID: plugin.id,
+              contextSource: ContextInventory.source(plugin.source),
               builtin: plugin.source?.type === "builtin",
               kv,
               integration,
@@ -153,7 +176,10 @@ const layer = Layer.effect(
     const activate = Effect.fn("Plugin.activate")(function* (
       plugins: readonly Generation[],
       failures: readonly Failure[] = [],
+      context?: ContextInventory.Requests,
     ) {
+      evidence = { ...evidence, complete: false, reason: "Plugin activation has not completed successfully" }
+      observe()
       const definitions = plugins.map((plugin) => ({ ...plugin, id: Plugin.ID.make(plugin.id) }))
       const ids = new Set<Plugin.ID>()
       for (const definition of definitions) {
@@ -181,6 +207,7 @@ const layer = Layer.effect(
               if (prefix === definitions.length && active.size === definitions.length) {
                 inventory = [...Array.from(active.values()).map(slotInfo), ...failures]
                 yield* publish(inventory)
+                evidence = context ?? evidence
                 return
               }
 
@@ -235,6 +262,7 @@ const layer = Layer.effect(
                 }),
               )
               yield* publish(inventory)
+              evidence = context ?? evidence
             }),
           ),
         (release) => release,
@@ -304,6 +332,8 @@ const layer = Layer.effect(
           pending.clear()
           ready.openUnsafe()
           active.clear()
+          evidence = { ...evidence, complete: false, reason: "Plugin registry is closed" }
+          observe()
           yield* State.shutdown(Scope.close(scope, exit))
         }),
       )
@@ -311,6 +341,7 @@ const layer = Layer.effect(
 
     return Service.of({
       activate,
+      contextInventory: () => observation,
       close,
       awaitActivation: ready.await,
       hold,

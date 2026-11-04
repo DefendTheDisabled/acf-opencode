@@ -279,6 +279,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         success: Schema.Struct({
           data: Schema.Struct({
             enrolled: Schema.Boolean,
+            mode: Schema.Literals(["managed", "native"]),
             owner: Schema.String.pipe(Schema.optional),
             status: Schema.Literals(["active", "absent", "incompatible", "failing"]),
           }),

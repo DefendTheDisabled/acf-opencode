@@ -893,6 +893,7 @@ export type ExperimentalSessionExportOperation<E = never> = (
 export type ExperimentalSessionContextStatusInput = { readonly sessionID: Session.ID }
 export type ExperimentalSessionContextStatusOutput = {
   readonly enrolled: boolean
+  readonly mode: "managed" | "native"
   readonly owner?: string | undefined
   readonly status: "active" | "absent" | "incompatible" | "failing"
 }

@@ -12,6 +12,7 @@ import { Config } from "../../config.js"
 import { Watcher } from "../../filesystem/watcher.js"
 import { Location } from "../../location.js"
 import { PluginSourceDirectory } from "../../plugin/source-directory.js"
+import { ContextInventory } from "../../acf/context/inventory.js"
 
 export type Operation =
   | {
@@ -27,6 +28,7 @@ export type Operation =
 
 export interface Interface {
   readonly operations: () => Effect.Effect<readonly Operation[], never, Scope.Scope>
+  readonly contextInventory?: (operations: readonly Operation[]) => ContextInventory.Requests
   readonly changes: () => Stream.Stream<void>
 }
 
@@ -41,6 +43,7 @@ export const layer = Layer.effect(
     const location = yield* Location.Service
     const configuredChanges = yield* PubSub.unbounded<void>()
     const watched = new Set<string>()
+    const inventories = new WeakMap<readonly Operation[], ContextInventory.Requests>()
 
     // Configured local plugins can live outside config roots, where the
     // config change feed cannot see them; watch those targets directly.
@@ -72,9 +75,25 @@ export const layer = Layer.effect(
     })
 
     return Service.of({
+      contextInventory: (operations) =>
+        inventories.get(operations) ?? {
+          complete: false,
+          requested: new Set(),
+          reason: "Unknown plugin source scan",
+        },
       operations: Effect.fn("ConfigPluginSource.operations")(function* () {
         const entries = yield* config.entries()
-        const operations = yield* scan(fs, location, entries)
+        const health = config.contextInventory?.(entries) ?? {
+          complete: false,
+          reason: "Configuration scan is unverified",
+        }
+        const scanned = yield* scan(fs, location, entries)
+        const operations = scanned.operations
+        inventories.set(operations, {
+          complete: health.complete && scanned.reason === undefined,
+          requested: scanned.requested,
+          reason: health.reason ?? scanned.reason,
+        })
         yield* watchConfiguredSources(entries, operations)
         return operations
       }),
@@ -104,6 +123,7 @@ export const empty = makeLocationNode({
     Service,
     Service.of({
       operations: () => Effect.succeed([]),
+      contextInventory: () => ({ complete: true, requested: new Set() }),
       changes: () => Stream.never,
     }),
   ),
@@ -124,18 +144,20 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
   location: Location.Interface,
   entries: readonly Entry[],
 ) {
+  let reason: string | undefined
   const discovered = yield* Effect.forEach(
     entries.filter((entry): entry is Directory => entry.type === "directory"),
     (entry) =>
-      PluginSourceDirectory.discover(fs, entry.path).pipe(
-        Effect.map((targets) => targets.map((target): Operation => ({ type: "add", target, options: {} }))),
-      ),
+      PluginSourceDirectory.discover(fs, entry.path, (directory) => {
+        reason ??= `Plugin source directory could not be read: ${directory}`
+      }).pipe(Effect.map((targets) => targets.map((target): Operation => ({ type: "add", target, options: {} })))),
   ).pipe(Effect.map((items) => items.flat()))
   const configured = entries
     .filter((entry): entry is Document => entry.type === "document")
     .flatMap((entry) =>
       (entry.info.plugins ?? []).map(parse).map((operation) => {
         if (operation.type === "remove") return operation
+        if (!operation.target.trim()) reason ??= "Configured plugin target is empty"
         const directory = entry.path ? path.dirname(entry.path) : location.directory
         const target = operation.target.startsWith("file://")
           ? fileURLToPath(operation.target)
@@ -145,6 +167,13 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
         return { ...operation, target }
       }),
     )
+  // Capture intent before path, entrypoint, containment, TUI-only and policy exclusions.
+  const requested = new Set(
+    [...discovered, ...configured].flatMap((operation) => {
+      const source = operation.type === "add" ? ContextInventory.source(operation.target) : undefined
+      return source === undefined ? [] : [source]
+    }),
+  )
   const resolved = yield* Effect.forEach(configured, (operation) =>
     Effect.gen(function* () {
       if (operation.type === "remove" || !path.isAbsolute(operation.target)) return Option.some(operation)
@@ -156,7 +185,7 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
     }),
   ).pipe(Effect.map((operations) => operations.flatMap(Option.toArray)))
   // Explicit config is applied last so it can remove auto-discovered packages.
-  return yield* Effect.forEach([...discovered, ...resolved], (operation) =>
+  const operations = yield* Effect.forEach([...discovered, ...resolved], (operation) =>
     Effect.gen(function* () {
       if (operation.type === "remove" || !path.isAbsolute(operation.target)) return [operation]
       if (!(yield* fs.existsSafe(operation.target))) return [operation]
@@ -188,6 +217,7 @@ const scan = Effect.fn("ConfigPluginSource.scan")(function* (
       return [{ ...operation, mtime: Math.max(...times) }]
     }),
   ).pipe(Effect.map((operations) => operations.flat()))
+  return { operations, requested, reason }
 })
 
 function isPluginSource(entries: readonly Entry[], file: string) {

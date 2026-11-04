@@ -15,6 +15,7 @@ export const WARNING =
 export interface Interface extends Pick<ContextDomain, "readings"> {
   readonly status: (sessionID: Session.ID) => Effect.Effect<{
     readonly enrolled: boolean
+    readonly mode: ContextOwners.Mode
     readonly owner?: string
     readonly status: ContextOwners.Status
   }>
@@ -28,11 +29,11 @@ export const make = Effect.fn("ContextRelease.make")(function* () {
     status: (sessionID) =>
       Effect.gen(function* () {
         const state = yield* store.session(sessionID)
-        // P2-1 merge: expose owners.mode(state, sessionID) and pass sessionID to owners.status.
         return {
           enrolled: state?.owner !== undefined,
+          mode: owners.mode(state, sessionID),
           ...(state?.owner === undefined ? {} : { owner: state.owner }),
-          status: owners.status(state),
+          status: owners.status(state, sessionID),
         }
       }),
     readings: (sessionID, options) => ContextReadings.read(db, sessionID, options),

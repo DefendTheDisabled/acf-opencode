@@ -4,6 +4,7 @@ import { and, eq, isNull } from "drizzle-orm"
 import { Effect } from "effect"
 import type { Database } from "../../database/database.js"
 import type { Bus } from "../../bus.js"
+import type { Session } from "@opencode/schema/session"
 import { SessionNotice } from "../../session/notice.js"
 import type { ContextOwners } from "./owners.js"
 import type { ContextStore } from "./store.js"
@@ -15,32 +16,43 @@ export const store = Effect.fn("ContextNotice.store")(function* (
   bus: Bus.Interface,
   owners: ContextOwners.Interface,
   state: ContextStore.SessionState | undefined,
-  options: { readonly reused: boolean },
+  options: { readonly reused: boolean; readonly sessionID?: Session.ID },
 ) {
-  // P2-1 merge: accept options.sessionID for no-row failing owns, and use durable owners.reason in text/key.
-  if (!state?.owner) return { status: "skipped" } as const
-  const status = owners.status(state)
-  if (status === "active") return { status: "skipped" } as const
-  const live = yield* db
-    .select({ id: ContextRecordTable.id })
-    .from(ContextRecordTable)
-    .where(and(eq(ContextRecordTable.session_id, state.sessionID), isNull(ContextRecordTable.retired_rev)))
-    .limit(1)
-    .get()
-    .pipe(Effect.orDie)
+  const sessionID = state?.sessionID ?? options.sessionID
+  if (!sessionID || owners.mode(state, sessionID) === "native") return { status: "skipped" } as const
+  const owner = state?.owner ?? owners.current()?.input.owner
+  const status = owners.status(state, sessionID)
+  if (!owner || status === "active" || (!state?.owner && status !== "failing")) return { status: "skipped" } as const
+  const live = state?.owner
+    ? yield* db
+        .select({ id: ContextRecordTable.id })
+        .from(ContextRecordTable)
+        .where(and(eq(ContextRecordTable.session_id, sessionID), isNull(ContextRecordTable.retired_rev)))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+    : true
   if (!live) return { status: "skipped" } as const
   const reason =
-    status === "absent"
-      ? `${state.owner} not loaded`
+    owners.reason(sessionID) ??
+    (status === "absent"
+      ? `${owner} not loaded`
       : status === "incompatible"
-        ? `${state.owner} API incompatible`
-        : `${state.owner} failed or timed out`
+        ? `${owner} context data or API incompatible`
+        : `${owner} hook failed or timed out`)
+  const effect = state?.owner
+    ? "Earlier management stays in force; no new decisions or overflow protection."
+    : "The owner has not enrolled this session; native compaction remains disabled."
   return yield* SessionNotice.storeNow(
     db,
     bus,
-    state.sessionID,
-    { producer: "acf.context", key: `${state.enrolledSeq}:${status}:${state.revision}`, kind: "context" },
-    `Context management is inactive (${reason}). Earlier management stays in force; no new decisions or overflow protection. ${WARNING}`,
+    sessionID,
+    {
+      producer: "acf.context",
+      key: `${state?.enrolledSeq ?? "pending"}:${status}:${state?.revision ?? 0}:${reason}`,
+      kind: "context",
+    },
+    `Context management is inactive (${reason}). ${effect} ${WARNING}`,
     options,
   )
 })

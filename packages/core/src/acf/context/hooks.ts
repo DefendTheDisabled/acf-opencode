@@ -1,7 +1,7 @@
 export * as ContextHooks from "./hooks.js"
 
 import { Cause, Context, Effect, Layer, Option, Stream, type Scope } from "effect"
-import { HOOK_BUDGETS, type LifecycleEvent, type OwnerHooks } from "@opencode/plugin/effect/acf-context"
+import { type LifecycleEvent, type OwnerHooks } from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { Session } from "@opencode/schema/session"
@@ -11,6 +11,7 @@ import { SessionEvent } from "../../session/event.js"
 import { ContextOwners } from "./owners.js"
 import { ContextStore } from "./store.js"
 import { ContextLifecycle } from "./lifecycle.js"
+import { ContextInvoke } from "./invoke.js"
 
 export interface Interface {
   /** M2a uses this wrapper for preRender/project/floor/prepared; None means unavailable, failed or timed out. */
@@ -37,50 +38,24 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
   const call: Interface["call"] = (state, hook, run) =>
     Effect.gen(function* () {
       const owner = state.owner === undefined ? undefined : owners.get(state.owner)
-      if (!owner) return Option.none()
-      const started = performance.now()
-      const result = yield* Effect.suspend(() => run(owner.input.hooks)).pipe(
-        Effect.timeoutOption(HOOK_BUDGETS[hook]),
-        Effect.catchCause((cause) => {
-          if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
-          owners.failed(state.sessionID)
-          return Effect.logWarning("context-owner hook failed", {
-            sessionID: state.sessionID,
-            owner: state.owner,
-            hook,
-            cause,
-          }).pipe(Effect.as(Option.none()))
-        }),
-      )
-      if (Option.isSome(result)) {
-        const elapsed = performance.now() - started
-        if (elapsed > HOOK_BUDGETS[hook]) {
-          yield* Effect.logWarning("context-owner hook over budget", {
-            sessionID: state.sessionID,
-            owner: state.owner,
-            hook,
-            budget: HOOK_BUDGETS[hook],
-            elapsed,
-          })
-        }
-        owners.succeeded(state.sessionID)
-        return result
-      }
-      // A cold preRender may keep working in a Promise after its budget. Slow is not inactive.
-      if (hook !== "preRender") owners.failed(state.sessionID)
-      if (hook === "lifecycle") pending.add(state.sessionID)
-      yield* Effect.logWarning("context-owner hook unavailable", {
+      if (!owner || !owners.allowed(state)) return Option.none()
+      const result = yield* ContextInvoke.call({
         sessionID: state.sessionID,
-        owner: state.owner,
+        owner: owner.input.owner,
         hook,
-        budget: HOOK_BUDGETS[hook],
+        current: () => owners.get(owner.input.owner) === owner,
+        failed: () => owners.failed(state.sessionID),
+        succeeded: () => owners.succeeded(state.sessionID),
+        run: () => run(owner.input.hooks),
       })
+      if (Option.isNone(result) && hook === "lifecycle" && owners.get(owner.input.owner) === owner)
+        pending.add(state.sessionID)
       return result
     })
   const lifecycle: Interface["lifecycle"] = (event) =>
     Effect.gen(function* () {
       const state = yield* store.session(event.sessionID)
-      if (state) yield* call(state, "lifecycle", (hooks) => hooks.lifecycle(event))
+      if (state && owners.allowed(state)) yield* call(state, "lifecycle", (hooks) => hooks.lifecycle(event))
     })
   yield* bus.subscribe([SessionEvent.Forked, SessionEvent.RevertEvent.Committed, AcfContextEvent.Retired]).pipe(
     Stream.runForEach((event) =>
@@ -112,6 +87,10 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
     lifecycle,
     reconcile: (state) =>
       Effect.gen(function* () {
+        if (state.handoverID !== undefined) {
+          pending.delete(state.sessionID)
+          return
+        }
         if (!pending.delete(state.sessionID)) return
         const result = yield* call(state, "lifecycle", (hooks) =>
           hooks.lifecycle({ type: "reconcile", sessionID: state.sessionID }),

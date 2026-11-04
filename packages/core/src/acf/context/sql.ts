@@ -30,6 +30,10 @@ const session = () =>
 export const ContextSessionTable = sqliteTable("_acf_context_session", {
   session_id: session().primaryKey(),
   owner: text(),
+  owner_source: text(),
+  handover_id: text()
+    .$type<SessionMessage.ID>()
+    .references(() => SessionMessageTable.id, { onDelete: "set null" }),
   schema_version: integer().notNull(),
   api_version: integer().notNull(),
   revision: integer().notNull(),

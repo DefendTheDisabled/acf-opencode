@@ -42,6 +42,9 @@ import { SessionRecentText } from "./recent-text.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { ContextCompactionGate } from "../acf/context/gate.js"
+import { ContextOwners } from "../acf/context/owners.js"
+import { ContextStore } from "../acf/context/store.js"
 
 export type Settings = {
   auto: boolean
@@ -75,6 +78,11 @@ export type Outcome =
 export interface Interface extends State.Transformable<Editor> {
   readonly settings: Effect.Effect<Readonly<Settings>>
   readonly compact: (trigger: Trigger) => Effect.Effect<Outcome>
+  /** Settle a managed manual command before decoding a potentially incompatible presentation. */
+  readonly refuse: (input: {
+    readonly sessionID: SessionContext.Loaded["session"]["id"]
+    readonly inputID: SessionMessage.ID
+  }) => Effect.Effect<Outcome>
   /**
    * Starts a background summary when the context nears the threshold. Never waits for it. Loads `context` only when
    * background summaries are on. `estimate`, when given, is `estimatePrompt` of the loaded context.
@@ -261,6 +269,7 @@ export const layer = Layer.effect(
     const db = (yield* Database.Service).db
     const requests = yield* SessionModelRequest.Service
     const retries = yield* SessionRetrySettings.Service
+    const gate = ContextCompactionGate.make(yield* ContextOwners.Service, yield* ContextStore.Service)
 
     const scope = yield* Scope.Scope
     const precomputed = new Map<SessionContext.Loaded["session"]["id"], Precomputed>()
@@ -296,9 +305,25 @@ export const layer = Layer.effect(
       return { context: model === context.model ? context : { ...context, model }, cap }
     })
 
+    const refuse: Interface["refuse"] = Effect.fn("SessionCompaction.refuse")(function* (input) {
+      const held = precomputed.get(input.sessionID)
+      precomputed.delete(input.sessionID)
+      if (held) yield* Fiber.interrupt(held.fiber)
+      const error = { type: "context-managed", message: ContextCompactionGate.MESSAGE }
+      yield* bus.publish(SessionEvent.Compaction.Failed, { ...input, reason: "manual", error })
+      return { status: "failed" as const, error }
+    })
     const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
       const settings = state.get()
       const context = trigger.context
+      if (yield* gate.managed(context.session.id, context.presentation?.state)) {
+        if (trigger.reason === "manual")
+          return yield* refuse({ sessionID: context.session.id, inputID: trigger.inputID })
+        const held = precomputed.get(context.session.id)
+        precomputed.delete(context.session.id)
+        if (held) yield* Fiber.interrupt(held.fiber)
+        return { status: "skipped" }
+      }
 
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
@@ -350,6 +375,12 @@ export const layer = Layer.effect(
       const settings = state.get()
       if (!settings.precompute || !settings.auto) return
       const context = yield* load
+      if (yield* gate.managed(context.session.id, context.presentation?.state)) {
+        const held = precomputed.get(context.session.id)
+        precomputed.delete(context.session.id)
+        if (held) yield* Fiber.interrupt(held.fiber)
+        return
+      }
       if (context.model.compaction?.type === "native") return
       const ceiling = calculateCeiling(context.model.limit, settings.buffer)
       if (!Number.isFinite(ceiling)) return
@@ -1044,6 +1075,7 @@ export const layer = Layer.effect(
           Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id))),
         ),
       precompute,
+      refuse,
     })
   }),
 )
@@ -1060,6 +1092,8 @@ export const node = makeLocationNode({
     SessionModelRequest.node,
     SessionRunnerModel.node,
     SessionRetrySettings.node,
+    ContextOwners.node,
+    ContextStore.node,
   ],
 })
 

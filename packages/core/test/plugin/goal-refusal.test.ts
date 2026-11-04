@@ -7,11 +7,12 @@ import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Session } from "@opencode/schema/session"
-import { Effect, Layer, Stream } from "effect"
+import { Effect, Stream } from "effect"
 import { GoalPlugin } from "@opencode/core/plugin/goal"
 import { testEffect } from "../lib/effect"
+import { nativeContext } from "../fixture/context-gate"
 
-const it = testEffect(Layer.empty)
+const it = testEffect(nativeContext)
 const objective = "Make CI green"
 const visible = `<untrusted_objective>\n${objective}\n</untrusted_objective>`
 const reminder = "A goal is active for this session. Keep working toward it."

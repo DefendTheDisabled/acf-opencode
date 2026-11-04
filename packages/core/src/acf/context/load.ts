@@ -18,6 +18,7 @@ import { ContextSelection } from "./selection.js"
 import { ContextOrdinals } from "./ordinals.js"
 import { ContextIdentity } from "./identity.js"
 import { plan } from "./labels.js"
+import { CONTEXT_API_VERSION } from "@opencode/plugin/effect/acf-context"
 
 export type RecentRow = { readonly seq: number; readonly message: StoredRow["message"] | SessionStored.User }
 export interface Presentation {
@@ -67,7 +68,10 @@ export const open = Effect.fn("ContextLoad.open")(function* (
   snapshot?: Snapshot,
 ) {
   const state = snapshot ? snapshot.state : yield* ContextStore.session(db, sessionID)
-  if (state?.owner === undefined) return
+  if (state?.owner === undefined || state.handoverID !== undefined) return
+  ContextStore.retry(db, sessionID)
+  if (state.apiVersion !== CONTEXT_API_VERSION || state.schemaVersion !== ContextStore.CONTEXT_SCHEMA_VERSION)
+    return yield* Effect.die(new ContextStore.ContextRecordIncompatible({ sessionID, recordID: "schema" }))
   const records = snapshot?.records ?? metadata(yield* ContextStore.selections(db, sessionID))
   return yield* build(db, sessionID, state, records, snapshot?.entries, snapshot?.ordinals)
 })

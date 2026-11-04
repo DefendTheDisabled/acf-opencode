@@ -265,7 +265,16 @@ export const make = Effect.fn("ContextCommit.make")(function* (
             const result = prepared.validation
             if (result.rejected.length > 0) return { ok: false, rejected: result.rejected } as const
             if (!normal(input))
-              return yield* ContextImport.commit(bus, sessionID, owner.input, state, input, prepared, invalidate)
+              return yield* ContextImport.commit(
+                bus,
+                sessionID,
+                owner.input,
+                state,
+                input,
+                prepared,
+                invalidate,
+                owner.source,
+              )
             const event = yield* bus.publish(AcfContextEvent.Committed, {
               sessionID,
               owner: owner.input.owner,

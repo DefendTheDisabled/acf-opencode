@@ -2496,6 +2496,7 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
   const plugins = usePlugin()
   const status = () => props.message.status
   const cancelled = () => props.message.status === "failed" && props.message.error.type === "aborted"
+  const managed = () => props.message.status === "failed" && props.message.error.type === "context-managed"
   const text = () =>
     props.message.status === "failed" ? (cancelled() ? "" : props.message.error.message) : props.message.summary
   const content = createMemo(() => text().trim())
@@ -2509,7 +2510,7 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
     if (input + output <= 0) return
     return `${Locale.number(input)} in · ${Locale.number(output)} out`
   }
-  return (
+  const Detail = () => (
     <box>
       <box flexDirection="row" alignItems="center">
         <box border={["top"]} borderColor={color()} flexGrow={1} />
@@ -2555,6 +2556,11 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
         </box>
       </Show>
     </box>
+  )
+  return (
+    <Show when={managed()} fallback={<Detail />}>
+      <text fg={theme.text.muted}>{text()}</text>
+    </Show>
   )
 }
 

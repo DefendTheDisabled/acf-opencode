@@ -18,6 +18,7 @@ export const commit = Effect.fn("ContextImport.commit")(function* (
   input: ImportCommitInput,
   prepared: ContextCommit.Prepared,
   invalidate: (sessionID: Session.ID, reason: string) => Effect.Effect<void>,
+  source?: string,
 ) {
   const result = prepared.validation
   if (input.dryRun)
@@ -39,8 +40,8 @@ export const commit = Effect.fn("ContextImport.commit")(function* (
     state: input.state,
     labels: input.labels,
     delta: input.delta,
-    ...(current?.owner === undefined
-      ? { enrollment: { owner: owner.owner, api: owner.api, template: owner.labels ?? null } }
+    ...(current?.owner === undefined || current.ownerSource !== source
+      ? { enrollment: { owner: owner.owner, api: owner.api, template: owner.labels ?? null, source: source ?? null } }
       : {}),
     labelMap: input.labelMap,
   })

@@ -21,6 +21,7 @@ export const attach = Effect.fn("ContextMeter.attach")(function* (
     const current = Option.isSome(release) ? yield* release.value.status(session.id) : undefined
     // No enrollment means that no managed preparation can have supplied this figure.
     if (current && !current.enrolled) return session
+    if (current?.mode === "native") return session
     const status = current?.status ?? figure.status
     return { ...session, acfContextFigure: { ...figure, status } }
   }).pipe(

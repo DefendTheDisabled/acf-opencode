@@ -33,6 +33,8 @@ import { RequestExecutor } from "@opencode/ai/route"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextOwnership } from "@opencode/core/acf/context/ownership"
+import { ContextHandover } from "@opencode/core/acf/context/handover-unassembled"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextFixture } from "./acf/context/fixture"
 import { template as contextTemplate } from "./acf/context/suite"
@@ -713,6 +715,7 @@ const kernel = Layer.unwrap(
         SessionTransfer.node,
         SessionContext.node,
         ContextOwners.node,
+        ContextStore.node,
         KV.node,
         Global.node,
       ]),
@@ -10860,7 +10863,7 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     yield* configure({ ...PAIR, repeat: 1 })
     const owners = yield* ContextOwners.Service
     const seen: Array<{ sessionID: Session.ID; agent: Agent.ID; model: Model.Ref }> = []
-    yield* owners.register("m1b", ContextFixture.registration({
+    yield* owners.register("icm", ContextFixture.registration({
       labels: contextTemplate,
       owns: (id, agent, model) => Effect.sync(() => {
         seen.push({ sessionID: id, agent, model })
@@ -11700,7 +11703,7 @@ for (const probe of ["control", "read", "write"] as const)
             yield* s.bus.publish(SessionEvent.Renamed, { sessionID, title: "write during owns" })
           }).pipe(Effect.forkChild)
         : undefined
-      const registration = yield* owners.register("m1b-audit", ContextFixture.registration({
+      const registration = yield* owners.register("icm", ContextFixture.registration({
         labels: contextTemplate,
         owns: () => Effect.gen(function* () {
           if (probe === "read")
@@ -11716,7 +11719,19 @@ for (const probe of ["control", "read", "write"] as const)
       }))
       const selection = yield* context.select(sessionID)
       yield* InstructionState.prepare(s.db, s.bus, selection.instructions, sessionID)
-      const loaded = yield* context.load(selection).pipe(Effect.timeoutOption("2 seconds"))
+      const incomplete = { complete: false, requested: new Set<string>(), loaded: new Set<string>() }
+      const ownership = ContextOwnership.make({
+        db: s.db,
+        owners,
+        store: yield* ContextStore.Service,
+        inventory: () => incomplete,
+        handover: ContextHandover.unassembled,
+      })
+      const loaded = yield* Effect.gen(function* () {
+        const serving = yield* context.serving(selection.session)
+        yield* ownership.resolve({ sessionID, agent: selection.agent.id, model: serving.served.ref })
+        return yield* context.load(selection)
+      }).pipe(Effect.timeoutOption("2 seconds"))
       if (writer) yield* Fiber.join(writer)
       expect(Option.isSome(loaded)).toBe(true)
       if (Option.isNone(loaded)) return
