@@ -47,7 +47,7 @@ import { ContextNotice } from "../../acf/context/notice.js"
 import { ContextPrepare } from "../../acf/context/prepare.js"
 import { ContextHold } from "../../acf/context/hold.js"
 import { ContextOwnership } from "../../acf/context/ownership.js"
-import { ContextHandover } from "../../acf/context/handover-unassembled.js"
+import { ContextHandover } from "../../acf/context/handover.js"
 import { ContextStore } from "../../acf/context/store.js"
 import type { FloorOutcome } from "@opencode/plugin/effect/acf-context"
 
@@ -65,7 +65,8 @@ const layer = Layer.effect(
     const store = yield* SessionStore.Service
     const context = yield* SessionContext.Service
     const modelTransport = yield* SessionModelTransport.Service
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
     const compaction = yield* SessionCompaction.Service
     const plugins = yield* Plugin.Service
     const hooks = yield* PluginHooks.Service
@@ -89,7 +90,11 @@ const layer = Layer.effect(
       owners,
       store: contextStore,
       inventory: () => plugins.contextInventory?.() ?? incomplete,
-      handover: ContextHandover.unassembled,
+      handover: (sessionID, input) =>
+        ContextHandover.handover(sessionID, input).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.provideService(Bus.Service, bus),
+        ),
     })
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()

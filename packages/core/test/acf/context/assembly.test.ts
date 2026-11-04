@@ -23,7 +23,7 @@ import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextNotice } from "@opencode/core/acf/context/notice"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextOwnership } from "@opencode/core/acf/context/ownership"
-import { ContextHandover } from "@opencode/core/acf/context/handover-unassembled"
+import { ContextHandover } from "@opencode/core/acf/context/handover"
 import { convert } from "./a1.js"
 import { ContextFixture } from "./fixture.js"
 import { fixtureRows, template } from "./suite.js"
@@ -47,7 +47,8 @@ const layer = makePluginRunnerTestLayer([
 ])
 const it = testEffect(layer)
 const setup = Effect.fn(function* () {
-  const db = (yield* Database.Service).db
+  const database = yield* Database.Service
+  const db = database.db
   const bus = yield* Bus.Service
   const location = yield* Location.Service
   const sessions = yield* Session.Service
@@ -75,7 +76,11 @@ const setup = Effect.fn(function* () {
     owners: yield* ContextOwners.Service,
     store: yield* ContextStore.Service,
     inventory: () => plugins.contextInventory!(),
-    handover: ContextHandover.unassembled,
+    handover: (sessionID, input) =>
+      ContextHandover.handover(sessionID, input).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(Bus.Service, bus),
+      ),
   })
   const load = (id = session.id) =>
     Effect.gen(function* () {

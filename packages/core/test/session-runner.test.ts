@@ -34,7 +34,7 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextOwnership } from "@opencode/core/acf/context/ownership"
-import { ContextHandover } from "@opencode/core/acf/context/handover-unassembled"
+import { ContextHandover } from "@opencode/core/acf/context/handover"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextFixture } from "./acf/context/fixture"
 import { template as contextTemplate } from "./acf/context/suite"
@@ -11720,12 +11720,16 @@ for (const probe of ["control", "read", "write"] as const)
       const selection = yield* context.select(sessionID)
       yield* InstructionState.prepare(s.db, s.bus, selection.instructions, sessionID)
       const incomplete = { complete: false, requested: new Set<string>(), loaded: new Set<string>() }
+      const database = yield* Database.Service
       const ownership = ContextOwnership.make({
         db: s.db,
         owners,
         store: yield* ContextStore.Service,
         inventory: () => incomplete,
-        handover: ContextHandover.unassembled,
+        handover: (id, input) => ContextHandover.handover(id, input).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.provideService(Bus.Service, s.bus),
+        ),
       })
       const loaded = yield* Effect.gen(function* () {
         const serving = yield* context.serving(selection.session)

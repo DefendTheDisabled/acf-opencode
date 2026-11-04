@@ -464,7 +464,7 @@ it.effect("XR-1 import discards a cached no; a fresh accepting owns reconciles a
   }),
 )
 
-it.effect("XR-1 a continuing decline after import is rechecked and defers handover without owner hooks", () =>
+it.effect("XR-1 a continuing decline after import is rechecked and hands over exactly once without owner hooks", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     const checked = { owns: 0 }
@@ -497,8 +497,8 @@ it.effect("XR-1 a continuing decline after import is rechecked and defers handov
     expect(checked.owns).toBe(2)
     const state = (yield* f.store.session(f.session.id))!
     expect(state.owner).toBe("icm")
-    expect(state.handoverID).toBeUndefined()
-    expect(f.owners.mode(state, f.session.id)).toBe("managed")
+    expect(state.handoverID).toBeDefined()
+    expect(f.owners.mode(state, f.session.id)).toBe("native")
     expect(f.owners.allowed(state)).toBe(false)
     expect(events).toEqual([])
     expect(f.before).toHaveLength(0)
@@ -506,6 +506,16 @@ it.effect("XR-1 a continuing decline after import is rechecked and defers handov
     expect(f.floors).toHaveLength(0)
     expect(f.prepared).toHaveLength(0)
     expect(f.run.requests).toHaveLength(2)
+    const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
+    expect(rows.filter((row) => row.type === "compaction")).toMatchObject([
+      { id: state.handoverID, status: "completed", metadata: { acf: { handover: { owner: "icm" } } } },
+    ])
+    yield* f.prompt()
+    expect((yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })).filter((row) => row.type === "compaction"))
+      .toHaveLength(1)
+    expect(f.run.requests).toHaveLength(3)
+    expect(events).toEqual([])
+    expect(f.before).toHaveLength(0)
   }),
 )
 
