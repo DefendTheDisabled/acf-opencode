@@ -2004,8 +2004,9 @@
                         "enrolled": {
                           "type": "boolean"
                         },
-                        "released": {
-                          "type": "boolean"
+                        "mode": {
+                          "type": "string",
+                          "enum": ["managed", "native"]
                         },
                         "owner": {
                           "anyOf": [
@@ -2019,10 +2020,10 @@
                         },
                         "status": {
                           "type": "string",
-                          "enum": ["active", "absent", "incompatible", "failing", "released"]
+                          "enum": ["active", "absent", "incompatible", "failing"]
                         }
                       },
-                      "required": ["enrolled", "released", "status"],
+                      "required": ["enrolled", "mode", "status"],
                       "additionalProperties": false
                     }
                   },
@@ -2080,274 +2081,8 @@
             }
           }
         },
-        "description": "Experimental: may change without compatibility guarantees. Read enrollment and release status without loading conversation bodies.",
+        "description": "Experimental: may change without compatibility guarantees. Read enrollment and owner status without loading conversation bodies.",
         "summary": "Get context-management status"
-      }
-    },
-    "/api/experimental/session/{sessionID}/context/release": {
-      "post": {
-        "tags": ["session"],
-        "operationId": "experimental.session.contextRelease",
-        "parameters": [
-          {
-            "name": "sessionID",
-            "in": "path",
-            "schema": {
-              "$ref": "#/components/schemas/Session.ID"
-            },
-            "required": true
-          }
-        ],
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "anyOf": [
-                        {
-                          "type": "object",
-                          "properties": {
-                            "mode": {
-                              "type": "string",
-                              "enum": ["preview"]
-                            },
-                            "tokens": {
-                              "anyOf": [
-                                {
-                                  "type": "number"
-                                },
-                                {
-                                  "type": "string",
-                                  "enum": ["Infinity", "-Infinity", "NaN"]
-                                }
-                              ]
-                            },
-                            "limit": {
-                              "anyOf": [
-                                {
-                                  "type": "number"
-                                },
-                                {
-                                  "type": "string",
-                                  "enum": ["Infinity", "-Infinity", "NaN"]
-                                }
-                              ]
-                            },
-                            "warning": {
-                              "type": "string"
-                            }
-                          },
-                          "required": ["mode", "tokens", "limit", "warning"],
-                          "additionalProperties": false
-                        },
-                        {
-                          "type": "object",
-                          "properties": {
-                            "mode": {
-                              "type": "string",
-                              "enum": ["confirm"]
-                            },
-                            "released": {
-                              "type": "boolean"
-                            }
-                          },
-                          "required": ["mode", "released"],
-                          "additionalProperties": false
-                        }
-                      ]
-                    }
-                  },
-                  "required": ["data"],
-                  "additionalProperties": false
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "InvalidRequestError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "UnauthorizedError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "SessionNotFoundError | LocationNotFoundError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
-                    },
-                    {
-                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "ServiceUnavailableError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
-                }
-              }
-            }
-          }
-        },
-        "description": "Experimental: may change without compatibility guarantees. Preview the raw prompt size without changing management, then explicitly confirm release. The next load is raw; an already prepared request is unchanged.",
-        "summary": "Release context management",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "mode": {
-                    "type": "string",
-                    "enum": ["preview", "confirm"]
-                  }
-                },
-                "required": ["mode"],
-                "additionalProperties": false
-              }
-            }
-          },
-          "required": true
-        }
-      }
-    },
-    "/api/experimental/session/{sessionID}/context/reenroll": {
-      "post": {
-        "tags": ["session"],
-        "operationId": "experimental.session.contextReenroll",
-        "parameters": [
-          {
-            "name": "sessionID",
-            "in": "path",
-            "schema": {
-              "$ref": "#/components/schemas/Session.ID"
-            },
-            "required": true
-          }
-        ],
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "Success",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "anyOf": [
-                        {
-                          "type": "object",
-                          "properties": {
-                            "ok": {
-                              "type": "boolean",
-                              "enum": [true]
-                            }
-                          },
-                          "required": ["ok"],
-                          "additionalProperties": false
-                        },
-                        {
-                          "type": "object",
-                          "properties": {
-                            "ok": {
-                              "type": "boolean",
-                              "enum": [false]
-                            },
-                            "reason": {
-                              "type": "string",
-                              "enum": ["not-released"]
-                            }
-                          },
-                          "required": ["ok", "reason"],
-                          "additionalProperties": false
-                        }
-                      ]
-                    }
-                  },
-                  "required": ["data"],
-                  "additionalProperties": false
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "InvalidRequestError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "UnauthorizedError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "SessionNotFoundError | LocationNotFoundError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
-                    },
-                    {
-                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
-                    }
-                  ]
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "ServiceUnavailableError",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
-                }
-              }
-            }
-          }
-        },
-        "description": "Experimental: may change without compatibility guarantees. Reset a released session so an available owner can enroll it at the next preparation. An active or never-enrolled session is unchanged.",
-        "summary": "Re-enroll context management"
       }
     },
     "/api/session/{sessionID}/agent": {
@@ -11230,6 +10965,7 @@
                     "session.archived",
                     "session.unarchived",
                     "session.usage.updated",
+                    "session.context.handover",
                     "session.deleted",
                     "session.forked",
                     "session.inbox.delivered",
@@ -11343,6 +11079,7 @@
                           "session.archived",
                           "session.unarchived",
                           "session.usage.updated",
+                          "session.context.handover",
                           "session.deleted",
                           "session.forked",
                           "session.inbox.delivered",
@@ -17132,7 +16869,7 @@
           },
           "status": {
             "type": "string",
-            "enum": ["active", "absent", "incompatible", "failing", "released"]
+            "enum": ["active", "absent", "incompatible", "failing"]
           }
         },
         "required": ["figure", "limit", "status"],
@@ -17167,6 +16904,16 @@
             "type": "object",
             "properties": {
               "owner": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "owner_source": {
                 "anyOf": [
                   {
                     "type": "string"
@@ -17247,6 +16994,16 @@
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "handover_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Session.Message.ID"
                   },
                   {
                     "type": "null"
