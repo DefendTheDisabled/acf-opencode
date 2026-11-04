@@ -1223,7 +1223,7 @@
       ]
     },
     {
-      "name": "closure-walks-released-consumers-but-reports-only-new-retirement",
+      "name": "closure-walks-permanently-retired-consumers-but-reports-only-new-retirement",
       "slice": "M1c",
       "rows": ["msg_user", "msg_text", "msg_tail"],
       "steps": [
@@ -1240,12 +1240,10 @@
           },
           "expect": { "ok": true }
         },
-        { "op": "release" },
+        { "op": "retire", "ids": ["a"] },
         { "op": "retirement", "id": "a" },
         { "op": "retirement", "id": "b" },
         { "op": "retirement", "id": "c" },
-        { "op": "reenroll", "expect": { "ok": true } },
-        { "op": "enroll", "expect": true },
         {
           "op": "commit",
           "input": {
@@ -1275,9 +1273,9 @@
           "op": "view",
           "expect": {
             "records": [
-              { "id": "a", "retired": { "reason": "released" } },
-              { "id": "b", "retired": { "reason": "released" } },
-              { "id": "c", "retired": { "reason": "released" } },
+              { "id": "a", "retired": { "reason": "content-changed" } },
+              { "id": "b", "retired": { "reason": "content-changed" } },
+              { "id": "c", "retired": { "reason": "content-changed" } },
               { "id": "d", "retired": { "reason": "closure" } }
             ]
           }
@@ -1356,10 +1354,8 @@
           },
           "expect": { "ok": true }
         },
-        { "op": "release" },
+        { "op": "retire", "ids": ["k"] },
         { "op": "retirement", "id": "k" },
-        { "op": "reenroll", "expect": { "ok": true } },
-        { "op": "enroll", "expect": true },
         {
           "op": "commit",
           "input": {
@@ -1377,7 +1373,7 @@
           "op": "view",
           "expect": {
             "records": [
-              { "id": "k", "retired": { "reason": "released" } },
+              { "id": "k", "retired": { "reason": "content-changed" } },
               { "id": "r", "retired": { "reason": "content-changed" } },
               { "id": "live", "retired": { "reason": "content-changed" } }
             ]
@@ -1385,7 +1381,10 @@
         },
         {
           "op": "events",
-          "expect": [{ "type": "release" }, { "type": "retired", "ids": ["r", "live"], "reason": "content-changed" }]
+          "expect": [
+            { "type": "retired", "ids": ["k"], "reason": "content-changed" },
+            { "type": "retired", "ids": ["r", "live"], "reason": "content-changed" }
+          ]
         }
       ]
     },
@@ -1446,37 +1445,6 @@
             "state": { "version": 9, "blob": { "compactionProcessedSeq": 100, "opaque": "unchanged" } }
           }
         }
-      ]
-    },
-    {
-      "name": "repeated-retirement-never-weakens-released-state",
-      "slice": "M1c",
-      "rows": ["msg_user", "msg_text", "msg_tail"],
-      "steps": [
-        {
-          "op": "commit",
-          "input": {
-            "author": { "kind": "operator" },
-            "records": [{ "kind": "omit", "id": "old", "intervals": [{ "lo": 1, "hi": 1 }] }]
-          },
-          "expect": { "ok": true }
-        },
-        { "op": "release" },
-        { "op": "retirement", "id": "old" },
-        { "op": "reenroll", "expect": { "ok": true } },
-        { "op": "enroll", "expect": true },
-        { "op": "append", "id": "msg_appended" },
-        {
-          "op": "commit",
-          "input": { "author": { "kind": "operator" }, "records": [], "retire": ["old"] },
-          "expect": { "ok": true }
-        },
-        { "op": "retirement", "id": "old", "unchanged": true },
-        { "op": "view", "expect": { "records": [{ "id": "old", "retired": { "reason": "released" } }] } },
-        { "op": "revert", "boundary": 100 },
-        { "op": "retirement", "id": "old", "unchanged": true },
-        { "op": "view", "expect": { "records": [{ "id": "old", "retired": { "reason": "released" } }] } },
-        { "op": "present", "ids": ["msg_user"], "expect": { "rows": [{ "id": "msg_user" }] } }
       ]
     },
     {
@@ -4853,7 +4821,7 @@
       ]
     },
     {
-      "name": "enrollment-seq-survives-release-and-separates-reenrolled-readings",
+      "name": "enrollment-seq-separates-new-rows-from-late-usage-on-an-old-row",
       "slice": "M1c",
       "enroll": false,
       "rows": ["msg_user", "msg_text", "msg_tail"],
@@ -4882,15 +4850,6 @@
           "expect": { "ok": true }
         },
         { "op": "enrollment", "input": { "phase": "same", "after": ["msg_usage"] } },
-        { "op": "release" },
-        { "op": "view", "expect": { "owner": "icm", "released": true } },
-        { "op": "enrollment", "input": { "phase": "same", "before": ["msg_text"], "after": ["msg_usage"] } },
-        { "op": "reenroll", "expect": { "ok": true } },
-        { "op": "enrollment", "input": { "phase": "absent" } },
-        { "op": "restart" },
-        { "op": "enrollment", "input": { "phase": "absent" } },
-        { "op": "enroll", "expect": true },
-        { "op": "enrollment", "input": { "phase": "newer", "before": ["msg_text", "msg_usage"] } },
         {
           "op": "reading",
           "input": {
@@ -4908,7 +4867,7 @@
         },
         {
           "op": "enrollment",
-          "input": { "phase": "same", "before": ["msg_text", "msg_usage"], "after": ["msg_unit_tools"] }
+          "input": { "phase": "same", "before": ["msg_text"], "after": ["msg_usage", "msg_unit_tools"] }
         }
       ]
     },
@@ -5034,6 +4993,391 @@
             "forked": ["msg_enroll_usage_37"]
           }
         }
+      ]
+    },
+    {
+      "name": "part2-registration-identity-major-features-and-reload",
+      "slice": "Part2",
+      "enroll": false,
+      "rows": ["msg_user", "msg_text"],
+      "steps": [
+        { "op": "api", "expect": { "major": 1, "features": [] } },
+        { "op": "configure", "input": { "owner": "other" }, "expectError": { "_tag": "ContextOwnerMismatch" } },
+        {
+          "op": "configure",
+          "input": { "caller": "other", "owner": "other" },
+          "expectError": { "_tag": "ContextOwnerConflict", "current": "icm" }
+        },
+        {
+          "op": "configure",
+          "input": { "api": 2 },
+          "expectError": { "_tag": "ContextApiIncompatible", "core": 1, "plugin": 2 }
+        },
+        {
+          "op": "configure",
+          "input": { "requires": ["future-feature"] },
+          "expectError": { "_tag": "ContextApiIncompatible", "missing": ["future-feature"] }
+        },
+        { "op": "configure", "input": { "owns": false, "requires": [] } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "native" } },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "enroll", "expect": true },
+        { "op": "status", "expect": { "owner": "icm", "mode": "managed", "status": "active" } }
+      ]
+    },
+    {
+      "name": "part2-current-decline-versus-throw-and-return-enrollment",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        { "op": "configure", "input": { "owns": "throw" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "mode": "managed", "status": "failing" } },
+        { "op": "view", "expect": { "rows": [{ "id": "msg_user" }, { "id": "msg_text" }, { "id": "msg_tools" }] } },
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "owner": "icm", "mode": "native" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        {
+          "op": "present",
+          "boundary": "local",
+          "expect": {
+            "rows": [
+              { "id": "msg_handover_5" },
+              { "id": "msg_handover_5_6" },
+              { "id": "msg_handover_5_7" },
+              { "id": "msg_handover_5_8" }
+            ],
+            "labels": []
+          }
+        },
+        { "op": "configure", "input": { "owns": "throw" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "owner": "icm", "mode": "native", "status": "failing" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "enroll", "expect": true },
+        { "op": "enrollment", "input": { "phase": "newer", "before": ["msg_handover_5_7", "msg_handover_5_8"] } },
+        { "op": "status", "expect": { "mode": "managed", "status": "active" } }
+      ]
+    },
+    {
+      "name": "part2-handover-materializes-records-carriers-and-call-ids-without-resetting-state",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "carrier",
+                "id": "c",
+                "anchor": "msg_user",
+                "text": "frozen coverage \u003cicm-id>b1\u003c/icm-id>"
+              },
+              { "kind": "omit", "id": "o", "unit": "c", "intervals": [{ "lo": 1, "hi": 2 }] }
+            ],
+            "state": { "version": 1, "blob": { "normalizationsAdoptedThrough": 3, "importedCompanions": ["kept"] } }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "handover",
+          "input": { "eventID": "evt_materialized" },
+          "expect": {
+            "boundary": { "id": "msg_materialized", "seq": 6 },
+            "copies": ["msg_materialized_7", "msg_materialized_8"]
+          }
+        },
+        { "op": "status", "expect": { "mode": "native", "owner": "icm" } },
+        {
+          "op": "view",
+          "expect": {
+            "records": [
+              { "id": "c", "retired": "absent" },
+              { "id": "o", "retired": "absent" }
+            ],
+            "state": { "blob": { "normalizationsAdoptedThrough": 3, "importedCompanions": ["kept"] } }
+          }
+        },
+        {
+          "op": "bodies",
+          "presented": false,
+          "ids": ["msg_materialized", "msg_materialized_7", "msg_materialized_8"],
+          "expect": [
+            { "metadata": { "acf": { "handover": { "owner": "icm" } }, "keepID": "absent" } },
+            { "text": "frozen coverage \u003cicm-id>b1\u003c/icm-id>", "metadata": { "acf": { "copyOf": "ctx_c" } } },
+            {
+              "metadata": { "acf": { "copyOf": "msg_tools" } },
+              "cost": 0,
+              "snapshot": "absent",
+              "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+              "tools": [{ "id": "c1" }, { "id": "c2" }]
+            }
+          ]
+        },
+        { "op": "return", "expect": true },
+        { "op": "enrollment", "input": { "phase": "newer" } },
+        { "op": "status", "expect": { "mode": "managed" } },
+        {
+          "op": "bodies",
+          "presented": true,
+          "boundary": "local",
+          "ids": ["msg_materialized_7"],
+          "expect": [{ "text": "frozen coverage " }]
+        },
+        { "op": "restart" },
+        {
+          "op": "bodies",
+          "presented": false,
+          "ids": ["msg_materialized"],
+          "expect": [{ "metadata": { "acf": { "handover": { "owner": "icm" } } } }]
+        },
+        {
+          "op": "view",
+          "expect": {
+            "records": [{ "id": "c" }, { "id": "o" }],
+            "state": { "blob": { "normalizationsAdoptedThrough": 3, "importedCompanions": ["kept"] } }
+          }
+        },
+        { "op": "revert", "boundary": 7 },
+        { "op": "status", "expect": { "mode": "managed" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [{ "seq": 1 }, { "seq": 2 }, { "seq": 3 }],
+            "records": [{ "id": "c" }, { "id": "o" }],
+            "state": { "blob": { "normalizationsAdoptedThrough": 3, "importedCompanions": ["kept"] } }
+          }
+        },
+        {
+          "op": "present",
+          "boundary": "local",
+          "expect": {
+            "rows": [{ "id": "ctx_c", "text": "frozen coverage \u003cicm-id>b1\u003c/icm-id>" }, { "id": "msg_tools" }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "part2-fork-at-handover-boundary-includes-entire-unit-and-remaps-pointer",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "handover", "input": { "eventID": "evt_h" } },
+        { "op": "fork", "input": { "sessionID": "ses_h_boundary", "eventID": "evt_boundary", "through": 5 } },
+        {
+          "op": "view",
+          "expect": {
+            "fork": { "through": 8 },
+            "rows": [{ "seq": 1 }, { "seq": 2 }, { "seq": 3 }, { "seq": 5 }, { "seq": 6 }, { "seq": 7 }, { "seq": 8 }]
+          }
+        },
+        { "op": "status", "expect": { "mode": "native" } },
+        { "op": "revert", "boundary": 8 },
+        { "op": "status", "expect": { "mode": "managed" } },
+        { "op": "view", "expect": { "rows": [{ "seq": 1 }, { "seq": 2 }, { "seq": 3 }] } },
+        {
+          "op": "events",
+          "expect": [
+            {
+              "type": "revert",
+              "boundary": 5,
+              "deletedAssistantIDs": ["msg_boundary_7", "msg_boundary_8"],
+              "droppedSyntheticIDs": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "part2-fork-inside-handover-unit-extends-through-its-last-copy",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "handover", "input": { "eventID": "evt_h" } },
+        { "op": "fork", "input": { "sessionID": "ses_h_inside", "eventID": "evt_inside", "through": 7 } },
+        {
+          "op": "view",
+          "expect": {
+            "fork": { "through": 8 },
+            "rows": [{ "seq": 1 }, { "seq": 2 }, { "seq": 3 }, { "seq": 5 }, { "seq": 6 }, { "seq": 7 }, { "seq": 8 }]
+          }
+        },
+        { "op": "status", "expect": { "mode": "native" } }
+      ]
+    },
+    {
+      "name": "part2-fork-before-handover-excludes-unit-and-native-pointer",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "handover", "input": { "eventID": "evt_h" } },
+        { "op": "fork", "input": { "sessionID": "ses_h_before", "eventID": "evt_before", "through": 4 } },
+        { "op": "view", "expect": { "fork": { "through": 3 }, "rows": [{ "seq": 1 }, { "seq": 2 }, { "seq": 3 }] } },
+        { "op": "status", "expect": { "mode": "managed" } }
+      ]
+    },
+    {
+      "name": "part2-revert-unit-and-handover-again-then-return",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        { "op": "handover", "input": { "eventID": "evt_first_h" } },
+        { "op": "revert", "boundary": 5 },
+        { "op": "status", "expect": { "mode": "managed" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "handover", "input": { "eventID": "evt_second_h" }, "expect": { "boundary": { "seq": 10 } } },
+        { "op": "return", "expect": true },
+        { "op": "enrollment", "input": { "phase": "newer" } },
+        { "op": "status", "expect": { "mode": "managed" } }
+      ]
+    },
+    {
+      "name": "part2-handover-is-deferred-while-resuming-an-existing-assistant",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_text", "msg_tools"],
+      "steps": [
+        { "op": "handover", "input": { "resuming": true }, "expect": "absent" },
+        { "op": "status", "expect": { "mode": "managed" } },
+        {
+          "op": "view",
+          "expect": { "revision": 4, "rows": [{ "id": "msg_user" }, { "id": "msg_text" }, { "id": "msg_tools" }] }
+        }
+      ]
+    },
+    {
+      "name": "part2-handed-over-commits-are-atomic-refusals-and-the-handover-race-is-stale",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        { "op": "enrollment", "input": { "phase": "current" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "before handover" }
+          },
+          "expect": { "ok": true, "revision": 5 }
+        },
+        { "op": "handover", "input": { "eventID": "evt_refusal" }, "expect": { "boundary": { "seq": 6 } } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        {
+          "op": "commit",
+          "base": 5,
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "raced handover" }
+          },
+          "expectCodes": ["stale-base"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "denied", "anchor": "msg_user", "text": "latent edit" }]
+          },
+          "expectCodes": ["handed-over"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "denied state-only" }
+          },
+          "expectCodes": ["handed-over"]
+        },
+        {
+          "op": "commit",
+          "caller": "other",
+          "input": { "author": { "kind": "operator" }, "records": [] },
+          "expectCodes": ["not-owner"]
+        },
+        {
+          "op": "view",
+          "expect": {
+            "revision": 6,
+            "records": [],
+            "state": { "blob": "before handover" },
+            "commits": [{ "revision": 5 }]
+          }
+        },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "return", "expect": true },
+        { "op": "enrollment", "input": { "phase": "newer" } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "after-return", "anchor": "msg_user", "text": "accepted" }],
+            "state": { "version": 1, "blob": "after return" }
+          },
+          "expect": { "ok": true, "revision": 10 }
+        },
+        { "op": "view", "expect": { "records": [{ "id": "after-return" }], "state": { "blob": "after return" } } },
+        { "op": "revert", "boundary": 6 },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "handover", "input": { "eventID": "evt_refusal_again" }, "expect": { "boundary": { "seq": 12 } } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "state": { "version": 1, "blob": "denied after second handover" }
+          },
+          "expectCodes": ["handed-over"]
+        },
+        { "op": "status", "expect": { "mode": "native" } },
+        { "op": "view", "expect": { "revision": 12, "records": [], "state": { "blob": "after return" } } }
+      ]
+    },
+    {
+      "name": "part2-owns-failures-gate-managed-without-enrolling-and-retry-before-acceptance",
+      "slice": "Part2",
+      "enroll": false,
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "native" } },
+        { "op": "configure", "input": { "owns": "timeout" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "managed" } },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        { "op": "configure", "input": { "owns": "throw" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "managed", "status": "failing" } },
+        { "op": "enrollment", "input": { "phase": "absent" } },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "enroll", "expect": true },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "current" } },
+        { "op": "configure", "input": { "owns": "timeout" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": "throw" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "failing" } },
+        { "op": "enrollment", "input": { "phase": "same" } },
+        { "op": "configure", "input": { "owns": true } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "configure", "input": { "owns": false } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": true, "mode": "native" } },
+        { "op": "enrollment", "input": { "phase": "same" } }
       ]
     }
   ]

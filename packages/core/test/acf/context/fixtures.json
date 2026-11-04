@@ -1151,42 +1151,6 @@
       ]
     },
     {
-      "name": "release-reenroll-positive",
-      "slice": "M1c",
-      "rows": ["msg_user", "msg_tail"],
-      "steps": [
-        { "op": "reenroll", "expect": { "ok": false, "reason": "not-released" } },
-        {
-          "op": "commit",
-          "input": {
-            "author": { "kind": "operator" },
-            "records": [{ "kind": "omit", "id": "o", "intervals": [{ "lo": 1, "hi": 1 }] }]
-          },
-          "expect": { "ok": true }
-        },
-        { "op": "release" },
-        { "op": "commit", "input": { "author": { "kind": "operator" }, "records": [] }, "expectCodes": ["released"] },
-        { "op": "reenroll", "expect": { "ok": true } },
-        {
-          "op": "view",
-          "expect": {
-            "released": false,
-            "owner": "absent",
-            "records": [{ "id": "o", "retired": { "reason": "released" } }]
-          }
-        },
-        { "op": "enroll", "expect": true },
-        { "op": "view", "expect": { "owner": "icm", "records": [{ "id": "o", "retired": { "reason": "released" } }] } }
-      ]
-    },
-    {
-      "name": "never-enrolled-reenroll-negative",
-      "slice": "M1c",
-      "enroll": false,
-      "rows": ["msg_user"],
-      "steps": [{ "op": "reenroll", "expect": { "ok": false, "reason": "not-released" } }]
-    },
-    {
       "name": "drop-last-tool-moves-label",
       "slice": "M1b",
       "rows": ["msg_tools", "msg_tail"],

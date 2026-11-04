@@ -1,9 +1,11 @@
-import { CONTEXT_API_VERSION, HOOK_BUDGETS } from "../../../../plugin/src/promise/acf-context.js"
+import { CONTEXT_API_FEATURES, CONTEXT_API_VERSION, HOOK_BUDGETS } from "../../../../plugin/src/promise/acf-context.js"
 import type {
   CommitResult,
   CommitView,
   Boundary,
   ContextDomain,
+  ContextOwnerConflict,
+  ContextStatus,
   FloorInput,
   FloorOutcome,
   FloorResult,
@@ -25,10 +27,19 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import { complement, contains, omitted } from "../../../src/acf/context/intervals.js"
 import { ordinals, plan } from "../../../src/acf/context/labels.js"
 import { applies, lineage, metadata, present, type PresentOptions } from "../../../src/acf/context/present.js"
-import { closure, goals, keepOnly, live, validate, type RecordEntry } from "../../../src/acf/context/validate.js"
+import {
+  closure,
+  decodable,
+  goals,
+  keepOnly,
+  live,
+  validate,
+  type RecordEntry,
+} from "../../../src/acf/context/validate.js"
 import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
 import type { WaitingEntry } from "./suite.js"
+import { materialize, handovers, type HandoverInput, type HandoverResult } from "./handover.js"
 
 export interface Snapshot {
   rows: readonly StoredRow[]
@@ -36,7 +47,7 @@ export interface Snapshot {
   clock: number
   owner?: string
   enrolledSeq?: number
-  released: boolean
+  handoverID?: SessionMessage.ID
   template: LabelTemplate | null
   state?: OwnerState
   fork?: View["fork"]
@@ -65,7 +76,6 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         rows: [...rows].sort((a, b) => a.seq - b.seq),
         revision: 0,
         clock: Math.max(0, ...rows.map((row) => row.seq)),
-        released: false,
         template: null,
         entries: [],
         commits: [],
@@ -74,19 +84,36 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       }
   const runtime = {
     bound: undefined as SessionMessage.ID | undefined,
-    status: "absent",
+    status: "absent" as ContextStatus["status"],
     reconcile: false,
     floor: undefined as FloorOutcome | undefined,
+    conflicts: [] as ContextOwnerConflict[],
+    warnings: [] as { readonly hook: keyof typeof HOOK_BUDGETS; readonly budget: number }[],
+    gate: false,
   }
-  const registry = new Map<string, RegisterInput>()
-  const negatives = new Set<string>()
+  // One fake models one Location and one session; asOwner supplies its distinct plugin bindings.
+  const registry = new Map<string, { readonly input: RegisterInput; readonly generation: number }>()
+  const generation = { value: 0 }
+  const incompatible = new Set<string>()
+  const decisions = new Map<string, boolean>()
   const next = () => ++state.clock
-  const active = () => (state.owner ? registry.get(state.owner) : undefined)
+  const active = () => (state.owner ? registry.get(state.owner)?.input : undefined)
   const checkSession = (session: Session.ID) => {
     if (session !== options.sessionID) throw new Error("unknown fake session")
   }
-  const call = async <T>(name: keyof typeof HOOK_BUDGETS, fn: () => Promise<T>): Promise<T | undefined> => {
+  const readable = () => state.entries.every((entry) => decodable(entry.record) && decodable(entry.effective))
+  const compatible = () => {
+    if (readable()) return
+    runtime.status = "incompatible"
+    throw new Error("Stored context record is incompatible; presentation was refused")
+  }
+  const call = async <T>(
+    name: keyof typeof HOOK_BUDGETS,
+    fn: () => Promise<T>,
+    valid: () => boolean = () => true,
+  ): Promise<T | undefined> => {
     const timer = { id: undefined as ReturnType<typeof setTimeout> | undefined }
+    const budget = options.budgets?.[name] ?? HOOK_BUDGETS[name]
     const failure = () => {
       runtime.status = "failing"
       if (name === "lifecycle") runtime.reconcile = true
@@ -95,21 +122,36 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     const pending = Promise.resolve()
       .then(fn)
       .then(
-        (value) => ({ ok: true as const, value }),
-        () => ({ ok: false as const }),
+        (value) => ({ kind: "returned" as const, value }),
+        () => ({ kind: "failed" as const }),
       )
     const result = await Promise.race([
       pending,
-      new Promise<{ ok: false }>((resolve) => {
-        timer.id = setTimeout(() => resolve({ ok: false }), options.budgets?.[name] ?? HOOK_BUDGETS[name])
+      new Promise<{ kind: "timeout" }>((resolve) => {
+        timer.id = setTimeout(() => resolve({ kind: "timeout" }), budget)
       }),
     ])
     if (timer.id !== undefined) clearTimeout(timer.id)
-    if (!result.ok) return failure()
+    if (!valid()) return undefined
+    if (result.kind === "timeout") {
+      runtime.warnings.push({ hook: name, budget })
+      if (name !== "owns" && name !== "preRender") return failure()
+      return undefined
+    }
+    if (result.kind === "failed") return failure()
     runtime.status = "active"
     return result.value
   }
   const current = (settings: PresentOptions = {}, boundary?: Boundary) => {
+    compatible()
+    if (state.handoverID !== undefined) {
+      const selected = select(state.rows, boundary ?? "local")
+      const range = settings.population ?? { lo: selected.boundary, hi: Number.MAX_SAFE_INTEGER }
+      const floor = state.rows.find((row) => row.message.id === state.handoverID)?.seq ?? 0
+      return state.rows.filter(
+        (row) => row.seq >= Math.max(floor, range.lo) && row.seq <= range.hi && !selected.skipped.includes(row.seq),
+      )
+    }
     if (settings.population) return present(state.rows, state.entries, { ...settings, template: state.template })
     if (boundary === undefined) return present(state.rows, state.entries, { ...settings, template: state.template })
     const population = select(state.rows, boundary)
@@ -125,25 +167,45 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     )
   }
   const domainFor = (caller: string): ContextDomain => ({
+    api: Object.freeze({ major: CONTEXT_API_VERSION, features: CONTEXT_API_FEATURES }),
     async register(input) {
-      if (input.api !== CONTEXT_API_VERSION) {
-        runtime.status = "incompatible"
-        throw { _tag: "ContextApiIncompatible", core: CONTEXT_API_VERSION, plugin: input.api }
+      if (input.owner !== caller) throw { _tag: "ContextOwnerMismatch", caller, owner: input.owner }
+      const missing = input.requires?.filter((feature) => !CONTEXT_API_FEATURES.includes(feature)) ?? []
+      if (input.api !== CONTEXT_API_VERSION || missing.length) {
+        incompatible.add(input.owner)
+        throw {
+          _tag: "ContextApiIncompatible",
+          core: CONTEXT_API_VERSION,
+          plugin: input.api,
+          ...(input.api === CONTEXT_API_VERSION ? { missing } : {}),
+        }
       }
-      registry.set(input.owner, input)
-      negatives.clear()
-      if (input.owner === state.owner) runtime.status = "active"
+      const current = registry.keys().next().value
+      if (current !== undefined && current !== input.owner) {
+        const error: ContextOwnerConflict = { _tag: "ContextOwnerConflict", owner: input.owner, current }
+        // The fake's diagnostic log has no filesystem or process-wide console side effect.
+        runtime.conflicts.push(error)
+        throw error
+      }
+      const registration = { input, generation: ++generation.value }
+      registry.set(input.owner, registration)
+      incompatible.delete(input.owner)
+      decisions.clear()
+      runtime.gate = false
+      if (state.owner === undefined || input.owner === state.owner) runtime.status = "active"
       return {
         async dispose() {
-          const removed = registry.get(input.owner) === input
+          const removed = registry.get(input.owner) === registration
           if (removed) registry.delete(input.owner)
-          negatives.clear()
+          if (removed) decisions.clear()
+          if (removed) runtime.gate = false
           if (removed && input.owner === state.owner) runtime.status = "absent"
         },
       }
     },
     async view(session, settings) {
       checkSession(session)
+      compatible()
       if (settings.presented && settings.boundary === undefined) throw new Error("A presented read requires a Boundary")
       const resolved = ordinals(state.rows, state.imported)
       const protecteds = keepOnly(state.rows)
@@ -152,7 +214,6 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       return {
         revision: state.revision,
         ...(state.owner ? { owner: state.owner, enrolledSeq: state.enrolledSeq } : {}),
-        released: state.released,
         ...(state.fork ? { fork: state.fork } : {}),
         ...(settings.boundary === undefined ? {} : { population: select(state.rows, settings.boundary) }),
         rows: rows.map((row) => {
@@ -201,10 +262,10 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     async commit(session, input): Promise<CommitResult> {
       checkSession(session)
       if (input.base !== state.revision) return { ok: false, rejected: [{ code: "stale-base" }] }
-      if (state.released) return { ok: false, rejected: [{ code: "released" }] }
       const importing = input.author?.kind === "import" && state.owner === undefined
       if (state.owner !== caller && !importing) return { ok: false, rejected: [{ code: "not-owner" }] }
       if (importing && !registry.has(caller)) return { ok: false, rejected: [{ code: "not-owner" }] }
+      if (state.handoverID !== undefined) return { ok: false, rejected: [{ code: "handed-over" }] }
       const bound = runtime.bound
         ? state.rows.find((row) => row.message.id === runtime.bound)
         : state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
@@ -251,7 +312,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       )
       if (input.state !== undefined) state.state = input.state
       if (input.labels !== undefined) state.template = input.labels
-      if (importing && input.labels === undefined) state.template = registry.get(caller)?.labels ?? null
+      if (importing && input.labels === undefined) state.template = registry.get(caller)?.input.labels ?? null
       if (imported?.labelMap !== undefined) state.imported = imported.labelMap
       state.commits = [
         ...state.commits,
@@ -285,42 +346,35 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         return settings.since === undefined || reading.seq > settings.since ? [reading] : []
       })
     },
-    async release(session) {
-      checkSession(session)
-      if (state.owner === undefined && !state.released) return
-      state.revision = next()
-      state.released = true
-      state.state = undefined
-      state.template = null
-      state.entries = state.entries.map((entry) => ({ ...entry, retired: { reason: "released", rev: state.revision } }))
-      await drive.lifecycle({ type: "release", sessionID: session })
-    },
-    async reenroll(session) {
-      checkSession(session)
-      if (!state.released) return { ok: false, reason: "not-released" }
-      state.revision = next()
-      state.released = false
-      state.owner = undefined
-      state.enrolledSeq = undefined
-      state.state = undefined
-      state.template = null
-      negatives.clear()
-      runtime.status = "absent"
-      return { ok: true }
-    },
   })
   const domain = domainFor(options.caller ?? "icm")
   const drive = {
-    async enroll(facts: PreRenderFacts) {
-      if (state.released || state.owner !== undefined) return false
-      for (const owner of registry.values()) {
-        const key = JSON.stringify([owner.owner, facts.sessionID, facts.agent, facts.model])
-        if (negatives.has(key)) continue
-        const owns = await owner.owns(facts.sessionID, facts.agent, facts.model).catch(() => false)
-        if (!owns) {
-          negatives.add(key)
-          continue
+    async enroll(facts: PreRenderFacts): Promise<boolean> {
+      for (const registration of registry.values()) {
+        const owner = registration.input
+        if (state.owner !== undefined && state.owner !== owner.owner) continue
+        const key = JSON.stringify([registration.generation, facts.sessionID, facts.agent, facts.model])
+        const owns = decisions.has(key)
+          ? decisions.get(key)
+          : await call(
+              "owns",
+              async () => {
+                const value = await owner.owns(facts.sessionID, facts.agent, facts.model)
+                if (typeof value !== "boolean") throw new Error("owns must return a boolean")
+                return value
+              },
+              () => registry.get(owner.owner) === registration,
+            )
+        if (registry.get(owner.owner) !== registration) return drive.enroll(facts)
+        runtime.gate = state.owner === undefined && owns === undefined
+        if (owns === undefined) return false
+        decisions.set(key, owns)
+        if (owns === false) {
+          if (state.owner !== undefined && state.handoverID === undefined) await drive.handover({}, facts)
+          return false
         }
+        if (state.handoverID !== undefined) return drive.returned()
+        if (state.owner !== undefined) return false
         state.owner = owner.owner
         state.template = owner.labels ?? null
         state.revision = next()
@@ -330,10 +384,42 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       }
       return false
     },
+    /** Host driver: removal/decline has already been established by the caller or enroll's current false answer. */
+    async handover(input: HandoverInput = {}, facts?: PreRenderFacts): Promise<HandoverResult | undefined> {
+      if (input.resuming || state.owner === undefined || state.handoverID !== undefined) return undefined
+      const source = current({}, "local")
+      const revision = next()
+      const model = facts?.model ?? ({ id: "model", providerID: "test" } as PreRenderFacts["model"])
+      const copied = materialize(source, {
+        owner: state.owner,
+        seq: revision,
+        eventID: input.eventID ?? `evt_handover_${revision}`,
+        model,
+      })
+      state.rows = [...state.rows, copied.boundary, ...copied.copies]
+      state.handoverID = copied.boundary.message.id
+      state.revision = revision
+      state.clock = copied.copies.at(-1)?.seq ?? revision
+      await options.invalidate?.()
+      return {
+        boundary: { id: copied.boundary.message.id, seq: revision },
+        copies: copied.copies.map((row) => row.message.id),
+      }
+    },
+    /** Host driver after the returning owner accepted; K-8 and the stored template are deliberately retained. */
+    async returned() {
+      if (state.handoverID === undefined) return false
+      state.handoverID = undefined
+      state.revision = next()
+      state.enrolledSeq = state.revision
+      runtime.status = "active"
+      await options.invalidate?.()
+      return true
+    },
     async preRender(facts: PreRenderFacts, bound?: SessionMessage.ID) {
       await drive.enroll(facts)
       const owner = active()
-      if (!owner || state.released) return
+      if (!owner || state.handoverID !== undefined || !readable()) return
       runtime.bound = bound
       if (runtime.reconcile) {
         runtime.reconcile = false
@@ -344,7 +430,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     async project(input: ProjectInput) {
       const owner = active()
-      return owner && !state.released
+      return owner && state.handoverID === undefined && readable()
         ? call("project", () => owner.hooks.project({ ...input, revision: state.revision }))
         : undefined
     },
@@ -356,7 +442,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         runtime.floor = floor
         return { accepted: accepted === "none" ? 0 : 1, results, floor }
       }
-      if (!owner || state.released) return finish("none", [])
+      if (!owner || state.handoverID !== undefined || !readable()) return finish("none", [])
       const result = await call<FloorResult>("floor", () => owner.hooks.floor(input))
       const results: CommitResult[] = []
       if (!result) return finish("none", results)
@@ -383,7 +469,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       return finish("none", results)
     },
     async prepared(input: Omit<PreparedInput, "population" | "intervals">) {
-      if (state.owner === undefined || state.released) return
+      if (state.owner === undefined || state.handoverID !== undefined || !readable()) return
       state.bindings = [
         ...state.bindings.filter((row) => row.assistantMessageID !== input.assistantMessageID),
         { assistantMessageID: input.assistantMessageID, revision: input.revision, attempt: input.attempt },
@@ -419,10 +505,12 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     async lifecycle(event: LifecycleEvent) {
       const owner = active()
-      if ((owner && !state.released) || (owner && event.type === "release"))
-        await call("lifecycle", () => owner!.hooks.lifecycle(event))
+      if (owner && state.handoverID === undefined && readable())
+        await call("lifecycle", () => owner.hooks.lifecycle(event))
     },
     async revert(boundary: number, waiting: readonly WaitingEntry[] = []) {
+      const unit = handovers(state.rows).find((unit) => unit.from <= boundary && boundary <= unit.to)
+      boundary = unit?.from ?? boundary
       const deleted = new Set(state.rows.filter((row) => row.seq >= boundary).map((row) => row.message.id))
       const removed = new Set(
         state.commits.filter((commit) => deleted.has(commit.authorMessageID)).map((commit) => commit.revision),
@@ -446,6 +534,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
             : entry,
         )
       state.rows = state.rows.filter((row) => !deleted.has(row.message.id))
+      if (state.handoverID !== undefined && deleted.has(state.handoverID)) state.handoverID = undefined
       state.commits = state.commits.filter((commit) => !removed.has(commit.revision))
       state.imported = state.imported.filter((label) => !deleted.has(label.messageID))
       state.bindings = state.bindings.filter((reading) =>
@@ -489,6 +578,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       })
     },
     append(row: StoredRow) {
+      if (row.seq <= state.clock) throw new Error("An appended row must advance the session durable sequence")
       state.rows = [...state.rows, row].sort((a, b) => a.seq - b.seq)
       state.clock = Math.max(state.clock, row.seq)
     },
@@ -517,13 +607,45 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     /** Test-only presentation; named boundaries use the upstream-history mirror in population.ts. */
     present(settings: PresentOptions = {}, boundary?: Boundary) {
       const rows = current(settings, boundary)
-      return { rows, labels: plan(rows, ordinals(state.rows, state.imported), state.template) }
+      return {
+        rows,
+        labels: plan(
+          rows,
+          ordinals(state.rows, state.imported),
+          state.handoverID === undefined ? state.template : null,
+        ),
+      }
     },
     bound(messageID: SessionMessage.ID | undefined) {
       runtime.bound = messageID
     },
-    status() {
-      return state.released ? "released" : state.owner && !registry.has(state.owner) ? "absent" : runtime.status
+    status(): ContextStatus {
+      const status = !readable()
+        ? "incompatible"
+        : state.owner && !registry.has(state.owner)
+          ? incompatible.has(state.owner)
+            ? "incompatible"
+            : "absent"
+          : runtime.status
+      return {
+        enrolled: state.owner !== undefined,
+        ...(state.owner === undefined ? {} : { owner: state.owner }),
+        status,
+        mode:
+          state.owner === undefined
+            ? runtime.gate
+              ? "managed"
+              : "native"
+            : state.handoverID === undefined
+              ? "managed"
+              : "native",
+      }
+    },
+    diagnostics(): readonly ContextOwnerConflict[] {
+      return [...runtime.conflicts]
+    },
+    warnings(): readonly { readonly hook: keyof typeof HOOK_BUDGETS; readonly budget: number }[] {
+      return [...runtime.warnings]
     },
     snapshot(): Snapshot {
       return {

@@ -8,21 +8,44 @@ import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { Effect, Scope } from "effect"
 
 export type Revision = number
+/** Shared mechanism: a changed meaning needs another major; additive capabilities are named features.
+ * Presentation-changing record additions require a new kind or a new major, never an optional field on an
+ * existing kind. Optional record fields carry only non-presentation information. */
+export interface ContextApi {
+  readonly major: number
+  readonly features: readonly string[]
+}
+/** Shared mechanism / host integrity: read-only mode and owner-status facts; failure alone never triggers handover. */
+export interface ContextStatus {
+  readonly enrolled: boolean
+  readonly owner?: string
+  readonly status: "active" | "absent" | "incompatible" | "failing"
+  readonly mode: "managed" | "native"
+}
 export interface SeqInterval {
   readonly lo: number
   readonly hi: number
 }
 export interface StoredRow {
+  /** Stable across fork and ACF-aware transfer; (seq, callID) addresses a tool item after row IDs are remapped. */
   readonly seq: number
   readonly message: SessionMessage.Info
 }
-/** Presentation-only products are not stored SessionMessage rows (whose IDs must start with msg_). */
+/** Administrative metadata.acf written on new handover rows, retained on return and ordinary transfer.
+ * copyOf is provenance (possibly in the parent), not a same-session foreign key; fork keeps its value. */
+export interface ContextRowMetadata {
+  readonly handover?: { readonly owner: string }
+  readonly copyOf?: SessionMessage.ID | `ctx_${string}`
+}
+/** Shared mechanism: presentation-only products are not stored SessionMessage rows (whose IDs start with msg_). */
 export type CarrierMessage = Omit<SessionMessage.Synthetic, "id"> & { readonly id: `ctx_${string}` }
 export type PresentedMessage = SessionMessage.Info | CarrierMessage
 export interface PresentedRow {
   readonly seq: number
   readonly message: PresentedMessage
 }
+/** Shared mechanism: opt-in decoration; null disables labels and stripping, emit:false disables labels only.
+ * ICM-originated default: trailing tag handles and the message/block two-prefix grammar. */
 export interface LabelTemplate {
   readonly emit: boolean
   readonly separator: string
@@ -53,25 +76,35 @@ interface RecordBase {
   readonly id: string
   readonly meta?: unknown
 }
-/** A target-lifetime withholding cannot share a carrier's author lifetime. */
+/** Shared mechanism: recoverable is target-lifetime; a withholding survives revert of its author.
+ * It cannot share a carrier's author lifetime. */
 type ReplacementLifetime =
   | { readonly recoverable?: false; readonly unit?: string }
   | { readonly recoverable: true; readonly unit?: never }
+/** Shared mechanism: generic omissions, insertions, replacements and whole-call/carrier hiding.
+ * A presentation-changing addition must be a new record kind or a new major, never an optional field on an
+ * existing kind. Optional fields carry only non-presentation information, so older decoders may ignore them. */
 export type ContextRecord = RecordBase &
   (
     | {
         readonly kind: "omit"
         readonly intervals: readonly SeqInterval[]
         readonly keep?: readonly SessionMessage.ID[]
-        /** Carrier new in this commit, with the same author/group; consumption follows its presenting lineage. */
+        /** Host integrity (coverage): an optional group naming a carrier new in this commit with the same
+         * author/group. Follow its presenting lineage, or the original anchor's population test if none is reached.
+         * Carrier-body hiding and per-record owner retirement do not change this applicability test. */
         readonly unit?: string
       }
+    /** Shared mechanism: a standalone text-only synthetic-user insertion; no omit is required.
+     * It is placed immediately before its existing settled anchor, which may be the newest settled row.
+     * Re-anchor if a later boundary excludes it. */
     | { readonly kind: "carrier"; readonly anchor: SessionMessage.ID; readonly text: string }
     | ({
         readonly kind: "replace"
         readonly target: ToolTarget
         readonly field: "tool.output"
-        /** Model-visible text; file items kept (completed); error: whole result. */
+        /** Shared mechanism: model-visible output text; an error replacement changes the whole result.
+         * ICM-originated default: completed results always retain file items (v1 parity). */
         readonly value: string
       } & ReplacementLifetime)
     | {
@@ -85,7 +118,8 @@ export type ContextRecord = RecordBase &
     | ({
         readonly kind: "replace"
         readonly target: TextTarget | RowTarget
-        /** A completed summary compaction uses summary, no ordinal and a required unit; native windows stay keep-only. */
+        /** Shared mechanism: replace source text. Host integrity: a completed non-native compaction uses summary
+         * with no ordinal; native windows stay keep-only. ICM-originated default: that summary rewrite needs a unit. */
         readonly field: "text"
         readonly value: string
       } & ReplacementLifetime)
@@ -96,6 +130,8 @@ export type ContextRecord = RecordBase &
       }
     | { readonly kind: "hideCarrier"; readonly carrier: string }
   )
+/** Host integrity: undo-consistent position rules. Tool-call targets precede the author strictly; operator and
+ * preparation targets are at or before their bound, and an omit cannot reach into the future. */
 export type Author =
   | { readonly kind: "tool-call"; readonly messageID: SessionMessage.ID; readonly callID: string }
   /** Outside the floor, Core binds the newest row that is not an assistant without time.completed (projector.ts:208). */
@@ -103,18 +139,23 @@ export type Author =
   /** The same stored predicate as preparation; the floor instead binds its loaded snapshot tail. */
   | { readonly kind: "operator" }
   | { readonly kind: "import"; readonly anchor: SessionMessage.ID }
+/** Shared mechanism: bulk import has explicit historical authors.
+ * ICM-originated default: legacy own-row groups serve the v1 converter window. */
 export type ImportAuthor =
   | { readonly messageID: SessionMessage.ID; readonly callID: string }
   | { readonly messageID: SessionMessage.ID }
   | { readonly legacy: "own-row" }
+/** Shared mechanism: opaque versioned policy state commits atomically with the records. */
 export interface OwnerState {
   readonly version: number
   readonly blob: unknown
 }
+/** ICM-originated default: frozen v1 numbering written by an import. */
 export interface LabelOrdinal {
   readonly messageID: SessionMessage.ID
   readonly ordinal: number
 }
+/** Shared mechanism / host integrity: whole-batch compare-and-set; masks and retirement stay revert-correct. */
 export interface CommitInput {
   readonly base: Revision
   readonly author: Exclude<Author, { readonly kind: "import" }>
@@ -125,37 +166,56 @@ export interface CommitInput {
   readonly delta?: unknown
   readonly labels?: LabelTemplate | null
 }
+/** Shared mechanism: atomic historical import and dry run.
+ * ICM-originated default: legacy groups and the optional frozen label map preserve v1 imports. */
 export interface ImportCommitInput extends Omit<CommitInput, "author"> {
   readonly author: Extract<Author, { readonly kind: "import" }>
   readonly groups: readonly { readonly author: ImportAuthor; readonly records: readonly string[] }[]
   readonly labelMap?: readonly LabelOrdinal[]
   readonly dryRun?: boolean
 }
+/** Shared mechanism: structural refusal vocabulary, deduplicated on (code, record). */
 export type RejectionCode =
+  /** Shared mechanism / host integrity: reject an obsolete compare-and-set base. */
   | "stale-base"
-  | "released"
+  /** Shared mechanism / host integrity: only the session's owner may write its records. */
   | "not-owner"
+  /** Host integrity: refuse all writes, including state-only commits, while a handover selects native history. */
+  | "handed-over"
+  /** Host integrity: an author must be an existing eligible host row/item. */
   | "unknown-author"
+  /** Host integrity: targets and anchors must exist. */
   | "unknown-target"
+  /** Host integrity: do not edit unfinished host content. */
   | "not-settled"
+  /** Host integrity: author-bound operations cannot hide or edit future rows. */
   | "after-author"
+  /** Host integrity: protect instruction, switch, checkpoint and goal structure. */
   | "keep-only-target"
+  /** Host integrity: per-item tool edits require a settled local result, not provider-owned content. */
   | "not-local-terminal"
+  /** Host integrity: omissions cover whole rows. */
   | "split-row"
+  /** Host integrity: record IDs are unique even after retirement. */
   | "duplicate-id"
-  /** A new record may not collide with a live stored sibling or another new record. Stored collisions left
+  /** Host integrity: a new record may not collide with a live stored sibling or another new record. Stored collisions left
    * by revert or fork are tolerated. Same-field replacements use the newer commit; an existing live dropItem
    * removes its whole call regardless of replacement age. */
   | "duplicate-sibling"
+  /** Host integrity: insertions require their raw anchor. */
   | "anchor-absent"
+  /** Host integrity: a carrier must carry non-empty text. */
   | "empty-carrier"
+  /** Shared mechanism: historical import is restricted to an empty management history. */
   | "import-not-empty"
+  /** Shared mechanism: record/batch shape and graph validation; individual policy defaults are documented on their rules. */
   | "schema"
 export interface Rejection {
   readonly code: RejectionCode
   readonly record?: string
   readonly detail?: string
 }
+/** Shared mechanism: reports the host-integrity keep-only rows an omission was normalized to preserve. */
 export interface Normalized {
   readonly record: string
   readonly kept: readonly SessionMessage.ID[]
@@ -165,7 +225,7 @@ export type CommitResult =
       readonly ok: true
       readonly revision: Revision
       readonly normalized?: readonly Normalized[]
-      /** Records newly retired by this commit only; the full retirement state is view().records[].retired. */
+      /** Shared mechanism: records newly retired by this commit only; full state is view().records[].retired. */
       readonly closure?: readonly string[]
     }
   | { readonly ok: false; readonly rejected: readonly Rejection[] }
@@ -173,19 +233,21 @@ export interface RecordView {
   readonly id: string
   readonly kind: ContextRecord["kind"]
   readonly targets: readonly SessionMessage.ID[]
-  /** Absent for a withholding record, whose lifetime follows its target. */
+  /** Shared mechanism: absent for a withholding record, whose lifetime follows its target. */
   readonly authorMessageID?: SessionMessage.ID
   readonly authorSeq?: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
-  /** Original carrier anchor, also stored on linked records at commit; presenting lineage never rewrites it. */
+  /** Host integrity (coverage): original carrier anchor, also stored on linked records; lineage never rewrites it. */
   readonly anchorSeq?: number
-  /** Carrier record ID, copied verbatim; the linked record shares its author/group and is never recoverable. */
+  /** Host integrity (coverage): carrier record ID, copied verbatim; shares its author/group, never recoverable. */
   readonly unit?: string
   readonly masked: boolean
+  /** Shared mechanism / host integrity: owner and closure stamps track undo; content-changed is permanent.
+   * Legacy released stamps stay decodable and permanent, but there is no release mutator. */
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: Revision }
   readonly meta?: unknown
-  /** Present only with bodies:true; the exact submitted value, not its normalized working copy. */
+  /** Shared mechanism: with bodies:true, the exact submitted value, not its normalized working copy. */
   readonly record?: ContextRecord
 }
 export interface CommitView {
@@ -201,21 +263,24 @@ export interface ViewRow {
   readonly seq: number
   readonly id: SessionMessage.ID | `ctx_${string}`
   readonly type: SessionMessage.Type
+  /** Host integrity: this row's host role prevents whole-row omission. */
   readonly keepOnly: boolean
+  /** Shared mechanism: derived from stored numbered keys, including unshown rows. */
   readonly ordinal?: number
 }
+/** Shared mechanism: raw metadata readback, independent of the request's shown population. */
 export interface View {
   readonly revision: Revision
   readonly owner?: string
-  /** The durable seq of the current enrollment. Present exactly when owner is. It shares the session's durable
+  /** Shared mechanism: the durable seq of the current enrollment, present exactly when owner is. It shares the durable
    * sequence with rows, commits, revisions and Reading.seq, so a reading belongs to this enrollment exactly when
-   * reading.seq > enrolledSeq. First enrollment, enroll-and-import and each re-enrollment set it; a release keeps
-   * it; a re-enroll clears it with the owner until the next enrollment. A fork child or transfer import copies it.
+   * reading.seq > enrolledSeq. First enrollment, enroll-and-import and return from a handover set it. Handover
+   * keeps it with the owner and owner state; a return advances it without clearing that state. A fork child or
+   * transfer import copies it.
    * A reading for a row created before it (including a retried step whose row predates a mid-step enrollment) is
    * excluded, which is conservative. In a fork child, the View.fork.through rule still applies. */
   readonly enrolledSeq?: number
-  readonly released: boolean
-  /** Durable child provenance, independent of the copied latest owner state; -1 means no row was copied.
+  /** Shared mechanism / host integrity: durable child provenance, independent of the copied latest owner state; -1 means no row was copied.
    * It belongs to the session context field, which a sanitized session export omits in full. */
   readonly fork?: { readonly parent: Session.ID; readonly through: number }
   /** Present only when view's options name a Boundary. */
@@ -226,14 +291,15 @@ export interface View {
   readonly template: LabelTemplate | null
   readonly state?: OwnerState
 }
-/** Upstream's named history boundary; a primary request uses its serving model's ref. */
+/** Shared mechanism: upstream's named history boundary; a primary request uses its serving model's ref. */
 export type Boundary = "latest" | "local" | Model.Ref
+/** Shared mechanism: upstream-selected boundary, pre-enrollment kept slice and skipped rows. */
 export interface Population {
   readonly boundary: number
   readonly kept?: { readonly from: number; readonly to: number }
   readonly skipped: readonly number[]
 }
-/** Presentation is defined for a named history boundary; raw reads may request its population only. */
+/** Shared mechanism / host integrity: presentation names its history boundary; raw reads remain raw. */
 export type ViewOptions = {
   readonly since?: Revision
   readonly bodies?: boolean
@@ -242,7 +308,8 @@ export type ViewOptions = {
   | { readonly presented: false; readonly boundary?: Boundary }
 )
 export type BodiesOptions = { readonly presented: true; readonly boundary: Boundary } | { readonly presented: false }
-/** A reading copied into a fork child may or may not retain its parent (revision, attempt) binding.
+/** Shared mechanism: provider usage bound to the presentation attempt, without owner accounting arithmetic.
+ * A reading copied into a fork child may or may not retain its parent (revision, attempt) binding.
  * Owners must not credit readings on rows at or before View.fork.through in a fork child. */
 export interface Reading {
   readonly assistantMessageID: SessionMessage.ID
@@ -257,6 +324,7 @@ export type ContextNoticePolicy = {
   readonly requestOnly: "allow" | "refuse"
   readonly source: "user" | "plugin" | "default"
 }
+/** Shared mechanism: host-only facts at the pre-load moment, not an owner token counter. */
 export interface PreRenderFacts {
   readonly sessionID: Session.ID
   readonly agent: Agent.ID
@@ -285,8 +353,9 @@ export interface Source {
   /** Absolute content index in the stored row; absent on single-text rows and carriers (sourced to themselves). */
   readonly item?: number
 }
-/** Runtime identity, not parallel-array position. Includes sourced messages edited by hooks. */
+/** Shared mechanism / host integrity: runtime identity, not parallel-array position, including hook-edited messages. */
 export type Sources = ReadonlyMap<Message, Source>
+/** Shared mechanism: the final canonical request and its sources are passed by reference. */
 export interface ProjectInput extends PreRenderFacts {
   readonly assistantMessageID: SessionMessage.ID
   readonly attempt: number
@@ -298,6 +367,7 @@ export interface Projection {
   readonly overTrigger: boolean
 }
 export type FloorBatch = Omit<CommitInput, "author">
+/** Shared mechanism: last-moment prepare recovery and provider-overflow late recovery. */
 export type FloorInput = {
   readonly sessionID: Session.ID
   readonly revision: Revision
@@ -321,6 +391,7 @@ export type FloorInput = {
       readonly counts?: { readonly input: number; readonly limit: number; readonly unit: "tokens" }
     }
 )
+/** Shared mechanism: preferred batch, otherwise fallback; at most one accepted batch and one re-render. */
 export interface FloorResult {
   readonly commit?: FloorBatch
   readonly fallback?: FloorBatch
@@ -330,6 +401,7 @@ export interface FloorOutcome {
   readonly accepted: "commit" | "fallback" | "none"
   readonly rejected?: readonly { readonly batch: "commit" | "fallback"; readonly rejections: readonly Rejection[] }[]
 }
+/** Shared mechanism: observes the revision, population and intervals actually prepared for transport. */
 export interface PreparedInput {
   readonly floor?: FloorOutcome
   readonly sessionID: Session.ID
@@ -343,12 +415,14 @@ export interface PreparedInput {
   readonly request: LLMRequest
 }
 export type LifecycleEvent =
+  /** Shared mechanism / host integrity: the child receives a closed snapshot and the typed row-ID remap. */
   | {
       readonly type: "fork"
       readonly sessionID: Session.ID
       readonly parentID: Session.ID
       readonly rows: ReadonlyArray<readonly [SessionMessage.ID, SessionMessage.ID]>
     }
+  /** Shared mechanism: post-revert facts; boundary is normalized before the event is delivered. */
   | {
       readonly type: "revert"
       readonly sessionID: Session.ID
@@ -359,23 +433,19 @@ export type LifecycleEvent =
        * (enqueued_seq >= boundary), in enqueue order. Unfiltered by producer; [] when none. */
       readonly droppedSyntheticIDs: readonly SessionMessage.ID[]
     }
-  | {
-      readonly type: "compaction"
-      readonly sessionID: Session.ID
-      readonly boundary: number
-    }
+  /** Host integrity: permanent target-content mismatch retirement. */
   | {
       readonly type: "retired"
       readonly sessionID: Session.ID
       readonly ids: readonly string[]
       readonly reason: "content-changed"
     }
-  | { readonly type: "release"; readonly sessionID: Session.ID }
-  /** Transfer import through the session export/import route, delivered after the snapshot is restored.
+  /** Shared mechanism: transfer import through the session route, delivered after the snapshot is restored.
    * An owner's own commit with ImportCommitInput gets no lifecycle callback. */
   | { readonly type: "import"; readonly sessionID: Session.ID; readonly revision: Revision }
   /** A lifecycle callback failed or timed out; re-read view(). */
   | { readonly type: "reconcile"; readonly sessionID: Session.ID }
+/** Shared mechanism: owner policy runs at host-controlled preparation and lifecycle seams. */
 export interface OwnerHooks {
   readonly preRender: (facts: PreRenderFacts) => Effect.Effect<void>
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
@@ -386,21 +456,47 @@ export interface OwnerHooks {
 export interface Registration {
   readonly dispose: () => Effect.Effect<void>
 }
+/** Shared mechanism: another API major or a required feature is unavailable. */
 export interface ContextApiIncompatible {
   readonly _tag: "ContextApiIncompatible"
   readonly core: number
   readonly plugin: number
+  /** Required feature names absent from Core; omitted on a major mismatch. */
+  readonly missing?: readonly string[]
+}
+export interface ContextOwnerMismatch {
+  readonly _tag: "ContextOwnerMismatch"
+  readonly caller: string
+  readonly owner: string
+}
+export interface ContextOwnerConflict {
+  readonly _tag: "ContextOwnerConflict"
+  readonly owner: string
+  readonly current: string
 }
 export interface RegisterInput {
+  /** Host integrity: must equal the registering plugin's stable ID. */
   readonly owner: string
+  /** Shared mechanism: the required major, not an exact build or minor version. */
   readonly api: number
+  readonly requires?: readonly string[]
+  /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
+   * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
+   * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
+   * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
+   * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Effect.Effect<boolean>
   readonly labels?: LabelTemplate | null
   readonly hooks: OwnerHooks
 }
-/** Plugin ctx.context is this domain; ctx.session.context remains the distinct raw conversation reader. */
+/** Shared mechanism: ctx.context supplies records and facts; ctx.session.context is the distinct raw reader. */
 export interface ContextDomain {
-  readonly register: (input: RegisterInput) => Effect.Effect<Registration, ContextApiIncompatible, Scope.Scope>
+  readonly api: ContextApi
+  /** Shared mechanism / host integrity: the first registration owns the Location; another plugin is refused.
+   * The same plugin ID replaces its registration on reload, without a configuration selector. */
+  readonly register: (
+    input: RegisterInput,
+  ) => Effect.Effect<Registration, ContextApiIncompatible | ContextOwnerMismatch | ContextOwnerConflict, Scope.Scope>
   readonly view: (sessionID: Session.ID, options: ViewOptions) => Effect.Effect<View>
   readonly bodies: (
     sessionID: Session.ID,
@@ -410,8 +506,4 @@ export interface ContextDomain {
   /** Rejections are deduplicated on (code, record). */
   readonly commit: (sessionID: Session.ID, input: CommitInput | ImportCommitInput) => Effect.Effect<CommitResult>
   readonly readings: (sessionID: Session.ID, options: { readonly since?: number }) => Effect.Effect<readonly Reading[]>
-  readonly release: (sessionID: Session.ID) => Effect.Effect<void>
-  readonly reenroll: (
-    sessionID: Session.ID,
-  ) => Effect.Effect<{ readonly ok: true } | { readonly ok: false; readonly reason: "not-released" }>
 }
