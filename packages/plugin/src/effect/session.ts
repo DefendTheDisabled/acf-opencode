@@ -84,7 +84,8 @@ export interface SessionContext extends SessionRequest {
    * request-only content are never accepted. Undeclared changes are undone. No-op under allow; absent on stock hosts. */
   readonly declare?: (ids: ReadonlyArray<string>) => void
   readonly agent: Agent.ID
-  /** ACF context hooks only, absent on stock hosts. `auto: false` disables overflow compaction too.
+  /** ACF context hooks only, absent on stock hosts. `auto` is false while the session is context-managed (including
+   * a deferred handover), otherwise the host's configured setting. `auto: false` disables overflow compaction too.
    * `buffer` is the configured token count (including 0) or percentage, unchanged; `ceiling` is the numeric trigger
    * size in tokens (not a reserve), undefined for unknown windows. */
   readonly compaction?: {
@@ -305,23 +306,24 @@ export type SessionDomain = Pick<
   | "update"
   | "move"
   | "context"
-> & Pick<ExperimentalSessionApi<unknown>, "wait" | "instructions"> & {
-  /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
-  readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
-  /** ACF S14: atomic whole-history baseline or changed rows in stored seq order. Feature-detect on stock hosts.
-   * Opaque revisions are session/life/server scoped. Apply reset before reuse; incomplete imports always reset. */
-  readonly changes?: (
-    input: typeof SessionInput.Changes.Type,
-  ) => Effect.Effect<typeof SessionInput.ChangesResult.Type, unknown>
-  /** ACF: the current instruction values replace the copy at the start of requests, and earlier non-date updates leave
-   * the model's view (rows kept). No reread, compaction, inbox item or wake. Feature-detect on stock hosts. */
-  readonly refreshInstructions?: (
-    input: typeof SessionInput.Ref.Type,
-  ) => Effect.Effect<typeof SessionInput.RefreshInstructionsResult.Type, unknown>
-  /** Revoke a rewritten session's captured cache prefix before returning. Feature-detect on stock hosts. */
-  readonly invalidateCachePrefix?: (input: {
-    readonly sessionID: Session.ID
-    readonly reason: string
-  }) => Effect.Effect<void, unknown>
-  readonly hook: ModelHooks<SessionHooks>
-}
+> &
+  Pick<ExperimentalSessionApi<unknown>, "wait" | "instructions"> & {
+    /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
+    readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
+    /** ACF S14: atomic whole-history baseline or changed rows in stored seq order. Feature-detect on stock hosts.
+     * Opaque revisions are session/life/server scoped. Apply reset before reuse; incomplete imports always reset. */
+    readonly changes?: (
+      input: typeof SessionInput.Changes.Type,
+    ) => Effect.Effect<typeof SessionInput.ChangesResult.Type, unknown>
+    /** ACF: the current instruction values replace the copy at the start of requests, and earlier non-date updates leave
+     * the model's view (rows kept). No reread, compaction, inbox item or wake. Feature-detect on stock hosts. */
+    readonly refreshInstructions?: (
+      input: typeof SessionInput.Ref.Type,
+    ) => Effect.Effect<typeof SessionInput.RefreshInstructionsResult.Type, unknown>
+    /** Revoke a rewritten session's captured cache prefix before returning. Feature-detect on stock hosts. */
+    readonly invalidateCachePrefix?: (input: {
+      readonly sessionID: Session.ID
+      readonly reason: string
+    }) => Effect.Effect<void, unknown>
+    readonly hook: ModelHooks<SessionHooks>
+  }

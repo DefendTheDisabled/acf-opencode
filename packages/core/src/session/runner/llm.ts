@@ -51,6 +51,7 @@ import { ContextHandover } from "../../acf/context/handover.js"
 import { ContextStore } from "../../acf/context/store.js"
 import { ContextCommit } from "../../acf/context/commit.js"
 import { ContextFigure } from "../../acf/context/figure.js"
+import { ContextCompactionGate } from "../../acf/context/gate.js"
 import type { FloorOutcome } from "@opencode/plugin/effect/acf-context"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
@@ -82,6 +83,7 @@ const layer = Layer.effect(
     const managedContext = yield* ContextPrepare.Service
     const contextStore = yield* ContextStore.Service
     const figures = yield* ContextFigure.Service
+    const gate = ContextCompactionGate.make(owners, contextStore)
     const incomplete = {
       complete: false,
       requested: new Set<string>(),
@@ -337,7 +339,7 @@ const layer = Layer.effect(
           context: serving.served.limit.context,
           input: SessionCompaction.inputWindow(serving.served.limit),
           output: serving.served.limit.output,
-          auto: settings.auto,
+          auto: settings.auto && !(yield* gate.managed(selection.session.id)),
           buffer: settings.buffer,
           ceiling: SessionCompaction.ceiling(serving.served.limit, settings.buffer) ?? Number.POSITIVE_INFINITY,
         },
@@ -500,7 +502,7 @@ const layer = Layer.effect(
               inputTokens: SessionCompaction.estimatePrompt({ ...loaded, messages: rows }),
               tail: refusing ? [] : SessionSnapshot.tail(snapshots),
               compaction: {
-                auto: settings.auto,
+                auto: settings.auto && !(yield* gate.managed(sessionID, loaded.presentation?.state)),
                 buffer: settings.buffer,
                 ceiling: SessionCompaction.ceiling(loaded.model.limit, settings.buffer),
               },

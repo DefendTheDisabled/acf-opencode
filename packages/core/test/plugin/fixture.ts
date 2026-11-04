@@ -56,6 +56,7 @@ import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextFigure } from "@opencode/core/acf/context/figure"
+import { ContextPrepare } from "@opencode/core/acf/context/prepare"
 import { Effect, Layer } from "effect"
 import { tempLocationLayer } from "../fixture/location"
 import { emptyMcpLayer } from "../fixture/mcp"
@@ -186,6 +187,7 @@ export const makePluginRunnerTestLayer = (changes: LayerNode.Replacements = []) 
       ContextRelease.node,
       ContextStore.node,
       ContextFigure.node,
+      ContextPrepare.node,
     ]),
     [...replacements, ...changes],
   ).pipe(Layer.provideMerge(configLayer))

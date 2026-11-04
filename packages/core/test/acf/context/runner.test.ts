@@ -1,6 +1,7 @@
 import { expect, spyOn } from "bun:test"
 import { Message, type LLMRequest } from "@opencode/ai/effect"
 import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
+import type { SessionContext as HookContext } from "@opencode/plugin/effect/session"
 import type {
   FloorInput,
   PreRenderFacts,
@@ -24,6 +25,7 @@ import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextOwnership } from "@opencode/core/acf/context/ownership"
+import { ContextPrepare } from "@opencode/core/acf/context/prepare"
 import { ContextHandover } from "@opencode/core/acf/context/handover"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextView } from "@opencode/core/acf/context/view"
@@ -211,6 +213,107 @@ const shorten = (f: Effect.Success<ReturnType<typeof setup>>, facts: FloorInput)
     },
   ],
 })
+
+// Native and declined sessions do not call owner preRender. Observe the real before input without changing it,
+// alongside the actual context hook; the managed case additionally checks the owner's delivered PreRenderFacts.
+const policy = Effect.fn(function* (f: Effect.Success<ReturnType<typeof setup>>) {
+  const preparation = yield* ContextPrepare.Service
+  const original = preparation.before
+  const facts: ContextPrepare.Facts[] = []
+  const contexts: Array<HookContext["compaction"]> = []
+  const spy = spyOn(preparation, "before").mockImplementation((input) => {
+    facts.push(input)
+    return original(input)
+  })
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      spy.mockRestore()
+    }),
+  )
+  yield* f.hooks.register("session", "context", (event) =>
+    Effect.sync(() => {
+      contexts.push(event.compaction)
+    }),
+  )
+  return { facts, contexts }
+})
+
+for (const mode of ["managed", "native"] as const)
+  it.effect(`effective compaction auto: ${mode} reports the gate's policy in facts and the context hook`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      yield* f.register({}, null, () => Effect.succeed(mode === "managed"))
+      const observed = yield* policy(f)
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) => editor.configure({ auto: true, buffer: "20%" }))
+      yield* f.prompt()
+      const state = yield* f.store.session(f.session.id)
+      expect(f.owners.mode(state, f.session.id)).toBe(mode)
+      expect(state?.handoverID).toBeUndefined()
+      expect(f.before).toHaveLength(mode === "managed" ? 1 : 0)
+      const expected = {
+        auto: mode === "native",
+        buffer: "20%",
+        ceiling: SessionCompaction.ceiling(f.run.model.limit, "20%"),
+      }
+      expect(observed.facts).toHaveLength(1)
+      expect(observed.facts[0]!.capacity).toMatchObject(expected)
+      if (mode === "managed") expect(f.before[0]!.capacity).toMatchObject(expected)
+      expect(observed.contexts).toEqual([expected])
+      expect(yield* compaction.settings).toMatchObject({ auto: true, buffer: "20%" })
+      expect(f.run.requests).toHaveLength(1)
+    }),
+  )
+
+it.effect(
+  "effective compaction auto: a deferred handover stays false, then native handover reports configured true",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const registration = yield* f.register()
+      yield* f.prompt()
+      const observed = yield* policy(f)
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.transform((editor) => editor.configure({ auto: true, buffer: "20%" }))
+      f.run.failures = 1
+      const scheduled = yield* Queue.unbounded<{ readonly id: SessionMessage.ID; readonly at: number }>()
+      yield* f.bus.subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.runForEach((event) => Queue.offer(scheduled, { id: event.data.assistantMessageID, at: event.data.at })),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const pending = yield* f.prompt().pipe(Effect.forkScoped)
+      const retry = yield* Effect.raceFirst(
+        Queue.take(scheduled),
+        Fiber.join(pending).pipe(Effect.andThen(Effect.die("runner ended before the deferred-handover retry"))),
+      )
+      yield* registration.dispose()
+      yield* f.register({}, null, () => Effect.succeed(false))
+      yield* TestClock.setTime(retry.at)
+      yield* Fiber.join(pending)
+      const deferred = yield* f.store.session(f.session.id)
+      const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
+      expect(f.owners.mode(deferred, f.session.id)).toBe("managed")
+      expect(deferred?.handoverID).toBeUndefined()
+      expect(rows.some((row) => row.type === "compaction")).toBe(false)
+      expect(rows.find((row) => row.id === retry.id)).toMatchObject({ type: "assistant" })
+      // The current decline suppresses owner hooks on retry, but cannot enable native compaction before the handover.
+      expect(f.before).toHaveLength(2)
+      const expected = {
+        auto: false,
+        buffer: "20%",
+        ceiling: SessionCompaction.ceiling(f.run.model.limit, "20%"),
+      }
+      expect(observed.facts.map((input) => input.capacity)).toMatchObject([expected, expected])
+      expect(observed.contexts).toEqual([expected, expected])
+      yield* f.prompt()
+      const native = yield* f.store.session(f.session.id)
+      expect(f.owners.mode(native, f.session.id)).toBe("native")
+      expect(native?.handoverID).toBeDefined()
+      expect(observed.facts.at(-1)!.capacity).toMatchObject({ ...expected, auto: true })
+      expect(observed.contexts.at(-1)).toEqual({ ...expected, auto: true })
+      expect(yield* compaction.settings).toMatchObject({ auto: true, buffer: "20%" })
+    }),
+)
 
 for (const decision of ["decline", "throw"] as const)
   it.effect(`manual /compact after a current ${decision} hands over only a deliberate decline`, () =>
