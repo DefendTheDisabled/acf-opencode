@@ -1,7 +1,10 @@
 export * as M1cAdapter from "./m1c-adapter.js"
 
+import { spyOn } from "bun:test"
 import { and, asc, eq, sql } from "drizzle-orm"
-import { Effect, Exit, Option, Schema, Scope } from "effect"
+import { Effect, Exit, Fiber, Option, Schema, Scope } from "effect"
+import { TestClock } from "effect/testing"
+import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
 import type {
   Boundary,
   CommitInput,
@@ -25,12 +28,14 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { Money } from "@opencode/schema/money"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
+import { ContextBinding } from "@opencode/core/acf/context/binding"
 import { ContextContent } from "@opencode/core/acf/context/content"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
-import { ContextFloor } from "@opencode/core/acf/context/floor"
 import { ContextPrepare } from "@opencode/core/acf/context/prepare"
 import { ContextLifecycle } from "@opencode/core/acf/context/lifecycle"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
+import { ContextOwnership } from "@opencode/core/acf/context/ownership"
+import { ContextHandover } from "@opencode/core/acf/context/handover"
 import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextOrdinals } from "@opencode/core/acf/context/ordinals"
 import { ContextRelease } from "@opencode/core/acf/context/release"
@@ -39,11 +44,24 @@ import { ordinals, plan } from "@opencode/core/acf/context/labels"
 import { present } from "@opencode/core/acf/context/present"
 import { keepOnly } from "@opencode/core/acf/context/validate"
 import { EventSequenceTable } from "@opencode/core/event/sql"
+import { Database } from "@opencode/core/database/database"
+import { Bus } from "@opencode/core/bus"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { ContextFixture } from "./fixture.js"
 import type { ForkInput } from "./fork.js"
-import { equal, facts, fixtureRows, match, SESSION, summarize, template, type WaitingEntry } from "./suite.js"
+import {
+  equal,
+  facts,
+  fixtureRows,
+  match,
+  SESSION,
+  summarize,
+  template,
+  type RegistrationInput,
+  type WaitingEntry,
+} from "./suite.js"
+import { handovers, type HandoverInput } from "./handover.js"
 import { drain } from "../../lib/clock.js"
 import { convert, render } from "./a1.js"
 import fixtures from "./fixtures.json" with { type: "json" }
@@ -68,6 +86,8 @@ export interface Step {
   readonly since?: number
   readonly notices?: unknown
   readonly waiting?: readonly { readonly id: string; readonly type: string; readonly enqueuedSeq: number }[]
+  readonly expectError?: unknown
+  readonly mode?: string
 }
 export interface Contract {
   readonly name: string
@@ -112,40 +132,72 @@ export const fidelity = Effect.fn(function* (host: Pick<Seed, "db" | "raw" | "id
   )
 })
 
-const services = Effect.fn(function* (seed: Seed) {
+const services = Effect.fn(function* (seed: Seed, clock: { now: number }) {
+  const database = yield* Database.Service
+  const scope = yield* Scope.Scope
   const owners = yield* ContextOwners.make()
   const events: LifecycleEvent[] = []
   const calls: string[] = []
   const failures = new Set<Session.ID>()
-  const floor = { result: {} as FloorResult }
+  const floor = { result: {} as FloorResult, trigger: false }
   const prepared: PreparedInput[] = []
   const notices: PreRenderFacts["notices"][] = []
   const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, owners))
-  const registration = yield* owners.register(
-    caller,
-    ContextFixture.registration({
-      labels: template,
-      hooks: {
-        ...ContextFixture.hooks,
-        preRender: (facts) =>
+  const input = ContextFixture.registration({
+    labels: template,
+    hooks: {
+      ...ContextFixture.hooks,
+      preRender: (facts) =>
+        Effect.sync(() => {
+          calls.push("preRender")
+          notices.push(facts.notices)
+        }),
+      floor: () => Effect.succeed(floor.result),
+      project: () => Effect.succeed({ figure: 100, overTrigger: floor.trigger }),
+      prepared: (facts) =>
+        Effect.sync(() => {
+          prepared.push(facts)
+        }),
+      lifecycle: (event) =>
+        Effect.gen(function* () {
+          calls.push(event.type)
+          events.push(event)
+          if (failures.delete(event.sessionID)) yield* Effect.die(new Error("fixture's first callback fails"))
+        }),
+    },
+  })
+  const registration = yield* owners.register(caller, input)
+  const script = { owns: undefined as RegistrationInput["owns"] }
+  const configure = (settings: RegistrationInput) => {
+    const calls = { owns: 0 }
+    return owners
+      .register(settings.caller ?? caller, {
+        ...input,
+        owner: settings.owner ?? caller,
+        api: settings.api ?? input.api,
+        requires: settings.requires,
+        owns: () =>
+          Effect.suspend(() => {
+            if (settings.owns === "throw") return Effect.die(new Error("scripted owns"))
+            if (settings.owns === "timeout") return Effect.never
+            if (settings.owns === "overrun-false")
+              return Effect.sync(() => {
+                if (calls.owns++ > 0) return true
+                clock.now += HOOK_BUDGETS.owns + 1
+                return false
+              })
+            return Effect.succeed(settings.owns ?? true)
+          }),
+      })
+      .pipe(
+        Scope.provide(scope),
+        Effect.tap(() =>
           Effect.sync(() => {
-            calls.push("preRender")
-            notices.push(facts.notices)
+            script.owns = settings.owns
           }),
-        floor: () => Effect.succeed(floor.result),
-        prepared: (facts) =>
-          Effect.sync(() => {
-            prepared.push(facts)
-          }),
-        lifecycle: (event) =>
-          Effect.gen(function* () {
-            calls.push(event.type)
-            events.push(event)
-            if (failures.delete(event.sessionID)) yield* Effect.die(new Error("fixture's first callback fails"))
-          }),
-      },
-    }),
-  )
+        ),
+      )
+  }
   const invalidations: { readonly sessionID: Session.ID; readonly reason: string }[] = []
   const commits = yield* ContextCommit.make((sessionID, reason) =>
     Effect.sync(() => {
@@ -160,6 +212,27 @@ const services = Effect.fn(function* (seed: Seed) {
     Effect.provideService(ContextOwners.Service, owners),
     Effect.provideService(ContextHooks.Service, hooks),
   )
+  const ownership = ContextOwnership.make({
+    db: seed.db,
+    store: seed.store,
+    owners,
+    // The portable explicit handover driver supplies a deliberate decline; no invented installation evidence.
+    inventory: () => ({ complete: false, requested: new Set<string>(), loaded: new Set<string>() }),
+    handover: (sessionID, input) =>
+      ContextHandover.handover(sessionID, input).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(Bus.Service, seed.bus),
+      ),
+  })
+  const domain = ContextBinding.make({
+    owners,
+    commits,
+    shared: {
+      view: (sessionID, options) => ContextView.view(seed.db, sessionID, options),
+      bodies: (sessionID, ids, options) => ContextView.bodies(seed.db, sessionID, ids, options),
+      readings: release.readings,
+    },
+  })(caller, scope)
   return {
     ...seed,
     owners,
@@ -175,21 +248,104 @@ const services = Effect.fn(function* (seed: Seed) {
     prepared,
     notices,
     preparation,
+    ownership,
+    configure,
+    domain,
+    clock,
+    script,
   }
 })
 
-export const create = Effect.fn(function* (input: readonly StoredRow[], enroll = true) {
+export const create = Effect.fn(function* (input: readonly StoredRow[], enroll = true, clock = { now: 0 }) {
   const seed = yield* ContextFixture.seed(SESSION)
   yield* seed.db.delete(SessionMessageTable).where(eq(SessionMessageTable.session_id, seed.id)).run()
   yield* ContextFixture.rows(seed.id, input)
   yield* fidelity(seed, input)
   const scope = yield* Scope.make()
   yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-  const host = yield* services(seed).pipe(Effect.provideService(Scope.Scope, scope))
+  const host = yield* services(seed, clock).pipe(Effect.provideService(Scope.Scope, scope))
   if (enroll) equal((yield* host.owners.enroll(host.input))?.owner, "icm", "native enrollment")
-  return { ...host, scope }
+  return { ...host, scope, aliases: new Map<string, string>() }
 })
 export type Host = Effect.Success<ReturnType<typeof create>>
+
+/** C0 names generated copies by durable seq; native Core names them by unit index. Translate identity ONLY,
+ * after reading the real rows. Contents, ordering, seqs, revisions, marks and retirement stamps stay exact.
+ */
+export const symbolic = (host: Pick<Host, "aliases">, value: unknown): unknown => {
+  if (typeof value === "string") return host.aliases.get(value) ?? value
+  if (Array.isArray(value)) return value.map((item) => symbolic(host, item))
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, symbolic(host, item)]))
+  return value
+}
+const nativeID = (host: Host, value: string) =>
+  SessionMessage.ID.make([...host.aliases].find(([, symbol]) => symbol === value)?.[0] ?? value)
+
+/** Actual ownership resolution + actual handover publisher/projector. The only mocked producer is the event ID.
+ * The movable invocation clock is separate from the durable sequence, and the async deadline uses TestClock.
+ */
+export const resolve = Effect.fn(function* (host: Host, input: HandoverInput = {}) {
+  const before = yield* host.store.session(host.id)
+  const sequence = yield* host.db
+    .select()
+    .from(EventSequenceTable)
+    .where(eq(EventSequenceTable.aggregate_id, host.id))
+    .get()
+  const eventID = Event.ID.make(input.eventID ?? `evt_handover_${(sequence?.seq ?? -1) + 1}`)
+  const spy = spyOn(Event.ID, "create").mockReturnValueOnce(eventID)
+  const action = host.ownership.resolve({ ...host.input, resumed: input.resuming })
+  const mode = yield* (
+    host.script.owns === "timeout"
+      ? Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(action, { startImmediately: true })
+          yield* drain
+          yield* TestClock.adjust(HOOK_BUDGETS.owns + 1)
+          return yield* Fiber.join(fiber)
+        })
+      : action
+  ).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())))
+  const after = yield* host.store.session(host.id)
+  const created = after?.handoverID !== undefined && before?.handoverID === undefined
+  if (!created) return { mode, enrolled: after?.enrolledSeq !== before?.enrolledSeq, handover: undefined }
+  const raw = yield* rows(host)
+  const boundary = raw.find((row) => row.message.id === after.handoverID)
+  if (!boundary) throw new Error("Native handover pointer has no stored boundary")
+  const copies = raw.filter((row) => row.seq > boundary.seq)
+  for (const row of copies) {
+    equal(
+      typeof (row.message.metadata?.acf as { copyOf?: unknown } | undefined)?.copyOf,
+      "string",
+      "native handover copy mark",
+    )
+    host.aliases.set(row.message.id, `${boundary.message.id}_${row.seq}`)
+  }
+  equal(new Set(host.aliases.values()).size, host.aliases.size, "generated copy symbols are one-to-one")
+  return {
+    mode,
+    enrolled: false,
+    handover: { boundary: { id: boundary.message.id, seq: boundary.seq }, copies: copies.map((row) => row.message.id) },
+  }
+})
+
+/** Portable host stimulus means deliberate handover. Supply a temporary genuine decline to the production
+ * resolver (including its resumed gate), then restore the registration, not any database snapshot.
+ */
+export const handover = Effect.fn(function* (host: Host, input: HandoverInput = {}) {
+  const previous = host.owners.current()
+  if (!previous) throw new Error("Explicit native handover driver requires a registered owner")
+  yield* host.owners
+    .register(caller, { ...previous.input, owns: () => Effect.succeed(false) })
+    .pipe(Scope.provide(host.scope))
+  const result = yield* resolve(host, input).pipe(
+    Effect.ensuring(
+      host.owners
+        .register(caller, previous.input, previous.source)
+        .pipe(Scope.provide(host.scope), Effect.orDie, Effect.asVoid),
+    ),
+  )
+  return result.handover
+})
 
 /** Pure ordinal/keep witnesses over native readback, NOT M1b's facade or load acceptance. */
 export const view = Effect.fn(function* (host: Host, bodies = false) {
@@ -519,9 +675,11 @@ export const fork = Effect.fn(function* (host: Host, input: ForkInput) {
     { id: Event.ID.make(input.eventID) },
   )
   const child = { ...host, id: input.sessionID, input: { ...host.input, sessionID: input.sessionID } }
+  const unit = handovers(raw).find((unit) => last !== undefined && unit.from <= last.seq && last.seq <= unit.to)
+  const through = unit?.to ?? input.through
   const selected = raw.filter(
     (row) =>
-      row.seq <= input.through &&
+      row.seq <= through &&
       (row.message.type === "assistant"
         ? row.message.time.completed !== undefined
         : row.message.type === "shell" || row.message.type === "compaction"
@@ -565,12 +723,14 @@ export const fork = Effect.fn(function* (host: Host, input: ForkInput) {
   const fact = ContextLifecycle.fact(event)
   equal(
     fact,
-    {
-      type: "fork",
-      sessionID: child.id,
-      parentID: host.id,
-      rows: selected.map((row) => [row.message.id, remap(row.message.id)]),
-    },
+    durable.state[0]?.handover_id
+      ? undefined
+      : {
+          type: "fork",
+          sessionID: child.id,
+          parentID: host.id,
+          rows: selected.map((row) => [row.message.id, remap(row.message.id)]),
+        },
     "native fork callback fact",
   )
   equal(child.events[0], fact, "actual owner callback receives projected fact")
@@ -585,7 +745,11 @@ export const restart = Effect.fn(function* (host: Host) {
   yield* Scope.close(host.scope, Exit.void)
   const scope = yield* Scope.make()
   yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-  const result = { ...(yield* services(host).pipe(Effect.provideService(Scope.Scope, scope))), scope }
+  const result = {
+    ...(yield* services(host, host.clock).pipe(Effect.provideService(Scope.Scope, scope))),
+    scope,
+    aliases: host.aliases,
+  }
   equal(yield* snapshot(result), before, "service restart uses durable SQLite truth")
   return result
 })
@@ -593,10 +757,16 @@ export const restart = Effect.fn(function* (host: Host) {
 /** Async mirror of the frozen suite operations. Unsupported surfaces fail, never fabricated ContextDomain success. */
 export const run = Effect.fn(function* (fixture: Contract, options: RunOptions = {}) {
   const all = fixtureRows()
+  const clock = { now: 0 }
+  yield* Effect.acquireRelease(
+    Effect.sync(() => spyOn(performance, "now").mockImplementation(() => clock.now)),
+    (spy) => Effect.sync(() => spy.mockRestore()),
+  )
   const state = {
     host: yield* create(
       all.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id)),
       fixture.enroll !== false,
+      clock,
     ),
     watermark: undefined as number | undefined,
     reservation: undefined as number | undefined,
@@ -604,6 +774,8 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     retirements: new Map<string, unknown>(),
     floor: undefined as FloorOutcome | undefined,
   }
+  // Failure cleanup only: it must not make an assertion pass or leak this process-global window to another test.
+  yield* Effect.addFinalizer(() => Effect.sync(() => ContextCommit.closeFloor(state.host.id)))
   const counts = {
     commits: 0,
     imports: 0,
@@ -613,10 +785,49 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     restarts: 0,
     assertions: 0,
     labelOnly: 0,
+    steps: 0,
   }
   for (const [index, step] of fixture.steps.entries()) {
     const name = `${fixture.name}/${index}:${step.op}`
     const host = state.host
+    counts.steps++
+    const check = (actual: unknown, expected: unknown, context = name) =>
+      match(symbolic(host, actual), expected, context)
+    if (step.op === "api") {
+      check(host.domain.api, step.expect)
+      continue
+    }
+    if (step.op === "configure") {
+      const result = yield* host.configure(step.input as RegistrationInput).pipe(Effect.exit)
+      if (step.expectError === undefined) {
+        if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
+        continue
+      }
+      equal(Exit.isFailure(result), true, `${name}: expected registration refusal`)
+      if (Exit.isFailure(result)) {
+        equal(result.cause.reasons.length, 1, `${name}: exactly one registration error`)
+        const reason = result.cause.reasons[0]!
+        if (reason._tag !== "Fail") throw new Error(`${name}: registration defect instead of typed refusal`)
+        check(reason.error, step.expectError)
+      }
+      continue
+    }
+    if (step.op === "status") {
+      check(yield* host.release.status(host.id), step.expect)
+      continue
+    }
+    if (step.op === "handover") {
+      const result = yield* handover(host, step.input as HandoverInput | undefined)
+      if (step.expect !== undefined) check(result, step.expect)
+      continue
+    }
+    if (step.op === "return") {
+      const before = yield* host.store.session(host.id)
+      yield* resolve(host)
+      const after = yield* host.store.session(host.id)
+      check(before?.handoverID !== undefined && after?.handoverID === undefined, step.expect)
+      continue
+    }
     if (options.assembly && !options.m2a && step.op === "floor") {
       options.external?.(index, step.op, "M1 baseline witness excludes M2a floor call passage")
       continue
@@ -672,7 +883,9 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     }
     if (step.op === "revert") {
       const raw = yield* rows(host)
-      const boundary = raw.find((row) => row.seq >= Number(step.boundary))
+      const unit = handovers(raw).find((unit) => unit.from <= Number(step.boundary) && Number(step.boundary) <= unit.to)
+      const cut = unit?.from ?? Number(step.boundary)
+      const boundary = raw.find((row) => row.seq >= cut)
       if (!boundary) throw new BlockedCase(name, "upstream revert requires an existing boundary message")
       const waiting = (step.waiting ?? []).map((entry): WaitingEntry => {
         if (!["user", "synthetic", "compaction", "move"].includes(entry.type))
@@ -707,7 +920,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
         sessionID: host.id,
         to: boundary.message.id,
       })
-      const expected = raw.filter((row) => row.seq < Number(step.boundary))
+      const expected = raw.filter((row) => row.seq < cut)
       yield* fidelity(host, expected)
       equal(
         ContextLifecycle.fact(event),
@@ -763,15 +976,16 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     }
     if (step.op === "events") {
       yield* drain
-      match(host.events, step.expect, name)
+      check(host.events, step.expect)
       counts.assertions++
       continue
     }
     if (step.op === "preRender") {
       if (options.m2a) {
-        const current = (yield* host.store.session(host.id))!
+        yield* resolve(host)
+        const current = yield* host.store.session(host.id)
         yield* host.preparation.before({
-          ...facts(current.revision, host.id),
+          ...facts(current?.revision ?? 0, host.id),
           ...(step.notices ? { notices: step.notices as PreRenderFacts["notices"] } : {}),
         })
         if (step.expect !== undefined) match(host.notices.at(-1), step.expect, `${name}: owner-observed policy`)
@@ -793,6 +1007,11 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (options.m2a && step.op === "floor") {
+      equal(
+        step.mode === undefined || step.mode === "prepare" || step.mode === "late",
+        true,
+        `${name}: known floor mode`,
+      )
       const current = (yield* host.store.session(host.id))!
       const batches = step.input as FloorResult
       host.floor.result = {
@@ -801,40 +1020,64 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           ? { fallback: { ...batches.fallback, base: batches.fallback.base ?? current.revision } }
           : {}),
       }
-      const raw = yield* rows(host)
-      const tailSeq = Math.max(...raw.map((row) => row.seq))
-      const outcome = yield* ContextFloor.run({
-        state: current,
-        hooks: host.hooks,
-        facts: { mode: "prepare", sessionID: host.id, revision: current.revision, projected: 100, tailSeq },
-        commit: (batch) => host.commits.commit(caller, host.id, { ...batch, author: { kind: "preparation" } }, tailSeq),
-      })
+      const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, "local")
+      if (!loaded.presentation) throw new Error(`${name}: enrolled floor load required`)
+      const input: ContextPrepare.Attempt = {
+        facts: facts(loaded.presentation.revision, host.id),
+        presentation: loaded.presentation,
+        assistantMessageID: SessionMessage.ID.make("msg_next"),
+        attempt: 1,
+        boundary: "local",
+        projected: 100,
+        refresh: Effect.void,
+      }
+      const request = { system: [], messages: [], tools: [] } as unknown as PreparedInput["request"]
+      const previous = host.prepared.length
+      host.floor.trigger = true
+      const outcome = yield* (
+        step.mode === "late"
+          ? host.preparation.late(input, { message: "fixture provider overflow" })
+          : host.preparation
+              .observe(input, request, new Map())
+              .pipe(Effect.map((result) => result.rerender ?? host.prepared[previous]?.floor))
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            host.floor.trigger = false
+          }),
+        ),
+      )
+      if (!outcome) throw new Error(`${name}: actual floor hook was not called`)
       state.floor = outcome
-      match({ accepted: outcome.accepted === "none" ? 0 : 1, floor: outcome }, step.expect, name)
+      check({ accepted: outcome.accepted === "none" ? 0 : 1, floor: outcome }, step.expect)
       continue
     }
     if (step.op === "prepared") {
       if (options.m2a) {
-        const boundary = (step.boundary as Boundary) ?? facts().model
-        const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, boundary)
-        if (!loaded.presentation) throw new Error(`${name}: enrolled load required`)
-        const request = { system: [], messages: [], tools: [] } as unknown as PreparedInput["request"]
-        yield* host.preparation.observe(
-          {
-            facts: facts(loaded.presentation.revision, host.id),
-            presentation: loaded.presentation,
-            assistantMessageID: SessionMessage.ID.make(step.id ?? "msg_next"),
-            attempt: 1,
-            boundary,
-            disabled: true,
-            floor: state.floor,
-            refresh: Effect.void,
-          },
-          request,
-          new Map(),
-        )
+        const previous = host.prepared.length
+        yield* Effect.gen(function* () {
+          const boundary = (step.boundary as Boundary) ?? facts().model
+          const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, boundary)
+          // Mirror the runner's native-mode early return, still covered by the WHOLE-body ensuring.
+          if (!loaded.presentation) return
+          const request = { system: [], messages: [], tools: [] } as unknown as PreparedInput["request"]
+          yield* host.preparation.observe(
+            {
+              facts: facts(loaded.presentation.revision, host.id),
+              presentation: loaded.presentation,
+              assistantMessageID: nativeID(host, step.id ?? "msg_next"),
+              attempt: 1,
+              boundary,
+              disabled: true,
+              floor: state.floor,
+              refresh: Effect.void,
+            },
+            request,
+            new Map(),
+          )
+        }).pipe(Effect.ensuring(Effect.sync(() => ContextCommit.closeFloor(host.id))))
         state.floor = undefined
-        if (step.expect !== undefined) match(host.prepared.at(-1), step.expect, name)
+        if (step.expect !== undefined) check(host.prepared[previous], step.expect)
         continue
       }
       if (options.assembly) {
@@ -907,7 +1150,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "readings") {
-      match(yield* host.release.readings(host.id, { since: step.since }), step.expect, name)
+      check(yield* host.release.readings(host.id, { since: step.since }), step.expect)
       counts.assertions++
       continue
     }
@@ -946,14 +1189,14 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
         [input.after, true],
       ] as const)
         for (const id of ids ?? []) {
-          const reading = readings.find((reading) => reading.assistantMessageID === id)
+          const reading = readings.find((reading) => reading.assistantMessageID === nativeID(host, id))
           equal(reading !== undefined, true, `${name}: reading remains available for ${id}`)
           equal(reading!.seq > seq, after, `${name}: reading enrollment membership ${id}`)
           if (after && raw.fork && !input.forked?.includes(id))
             equal(reading!.seq > raw.fork.through, true, `${name}: new child reading beyond fork cut`)
         }
       for (const id of input.forked ?? []) {
-        const reading = readings.find((reading) => reading.assistantMessageID === id)
+        const reading = readings.find((reading) => reading.assistantMessageID === nativeID(host, id))
         equal(raw.fork !== undefined && reading !== undefined, true, `${name}: fork reading exists`)
         equal(reading!.seq > seq, true, `${name}: copied reading passes enrollment test`)
         equal(reading!.seq <= raw.fork!.through, true, `${name}: copied reading still excluded by fork.through`)
@@ -963,9 +1206,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       continue
     }
     if (step.op === "enroll") {
-      const before = yield* host.store.session(host.id)
-      const current = yield* host.owners.enroll(host.input)
-      match(current?.owner !== undefined && before?.owner === undefined, step.expect, name)
+      check((yield* resolve(host)).enrolled, step.expect)
       continue
     }
     if (step.op === "view") {
@@ -976,7 +1217,7 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           bodies: step.bodies,
           since: step.since,
         } as ViewOptions)
-        match(
+        check(
           step.ids ? { ...actual, records: actual.records.filter((record) => step.ids!.includes(record.id)) } : actual,
           step.expect,
           name,
@@ -1002,10 +1243,10 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
         const actual = yield* ContextView.bodies(
           host.db,
           host.id,
-          step.ids as readonly SessionMessage.ID[] | undefined,
+          step.ids?.map((id) => nativeID(host, id)),
           step.presented ? { presented: true, boundary: step.boundary as Boundary } : { presented: false },
         )
-        match(actual.map(summarize), step.expect, name)
+        check(actual.map(summarize), step.expect)
         counts.assertions++
         continue
       }
@@ -1042,24 +1283,25 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
             : yield* Effect.gen(function* () {
                 const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, step.boundary as Boundary)
                 const facts = loaded.presentation
-                if (!facts) throw new Error(`${name}: enrolled load required`)
                 return {
                   rows: loaded.entries,
-                  labels: facts.labels,
+                  labels: facts?.labels ?? [],
                   ...convert({
                     rows: loaded.entries,
-                    labels: facts.labels,
+                    labels: facts?.labels ?? [],
                     model: typeof step.boundary === "object" ? (step.boundary as Model.Ref) : ContextFixture.model,
-                    items: facts.items,
+                    items: facts?.items ?? new Map(),
                   }),
                 }
               })
-        match(
+        check(
           {
             rows: actual.rows
-              .filter((row) => !step.ids || step.ids.includes(row.message.id))
+              .filter((row) => !step.ids || step.ids.includes(String(symbolic(host, row.message.id))))
               .map((row) => summarize(row.message)),
-            labels: actual.labels.filter((label) => !step.ids || step.ids.includes(label.messageID)),
+            labels: actual.labels.filter(
+              (label) => !step.ids || step.ids.includes(String(symbolic(host, label.messageID))),
+            ),
           },
           step.expect,
           name,
