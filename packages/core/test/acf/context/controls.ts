@@ -664,6 +664,8 @@ export async function runControls() {
     (row) => row.message.type === "assistant" && row.message.content.some((part) => part.native !== undefined),
   )!
   const errored = fixtureRows().find((row) => row.message.type === "assistant" && row.message.error !== undefined)!
+  const spent = fixtureRows().find((row) => row.message.type === "compaction" && row.message.status === "failed")!
+  const failed = decodeRow({ ...Schema.encodeSync(MessageSchema.Info)(spent.message), tokens: tokens(500), cost: 2 })
   const tool = decodeRow({
     ...Schema.encodeSync(MessageSchema.Info)(sourceTool.message),
     tokens: tokens(400),
@@ -699,6 +701,7 @@ export async function runControls() {
     { ...sourceTool, seq: 46, message: tool },
     { ...signed, seq: 47 },
     { ...errored, seq: 48 },
+    { ...spent, seq: 49, message: failed },
   ]
   const copy = materialize(material, {
     owner: "icm",
@@ -733,6 +736,7 @@ export async function runControls() {
       "msg_tools",
       signed.message.id,
       errored.message.id,
+      spent.message.id,
     ],
     "full presentation, no head/update; dates, mixed legacy and rebaselined rows remain",
   )
@@ -747,6 +751,16 @@ export async function runControls() {
   equal(assistant.tokens, tokens(0), "copied usage is zero")
   equal(assistant.cost, 0, "copied cost is zero")
   equal(assistant.snapshot, undefined, "copies have no filesystem or coverage authority")
+  const checkpointCopy = copy.copies.find((row) => marking(row.message)?.copyOf === spent.message.id)!.message
+  if (checkpointCopy.type !== "compaction" || checkpointCopy.status !== "failed")
+    throw new Error("handover control requires a failed compaction copy")
+  equal(checkpointCopy.tokens, tokens(0), "copied compaction usage is zero too")
+  equal(checkpointCopy.cost, 0, "copied compaction cost is zero too")
+  equal(
+    checkpointCopy.error,
+    failed.type === "compaction" && failed.status === "failed" ? failed.error : undefined,
+    "the failed checkpoint's error is still preserved",
+  )
   for (const row of copy.copies) {
     if (row.message.type !== "assistant") continue
     const original = material.find((entry) => entry.message.id === marking(row.message)?.copyOf)!.message

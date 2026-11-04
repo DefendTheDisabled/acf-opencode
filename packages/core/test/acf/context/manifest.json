@@ -31,7 +31,7 @@
   "part2": {
     "scope": "Defined mechanisms for ICM testing, not whole Part 2 gate readiness: caller-ID registration, first Location owner, same-ID generation replacement, major/features negotiation, owns cache/discrimination, monotone append, removals and explicit handover/return drivers. One fake represents one Location/session; asOwner shares its registration slot among callers. There is no plugin inventory or production ownership resolver here.",
     "owns": "Only current boolean false declines; throws/non-booleans and an explicitly configured FakeOptions.ownsBudget overrun are failing and not cached. The private ownsBudget is test instrumentation, not a chosen production deadline or a new exported HOOK_BUDGETS key. The lead still owes the production deadline, failure/status semantics and the mode of an unenrolled session on owns failure.",
-    "handover": "Materialize the already-selected local presentation, preserving presented summary/recent and body model/error/time/native parts, copying pre-head carriers first, skipping exactly rebaselinable instruction updates, retaining date/mixed/rebaselined rows, fresh msg_ IDs/copyOf, zero assistant usage/cost and no snapshot. It does not rebuild upstream withRecentText/media or construct a provider request. Native mode suppresses records, stripping, labels and owner hooks without clearing the stored template. Return clears the active pointer and advances enrolledSeq, retaining state and records.",
+    "handover": "Materialize the already-selected local presentation, preserving presented summary/recent and body model/error/time/native parts, copying pre-head carriers first, skipping exactly rebaselinable instruction updates, retaining date/mixed/rebaselined rows, fresh msg_ IDs/copyOf, zero usage/cost on every token-bearing assistant or completed/failed compaction copy, and no assistant snapshot. Failed compactions can carry usage (compaction.ts899-906; message-updater.ts460-472), so zeroing only assistants is insufficient. It does not rebuild upstream withRecentText/media or construct a provider request. Native mode suppresses records, stripping, labels and owner hooks without clearing the stored template. Return clears the active pointer and advances enrolledSeq, retaining state and records.",
     "units": "The marked boundary and contiguous copies form one administrative row unit, distinct from coverage-record units. A fork at/inside extends through its end and remaps the pointer to the child boundary; before excludes it. Revert at/inside normalizes to the boundary, even after return. Row marks survive return/restart; raw View keys plus raw bodies are sufficient for latest-handover discovery, so View has no new field. copyOf is opaque provenance and is not remapped.",
     "decoder_limit": "The current gate applies the baseline structural body schema to committed and effective records. It refuses unknown kinds and schema failures, but accepts extra fields and does not decode entry metadata/retirement reasons. It is not a future-feature capability envelope. A downgrade/transfer policy for presentation-changing optional fields is unruled; no strictification of previously accepted data was invented.",
     "native_commit_policy": "UNRULED: removing released leaves existing durable-owner commit authorization. The fake adds no native-mode refusal code; a commit can be stored while native, is not presented there, and may apply on return or revert. This facet needs a lead ruling, not an inferred handed-over/not-owner rejection.",
@@ -107,7 +107,7 @@
     },
     {
       "path": "packages/core/test/acf/context/handover.ts",
-      "sha256": "4333ac336a394fda7eab45086e5fbd98d782633821bd2447ce330d002a952228"
+      "sha256": "ce6867bfe6e98587bfa2ed733898e5a98704039f9b66bbe9aa3ce2adf11249a1"
     },
     {
       "path": "packages/core/test/acf/context/population.ts",
@@ -119,7 +119,7 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "d3e14453c379b55be9a87908b3964567ee9cc82ce25dce0d87b43edfa3d71742"
+      "sha256": "c6fc1841987290015afd23071cc5b9f1bd77f91aad257aab94796aee14030bf4"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",

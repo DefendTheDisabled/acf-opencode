@@ -76,9 +76,10 @@ export function materialize(
       ...message,
       id: SessionMessage.ID.make(`${id}_${seq}`),
       metadata: { ...metadata, acf: { ...acf, copyOf: message.id } },
-      ...(message.type === "assistant"
-        ? { tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0, snapshot: undefined }
+      ...(message.type === "assistant" || (message.type === "compaction" && message.status !== "running")
+        ? { tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 }
         : {}),
+      ...(message.type === "assistant" ? { snapshot: undefined } : {}),
     }
     // Encode/decode every generated stored row through the real codec, including carrier -> msg_ conversion.
     if (!Schema.is(SessionMessage.Info)(copy)) throw new Error("Handover produced an invalid decoded stored row")
