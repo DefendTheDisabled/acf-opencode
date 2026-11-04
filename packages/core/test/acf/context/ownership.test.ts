@@ -274,3 +274,35 @@ it.effect(
       expect(f.owners.status(yield* f.store.session(f.id))).toBe("active")
     }),
 )
+
+for (const reader of ["entries", "records"] as const)
+  for (const failure of ["json", "storage"] as const)
+    it.effect(
+      `${reader} identifies ${failure === "json" ? "undecodable stored JSON" : "an unrelated storage failure without incompatibility"}`,
+      () =>
+        Effect.gen(function* () {
+          const f = yield* setup()
+          const commits = yield* ContextCommit.make(() => Effect.void).pipe(
+            Effect.provideService(ContextOwners.Service, f.owners),
+          )
+          const state = (yield* f.store.session(f.id))!
+          const committed = yield* commits.commit("icm", f.id, {
+            base: state.revision,
+            author: { kind: "operator" },
+            records: [
+              { id: "syntax", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "valid" },
+            ],
+          })
+          expect(committed.ok).toBe(true)
+          expect(f.owners.status(state)).toBe("active")
+          if (failure === "json") yield* f.db.run(sql`UPDATE _acf_context_record SET body='{' WHERE session_id=${f.id}`)
+          if (failure === "storage") yield* f.db.run(sql`DROP TABLE _acf_context_record`)
+          const action =
+            reader === "entries"
+              ? f.store.entries(f.id).pipe(Effect.asVoid)
+              : f.store.records(f.id, { bodies: true }).pipe(Effect.asVoid)
+          const result = yield* action.pipe(Effect.exit)
+          expect(result._tag).toBe("Failure")
+          expect(f.owners.status(state)).toBe(failure === "json" ? "incompatible" : "active")
+        }),
+    )

@@ -136,18 +136,19 @@ const layer = Layer.effect(
                     entering || !continuing ? "input" : "steer",
                   )
                   if (next?.type === "compaction") {
-                    yield* restore(
+                    const mode = yield* restore(
                       Effect.gen(function* () {
                         yield* plugins.awaitActivation
                         const selected = yield* context.select(sessionID)
                         const model = yield* context.resolveServing(selected.session)
-                        yield* ownership.resolve({ sessionID, agent: selected.agent.id, model: model.ref })
+                        return yield* ownership.resolve({ sessionID, agent: selected.agent.id, model: model.ref })
                       }),
                     )
                     yield* bus.publishAll([
                       [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
                       [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: next.id }],
                     ])
+                    return { ...next, contextMode: mode }
                   }
                   if (next?.type === "move")
                     yield* restore(
@@ -176,6 +177,8 @@ const layer = Layer.effect(
               if (pending?.type === "compaction") {
                 const compacted = yield* restore(
                   Effect.gen(function* () {
+                    if ("contextMode" in pending && pending.contextMode === "managed")
+                      return yield* compaction.refuse({ sessionID, inputID: pending.id })
                     yield* plugins.awaitActivation
                     const selected = yield* context.select(sessionID)
                     // While a content-filter fallback serves, the compaction sizes and writes on it (CP-ocp-053 DD-1).
@@ -505,7 +508,7 @@ const layer = Layer.effect(
             rendering.disabled = true
             rendering.floor = lateFloor ?? prepared.rerender.floor
             rendering.fit = prepared.rerender.fit
-            const next = yield* loadContext(yield* context.select(sessionID))
+            const next = yield* loadContext(yield* context.select(sessionID), undefined, preparation.reused)
             loaded = next.loaded
             rendering.facts = next.facts
           }

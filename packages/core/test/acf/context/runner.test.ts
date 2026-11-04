@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { Message, type LLMRequest } from "@opencode/ai/effect"
 import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
 import type {
@@ -39,10 +39,11 @@ import { Context, Deferred, Effect, Fiber, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { handlerLayer } from "../../../../ai/test/lib/http"
+import { sseEvents } from "../../../../ai/test/lib/sse"
 import { frames, model, outputs } from "../../fixture/cache-hold"
 import { makePluginRunnerTestLayer } from "../../plugin/fixture"
 import { testEffect } from "../../lib/effect"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { ContextSessionTable } from "@opencode/core/acf/context/sql"
 import { SessionNotice } from "@opencode/core/session/notice"
 import { drain } from "../../lib/clock"
@@ -52,6 +53,7 @@ interface RunState {
   model: SessionRunnerModel.Resolved
   requests: unknown[]
   overflow: number
+  reply?: string
 }
 class Run extends Context.Service<Run, RunState>()("test/context-runner") {}
 const layer = Layer.unwrap(
@@ -72,7 +74,7 @@ const layer = Layer.unwrap(
                 { status: 400, headers: { "content-type": "application/json" } },
               )
             }
-            return input.respond(frames("end_turn", { input_tokens: 123, output_tokens: 1 }), {
+            return input.respond(run.reply ?? frames("end_turn", { input_tokens: 123, output_tokens: 1 }), {
               headers: { "content-type": "text/event-stream" },
             })
           }),
@@ -325,10 +327,92 @@ for (const status of ["first-action", "active", "failing", "incompatible", "abse
     }),
   )
 
-it.effect("XR-1 import after a cached no still reconciles and pre-renders the next native prompt", () =>
+for (const incompatible of ["unknown-kind", "malformed-body", "stored-api", "stored-schema"] as const)
+  it.effect(`manual /compact refuses ${incompatible} as context-managed without entering preview`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      yield* f.register()
+      yield* f.prompt()
+      const state = (yield* f.store.session(f.session.id))!
+      const committed = yield* f.commits.commit("icm", f.session.id, {
+        base: state.revision,
+        author: { kind: "operator" },
+        records: [{ id: "future", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.original.id), text: "valid" }],
+      })
+      expect(committed.ok).toBe(true)
+      if (incompatible === "unknown-kind")
+        yield* f.db.run(sql`UPDATE _acf_context_record SET kind='future-kind' WHERE session_id=${f.session.id}`)
+      if (incompatible === "malformed-body")
+        yield* f.db.run(sql`UPDATE _acf_context_record SET body='{' WHERE session_id=${f.session.id}`)
+      if (incompatible === "stored-api" || incompatible === "stored-schema")
+        yield* f.db
+          .update(ContextSessionTable)
+          .set(incompatible === "stored-api" ? { api_version: 2 } : { schema_version: 2 })
+          .where(eq(ContextSessionTable.session_id, f.session.id))
+          .run()
+      const preview = spyOn(SessionHistory, "preview").mockImplementation(() =>
+        Effect.die("A managed manual command must be refused before presentation preview"),
+      )
+      yield* Effect.gen(function* () {
+        const requests = f.run.requests.length
+        yield* f.sessions.compact({ sessionID: f.session.id })
+        yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+        expect(preview).not.toHaveBeenCalled()
+        expect(f.run.requests).toHaveLength(requests)
+        const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
+        expect(rows.filter((row) => row.type === "compaction")).toMatchObject([
+          {
+            status: "failed",
+            error: {
+              type: "context-managed",
+              message: "/compact is disabled while a context-management plugin is active.",
+            },
+          },
+        ])
+      }).pipe(Effect.ensuring(Effect.sync(() => preview.mockRestore())))
+    }),
+  )
+
+it.effect("a never-enrolled current decline still runs native manual compaction", () =>
   Effect.gen(function* () {
     const f = yield* setup()
-    const checked = { owns: 0 }
+    yield* f.register({}, null, () => Effect.succeed(false))
+    yield* f.prompt()
+    const requests = f.run.requests.length
+    f.run.reply = sseEvents(
+      {
+        type: "message_start",
+        message: {
+          id: "summary",
+          type: "message",
+          role: "assistant",
+          model: "claude-test",
+          content: [],
+          usage: { input_tokens: 123, output_tokens: 1 },
+        },
+      },
+      {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "text", text: "## Objective\n- native summary" },
+      },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+      { type: "message_stop" },
+    )
+    yield* f.sessions.compact({ sessionID: f.session.id })
+    yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+    expect(yield* f.store.session(f.session.id)).toBeUndefined()
+    expect(f.run.requests).toHaveLength(requests + 1)
+    const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
+    expect(rows.filter((row) => row.type === "compaction")).toMatchObject([{ status: "completed" }])
+  }),
+)
+
+it.effect("XR-1 import discards a cached no; a fresh accepting owns reconciles and pre-renders the next prompt", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const checked = { owns: 0, imported: false }
     const events: string[] = []
     yield* f.register(
       {
@@ -341,7 +425,7 @@ it.effect("XR-1 import after a cached no still reconciles and pre-renders the ne
       () =>
         Effect.sync(() => {
           checked.owns++
-          return false
+          return checked.imported
         }),
     )
     yield* f.prompt()
@@ -357,15 +441,61 @@ it.effect("XR-1 import after a cached no still reconciles and pre-renders the ne
     })
     expect(imported.ok).toBe(true)
     if (!imported.ok) throw new Error(JSON.stringify(imported.rejected))
+    checked.imported = true
     const hooks = yield* ContextHooks.Service
     yield* hooks.lifecycle({ type: "retired", sessionID: f.session.id, ids: ["stale"], reason: "content-changed" })
     yield* f.prompt()
-    expect(checked.owns).toBe(1)
+    expect(checked.owns).toBe(2)
     expect(events).toEqual(["retired", "reconcile"])
     expect(f.before).toHaveLength(1)
     expect(f.before[0]!.revision).toBe(imported.revision)
     expect(f.projects).toHaveLength(1)
     expect(f.prepared).toHaveLength(1)
+    expect(f.run.requests).toHaveLength(2)
+  }),
+)
+
+it.effect("XR-1 a continuing decline after import is rechecked and defers handover without owner hooks", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const checked = { owns: 0 }
+    const events: string[] = []
+    yield* f.register(
+      {
+        lifecycle: (event) =>
+          Effect.sync(() => {
+            events.push(event.type)
+          }),
+      },
+      null,
+      () =>
+        Effect.sync(() => {
+          checked.owns++
+          return false
+        }),
+    )
+    yield* f.prompt()
+    expect(checked.owns).toBe(1)
+    const imported = yield* f.commits.commit("icm", f.session.id, {
+      base: 0,
+      author: { kind: "import", anchor: SessionMessage.ID.fromEvent(f.original.id) },
+      records: [],
+      groups: [],
+      state: { version: 1, blob: { imported: true } },
+    })
+    expect(imported.ok).toBe(true)
+    yield* f.prompt()
+    expect(checked.owns).toBe(2)
+    const state = (yield* f.store.session(f.session.id))!
+    expect(state.owner).toBe("icm")
+    expect(state.handoverID).toBeUndefined()
+    expect(f.owners.mode(state, f.session.id)).toBe("managed")
+    expect(f.owners.allowed(state)).toBe(false)
+    expect(events).toEqual([])
+    expect(f.before).toHaveLength(0)
+    expect(f.projects).toHaveLength(0)
+    expect(f.floors).toHaveLength(0)
+    expect(f.prepared).toHaveLength(0)
     expect(f.run.requests).toHaveLength(2)
   }),
 )

@@ -33,6 +33,8 @@ export interface Dependencies {
 /** Above the plugin and context-owner layers: neither layer needs to depend on the other. */
 export const resolve = Effect.fn("ContextOwnership.resolve")(function* (deps: Dependencies, input: Input) {
   const state = yield* deps.store.session(input.sessionID)
+  // Import enrollment invalidates that session's previous owns answer; it does not override a fresh decline.
+  deps.owners.refresh(state, input.sessionID)
   if (!state?.owner || state.handoverID !== undefined) {
     const enrolled = yield* deps.owners.enroll(input)
     if (deps.owners.status(enrolled ?? state, input.sessionID) !== "failing") deps.owners.unavailable(input.sessionID)

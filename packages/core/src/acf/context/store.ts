@@ -1,7 +1,8 @@
 export * as ContextStore from "./store.js"
 
 import { and, asc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm"
-import { Context, DateTime, Effect, Layer, Schema } from "effect"
+import { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
+import { Cause, Context, DateTime, Effect, Layer, Schema } from "effect"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type {
@@ -28,12 +29,24 @@ export class ContextRecordIncompatible extends Schema.TaggedError<ContextRecordI
 ) {}
 export const incompatible = (db: DB, sessionID: Session.ID) => unreadable.get(db)?.has(sessionID) ?? false
 export const retry = (db: DB, sessionID: Session.ID) => void unreadable.get(db)?.delete(sessionID)
-const refuse = (db: DB, sessionID: Session.ID, recordID: string): never => {
+const mark = (db: DB, sessionID: Session.ID) => {
   const sessions = unreadable.get(db) ?? new Set<Session.ID>()
   unreadable.set(db, sessions)
   sessions.add(sessionID)
+}
+const refuse = (db: DB, sessionID: Session.ID, recordID: string): never => {
+  mark(db, sessionID)
   throw new ContextRecordIncompatible({ sessionID, recordID })
 }
+/** The driver's JSON decoder can fail before entry validation. Storage failures are not incompatibility. */
+const decoding = (db: DB, sessionID: Session.ID) =>
+  Effect.catchCause((cause: Cause.Cause<never>) => {
+    const error = Cause.squash(cause)
+    const failure =
+      error instanceof EffectDrizzleQueryError && Cause.isCause(error.cause) ? Cause.squash(error.cause) : error
+    if (failure instanceof SyntaxError) mark(db, sessionID)
+    return Effect.failCause(cause)
+  })
 const kinds = new Set(["omit", "carrier", "replace", "dropItem", "hideCarrier"])
 
 // CP-ocp-097: private, lazily ensured tables, outside upstream's migration chain.
@@ -208,7 +221,7 @@ export const records = Effect.fn("ContextStore.records")(function* (
       ),
     )
     .all()
-    .pipe(Effect.orDie)
+    .pipe(Effect.orDie, decoding(db, sessionID))
   const masked = new Set(rows.filter((row) => row.retired_rev === null).flatMap((row) => row.supersedes))
   return rows
     .sort((a, b) => a.created_seq - b.created_seq || a.ordinal - b.ordinal)
@@ -291,6 +304,7 @@ export const entries = (
         .all()
         .pipe(
           Effect.orDie,
+          decoding(db, sessionID),
           Effect.map((rows) => rows.map((row) => entry(row, db, sessionID))),
         )
 

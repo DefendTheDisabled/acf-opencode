@@ -66,6 +66,8 @@ export interface Interface {
   readonly reason: (sessionID: Session.ID) => string | undefined
   readonly unavailable: (sessionID: Session.ID, reason?: string) => void
   readonly allowed: (state: ContextStore.SessionState) => boolean
+  /** An external enrollment changes policy inputs even when the session, agent and model stay the same. */
+  readonly refresh: (state: EnrollmentResult, sessionID: Session.ID) => void
   readonly decide: (input: EnrollmentInput, expected?: string) => Effect.Effect<Decision | undefined>
   readonly failed: (sessionID: Session.ID) => void
   readonly succeeded: (sessionID: Session.ID) => void
@@ -80,13 +82,25 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
   const bus = yield* Bus.Service
   const slot: { owner?: Owner } = {}
   const incompatible = new Set<string>()
-  const answers = new Map<string, boolean>()
+  const answers = new Map<Session.ID, Map<string, boolean>>()
+  const enrollments = new Map<Session.ID, number | undefined>()
   const last = new Map<Session.ID, boolean>()
   const gated = new Set<Session.ID>()
   const reasons = new Map<Session.ID, string>()
   const failures = new Set<Session.ID>()
+  const refresh: Interface["refresh"] = (state, sessionID) => {
+    if (!slot.owner && !enrollments.has(sessionID)) return
+    const enrollment = state?.enrolledSeq
+    if (enrollments.has(sessionID) && enrollments.get(sessionID) !== enrollment) {
+      answers.delete(sessionID)
+      last.delete(sessionID)
+      gated.delete(sessionID)
+    }
+    enrollments.set(sessionID, enrollment)
+  }
   const clear = () => {
     answers.clear()
+    enrollments.clear()
     last.clear()
     gated.clear()
     failures.clear()
@@ -95,21 +109,16 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
   const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected) {
     const owner = slot.owner
     if (!owner || (expected !== undefined && expected !== owner.input.owner)) return
-    const key = JSON.stringify([
-      input.sessionID,
-      input.agent,
-      input.model.providerID,
-      input.model.id,
-      input.model.variant,
-    ])
-    const cached = answers.get(key)
+    const enrollment = enrollments.get(input.sessionID)
+    const key = JSON.stringify([input.agent, input.model.providerID, input.model.id, input.model.variant])
+    const cached = answers.get(input.sessionID)?.get(key)
     const answer =
       cached === undefined
         ? yield* ContextInvoke.call({
             sessionID: input.sessionID,
             owner: owner.input.owner,
             hook: "owns",
-            current: () => slot.owner === owner,
+            current: () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment,
             failed: () => {
               failures.add(input.sessionID)
               reasons.set(input.sessionID, `${owner.input.owner} owns failed; it will be retried on the next load`)
@@ -127,9 +136,11 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
                 ),
           })
         : Option.some(cached)
-    if (slot.owner !== owner) return
+    if (slot.owner !== owner || enrollments.get(input.sessionID) !== enrollment) return
     if (Option.isSome(answer)) {
-      answers.set(key, answer.value)
+      const session = answers.get(input.sessionID) ?? new Map<string, boolean>()
+      session.set(key, answer.value)
+      answers.set(input.sessionID, session)
       last.set(input.sessionID, answer.value)
     }
     if (Option.isNone(answer)) last.delete(input.sessionID)
@@ -139,7 +150,11 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     return {
       owner,
       answer,
-      current: () => slot.owner === owner && Option.isSome(answer) && answers.get(key) === answer.value,
+      current: () =>
+        slot.owner === owner &&
+        enrollments.get(input.sessionID) === enrollment &&
+        Option.isSome(answer) &&
+        answers.get(input.sessionID)?.get(key) === answer.value,
     }
   })
   const service: Interface = {
@@ -203,13 +218,19 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     reason: (sessionID) => reasons.get(sessionID),
     unavailable: (sessionID, reason) =>
       reason === undefined ? void reasons.delete(sessionID) : void reasons.set(sessionID, reason),
-    allowed: (state) => state.handoverID === undefined && last.get(state.sessionID) !== false,
+    allowed: (state) => {
+      // Post-import lifecycle facts may arrive before the next runner load. The old decline no longer applies.
+      refresh(state, state.sessionID)
+      return state.handoverID === undefined && last.get(state.sessionID) !== false
+    },
+    refresh,
     decide,
     failed: (id) => void failures.add(id),
     succeeded: (id) => void failures.delete(id),
     enroll: Effect.fn("ContextOwners.enroll")(function* (input) {
       if (!slot.owner) return
       const state = yield* store.session(input.sessionID)
+      refresh(state, input.sessionID)
       const decision = yield* decide(input, state?.owner)
       if (!decision || Option.isNone(decision.answer) || !decision.answer.value || !decision.current()) return state
       const owner = decision.owner
@@ -221,7 +242,10 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
           template: owner.input.labels ?? null,
           source: owner.source ?? null,
         })
-        return yield* store.session(input.sessionID)
+        const enrolled = yield* store.session(input.sessionID)
+        // This decision authorized enrollment/return: retain it, unlike an external import enrollment.
+        if (slot.owner === owner) enrollments.set(input.sessionID, enrolled?.enrolledSeq)
+        return enrolled
       }
       return state
     }),

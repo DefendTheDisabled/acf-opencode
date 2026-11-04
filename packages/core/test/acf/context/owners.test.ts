@@ -6,6 +6,7 @@ import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
@@ -168,6 +169,44 @@ it.effect("owns throw gates an unenrolled session without a row and is retried i
   }),
 )
 
+it.effect("an external enrollment forgets only that session's owns answers and invalidates its old decision", () =>
+  Effect.gen(function* () {
+    const f = yield* ContextFixture.seed()
+    const calls = { count: 0, imported: false }
+    yield* f.owners.register(
+      "icm",
+      ContextFixture.registration({
+        owns: () =>
+          Effect.sync(() => {
+            calls.count++
+            return calls.imported
+          }),
+      }),
+    )
+    const other = { ...f.input, sessionID: Session.ID.make("ses_other") }
+    yield* f.owners.enroll(f.input)
+    yield* f.owners.enroll(other)
+    const old = yield* f.owners.decide(f.input)
+    expect(calls.count).toBe(2)
+    calls.imported = true
+    yield* f.bus.publish(AcfContextEvent.Enrolled, {
+      sessionID: f.id,
+      owner: "icm",
+      api: 1,
+      template: null,
+    })
+    const state = (yield* f.store.session(f.id))!
+    f.owners.refresh(state, f.id)
+    expect(old?.current()).toBe(false)
+    yield* f.owners.enroll(other)
+    expect(calls.count).toBe(2)
+    yield* f.owners.enroll(f.input)
+    yield* f.owners.enroll(f.input)
+    expect(calls.count).toBe(3)
+    expect(f.owners.allowed(state)).toBe(true)
+  }),
+)
+
 it.effect("owns uses the exported 50ms deadline, warns without failure, and discards a late answer", () =>
   Effect.gen(function* () {
     const fixture = yield* ContextFixture.seed()
@@ -223,7 +262,7 @@ for (const answer of [true, false])
               owns: () =>
                 Effect.sync(() => {
                   clock.calls++
-                  clock.value = clock.late ? 51 : 49
+                  clock.value = clock.late ? 51 : 50
                   return answer
                 }),
             }),
