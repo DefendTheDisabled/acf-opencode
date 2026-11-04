@@ -24,6 +24,7 @@ import {
   defaultVerbosity,
 } from "./grouping/session"
 import { groupID } from "./anchors"
+import { handoverUnits, isCarriedCopy } from "../../acf/handover"
 export type { CacheUsage, PartRef, SessionRow } from "./grouping/session"
 
 /**
@@ -136,6 +137,16 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
         .catch(() => undefined)
     }),
   )
+
+  // A page that starts inside a handover unit holds its copies without the boundary, so the unit's line has no place
+  // yet, and each further page of hidden copies adds nothing the reader can page into. Read older pages until the
+  // boundary is in, as an incomplete group is. Whatever loads the transcript starts this, a cold read or a refresh.
+  createEffect(() => {
+    const id = sessionID()
+    const oldest = data.session.message.list(id)[0]
+    if (!oldest || !isCarriedCopy(oldest) || !data.session.message.more(id)) return
+    void data.session.message.loadMore(id).catch(() => undefined)
+  })
 
   // Re-reduce when the revert boundary changes (stage/clear/commit). These reactions defer
   // their first run: the mount effect above has already reduced the same state.
@@ -332,6 +343,7 @@ function rowKey(row: SessionRow) {
       return JSON.stringify([row.type, row.ref.messageID, row.ref.partID])
     case "message":
     case "assistant-footer":
+    case "handover":
       return JSON.stringify([row.type, row.messageID])
     case "compaction-queued":
       return JSON.stringify([row.type, row.inboxID])
@@ -343,11 +355,14 @@ function rowKey(row: SessionRow) {
 }
 
 export function reduceSessionRows(
-  messages: SessionMessageInfo[],
+  stored: SessionMessageInfo[],
   inputs = new Set<string>(),
   turnTokens = false,
   verbosity: Verbosity = defaultVerbosity,
 ) {
+  // A handover's copies repeat what the transcript shows above its boundary: one row after the boundary stands for them.
+  const units = handoverUnits(stored)
+  const messages = stored.filter((message) => !isCarriedCopy(message))
   const isInput = (message: SessionMessageInfo) => inputs.has(message.id)
   const pendingCompactions = messages.filter((message) => message.type === "compaction" && message.status === "running")
   const pending = new Set([...pendingCompactions.map((message) => message.id), ...inputs])
@@ -396,6 +411,8 @@ export function reduceSessionRows(
         path: messagePath(message, verbosity),
         closesPrevious: !pending.has(message.id),
       })
+      const carried = units.get(message.id)
+      if (carried) rows.push({ entry: { type: "handover", messageID: message.id, count: carried } })
       return rows
     }
     usage?.steps.push(message)

@@ -14,6 +14,7 @@ export type CacheUsage = {
 export type SessionEntry =
   | { type: "message"; messageID: string }
   | { type: "compaction-queued"; inboxID: string }
+  | { type: "handover"; messageID: string; count: number }
   | { type: "part"; ref: PartRef }
   | { type: "assistant-footer"; messageID: string }
   | { type: "turn-usage"; messageIDs: string[]; previousCache?: CacheUsage }
