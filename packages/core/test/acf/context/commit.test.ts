@@ -56,11 +56,11 @@ it.effect(
           { id: "carrier", kind: "carrier", anchor: target, text: "summary" },
         ],
       }
-      expect(yield* fixture.commits.commit("icm", fixture.id, batch)).toEqual({
+      expect(yield* fixture.commits.commit("foreign-plugin", fixture.id, batch)).toEqual({
         ok: false,
         rejected: [{ code: "not-owner" }],
       })
-      const result = yield* fixture.commits.commit("plugin", fixture.id, batch)
+      const result = yield* fixture.commits.commit("icm", fixture.id, batch)
       expect(result.ok).toBe(true)
       expect(calls).toEqual(["context.committed"])
       const records = yield* fixture.store.records(fixture.id, { bodies: true })
@@ -73,7 +73,7 @@ it.effect(
         records,
         commits: yield* fixture.store.commits(fixture.id),
       }
-      expect(yield* fixture.commits.commit("plugin", fixture.id, batch)).toEqual({
+      expect(yield* fixture.commits.commit("icm", fixture.id, batch)).toEqual({
         ok: false,
         rejected: [{ code: "stale-base" }],
       })
@@ -96,7 +96,7 @@ it.effect(
           calls.push(reason)
         }),
       )
-      const state = yield* fixture.commits.commit("plugin", fixture.id, {
+      const state = yield* fixture.commits.commit("icm", fixture.id, {
         ...fixture.batch,
         state: { version: 1, blob: false },
         delta: null,
@@ -107,7 +107,7 @@ it.effect(
       expect((yield* fixture.store.session(fixture.id))?.state).toEqual({ version: 1, blob: false })
       expect((yield* fixture.store.commits(fixture.id))[0]?.delta).toBeNull()
       const before = yield* fixture.store.session(fixture.id)
-      const invalid = yield* fixture.commits.commit("plugin", fixture.id, {
+      const invalid = yield* fixture.commits.commit("icm", fixture.id, {
         ...fixture.batch,
         base: before!.revision,
         records: [{ id: "bad", kind: "carrier", anchor: SessionMessage.ID.make("msg_missing"), text: "" }],
@@ -128,7 +128,7 @@ for (const author of [undefined, null])
       const calls: string[] = []
       const f = yield* setup((_, reason) => Effect.sync(() => void calls.push(reason)))
       const malformed = { base: f.state.revision, records: [], author } as unknown as CommitInput
-      expect(yield* f.commits.commit("plugin", f.id, malformed, f.second.durable.seq)).toEqual({
+      expect(yield* f.commits.commit("icm", f.id, malformed, f.second.durable.seq)).toEqual({
         ok: false,
         rejected: [{ code: "schema" }],
       })
@@ -156,7 +156,7 @@ it.effect(
         records: [{ id: "a", kind: "carrier", anchor: SessionMessage.ID.fromEvent(fixture.first.id), text: "summary" }],
       }
       const first = yield* Effect.forkChild(
-        fixture.commits.commit("plugin", fixture.id, batch).pipe(
+        fixture.commits.commit("icm", fixture.id, batch).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               finished.first = true
@@ -166,7 +166,7 @@ it.effect(
       )
       yield* Deferred.await(entered)
       const second = yield* Effect.forkChild(
-        fixture.commits.commit("plugin", fixture.id, { ...batch, records: [] }).pipe(
+        fixture.commits.commit("icm", fixture.id, { ...batch, records: [] }).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               finished.second = true
@@ -218,7 +218,7 @@ it.effect("only the projector's tagged stale-base defect becomes a rejection; it
       Effect.provideService(ContextOwners.Service, fixture.owners),
       Effect.provideService(Bus.Service, bus),
     )
-    const result = yield* commits.commit("plugin", fixture.id, {
+    const result = yield* commits.commit("icm", fixture.id, {
       ...fixture.batch,
       records: [
         { id: "never", kind: "carrier", anchor: SessionMessage.ID.fromEvent(fixture.first.id), text: "summary" },
@@ -234,7 +234,7 @@ it.effect("only the projector's tagged stale-base defect becomes a rejection; it
     )
     const current = yield* fixture.store.session(fixture.id)
     const exit = yield* unrelated
-      .commit("plugin", fixture.id, { ...fixture.batch, base: current!.revision })
+      .commit("icm", fixture.id, { ...fixture.batch, base: current!.revision })
       .pipe(Effect.exit)
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("unrelated defect")
@@ -250,12 +250,12 @@ it.effect("retired IDs remain known and permanent retirements remain permanent a
       anchor: SessionMessage.ID.fromEvent(fixture.first.id),
       text: "summary",
     } as const
-    const first = yield* fixture.commits.commit("plugin", fixture.id, { ...fixture.batch, records: [record] })
+    const first = yield* fixture.commits.commit("icm", fixture.id, { ...fixture.batch, records: [record] })
     if (!first.ok) throw new Error("Expected initial commit")
     yield* ContextFixture.release(fixture)
     yield* fixture.owners.reenroll(fixture.id)
     const enrolled = yield* fixture.owners.enroll(fixture.input)
-    const duplicate = yield* fixture.commits.commit("plugin", fixture.id, {
+    const duplicate = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
       base: enrolled!.revision,
       records: [record],
@@ -263,7 +263,7 @@ it.effect("retired IDs remain known and permanent retirements remain permanent a
     expect(duplicate.ok).toBe(false)
     if (!duplicate.ok) expect(duplicate.rejected.some((item) => item.code === "duplicate-id")).toBe(true)
     const retired = (yield* fixture.store.records(fixture.id))[0]!.retired
-    const result = yield* fixture.commits.commit("plugin", fixture.id, {
+    const result = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
       base: enrolled!.revision,
       retire: ["old"],
@@ -313,7 +313,7 @@ it.effect(
         .where(eq(SessionPartTable.ordinal, part.ordinal))
         .run()
       const state = yield* fixture.store.session(fixture.id)
-      const result = yield* fixture.commits.commit("plugin", fixture.id, {
+      const result = yield* fixture.commits.commit("icm", fixture.id, {
         ...fixture.batch,
         base: state!.revision,
         records: [
@@ -375,7 +375,7 @@ it.effect("blob hydration changes the item hash but commit records the decoded e
     expect(expected).toBeDefined()
     expect(expected).not.toBe(hydrated) // confusable negative: hashing a normal hydrated raw read is wrong
     const current = yield* fixture.store.session(fixture.id)
-    const result = yield* fixture.commits.commit("plugin", fixture.id, {
+    const result = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
       base: current!.revision,
       records: [{ id: "file-output", kind: "replace", target, field: "tool.output", value: "short" }],
@@ -428,7 +428,7 @@ it.effect("retiring a masker loads the assistant item classes of the records it 
     const ordinals = source.message.content.flatMap((item, ordinal) => (item.type === "text" ? [ordinal] : []))
     yield* ContextFixture.rows(fixture.id, [source])
     const initial = yield* fixture.store.session(fixture.id)
-    const first = yield* fixture.commits.commit("plugin", fixture.id, {
+    const first = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
       base: initial!.revision,
       records: ordinals.slice(0, 2).map((ordinal, index) => ({
@@ -443,14 +443,14 @@ it.effect("retiring a masker loads the assistant item classes of the records it 
     // A different, later settled row is the retiring commit's bound author: R must be fetched as a sibling,
     // not accidentally via the bound-row read.
     yield* fixture.bus.publish(SessionEvent.Synthetic, { sessionID: fixture.id, text: "later author" })
-    const masked = yield* fixture.commits.commit("plugin", fixture.id, {
+    const masked = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
       base: (yield* fixture.store.session(fixture.id))!.revision,
       records: [{ id: "mask", kind: "carrier", anchor: SessionMessage.ID.fromEvent(fixture.first.id), text: "mask" }],
       supersede: [{ by: "mask", ids: ["o0", "o1"] }],
     })
     expect(masked.ok).toBe(true)
-    const result = yield* fixture.commits.commit("plugin", fixture.id, {
+    const result = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
       base: (yield* fixture.store.session(fixture.id))!.revision,
       retire: ["mask"],
@@ -468,7 +468,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const fixture = yield* setup()
-      const result = yield* fixture.commits.commit("plugin", fixture.id, {
+      const result = yield* fixture.commits.commit("icm", fixture.id, {
         ...fixture.batch,
         records: [{ id: "old", kind: "carrier", anchor: SessionMessage.ID.fromEvent(fixture.first.id), text: "body" }],
       })
@@ -492,7 +492,7 @@ it.effect(
 it.effect("M3 imports through the shared commit service without rebinding the outer anchor to an operator author", () =>
   Effect.gen(function* () {
     const fixture = yield* setup()
-    const result = yield* fixture.commits.commit("plugin", fixture.id, {
+    const result = yield* fixture.commits.commit("icm", fixture.id, {
       ...fixture.batch,
       author: { kind: "import", anchor: SessionMessage.ID.fromEvent(fixture.first.id) },
       groups: [],
@@ -513,10 +513,10 @@ it.effect("infrastructure invalidation failure is a defect AFTER commit, never a
       ...fixture.batch,
       records: [{ id: "a", kind: "carrier", anchor: SessionMessage.ID.fromEvent(fixture.first.id), text: "summary" }],
     }
-    expect(Exit.isFailure(yield* fixture.commits.commit("plugin", fixture.id, batch).pipe(Effect.exit))).toBe(true)
+    expect(Exit.isFailure(yield* fixture.commits.commit("icm", fixture.id, batch).pipe(Effect.exit))).toBe(true)
     expect((yield* fixture.store.session(fixture.id))!.revision).toBeGreaterThan(batch.base)
     expect((yield* fixture.store.records(fixture.id)).map((record) => record.id)).toEqual(["a"])
-    expect(yield* fixture.commits.commit("plugin", fixture.id, batch)).toEqual({
+    expect(yield* fixture.commits.commit("icm", fixture.id, batch)).toEqual({
       ok: false,
       rejected: [{ code: "stale-base" }],
     })

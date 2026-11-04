@@ -85,7 +85,7 @@ export const sources: readonly { readonly file: string; readonly cases: readonly
 export const contracts = sources.flatMap((source) =>
   source.cases.filter((item) => item.slice === "M1c").map((item) => ({ ...item, file: source.file })),
 )
-export const caller = "c0-m1c-plugin"
+export const caller = "icm"
 type Seed = Effect.Success<ReturnType<typeof ContextFixture.seed>>
 
 /** Both the source of lifecycle inputs and the seeding instrument: native split-part raw read plus SQL seqs. */

@@ -119,7 +119,7 @@ const setup = Effect.fn(function* (originalText = "long original content") {
     labels: LabelTemplate | null = null,
     owns = () => Effect.succeed(true),
   ) =>
-    owners.register("fixture", {
+    owners.register("icm", {
       owner: "icm",
       api: 1,
       owns,
@@ -205,7 +205,7 @@ it.effect("XR-1 import after a cached no still reconciles and pre-renders the ne
     expect(checked.owns).toBe(1)
     expect(f.before).toHaveLength(0)
     expect(f.projects).toHaveLength(0)
-    const imported = yield* f.commits.commit("fixture", f.session.id, {
+    const imported = yield* f.commits.commit("icm", f.session.id, {
       base: 0,
       author: { kind: "import", anchor: SessionMessage.ID.fromEvent(f.original.id) },
       records: [],
@@ -234,7 +234,7 @@ it.effect("M2 assembly imports a frozen map, prepares and floors it, then meters
     const first = SessionMessage.ID.fromEvent(f.original.id)
     const kept = SessionMessage.ID.fromEvent(second.id)
     yield* f.register({}, template)
-    const imported = yield* f.commits.commit("fixture", f.session.id, {
+    const imported = yield* f.commits.commit("icm", f.session.id, {
       base: 0,
       author: { kind: "import", anchor: kept },
       records: [
@@ -415,7 +415,7 @@ it.effect("a state-only context-hook commit does not relabel the revision of the
     yield* f.hooks.register("session", "context", () =>
       Effect.gen(function* () {
         const state = (yield* f.store.session(f.session.id))!
-        const committed = yield* f.commits.commit("fixture", f.session.id, {
+        const committed = yield* f.commits.commit("icm", f.session.id, {
           base: state.revision,
           author: { kind: "preparation" },
           records: [],
@@ -501,7 +501,7 @@ it.effect("a state-only preRender commit leaves the actual cache-hold epoch unch
         const epoch = f.holds.epoch(f.session.id)
         expect(epoch).toBeDefined()
         expect(
-          (yield* f.commits.commit("fixture", f.session.id, {
+          (yield* f.commits.commit("icm", f.session.id, {
             base: facts.revision,
             author: { kind: "preparation" },
             records: [],

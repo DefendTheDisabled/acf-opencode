@@ -87,7 +87,7 @@ it.effect(
       const events: string[] = []
       yield* f.plugins.activate([
         {
-          id: "assembly-owner",
+          id: "icm",
           revision: "1",
           effect: (ctx) =>
             Effect.gen(function* () {
@@ -123,7 +123,7 @@ it.effect(
       const domain = domains[0]!
       const owners = yield* ContextOwners.Service
       const hooks = yield* ContextHooks.Service
-      expect(owners.owned("assembly-owner", "icm")).toBe(true)
+      expect(owners.owned("icm", "icm")).toBe(true)
       const first = yield* f.load()
       expect(claims).toEqual([f.session.id])
       const state = (yield* ContextStore.session(f.db, f.session.id))!
@@ -194,7 +194,7 @@ it.effect("a compaction owner callback's fresh composed view sees the completed 
     const seen: Array<{ view: View; bodies: readonly PresentedMessage[] }> = []
     yield* f.plugins.activate([
       {
-        id: "compaction-owner",
+        id: "icm",
         revision: "1",
         effect: (ctx) =>
           Effect.gen(function* () {
@@ -271,7 +271,7 @@ it.effect("the Promise adapter exposes the same complete assembled domain and en
     const f = yield* setup()
     const domains: PromiseDomain[] = []
     const plugin = PluginPromise.fromPromise({
-      id: "promise-owner",
+      id: "icm",
       async setup(ctx) {
         if (!ctx.context) throw new Error("Promise plugin lacks the composed domain")
         domains.push(ctx.context)
@@ -316,7 +316,7 @@ it.effect(
       const domains: ContextDomain[] = []
       yield* f.plugins.activate([
         {
-          id: "notice-owner",
+          id: "icm",
           revision: "1",
           effect: (ctx) =>
             Effect.gen(function* () {

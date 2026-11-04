@@ -99,14 +99,14 @@ it.effect(
         { seq: 4, message: user("msg_qaf_newest", `newest ${"n".repeat(800_000)}`) },
       ]
       yield* ContextFixture.rows(host.id, rows)
-      yield* host.owners.register("qaf-compact", ContextFixture.registration({ labels: null }))
+      yield* host.owners.register("icm", ContextFixture.registration({ labels: null }))
       const enrolled = (yield* host.owners.enroll(host.input))!
       const commits = yield* ContextCommit.make(() => Effect.void).pipe(
         Effect.provideService(ContextOwners.Service, host.owners),
       )
       const carrier = "QAF BOUNDARY CARRIER IS THE OLDEST EXCHANGE"
       const replacement = "QAF PRESENTED SUMMARY STAYS THE LEAD"
-      const result = yield* commits.commit("qaf-compact", host.id, {
+      const result = yield* commits.commit("icm", host.id, {
         base: enrolled.revision,
         author: { kind: "operator" },
         records: [
