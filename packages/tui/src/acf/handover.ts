@@ -6,14 +6,14 @@ import { isRecord } from "../util/record"
 // every message the model was being shown, each marked `metadata.acf.copyOf = <original ID>`. The marks are the only
 // identity. The session's context pointer is cleared when the owner returns, and the unit still stands.
 //
-// The copies repeat what the transcript already shows above the boundary, so the transcript collapses them into one
-// line, and nothing inside the unit is offered as a fork or revert target.
+// Administrative carry rows are summarized by count, with no inner fork/revert targets. Replacements and carriers can
+// contain presented-only text; full bodies and their marks remain available in the raw JSON export.
 const marks = (message: SessionMessageInfo) => {
   const acf = message.metadata?.acf
   return isRecord(acf) ? acf : undefined
 }
 
-/** A message a handover copied in. Its original stays in the transcript above the boundary. */
+/** A materialized presentation row, not another executed conversation turn. */
 export function isCarriedCopy(message: SessionMessageInfo) {
   return typeof marks(message)?.copyOf === "string"
 }

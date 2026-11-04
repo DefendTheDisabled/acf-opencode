@@ -124,7 +124,13 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
         .then(async () => {
           if (sessionID() !== id) return
           rebuild()
-          // Restoration waits for complete boundary groups so saved group IDs resolve.
+          // A saved handover anchor can be behind a page of hidden copies. Join the existing read-in before
+          // reporting synchronization, just as complete groups must precede scroll restoration.
+          while (sessionID() === id && data.session.message.more(id)) {
+            const oldest = data.session.message.list(id)[0]
+            if (!oldest || !isCarriedCopy(oldest)) break
+            await data.session.message.loadMore(id)
+          }
           await completeGroupBoundary({
             rows,
             messages: () => data.session.message.list(id).length,
@@ -360,7 +366,7 @@ export function reduceSessionRows(
   turnTokens = false,
   verbosity: Verbosity = defaultVerbosity,
 ) {
-  // A handover's copies repeat what the transcript shows above its boundary: one row after the boundary stands for them.
+  // Administrative carry rows have one counted line and no inner targets; presented-only text remains in raw export.
   const units = handoverUnits(stored)
   const messages = stored.filter((message) => !isCarriedCopy(message))
   const isInput = (message: SessionMessageInfo) => inputs.has(message.id)

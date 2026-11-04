@@ -144,7 +144,7 @@ import { SessionGroupView } from "./group-view"
 import { useEntryAnchor } from "./anchor-view"
 import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
-import { isSentPrompt } from "../../acf/handover"
+import { isCarriedCopy, isSentPrompt } from "../../acf/handover"
 import { HandoverCarried } from "../../acf/handover-view"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
@@ -4250,6 +4250,7 @@ export function formatSessionTranscript(
   // ACF CP-ocp-070 (UI-19): with session.timestamps "show", each heading carries the wall clock.
   const at = (time: number | undefined) => (timestamps && time ? ` · ${Locale.datetime(time)}` : "")
   const body = messages.flatMap((message) => {
+    if (isCarriedCopy(message)) return []
     if (message.type === "user") return [`## User${at(message.time.created)}\n\n${message.text}`]
     if (message.type === "shell")
       return [`## Shell\n\n\`\`\`\n$ ${message.command}\n${message.output?.output ?? ""}\n\`\`\``]

@@ -8,7 +8,8 @@ import {
   isSentPrompt,
 } from "../../../src/acf/handover"
 import { messageBoundaryIDs, reduceSessionRows } from "../../../src/routes/session/rows"
-import { boundary, carried, handoverHistory, ids, originals } from "../../fixture/handover"
+import { formatSessionTranscript } from "../../../src/routes/session"
+import { boundary, carried, handoverHistory, ids, ordinaryHistory, originals } from "../../fixture/handover"
 
 // CP-ocp-097 17.4: a handover's copies collapse under their boundary, and nothing inside the unit is a target.
 
@@ -224,4 +225,44 @@ test("names the number of messages carried over", () => {
   expect(carriedOverLine(7)).toBe("7 messages carried over from context management")
   expect(carriedOverLine(2)).toBe("2 messages carried over from context management")
   expect(carriedOverLine(1)).toBe("1 message carried over from context management")
+})
+
+const session = {
+  id: "ses_handover",
+  title: "Handover",
+  projectID: "proj_test",
+  location: { directory: "/fixture" },
+  cost: 0,
+  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  time: { created: 0, updated: 0 },
+}
+
+test("human-readable export keeps genuine turns without unmarked carry copies or changing raw JSON", () => {
+  const messages = handoverHistory({ after: true, suffix: " presented-only copy" })
+  const raw = JSON.stringify(messages)
+  const text = formatSessionTranscript(session, messages, true)
+
+  expect(text.match(/^## User$/gm)?.length).toBe(3)
+  expect(text.match(/^## Assistant$/gm)?.length).toBe(3)
+  expect(text).toContain("Plan the migration")
+  expect(text).toContain("Reply after handover")
+  expect(text).not.toContain("presented-only copy")
+  expect(JSON.stringify(messages)).toBe(raw)
+  expect(raw).toContain('"copyOf":"msg_a01"')
+})
+
+test("human-readable export preserves ordinary turns with unrelated or lookalike metadata", () => {
+  const messages = [
+    ...ordinaryHistory(),
+    mark(user("metadata", "Numeric lookalike"), { copyOf: 5 }),
+    { ...user("other", "Unrelated metadata"), metadata: { copyOf: "not-an-acf-mark" } },
+  ]
+  const text = formatSessionTranscript(session, messages, true)
+
+  expect(text.match(/^## User$/gm)?.length).toBe(4)
+  expect(text.match(/^## Assistant$/gm)?.length).toBe(2)
+  expect(text).toContain("Numeric lookalike")
+  expect(text).toContain("Unrelated metadata")
+  expect(text).toContain("First answer text")
+  expect(text).toContain("Second answer text")
 })

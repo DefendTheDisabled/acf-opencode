@@ -1,13 +1,16 @@
 import { expect, test } from "bun:test"
+import { ScrollBoxRenderable, type Renderable } from "@opentui/core"
 import type { SessionMessageInfo } from "@opencode/client"
+import { mkdir } from "node:fs/promises"
 import { takeDraft } from "../src/component/prompt/draft-stash"
 import { createAppFixture } from "./fixture/app"
+import { tmpdir } from "./fixture/fixture"
 import { answer, boundary, handoverHistory, ids, ordinaryHistory, prompt } from "./fixture/handover"
 import { directory, json } from "./fixture/tui-client"
 
 // CP-ocp-097 17.4 "The handover unit": the TUI shows a handover's copies collapsed under their boundary and offers no
 // fork or revert target inside the unit. A copy's text differs from its original's by COPY where a test must tell them
-// apart on screen; the transcript test uses identical text, as Core writes it.
+// apart on screen; this fixture's transcript test uses identical presented text in both rows.
 const COPY = " (copy)"
 const LINE = "7 messages carried over from context management"
 // What a test waits for before it acts: the boundary's summary, which code without the collapse shows too, so that
@@ -249,4 +252,111 @@ test("a long history without a handover is read one page, as always", async () =
   await Bun.sleep(400)
 
   expect(app.reads.length).toBe(1)
+}, 20000)
+
+test("a refreshed inactive tab restores its saved handover anchor after delayed prefix read-in", async () => {
+  await using state = await tmpdir()
+  const other = { ...session, id: "ses_other", title: "Other session" }
+  for (const id of [session.id, other.id]) takeDraft(id)
+  await mkdir(`${state.path}/test/tui`, { recursive: true })
+  await Bun.write(
+    `${state.path}/test/tui/tabs.json`,
+    JSON.stringify({ global: { tabs: [{ sessionID: session.id }, { sessionID: other.id }], unread: {} }, cwd: {} }),
+  )
+  const messages = handoverHistory({
+    after: true,
+    filler: 25,
+    summary: `${SUMMARY}\n${Array.from({ length: 35 }, (_, index) => `Checkpoint detail ${index + 1}`).join("\n")}`,
+  }).toReversed()
+  const gate = Promise.withResolvers<void>()
+  const requested = Promise.withResolvers<void>()
+  const hold = { active: false }
+  const reads: string[] = []
+  await using app = await createAppFixture({
+    width: 112,
+    height: 24,
+    state: state.path,
+    config: { animations: false, tabs: { enabled: true, scope: "global" } },
+    args: { sessionID: session.id },
+    fetch: async (url) => {
+      if (url.pathname === "/api/session") return json({ data: [session, other], cursor: {} })
+      if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
+      if (url.pathname === `/api/session/${other.id}`) return json({ data: other })
+      if (url.pathname === `/api/session/${other.id}/message`)
+        return json({ data: [prompt("msg_other", "Other session content", 0)], cursor: {} })
+      if (/^\/api\/session\/[^/]+\/(inbox|permission)$/.test(url.pathname)) return json({ data: [], cursor: {} })
+      if (url.pathname !== `/api/session/${session.id}/message`) return undefined
+      const cursor = url.searchParams.get("cursor")
+      reads.push(cursor ?? "first")
+      if (cursor && hold.active) {
+        requested.resolve()
+        await gate.promise
+      }
+      const start = Number(cursor ?? 0)
+      const end = start + Number(url.searchParams.get("limit"))
+      return json({ data: messages.slice(start, end), cursor: end < messages.length ? { next: String(end) } : {} })
+    },
+  })
+  const viewport = () => {
+    const find = (node: Renderable): ScrollBoxRenderable | undefined =>
+      node instanceof ScrollBoxRenderable && node.findDescendantById(ids.after)
+        ? node
+        : node.getChildren().map(find).find(Boolean)
+    const scroll = find(app.renderer.root)
+    if (!scroll) throw new Error("Missing handover transcript viewport")
+    return scroll
+  }
+  const offset = () =>
+    app
+      .captureCharFrame()
+      .split("\n")
+      .findIndex((line) => line.includes(SUMMARY)) - viewport().viewport.y
+  try {
+    await app.waitForFrame((frame) => frame.includes("Reply after handover"))
+    await app.waitFor(() => reads.length >= 2)
+    await app.waitForVisualIdle()
+    const scroll = viewport()
+    scroll.scrollTo(0)
+    for (const _ of Array.from({ length: 30 })) {
+      await app.waitForVisualIdle()
+      if (app.captureCharFrame().includes(SUMMARY)) break
+      scroll.scrollBy(1)
+    }
+    expect(app.captureCharFrame()).toContain(SUMMARY)
+    scroll.scrollTo(scroll.scrollTop + offset())
+    await app.waitForVisualIdle()
+    const saved = offset()
+    expect(saved).toBe(0)
+    expect(scroll.scrollTop).toBeLessThan(scroll.scrollHeight - scroll.viewport.height)
+
+    app.mockInput.pressKey("2", { ctrl: true })
+    await app.waitForFrame((frame) => frame.includes("Other session content"))
+    const before = reads.length
+    hold.active = true
+    // A late post-commit notification refreshes the cached inactive transcript to its newest raw page only.
+    app.events.emit({
+      id: "evt_handover_refresh",
+      type: "session.context.handover",
+      created: 100,
+      data: { sessionID: session.id },
+    })
+    await app.waitFor(() => reads.length > before)
+    await app.waitForVisualIdle()
+    app.mockInput.pressKey("1", { ctrl: true })
+    await requested.promise
+    await app.waitForVisualIdle({ quietFrames: 3 })
+    gate.resolve()
+    // Both the correct anchor and the old bottom fallback have a visible marker after the page arrives.
+    expect(
+      await until(() => {
+        const frame = app.captureCharFrame()
+        return frame.includes(SUMMARY) || frame.includes("32 messages carried over from context management")
+      }),
+    ).toBe(true)
+    await app.waitForVisualIdle({ quietFrames: 3 })
+    expect(offset()).toBe(saved)
+    expect(viewport().scrollTop).toBeLessThan(viewport().scrollHeight - viewport().viewport.height)
+  } finally {
+    gate.resolve()
+  }
 }, 20000)
