@@ -222,7 +222,7 @@ describe("enabled native runner cache-hold wiring", () => {
             sessionID: current.root.id,
             text: "original context-floor target",
           })
-          yield* (yield* ContextOwners.Service).register("fixture", {
+          yield* (yield* ContextOwners.Service).register("icm", {
             owner: "icm",
             api: 1,
             owns: (id) => Effect.succeed(id === current.root.id),

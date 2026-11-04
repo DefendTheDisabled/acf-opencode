@@ -10860,7 +10860,7 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     yield* configure({ ...PAIR, repeat: 1 })
     const owners = yield* ContextOwners.Service
     const seen: Array<{ sessionID: Session.ID; agent: Agent.ID; model: Model.Ref }> = []
-    yield* owners.register("m1b", ContextFixture.registration({
+    yield* owners.register("icm", ContextFixture.registration({
       labels: contextTemplate,
       owns: (id, agent, model) => Effect.sync(() => {
         seen.push({ sessionID: id, agent, model })
@@ -11700,7 +11700,7 @@ for (const probe of ["control", "read", "write"] as const)
             yield* s.bus.publish(SessionEvent.Renamed, { sessionID, title: "write during owns" })
           }).pipe(Effect.forkChild)
         : undefined
-      const registration = yield* owners.register("m1b-audit", ContextFixture.registration({
+      const registration = yield* owners.register("icm", ContextFixture.registration({
         labels: contextTemplate,
         owns: () => Effect.gen(function* () {
           if (probe === "read")
