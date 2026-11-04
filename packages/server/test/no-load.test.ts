@@ -17,8 +17,9 @@ import { createRoutes } from "../src/routes"
 
 const credentials = { authorization: `Basic ${btoa("opencode:secret")}` }
 const marked = { ...credentials, "x-opencode-no-load": "1" }
-const unloaded = { status: 503, body: { state: "unloaded" }, echo: null }
-const unsupported = { status: 400, body: { state: "unsupported" }, echo: null }
+// A marked response handled by a seam acknowledges the marker whatever its status; `echo` is that response header.
+const unloaded = { status: 503, body: { state: "unloaded" }, echo: "1" }
+const unsupported = { status: 400, body: { state: "unsupported" }, echo: "1" }
 const query = (directory: string) => new URLSearchParams({ "location[directory]": directory }).toString()
 
 const start = Effect.fnUntraced(function* (
@@ -93,12 +94,12 @@ it.live(
       expect(ordinary).toMatchObject({ status: 200, echo: null })
       expect(t.boots.count).toBe(1)
 
-      // The same payload for the exact, trailing-separator and dot-segment spellings and for the header form.
+      // The same payload, now acknowledged, for the exact, trailing-separator and dot-segment spellings and the header form.
       for (const directory of [loaded.path, loaded.path + path.sep, `${loaded.path}${path.sep}.`]) {
-        expect(yield* t.agents(directory, marked)).toEqual(ordinary)
+        expect(yield* t.agents(directory, marked)).toEqual({ ...ordinary, echo: "1" })
       }
       const header = { ...marked, "x-opencode-directory": encodeURIComponent(loaded.path) }
-      expect(yield* t.request("/api/agent", header)).toEqual(ordinary)
+      expect(yield* t.request("/api/agent", header)).toEqual({ ...ordinary, echo: "1" })
       expect(t.boots.count).toBe(1)
 
       // A cold directory and a confusable sibling that exists on disk answer unloaded without a boot.
@@ -112,7 +113,11 @@ it.live(
 
       // Ordinary reads keep their native error mapping; the marker never looks the directory up.
       const missing = path.join(cold.path, "missing")
-      expect(yield* t.agents(missing)).toMatchObject({ status: 404, body: { _tag: "LocationNotFoundError" } })
+      expect(yield* t.agents(missing)).toMatchObject({
+        status: 404,
+        body: { _tag: "LocationNotFoundError" },
+        echo: null,
+      })
       const settled = t.boots.count
       expect(yield* t.agents(missing, marked)).toEqual(unloaded)
       expect(t.boots.count).toBe(settled)
@@ -147,16 +152,18 @@ it.live(
   20_000,
 )
 
-it.live("keeps authentication outside the marker branch and echoes support only for version 1", () =>
+it.live("keeps authentication outside the seams; acknowledges only version 1 and only where interpreted", () =>
   Effect.gen(function* () {
     const t = yield* start()
     const cold = yield* tmpdirScoped("opencode-no-load-cold-")
+    // The safe info probe is unchanged: version 1 is acknowledged, any other value or none stays silent.
     const ordinary = yield* t.request("/api/info", credentials)
     expect(ordinary).toMatchObject({ status: 200, echo: null })
     expect(yield* t.request("/api/info", marked)).toEqual({ ...ordinary, echo: "1" })
     for (const value of ["2", ""]) {
       expect(yield* t.request("/api/info", { ...credentials, "x-opencode-no-load": value })).toEqual(ordinary)
     }
+    // Authorization runs outside every seam, so a 401 never interprets the marker and carries no acknowledgment.
     const refused: Array<Record<string, string>> = [
       { "x-opencode-no-load": "1" },
       { authorization: `Basic ${btoa("opencode:wrong")}`, "x-opencode-no-load": "1" },
@@ -165,6 +172,10 @@ it.live("keeps authentication outside the marker branch and echoes support only 
       expect(yield* t.request("/api/info", headers)).toMatchObject({ status: 401, echo: null })
       expect(yield* t.agents(cold.path, headers)).toMatchObject({ status: 401, echo: null })
     }
+    // Route families that never interpret the marker stay unacknowledged, writes included.
+    expect(yield* t.request("/api/session/active", marked)).toMatchObject({ status: 200, echo: null })
+    const write = yield* t.request("/api/session", marked, "POST", { location: { directory: cold.path } })
+    expect(write).toMatchObject({ status: 200, echo: null })
     expect(t.boots.count).toBe(0)
   }),
 )
@@ -186,8 +197,8 @@ it.live(
       expect(borrowed.pollUnsafe()).toBeUndefined()
       yield* Deferred.succeed(release, undefined)
       const ordinary = yield* Fiber.join(first)
-      expect(ordinary.status).toBe(200)
-      expect(yield* Fiber.join(borrowed)).toEqual(ordinary)
+      expect(ordinary).toMatchObject({ status: 200, echo: null })
+      expect(yield* Fiber.join(borrowed)).toEqual({ ...ordinary, echo: "1" })
       expect(t.boots.count).toBe(1)
     }),
   20_000,
@@ -230,18 +241,19 @@ it.live(
       const before = { ...calls }
 
       const read = yield* t.request(`/api/session/${id}`, marked)
-      expect(read).toMatchObject({ status: 200, echo: null })
+      expect(read).toMatchObject({ status: 200, echo: "1" })
       expect(calls).toEqual(before)
 
-      expect(yield* t.request(`/api/session/${id}`, credentials)).toEqual(read)
+      expect(yield* t.request(`/api/session/${id}`, credentials)).toEqual({ ...read, echo: null })
       expect(calls).toEqual({ live: before.live + 1, provide: before.provide + 1 })
 
       const after = { ...calls }
       expect(yield* t.request(`/api/session/${id}`, { ...credentials, "x-opencode-no-load": "2" })).toEqual(unsupported)
-      expect(yield* t.request(`/api/session/${Session.ID.create()}`, marked)).toMatchObject({
-        status: 404,
-        body: { _tag: "SessionNotFoundError" },
-      })
+      // The native 404 is acknowledged only when the read was marked.
+      const missing = `/api/session/${Session.ID.create()}`
+      const notFound = { status: 404, body: { _tag: "SessionNotFoundError" } }
+      expect(yield* t.request(missing, marked)).toMatchObject({ ...notFound, echo: "1" })
+      expect(yield* t.request(missing, credentials)).toMatchObject({ ...notFound, echo: null })
       expect(calls).toEqual(after)
     }),
   20_000,

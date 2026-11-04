@@ -33,7 +33,7 @@ import {
 } from "@opencode/protocol/errors"
 import { AbsolutePath } from "@opencode/core/schema"
 import { locationErrors } from "../location"
-import { noLoadMarker, unsupported } from "../no-load"
+import { echoSupport, noLoadMarker, unsupported } from "../no-load"
 import { failedMessageDecode, failedRestore, missingMessage, missingSession } from "./session-error"
 
 function missingForm(id: Form.ID) {
@@ -179,6 +179,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         Effect.fn(function* (ctx) {
           const request = yield* HttpServerRequest.HttpServerRequest
           const marker = noLoadMarker(request)
+          if (marker !== undefined) yield* echoSupport
           if (marker !== undefined && marker !== "1") return unsupported()
           return {
             data: yield* session

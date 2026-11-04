@@ -511,6 +511,14 @@ export interface UI {
     current(): { readonly name: string; readonly sessionID: string } | undefined
   }
   readonly tabs: {
+    /** Opens/focuses a TUI-local tab; matching plugin/name/JSON data reuses it (title ignored).
+     * Shown tabs follow same-plugin navigation, retaining JSON copies. Not persisted; false when tabs are disabled. */
+    openRoute(destination: Extract<Destination, { readonly type: "plugin" }>): boolean
+    /** This TUI's watched saved layout, not live-client presence. May include deleted IDs and unused directory strips. */
+    scopes(): {
+      readonly global: readonly string[]
+      readonly cwd: Readonly<Record<string, readonly string[]>>
+    }
     /** Returns whether session tabs are enabled for this TUI. */
     enabled(): boolean
     /** Returns the currently open root-session tabs. Reactive when read in a Solid computation. */
@@ -528,7 +536,7 @@ export interface UI {
     focus(sessionID: string): boolean
     /** Moves an open tab to an index and returns false when it is not open. */
     move(sessionID: string, index: number): boolean
-    /** Closes an open tab, or the active tab when omitted, and returns false when no tab matched. */
+    /** Closes a session tab, or the active session tab when omitted; false when none matched (including on plugin tabs). */
     close(sessionID?: string): boolean
   }
   readonly model: {

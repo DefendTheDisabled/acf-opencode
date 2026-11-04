@@ -90,7 +90,7 @@ export function reopenSessionTab(stack: readonly ClosedSessionTab[], tabs: reado
   return { stack: remaining, tabs: undefined, sessionID: undefined }
 }
 
-export function moveSessionTab(tabs: SessionTab[], sessionID: string, index: number): SessionTab[] {
+export function moveSessionTab<T extends SessionTab>(tabs: T[], sessionID: string, index: number): T[] {
   const from = tabs.findIndex((tab) => tab.sessionID === sessionID)
   const to = Math.max(0, Math.min(tabs.length - 1, index))
   if (from === -1 || from === to) return tabs

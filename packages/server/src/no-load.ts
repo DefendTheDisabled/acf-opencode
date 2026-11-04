@@ -12,7 +12,7 @@ export const unloaded = () => HttpServerResponse.jsonUnsafe({ state: "unloaded" 
 
 export const unsupported = () => HttpServerResponse.jsonUnsafe({ state: "unsupported" }, { status: 400 })
 
-// Registered by an authenticated handler; only a 200 may confirm support.
+// Acknowledges that this request honored no-load, not that it succeeded; marked seams register it before any refusal.
 export const echoSupport = HttpEffect.appendPreResponseHandler((_request, response) =>
-  Effect.succeed(response.status === 200 ? HttpServerResponse.setHeader(response, NO_LOAD_HEADER, "1") : response),
+  Effect.succeed(HttpServerResponse.setHeader(response, NO_LOAD_HEADER, "1")),
 )

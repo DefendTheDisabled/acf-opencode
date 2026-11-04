@@ -9,7 +9,7 @@ import { Effect, Layer, Option, Schema } from "effect"
 import { HttpServerRequest } from "effect/http"
 import { HttpApiMiddleware } from "effect/http-api"
 import { missingSession } from "./handlers/session-error"
-import { noLoadMarker, unloaded, unsupported } from "./no-load"
+import { echoSupport, noLoadMarker, unloaded, unsupported } from "./no-load"
 
 export type LocationServices = Layer.Success<ReturnType<(typeof LocationServiceMap.Service)["get"]>>
 
@@ -97,6 +97,7 @@ export const layer = Layer.effect(
         const marker = noLoadMarker(request)
         if (marker === undefined)
           return yield* effect.pipe(Effect.provide(locations.get(requestRef(request))), locationErrors)
+        yield* echoSupport
         // CP-ocp-098: header-bearing requests only borrow a Location that exists; a miss never reaches the loader.
         const explicit =
           new URL(request.url, "http://localhost").searchParams.get("location[directory]") ||

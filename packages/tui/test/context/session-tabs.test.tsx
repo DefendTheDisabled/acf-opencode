@@ -3,16 +3,17 @@ import { expect, test } from "bun:test"
 import type { OpenCodeEvent } from "@opencode/client"
 import { testRender } from "@opentui/solid"
 import { mkdirSync, watch } from "fs"
+import { createComputed, createRoot } from "solid-js"
 import path from "path"
 import { ConfigProvider, useConfig } from "../../src/config"
 import { ClientProvider, useClient } from "../../src/context/client"
 import { DataProvider, useData } from "../../src/context/data"
 import { LocationProvider } from "../../src/context/location"
-import { RouteProvider, useRoute } from "../../src/context/route"
+import { RouteProvider, useRoute, type PluginRoute, type Route } from "../../src/context/route"
 import { TuiAppProvider } from "../../src/context/runtime"
 import { SessionTabsProvider, useSessionTabs } from "../../src/context/session-tabs"
 import { NEW_SESSION_TAB_TITLE } from "../../src/context/session-tabs-model"
-import { StorageProvider, useStorage } from "../../src/context/storage"
+import { createStorage, StorageProvider, useStorage } from "../../src/context/storage"
 import { createApi, createEventStream, createFetch, directory, json } from "../fixture/tui-client"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { tmpdir } from "../fixture/fixture"
@@ -65,6 +66,8 @@ async function renderSessionTabs(
   }
   const events = createEventStream()
   const sessions: string[] = []
+  // Every request the client made, to see which IDs reached the server at all.
+  const requests: string[] = []
   const views: string[] = []
   const viewWatermarks: number[] = []
   const locations: string[] = []
@@ -73,6 +76,7 @@ async function renderSessionTabs(
     Object.entries(options?.sessionTimes ?? {}).map(([sessionID, time]) => [sessionID, { ...time }]),
   )
   const calls = createFetch(async (url, request) => {
+    requests.push(`${request.method} ${url.pathname}${url.search}`)
     if (url.pathname === "/api/location") {
       const requested = url.searchParams.get("location[directory]") ?? directory
       locations.push(requested)
@@ -190,6 +194,7 @@ async function renderSessionTabs(
     route,
     data,
     sessions,
+    requests,
     views,
     viewWatermarks,
     locations,
@@ -826,6 +831,464 @@ test("add inherits the current session location when configured", async () => {
     setup.tabs.add()
     expect(setup.route.data).toEqual({ type: "home", location: { directory: worktree } })
   } finally {
+    await setup.destroy()
+  }
+})
+
+// CP-ocp-100: plugin-route tabs live beside the saved session tabs, in this provider's memory. Their keys (plugin:<n>)
+// are presentation-only: they appear in the combined strip view and nowhere a session ID is used.
+//
+// The routes are shaped like ISC's console pages: nested objects without ID keys, which the route store reconciles in
+// place instead of replacing, so a tab that kept one of them would see another tab's values written into it.
+type Setup = Awaited<ReturnType<typeof renderSessionTabs>>
+
+function jobRoute(job: string, extra: Record<string, unknown> = {}, title = `Job ${job}`): PluginRoute {
+  return {
+    type: "plugin",
+    id: "fixture.owner",
+    name: "job",
+    title,
+    data: { job, ...extra, archive: false, returnRoute: { type: "session", sessionID: "first" } },
+  }
+}
+
+// The route on screen, as plain data.
+function shown(setup: Setup): unknown {
+  return JSON.parse(JSON.stringify(setup.route.data))
+}
+
+// Opens a plugin tab, which also shows it, and returns its key.
+function openJob(setup: Setup, route: PluginRoute) {
+  expect(setup.tabs.openPlugin(route)).toBe(true)
+  return setup.tabs.strip.current()!
+}
+
+// The plugin tabs as the strip holds them, in order: their key, title and the route each one retains.
+function pluginTabs(setup: Setup) {
+  return setup.tabs.strip
+    .tabs()
+    .flatMap((tab) =>
+      "route" in tab ? [{ key: tab.sessionID, title: tab.title, route: JSON.parse(JSON.stringify(tab.route)) }] : [],
+    )
+}
+
+const stripKeys = (setup: Setup) => setup.tabs.strip.tabs().map((tab) => tab.sessionID)
+
+type SavedTabs = {
+  global: { tabs: { sessionID: string; title?: string }[]; unread: Record<string, unknown> }
+  cwd: Record<string, { tabs: { sessionID: string; title?: string }[]; unread: Record<string, unknown> }>
+}
+
+// Writes saved layouts before a TUI starts. Titles equal the IDs, so loading a layout changes none of it.
+async function seedTabs(state: string, saved: { global: string[]; cwd: Record<string, string[]> }) {
+  const file = path.join(state, "test", "tui", "tabs.json")
+  const strip = (ids: string[]) => ({ tabs: ids.map((sessionID) => ({ sessionID, title: sessionID })), unread: {} })
+  mkdirSync(path.dirname(file), { recursive: true })
+  await Bun.write(
+    file,
+    JSON.stringify({
+      global: strip(saved.global),
+      cwd: Object.fromEntries(Object.entries(saved.cwd).map(([cwd, ids]) => [cwd, strip(ids)])),
+    } satisfies SavedTabs),
+  )
+  return file
+}
+
+test("calibration: the route store rewrites route data it adopted when the next navigation arrives", async () => {
+  const setup = await renderSessionTabs("first", { home: true })
+  try {
+    const kept = jobRoute("A")
+    setup.route.navigate(kept)
+    setup.route.navigate(jobRoute("B"))
+    // The hazard the plugin tabs' three copies prevent. Without it the tests below could pass whatever the tabs do.
+    expect(kept.data).toMatchObject({ job: "B" })
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("opening and selecting same-owner plugin tabs never rewrites another tab", async () => {
+  const setup = await renderSessionTabs("first", { persisted: ["first"] })
+  try {
+    const a = openJob(setup, jobRoute("A"))
+    expect(shown(setup)).toEqual(jobRoute("A"))
+    const b = openJob(setup, jobRoute("B"))
+    expect(shown(setup)).toEqual(jobRoute("B"))
+    expect(pluginTabs(setup)).toEqual([
+      { key: a, title: "Job A", route: jobRoute("A") },
+      { key: b, title: "Job B", route: jobRoute("B") },
+    ])
+
+    setup.tabs.select(a)
+    expect(shown(setup)).toEqual(jobRoute("A"))
+    expect(setup.tabs.strip.current()).toBe(a)
+    setup.tabs.select(b)
+    expect(shown(setup)).toEqual(jobRoute("B"))
+    setup.tabs.select(a)
+    expect(shown(setup)).toEqual(jobRoute("A"))
+    expect(pluginTabs(setup).map((tab) => tab.route)).toEqual([jobRoute("A"), jobRoute("B")])
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("opening a matching JSON destination focuses its tab and ignores a title-only change", async () => {
+  const setup = await renderSessionTabs("first", { home: true })
+  try {
+    const a = openJob(setup, jobRoute("A"))
+    openJob(setup, jobRoute("B"))
+    expect(openJob(setup, jobRoute("A", {}, "Another title"))).toBe(a)
+    expect(stripKeys(setup)).toHaveLength(2)
+    expect(shown(setup)).toEqual(jobRoute("A"))
+    // A data change, unlike a title change, is a distinct destination.
+    expect(openJob(setup, jobRoute("A", { archiveView: true }))).not.toBe(a)
+    expect(stripKeys(setup)).toHaveLength(3)
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("opening from a live store proxy keeps a snapshot of it", async () => {
+  const setup = await renderSessionTabs("first", { persisted: ["first"] })
+  try {
+    setup.route.navigate(jobRoute("X"))
+    // router.current() hands a plugin the store itself, and a spread of it still holds the store's live nested data.
+    const live = { ...setup.route.data, title: "Job X" } as PluginRoute
+    const x = openJob(setup, live)
+    openJob(setup, jobRoute("Y"))
+    setup.tabs.select(x)
+    expect(shown(setup)).toEqual(jobRoute("X"))
+    expect(pluginTabs(setup).map((tab) => tab.route)).toEqual([jobRoute("X"), jobRoute("Y")])
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("a job its plugin moves in place keeps the new route when the tab is left and shown again", async () => {
+  const setup = await renderSessionTabs("first", { persisted: ["first"] })
+  try {
+    const a = openJob(setup, jobRoute("A"))
+    const b = openJob(setup, jobRoute("B"))
+    setup.tabs.select(a)
+    const plan = () => jobRoute("A", { view: "plan" }, "Plan A")
+    // The plugin's own router.navigate: same owner and name, new title and data.
+    setup.route.navigate(plan())
+    expect(setup.tabs.strip.current()).toBe(a)
+    expect(pluginTabs(setup).map((tab) => [tab.key, tab.title])).toEqual([
+      [a, "Plan A"],
+      [b, "Job B"],
+    ])
+
+    setup.tabs.select(b)
+    expect(shown(setup)).toEqual(jobRoute("B"))
+    setup.tabs.select(a)
+    expect(shown(setup)).toEqual(plan())
+    expect(pluginTabs(setup).map((tab) => tab.route)).toEqual([plan(), jobRoute("B")])
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test.each(["home", "session", "plugin"] as const)(
+  "leaving for %s clears the selection, so later in-place navigation rewrites no tab",
+  async (leave) => {
+    const setup = await renderSessionTabs("first", { persisted: ["first"] })
+    try {
+      const destinations: Record<typeof leave, Route> = {
+        home: { type: "home" },
+        session: { type: "session", sessionID: "first" },
+        plugin: { type: "plugin", id: "fixture.other", name: "job", title: "Other", data: { job: "O" } },
+      }
+      const a = openJob(setup, jobRoute("A"))
+      expect(setup.tabs.strip.current()).toBe(a)
+
+      setup.route.navigate(destinations[leave])
+      // The owner's page, entered in place and not through a tab.
+      setup.route.navigate(jobRoute("C", {}, "Ordinary C"))
+      expect(setup.tabs.strip.current()).toBeUndefined()
+      expect(pluginTabs(setup)).toEqual([{ key: a, title: "Job A", route: jobRoute("A") }])
+
+      setup.tabs.select(a)
+      expect(shown(setup)).toEqual(jobRoute("A"))
+      expect(setup.tabs.strip.current()).toBe(a)
+    } finally {
+      await setup.destroy()
+    }
+  },
+)
+
+test("openPlugin opens nothing and navigates nowhere while tabs are off", async () => {
+  const setup = await renderSessionTabs("first", { tabsEnabled: false })
+  try {
+    const before = shown(setup)
+    expect(setup.tabs.openPlugin(jobRoute("A"))).toBe(false)
+    expect(shown(setup)).toEqual(before)
+    expect(setup.tabs.strip.tabs()).toEqual([])
+
+    // Control: the same call opens a tab once tabs are on.
+    await setup.setTabsEnabled(true)
+    expect(setup.tabs.openPlugin(jobRoute("A"))).toBe(true)
+    expect(shown(setup)).toEqual(jobRoute("A"))
+    expect(pluginTabs(setup)).toHaveLength(1)
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("native selection, cycling and close treat plugin tabs as the tabs after the sessions", async () => {
+  const setup = await renderSessionTabs("first", { persisted: ["first", "second"] })
+  try {
+    const a = openJob(setup, jobRoute("A"))
+    const b = openJob(setup, jobRoute("B"))
+    const c = openJob(setup, jobRoute("C"))
+    const order = ["first", "second", a, b, c]
+    expect(stripKeys(setup)).toEqual(order)
+
+    // The session-only reads stay session-only, and a plugin tab has no session status.
+    expect(setup.tabs.tabs().map((tab) => tab.sessionID)).toEqual(["first", "second"])
+    expect(setup.tabs.current()).toBeUndefined()
+    const idle = { unread: undefined, promptPulse: 0, attention: false, busy: false, renaming: false } as const
+    expect(setup.tabs.status(a)).toEqual(idle)
+    expect(setup.tabs.strip.status(c)).toEqual(idle)
+
+    // Numbered selection counts across both groups; a number past the last tab selects nothing.
+    order.forEach((key, index) => {
+      setup.tabs.selectIndex(index)
+      expect(setup.tabs.strip.current()).toBe(key)
+    })
+    setup.tabs.selectIndex(order.length)
+    expect(setup.tabs.strip.current()).toBe(c)
+
+    // Cycling walks the same order and wraps at both ends.
+    setup.tabs.cycle(1)
+    expect(setup.tabs.strip.current()).toBe("first")
+    setup.tabs.cycle(-1)
+    expect(setup.tabs.strip.current()).toBe(c)
+    setup.tabs.cycle(-1)
+    expect(setup.tabs.strip.current()).toBe(b)
+
+    // Closing the tab on screen selects its next neighbour; closing one in the background selects nothing.
+    setup.tabs.strip.close()
+    expect(stripKeys(setup)).toEqual(["first", "second", a, c])
+    expect(setup.tabs.strip.current()).toBe(c)
+    setup.tabs.strip.close(a)
+    expect(stripKeys(setup)).toEqual(["first", "second", c])
+    expect(setup.tabs.strip.current()).toBe(c)
+    // The last tab has no next neighbour, so the previous one takes over: here the session tab before it.
+    setup.tabs.strip.close()
+    expect(stripKeys(setup)).toEqual(["first", "second"])
+    expect(setup.tabs.strip.current()).toBe("second")
+    expect(shown(setup)).toEqual({ type: "session", sessionID: "second" })
+
+    // Plugin tabs are not closed-tab history: nothing to list or reopen, where a session tab is both.
+    expect(setup.tabs.recentlyClosed()).toEqual([])
+    setup.tabs.reopen()
+    expect(shown(setup)).toEqual({ type: "session", sessionID: "second" })
+    setup.tabs.close("first")
+    await wait(() => setup.tabs.recentlyClosed().length === 1)
+    expect(setup.tabs.recentlyClosed().map((tab) => tab.sessionID)).toEqual(["first"])
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("moving keeps session tabs and plugin tabs in their own groups", async () => {
+  const setup = await renderSessionTabs("first", { persisted: ["first", "second"] })
+  try {
+    const a = openJob(setup, jobRoute("A"))
+    const b = openJob(setup, jobRoute("B"))
+    const c = openJob(setup, jobRoute("C"))
+
+    // Plugin tabs move among themselves: an index inside the session group lands on the first plugin slot.
+    setup.tabs.move(c, 0)
+    expect(stripKeys(setup)).toEqual(["first", "second", c, a, b])
+    setup.tabs.move(c, 99)
+    expect(stripKeys(setup)).toEqual(["first", "second", a, b, c])
+    setup.tabs.move(a, 3)
+    expect(stripKeys(setup)).toEqual(["first", "second", b, a, c])
+
+    // Session tabs move among themselves, in the saved list, and the plugin tabs stay after them.
+    setup.tabs.move("first", 99)
+    await wait(
+      () =>
+        setup.tabs
+          .tabs()
+          .map((tab) => tab.sessionID)
+          .join() === "second,first",
+    )
+    expect(stripKeys(setup)).toEqual(["second", "first", b, a, c])
+    await setup.flush()
+    const stored = await Bun.file(path.join(setup.state, "test", "tui", "tabs.json")).json()
+    expect(stored.cwd[directory].tabs.map((tab: { sessionID: string }) => tab.sessionID)).toEqual(["second", "first"])
+    expect(JSON.stringify(stored)).not.toContain("plugin:")
+
+    // What the strips use to keep a drag inside the group of the tab dragged.
+    expect(setup.tabs.strip.clamp(b, 0)).toBe(2)
+    expect(setup.tabs.strip.clamp(b, 4)).toBe(4)
+    expect(setup.tabs.strip.clamp("second", 99)).toBe(1)
+    expect(setup.tabs.strip.clamp("second", 0)).toBe(0)
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("plugin tabs never reach session APIs, saved tabs or closed-tab history", async () => {
+  const setup = await renderSessionTabs("first", { home: true })
+  try {
+    const file = path.join(setup.state, "test", "tui", "tabs.json")
+    const a = openJob(setup, jobRoute("A"))
+    const b = openJob(setup, jobRoute("B"))
+    setup.tabs.cycle(1)
+    setup.tabs.selectIndex(0)
+    setup.tabs.move(b, 0)
+    setup.tabs.select(b)
+    setup.tabs.status(a)
+    setup.tabs.close(a)
+    // The last tab, on screen, closes to home.
+    setup.tabs.close()
+    expect(shown(setup)).toEqual({ type: "home" })
+    expect(stripKeys(setup)).toEqual([])
+    await setup.flush()
+    await Bun.sleep(100)
+
+    expect(await Bun.file(file).exists()).toBe(false)
+    // No request carries a plugin tab's key, raw or encoded. (The fixture's own connect-time reads of the active
+    // sessions are not about tabs.)
+    const named = (request: string) =>
+      [a, b].some((key) => request.includes(key) || request.includes(encodeURIComponent(key))) ||
+      /plugin(:|%3A)/i.test(request)
+    expect(setup.requests.filter(named)).toEqual([])
+    expect(setup.tabs.recentlyClosed()).toEqual([])
+
+    // Control: a session route reaches both the saved file and the session API, so the reads above could have seen it.
+    setup.route.navigate({ type: "session", sessionID: "first" })
+    await wait(async () => await Bun.file(file).exists())
+    await wait(() => setup.requests.some((request) => request.includes("/api/session/first")))
+    await setup.flush()
+    const stored = await Bun.file(file).json()
+    expect(stored.cwd[directory].tabs.map((tab: { sessionID: string }) => tab.sessionID)).toEqual(["first"])
+    expect(JSON.stringify(stored)).not.toContain("plugin:")
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test("plugin tabs live in one provider's memory; another on the same storage never sees them", async () => {
+  await using temporary = await tmpdir()
+  const clients: Setup[] = []
+  try {
+    const first = await renderSessionTabs("shared", { state: temporary.path })
+    clients.push(first)
+    const second = await renderSessionTabs("shared", { state: temporary.path })
+    clients.push(second)
+    await wait(() => first.tabs.tabs().length === 1 && second.tabs.tabs().length === 1)
+
+    const a = openJob(first, jobRoute("A"))
+    expect(stripKeys(first)).toEqual(["shared", a])
+    // Control: a session tab the first saved reaches the second through the same storage.
+    first.tabs.open("extra")
+    await wait(() => second.tabs.tabs().some((tab) => tab.sessionID === "extra"), 2_000, "second client to see the tab")
+    expect(pluginTabs(second)).toEqual([])
+    expect(stripKeys(second)).toEqual(["shared", "extra"])
+    expect(second.route.data.type).toBe("session")
+
+    await first.flush()
+    expect(await Bun.file(path.join(temporary.path, "test", "tui", "tabs.json")).text()).not.toContain(a)
+  } finally {
+    await Promise.allSettled(clients.map((client) => client.destroy()))
+  }
+})
+
+test("scopes copies every saved strip, follows an external writer and reads without writing", async () => {
+  await using temporary = await tmpdir()
+  const foreign = "/tmp/opencode/other-worktree"
+  const added = "/tmp/opencode/added-worktree"
+  const saved = {
+    global: ["ses_global_a", "ses_global_b"],
+    cwd: { [foreign]: ["ses_foreign"], [directory]: ["first"] },
+  }
+  const file = await seedTabs(temporary.path, saved)
+  const seeded = await Bun.file(file).text()
+  const setup = await renderSessionTabs("first", { state: temporary.path, home: true })
+  let external: ReturnType<typeof createStorage> | undefined
+  try {
+    // Every stored strip: the global one, another directory's and the selected scope's own.
+    expect(setup.tabs.scopes()).toEqual(saved)
+    await wait(() => setup.data.session.get("first") !== undefined)
+
+    // The result is a copy: nothing done to it reaches the store, and every read is a new one.
+    const read = setup.tabs.scopes() as { global: string[]; cwd: Record<string, string[]> }
+    expect(read.global).not.toBe(setup.tabs.scopes().global)
+    read.global.push("mutated")
+    read.cwd[foreign]!.push("mutated")
+    delete read.cwd[directory]
+    read.cwd[added] = ["mutated"]
+    expect(setup.tabs.scopes()).toEqual(saved)
+
+    // Reading neither writes the layout nor loads the sessions of scopes this TUI does not show.
+    await setup.flush()
+    await Bun.sleep(100)
+    expect(await Bun.file(file).text()).toBe(seeded)
+    expect(setup.requests.filter((request) => /ses_global|ses_foreign/.test(request))).toEqual([])
+
+    // A writer in another process saves through the same storage; the TUI's watcher brings it in.
+    external = createStorage(temporary.path, "test")
+    const [, update] = external.storage.store<SavedTabs>("tabs", {
+      initial: { global: { tabs: [], unread: {} }, cwd: {} },
+      key: "sessionID",
+    })
+    await update((draft) => {
+      draft.global.tabs.push({ sessionID: "ses_global_c" })
+      draft.cwd[added] = { tabs: [{ sessionID: "ses_added" }], unread: {} }
+    })
+    const updated = {
+      global: [...saved.global, "ses_global_c"],
+      cwd: { ...saved.cwd, [added]: ["ses_added"] },
+    }
+    await wait(() => setup.tabs.scopes().global.includes("ses_global_c"), 2_000, "the external write")
+    expect(setup.tabs.scopes()).toEqual(updated)
+
+    // Control: a session route does write, and the file and the read both show it, so they could have shown a write above.
+    setup.route.navigate({ type: "session", sessionID: "fresh" })
+    await wait(() => setup.tabs.scopes().cwd[directory]?.includes("fresh") === true, 2_000, "the admission")
+    await setup.flush()
+    expect(await Bun.file(file).text()).not.toBe(seeded)
+    const admitted = { ...updated, cwd: { ...updated.cwd, [directory]: ["first", "fresh"] } }
+    expect(setup.tabs.scopes()).toEqual(admitted)
+
+    // Saved layout is readable whether or not tabs are shown.
+    await setup.setTabsEnabled(false)
+    expect(setup.tabs.scopes()).toEqual(admitted)
+  } finally {
+    external?.close()
+    await setup.destroy()
+  }
+})
+
+// Removal and the neighbour's selection must happen in one batch: CP-ocp-100 review of close.
+// The strip is shown only while a tab is selected, so a moment with none would hide it and rebuild it.
+test("closing the shown plugin tab hands the selection straight to its next neighbour", async () => {
+  const setup = await renderSessionTabs("first", { home: true })
+  let stop: (() => void) | undefined
+  try {
+    const a = openJob(setup, jobRoute("A"))
+    const b = openJob(setup, jobRoute("B"))
+    setup.tabs.select(a)
+    const seen: Array<string | undefined> = []
+    createRoot((dispose) => {
+      stop = dispose
+      // A synchronous observer, as the strip's own bindings are: it sees every value the selection takes.
+      createComputed(() => {
+        seen.push(setup.tabs.strip.current())
+      })
+    })
+    expect(seen).toEqual([a])
+
+    setup.tabs.close()
+    expect(setup.tabs.strip.current()).toBe(b)
+    expect(seen).toEqual([a, b])
+  } finally {
+    stop?.()
     await setup.destroy()
   }
 })

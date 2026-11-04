@@ -267,6 +267,9 @@ export function createPluginContext(input: {
         },
       },
       tabs: {
+        openRoute: (destination) =>
+          host.sessionTabs.openPlugin({ ...destination, id: "id" in destination ? destination.id : input.id }),
+        scopes: host.sessionTabs.scopes,
         enabled: host.sessionTabs.enabled,
         list: () =>
           host.sessionTabs.tabs().map((tab) => {
