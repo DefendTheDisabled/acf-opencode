@@ -142,7 +142,11 @@ it.effect("an empty managed history hands over to exactly one completed summary"
     expect(yield* perform(f)).toBe("handed-over")
     const raw = yield* all(f)
     expect(raw).toHaveLength(1)
-    expect(raw[0]).toMatchObject({ type: "compaction", status: "completed", summary: "Context management handed over to native compaction." })
+    expect(raw[0]).toMatchObject({
+      type: "compaction",
+      status: "completed",
+      summary: "Context management handed over to native compaction.",
+    })
   }),
 )
 

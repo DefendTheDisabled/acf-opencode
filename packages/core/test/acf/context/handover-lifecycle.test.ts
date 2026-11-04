@@ -51,11 +51,16 @@ const it = testEffect(
 const template = { emit: true, separator: "\n", open: "[", prefix: "msg", blockPrefix: "b", minDigits: 4, close: "]" }
 const setup = Effect.fn(function* () {
   const f = yield* ContextFixture.seed()
-  yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template })
+  yield* f.bus.publish(AcfContextEvent.Enrolled, {
+    sessionID: f.id,
+    owner: "icm",
+    source: "icm-package",
+    api: 1,
+    template,
+  })
   yield* f.db
     .update(ContextSessionTable)
     .set({
-      owner_source: "icm-package",
       state_version: 3,
       state: { normalizationsAdoptedThrough: 7, importedCompanions: ["x"] },
     })
@@ -152,12 +157,20 @@ for (const at of ["boundary", "inside", "before"] as const)
 it.effect("handover, return, revert uses historical unit marks after the active pointer is cleared", () =>
   Effect.gen(function* () {
     const f = yield* setup()
-    // P2-1 owns resolve/return; isolate the historical-unit invariant from that separate service.
-    yield* f.db
-      .update(ContextSessionTable)
-      .set({ handover_id: null, enrolled_seq: f.unit.at(-1)!.seq + 1 })
-      .where(eq(ContextSessionTable.session_id, f.id))
-      .run()
+    // Exercise P2-1's native writer, not a fixture-only SQL clear. Resolve remains the assembly's seam.
+    const event = yield* f.bus.publish(AcfContextEvent.Enrolled, {
+      sessionID: f.id,
+      owner: "icm",
+      source: "icm-package",
+      api: 1,
+      template: null,
+    })
+    const returned = (yield* f.store.session(f.id))!
+    expect(returned.handoverID).toBeUndefined()
+    expect(returned.revision).toBe(event.durable.seq)
+    expect(returned.enrolledSeq).toBe(event.durable.seq)
+    expect(returned.state).toEqual(f.state.state)
+    expect(returned.template).toEqual(template)
     expect(
       (yield* SessionHistory.loadPresentedEntries(f.db, f.id, "local")).presentation!.labels.length,
     ).toBeGreaterThan(0)
