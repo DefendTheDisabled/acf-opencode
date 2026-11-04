@@ -2,6 +2,7 @@ import { expect } from "bun:test"
 import { Effect, Schema, Stream } from "effect"
 import { createRoot } from "solid-js"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
+import { AcfContextFigure } from "@opencode/schema/acf-context-figure"
 import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -23,11 +24,18 @@ const until = async (check: () => boolean) => {
   return false
 }
 
-const setup = Effect.fn(function* (delay?: {
-  readonly started: () => void
-  readonly resume: Promise<void>
-  readonly paged?: boolean
-}) {
+const setup = Effect.fn(function* (
+  delay?: {
+    readonly started: () => void
+    readonly resume: Promise<void>
+    readonly paged?: boolean
+  },
+  pending?: {
+    readonly started: () => void
+    readonly resume: Promise<void>
+    readonly figure: AcfContextFigure.Value
+  },
+) {
   const f = yield* ContextFixture.seed()
   const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
   const frames: OpenCodeEvent[] = []
@@ -48,7 +56,7 @@ const setup = Effect.fn(function* (delay?: {
       listeners.forEach((listener) => listener({ name: event.type, details: event }))
     }),
   ).pipe(Effect.forkChild)
-  const reads = { messages: 0 }
+  const reads = { messages: 0, sessions: 0 }
   const api = OpenCode.make({
     baseUrl: "http://127.0.0.1",
     fetch: async (input, init) => {
@@ -56,8 +64,16 @@ const setup = Effect.fn(function* (delay?: {
       const url = new URL(request.url)
       const pathname = url.pathname
       if (pathname === `/api/session/${f.id}`) {
+        const count = ++reads.sessions
         const info = await Effect.runPromise(f.raw.get(f.id))
         if (!info) throw new Error("Missing native session")
+        if (count === 2 && pending) {
+          // A valid session-info snapshot captured before handover can still carry the owner meter.
+          const snapshot = { ...Schema.encodeSync(Session.Info)(info), acfContextFigure: pending.figure }
+          pending.started()
+          await pending.resume
+          return Response.json({ data: snapshot })
+        }
         return Response.json({ data: Schema.encodeSync(Session.Info)(info) })
       }
       if (pathname === `/api/session/${f.id}/message`) {
@@ -104,6 +120,13 @@ const setup = Effect.fn(function* (delay?: {
   return { ...f, app, reads, frames, signals }
 })
 type Host = Effect.Success<ReturnType<typeof setup>>
+const figure: AcfContextFigure.Value = { figure: 400, limit: 1000, status: "active" }
+const observe = Effect.fn(function* (f: Host) {
+  yield* f.bus.publish(AcfContextFigure.Updated, { sessionID: f.id, ...figure })
+  expect(yield* Effect.promise(() => until(() => f.app.data.session.get(f.id)?.acfContextFigure?.figure === 400))).toBe(
+    true,
+  )
+})
 
 const handover = Effect.fn(function* (f: Host, check = Effect.succeed(true)) {
   const before = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "local")
@@ -169,10 +192,12 @@ it.live("a withdrawn handover publishes no public signal and does not reread an 
   Effect.gen(function* () {
     const f = yield* setup()
     yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template: null })
+    yield* observe(f)
     expect(yield* handover(f, Effect.succeed(false))).toBe("stale")
     expect(f.signals).toHaveLength(0)
     expect((yield* f.store.session(f.id))!.handoverID).toBeUndefined()
     expect(f.reads.messages).toBe(1)
+    expect(f.app.data.session.get(f.id)?.acfContextFigure).toEqual(figure)
   }),
 )
 
@@ -251,5 +276,53 @@ it.live("a handover reread does not mistake history backfilled before its old ta
     ).toBe(true)
     expect(f.app.data.session.message.list(f.id).map((row) => row.id)).toEqual([newest.id])
     expect(f.reads.messages).toBe(3)
+  }),
+)
+
+it.live("handover retires an open client's owner figure without another session-info read", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template: null })
+    yield* observe(f)
+    expect(yield* handover(f)).toBe("handed-over")
+    const boundary = (yield* f.store.session(f.id))!.handoverID!
+    expect(yield* Effect.promise(() => until(() => f.app.data.session.message.get(f.id, boundary) !== undefined))).toBe(
+      true,
+    )
+    expect(f.app.data.session.get(f.id)?.acfContextFigure).toBeUndefined()
+    expect(f.reads.sessions).toBe(1)
+    expect(f.reads.messages).toBe(2)
+    // The unit remains historical after a real same-owner return; it must not suppress a new valid figure.
+    yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template: null })
+    expect((yield* f.store.session(f.id))!.handoverID).toBeUndefined()
+    yield* observe(f)
+    expect(f.app.data.session.get(f.id)?.acfContextFigure).toEqual(figure)
+  }),
+)
+
+it.live("a pre-handover session-info response cannot restore the retired owner figure", () =>
+  Effect.gen(function* () {
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    yield* Effect.addFinalizer(() => Effect.sync(() => resume.resolve()))
+    const f = yield* setup(undefined, { started: () => started.resolve(), resume: resume.promise, figure })
+    yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template: null })
+    yield* observe(f)
+    f.app.data.session.invalidate(f.id)
+    const read = f.app.data.session.sync(f.id)
+    yield* Effect.promise(() => started.promise)
+    expect(yield* handover(f)).toBe("handed-over")
+    expect(yield* Effect.promise(() => until(() => f.app.data.session.get(f.id)?.acfContextFigure === undefined))).toBe(
+      true,
+    )
+    resume.resolve()
+    yield* Effect.promise(() => read)
+    const boundary = (yield* f.store.session(f.id))!.handoverID!
+    expect(yield* Effect.promise(() => until(() => f.app.data.session.message.get(f.id, boundary) !== undefined))).toBe(
+      true,
+    )
+    expect(f.app.data.session.get(f.id)?.acfContextFigure).toBeUndefined()
+    expect(f.reads.sessions).toBe(2)
+    expect(f.reads.messages).toBe(2)
   }),
 )

@@ -408,7 +408,7 @@ export function createData(config: CreateDataInput) {
   // record. The revert changes such events made are kept here, per Session, until no read is outstanding, so a
   // snapshot cannot undo a staged revert or bring back a cleared or committed one.
   const revertApplied = new Map<string, { epoch: number; revert: SessionInfo["revert"] }>()
-  const figureApplied = new Map<string, NonNullable<SessionInfo["acfContextFigure"]>>()
+  const figureApplied = new Map<string, SessionInfo["acfContextFigure"]>()
   let revertEpoch = 0
   let sessionReads = 0
 
@@ -779,6 +779,10 @@ export function createData(config: CreateDataInput) {
         markDeleted(event.data.sessionID)
         return
       case "session.context.handover":
+        // This owner figure is no longer current, including in an older in-flight session response.
+        if (sessionReads > 0) figureApplied.set(event.data.sessionID, undefined)
+        if (store.session.info[event.data.sessionID])
+          setStore("session", "info", event.data.sessionID, "acfContextFigure", undefined)
         if (sync.has(`session.message:${event.data.sessionID}`)) {
           sync.invalidate(`session.message:${event.data.sessionID}`)
           refresh(() => result.session.message.sync(event.data.sessionID))
@@ -1901,7 +1905,7 @@ export function createData(config: CreateDataInput) {
                 return {
                   ...session,
                   ...(applied && applied.epoch > since ? { revert: applied.revert } : {}),
-                  ...(figure ? { acfContextFigure: figure } : {}),
+                  ...(figureApplied.has(session.id) ? { acfContextFigure: figure } : {}),
                 }
               })
             batch(() => {
