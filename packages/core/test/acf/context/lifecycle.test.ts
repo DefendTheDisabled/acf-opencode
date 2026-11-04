@@ -8,14 +8,8 @@ import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { CommitInput, LifecycleEvent } from "@opencode/plugin/effect/acf-context"
 import { TokenUsage } from "@opencode/schema/token-usage"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
-import { Agent } from "@opencode/core/agent"
-import { Instructions } from "@opencode/core/instructions/index"
 import { Bus } from "@opencode/core/bus"
 import { ContextStore } from "@opencode/core/acf/context/store"
-import { SessionCompaction } from "@opencode/core/session/compaction"
-import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextContent } from "@opencode/core/acf/context/content"
 import { Money } from "@opencode/schema/money"
@@ -25,7 +19,12 @@ import { ContextNotice } from "@opencode/core/acf/context/notice"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextReadings } from "@opencode/core/acf/context/readings"
 import { ContextRelease } from "@opencode/core/acf/context/release"
-import { ContextReadingTable, ContextLabelTable, ContextRecordTable } from "@opencode/core/acf/context/sql"
+import {
+  ContextReadingTable,
+  ContextLabelTable,
+  ContextRecordTable,
+  ContextSessionTable,
+} from "@opencode/core/acf/context/sql"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { SessionHistory } from "@opencode/core/session/history"
 import { ContextFixture } from "./fixture"
@@ -63,7 +62,7 @@ const setup = Effect.fn(function* (id?: Session.ID) {
   )
   const events: LifecycleEvent[] = []
   yield* fixture.owners.register(
-    "plugin",
+    "icm",
     ContextFixture.registration({
       hooks: {
         ...ContextFixture.hooks,
@@ -75,14 +74,11 @@ const setup = Effect.fn(function* (id?: Session.ID) {
     }),
   )
   const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, fixture.owners))
-  const release = yield* ContextRelease.make().pipe(
-    Effect.provideService(ContextOwners.Service, fixture.owners),
-    Effect.provideService(ContextHooks.Service, hooks),
-  )
+  const release = yield* ContextRelease.make().pipe(Effect.provideService(ContextOwners.Service, fixture.owners))
   const commit = (input: Omit<CommitInput, "base" | "author">) =>
     Effect.gen(function* () {
       const state = yield* fixture.store.session(fixture.id)
-      const result = yield* commits.commit("plugin", fixture.id, {
+      const result = yield* commits.commit("icm", fixture.id, {
         base: state!.revision,
         author: { kind: "operator" },
         ...input,
@@ -253,7 +249,7 @@ it.effect(
 )
 
 it.effect(
-  "owner retirement is copied only with its retiring author; child revert un-retires it, release never revives",
+  "owner retirement copies only with its retiring author; child revert un-retires it, a legacy release never revives",
   () =>
     Effect.gen(function* () {
       const f = yield* setup()
@@ -269,14 +265,27 @@ it.effect(
       const boundary = SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(full.id)}_${later.durable.seq}`)
       yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: full.data.sessionID, to: boundary })
       expect((yield* f.store.records(full.data.sessionID))[0]?.retired).toBeUndefined()
-      yield* f.release.release(f.id)
+      // Legacy stored data only. The removed release stamped every record and the session row like this, test homes may
+      // still hold it, and nothing produces it any more: model the shape directly and leave the owner intact.
+      const legacy = (yield* f.store.session(f.id))!.revision
+      yield* f.db
+        .update(ContextRecordTable)
+        .set({ retired_rev: legacy, retired_reason: "released" })
+        .where(eq(ContextRecordTable.session_id, f.id))
+        .run()
+      yield* f.db
+        .update(ContextSessionTable)
+        .set({ released_seq: legacy, state_version: null, state: null, template: null })
+        .where(eq(ContextSessionTable.session_id, f.id))
+        .run()
       const released = yield* fork(f, SessionMessage.ID.fromEvent(later.id), Session.ID.make("ses_released"))
       yield* f.bus.publish(SessionEvent.RevertEvent.Committed, {
         sessionID: released.data.sessionID,
         to: SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(released.id)}_${later.durable.seq}`),
       })
       expect((yield* f.store.records(released.data.sessionID))[0]?.retired?.reason).toBe("released")
-      expect((yield* f.store.session(released.data.sessionID))?.releasedSeq).toBeDefined()
+      // Treated as owned, not as a released or native session.
+      expect(f.owners.status(yield* f.store.session(released.data.sessionID))).toBe("active")
     }),
 )
 
@@ -371,110 +380,6 @@ it.effect(
       const next = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: event.data.sessionID, text: "next" })
       expect(next.durable.seq).toBeGreaterThan(committed.revision)
     }),
-)
-
-it.effect(
-  "compaction completion retains records, reports its stored boundary, and reverting it restores raw range",
-  () =>
-    Effect.gen(function* () {
-      const f = yield* setup()
-      yield* f.commit({
-        records: [{ id: "c", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" }],
-      })
-      const before = yield* f.store.records(f.id, { bodies: true })
-      const row = fixtureRows().find((row) => row.message.type === "compaction" && row.message.status === "completed")
-      if (!row || row.message.type !== "compaction" || row.message.status !== "completed")
-        throw new Error("Missing native compaction fixture")
-      const message = row.message
-      const event = yield* f.bus.publish(SessionEvent.Compaction.Ended, {
-        sessionID: f.id,
-        reason: "manual",
-        text: "checkpoint",
-        model: message.model,
-        native: message.native,
-        cost: message.cost,
-        tokens: message.tokens,
-      })
-      expect(yield* f.store.records(f.id, { bodies: true })).toEqual(before)
-      expect(ContextLifecycle.fact(event)).toEqual({ type: "compaction", sessionID: f.id, boundary: event.durable.seq })
-      yield* advance(() => f.events.some((value) => value.type === "compaction"))
-      yield* f.bus.publish(SessionEvent.RevertEvent.Committed, {
-        sessionID: f.id,
-        to: SessionMessage.ID.fromEvent(event.id),
-      })
-      expect(yield* f.store.records(f.id, { bodies: true })).toEqual(before)
-    }),
-)
-
-it.effect("release and reenroll work without a loaded owner; nonreleased and never-enrolled calls change nothing", () =>
-  Effect.gen(function* () {
-    const f = yield* setup()
-    yield* f.commit({
-      records: [{ id: "c", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" }],
-    })
-    const registration = yield* f.owners.register("plugin", ContextFixture.registration())
-    yield* registration.dispose()
-    expect((yield* f.release.status(f.id)).status).toBe("absent")
-    yield* f.release.release(f.id)
-    expect((yield* f.store.records(f.id))[0]?.retired?.reason).toBe("released")
-    expect((yield* f.release.status(f.id)).released).toBe(true)
-    expect(f.events).toEqual([])
-    expect(yield* f.release.reenroll(f.id)).toEqual({ ok: true })
-    const before = yield* f.store.session(f.id)
-    expect(yield* f.release.reenroll(f.id)).toEqual({ ok: false, reason: "not-released" })
-    expect(yield* f.store.session(f.id)).toEqual(before)
-    expect(yield* f.release.reenroll(Session.ID.make("ses_unknown"))).toEqual({ ok: false, reason: "not-released" })
-  }),
-)
-
-it.effect("release preview is raw and read-only even before the session's first preparation", () =>
-  Effect.gen(function* () {
-    const f = yield* setup()
-    const text = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "raw material ".repeat(3000) })
-    yield* f.commit({ records: [{ id: "omitted", kind: "omit", intervals: [{ lo: 1, hi: text.durable.seq }] }] })
-    const session = yield* f.raw.get(f.id)
-    if (!session) throw new Error("Missing session")
-    const selection = {
-      session,
-      agent: { id: ContextFixture.agent, info: Agent.Info.default(ContextFixture.agent) },
-      instructions: Instructions.combine([]),
-      tools: { definitions: [], execute: () => Effect.die("preview must not execute tools") },
-    }
-    const model = SessionRunnerModel.resolved(
-      LanguageModel.make({ id: "raw-preview", provider: "fixture", route: OpenAIChat.route }),
-      {
-        capabilities: { tools: true, input: ["text"], output: ["text"] },
-        limit: { context: 200000, input: 180000, output: 32000 },
-        cost: [],
-      },
-    )
-    const measured = assistant()
-    yield* ContextFixture.rows(f.id, [
-      {
-        ...measured,
-        message: {
-          ...measured.message,
-          model: model.ref,
-          tokens: TokenUsage.Info.make({ input: 17, output: 4, reasoning: 0, cache: { read: 0, write: 0 } }),
-        },
-      },
-    ])
-    const before = { state: yield* f.store.session(f.id), messages: yield* f.raw.context(f.id) }
-    const anchored = SessionCompaction.estimatePrompt({ ...selection, model, initial: [], messages: before.messages })
-    expect(anchored.measured).toBeGreaterThan(0)
-    expect(anchored.measured + anchored.estimated).toBeLessThan(100)
-    const preview = yield* ContextRelease.preview(f.db, selection, model)
-    // Independent raw reader: turning the preview loader into a presented loader must fail this witness too.
-    const raw = before.messages.map((message) =>
-      message.type === "assistant" ? { ...message, tokens: undefined } : message,
-    )
-    const estimate = SessionCompaction.estimatePrompt({ ...selection, model, initial: [], messages: raw })
-    expect(preview.tokens).toBe(estimate.measured + estimate.estimated)
-    expect(preview.tokens).toBeGreaterThan(1000)
-    expect(preview.limit).toBe(180000)
-    expect(preview.warning).toContain("too large to send")
-    expect({ state: yield* f.store.session(f.id), messages: yield* f.raw.context(f.id) }).toEqual(before)
-  }),
 )
 
 it.effect(
@@ -641,7 +546,7 @@ it.effect("bounded lifecycle timeout sets failing, reconciles on next preparatio
     const started = yield* Deferred.make<void>()
     const slow = { value: true }
     yield* f.owners.register(
-      "plugin",
+      "icm",
       ContextFixture.registration({
         hooks: {
           ...ContextFixture.hooks,
@@ -655,9 +560,10 @@ it.effect("bounded lifecycle timeout sets failing, reconciles on next preparatio
       }),
     )
     const state = (yield* f.store.session(f.id))!
-    const fiber = yield* Effect.forkChild(f.hooks.lifecycle({ type: "compaction", sessionID: f.id, boundary: 1 }), {
-      startImmediately: true,
-    })
+    const fiber = yield* Effect.forkChild(
+      f.hooks.lifecycle({ type: "retired", sessionID: f.id, ids: ["stale"], reason: "content-changed" }),
+      { startImmediately: true },
+    )
     yield* Deferred.await(started)
     yield* Effect.yieldNow
     yield* TestClock.adjust("1001 millis")
@@ -665,7 +571,7 @@ it.effect("bounded lifecycle timeout sets failing, reconciles on next preparatio
     expect(f.owners.status(state)).toBe("failing")
     slow.value = false
     yield* f.hooks.reconcile(state)
-    expect(calls).toEqual(["compaction", "reconcile"])
+    expect(calls).toEqual(["retired", "reconcile"])
     expect(f.owners.status(state)).toBe("active")
     yield* f.hooks.reconcile(state)
     expect(calls).toHaveLength(2)
@@ -689,8 +595,14 @@ it.effect("notice is stored once per inactive status, only with live records, an
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: true })).status).toBe("deferred")
     const first = yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })
     expect(first.status).toBe("stored")
-    if (first.status === "stored")
+    if (first.status === "stored") {
       expect(first.row.type === "synthetic" && first.row.text).toContain("Earlier management stays in force")
+      // The advice no longer offers re-enabling, automatic compaction or /compact: only removing the plugin hands over.
+      expect(first.row.type === "synthetic" && first.row.text).toContain(
+        "To use compaction instead, remove the context-management plugin from your configuration",
+      )
+      expect(first.row.type === "synthetic" && first.row.text).not.toContain("/compact")
+    }
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("existing")
     f.owners.succeeded(f.id)
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("skipped")
@@ -711,48 +623,6 @@ it.effect("notice is stored once per inactive status, only with live records, an
     expect(
       (yield* ContextNotice.store(f.db, f.bus, absent, yield* f.store.session(f.id), { reused: false })).status,
     ).toBe("stored")
-    yield* f.release.release(f.id)
-    expect(
-      (yield* ContextNotice.store(f.db, f.bus, f.owners, yield* f.store.session(f.id), { reused: false })).status,
-    ).toBe("skipped")
-    expect(yield* f.release.reenroll(f.id)).toEqual({ ok: true })
-    expect(yield* f.release.reenroll(f.id)).toEqual({ ok: false, reason: "not-released" })
-  }),
-)
-
-it.effect("released sessions receive only release, never later fork/revert/compaction or ordinary owner hooks", () =>
-  Effect.gen(function* () {
-    const f = yield* setup()
-    yield* f.commit({
-      records: [{ id: "c", kind: "carrier", anchor: SessionMessage.ID.fromEvent(f.first.id), text: "summary" }],
-    })
-    const later = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: f.id, text: "later" })
-    yield* f.release.release(f.id)
-    expect(f.events.map((event) => event.type)).toEqual(["release"])
-    const child = yield* fork(f, SessionMessage.ID.fromEvent(later.id))
-    yield* f.bus.publish(SessionEvent.RevertEvent.Committed, {
-      sessionID: f.id,
-      to: SessionMessage.ID.fromEvent(later.id),
-    })
-    yield* f.hooks.lifecycle({ type: "compaction", sessionID: f.id, boundary: 1 })
-    yield* f.hooks.lifecycle({ type: "retired", sessionID: f.id, ids: ["c"], reason: "content-changed" })
-    const state = (yield* f.store.session(f.id))!
-    const called = { value: false }
-    expect(
-      Option.isNone(
-        yield* f.hooks.call(state, "preRender", () =>
-          Effect.sync(() => {
-            called.value = true
-          }),
-        ),
-      ),
-    ).toBe(true)
-    yield* f.hooks.reconcile(state)
-    yield* drain
-    expect(called.value).toBe(false)
-    expect(f.events.map((event) => event.type)).toEqual(["release"])
-    expect(f.owners.status(state)).toBe("released")
-    expect(f.owners.status(yield* f.store.session(child.data.sessionID))).toBe("released")
   }),
 )
 
@@ -762,7 +632,7 @@ it.effect("a failed lifecycle delivery leaves the subscriber alive and queues th
     yield* ContextFixture.enroll(f)
     const calls: LifecycleEvent[] = []
     yield* f.owners.register(
-      "plugin",
+      "icm",
       ContextFixture.registration({
         hooks: {
           ...ContextFixture.hooks,
@@ -940,41 +810,50 @@ it.effect("a fork child's canonical hashes preserve an unchanged rewrite and ret
   }),
 )
 
-it.effect("native assistant content change reports only changed stamps and preserves already released consumers", () =>
+it.effect("native assistant content change reports only changed stamps and keeps content-changed consumers", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     const row = assistant()
     yield* ContextFixture.rows(f.id, [row])
     yield* f.commit({ records: [{ id: "old", kind: "carrier", anchor: row.message.id, text: "old enrollment" }] })
-    yield* f.release.release(f.id)
+    // The permanent stamp comes from a first real upstream rewrite (the native hash guard), not from release.
+    const content = Schema.encodeSync(SessionMessage.Assistant)(row.message).content
+    const changed = content.filter((item) => item.type !== "tool")
+    const first = yield* f.bus.publish(SessionEvent.MessageContentUpdated, {
+      sessionID: f.id,
+      messageID: row.message.id,
+      content: changed,
+    })
+    expect(ContextLifecycle.fact(first)).toMatchObject({ type: "retired", ids: ["old"], reason: "content-changed" })
+    // Wait for the follow-on retirement event before the next commit takes the then-current revision.
+    yield* advance(() => f.events.filter((event) => event.type === "retired").length === 1)
     const stamp = (yield* f.store.records(f.id))[0]!.retired
-    expect(yield* f.release.reenroll(f.id)).toEqual({ ok: true })
-    yield* f.owners.enroll(f.input)
+    expect(stamp?.reason).toBe("content-changed")
     yield* f.commit({
       records: [
         { id: "r", kind: "omit", intervals: [{ lo: row.seq, hi: row.seq }] },
         { id: "live", kind: "carrier", anchor: row.message.id, text: "live consumer" },
       ],
     })
-    const content = Schema.encodeSync(SessionMessage.Assistant)(row.message).content
     const event = yield* f.bus.publish(SessionEvent.MessageContentUpdated, {
       sessionID: f.id,
       messageID: row.message.id,
-      content: content.filter((item) => item.type !== "tool"),
+      content: [...changed, { type: "text" as const, text: "second native rewrite" }],
     })
     expect(ContextLifecycle.fact(event)).toMatchObject({
       type: "retired",
       ids: ["r", "live"],
       reason: "content-changed",
     })
-    yield* advance(() => f.events.some((event) => event.type === "retired"))
+    yield* advance(() => f.events.filter((event) => event.type === "retired").length === 2)
     expect((yield* f.store.records(f.id)).map((record) => [record.id, record.retired?.reason])).toEqual([
-      ["old", "released"],
+      ["old", "content-changed"],
       ["r", "content-changed"],
       ["live", "content-changed"],
     ])
     expect((yield* f.store.records(f.id))[0]?.retired).toEqual(stamp)
     expect(f.events.filter((event) => event.type === "retired")).toEqual([
+      { type: "retired", sessionID: f.id, ids: ["old"], reason: "content-changed" },
       { type: "retired", sessionID: f.id, ids: ["r", "live"], reason: "content-changed" },
     ])
   }),

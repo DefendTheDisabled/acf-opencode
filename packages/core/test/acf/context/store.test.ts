@@ -158,6 +158,27 @@ const undo = (db: Database.Interface["db"]) =>
           AND committing.revision=_acf_context_record.retired_rev)
   `)
 
+// Legacy stored data only. The removed Released projector stamped every record of the session, and its row, like this;
+// test homes may still hold it and nothing produces it any more, so model the stored shape directly, owner intact.
+// The stamp reuses the current revision, so the next commit takes that revision as its base. Returns the stamp's rev.
+const legacyRelease = Effect.fn(function* (fixture: {
+  readonly db: Database.Interface["db"]
+  readonly store: ContextStore.Interface
+}) {
+  const rev = (yield* fixture.store.session(id))!.revision
+  yield* fixture.db
+    .update(ContextRecordTable)
+    .set({ retired_rev: rev, retired_reason: "released" })
+    .where(eq(ContextRecordTable.session_id, id))
+    .run()
+  yield* fixture.db
+    .update(ContextSessionTable)
+    .set({ released_seq: rev, state_version: null, state: null, template: null })
+    .where(eq(ContextSessionTable.session_id, id))
+    .run()
+  return rev
+})
+
 const fixtureRows = Effect.fn(function* (db: Database.Interface["db"], raw: SessionStore.Interface) {
   const positions = yield* db
     .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
@@ -381,70 +402,15 @@ it.effect("supersession masks are derived and retiring a consumer unmasks its pr
   }),
 )
 
-it.effect("release overrides every old retirement and reenroll clears ownership, state and template", () =>
+// Kept from the removed release / re-enroll projector test: the first-wins Enrolled writer. The reset that let a
+// second owner enroll there no longer exists, so what survives is that a later Enrolled event replaces nothing.
+it.effect("a later Enrolled event never replaces an existing owner, enrollment or template", () =>
   Effect.gen(function* () {
     const fixture = yield* enrolled()
-    const record: ContextRecord = { kind: "omit", id: "a", intervals: [{ lo: 1, hi: 1 }] }
-    const committed = yield* fixture.bus.publish(AcfContextEvent.Committed, {
-      ...input(fixture.revision, fixture.author, [
-        { record },
-        { record: { ...record, id: "b" } },
-        { record: { ...record, id: "c" } },
-      ]),
-      state: { version: 1, blob: { active: true } },
-    })
-    const retired = yield* fixture.bus.publish(AcfContextEvent.Committed, {
-      ...input(committed.durable.seq, fixture.author),
-      retire: ["a"],
-      closure: ["a", "b"],
-    })
-    expect((yield* fixture.store.records(id)).map((row) => row.retired?.reason)).toEqual([
-      "owner",
-      "closure",
-      undefined,
-    ])
-    const released = yield* fixture.bus.publish(AcfContextEvent.Released, { sessionID: id, owner: "icm" })
-    expect(released.durable.seq).toBeGreaterThan(retired.durable.seq)
-    expect(
-      (yield* fixture.store.records(id)).every(
-        (row) => row.retired?.reason === "released" && row.retired.rev === released.durable.seq,
-      ),
-    ).toBe(true)
-    expect(yield* fixture.store.session(id)).toEqual({
-      sessionID: id,
-      owner: "icm",
-      schemaVersion: 1,
-      apiVersion: 1,
-      revision: released.durable.seq,
-      template: null,
-      releasedSeq: released.durable.seq,
-      enrolledSeq: fixture.revision,
-    })
-    const reset = yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: id, owner: "icm" })
-    expect(yield* fixture.store.session(id)).toEqual({
-      sessionID: id,
-      schemaVersion: 1,
-      apiVersion: 1,
-      revision: reset.durable.seq,
-      template: null,
-      enrolledSeq: fixture.revision,
-    })
-    const next = yield* fixture.bus.publish(AcfContextEvent.Enrolled, {
-      sessionID: id,
-      owner: "other",
-      api: 7,
-      template,
-    })
-    expect(yield* fixture.store.session(id)).toMatchObject({
-      owner: "other",
-      revision: next.durable.seq,
-      apiVersion: 7,
-      enrolledSeq: next.durable.seq,
-      template,
-    })
-    expect((yield* fixture.store.records(id)).every((row) => row.retired?.reason === "released")).toBe(true)
+    const before = yield* fixture.store.session(id)
+    expect(before).toMatchObject({ owner: "icm", apiVersion: 1, enrolledSeq: fixture.revision, template })
     yield* fixture.bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "wrong", api: 99, template: null })
-    expect((yield* fixture.store.session(id))?.owner).toBe("other")
+    expect(yield* fixture.store.session(id)).toEqual(before)
   }),
 )
 
@@ -634,11 +600,10 @@ it.effect("later owner and closure retirements never downgrade released or conte
       reason: "content-changed",
       rev: changed.durable.seq,
     })
-    const released = yield* fixture.bus.publish(AcfContextEvent.Released, { sessionID: id, owner: "icm" })
-    yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: id, owner: "icm" })
-    const next = yield* fixture.bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template })
+    // `released` is legacy stored data now, so it is modelled directly. It overwrites every stamp, as release did.
+    const released = yield* legacyRelease(fixture)
     yield* fixture.bus.publish(AcfContextEvent.Committed, {
-      ...input(next.durable.seq, fixture.author),
+      ...input(released, fixture.author),
       retire: ["released-a"],
       closure: ["released-b"],
     })
@@ -654,7 +619,7 @@ it.effect("later owner and closure retirements never downgrade released or conte
     })
     expect(
       (yield* fixture.store.records(id)).every(
-        (row) => row.retired?.reason === "released" && row.retired.rev === released.durable.seq,
+        (row) => row.retired?.reason === "released" && row.retired.rev === released,
       ),
     ).toBe(true)
   }),
@@ -736,10 +701,6 @@ it.effect("session readback preserves nullable fork facts, including zero and th
       expect((yield* ContextStore.session(observe(fixture.db, queries), id))?.fork).toEqual({ parent, through })
       expect(queries).toHaveLength(1)
     }
-    yield* fixture.bus.publish(AcfContextEvent.Released, { sessionID: id, owner: "icm" })
-    yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: id, owner: "icm" })
-    yield* fixture.bus.publish(AcfContextEvent.Enrolled, { sessionID: id, owner: "icm", api: 1, template })
-    expect((yield* fixture.store.session(id))?.fork).toEqual({ parent, through: 7 })
     expect(yield* fixture.db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
   }),
 )
@@ -932,7 +893,7 @@ it.effect("dropItem takes its unit anchor metadata without changing its own targ
   }),
 )
 
-it.effect("a released record stays released after a later author's redundant retirement and suffix undo", () =>
+it.effect("a legacy released record stays released after a later author's redundant retirement and suffix undo", () =>
   Effect.gen(function* () {
     const fixture = yield* enrolled()
     const record: ContextRecord = {
@@ -941,20 +902,13 @@ it.effect("a released record stays released after a later author's redundant ret
       intervals: [{ lo: fixture.target.seq, hi: fixture.target.seq }],
     }
     yield* fixture.bus.publish(AcfContextEvent.Committed, input(fixture.revision, fixture.target, [{ record }]))
-    const released = yield* fixture.bus.publish(AcfContextEvent.Released, { sessionID: id, owner: "icm" })
-    yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: id, owner: "icm" })
-    const activation = yield* fixture.bus.publish(AcfContextEvent.Enrolled, {
-      sessionID: id,
-      owner: "icm",
-      api: 1,
-      template,
-    })
+    const released = yield* legacyRelease(fixture)
     const late = yield* fixture.bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "later author" })
     const author = { id: SessionMessage.ID.fromEvent(late.id), seq: late.durable.seq }
-    yield* fixture.bus.publish(AcfContextEvent.Committed, { ...input(activation.durable.seq, author), retire: ["old"] })
+    yield* fixture.bus.publish(AcfContextEvent.Committed, { ...input(released, author), retire: ["old"] })
     yield* fixture.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: id, to: author.id })
     yield* undo(fixture.db)
-    expect((yield* fixture.store.records(id))[0]?.retired).toEqual({ reason: "released", rev: released.durable.seq })
+    expect((yield* fixture.store.records(id))[0]?.retired).toEqual({ reason: "released", rev: released })
   }),
 )
 
@@ -1233,26 +1187,6 @@ it.effect("load APIs read unretired metadata and only selected body entries with
     expect(yield* ContextStore.entries(db, id, [])).toEqual([])
     expect(queries).toHaveLength(0)
     expect((yield* fixture.store.records(id, { bodies: true })).map((row) => row.id)).toEqual(["old", "retired", "new"])
-  }),
-)
-
-it.effect("stale reenroll events cannot reset an active or never-enrolled session", () =>
-  Effect.gen(function* () {
-    const fixture = yield* enrolled()
-    const record: ContextRecord = { kind: "omit", id: "active", intervals: [{ lo: 1, hi: 1 }] }
-    yield* fixture.bus.publish(AcfContextEvent.Committed, {
-      ...input(fixture.revision, fixture.author, [{ record }]),
-      state: { version: 1, blob: "active" },
-    })
-    const before = yield* fixture.store.session(id)
-    const records = yield* fixture.store.records(id, { bodies: true })
-    yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: id, owner: "icm" })
-    expect(yield* fixture.store.session(id)).toEqual(before)
-    expect(yield* fixture.store.records(id, { bodies: true })).toEqual(records)
-    const never = Session.ID.make("ses_never")
-    yield* seed(never)
-    yield* fixture.bus.publish(AcfContextEvent.Reenrolled, { sessionID: never, owner: "icm" })
-    expect(yield* fixture.store.session(never)).toBeUndefined()
   }),
 )
 

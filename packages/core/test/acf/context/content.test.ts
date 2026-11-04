@@ -35,7 +35,7 @@ const setup = Effect.fn(function* (row: ReturnType<typeof assistant> | ReturnTyp
   const commits = yield* ContextCommit.make(() => Effect.void).pipe(
     Effect.provideService(ContextOwners.Service, fixture.owners),
   )
-  const result = yield* commits.commit("plugin", fixture.id, {
+  const result = yield* commits.commit("icm", fixture.id, {
     base: state.revision,
     author: { kind: "operator" },
     records: [{ id: "whole", kind: "omit", intervals: [{ lo: 100, hi: 100 }] }],

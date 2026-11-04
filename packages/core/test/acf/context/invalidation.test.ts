@@ -112,13 +112,5 @@ it.effect(
       yield* bus.publish(AcfContextEvent.Retired, { sessionID: fixture.root.id, ids: [], reason: "content-changed" })
       yield* TestClock.adjust(0)
       expect(holds.get(fixture.root.id)).toBeUndefined()
-      yield* capture
-      yield* bus.publish(AcfContextEvent.Released, { sessionID: fixture.root.id, owner: "icm" })
-      yield* TestClock.adjust(0)
-      expect(holds.get(fixture.root.id)).toBeUndefined()
-      yield* capture
-      yield* bus.publish(AcfContextEvent.Reenrolled, { sessionID: fixture.root.id, owner: "icm" })
-      yield* TestClock.adjust(0)
-      expect(holds.get(fixture.root.id)).toBeUndefined()
     }),
 )

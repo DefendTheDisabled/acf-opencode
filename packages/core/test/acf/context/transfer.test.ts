@@ -53,12 +53,12 @@ const it = testEffect(
 const template = { emit: true, separator: "\n", open: "[", prefix: "msg", blockPrefix: "b", minDigits: 4, close: "]" }
 const setup = Effect.fn(function* () {
   const f = yield* ContextFixture.seed()
-  yield* f.owners.register("plugin", ContextFixture.registration())
+  yield* f.owners.register("icm", ContextFixture.registration())
   yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template })
   const commits = yield* ContextCommit.make(() => Effect.void).pipe(
     Effect.provideService(ContextOwners.Service, f.owners),
   )
-  const result = yield* commits.commit("plugin", f.id, {
+  const result = yield* commits.commit("icm", f.id, {
     base: (yield* f.store.session(f.id))!.revision,
     author: { kind: "operator" },
     records: [
@@ -105,11 +105,11 @@ it.effect("M2 assembly roundtrips M3 records and nonmonotonic map, then forks wi
     const prototype = (yield* f.raw.context(f.id))[0]!
     if (prototype.type !== "synthetic") throw new Error("wrong native fixture")
     yield* ContextFixture.rows(f.id, [{ seq: 50, message: { ...prototype, id: last, text: "post-map tail" } }])
-    yield* f.owners.register("plugin", ContextFixture.registration({ labels: template }))
+    yield* f.owners.register("icm", ContextFixture.registration({ labels: template }))
     const commits = yield* ContextCommit.make(() => Effect.void).pipe(
       Effect.provideService(ContextOwners.Service, f.owners),
     )
-    const imported = yield* commits.commit("plugin", f.id, {
+    const imported = yield* commits.commit("icm", f.id, {
       base: 0,
       author: { kind: "import", anchor: last },
       records: [
@@ -203,7 +203,7 @@ it.effect("D-4 roundtrip retains unit, carrier, seq gaps, unsettled assistant, l
     const commits = yield* ContextCommit.make(() => Effect.void).pipe(
       Effect.provideService(ContextOwners.Service, f.owners),
     )
-    const newer = yield* commits.commit("plugin", f.id, {
+    const newer = yield* commits.commit("icm", f.id, {
       base: (yield* f.store.session(f.id))!.revision,
       author: { kind: "operator" },
       records: [
@@ -261,7 +261,7 @@ for (const managed of [false, true])
       const f = yield* ContextFixture.seed()
       const sessions = yield* Session.Service
       if (managed) {
-        yield* f.owners.register("plugin", ContextFixture.registration())
+        yield* f.owners.register("icm", ContextFixture.registration())
         yield* f.owners.enroll(f.input)
       }
       const initial = yield* f.store.session(f.id)
@@ -276,7 +276,7 @@ for (const managed of [false, true])
         ? yield* Deferred.await(requested).pipe(
             Effect.andThen(Deferred.succeed(started, undefined)),
             Effect.andThen(
-              commits.commit("plugin", f.id, {
+              commits.commit("icm", f.id, {
                 base: initial!.revision,
                 author: { kind: "operator" },
                 records: [],

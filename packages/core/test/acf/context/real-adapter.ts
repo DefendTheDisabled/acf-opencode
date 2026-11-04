@@ -46,7 +46,7 @@ export const sources: readonly { readonly file: string; readonly cases: readonly
   { file: "reaudit-fixtures.json", cases: reaudit.cases },
 ]
 export const contracts = sources.flatMap((source) => source.cases.filter((item) => item.slice === "M1a"))
-const caller = "c0-fixture-plugin"
+const caller = "icm"
 type Seed = Effect.Success<ReturnType<typeof ContextFixture.seed>>
 
 /** Every message and every seq comes from SQLite/native SessionStore, never the fixture's expected-value list. */
@@ -103,7 +103,6 @@ export const view = Effect.fn(function* (host: Host, bodies = false) {
   return {
     revision: state?.revision ?? 0,
     owner: state?.owner,
-    released: state?.releasedSeq !== undefined,
     state: state?.state,
     template: state?.template ?? null,
     rows: (yield* rows(host)).map((row) => ({ id: row.message.id, type: row.message.type, seq: row.seq })),

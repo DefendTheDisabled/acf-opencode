@@ -35,7 +35,7 @@ import { observe } from "./real-fixture"
 const it = testEffect(ContextFixture.layer)
 const setup = Effect.fn(function* (overrides: Partial<OwnerHooks> = {}) {
   const f = yield* ContextFixture.seed()
-  yield* f.owners.register("plugin", ContextFixture.registration({ hooks: { ...ContextFixture.hooks, ...overrides } }))
+  yield* f.owners.register("icm", ContextFixture.registration({ hooks: { ...ContextFixture.hooks, ...overrides } }))
   const state = (yield* f.owners.enroll(f.input))!
   const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
   const invalidations: string[] = []
@@ -45,7 +45,7 @@ const setup = Effect.fn(function* (overrides: Partial<OwnerHooks> = {}) {
     }),
   ).pipe(Effect.provideService(ContextOwners.Service, f.owners))
   const commit = (input: Omit<CommitInput, "author">) =>
-    commits.commit("plugin", f.id, { ...input, author: { kind: "preparation" } })
+    commits.commit("icm", f.id, { ...input, author: { kind: "preparation" } })
   return { ...f, state, hooks, commit, invalidations }
 })
 
@@ -326,7 +326,7 @@ for (const mode of ["primary", "fallback", "rejected"] as const)
       }
       const calls: number[] = []
       yield* f.owners.register(
-        "plugin",
+        "icm",
         ContextFixture.registration({ hooks: { ...ContextFixture.hooks, floor: () => Effect.succeed(result) } }),
       )
       const outcome = yield* ContextFloor.run({

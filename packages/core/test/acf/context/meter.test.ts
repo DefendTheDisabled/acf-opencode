@@ -36,18 +36,13 @@ it.effect("fresh attach reads a located latest figure without owner calls; absen
   }),
 )
 
-it.effect("fresh attach reads present owner status and removes released figures", () =>
+it.effect("fresh attach reads present owner status and omits a cached figure while the session is not enrolled", () =>
   Effect.gen(function* () {
     const f = yield* ContextFixture.seed()
-    yield* ContextFixture.enroll(f)
     const info = (yield* f.raw.get(f.id))!
     const figures = yield* ContextFigure.make().pipe(Effect.provideService(Location.Service, info.location))
     yield* figures.set(f.id, { figure: 42, limit: 100, status: "active" })
-    const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
-    const release = yield* ContextRelease.make().pipe(
-      Effect.provideService(ContextOwners.Service, f.owners),
-      Effect.provideService(ContextHooks.Service, hooks),
-    )
+    const release = yield* ContextRelease.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
     const instances: Instance.Interface = {
       live: () => Effect.succeed(true),
       provide: () => (effect) =>
@@ -56,13 +51,13 @@ it.effect("fresh attach reads present owner status and removes released figures"
           Effect.provideService(ContextRelease.Service, release),
         ) as never,
     }
-    f.owners.failed(f.id)
-    expect((yield* ContextMeter.attach(instances, info)).acfContextFigure?.status).toBe("failing")
-    yield* release.release(f.id)
-    expect(Object.hasOwn(yield* ContextMeter.attach(instances, info), "acfContextFigure")).toBe(false)
-    expect((yield* release.reenroll(f.id)).ok).toBe(true)
+    // No enrollment means that no managed preparation can have supplied the cached figure.
     expect((yield* release.status(f.id)).enrolled).toBe(false)
     expect(Object.hasOwn(yield* ContextMeter.attach(instances, info), "acfContextFigure")).toBe(false)
+    yield* ContextFixture.enroll(f)
+    expect((yield* release.status(f.id)).enrolled).toBe(true)
+    f.owners.failed(f.id)
+    expect((yield* ContextMeter.attach(instances, info)).acfContextFigure?.status).toBe("failing")
   }),
 )
 
@@ -73,7 +68,7 @@ it.effect("transfer import lifecycle uses the bounded wrapper and reconciles fai
     const events: string[] = []
     const state = yield* f.store.session(f.id)
     yield* f.owners.register(
-      "plugin",
+      "icm",
       ContextFixture.registration({
         hooks: {
           ...ContextFixture.hooks,

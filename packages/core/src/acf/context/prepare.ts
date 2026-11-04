@@ -98,7 +98,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
         if (!owners.registered()) return
         // A negative owns cache skips the read, but M3 import may since have enrolled this session.
         const enrolled = (yield* owners.enroll(input)) ?? (yield* store.session(input.sessionID))
-        if (!enrolled?.owner || enrolled.releasedSeq !== undefined || !owners.get(enrolled.owner)) return
+        if (!enrolled?.owner || !owners.get(enrolled.owner)) return
         yield* hooks.reconcile(enrolled)
         const state = yield* store.session(input.sessionID)
         if (!state) return

@@ -19,9 +19,9 @@ import { numbered } from "./labels.js"
 import { live, type RecordEntry } from "./validate.js"
 
 export interface PresentOptions {
-  /** Render/applicability interval: main [effective boundary, MAX_SAFE_INTEGER], or kept [keepSeq, compactionSeq-1]. */
+  /** Shared mechanism: main [effective boundary, MAX_SAFE_INTEGER], or a pre-enrollment kept slice. */
   readonly population?: SeqInterval
-  /** Required with in-force bodies only: build from all unretired metadata, including masked records, for this population. */
+  /** Host integrity (coverage): required with in-force bodies only; all unretired metadata for this population. */
   readonly lineage?: Lineage
   readonly template?: LabelTemplate | null
   /** Conversion knows which rows render reasoning as text; raw schema metadata does not encode this decision. */
@@ -36,6 +36,8 @@ export const metadata = (entry: RecordEntry): LineageEntry => ({
   retired: entry.retired,
 })
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+/** Shared mechanism: strip the supplied template's escaped literals before applying records.
+ * ICM-originated default: the message-prefix/digits or block-prefix/digits handle grammar. */
 export const stripPattern = (template: LabelTemplate) =>
   new RegExp(
     `${escape(template.open)}(?:${escape(template.prefix)}\\d{${template.minDigits},}|${escape(template.blockPrefix)}\\d+)${escape(template.close)}`,
@@ -54,6 +56,7 @@ function strip(row: StoredRow, options: PresentOptions): StoredRow {
         content: message.content.map((item) => {
           if (item.type === "text" && !options.reasoningAsText?.has(message.id)) {
             const text = item.text.replace(pattern, "")
+            // Host integrity: changed assistant text loses signed/provider proof.
             return text === item.text ? item : { type: "text" as const, text }
           }
           // Every text item is source text, even beside files or other content. Hosted output is untouched.
@@ -95,13 +98,14 @@ function strip(row: StoredRow, options: PresentOptions): StoredRow {
   }
 }
 
+/** Shared mechanism: source echo stripping, records, then ordered carrier merge. */
 export function present(
   rows: readonly StoredRow[],
   records: readonly RecordEntry[],
   options: PresentOptions = {},
 ): PresentedRow[] {
   const population = options.population ?? { lo: 0, hi: Number.MAX_SAFE_INTEGER }
-  // Masks stay structural; only an unmasked linked record can follow its unit's presenting lineage.
+  // Host integrity (coverage): masks stay structural; linked records use this population's presenting lineage.
   const resolved = options.lineage ?? lineage(records.map(metadata), population)
   const active = live(records).filter((entry) => applies(entry, population, resolved))
   const updates = new Map<SessionMessage.ID, Extract<ContextRecord, { kind: "replace" | "dropItem" }>[]>()
@@ -158,6 +162,7 @@ export function present(
       })
     }
     const original = row.message
+    // Host integrity: Q-AF widens text replacement to a completed summary, never an opaque native window.
     if (original.type !== "assistant")
       return [
         {
@@ -177,6 +182,7 @@ export function present(
       ...original,
       // Absolute indices refer to the ORIGINAL content, even when an earlier tool item is dropped.
       content: original.content.flatMap((item, index): SessionMessage.AssistantContent[] => {
+        // Host integrity: changed assistant text loses signed/provider proof.
         if (item.type === "text" && texts.has(index)) return [{ type: "text", text: texts.get(index)! }]
         if (item.type !== "tool") return [item]
         if (dropped.has(item.id)) return []
@@ -196,6 +202,7 @@ export function present(
               },
             },
           ]
+        // ICM-originated default: replacing output preserves every original file item in place (v1 parity).
         const first = item.state.content.findIndex((part) => part.type === "text")
         const parts = item.state.content.flatMap(
           (part, index): SessionMessage.ToolStateCompleted["content"][number][] =>
@@ -207,9 +214,11 @@ export function present(
         return [{ ...item, state: { ...item.state, input, content } }]
       }),
     }
-    // A drop-emptied turn retains its identity for a trailing label. Originally empty rows are unchanged.
+    // ICM-originated default: a drop-emptied turn retains identity for a trailing label when emit is enabled.
+    // Originally empty rows are unchanged; N-1's host-integrity exception belongs to plan().
     return !message.content.length && dropped.size && !options.template?.emit ? [] : [{ ...row, message }]
   })
+  // Shared mechanism: hide products independently, then place surviving carriers immediately before their anchors.
   const hidden = new Set(active.flatMap((entry) => (entry.record.kind === "hideCarrier" ? [entry.record.carrier] : [])))
   const carriers = active
     .filter(

@@ -3,6 +3,7 @@ import type { Session } from "@opencode/schema/session"
 import type { ContextRecord, LifecycleEvent } from "../../../../plugin/src/effect/acf-context-types.js"
 import { unit } from "../../../src/acf/context/validate.js"
 import type { Snapshot } from "./fake.js"
+import { handovers } from "./handover.js"
 
 export interface ForkInput {
   readonly sessionID: Session.ID
@@ -15,16 +16,21 @@ export interface ForkInput {
 
 /** Test-only snapshot copy; real Core uses the Forked projector and Bus.reserveSequence. */
 export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
+  const groups = handovers(state.rows)
+  const group = groups.find((unit) => unit.from <= input.through && input.through <= unit.to)
+  const through = group?.to ?? input.through
   const prefix = SessionMessage.ID.fromEvent(input.eventID)
   const ids = new Map(state.rows.map((row) => [row.message.id, SessionMessage.ID.make(`${prefix}_${row.seq}`)]))
   const selected = state.rows.filter(
     (row) =>
-      row.seq <= input.through &&
-      (row.message.type === "assistant"
-        ? row.message.time.completed !== undefined
-        : row.message.type === "shell" || row.message.type === "compaction"
-          ? row.message.status !== "running"
-          : true),
+      row.seq <= through &&
+      (groups.some((unit) => unit.from <= row.seq && row.seq <= unit.to)
+        ? true
+        : row.message.type === "assistant"
+          ? row.message.time.completed !== undefined
+          : row.message.type === "shell" || row.message.type === "compaction"
+            ? row.message.status !== "running"
+            : true),
   )
   const copied = new Set(selected.map((row) => row.message.id))
   const remap = (id: SessionMessage.ID) => {
@@ -106,7 +112,7 @@ export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
     fork: { parent: parentID, through: selected.at(-1)?.seq ?? -1 },
     revision,
     clock: state.rows.reduce(
-      (value, row) => (row.seq <= input.through ? Math.max(value, row.seq) : value),
+      (value, row) => (row.seq <= through ? Math.max(value, row.seq) : value),
       Math.max(revision, state.enrolledSeq ?? 0),
     ),
     rows: selected.map((row) => ({
@@ -121,6 +127,7 @@ export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
           : {}),
       },
     })),
+    handoverID: state.handoverID !== undefined && copied.has(state.handoverID) ? remap(state.handoverID) : undefined,
     entries,
     commits,
     imported: state.imported

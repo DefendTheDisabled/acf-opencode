@@ -78,7 +78,7 @@ export type FileDiffInfo = {
 export type AcfContextFigureValue = {
   figure: number
   limit: number
-  status: "active" | "absent" | "incompatible" | "failing" | "released"
+  status: "active" | "absent" | "incompatible" | "failing"
 }
 
 export type SessionsCursor = string
@@ -1973,7 +1973,7 @@ export type ContextFigure = {
     sessionID: SessionID
     figure: number
     limit: number
-    status: "active" | "absent" | "incompatible" | "failing" | "released"
+    status: "active" | "absent" | "incompatible" | "failing"
   }
 }
 
@@ -4095,7 +4095,7 @@ export type ExperimentalSessionImportInput = {
     readonly acfContextFigure?: {
       readonly figure: number
       readonly limit: number
-      readonly status: "active" | "absent" | "incompatible" | "failing" | "released"
+      readonly status: "active" | "absent" | "incompatible" | "failing"
     }
     readonly location: { readonly directory: string }
   }
@@ -4269,27 +4269,7 @@ export type ExperimentalSessionExportOutput = { data: SessionTransferData }["dat
 export type ExperimentalSessionContextStatusInput = { readonly sessionID: string }
 
 export type ExperimentalSessionContextStatusOutput = {
-  data: {
-    enrolled: boolean
-    released: boolean
-    owner?: string | undefined
-    status: "active" | "absent" | "incompatible" | "failing" | "released"
-  }
-}["data"]
-
-export type ExperimentalSessionContextReleaseInput = {
-  readonly sessionID: string
-  readonly mode: "preview" | "confirm"
-}
-
-export type ExperimentalSessionContextReleaseOutput = {
-  data: { mode: "preview"; tokens: number; limit: number; warning: string } | { mode: "confirm"; released: boolean }
-}["data"]
-
-export type ExperimentalSessionContextReenrollInput = { readonly sessionID: string }
-
-export type ExperimentalSessionContextReenrollOutput = {
-  data: { ok: true } | { ok: false; reason: "not-released" }
+  data: { enrolled: boolean; owner?: string | undefined; status: "active" | "absent" | "incompatible" | "failing" }
 }["data"]
 
 export type ExperimentalSessionSkillInput = {
@@ -5316,18 +5296,6 @@ export type SessionContextStatusInput = ExperimentalSessionContextStatusInput
 
 /** @deprecated Use `ExperimentalSessionContextStatusOutput`. Removed in the next minor. */
 export type SessionContextStatusOutput = ExperimentalSessionContextStatusOutput
-
-/** @deprecated Use `ExperimentalSessionContextReleaseInput`. Removed in the next minor. */
-export type SessionContextReleaseInput = ExperimentalSessionContextReleaseInput
-
-/** @deprecated Use `ExperimentalSessionContextReleaseOutput`. Removed in the next minor. */
-export type SessionContextReleaseOutput = ExperimentalSessionContextReleaseOutput
-
-/** @deprecated Use `ExperimentalSessionContextReenrollInput`. Removed in the next minor. */
-export type SessionContextReenrollInput = ExperimentalSessionContextReenrollInput
-
-/** @deprecated Use `ExperimentalSessionContextReenrollOutput`. Removed in the next minor. */
-export type SessionContextReenrollOutput = ExperimentalSessionContextReenrollOutput
 
 /** @deprecated Use `ExperimentalSessionSkillInput`. Removed in the next minor. */
 export type SessionSkillInput = ExperimentalSessionSkillInput

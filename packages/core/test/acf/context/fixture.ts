@@ -1,7 +1,6 @@
 export * as ContextFixture from "./fixture.js"
 
 import { DateTime, Effect, Schema } from "effect"
-import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -118,12 +117,9 @@ export const rows = Effect.fn(function* (sessionID: Session.ID, input: readonly 
   yield* reserveSequence(db, sessionID, Math.max(-1, ...input.map((row) => row.seq)))
 })
 
-export const enroll = Effect.fn(function* (fixture: Effect.Success<ReturnType<typeof seed>>, caller = "plugin") {
+export const enroll = Effect.fn(function* (fixture: Effect.Success<ReturnType<typeof seed>>, caller = "icm") {
   yield* fixture.owners.register(caller, registration())
   const state = yield* fixture.owners.enroll(fixture.input)
   if (!state) throw new Error("Fixture enrollment failed")
   return state
 })
-
-export const release = (fixture: Effect.Success<ReturnType<typeof seed>>) =>
-  fixture.bus.publish(AcfContextEvent.Released, { sessionID: fixture.id, owner: "icm" })
