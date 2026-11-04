@@ -886,7 +886,8 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       const unit = handovers(raw).find((unit) => unit.from <= Number(step.boundary) && Number(step.boundary) <= unit.to)
       const cut = unit?.from ?? Number(step.boundary)
       const boundary = raw.find((row) => row.seq >= cut)
-      if (!boundary) throw new BlockedCase(name, "upstream revert requires an existing boundary message")
+      const requested = raw.find((row) => row.seq >= Number(step.boundary))
+      if (!boundary || !requested) throw new BlockedCase(name, "upstream revert requires an existing boundary message")
       const waiting = (step.waiting ?? []).map((entry): WaitingEntry => {
         if (!["user", "synthetic", "compaction", "move"].includes(entry.type))
           throw new Error(`Unknown waiting fixture type: ${entry.type}`)
@@ -918,7 +919,8 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           .pipe(Effect.orDie)
       const event = yield* host.bus.publish(SessionEvent.RevertEvent.Committed, {
         sessionID: host.id,
-        to: boundary.message.id,
+        // The native projector, not this oracle, must normalize an inside-unit target to its boundary.
+        to: requested.message.id,
       })
       const expected = raw.filter((row) => row.seq < cut)
       yield* fidelity(host, expected)

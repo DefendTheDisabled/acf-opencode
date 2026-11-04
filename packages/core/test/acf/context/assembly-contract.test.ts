@@ -1,5 +1,8 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
+import { and, eq } from "drizzle-orm"
 import { Cause, Effect, Exit } from "effect"
+import { ContextHandoverUnit } from "@opencode/core/acf/context/handover-unit"
+import { SessionMessageTable } from "@opencode/core/session/sql"
 import { ContextFixture } from "./fixture.js"
 import { M1cAdapter } from "./m1c-adapter.js"
 import { testEffect } from "../../lib/effect.js"
@@ -76,5 +79,40 @@ for (const wrong of [false, true])
       }
       expect(Exit.isFailure(result)).toBe(true)
       if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain("accepted invalid commit")
+    }),
+  )
+
+// The old driver normalized BEFORE publishing, which could make native normalization look covered when it was not.
+// The planted identity-only normalizer reads the real target seq, exactly the pre-Part-2 revert behavior.
+for (const wrong of [false, true])
+  it.effect(`assembled inside-unit revert reaches the native normalizer (identity-only=${wrong})`, () =>
+    Effect.gen(function* () {
+      const fixture = contracts.find(
+        (fixture) => fixture.name === "part2-fork-at-handover-boundary-includes-entire-unit-and-remaps-pointer",
+      )!
+      const spy = wrong
+        ? spyOn(ContextHandoverUnit, "normalize").mockImplementation((db, sessionID, messageID) =>
+            db
+              .select({ seq: SessionMessageTable.seq })
+              .from(SessionMessageTable)
+              .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, messageID)))
+              .get()
+              .pipe(
+                Effect.map((row) => (row ? { id: messageID, seq: row.seq } : undefined)),
+                Effect.orDie,
+              ),
+          )
+        : undefined
+      const result = yield* M1cAdapter.run(fixture, { assembly: true, m2a: true }).pipe(
+        Effect.exit,
+        Effect.ensuring(Effect.sync(() => spy?.mockRestore())),
+      )
+      if (!wrong) {
+        if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
+        expect(result.value.reverts).toBe(1)
+        return
+      }
+      expect(Exit.isFailure(result)).toBe(true)
+      if (Exit.isFailure(result)) expect(Cause.pretty(result.cause)).toContain("native seed fidelity")
     }),
   )
