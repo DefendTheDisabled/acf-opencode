@@ -35,31 +35,51 @@ export const register = Effect.fn("ContextProjector.register")(function* (
     enrollment: Omit<typeof AcfContextEvent.Enrolled.data.Type, "sessionID">,
     seq: number,
   ) =>
-    db
-      .insert(ContextSessionTable)
-      .values({
-        session_id: sessionID,
-        owner: enrollment.owner,
-        schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
-        api_version: enrollment.api,
-        revision: seq,
-        template: enrollment.template,
-        enrolled_seq: seq,
-      })
-      .onConflictDoUpdate({
-        target: ContextSessionTable.session_id,
-        set: {
+    Effect.gen(function* () {
+      const current = yield* ContextStore.session(db, sessionID)
+      if (current?.owner !== undefined && current.owner !== enrollment.owner) return
+      if (current?.owner !== undefined) {
+        // Return keeps records, template and opaque owner state. Source refresh alone is not a new enrollment.
+        yield* db
+          .update(ContextSessionTable)
+          .set({
+            owner_source: enrollment.source ?? current.ownerSource,
+            revision: seq,
+            ...(current.handoverID === undefined ? {} : { handover_id: null, enrolled_seq: seq }),
+          })
+          .where(eq(ContextSessionTable.session_id, sessionID))
+          .run()
+          .pipe(Effect.orDie)
+        return
+      }
+      yield* db
+        .insert(ContextSessionTable)
+        .values({
+          session_id: sessionID,
           owner: enrollment.owner,
+          owner_source: enrollment.source,
           schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
           api_version: enrollment.api,
           revision: seq,
           template: enrollment.template,
           enrolled_seq: seq,
-        },
-        where: and(isNull(ContextSessionTable.owner), isNull(ContextSessionTable.released_seq)),
-      })
-      .run()
-      .pipe(Effect.orDie)
+        })
+        .onConflictDoUpdate({
+          target: ContextSessionTable.session_id,
+          set: {
+            owner: enrollment.owner,
+            owner_source: enrollment.source,
+            schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
+            api_version: enrollment.api,
+            revision: seq,
+            template: enrollment.template,
+            enrolled_seq: seq,
+          },
+          where: isNull(ContextSessionTable.owner),
+        })
+        .run()
+        .pipe(Effect.orDie)
+    })
   yield* bus.project(AcfContextEvent.Enrolled, (event) => enroll(event.data.sessionID, event.data, event.durable.seq))
 
   yield* bus.project(AcfContextEvent.Committed, (event) =>
