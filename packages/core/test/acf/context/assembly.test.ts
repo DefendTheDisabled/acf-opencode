@@ -94,108 +94,104 @@ const setup = Effect.fn(function* () {
   return { db, bus, sessions, session, context, load, plugins }
 })
 
-it.effect(
-  "one Location registry joins actual plugin activation, load enrollment, hooks, commit, fork and revert",
-  () =>
-    Effect.gen(function* () {
-      const f = yield* setup()
-      const domains: ContextDomain[] = []
-      const claims: string[] = []
-      const events: string[] = []
-      yield* f.plugins.activate([
+it.effect("one Location registry joins actual plugin activation, load enrollment, hooks, commit, fork and revert", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const domains: ContextDomain[] = []
+    const claims: string[] = []
+    const events: string[] = []
+    yield* f.plugins.activate([
+      {
+        id: "icm",
+        revision: "1",
+        effect: (ctx) =>
+          Effect.gen(function* () {
+            if (!ctx.context) throw new Error("Actual plugin activation lacks the composed domain")
+            const domain = ctx.context
+            domains.push(domain)
+            const run = Effect.runPromiseWith(yield* Effect.context<Scope.Scope>())
+            yield* domain
+              .register(
+                ContextFixture.registration({
+                  labels: template,
+                  owns: (id) =>
+                    Effect.promise(() => run(domain.view(id, { presented: false }))).pipe(
+                      Effect.map(() => {
+                        claims.push(id)
+                        return true
+                      }),
+                    ),
+                  hooks: {
+                    ...ContextFixture.hooks,
+                    lifecycle: (event) =>
+                      Effect.sync(() => {
+                        events.push(event.type)
+                      }),
+                  },
+                }),
+              )
+              .pipe(Effect.orDie)
+          }),
+      },
+    ])
+    expect((yield* f.plugins.list())[0]?.state.status).toBe("active")
+    const domain = domains[0]!
+    const owners = yield* ContextOwners.Service
+    expect(domain.api).toEqual({ major: 1, features: [] })
+    const hooks = yield* ContextHooks.Service
+    expect(owners.owned("icm", "icm")).toBe(true)
+    const first = yield* f.load()
+    expect(claims).toEqual([f.session.id])
+    const state = (yield* ContextStore.session(f.db, f.session.id))!
+    expect(first.presentation?.state).toEqual(state)
+    expect(
+      Option.isSome(
+        yield* hooks.call(state, "lifecycle", (hook) => hook.lifecycle({ type: "reconcile", sessionID: f.session.id })),
+      ),
+    ).toBe(true)
+    const committed = yield* domain.commit(f.session.id, {
+      base: state.revision,
+      author: { kind: "operator" },
+      records: [
         {
-          id: "icm",
-          revision: "1",
-          effect: (ctx) =>
-            Effect.gen(function* () {
-              if (!ctx.context) throw new Error("Actual plugin activation lacks the composed domain")
-              const domain = ctx.context
-              domains.push(domain)
-              const run = Effect.runPromiseWith(yield* Effect.context<Scope.Scope>())
-              yield* domain
-                .register(
-                  ContextFixture.registration({
-                    labels: template,
-                    owns: (id) =>
-                      Effect.promise(() => run(domain.view(id, { presented: false }))).pipe(
-                        Effect.map(() => {
-                          claims.push(id)
-                          return true
-                        }),
-                      ),
-                    hooks: {
-                      ...ContextFixture.hooks,
-                      lifecycle: (event) =>
-                        Effect.sync(() => {
-                          events.push(event.type)
-                        }),
-                    },
-                  }),
-                )
-                .pipe(Effect.orDie)
-            }),
+          kind: "carrier",
+          id: "assembly-summary",
+          anchor: SessionMessage.ID.make("msg_user"),
+          text: "managed summary",
         },
-      ])
-      expect((yield* f.plugins.list())[0]?.state.status).toBe("active")
-      const domain = domains[0]!
-      const owners = yield* ContextOwners.Service
-      expect(domain.api).toEqual({ major: 1, features: [] })
-      const hooks = yield* ContextHooks.Service
-      expect(owners.owned("icm", "icm")).toBe(true)
-      const first = yield* f.load()
-      expect(claims).toEqual([f.session.id])
-      const state = (yield* ContextStore.session(f.db, f.session.id))!
-      expect(first.presentation?.state).toEqual(state)
-      expect(
-        Option.isSome(
-          yield* hooks.call(state, "lifecycle", (hook) =>
-            hook.lifecycle({ type: "reconcile", sessionID: f.session.id }),
-          ),
-        ),
-      ).toBe(true)
-      const committed = yield* domain.commit(f.session.id, {
-        base: state.revision,
-        author: { kind: "operator" },
-        records: [
-          {
-            kind: "carrier",
-            id: "assembly-summary",
-            anchor: SessionMessage.ID.make("msg_user"),
-            text: "managed summary",
-          },
-          { kind: "omit", id: "assembly-omit", unit: "assembly-summary", intervals: [{ lo: 2, hi: 2 }] },
-        ],
-      })
-      expect(committed.ok).toBe(true)
-      const loaded = yield* f.load()
-      expect(loaded.messages.some((row) => row.id === "ctx_assembly-summary")).toBe(true)
-      expect(loaded.messages.some((row) => row.id === "msg_text")).toBe(false)
-      const view = yield* domain.view(f.session.id, { presented: true, boundary: model.ref })
-      expect(view.rows.find((row) => row.id === "msg_tail")?.ordinal).toBe(2)
-      const converted = convert({
-        rows: loaded.messages.map((message) => ({ seq: 0, message })),
-        labels: loaded.presentation!.labels,
-        items: loaded.presentation!.items,
-        model: model.ref,
-      })
-      expect(JSON.stringify(converted.messages)).toContain(template.prefix + "0002")
-      expect(
-        String((yield* domain.bodies(f.session.id, [SessionMessage.ID.make("msg_text")], { presented: false }))[0]?.id),
-      ).toBe("msg_text")
-      expect(yield* domain.readings(f.session.id, {})).toEqual([])
-      const fork = yield* f.bus.publish(SessionEvent.Forked, {
-        sessionID: Session.ID.make("ses_assembly_child"),
-        parentID: f.session.id,
-        boundary: { type: "through", messageID: SessionMessage.ID.make("msg_tail") },
-      })
-      const child = fork.data.sessionID
-      expect((yield* f.load(child)).messages.some((row) => row.id === "ctx_assembly-summary")).toBe(true)
-      yield* advance(() => events.includes("fork"))
-      const tail = SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(fork.id)}_24`)
-      yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: child, to: tail })
-      expect((yield* domain.view(child, { presented: false })).records).toEqual([])
-      expect((yield* f.load(child)).messages.some((row) => row.id.endsWith("_2"))).toBe(true)
-    }),
+        { kind: "omit", id: "assembly-omit", unit: "assembly-summary", intervals: [{ lo: 2, hi: 2 }] },
+      ],
+    })
+    expect(committed.ok).toBe(true)
+    const loaded = yield* f.load()
+    expect(loaded.messages.some((row) => row.id === "ctx_assembly-summary")).toBe(true)
+    expect(loaded.messages.some((row) => row.id === "msg_text")).toBe(false)
+    const view = yield* domain.view(f.session.id, { presented: true, boundary: model.ref })
+    expect(view.rows.find((row) => row.id === "msg_tail")?.ordinal).toBe(2)
+    const converted = convert({
+      rows: loaded.messages.map((message) => ({ seq: 0, message })),
+      labels: loaded.presentation!.labels,
+      items: loaded.presentation!.items,
+      model: model.ref,
+    })
+    expect(JSON.stringify(converted.messages)).toContain(template.prefix + "0002")
+    expect(
+      String((yield* domain.bodies(f.session.id, [SessionMessage.ID.make("msg_text")], { presented: false }))[0]?.id),
+    ).toBe("msg_text")
+    expect(yield* domain.readings(f.session.id, {})).toEqual([])
+    const fork = yield* f.bus.publish(SessionEvent.Forked, {
+      sessionID: Session.ID.make("ses_assembly_child"),
+      parentID: f.session.id,
+      boundary: { type: "through", messageID: SessionMessage.ID.make("msg_tail") },
+    })
+    const child = fork.data.sessionID
+    expect((yield* f.load(child)).messages.some((row) => row.id === "ctx_assembly-summary")).toBe(true)
+    yield* advance(() => events.includes("fork"))
+    const tail = SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(fork.id)}_24`)
+    yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: child, to: tail })
+    expect((yield* domain.view(child, { presented: false })).records).toEqual([])
+    expect((yield* f.load(child)).messages.some((row) => row.id.endsWith("_2"))).toBe(true)
+  }),
 )
 
 it.effect("ordinary plugin activation exposes ctx.context without enrollment or changing the actual runner load", () =>

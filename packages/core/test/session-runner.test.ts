@@ -3151,85 +3151,96 @@ describe("SessionRunnerLLM", () => {
   })
 
   for (const waiting of [false, true])
-    scenario(`B13 ${waiting ? "pre-existing" : "hook-admitted"} stored notice ends a stepped drain once`, function* (s) {
+    scenario(
+      `B13 ${waiting ? "pre-existing" : "hook-admitted"} stored notice ends a stepped drain once`,
+      function* (s) {
+        const runner = yield* SessionRunner.Service
+        const hooks = yield* PluginHooks.Service
+        const idles: number[] = []
+        const notices: SessionMessage.ID[] = []
+        const admit = s.session
+          .synthetic({
+            sessionID,
+            text: "B13 notice only",
+            metadata: { stored_notice: { producer: "test", key: "b13-only", kind: "event" } },
+            resume: false,
+          })
+          .pipe(
+            Effect.tap((item) => Effect.sync(() => notices.push(item.id))),
+            Effect.orDie,
+          )
+        yield* hooks.register("session", "experimental.idle", () =>
+          Effect.gen(function* () {
+            idles.push(s.requests.length)
+            // This is also the spin trap: the wrong `has(input)` check fails at invocation two, not by timeout.
+            expect(idles.length).toBe(1)
+            if (!waiting) yield* admit
+          }),
+        )
+        yield* s.admit("B13 first input")
+        yield* s.llm.push(TestLLM.text("Done", "b13-first"))
+        const gate = yield* s.llm.gate()
+        const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
+        yield* gate.started
+        if (waiting) yield* admit
+        yield* gate.release
+        expect(yield* Fiber.join(run)).toEqual(SessionRunner.DrainResult.Complete())
+        expect(idles).toEqual([1])
+        expect(s.requests).toHaveLength(1)
+        expect(notices).toHaveLength(1)
+        expect((yield* s.inbox).map((item) => item.id)).toEqual(notices)
+        expect((yield* s.messages).some((message) => notices.includes(message.id))).toBe(false)
+        // `has` intentionally retains its broader contract; only the idle caller changed.
+        expect(yield* SessionInbox.has(s.db, sessionID, "input")).toBe(true)
+        expect(yield* SessionInbox.nextPromotable(s.db, sessionID, "input")).toBeUndefined()
+      },
+    )
+
+  scenario(
+    "B13 ordinary idle-hook input continues with a waiting notice before it and a fresh response",
+    function* (s) {
       const runner = yield* SessionRunner.Service
       const hooks = yield* PluginHooks.Service
       const idles: number[] = []
-      const notices: SessionMessage.ID[] = []
-      const admit = s.session.synthetic({
-        sessionID,
-        text: "B13 notice only",
-        metadata: { stored_notice: { producer: "test", key: "b13-only", kind: "event" } },
-        resume: false,
-      }).pipe(Effect.tap((item) => Effect.sync(() => notices.push(item.id))), Effect.orDie)
+      const responses: Array<SessionMessage.ID | undefined> = []
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => responses.push(event.assistantMessageID)),
+      )
       yield* hooks.register("session", "experimental.idle", () =>
         Effect.gen(function* () {
           idles.push(s.requests.length)
-          // This is also the spin trap: the wrong `has(input)` check fails at invocation two, not by timeout.
-          expect(idles.length).toBe(1)
-          if (!waiting) yield* admit
+          expect(idles.length).toBeLessThanOrEqual(2)
+          if (idles.length !== 1) return
+          yield* s.session.synthetic({ sessionID, text: "B13 ordinary continuation", resume: false }).pipe(Effect.orDie)
         }),
       )
       yield* s.admit("B13 first input")
-      yield* s.llm.push(TestLLM.text("Done", "b13-first"))
+      yield* s.llm.push(TestLLM.text("First", "b13-first"), TestLLM.text("Second", "b13-second"))
       const gate = yield* s.llm.gate()
       const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
       yield* gate.started
-      if (waiting) yield* admit
+      const notice = yield* s.session.synthetic({
+        sessionID,
+        text: "B13 waiting notice",
+        metadata: { stored_notice: { producer: "test", key: "b13-waiting", kind: "event" } },
+        resume: false,
+      })
       yield* gate.release
       expect(yield* Fiber.join(run)).toEqual(SessionRunner.DrainResult.Complete())
-      expect(idles).toEqual([1])
-      expect(s.requests).toHaveLength(1)
-      expect(notices).toHaveLength(1)
-      expect((yield* s.inbox).map((item) => item.id)).toEqual(notices)
-      expect((yield* s.messages).some((message) => notices.includes(message.id))).toBe(false)
-      // `has` intentionally retains its broader contract; only the idle caller changed.
-      expect(yield* SessionInbox.has(s.db, sessionID, "input")).toBe(true)
-      expect(yield* SessionInbox.nextPromotable(s.db, sessionID, "input")).toBeUndefined()
-    })
-
-  scenario("B13 ordinary idle-hook input continues with a waiting notice before it and a fresh response", function* (s) {
-    const runner = yield* SessionRunner.Service
-    const hooks = yield* PluginHooks.Service
-    const idles: number[] = []
-    const responses: Array<SessionMessage.ID | undefined> = []
-    yield* hooks.register("session", "context", (event) =>
-      Effect.sync(() => responses.push(event.assistantMessageID)),
-    )
-    yield* hooks.register("session", "experimental.idle", () =>
-      Effect.gen(function* () {
-        idles.push(s.requests.length)
-        expect(idles.length).toBeLessThanOrEqual(2)
-        if (idles.length !== 1) return
-        yield* s.session.synthetic({ sessionID, text: "B13 ordinary continuation", resume: false }).pipe(Effect.orDie)
-      }),
-    )
-    yield* s.admit("B13 first input")
-    yield* s.llm.push(TestLLM.text("First", "b13-first"), TestLLM.text("Second", "b13-second"))
-    const gate = yield* s.llm.gate()
-    const run = yield* runner.drain({ sessionID, force: false }).pipe(Effect.forkChild)
-    yield* gate.started
-    const notice = yield* s.session.synthetic({
-      sessionID,
-      text: "B13 waiting notice",
-      metadata: { stored_notice: { producer: "test", key: "b13-waiting", kind: "event" } },
-      resume: false,
-    })
-    yield* gate.release
-    expect(yield* Fiber.join(run)).toEqual(SessionRunner.DrainResult.Complete())
-    expect(idles).toEqual([1, 2])
-    expect(s.requests).toHaveLength(2)
-    expect(userTexts(s.requests[1]).slice(-2)).toEqual(["B13 waiting notice", "B13 ordinary continuation"])
-    expect(yield* s.inbox).toEqual([])
-    expect(responses).toHaveLength(2)
-    expect(responses.every((id) => id !== undefined)).toBe(true)
-    expect(new Set(responses).size).toBe(2)
-    const rows = (yield* s.messages).toReversed()
-    expect(responses).toEqual(rows.filter((row) => row.type === "assistant").map((row) => row.id))
-    expect(rows.findIndex((row) => row.id === notice.id)).toBeLessThan(
-      rows.findIndex((row) => row.type === "synthetic" && row.text === "B13 ordinary continuation"),
-    )
-  })
+      expect(idles).toEqual([1, 2])
+      expect(s.requests).toHaveLength(2)
+      expect(userTexts(s.requests[1]).slice(-2)).toEqual(["B13 waiting notice", "B13 ordinary continuation"])
+      expect(yield* s.inbox).toEqual([])
+      expect(responses).toHaveLength(2)
+      expect(responses.every((id) => id !== undefined)).toBe(true)
+      expect(new Set(responses).size).toBe(2)
+      const rows = (yield* s.messages).toReversed()
+      expect(responses).toEqual(rows.filter((row) => row.type === "assistant").map((row) => row.id))
+      expect(rows.findIndex((row) => row.id === notice.id)).toBeLessThan(
+        rows.findIndex((row) => row.type === "synthetic" && row.text === "B13 ordinary continuation"),
+      )
+    },
+  )
 
   scenario("B13 pending real input and a notice bypass the idle hook until that input finishes", function* (s) {
     const runner = yield* SessionRunner.Service
@@ -3728,7 +3739,10 @@ describe("SessionRunnerLLM", () => {
         }),
       )
       yield* s.admit("Echo before moving")
-      yield* s.llm.push(TestLLM.toolCall("call-move", "echo", { text: "moving" }), TestLLM.text("Done", "text-after-move"))
+      yield* s.llm.push(
+        TestLLM.toolCall("call-move", "echo", { text: "moving" }),
+        TestLLM.text("Done", "text-after-move"),
+      )
       const tools = yield* s.blockTools()
       const run = yield* s.resume.pipe(Effect.forkChild)
       yield* tools.started
@@ -8327,7 +8341,10 @@ describe("SessionRunnerLLM", () => {
     // the window instead of rejecting it.
     s.currentModel = recoveryModel
     yield* s.llm.push(
-      TestLLM.complete({ reason: { normalized: "length" }, usage: { inputTokens: 199_994, nonCachedInputTokens: 199_994, outputTokens: 0 } }),
+      TestLLM.complete({
+        reason: { normalized: "length" },
+        usage: { inputTokens: 199_994, nonCachedInputTokens: 199_994, outputTokens: 0 },
+      }),
       TestLLM.text("## Objective\n- summary", "summary"),
       TestLLM.text("Done", "done"),
     )
@@ -10859,32 +10876,39 @@ describe("content-filter recovery (CP-ocp-053)", () => {
   const requestedModels = (s: Scenario) => s.requests.map((request) => String(request.model.id))
   const requestTexts = (request: LLMRequest | undefined) => JSON.stringify(request?.messages ?? [])
 
-  scenario("CP097 M1b: the actual owners node enrolls on the serving fallback rather than the selected model", function* (s) {
-    yield* configure({ ...PAIR, repeat: 1 })
-    const owners = yield* ContextOwners.Service
-    const seen: Array<{ sessionID: Session.ID; agent: Agent.ID; model: Model.Ref }> = []
-    yield* owners.register("icm", ContextFixture.registration({
-      labels: contextTemplate,
-      owns: (id, agent, model) => Effect.sync(() => {
-        seen.push({ sessionID: id, agent, model })
-        return model.id === "replacement"
-      }),
-    }))
-    const selected = (yield* s.session.get(sessionID))?.model
-    yield* s.admit("CP097 enroll only when the fallback actually serves")
-    yield* s.llm.push(refusal(), TestLLM.text("Recovered through the actual owner node", "cp097-owner"))
-    yield* s.resume
-    expect(requestedModels(s)).toEqual(["fake-model", "replacement"])
-    expect(seen.map((entry) => String(entry.model.id))).toEqual(["fake-model", "replacement"])
-    expect(seen.every((entry) => entry.sessionID === sessionID && entry.agent === "build")).toBe(true)
-    expect((yield* s.session.get(sessionID))?.model).toEqual(selected)
-    const state = yield* ContextStore.session(s.db, sessionID)
-    expect(state?.owner).toBe("icm")
-    expect(state?.template).toEqual(contextTemplate)
-    const tag = contextTemplate.open + contextTemplate.prefix
-    expect(requestTexts(s.requests[0]).includes(tag)).toBe(false)
-    expect(requestTexts(s.requests[1]).includes(tag)).toBe(true)
-  })
+  scenario(
+    "CP097 M1b: the actual owners node enrolls on the serving fallback rather than the selected model",
+    function* (s) {
+      yield* configure({ ...PAIR, repeat: 1 })
+      const owners = yield* ContextOwners.Service
+      const seen: Array<{ sessionID: Session.ID; agent: Agent.ID; model: Model.Ref }> = []
+      yield* owners.register(
+        "icm",
+        ContextFixture.registration({
+          labels: contextTemplate,
+          owns: (id, agent, model) =>
+            Effect.sync(() => {
+              seen.push({ sessionID: id, agent, model })
+              return model.id === "replacement"
+            }),
+        }),
+      )
+      const selected = (yield* s.session.get(sessionID))?.model
+      yield* s.admit("CP097 enroll only when the fallback actually serves")
+      yield* s.llm.push(refusal(), TestLLM.text("Recovered through the actual owner node", "cp097-owner"))
+      yield* s.resume
+      expect(requestedModels(s)).toEqual(["fake-model", "replacement"])
+      expect(seen.map((entry) => String(entry.model.id))).toEqual(["fake-model", "replacement"])
+      expect(seen.every((entry) => entry.sessionID === sessionID && entry.agent === "build")).toBe(true)
+      expect((yield* s.session.get(sessionID))?.model).toEqual(selected)
+      const state = yield* ContextStore.session(s.db, sessionID)
+      expect(state?.owner).toBe("icm")
+      expect(state?.template).toEqual(contextTemplate)
+      const tag = contextTemplate.open + contextTemplate.prefix
+      expect(requestTexts(s.requests[0]).includes(tag)).toBe(false)
+      expect(requestTexts(s.requests[1]).includes(tag)).toBe(true)
+    },
+  )
 
   scenario("T-23 content-filter recovery's new response admits waiting notices under refuse", function* (s) {
     yield* configure({ ...PAIR, repeat: 1 })
@@ -11696,27 +11720,32 @@ for (const probe of ["control", "read", "write"] as const)
       const captured = yield* Effect.context<never>()
       const started = yield* Deferred.make<void>()
       const attempted = yield* Deferred.make<void>()
-      const writer = probe === "write"
-        ? yield* Effect.gen(function* () {
-            yield* Deferred.await(started)
-            yield* Deferred.succeed(attempted, undefined)
-            yield* s.bus.publish(SessionEvent.Renamed, { sessionID, title: "write during owns" })
-          }).pipe(Effect.forkChild)
-        : undefined
-      const registration = yield* owners.register("icm", ContextFixture.registration({
-        labels: contextTemplate,
-        owns: () => Effect.gen(function* () {
-          if (probe === "read")
-            yield* Effect.promise(() => Effect.runPromiseWith(captured)(ContextStore.session(s.db, sessionID)))
-          if (probe === "write") {
-            yield* Deferred.succeed(started, undefined)
-            yield* Deferred.await(attempted)
-            // Let the concurrent publish acquire its session lock before owns returns.
-            yield* Effect.sleep("25 millis")
-          }
-          return true
+      const writer =
+        probe === "write"
+          ? yield* Effect.gen(function* () {
+              yield* Deferred.await(started)
+              yield* Deferred.succeed(attempted, undefined)
+              yield* s.bus.publish(SessionEvent.Renamed, { sessionID, title: "write during owns" })
+            }).pipe(Effect.forkChild)
+          : undefined
+      const registration = yield* owners.register(
+        "icm",
+        ContextFixture.registration({
+          labels: contextTemplate,
+          owns: () =>
+            Effect.gen(function* () {
+              if (probe === "read")
+                yield* Effect.promise(() => Effect.runPromiseWith(captured)(ContextStore.session(s.db, sessionID)))
+              if (probe === "write") {
+                yield* Deferred.succeed(started, undefined)
+                yield* Deferred.await(attempted)
+                // Let the concurrent publish acquire its session lock before owns returns.
+                yield* Effect.sleep("25 millis")
+              }
+              return true
+            }),
         }),
-      }))
+      )
       const selection = yield* context.select(sessionID)
       yield* InstructionState.prepare(s.db, s.bus, selection.instructions, sessionID)
       const incomplete = { complete: false, requested: new Set<string>(), loaded: new Set<string>() }
@@ -11726,10 +11755,11 @@ for (const probe of ["control", "read", "write"] as const)
         owners,
         store: yield* ContextStore.Service,
         inventory: () => incomplete,
-        handover: (id, input) => ContextHandover.handover(id, input).pipe(
-          Effect.provideService(Database.Service, database),
-          Effect.provideService(Bus.Service, s.bus),
-        ),
+        handover: (id, input) =>
+          ContextHandover.handover(id, input).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.provideService(Bus.Service, s.bus),
+          ),
       })
       const loaded = yield* Effect.gen(function* () {
         const serving = yield* context.serving(selection.session)
