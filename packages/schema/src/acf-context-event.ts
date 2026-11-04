@@ -118,5 +118,17 @@ export const HandedOver = Event.durable({
     rows: Schema.Array(SessionMessage.MediaInfo),
   },
 })
+
+// Decode-only v1 history for persist:true hosts. No current publishers, projectors or public API exports.
+const released = Event.durable({
+  type: "context.released",
+  ...options,
+  schema: { ...base, owner: Schema.String },
+})
+const reenrolled = Event.durable({
+  type: "context.reenrolled",
+  ...options,
+  schema: { ...base, owner: Schema.String },
+})
 // Deliberately absent from SessionEvent.Definitions and the public event manifest.
-export const DurableDefinitions = Event.inventory(Enrolled, Committed, Retired, HandedOver)
+export const DurableDefinitions = Event.inventory(Enrolled, Committed, Retired, HandedOver, released, reenrolled)
