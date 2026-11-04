@@ -1,4 +1,9 @@
-import type { CommitInput, PreparedInput, ProjectInput } from "../../../../plugin/src/promise/acf-context.js"
+import type {
+  CommitInput,
+  PreparedInput,
+  ProjectInput,
+  PreRenderFacts,
+} from "../../../../plugin/src/promise/acf-context.js"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { SessionMessage as MessageSchema } from "@opencode/schema/session-message"
 import { Schema } from "effect"
@@ -12,7 +17,8 @@ import { createFake, type Snapshot } from "./fake.js"
 import { fakeAdapter } from "./fake-adapter.js"
 import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
-import { decodeRow, equal, facts, fixtureRows, runContracts, SESSION, template, tokens } from "./suite.js"
+import { materialize, marking } from "./handover.js"
+import { decodeRow, equal, facts, fixtureRows, match, runContracts, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
 export async function runControls() {
@@ -438,7 +444,8 @@ export async function runControls() {
     "raw bodies remain exact after presentation changes",
   )
   await registration.dispose()
-  equal(host.drive.status(), "absent", "dispose marks absent")
+  equal(host.drive.status().status, "absent", "dispose marks absent")
+  equal(host.drive.status().mode, "managed", "an absent registration alone is not uninstall evidence")
   equal(
     host.drive.present().rows.find((row) => row.message.id === "msg_tools")?.message.type,
     "assistant",
@@ -453,6 +460,380 @@ export async function runControls() {
   )
   equal(incompatible, true, "registration API mismatch")
   passed.push("API mismatch is a typed failure")
+
+  const refuse = async (action: () => unknown, expected: unknown, name: string) => {
+    const error = await Promise.resolve()
+      .then(action)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+    match(error, expected, name)
+  }
+  const identity = createFake(rows, { sessionID: SESSION })
+  equal(identity.domain.api, { major: 1, features: [] }, "runtime major and baseline features")
+  await refuse(
+    () => identity.domain.register({ ...owner.registration, owner: "other" }),
+    { _tag: "ContextOwnerMismatch", caller: "icm", owner: "other" },
+    "owner must equal plugin caller",
+  )
+  const claimed = await identity.domain.register(owner.registration)
+  await refuse(
+    () => identity.asOwner("other").register({ ...owner.registration, owner: "other" }),
+    { _tag: "ContextOwnerConflict", owner: "other", current: "icm" },
+    "the first registration owns the Location",
+  )
+  equal(
+    identity.drive.diagnostics(),
+    [{ _tag: "ContextOwnerConflict", owner: "other", current: "icm" }],
+    "conflict is recorded in the fake diagnostic log",
+  )
+  await refuse(
+    () => identity.domain.register({ ...owner.registration, api: 2 }),
+    { _tag: "ContextApiIncompatible", core: 1, plugin: 2 },
+    "another major is incompatible",
+  )
+  await refuse(
+    () => identity.domain.register({ ...owner.registration, requires: ["future-attachment-policy"] }),
+    { _tag: "ContextApiIncompatible", core: 1, plugin: 1, missing: ["future-attachment-policy"] },
+    "a missing named feature is incompatible even at the same major",
+  )
+  const replacement = await identity.domain.register({ ...owner.registration, requires: [] })
+  await claimed.dispose()
+  equal(await identity.drive.enroll(facts()), true, "old-generation disposal cannot remove its replacement")
+  equal(identity.drive.status(), { enrolled: true, owner: "icm", status: "active", mode: "managed" }, "first wins")
+  await replacement.dispose()
+  const repeated = createFake(rows, { sessionID: SESSION })
+  const earlier = await repeated.domain.register(owner.registration)
+  await repeated.domain.register(owner.registration)
+  await earlier.dispose()
+  equal(await repeated.drive.enroll(facts()), true, "even identical input objects create distinct registrations")
+  passed.push("caller identity, Location conflict/logging, major/features and generation-safe re-registration")
+
+  const monotone = createFake(rows, { sessionID: SESSION })
+  await monotone.domain.register(owner.registration)
+  await monotone.drive.enroll(facts())
+  const checkpoint = monotone.drive.snapshot()
+  const row = fixtureRows().find((row) => row.message.id === "msg_appended")!
+  for (const seq of [checkpoint.clock - 1, checkpoint.clock]) {
+    await refuse(
+      () => monotone.drive.append({ ...row, seq }),
+      { message: "An appended row must advance the session durable sequence" },
+      "row seq must exceed the clock, not just the previous row",
+    )
+    equal(monotone.drive.snapshot(), checkpoint, "a refused append has no side effect")
+  }
+  monotone.drive.append({ ...row, seq: checkpoint.clock + 1 })
+  equal(monotone.drive.snapshot().clock, checkpoint.clock + 1, "a strictly advancing row is accepted")
+  equal(monotone.drive.snapshot().rows.at(-1)?.message.id, row.message.id, "the accepted row is stored")
+  passed.push("F-1 monotone append includes the durable-clock equality boundary and rejection atomicity")
+
+  const savedRecords = host.drive.snapshot()
+  const unreadable = createFake([], {
+    sessionID: SESSION,
+    snapshot: {
+      ...savedRecords,
+      entries: savedRecords.entries.map((entry, index) =>
+        index === 0
+          ? { ...entry, record: { ...entry.record, kind: "future-record-kind" } as unknown as typeof entry.record }
+          : entry,
+      ),
+    },
+  })
+  const corrupted = unreadable.drive.snapshot()
+  equal(unreadable.drive.status().status, "incompatible", "an unrecognized stored record is incompatible")
+  equal(unreadable.drive.status().mode, "managed", "decoding failure is not native fallback")
+  await refuse(
+    () => unreadable.domain.bodies(SESSION, undefined, { presented: true, boundary: "local" }),
+    { message: "Stored context record is incompatible; presentation was refused" },
+    "stored records cannot silently disappear from a presentation",
+  )
+  equal(unreadable.drive.snapshot(), corrupted, "the failed decode retains every stored record")
+  passed.push("unknown stored record refuses presentation with incompatible status, without dropping data")
+
+  const eligibility = createFake(rows, { sessionID: SESSION, ownsBudget: 2 })
+  const checks = { count: 0, declines: 0, throws: true }
+  await eligibility.domain.register({
+    ...owner.registration,
+    labels: template,
+    owns: async () => {
+      checks.count++
+      return true
+    },
+  })
+  await eligibility.drive.enroll(facts())
+  await eligibility.drive.enroll(facts())
+  equal(checks.count, 1, "owns true is cached per registration and inputs")
+  await eligibility.drive.enroll({ ...facts(), model: { id: "other", providerID: "test" } as PreRenderFacts["model"] })
+  equal(checks.count, 2, "a different model is a different owns input")
+  await eligibility.domain.register({
+    ...owner.registration,
+    owns: async () => {
+      checks.count++
+      if (checks.throws) throw new Error("owns failed")
+      return true
+    },
+  })
+  await eligibility.drive.enroll(facts())
+  await eligibility.drive.enroll(facts())
+  equal(checks.count, 4, "throws are retried rather than cached as false")
+  equal(eligibility.drive.status().mode, "managed", "throws do not hand over")
+  checks.throws = false
+  await eligibility.drive.enroll(facts())
+  equal(checks.count, 5, "a recovered predicate is consulted")
+  await eligibility.domain.register({ ...owner.registration, owns: () => new Promise<boolean>(() => {}) })
+  await eligibility.drive.enroll(facts())
+  equal(eligibility.drive.status().status, "failing", "explicit fake owns wait overrun is failure")
+  equal(eligibility.drive.status().mode, "managed", "timeout is not decline")
+  await eligibility.domain.register({
+    ...owner.registration,
+    owns: async () => {
+      checks.declines++
+      return false
+    },
+  })
+  await eligibility.drive.enroll(facts())
+  const handed = eligibility.drive.snapshot()
+  await eligibility.drive.enroll(facts())
+  equal(eligibility.drive.snapshot().clock, handed.clock, "cached false does not hand over twice")
+  equal(checks.declines, 1, "false itself is cached, independently of the already-handed-over guard")
+  equal(eligibility.drive.status().mode, "native", "current false does hand over")
+  equal((await eligibility.domain.view(SESSION, { presented: false })).template, template, "handover keeps template")
+  const echo = decodeRow({
+    id: "msg_native_echo",
+    type: "synthetic",
+    text: "native echo <icm-id>msg0007</icm-id>",
+    time: { created: handed.clock + 1 },
+  })
+  eligibility.drive.append({ seq: handed.clock + 1, message: echo })
+  equal(
+    (await eligibility.domain.bodies(SESSION, [echo.id], { presented: true, boundary: "local" }))[0],
+    echo,
+    "native body is raw: neither records nor source stripping run",
+  )
+  const calls = owner.calls.length
+  await eligibility.drive.preRender(facts())
+  equal(owner.calls.length, calls, "native preparation does not call owner hooks")
+  await eligibility.domain.register(owner.registration)
+  equal(await eligibility.drive.enroll(facts()), true, "replacement accepting registration returns")
+  equal(eligibility.drive.snapshot().enrolledSeq! > handed.enrolledSeq!, true, "return starts a new enrollment")
+  equal((await eligibility.domain.view(SESSION, { presented: false })).template, template, "return keeps template")
+  match(
+    (await eligibility.domain.bodies(SESSION, [echo.id], { presented: true, boundary: "local" }))[0],
+    { text: "native echo " },
+    "stored template resumes stripping after return",
+  )
+  passed.push("owns input/generation caching, throw/explicit-timeout distinction, one handover and return")
+
+  const reload = createFake(rows, { sessionID: SESSION })
+  await reload.domain.register(owner.registration)
+  await reload.drive.enroll(facts())
+  const signal = { start: () => {}, finish: (_value: boolean) => {} }
+  const started = new Promise<void>((resolve) => {
+    signal.start = resolve
+  })
+  const answer = new Promise<boolean>((resolve) => {
+    signal.finish = resolve
+  })
+  await reload.domain.register({
+    ...owner.registration,
+    owns: () => {
+      signal.start()
+      return answer
+    },
+  })
+  const resolving = reload.drive.enroll(facts())
+  await started
+  await reload.domain.register(owner.registration)
+  signal.finish(false)
+  await resolving
+  equal(reload.drive.status().mode, "managed", "a stale generation's false is not a decline")
+  equal(reload.drive.snapshot().rows.length, rows.length, "stale owns result writes no handover")
+  passed.push("registration replacement invalidates a pending old-generation decline")
+
+  // These are decoded presentation facts, not extra stored JSON fixture rows. The head recent text is the
+  // upstream withRecentText output; materialization must preserve it without rebuilding it from keepID.
+  const checkpointRow = fixtureRows().find((row) => row.message.id === "msg_summary")!
+  const checkpointMessage = checkpointRow.message
+  const head = {
+    ...checkpointRow,
+    message: { ...checkpointMessage, metadata: { ...checkpointMessage.metadata, recent: "frozen kept text" } },
+  }
+  const sourceTool = fixtureRows().find((row) => row.message.id === "msg_tools")!
+  const signed = fixtureRows().find(
+    (row) => row.message.type === "assistant" && row.message.content.some((part) => part.native !== undefined),
+  )!
+  const errored = fixtureRows().find((row) => row.message.type === "assistant" && row.message.error !== undefined)!
+  const tool = decodeRow({
+    ...Schema.encodeSync(MessageSchema.Info)(sourceTool.message),
+    tokens: tokens(400),
+    cost: 1,
+    native: { test: { replay: "step-proof" } },
+    snapshot: { start: "0123456789abcdef0123456789abcdef01234567", files: ["changed.txt"] },
+  })
+  const system = (id: string, seq: number, metadata: Record<string, unknown>) => ({
+    seq,
+    message: decodeRow({ id, type: "system", text: id, metadata, time: { created: seq } }),
+  })
+  const insertion = {
+    seq: 40,
+    message: {
+      type: "synthetic" as const,
+      id: "ctx_prehead" as const,
+      text: "before head",
+      time: { created: checkpointRow.message.time.created },
+    },
+  }
+  const material = [
+    insertion,
+    head,
+    system("msg_instruction_update", 41, { notice: "instructions", instructionSources: ["agent/default"] }),
+    system("msg_instruction_date", 42, { notice: "instructions", instructionSources: ["core/date"] }),
+    system("msg_instruction_legacy", 43, {}),
+    system("msg_instruction_mixed", 44, { notice: "instructions", instructionSources: ["core/date", "agent/old"] }),
+    system("msg_instruction_rebased", 45, {
+      notice: "instructions",
+      instructionSources: ["agent/old"],
+      instructionsRebaselined: { by: SESSION, seq: 100 },
+    }),
+    { ...sourceTool, seq: 46, message: tool },
+    { ...signed, seq: 47 },
+    { ...errored, seq: 48 },
+  ]
+  const copy = materialize(material, {
+    owner: "icm",
+    seq: 200,
+    eventID: "evt_projected",
+    model: { id: "different", providerID: "different" } as PreRenderFacts["model"],
+  })
+  equal(
+    copy.boundary.message.type === "compaction" && copy.boundary.message.status === "completed",
+    true,
+    "summary boundary",
+  )
+  equal(
+    copy.boundary.message.type === "compaction" && copy.boundary.message.status === "completed"
+      ? copy.boundary.message.summary
+      : undefined,
+    checkpointMessage.type === "compaction" && checkpointMessage.status === "completed"
+      ? checkpointMessage.summary
+      : undefined,
+    "head summary preserved",
+  )
+  equal(copy.boundary.message.metadata?.recent, "frozen kept text", "presented recent text preserved")
+  equal(copy.boundary.message.metadata?.keepID, undefined, "handover never retains keepID")
+  equal(
+    copy.copies.map((row) => marking(row.message)?.copyOf),
+    [
+      "ctx_prehead",
+      "msg_instruction_date",
+      "msg_instruction_legacy",
+      "msg_instruction_mixed",
+      "msg_instruction_rebased",
+      "msg_tools",
+      signed.message.id,
+      errored.message.id,
+    ],
+    "full presentation, no head/update; dates, mixed legacy and rebaselined rows remain",
+  )
+  const assistant = copy.copies.find((row) => marking(row.message)?.copyOf === "msg_tools")!.message
+  if (assistant.type !== "assistant") throw new Error("handover control requires an assistant copy")
+  equal(
+    assistant.content,
+    tool.type === "assistant" ? tool.content : undefined,
+    "call IDs and presented content preserved",
+  )
+  equal(assistant.time, tool.time, "native replay time preserved")
+  equal(assistant.tokens, tokens(0), "copied usage is zero")
+  equal(assistant.cost, 0, "copied cost is zero")
+  equal(assistant.snapshot, undefined, "copies have no filesystem or coverage authority")
+  for (const row of copy.copies) {
+    if (row.message.type !== "assistant") continue
+    const original = material.find((entry) => entry.message.id === marking(row.message)?.copyOf)!.message
+    if (original.type !== "assistant") throw new Error("assistant provenance must name an assistant")
+    equal(row.message.model, original.model, "copy keeps producer model rather than the materialization model")
+    equal(row.message.error, original.error, "copy keeps producer error")
+    equal(row.message.native, original.native, "copy keeps step-level native data")
+    equal(row.message.content, original.content, "copy keeps all content and provider native parts")
+    equal(row.message.time, original.time, "copy keeps producer replay times")
+  }
+  passed.push(
+    "handover head/recent fidelity, pre-head insertion, instruction discrimination, zero usage and no snapshot",
+  )
+
+  const nativeSource = createFake(
+    fixtureRows().filter((row) => [35, 40, 60, 90, 98, 100].includes(row.seq)),
+    { sessionID: SESSION },
+  )
+  await nativeSource.domain.register(owner.registration)
+  await nativeSource.drive.enroll(facts())
+  const neutral = await nativeSource.drive.handover(
+    { eventID: "evt_local" },
+    { ...facts(), model: { id: "a", providerID: "test" } as PreRenderFacts["model"] },
+  )
+  equal(
+    (await nativeSource.domain.bodies(SESSION, neutral!.copies, { presented: false })).map(
+      (message) => marking(message as SessionMessage.Info)?.copyOf,
+    ),
+    ["msg_between", "msg_unit_after", "msg_appended"],
+    "local handover re-expands a native checkpoint instead of copying its provider window",
+  )
+  passed.push("handover uses local summary population, never a model-specific native checkpoint")
+
+  const history = createFake(
+    rows.filter((row) => row.seq <= 2),
+    { sessionID: SESSION },
+  )
+  await history.domain.register(owner.registration)
+  await history.drive.enroll(facts())
+  const historical = await history.domain.commit(SESSION, {
+    base: history.drive.snapshot().revision,
+    author: { kind: "operator" },
+    records: [{ kind: "carrier", id: "legacy", anchor: id("msg_user"), text: "old released insertion" }],
+  })
+  equal(historical.ok, true, "legacy seed is a valid author-lifetime record before the later row")
+  history.drive.append(rows.find((row) => row.seq === 24)!)
+  const historicalSnapshot = history.drive.snapshot()
+  const legacy = createFake([], {
+    sessionID: SESSION,
+    snapshot: {
+      ...historicalSnapshot,
+      revision: 25,
+      clock: 25,
+      released: true,
+      // The old release was event 25, not a management CommitView. Do not invent a retirement commit.
+      entries: historicalSnapshot.entries.map((entry) => ({
+        ...entry,
+        retired: { reason: "released" as const, rev: 25 },
+      })),
+    } as Snapshot,
+  })
+  await legacy.domain.register(owner.registration)
+  equal(legacy.drive.status().mode, "managed", "an old released marker is ignored, not a native switch")
+  const legacyView = await legacy.domain.view(SESSION, { presented: false, bodies: true })
+  equal(Object.hasOwn(legacyView, "released"), false, "removed public release flag")
+  equal(
+    legacyView.records.every((record) => record.retired?.reason === "released"),
+    true,
+    "legacy retirement reason decodes",
+  )
+  await legacy.drive.retire(legacyView.records.map((record) => record.id))
+  equal(
+    (await legacy.domain.view(SESSION, { presented: false })).records.every(
+      (record) => record.retired?.reason === "released",
+    ),
+    true,
+    "legacy retirement is permanent",
+  )
+  await legacy.drive.revert(24)
+  const revertedLegacy = await legacy.domain.view(SESSION, { presented: false })
+  equal(
+    revertedLegacy.records.length,
+    1,
+    "the pre-boundary legacy record survives, so the stamp assertion is not vacuous",
+  )
+  equal(revertedLegacy.records[0].retired, { reason: "released", rev: 25 }, "revert cannot undo a legacy release event")
+  passed.push("legacy released retirement stays decodable/permanent without a release API or status")
 
   const floor = createFake(
     rows.filter((row) => row.seq < 25),
@@ -508,10 +889,16 @@ export async function runControls() {
   const slowOwner = scripted({ preRender: [{ kind: "throw" }, { kind: "timeout" }], lifecycle: [{ kind: "timeout" }] })
   await slow.domain.register(slowOwner.registration)
   await slow.drive.preRender(facts())
-  equal(slow.drive.status(), "failing", "throw degrades status")
+  equal(slow.drive.status().status, "failing", "throw degrades status")
   await slow.drive.preRender(facts())
-  equal(slow.drive.status(), "failing", "timeout degrades status")
-  await slow.drive.lifecycle({ type: "compaction", sessionID: SESSION, boundary: 8 })
+  equal(slow.drive.status().status, "failing", "timeout degrades status")
+  await slow.drive.lifecycle({
+    type: "revert",
+    sessionID: SESSION,
+    boundary: 8,
+    deletedAssistantIDs: [],
+    droppedSyntheticIDs: [],
+  })
   await slow.drive.preRender(facts())
   equal(
     slowOwner.calls.some(
@@ -520,7 +907,7 @@ export async function runControls() {
     true,
     "lifecycle reconciles at preRender",
   )
-  equal(slow.drive.status(), "active", "success restores active")
+  equal(slow.drive.status().status, "active", "success restores active")
   passed.push("throw/timeout recovery and deferred lifecycle reconciliation")
 
   // An opaque request sentinel tests reference identity only, not request construction or provider serving.
@@ -722,17 +1109,13 @@ export async function runControls() {
   equal(restored.owner, enrollment.owner, "fake transfer preserves owner")
   equal(restored.enrolledSeq, enrollment.enrolledSeq, "fake transfer preserves durable enrollment seq")
   equal(await transferred.domain.readings(target, {}), await enrolled.domain.readings(SESSION, {}), "copied usage")
-  await enrolled.domain.release(SESSION)
-  equal(enrolled.drive.snapshot().enrolledSeq, saved.enrolledSeq, "release retains enrollment in snapshot")
-  equal(await enrolled.domain.reenroll(SESSION), { ok: true }, "re-enroll opens the unowned window")
-  equal(enrolled.drive.snapshot().owner, undefined, "re-enroll clears snapshot owner")
-  equal(enrolled.drive.snapshot().enrolledSeq, undefined, "re-enroll clears snapshot enrollment, not only view")
+  const unowned = createFake([], { sessionID: SESSION })
   for (const settings of [{ presented: false }, { presented: true, boundary: "local" }] as const)
     equal(
-      Object.hasOwn(await enrolled.domain.view(SESSION, settings), "enrolledSeq"),
+      Object.hasOwn(await unowned.domain.view(SESSION, settings), "enrolledSeq"),
       false,
       "unowned raw/presented view omits the enrollment key",
     )
-  passed.push("enrollment public/snapshot JSON roundtrip, cold fake transfer copy, and explicit re-enroll clearing")
+  passed.push("enrollment public/snapshot JSON roundtrip, cold fake transfer copy and absent-owner field omission")
   return passed
 }

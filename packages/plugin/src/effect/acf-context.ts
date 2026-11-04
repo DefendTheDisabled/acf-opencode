@@ -2,14 +2,18 @@ import type { RecordView, SeqInterval } from "./acf-context-types.js"
 
 export type * from "./acf-context-types.js"
 
-/** ACF context contract, independent of the OpenCode base version. */
+/** Shared mechanism: the ACF context API major, independent of the OpenCode base version. */
 export const CONTEXT_API_VERSION = 1
+/** Shared mechanism: everything in the first publication is baseline; later optional additions get names. */
+export const CONTEXT_API_FEATURES: readonly string[] = Object.freeze([])
+/** Host integrity: asynchronous wait budgets in ms; they cannot pre-empt synchronous owner work. */
 export const HOOK_BUDGETS = { preRender: 50, project: 100, floor: 100, prepared: 25, lifecycle: 1000 } as const
 
 export const contains = (intervals: readonly SeqInterval[], seq: number) =>
   intervals.some((item) => item.lo <= seq && seq <= item.hi)
 
-/** Population-bound carrier applicability. Build once from all UNRETIRED metadata, including masked carriers.
+/** Host integrity (coverage): a consumed unit follows the carrier that now presents it in this population.
+ * Build once from all UNRETIRED metadata, including masked carriers.
  * The validated supersede DAG is reduced in O(records + edges), without materializing transitive root sets.
  * A missing key means no presenting carrier was reached, so a linked record keeps its own anchor test. */
 export type Lineage = ReadonlyMap<string, boolean>
@@ -45,7 +49,8 @@ export function lineage(records: readonly LineageEntry[], population: SeqInterva
   }
   return new Map([...reached].flatMap((entry) => (entry[1].found ? [[entry[0], entry[1].applicable] as const] : [])))
 }
-/** Unit gate for structurally live/unmasked records; use an index from the same snapshot and population.
+/** Host integrity (coverage): linked hides follow their covering lineage's population test, not carrier-body liveness.
+ * Unit gate for structurally live/unmasked records; use an index from the same snapshot and population.
  * Unlinked records pass through. Carrier products also keep their separate own-anchor population bound. */
 export const applies = (
   entry: { readonly unit?: string; readonly anchorSeq?: number },

@@ -5,6 +5,7 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import type * as Contract from "../effect/acf-context-types.js"
 export {
   CONTEXT_API_VERSION,
+  CONTEXT_API_FEATURES,
   HOOK_BUDGETS,
   contains,
   lineage,
@@ -14,8 +15,11 @@ export {
 } from "../effect/acf-context.js"
 export type {
   Revision,
+  ContextApi,
+  ContextStatus,
   SeqInterval,
   StoredRow,
+  ContextRowMetadata,
   CarrierMessage,
   PresentedMessage,
   PresentedRow,
@@ -57,6 +61,8 @@ export type {
   PreparedInput,
   LifecycleEvent,
   ContextApiIncompatible,
+  ContextOwnerMismatch,
+  ContextOwnerConflict,
 } from "../effect/acf-context-types.js"
 
 export interface OwnerHooks {
@@ -69,16 +75,19 @@ export interface OwnerHooks {
 export interface Registration {
   readonly dispose: () => Promise<void>
 }
-export interface RegisterInput {
-  readonly owner: string
-  readonly api: number
+export interface RegisterInput extends Pick<Contract.RegisterInput, "owner" | "api" | "requires" | "labels"> {
+  /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
+   * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
+   * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Promise<boolean>
-  readonly labels?: Contract.LabelTemplate | null
   readonly hooks: OwnerHooks
 }
 /** Plugin ctx.context is this domain; ctx.session.context remains the distinct raw conversation reader. */
 export interface ContextDomain {
-  /** Rejects with ContextApiIncompatible on a version mismatch. */
+  readonly api: Contract.ContextApi
+  /** Shared mechanism / host integrity: rejects with ContextApiIncompatible for another major or missing feature,
+   * ContextOwnerMismatch for another caller ID, or ContextOwnerConflict for a second Location owner.
+   * The same plugin ID replaces its registration on reload, without a configuration selector. */
   readonly register: (input: RegisterInput) => Promise<Registration>
   readonly view: (sessionID: Session.ID, options: Contract.ViewOptions) => Promise<Contract.View>
   readonly bodies: (
@@ -95,8 +104,4 @@ export interface ContextDomain {
     sessionID: Session.ID,
     options: { readonly since?: number },
   ) => Promise<readonly Contract.Reading[]>
-  readonly release: (sessionID: Session.ID) => Promise<void>
-  readonly reenroll: (
-    sessionID: Session.ID,
-  ) => Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: "not-released" }>
 }
