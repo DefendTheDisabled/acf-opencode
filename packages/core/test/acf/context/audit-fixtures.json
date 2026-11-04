@@ -552,7 +552,7 @@
       ]
     },
     {
-      "name": "release-overrides-owner-retirement-before-revert",
+      "name": "content-change-overrides-owner-retirement-before-revert",
       "slice": "M1c",
       "rows": ["msg_user", "msg_text"],
       "steps": [
@@ -570,11 +570,11 @@
           "input": { "author": { "kind": "operator" }, "records": [], "retire": ["o"] },
           "expect": { "ok": true }
         },
-        { "op": "release" },
+        { "op": "retire", "ids": ["o"] },
         { "op": "revert", "boundary": 24 },
         {
           "op": "view",
-          "expect": { "released": true, "records": [{ "id": "o", "retired": { "reason": "released" } }] }
+          "expect": { "records": [{ "id": "o", "retired": { "reason": "content-changed" } }] }
         }
       ]
     },
