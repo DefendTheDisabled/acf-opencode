@@ -13,7 +13,7 @@ import { complement, contains, merge, omitted } from "../../../src/acf/context/i
 import { fromCounts, NUMBERED_TYPES, ordinals, plan, render } from "../../../src/acf/context/labels.js"
 import { applies, lineage, present, stripPattern } from "../../../src/acf/context/present.js"
 import { goals, keepOnly, live, validate } from "../../../src/acf/context/validate.js"
-import { createFake, type Snapshot } from "./fake.js"
+import { createFake as create, type Snapshot } from "./fake.js"
 import { fakeAdapter } from "./fake-adapter.js"
 import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
@@ -21,6 +21,8 @@ import { materialize, marking } from "./handover.js"
 import { decodeRow, equal, facts, fixtureRows, match, runContracts, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
+// Non-elapsed controls must not turn scheduler/GC pauses into an owns-overrun test.
+const createFake: typeof create = (rows, options) => create(rows, { now: () => 0, ...options })
 export async function runControls() {
   const passed: string[] = []
   const rows = fixtureRows().filter((row) => row.seq <= 25)
@@ -1326,5 +1328,289 @@ export async function runControls() {
       "unowned raw/presented view omits the enrollment key",
     )
   passed.push("enrollment public/snapshot JSON roundtrip, cold fake transfer copy and absent-owner field omission")
+  {
+    const selected = fixtureRows().filter((row) => ["msg_user", "msg_tools"].includes(row.message.id))
+    const request = { system: [], messages: [], tools: [] } as unknown as PreparedInput["request"]
+    const batch = (name: string, anchor = id("msg_user")): Omit<CommitInput, "base"> => ({
+      author: { kind: "operator" },
+      records: [{ kind: "carrier", id: name, anchor, text: name }],
+    })
+    const write = async (host: ReturnType<typeof createFake>, input: Omit<CommitInput, "base">, session = SESSION) =>
+      host.asOwner("icm").commit(session, {
+        ...input,
+        base: (await host.domain.view(session, { presented: false })).revision,
+      })
+    const signal = { entered: () => {}, release: () => {}, calls: 0 }
+    const entered = new Promise<void>((resolve) => {
+      signal.entered = resolve
+    })
+    const suspended = new Promise<void>((resolve) => {
+      signal.release = resolve
+    })
+    const host = createFake(selected, {
+      sessionID: SESSION,
+      budgets: { floor: 5000, prepared: 5000 },
+      invalidate: async () => {
+        if (++signal.calls !== 1) return
+        signal.entered()
+        await suspended
+      },
+    })
+    const observed: {
+      before?: promise.CommitResult
+      preRender?: promise.CommitResult
+      prepared?: promise.CommitResult
+    } = {}
+    const owner = scripted()
+    await host.domain.register({
+      ...owner.registration,
+      hooks: {
+        ...owner.registration.hooks,
+        floor: async (input) => {
+          observed.before = await write(host, { ...batch("during-floor"), author: { kind: "preparation" } })
+          return { commit: { base: input.revision, records: batch("floor").records } }
+        },
+        preRender: async () => {
+          observed.preRender = await write(host, batch("rerender"))
+        },
+        prepared: async () => {
+          observed.prepared = await write(host, batch("during-prepared"))
+          throw new Error("scripted prepared failure")
+        },
+      },
+    })
+    await host.drive.enroll(facts())
+    const preparation = host.drive.floor({
+      mode: "prepare",
+      sessionID: SESSION,
+      revision: host.drive.snapshot().revision,
+      projected: 100,
+      tailSeq: 3,
+    })
+    const reached = await Promise.race([entered.then(() => true), preparation.then(() => false)])
+    equal(reached, true, "a floor batch is accepted before its awaited invalidation finishes")
+    const before = host.drive.snapshot()
+    const background = await write(host, batch("background"))
+    equal(host.drive.snapshot(), before, "background refusal has no durable effect during floor publication")
+    host.drive.append(fixtureRows().find((row) => row.message.id === "msg_appended")!)
+    const state = await write(host, { author: { kind: "operator" }, records: [], state: { version: 1, blob: "memo" } })
+    const other = "ses_floor_other" as typeof SESSION
+    const neighbor = createFake(
+      selected.map((row) => ({
+        seq: row.seq,
+        message: decodeRow({ ...Schema.encodeSync(MessageSchema.Info)(row.message), id: `msg_other_${row.seq}` }),
+      })),
+      { sessionID: other },
+    )
+    await neighbor.domain.register(owner.registration)
+    await neighbor.drive.enroll(facts(0, other))
+    const unrelated = await write(neighbor, batch("other-session", id("msg_other_1")), other)
+    signal.release()
+    const outcome = await preparation
+    match(observed.before, { ok: false, rejected: [{ code: "floor-window" }] }, "window opens before owner floor")
+    match(
+      background,
+      { ok: false, rejected: [{ code: "floor-window" }] },
+      "no public exemption while internal floor commit awaits",
+    )
+    equal(state.ok, true, "state-only commit is allowed during the publication wait")
+    equal(
+      host.drive.snapshot().commits.at(-1)?.authorSeq,
+      100,
+      "the floor's old tail binding cannot leak to a concurrent state-only commit",
+    )
+    equal(unrelated.ok, true, "a different session in this process can change presentation during the window")
+    equal(outcome.accepted, 1, "the internal floor batch is exempt")
+    await neighbor.drive.prepared({
+      sessionID: other,
+      assistantMessageID: id("msg_other_3"),
+      revision: neighbor.drive.snapshot().revision,
+      attempt: 1,
+      boundary: "local",
+      request,
+    })
+    await host.drive.preRender(facts())
+    match(
+      observed.preRender,
+      { ok: false, rejected: [{ code: "floor-window" }] },
+      "re-render preRender cannot change presentation; another session's prepared cannot close this window",
+    )
+    await host.drive.prepared({
+      sessionID: SESSION,
+      assistantMessageID: id("msg_tools"),
+      revision: host.drive.snapshot().revision,
+      attempt: 1,
+      boundary: "local",
+      request,
+    })
+    match(
+      observed.prepared,
+      { ok: false, rejected: [{ code: "floor-window" }] },
+      "window lasts through the prepared callback",
+    )
+    equal(host.drive.status().status, "failing", "the failed prepared hook ran")
+    equal((await write(host, batch("after-prepared"))).ok, true, "failed prepared still ends the window")
+    passed.push(
+      "floor window covers computation, suspended publication and re-render, exempts only internal batches, and is session-scoped",
+    )
+
+    for (const failure of ["empty", "rejected", "throw", "timeout", "tail", "publication", "memo"] as const) {
+      const invalidations = { calls: 0 }
+      const failed = createFake(selected, {
+        sessionID: SESSION,
+        budgets: { floor: 2 },
+        invalidate: async () => {
+          if (++invalidations.calls === 1 && failure === "publication") throw new Error("scripted publication failure")
+        },
+      })
+      await failed.domain.register({
+        ...owner.registration,
+        hooks: {
+          ...owner.registration.hooks,
+          floor: async (input) => {
+            if (failure === "throw") throw new Error("scripted floor failure")
+            if (failure === "timeout") return new Promise<promise.FloorResult>(() => {})
+            if (failure === "empty") return {}
+            if (failure === "memo") {
+              const memo = await write(failed, {
+                author: { kind: "operator" },
+                records: [],
+                state: { version: 1, blob: "background memo" },
+              })
+              equal(memo.ok, true, "state-only writes remain allowed while the floor computes")
+              return {
+                commit: { base: input.revision, records: batch("primary").records },
+                fallback: { base: input.revision, records: batch("fallback").records },
+              }
+            }
+            return { commit: { base: failure === "rejected" ? -1 : input.revision, records: batch("floor").records } }
+          },
+        },
+      })
+      await failed.drive.enroll(facts())
+      const result = await failed.drive
+        .floor({
+          mode: "prepare",
+          sessionID: SESSION,
+          revision: failed.drive.snapshot().revision,
+          projected: 100,
+          tailSeq: failure === "tail" ? 999 : 3,
+        })
+        .then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      if (failure === "publication") {
+        equal(result.ok, false, "the modeled publication failure escapes the floor driver")
+        if (!result.ok)
+          equal(
+            result.error instanceof Error && result.error.message,
+            "scripted publication failure",
+            "expected failure",
+          )
+      }
+      if (failure !== "publication") {
+        if (!result.ok) throw result.error
+        equal(result.value.accepted, 0, `${failure}: no floor accepted`)
+        if (failure === "memo")
+          equal(
+            result.value.results.map((entry) => (entry.ok ? [] : entry.rejected.map((rejection) => rejection.code))),
+            [["stale-base"], ["stale-base"]],
+            "a state-only write can still stale both floor batches without changing presentation",
+          )
+      }
+      equal(
+        (await write(failed, batch("after-failure"))).ok,
+        true,
+        `${failure}: failure/no acceptance closes before the send`,
+      )
+    }
+    passed.push(
+      "no-acceptance/failure paths release the window; an allowed state-only write can still stale both floor batches",
+    )
+    for (const enrolled of [false, true])
+      for (const answer of [false, true])
+        for (const failing of [false, true]) {
+          const clock = { value: 0, calls: 0 }
+          const timed = createFake(selected, { sessionID: SESSION, now: () => clock.value })
+          await timed.domain.register(owner.registration)
+          if (enrolled) await timed.drive.enroll(facts())
+          await timed.domain.register({
+            ...owner.registration,
+            owns: () => {
+              clock.calls++
+              if (failing && clock.calls === 1) return Promise.reject(new Error("earlier owns failure"))
+              if (clock.calls === (failing ? 2 : 1)) {
+                clock.value += shared.HOOK_BUDGETS.owns + 1
+                return Promise.resolve(answer)
+              }
+              return Promise.resolve(true)
+            },
+            hooks: {
+              ...owner.registration.hooks,
+              project: async () => {
+                clock.value += shared.HOOK_BUDGETS.project + 1
+                return { figure: 123, overTrigger: false }
+              },
+            },
+          })
+          if (failing) equal(await timed.drive.enroll(facts()), false, "seed a current-generation failing status")
+          const before = timed.drive.snapshot()
+          const status = timed.drive.status().status
+          equal(await timed.drive.enroll(facts()), false, "synchronously late owns is no answer")
+          equal(
+            timed.drive.snapshot(),
+            before,
+            "late false/true neither enrolls nor hands over nor mutates durable state",
+          )
+          match(
+            timed.drive.status(),
+            { enrolled, mode: "managed", status },
+            "overrun preserves the exact earlier status",
+          )
+          equal(timed.drive.warnings(), [{ hook: "owns", budget: 50 }], "mock-clock overrun warns at the real budget")
+          equal(await timed.drive.enroll(facts()), !enrolled, "the same registration's next in-budget true can enroll")
+          equal(clock.calls, failing ? 3 : 2, "the late answer was not cached")
+          const projected = await timed.drive.project({
+            ...facts(),
+            assistantMessageID: id("msg_next"),
+            attempt: 1,
+            request,
+            sources: new Map(),
+          })
+          equal(
+            projected,
+            { figure: 123, overTrigger: false },
+            "other hooks retain their existing returned-answer policy",
+          )
+        }
+    for (const elapsed of [0, shared.HOOK_BUDGETS.owns])
+      for (const enrolled of [false, true]) {
+        const clock = { value: 0, calls: 0 }
+        const fast = createFake(selected, { sessionID: SESSION, now: () => clock.value })
+        await fast.domain.register(owner.registration)
+        if (enrolled) await fast.drive.enroll(facts())
+        await fast.domain.register({
+          ...owner.registration,
+          owns: async () => {
+            clock.calls++
+            clock.value += elapsed
+            return false
+          },
+        })
+        await fast.drive.enroll(facts())
+        await fast.drive.enroll(facts())
+        equal(clock.calls, 1, "an in-budget or exactly-at-budget false is a cached decline")
+        match(
+          fast.drive.status(),
+          { enrolled, mode: "native", status: "active" },
+          "an answer at the budget still declines",
+        )
+        equal(fast.drive.warnings(), [], "the confusable answer has no overrun warning")
+      }
+    passed.push(
+      "mock-clock synchronous owns overruns discard false/true without caching or changing status; in-budget false declines and other hooks keep answers",
+    )
+  }
   return passed
 }

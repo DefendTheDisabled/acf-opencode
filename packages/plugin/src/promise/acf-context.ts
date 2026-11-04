@@ -79,6 +79,8 @@ export interface RegisterInput extends Pick<Contract.RegisterInput, "owner" | "a
   /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
    * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
    * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
+   * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
+   * with no enrollment or handover. Other hooks keep their existing overrun policy.
    * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Promise<boolean>

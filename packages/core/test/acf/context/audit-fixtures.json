@@ -560,7 +560,18 @@
           "op": "commit",
           "input": {
             "author": { "kind": "operator" },
-            "records": [{ "kind": "omit", "id": "o", "intervals": [{ "lo": 1, "hi": 1 }] }]
+            "records": [
+              { "kind": "carrier", "id": "c", "anchor": "msg_user", "text": "summary" },
+              { "kind": "omit", "id": "o", "unit": "c", "intervals": [{ "lo": 1, "hi": 1 }] },
+              {
+                "kind": "replace",
+                "id": "p",
+                "unit": "c",
+                "field": "text",
+                "target": { "messageID": "msg_text", "ordinal": 0 },
+                "value": "withheld"
+              }
+            ]
           },
           "expect": { "ok": true }
         },
@@ -568,13 +579,31 @@
         {
           "op": "commit",
           "input": { "author": { "kind": "operator" }, "records": [], "retire": ["o"] },
-          "expect": { "ok": true }
+          "expect": { "ok": true, "closure": ["c"] }
         },
-        { "op": "retire", "ids": ["o"] },
-        { "op": "revert", "boundary": 24 },
         {
           "op": "view",
-          "expect": { "records": [{ "id": "o", "retired": { "reason": "content-changed" } }] }
+          "expect": {
+            "records": [
+              { "id": "c", "retired": { "reason": "closure" } },
+              { "id": "o", "retired": { "reason": "owner" } },
+              { "id": "p", "retired": "absent" }
+            ]
+          }
+        },
+        { "op": "retire", "ids": ["p"] },
+        { "op": "retirement", "id": "o" },
+        { "op": "revert", "boundary": 24 },
+        { "op": "retirement", "id": "o", "unchanged": true },
+        {
+          "op": "view",
+          "expect": {
+            "records": [
+              { "id": "c", "retired": { "reason": "content-changed" } },
+              { "id": "o", "retired": { "reason": "content-changed" } },
+              { "id": "p", "retired": { "reason": "content-changed" } }
+            ]
+          }
         }
       ]
     },

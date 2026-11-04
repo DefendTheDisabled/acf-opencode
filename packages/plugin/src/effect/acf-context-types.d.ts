@@ -182,6 +182,11 @@ export type RejectionCode =
   | "not-owner"
   /** Host integrity: refuse all writes, including state-only commits, while a handover selects native history. */
   | "handed-over"
+  /** Host integrity: a prepare-mode floor is open or its re-render is being prepared. Presentation-changing
+   * commits for this session are refused; state-only commits and other sessions are unaffected. The floor's own
+   * batches are exempt, and the owner retries at its next preRender. Any supplied labels value, including an
+   * unchanged value or null, counts as a template write; omit unchanged labels from a state-only commit. */
+  | "floor-window"
   /** Host integrity: an author must be an existing eligible host row/item. */
   | "unknown-author"
   /** Host integrity: targets and anchors must exist. */
@@ -391,7 +396,10 @@ export type FloorInput = {
       readonly counts?: { readonly input: number; readonly limit: number; readonly unit: "tokens" }
     }
 )
-/** Shared mechanism: preferred batch, otherwise fallback; at most one accepted batch and one re-render. */
+/** Shared mechanism: preferred batch, otherwise fallback; at most one accepted batch and one re-render.
+ * A prepare-mode floor opens a per-session floor window through the re-render's preparation. Its own primary and
+ * fallback batches are exempt. If no batch is accepted, the window closes immediately; otherwise it closes when
+ * re-render preparation ends, after prepared or on failure/interruption. A late-mode floor opens no window. */
 export interface FloorResult {
   readonly commit?: FloorBatch
   readonly fallback?: FloorBatch
@@ -483,6 +491,8 @@ export interface RegisterInput {
   /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
    * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
    * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
+   * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
+   * with no enrollment or handover. Other hooks keep their existing overrun policy.
    * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Effect.Effect<boolean>
