@@ -212,6 +212,58 @@ const shorten = (f: Effect.Success<ReturnType<typeof setup>>, facts: FloorInput)
   ],
 })
 
+for (const decision of ["decline", "throw"] as const)
+  it.effect(`manual /compact after a current ${decision} hands over only a deliberate decline`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      const registration = yield* f.register()
+      yield* f.prompt()
+      expect((yield* f.store.session(f.session.id))?.owner).toBe("icm")
+      yield* registration.dispose()
+      yield* f.register({}, null, () => (decision === "decline" ? Effect.succeed(false) : Effect.die("owns failed")))
+      f.run.reply = sseEvents(
+        {
+          type: "message_start",
+          message: {
+            id: "summary",
+            type: "message",
+            role: "assistant",
+            model: "claude-test",
+            content: [],
+            usage: { input_tokens: 123, output_tokens: 1 },
+          },
+        },
+        {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "## Objective\n- native summary" },
+        },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+        { type: "message_stop" },
+      )
+      const requests = f.run.requests.length
+      yield* f.sessions.compact({ sessionID: f.session.id })
+      yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+      const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
+      const compactions = rows.filter((row) => row.type === "compaction")
+      const state = yield* f.store.session(f.session.id)
+      if (decision === "decline") {
+        // The boundary must precede the manual marker; otherwise the writer defers and native compaction is refused.
+        expect(compactions.map((row) => row.status)).toEqual(["completed", "completed"])
+        expect(compactions[0]!.metadata).toMatchObject({ acf: { handover: { owner: "icm" } } })
+        expect(compactions[1]!.metadata?.acf).toBeUndefined()
+        expect(f.run.requests).toHaveLength(requests + 1)
+        expect(state?.handoverID).toBe(compactions[0]!.id)
+        return
+      }
+      expect(compactions).toMatchObject([{ status: "failed", error: { type: "context-managed" } }])
+      expect(compactions).toHaveLength(1)
+      expect(f.run.requests).toHaveLength(requests)
+      expect(state?.handoverID).toBeUndefined()
+    }),
+  )
+
 it.effect("W-1 real return advances the next PreRenderFacts revision and preserves the owner's state", () =>
   Effect.gen(function* () {
     const f = yield* setup()
