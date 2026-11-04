@@ -47,20 +47,30 @@ test("local source identity normalizes file URLs, dot segments and trailing sepa
   expect(ContextInventory.source(undefined)).toBeUndefined()
 })
 
-test("snapshot copies both sets and exposes no mutable Set, including the forEach argument", () => {
+test("snapshot copies every set and exposes no mutable Set, including the forEach argument", () => {
   const requested = new Set(["icm"])
   const loaded = new Set(["owner"])
-  const snapshot = ContextInventory.snapshot({ complete: true, requested, loaded })
+  const disabled = new Set(["disabled"])
+  const snapshot = ContextInventory.snapshot({ complete: true, requested, loaded, disabled })
   requested.clear()
   loaded.clear()
+  disabled.clear()
   expect([...snapshot.requested]).toEqual(["icm"])
   expect([...snapshot.loaded]).toEqual(["owner"])
+  expect([...snapshot.disabled!]).toEqual(["disabled"])
   expect("add" in snapshot.requested).toBe(false)
+  expect("add" in snapshot.disabled!).toBe(false)
+  expect("delete" in snapshot.disabled!).toBe(false)
   expect(Object.isFrozen(snapshot)).toBe(true)
   snapshot.requested.forEach((value, key, set) => {
     expect(value).toBe("icm")
     expect(key).toBe(value)
     expect(set).toBe(snapshot.requested)
+  })
+  snapshot.disabled!.forEach((value, key, set) => {
+    expect(value).toBe("disabled")
+    expect(key).toBe(value)
+    expect(set).toBe(snapshot.disabled!)
   })
   expect([...snapshot.requested.union(new Set(["other"]))]).toEqual(["icm", "other"])
 })

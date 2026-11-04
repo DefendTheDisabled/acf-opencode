@@ -34,13 +34,17 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
     Plugin.Info & { readonly state: Extract<Plugin.State, { readonly status: "failed" }> }
   >()
   const plugins = () => [...definitions, ...packages.values()]
+  const disabled = new Set<string>()
 
   for (const operation of operations) {
     if (operation.type === "remove") {
       if (operation.target === "*") failures.clear()
       plugins()
         .filter((plugin) => matches(operation.target, plugin.id) && !PluginInternal.guarded.has(plugin.id))
-        .forEach((plugin) => enabled.delete(plugin.id))
+        .forEach((plugin) => {
+          enabled.delete(plugin.id)
+          disabled.add(plugin.id)
+        })
       continue
     }
 
@@ -117,6 +121,7 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
       })),
     ],
     pending: [...pending],
+    disabled: new Set([...disabled].filter((id) => !enabled.has(id))),
   }
 })
 
@@ -177,7 +182,9 @@ export const layer = Layer.effectDiscard(
         registry.activate(
           resolved.plugins.map((plugin) => (plugin.source ? { ...plugin, source: source(plugin.source) } : plugin)),
           resolved.failures.map((failure) => ({ ...failure, source: source(failure.source) })),
-          final ? inventory : { ...inventory, complete: false, reason: "Plugin package installation is pending" },
+          final
+            ? { ...inventory, ...(inventory.complete ? { disabled: resolved.disabled } : {}) }
+            : { ...inventory, complete: false, reason: "Plugin package installation is pending" },
         )
       yield* apply(immediate, immediate.pending.length === 0)
       const resolved = immediate.pending.length

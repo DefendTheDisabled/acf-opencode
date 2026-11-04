@@ -11,6 +11,8 @@ export interface Health {
 
 export interface Requests extends Health {
   readonly requested: ReadonlySet<string>
+  /** Plugin IDs disabled by configuration removal operations, excluding later re-enablement. */
+  readonly disabled?: ReadonlySet<string>
 }
 
 /** Host integrity: only a settled, loss-free request list can prove an owner's source was removed. */
@@ -43,6 +45,7 @@ export function snapshot(input: Snapshot): Snapshot {
     ...input,
     requested: readonlySet(input.requested),
     loaded: readonlySet(input.loaded),
+    ...(input.disabled ? { disabled: readonlySet(input.disabled) } : {}),
   })
 }
 

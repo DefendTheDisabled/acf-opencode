@@ -54,9 +54,9 @@ export const resolve = Effect.fn("ContextOwnership.resolve")(function* (deps: De
   const declined = decision && Option.isSome(decision.answer) && !decision.answer.value && decision.current()
   const removed = () =>
     deps.owners.get(state.owner!) === undefined &&
-    state.ownerSource !== undefined &&
     inventory.complete &&
-    !inventory.requested.has(state.ownerSource) &&
+    ((state.ownerSource !== undefined && !inventory.requested.has(state.ownerSource)) ||
+      inventory.disabled?.has(state.owner!) === true) &&
     !inventory.loaded.has(state.owner!)
   if (!declined && !removed()) {
     const reason =
