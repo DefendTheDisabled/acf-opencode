@@ -345,6 +345,9 @@ export interface PreRenderFacts {
     readonly input: number
     /** As configured; 0 means unknown. */
     readonly output: number
+    /** Whether native automatic or overflow compaction can run for this session.
+     * Always false for a session an owner manages (CP-ocp-097 §17.3 gate); the host's `compaction.auto`
+     * setting does not change it. */
     readonly auto: boolean
     /** As configured upstream: a token count or Percent, not a locally resolved percentage. */
     readonly buffer?: number | Percent

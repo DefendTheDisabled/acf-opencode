@@ -1096,6 +1096,11 @@ export async function runControls() {
     "lifecycle reconciles at preRender",
   )
   equal(slow.drive.status().status, "active", "success restores active")
+  match(
+    slowOwner.calls.at(-1),
+    { hook: "preRender", input: { capacity: { auto: false } } },
+    "managed preRender facts say native automatic and overflow compaction cannot run",
+  )
   passed.push("throw/timeout recovery and deferred lifecycle reconciliation")
 
   // An opaque request sentinel tests reference identity only, not request construction or provider serving.
