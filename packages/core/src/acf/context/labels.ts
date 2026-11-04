@@ -6,7 +6,8 @@ import type {
   StoredRow,
 } from "../../../../plugin/src/effect/acf-context-types.js"
 
-/** Changing this type-only set requires CONTEXT_API_VERSION to change. */
+/** ICM-originated default: v1's type-only addressing set, used only with a template.
+ * Changing its meaning requires CONTEXT_API_VERSION to change. */
 export const NUMBERED_TYPES = [
   "user",
   "synthetic",
@@ -17,6 +18,7 @@ export const NUMBERED_TYPES = [
   "compaction",
 ] as const
 export const numbered = (type: string) => NUMBERED_TYPES.some((item) => item === type)
+/** Shared mechanism: render an ordinal using the caller's template literals. */
 export const render = (ordinal: number, template: LabelTemplate) =>
   template.separator +
   template.open +
@@ -24,7 +26,7 @@ export const render = (ordinal: number, template: LabelTemplate) =>
   String(ordinal).padStart(template.minDigits, "0") +
   template.close
 
-/** Count only index keys. The SQL driver supplies prefix and gap counts, never row bodies. */
+/** Shared mechanism: count only index keys. The SQL driver supplies prefix and gap counts, never row bodies. */
 export function fromCounts(rows: readonly StoredRow[], prefix: number, gaps: readonly number[]) {
   const state = { next: prefix }
   return new Map(
@@ -36,7 +38,8 @@ export function fromCounts(rows: readonly StoredRow[], prefix: number, gaps: rea
   )
 }
 
-/** The real driver can supply native ordinals and the import-cut count using only covering-index counts. */
+/** Shared mechanism: native ordinals and the import-cut count come from covering-index counts.
+ * ICM-originated default: imported v1 ordinals override native values and define the continuation after their cut. */
 export function resolve(
   rows: readonly StoredRow[],
   native: ReadonlyMap<SessionMessage.ID, number | undefined>,
@@ -83,7 +86,10 @@ export type LabelPlan =
       readonly text: string
     }
 
-/** Step.Failed stores assistant.error; upstream interruption uses error.type === "aborted" (step.ts:62-63).
+/** ICM-originated default: one trailing/tool label per addressable row, including label-only empty turns.
+ * Host integrity: tool placement is provider-valid, never extra text beside tool calls; the exact v1 positions
+ * are an ICM-originated default. Host integrity (N-1): do not resurrect host-excluded failed empty turns.
+ * Step.Failed stores assistant.error; upstream interruption uses error.type === "aborted" (step.ts:62-63).
  * With no tool items and no non-empty text item, suppress only error !== undefined && error.type !== "aborted".
  * Do not infer failure from finish, drop other errored content, or renumber stored rows. */
 export function plan(
@@ -117,6 +123,7 @@ export function plan(
       const single = local.state.content.length === 1 && local.state.content[0]?.type === "text"
       return [{ messageID: id, kind: "tool", callID: local.id, format: single ? "text" : "content", text }]
     }
+    // Their ordinals come from the ICM-originated numbered set; host-nonconverted rows have no placement.
     // Every v2.2.5 shell row is background-only; user ! output lives in a synthetic row.
     if (message.type === "shell") return []
     if (message.type === "compaction" && message.status !== "completed") return []

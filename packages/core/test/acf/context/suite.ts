@@ -8,6 +8,7 @@ import type {
   Boundary,
   ContextDomain,
   ContextNoticePolicy,
+  ContextStatus,
   FloorInput,
   FloorResult,
   FloorOutcome,
@@ -21,6 +22,7 @@ import type {
 import type { PresentOptions } from "../../../src/acf/context/present.js"
 import type { LabelPlan } from "../../../src/acf/context/labels.js"
 import type { ForkInput } from "./fork.js"
+import type { HandoverInput, HandoverResult } from "./handover.js"
 import fixtures from "./fixtures.json" with { type: "json" }
 import audit from "./audit-fixtures.json" with { type: "json" }
 import consumer from "./consumer-fixtures.json" with { type: "json" }
@@ -107,6 +109,10 @@ export interface Harness {
   readonly events: () => readonly LifecycleEvent[]
   readonly notices: () => readonly ContextNoticePolicy[]
   readonly drive: {
+    readonly configure: (input: RegistrationInput) => Promise<void>
+    readonly status: () => ContextStatus | Promise<ContextStatus>
+    readonly handover: (input?: HandoverInput) => Promise<HandoverResult | undefined>
+    readonly returned: () => Promise<boolean>
     readonly enroll: (facts: PreRenderFacts) => Promise<boolean>
     readonly bound: (id: SessionMessage.ID | undefined) => void
     readonly revert: (boundary: number, waiting?: readonly WaitingEntry[]) => Promise<void>
@@ -127,6 +133,13 @@ export interface Harness {
       readonly labels: readonly LabelPlan[]
     }
   }
+}
+export interface RegistrationInput {
+  readonly owner?: string
+  readonly caller?: string
+  readonly api?: number
+  readonly requires?: readonly string[]
+  readonly owns?: boolean | "throw" | "timeout"
 }
 export interface ContractAdapter {
   readonly create: (rows: readonly StoredRow[], enroll: boolean) => Promise<Harness>
@@ -150,6 +163,7 @@ interface Step {
   readonly since?: number
   readonly notices?: ContextNoticePolicy
   readonly waiting?: readonly WaitingEntry[]
+  readonly expectError?: unknown
 }
 interface Fixture {
   readonly name: string
@@ -162,6 +176,7 @@ interface Fixture {
 export function summarize(message: PresentedMessage) {
   return {
     id: message.id,
+    metadata: message.metadata,
     text:
       message.type === "assistant"
         ? message.content
@@ -182,6 +197,9 @@ export function summarize(message: PresentedMessage) {
     ...(message.type === "user" && message.skills !== undefined ? { skills: message.skills } : {}),
     ...(message.type === "assistant"
       ? {
+          tokens: message.tokens,
+          cost: message.cost,
+          snapshot: message.snapshot,
           proof: message.content.filter((item) => item.type === "text").map((item) => item.native ?? null),
           tools: message.content.flatMap((item) =>
             item.type === "tool"
@@ -224,6 +242,35 @@ export async function runContracts(
       const name = `${fixture.name}/${index}:${step.op}`
       const host = state.host
       const session = host.sessionID
+      if (step.op === "api") {
+        match(host.domain.api, step.expect, name)
+        continue
+      }
+      if (step.op === "configure") {
+        const action = host.drive.configure(step.input as RegistrationInput)
+        if (step.expectError === undefined) await action
+        if (step.expectError !== undefined) {
+          const error = await action.then(
+            () => undefined,
+            (error: unknown) => error,
+          )
+          match(error, step.expectError, name)
+        }
+        continue
+      }
+      if (step.op === "status") {
+        match(await host.drive.status(), step.expect, name)
+        continue
+      }
+      if (step.op === "handover") {
+        const result = await host.drive.handover(step.input as HandoverInput | undefined)
+        if (step.expect !== undefined) match(result, step.expect, name)
+        continue
+      }
+      if (step.op === "return") {
+        match(await host.drive.returned(), step.expect, name)
+        continue
+      }
       if (step.op === "bind") {
         const view = await host.domain.view(session, { presented: false })
         const bodies = new Map<string, SessionMessage.Info>(
@@ -259,10 +306,6 @@ export async function runContracts(
       }
       if (step.op === "reopen") {
         host.drive.reopen(step.id as SessionMessage.ID)
-        continue
-      }
-      if (step.op === "release") {
-        await host.domain.release(session)
         continue
       }
       if (step.op === "revert") {
@@ -391,10 +434,6 @@ export async function runContracts(
           equal(reading!.seq <= raw.fork!.through, true, `${name}: copied reading still excluded by fork.through`)
         }
         state.enrollment = seq
-        continue
-      }
-      if (step.op === "reenroll") {
-        match(await host.domain.reenroll(session), step.expect, name)
         continue
       }
       if (step.op === "floor") {

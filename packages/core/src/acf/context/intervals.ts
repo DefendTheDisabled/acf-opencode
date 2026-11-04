@@ -27,7 +27,7 @@ export function complement(input: readonly SeqInterval[], lo: number, hi: number
   return state.next <= hi ? [...state.result, { lo: state.next, hi }] : state.result
 }
 
-/** Each keep belongs to its own omit. A keep does not override another omission. */
+/** Shared mechanism: each keep belongs to its own omit. A keep does not override another omission. */
 export function omitted(input: readonly { intervals: readonly SeqInterval[]; keep: readonly number[] }[]) {
   return merge(
     input.flatMap((item) => {

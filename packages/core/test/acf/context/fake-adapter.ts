@@ -39,6 +39,21 @@ export function fakeAdapter(): ContractAdapter {
         owner.calls.filter((entry) => entry.hook === "lifecycle").map((entry) => entry.input as LifecycleEvent),
       drive: {
         ...host.drive,
+        configure: async (input) => {
+          await host.asOwner(input.caller ?? "icm").register({
+            ...owner.registration,
+            owner: input.owner ?? "icm",
+            api: input.api ?? owner.registration.api,
+            requires: input.requires,
+            labels: template,
+            owns: async () => {
+              if (input.owns === "throw") throw new Error("scripted owns")
+              if (input.owns === "timeout") return new Promise<boolean>(() => {})
+              return input.owns ?? true
+            },
+            hooks: { ...owner.registration.hooks, floor: async () => script.floor },
+          })
+        },
         fork: async (input: ForkInput) => {
           const copy = host.drive.fork(input)
           const child = await create([], false, copy.snapshot, input.sessionID, input.failCallback)

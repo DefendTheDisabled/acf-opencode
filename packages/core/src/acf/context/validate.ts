@@ -20,7 +20,7 @@ export interface RecordEntry {
   readonly authorSeq: number
   readonly createdSeq: number
   readonly supersedes: readonly string[]
-  /** Original carrier anchor resolved at commit; lineage changes applicability, never this stored seq. */
+  /** Host integrity (coverage): original carrier anchor; lineage changes applicability, never this stored seq. */
   readonly anchorSeq?: number
   readonly unit?: string
   readonly anchorTime?: SessionMessage.Info["time"]["created"]
@@ -28,7 +28,7 @@ export interface RecordEntry {
 }
 export interface ValidationInput {
   /**
-   * Decoded targets (every stored row covered by each omit, including keeps), raw carrier anchors,
+   * Shared mechanism / host integrity: decoded targets (every row covered by each omit, including keeps), raw anchors,
    * and explicit tool-call/import authors. Unrelated session bodies need not be decoded.
    * Core supplies the session-wide newest seq, Core-bound author and goal metadata separately.
    */
@@ -36,9 +36,9 @@ export interface ValidationInput {
   readonly entries: readonly RecordEntry[]
   readonly owner: string
   readonly newest: number
-  /** Core binds the newest row that is not an assistant without time.completed: upstream projector.ts:208's stored settledness predicate. */
+  /** Host integrity: Core binds the newest row other than an assistant without time.completed (projector.ts:208). */
   readonly bound?: StoredRow
-  /** Session-wide kickoff/newest metadata per goalID, not merely goal rows in the target subset. */
+  /** Host integrity: session-wide kickoff/newest per goalID, not merely the decoded target subset. */
   readonly goals: readonly GoalRow[]
   readonly commits: number
 }
@@ -55,7 +55,7 @@ const target = Schema.Struct({
   ordinal: Schema.optional(Schema.Number),
 })
 const base = { id: Schema.NonEmptyString, meta: Schema.optional(Schema.Unknown) }
-// Kind, type and same-batch carrier identity are checked together below; this is not an opaque meta field.
+// Host integrity (coverage): kind, type and same-batch carrier identity are checked together below.
 const link = { unit: Schema.optional(Schema.Unknown) }
 const record = Schema.Union([
   Schema.Struct({
@@ -83,12 +83,17 @@ const record = Schema.Union([
   }),
   Schema.Struct({ ...base, kind: Schema.Literal("hideCarrier"), carrier: Schema.String }),
 ])
+/** Baseline structural record-body check: unknown kinds and failures of this schema refuse presentation.
+ * Extra fields are accepted. This is not an entry-metadata decoder or a future-feature capability envelope,
+ * nor revalidation against current targets/authors or already-stored sibling relationships. */
+export const decodable = Schema.is(record)
 const author = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("tool-call"), messageID: id, callID: Schema.String }),
   Schema.Struct({ kind: Schema.Literal("preparation") }),
   Schema.Struct({ kind: Schema.Literal("operator") }),
   Schema.Struct({ kind: Schema.Literal("import"), anchor: id }),
 ])
+// Shared mechanism: opt-in template validation. ICM-originated default: this tag grammar and its two prefixes.
 const template = Schema.Struct({
   emit: Schema.Boolean,
   separator: Schema.String,
@@ -125,6 +130,7 @@ const batch = Schema.Struct({
   dryRun: Schema.optional(Schema.Boolean),
 })
 
+/** Host integrity: unfinished assistant/tool, shell or compaction work cannot be edited. */
 export const settled = (row: SessionMessage.Info) =>
   row.type === "assistant"
     ? row.time.completed !== undefined &&
@@ -144,6 +150,8 @@ export const goals = (rows: readonly StoredRow[]): GoalRow[] =>
       ? [{ id: row.message.id, seq: row.seq, goalID: String(row.message.metadata.goalID ?? "") }]
       : [],
   )
+/** Host integrity: preserve system, agent/model/location switches, compaction, and each goal's kickoff/newest.
+ * This is deliberately stricter than upstream's separate skipped-system filter. */
 export function keepOnly(
   rows: readonly StoredRow[],
   provided: readonly GoalRow[] = goals(rows),
@@ -166,17 +174,17 @@ export function keepOnly(
   ])
 }
 
-/** Masks derive from surviving consumers, including consumers themselves masked by a newer record. */
+/** Shared mechanism / host integrity: masks derive from all surviving consumers, including masked consumers. */
 export const live = (entries: readonly RecordEntry[]) => {
   const masked = new Set(entries.filter((item) => !item.retired).flatMap((item) => item.supersedes))
   return entries.filter((item) => !item.retired && !masked.has(item.record.id))
 }
 
-/** Carrier plus every linked record, including retired members. IDs remain record IDs on fork. */
+/** Host integrity (coverage): carrier plus every linked record, including retired members; IDs stay record IDs. */
 export const unit = (entry: RecordEntry) =>
   entry.unit ?? (entry.record.kind === "carrier" ? entry.record.id : undefined)
 
-/** All reached consumers, including already-retired ones, excluding the explicit roots.
+/** Shared mechanism / host integrity: all reached consumers, including already-retired ones, excluding roots.
  * Core content-change retirement additionally expands every reached unit; owner retirement must not.
  * This is an attribution walk; validate().closure separately reports only newly retired records. */
 export function closure(
@@ -199,6 +207,7 @@ export function closure(
     const before = closed.size
     for (const entry of entries) {
       if (entry.supersedes.some((id) => closed.has(id))) closed.add(entry.record.id)
+      // ICM-originated default: compress anchoring implicitly consumes carriers inside a retired omit.
       if (
         entry.effective.kind === "carrier" &&
         entries.some(
@@ -210,6 +219,7 @@ export function closure(
         )
       )
         closed.add(entry.record.id)
+      // Host integrity: a target-content change permanently retires the whole coverage unit.
       const id = options.units && closed.has(entry.record.id) ? unit(entry) : undefined
       if (id !== undefined && !expanded.has(id)) {
         expanded.add(id)
@@ -220,6 +230,7 @@ export function closure(
   }
 }
 
+/** Shared mechanism: collect all relevant refusals for an atomic batch; never apply partial acceptance. */
 export function validate(input: CommitInput | ImportCommitInput, context: ValidationInput) {
   const rejected: Rejection[] = []
   const normalized: Normalized[] = []
@@ -286,6 +297,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       return undefined
     return { row, strict: callID !== undefined }
   }
+  // Host integrity: host author/target positions are undo-consistent, not owner-selected eligibility policy.
   if (!getAuthor(input.author)) add("unknown-author")
   if (input.author.kind === "import" && (context.commits > 0 || live(context.entries).length > 0))
     add("import-not-empty")
@@ -296,6 +308,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       ("dryRun" in input && input.dryRun !== undefined))
   )
     add("schema", undefined, "import-only fields")
+  // Shared mechanism / host integrity: retirement and supersession cannot cross owners.
   const known = new Map(context.entries.map((entry) => [entry.record.id, entry]))
   const retire = input.retire ?? []
   for (const id of retire) {
@@ -315,6 +328,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       add("schema", typeof item?.id === "string" ? item.id : undefined)
       continue
     }
+    // Host integrity: permanent record identity and same-commit coverage-group validity.
     if (ids.has(item.id) || known.has(item.id)) add("duplicate-id", item.id)
     ids.add(item.id)
     const supplied = item as { readonly unit?: unknown }
@@ -331,6 +345,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     if (input.author.kind === "import" && groups.length !== 1)
       add("unknown-author", item.id, "one historical group required")
     const group = groups[0]
+    // ICM-originated default: the v1 converter's legacy own-row grouping and range-position exception.
     const legacy = group && "legacy" in group.author
     if (legacy && group.anchors.length > 1) {
       add("schema", item.id, "legacy unit requires one anchor; split different-anchor units into groups")
@@ -367,6 +382,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
           : item.kind === "replace" || item.kind === "dropItem"
             ? [byid.get(item.target.messageID)].filter((row): row is StoredRow => row !== undefined)
             : []
+    // Host integrity: a carrier has a raw settled anchor and non-empty text; omits name whole rows.
     if (item.kind === "carrier" && !targets.length) add("anchor-absent", item.id)
     if (item.kind === "carrier" && !item.text.trim()) add("empty-carrier", item.id)
     if ((item.kind === "replace" || item.kind === "dropItem") && !targets.length) add("unknown-target", item.id)
@@ -389,6 +405,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       if (!targets.length) add("unknown-target", item.id)
       for (const id of item.keep ?? [])
         if (!byid.has(id) || !targets.some((row) => row.message.id === id)) add("unknown-target", item.id, `keep:${id}`)
+      // Host integrity: spanning omissions are normalized to keep host-protected rows.
       const kept = targets
         .filter((row) => protecteds.has(row.message.id) && !item.keep?.includes(row.message.id))
         .map((row) => row.message.id)
@@ -405,6 +422,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       if (existing && existing.owner !== context.owner) add("not-owner", item.id)
     }
     const message = targets[0]?.message
+    // Host integrity: only a completed non-native summary widens the keep-only text-replacement surface.
     const summary =
       item.kind === "replace" &&
       item.field === "text" &&
@@ -423,6 +441,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
         message?.type === "assistant"
           ? message.content.find((part) => part.type === "tool" && part.id === item.target.callID)
           : undefined
+      // Host integrity: reasoning and provider-owned/hosted content are whole-row only; local results must be terminal.
       if (item.kind === "dropItem" || item.field.startsWith("tool.")) {
         if (!tool) add("unknown-target", item.id)
         if (
@@ -441,6 +460,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
           add("schema", item.id, "text replacement has no callID")
         if (summary && item.target.ordinal !== undefined)
           add("schema", item.id, "summary compaction replacement has no ordinal")
+        // ICM-originated default: Q-AF requires a unit even for a non-empty summary rewrite.
         if (summary && item.unit === undefined) add("schema", item.id, "summary compaction replacement requires unit")
         if (item.field === "tool.input" && supplied.recoverable !== undefined)
           add("schema", item.id, "only text and tool output can be recoverable")
@@ -504,7 +524,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     for (const id of group.records) if (!submitted.has(id)) add("unknown-target", id, "import group")
   for (const link of input.supersede ?? [])
     if (!ids.has(link.by)) add("unknown-target", link.by, "superseder must be new")
-  // Kahn's traversal detects new-record cycles without a recursion-depth limit on large imports.
+  // Shared mechanism / host integrity: supersede cycles are refused; iterative Kahn traversal handles large imports.
   const graph = new Map([...ids].map((id) => [id, new Set<string>()]))
   const incoming = new Map([...ids].map((id) => [id, 0]))
   for (const link of input.supersede ?? [])
@@ -524,7 +544,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     }
   }
   if (visited.count !== ids.size) add("schema", undefined, "supersede cycle among new records")
-  // Only a NEW record may not collide. Revert or fork can leave two live stored siblings: a target-lived withholding
+  // Host integrity: only a NEW record may not collide. Revert or fork can leave two stored live siblings: a target-lived withholding
   // beside a predecessor whose retirement was undone or not copied. Same-field replacements apply in commit order;
   // an existing live dropItem still removes its whole call, regardless of replacement age.
   const fresh = new Set(records.map((entry) => entry.record.id))
@@ -553,6 +573,7 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
       siblings.add(key)
     }
   }
+  // ICM-originated default: imported v1 numbering is unique and frozen inside its historical cut.
   const map = new Set<string>()
   const ordinals = new Set<number>()
   for (const label of importing?.labelMap ?? []) {
