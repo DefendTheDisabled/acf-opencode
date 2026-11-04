@@ -1,7 +1,7 @@
 import { describe, expect, setDefaultTimeout } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Deferred, Duration, Effect, Fiber, Layer, LayerMap, Schedule } from "effect"
+import { Deferred, Duration, Effect, Fiber, Layer, LayerMap, Schedule, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Event } from "@opencode/schema/config"
@@ -19,6 +19,7 @@ import { Instance } from "@opencode/core/instance"
 import { LocationServiceMap } from "@opencode/core/location-services"
 import { Location } from "@opencode/core/location"
 import { Plugin } from "@opencode/core/plugin"
+import { ContextInventory } from "@opencode/core/acf/context/inventory"
 import { Rpc } from "@opencode/core/rpc"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -38,19 +39,30 @@ const npm = {
   gate: undefined as Deferred.Deferred<void> | undefined,
   inflight: 0,
   peak: 0,
+  install: undefined as Deferred.Deferred<void> | undefined,
+  installing: false,
+  resolveDirectory: undefined as string | undefined,
+  failInstall: false,
 }
 
 const npmLayer = Layer.succeed(
   Npm.Service,
   Npm.Service.of({
-    add: (name) => Effect.succeed({ directory: npm.directory, name }),
+    add: (name) =>
+      Effect.gen(function* () {
+        npm.installing = true
+        if (npm.install) yield* Deferred.await(npm.install)
+        npm.installing = false
+        if (npm.failInstall) return yield* new Npm.InstallFailedError({ dir: npm.directory, add: [name] })
+        return { directory: npm.directory, name }
+      }),
     resolve: (name) =>
       Effect.gen(function* () {
         npm.inflight++
         npm.peak = Math.max(npm.peak, npm.inflight)
         if (npm.gate) yield* Deferred.await(npm.gate)
         npm.inflight--
-        return { directory: npm.directory, name }
+        return { directory: npm.resolveDirectory ?? npm.directory, name }
       }),
     check: () => Effect.succeed(false),
     update: (name) => Effect.succeed({ directory: npm.directory, name }),
@@ -82,10 +94,11 @@ const instances = Layer.effect(
 ).pipe(Layer.provide(Watcher.testLayer))
 
 const it = testEffect(
-  AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SdkPlugins.node, LocationServiceMap.node]),
-    [Global.node.replace(tempGlobalLayer), offlineModels, LocationServiceMap.node.replace(instances)],
-  ).pipe(Layer.provideMerge(Watcher.testLayer)),
+  AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SdkPlugins.node, LocationServiceMap.node]), [
+    Global.node.replace(tempGlobalLayer),
+    offlineModels,
+    LocationServiceMap.node.replace(instances),
+  ]).pipe(Layer.provideMerge(Watcher.testLayer)),
 )
 
 const greeter = (command: string) => `export default {
@@ -390,6 +403,181 @@ it.live("applies organization integration changes to running external plugins", 
         Effect.flatMap((command) => (command ? Effect.void : Effect.fail("pending"))),
         Effect.retry({ times: 200, schedule: Schedule.spaced("10 millis") }),
       )
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+    )
+  }),
+)
+
+for (const scenario of [
+  { target: "icm@3.1", failInstall: false },
+  { target: "unrelated@next", failInstall: false },
+  { target: "icm@3.2", failInstall: true },
+]) {
+  it.effect(`only the final activation certifies package requests: ${scenario.target}/${scenario.failInstall}`, () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const root = path.join(directory.path, "package")
+      yield* Effect.promise(async () => {
+        await Bun.write(path.join(root, "index.ts"), 'throw new Error("module failed before ID"); export default {}')
+        await Bun.write(
+          path.join(directory.path, ".opencode/opencode.json"),
+          JSON.stringify({ plugins: [scenario.target] }),
+        )
+      })
+      npm.directory = root
+      npm.resolveDirectory = path.join(directory.path, "not-installed")
+      npm.install = yield* Deferred.make<void>()
+      npm.failInstall = scenario.failInstall
+      const finish = npm.install
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* advance(() => npm.installing)
+        expect(plugins.contextInventory!().complete).toBe(false)
+        expect(plugins.contextInventory!().requested.has(ContextInventory.source(scenario.target)!)).toBe(true)
+        yield* Deferred.succeed(finish, undefined)
+        yield* plugins.awaitActivation
+        const settled = plugins.contextInventory!()
+        expect(settled.complete).toBe(true)
+        expect(settled.requested.has(ContextInventory.source(scenario.target)!)).toBe(true)
+        expect(settled.loaded.has("icm")).toBe(false)
+        expect((yield* plugins.list()).some((item) => item.state.status === "failed")).toBe(true)
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+        Effect.ensuring(
+          Effect.sync(() => {
+            npm.install = undefined
+            npm.resolveDirectory = undefined
+            npm.installing = false
+            npm.failInstall = false
+          }),
+        ),
+      )
+    }),
+  )
+}
+
+it.effect("an activation-wide source failure releases readiness without certifying removal", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    yield* Effect.promise(() => Bun.write(path.join(directory.path, ".opencode/opencode.json"), '{"plugins":["-"]}'))
+    const locations = yield* LocationServiceMap.Service
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* plugins.awaitActivation
+      expect(plugins.contextInventory!().complete).toBe(false)
+      expect(plugins.contextInventory!().reason).toBeString()
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+    )
+  }),
+)
+
+it.effect("unrelated failed setups and TUI-only skips leave a loss-free final inventory", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const broken = path.join(directory.path, "broken")
+    const tui = path.join(directory.path, "tui")
+    yield* Effect.promise(async () => {
+      await Bun.write(
+        path.join(broken, "index.ts"),
+        'export default { id: "broken", setup() { throw new Error("setup failed") } }',
+      )
+      await Bun.write(path.join(tui, "tui.ts"), "export default {}")
+      await Bun.write(path.join(directory.path, ".opencode/opencode.json"), JSON.stringify({ plugins: [broken, tui] }))
+    })
+    const locations = yield* LocationServiceMap.Service
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* plugins.awaitActivation
+      const inventory = plugins.contextInventory!()
+      expect(inventory.complete).toBe(true)
+      expect(inventory.requested.has(ContextInventory.source(tui)!)).toBe(true)
+      expect(inventory.loaded.has("broken")).toBe(true)
+      expect(inventory.loaded.has("icm")).toBe(false)
+      expect(inventory.requested.has("icm")).toBe(false)
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+    )
+  }),
+)
+
+it.effect("a queued failed scan cannot certify the preceding activation when its outer hold releases", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const configuration = path.join(directory.path, ".opencode/opencode.json")
+    const root = path.join(directory.path, "package")
+    yield* Effect.promise(async () => {
+      await Bun.write(path.join(root, "index.ts"), greeter("after-install"))
+      await Bun.write(configuration, '{"plugins":["unrelated@next"]}')
+    })
+    npm.directory = root
+    npm.resolveDirectory = path.join(directory.path, "not-installed")
+    npm.install = yield* Deferred.make<void>()
+    const finish = npm.install
+    const locations = yield* LocationServiceMap.Service
+    const watcher = yield* Watcher.Test
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      const bus = yield* Bus.Service
+      yield* advance(() => npm.installing)
+      const updated = yield* bus
+        .subscribe([Event.Updated])
+        .pipe(Stream.take(1), Stream.runDrain, Effect.forkScoped({ startImmediately: true }))
+      yield* Effect.promise(() => Bun.write(configuration, '{"plugins":["-"]}'))
+      yield* watcher.emit({ path: configuration, type: "update" })
+      yield* advance(() => updated.pollUnsafe() !== undefined)
+      yield* Fiber.join(updated)
+      // The final apply for the preceding scan succeeds, but another scan is already owed.
+      yield* Deferred.succeed(finish, undefined)
+      const ready = yield* plugins.awaitActivation.pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* advance(() => ready.pollUnsafe() !== undefined)
+      yield* Fiber.join(ready)
+      expect(plugins.contextInventory!().complete).toBe(false)
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),
+      Effect.ensuring(
+        Effect.sync(() => {
+          npm.install = undefined
+          npm.resolveDirectory = undefined
+          npm.installing = false
+        }),
+      ),
+    )
+  }),
+)
+
+it.effect("normalization health changes invalidate and recover even when effective config entries are equal", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const configuration = path.join(directory.path, ".opencode/opencode.json")
+    yield* Effect.promise(() => Bun.write(configuration, '{"plugins":[]}'))
+    const locations = yield* LocationServiceMap.Service
+    const watcher = yield* Watcher.Test
+    yield* Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      const bus = yield* Bus.Service
+      yield* plugins.awaitActivation
+      expect(plugins.contextInventory!().complete).toBe(true)
+      for (const text of ['{"plugins":[{"package":12}]}', '{"plugins":[]}']) {
+        const changed = yield* bus
+          .subscribe([Event.Updated])
+          .pipe(Stream.take(1), Stream.runDrain, Effect.forkScoped({ startImmediately: true }))
+        yield* Effect.promise(() => Bun.write(configuration, text))
+        yield* watcher.emit({ path: configuration, type: "update" })
+        yield* advance(() => changed.pollUnsafe() !== undefined)
+        yield* Fiber.join(changed)
+        const ready = yield* plugins.awaitActivation.pipe(Effect.forkScoped({ startImmediately: true }))
+        yield* advance(() => ready.pollUnsafe() !== undefined)
+        yield* Fiber.join(ready)
+        expect(plugins.contextInventory!().complete).toBe(text === '{"plugins":[]}')
+      }
     }).pipe(
       Effect.scoped,
       Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))),

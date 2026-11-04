@@ -4,7 +4,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import path from "path"
 import { isDeepStrictEqual } from "node:util"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
-import { Context, Effect, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
+import { Context, Effect, Exit, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { LocalConfig, RemoteConfig, type ServerConfig } from "@opencode/schema/mcp"
@@ -26,6 +26,7 @@ import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
+import type { ContextInventory } from "./acf/context/inventory.js"
 
 export function latest<K extends keyof Info>(entries: readonly Entry[], key: K): Info[K] | undefined {
   return entries.findLast((entry): entry is Document => entry.type === "document" && entry.info[key] !== undefined)
@@ -35,6 +36,8 @@ export function latest<K extends keyof Info>(entries: readonly Entry[], key: K):
 export interface Interface {
   /** Returns location config documents and discovery sources from lowest to highest priority. */
   readonly entries: () => Effect.Effect<Entry[]>
+  /** Evidence belongs to the exact entries returned, never to a later asynchronous config reload. */
+  readonly contextInventory?: (entries: readonly Entry[]) => ContextInventory.Health
   /** Compatibility roots consumed by internal compatibility plugins. */
   readonly compatibility?: () => Effect.Effect<{
     readonly claude: readonly AbsolutePath[]
@@ -101,6 +104,7 @@ export const testLayer = (
           Effect.all([Ref.get(integrations), Ref.get(entries)]).pipe(
             Effect.map(([documents, entries]) => [...documents.values(), ...entries]),
           ),
+        contextInventory: () => ({ complete: true }),
         compatibility: () => Effect.succeed(compatibility),
         changes: () => Stream.fromPubSub(updates),
         setEntries: (next) => Ref.set(entries, next),
@@ -135,6 +139,9 @@ export const layer = (options?: Options) =>
       const updateLock = Semaphore.makeUnsafe(1)
       const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
       const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
+      const inventories = new WeakMap<readonly Entry[], ContextInventory.Health>()
+      let inventoryReason: string | undefined
+      const incomplete = (reason: string) => (inventoryReason ??= reason)
       // ACF: each decoded document's V1 `mcp.<name>: { enabled }` entries, which `load` applies across documents.
       const mcpEnabled = new WeakMap<
         Info,
@@ -144,6 +151,7 @@ export const layer = (options?: Options) =>
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
         if (errors.length) {
+          incomplete(`Configuration document is malformed: ${source}`)
           yield* Effect.logWarning("configuration normalization diagnostic", {
             source,
             path: "$",
@@ -153,6 +161,9 @@ export const layer = (options?: Options) =>
           return
         }
         const result = ConfigNormalize.normalize(input)
+        if (result.type === "rejected") incomplete(`Configuration document was rejected: ${source}`)
+        if (result.diagnostics.some((diagnostic) => ["plugin", "plugins"].includes(diagnostic.path[0])))
+          incomplete(`Configuration plugin list lost an invalid entry: ${source}`)
         yield* Effect.forEach(result.diagnostics, (diagnostic) =>
           Effect.logWarning("configuration normalization diagnostic", {
             source,
@@ -166,6 +177,7 @@ export const layer = (options?: Options) =>
         if (info && result.mcpEnabled && Object.keys(result.mcpEnabled).length)
           mcpEnabled.set(info, { source, enabled: result.mcpEnabled })
         if (info) return info
+        incomplete(`Configuration document failed validation: ${source}`)
         yield* Effect.logWarning("configuration normalization diagnostic", {
           source,
           path: "$",
@@ -175,7 +187,14 @@ export const layer = (options?: Options) =>
       })
 
       const loadFile = Effect.fnUntraced(function* (filepath: string) {
-        const text = yield* fs.readFileStringSafe(filepath)
+        const text = yield* fs.readFileString(filepath).pipe(
+          Effect.catch((error) => {
+            if (error.reason._tag === "NotFound") return Effect.undefined
+            incomplete(`Configuration document could not be read: ${filepath}`)
+            // Preserve the existing safe-reader's denied-access and error behavior.
+            return fs.readFileStringSafe(filepath)
+          }),
+        )
         if (text === undefined) return
         const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text })
         const info = yield* parseInfo(substituted, filepath)
@@ -193,7 +212,8 @@ export const layer = (options?: Options) =>
           variables ? wellknown.resolve(entry, variables) : Effect.fail(new Error("No usable wellknown credential"))
         ).pipe(
           Effect.catch((error) =>
-            Effect.logWarning("failed to load wellknown config", { source: entry.origin, error }).pipe(
+            Effect.sync(() => incomplete(`Wellknown configuration refresh failed: ${entry.origin}`)).pipe(
+              Effect.andThen(Effect.logWarning("failed to load wellknown config", { source: entry.origin, error })),
               Effect.andThen(wellknown.cached(entry.origin)),
             ),
           ),
@@ -225,7 +245,10 @@ export const layer = (options?: Options) =>
           .entries()
           .pipe(
             Effect.catch((error) =>
-              Effect.logWarning("failed to discover wellknown config", { error }).pipe(Effect.as([] as const)),
+              Effect.sync(() => incomplete("Wellknown configuration discovery failed")).pipe(
+                Effect.andThen(Effect.logWarning("failed to discover wellknown config", { error })),
+                Effect.as([] as const),
+              ),
             ),
           )
         return yield* Effect.forEach(entries, (entry) =>
@@ -259,6 +282,7 @@ export const layer = (options?: Options) =>
           })
           .pipe(Effect.flatMap(AppProcess.requireSuccess), Effect.option)
         if (Option.isNone(result)) {
+          incomplete(`Managed configuration could not be read: ${plist}`)
           yield* Effect.logWarning("failed to convert managed preferences", { source: plist })
           return []
         }
@@ -282,6 +306,22 @@ export const layer = (options?: Options) =>
       })
 
       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
+        inventoryReason = undefined
+        // Discovery intentionally treats denied roots as absent. That preserves ordinary config loading,
+        // but absence is not sufficient evidence to hand a previously managed session over.
+        yield* Effect.forEach(
+          [
+            ...(sources.system && !sources.system.present ? [sources.system.path] : []),
+            ...sources.project.filter((root) => !root.present).map((root) => root.path),
+          ],
+          (root) =>
+            fs.stat(root).pipe(
+              Effect.catch((error) => {
+                if (error.reason._tag !== "NotFound") incomplete(`Configuration directory could not be read: ${root}`)
+                return Effect.void
+              }),
+            ),
+        )
         const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath)).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
@@ -369,7 +409,7 @@ export const layer = (options?: Options) =>
             ),
           ),
         )
-        return yield* applyMcpEnabled([
+        const entries = yield* applyMcpEnabled([
           ...managedPolicies,
           ...integrated,
           ...wellknownDocuments.flat(),
@@ -380,6 +420,8 @@ export const layer = (options?: Options) =>
           ...content,
           ...managedSettings,
         ])
+        inventories.set(entries, { complete: inventoryReason === undefined, reason: inventoryReason })
+        return entries
       })
 
       // ACF: V1 deep-merged config files, so a project's `mcp.<name>: { enabled }` switched on or off a server that a
@@ -461,12 +503,26 @@ export const layer = (options?: Options) =>
           const compatibilityChanged =
             !isDeepStrictEqual(sources.claude, discovered.claude) ||
             !isDeepStrictEqual(sources.agents, discovered.agents)
-          if (isDeepStrictEqual(configs, next) && !compatibilityChanged) return
+          if (
+            isDeepStrictEqual(configs, next) &&
+            isDeepStrictEqual(inventories.get(configs), inventories.get(next)) &&
+            !compatibilityChanged
+          )
+            return
           sources = discovered
           configs = next
           yield* bus.publish(Event.Updated, {})
         },
-        (effect) => reloadLock.withPermit(effect),
+        (effect) =>
+          reloadLock.withPermit(
+            effect.pipe(
+              Effect.onExit((exit) => {
+                if (Exit.isSuccess(exit)) return Effect.void
+                inventories.set(configs, { complete: false, reason: "Configuration reload failed" })
+                return bus.publish(Event.Updated, {}).pipe(Effect.asVoid)
+              }),
+            ),
+          ),
       )
 
       // Subscribe eagerly so synchronous watch readiness isn't dropped.
@@ -541,6 +597,8 @@ export const layer = (options?: Options) =>
       )
 
       return Service.of({
+        contextInventory: (entries) =>
+          inventories.get(entries) ?? { complete: false, reason: "Unknown configuration scan" },
         entries: Effect.fnUntraced(function* () {
           return configs
         }),

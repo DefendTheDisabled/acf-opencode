@@ -158,6 +158,11 @@ export const layer = Layer.effectDiscard(
         source: { type: "builtin" as const },
       }))
       const operations = yield* sources.operations()
+      const inventory = sources.contextInventory?.(operations) ?? {
+        complete: false,
+        requested: new Set<string>(),
+        reason: "Plugin source scan is unverified",
+      }
       // Activate everything available locally before waiting on missing package installs.
       const immediate = yield* resolve(modules, pre, post, operations, false, running)
       const source = (source: Plugin.Source) =>
@@ -168,12 +173,13 @@ export const layer = Layer.effectDiscard(
               ...(updating.has(source.target) ? { updating: true as const } : {}),
             }
           : source
-      const apply = (resolved: typeof immediate) =>
+      const apply = (resolved: typeof immediate, final = true) =>
         registry.activate(
           resolved.plugins.map((plugin) => (plugin.source ? { ...plugin, source: source(plugin.source) } : plugin)),
           resolved.failures.map((failure) => ({ ...failure, source: source(failure.source) })),
+          final ? inventory : { ...inventory, complete: false, reason: "Plugin package installation is pending" },
         )
-      yield* apply(immediate)
+      yield* apply(immediate, immediate.pending.length === 0)
       const resolved = immediate.pending.length
         ? yield* resolve(modules, pre, post, operations, true, running)
         : immediate
@@ -233,7 +239,14 @@ export const layer = Layer.effectDiscard(
     yield* Stream.concat(Stream.succeed(0), Stream.fromQueue(triggers).pipe(Stream.debounce("100 millis"))).pipe(
       Stream.runForEach((target) =>
         Effect.gen(function* () {
-          yield* activate().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload plugins", { cause })))
+          yield* activate().pipe(
+            Effect.catchCause((cause) =>
+              registry.hold().pipe(
+                Effect.flatMap((release) => release),
+                Effect.andThen(Effect.logError("failed to reload plugins", { cause })),
+              ),
+            ),
+          )
           if (observed !== target) return
           const settled = release
           release = undefined

@@ -785,6 +785,7 @@ export function activation(
   host: Plugin.Context,
   input: {
     readonly pluginID: string
+    readonly contextSource?: string
     readonly builtin?: boolean
     readonly kv: KV.Interface
     readonly integration: Integration.Interface
@@ -792,7 +793,7 @@ export function activation(
   scope: Scope.Scope,
 ): Plugin.Context {
   const owned = ownedIntegration(input.integration, {})
-  const context = contexts.get(host)?.(input.pluginID, scope)
+  const context = contexts.get(host)?.(input.pluginID, scope, input.contextSource)
   const registry = permissionDefaults(host.agent.reload)
   const permissions = new Set<Permission.Ruleset>()
   registry.delete(input.pluginID)
