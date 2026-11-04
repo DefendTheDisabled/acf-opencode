@@ -27,7 +27,7 @@ export const ensure = (db: DB) =>
         Effect.gen(function* () {
           yield* Effect.forEach(
             [
-              "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
+              "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, owner_source TEXT, handover_id TEXT REFERENCES session_message(id) ON DELETE SET NULL, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
               "CREATE TABLE IF NOT EXISTS _acf_context_record (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, id TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, targets TEXT NOT NULL, body TEXT NOT NULL, omission TEXT, author_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, created_seq INTEGER NOT NULL, commit_rev INTEGER NOT NULL, ordinal INTEGER NOT NULL, anchor_seq INTEGER, anchor_time INTEGER, unit TEXT, supersedes TEXT NOT NULL, target_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, retired_rev INTEGER, retired_reason TEXT, content_hash TEXT, meta TEXT, PRIMARY KEY(session_id, id))",
               "CREATE INDEX IF NOT EXISTS _acf_context_record_author_idx ON _acf_context_record(session_id, author_seq)",
               "CREATE INDEX IF NOT EXISTS _acf_context_record_target_idx ON _acf_context_record(session_id, target_message_id)",
@@ -42,6 +42,14 @@ export const ensure = (db: DB) =>
             (statement) => db.run(sql.raw(statement)),
             { discard: true },
           )
+          // Part 2 extends the landed 1239 table in place; old provenance is unknown, never an uninstall signal.
+          const session = yield* db.all<{ name: string }>(sql`PRAGMA table_info(_acf_context_session)`)
+          if (!session.some((column) => column.name === "owner_source"))
+            yield* db.run(sql`ALTER TABLE _acf_context_session ADD COLUMN owner_source TEXT`)
+          if (!session.some((column) => column.name === "handover_id"))
+            yield* db.run(
+              sql`ALTER TABLE _acf_context_session ADD COLUMN handover_id TEXT REFERENCES session_message(id) ON DELETE SET NULL`,
+            )
           // ff09's landed table has no seq. Derive only that new column, once, without changing the frozen map.
           const columns = yield* db.all<{ name: string }>(sql`PRAGMA table_info(_acf_context_label)`)
           if (!columns.some((column) => column.name === "seq")) {
@@ -63,6 +71,8 @@ export const ensure = (db: DB) =>
 export interface SessionState {
   readonly sessionID: Session.ID
   readonly owner?: string
+  readonly ownerSource?: string
+  readonly handoverID?: SessionMessage.ID
   readonly schemaVersion: number
   readonly apiVersion: number
   readonly revision: number
@@ -150,6 +160,8 @@ export const session = Effect.fn("ContextStore.session")(function* (db: DB, sess
     apiVersion: row.api_version,
     revision: row.revision,
     ...(row.owner === null ? {} : { owner: row.owner }),
+    ...(row.owner_source === null ? {} : { ownerSource: row.owner_source }),
+    ...(row.handover_id === null ? {} : { handoverID: row.handover_id }),
     ...(row.state_version === null ? {} : { state: { version: row.state_version, blob: row.state } }),
     template: row.template,
     ...(row.released_seq === null ? {} : { releasedSeq: row.released_seq }),
