@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 Q-AL plus build rulings, v0.50 section17.18 at e054e16c and v0.49 section17.17 atb67d43ae: floor window, native hash-stimulus retarget and late synchronous owns discard; child of7c5db75279 without rebasing; API major1",
+  "contract": "CP-ocp-097 managed-session capacity.auto doc/fact pin, section17.3 gate: child ofb8882ba554 without rebasing; API major1 and features unchanged",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -16,6 +16,7 @@
   "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
   "native_fixture_fidelity": "The fake has a small structural window predicate, not an AI implementation. The outer native-fidelity.ts instrument compares it against the real upstream AI codec on every fixture native window, including malformed controls. No upstream AI source is exported; real Core uses upstream replayable().",
   "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
+  "capacity_auto": "PreRenderFacts.capacity.auto means whether native automatic or overflow compaction can run for the session, not the host's compaction.auto setting. It is always false while an owner manages the session, including a deferred handover. The fake's supplied facts already set auto:false; an existing managed-owner preRender control now asserts the received value. No fake runtime rule or type shape changes, no new mutant campaign; the native Part2 assembly supplies false through its capacity builder.",
   "unit_applicability": "omit/non-recoverable replace/dropItem may link to a same-commit, same-author/group carrier. Stored anchorSeq remains original. Masks are structural; an unmasked linked record follows unmasked live presenting carriers through masked carrier superseders. With none reached it keeps its own anchor test. lineage(allUnretiredMetadata, population) takes flat id/kind/anchorSeq/supersedes/retired facts, including masked records, and reduces the DAG in O(records + edges). Live edges retain results keyed by absent retired carrier IDs; no retired history/body read is needed. applies(entry, population, index) is the shared unit gate; carriers also retain their own anchor bounds. In-force bodies must pass the same index as PresentOptions.lineage. Main and kept calls are separate; unlinked records, hideCarrier and owner retirement are unchanged.",
   "applicability_runtime": "contains, lineage, applies and Lineage/LineageEntry live in plugin/src/effect/acf-context.ts with no runtime imports. The Promise SDK and existing Core module paths re-export the same function objects; metadata() remains Core-only. applies takes structural unit?/anchorSeq? facts, not RecordEntry. That SDK relocation itself added or removed no export paths.",
   "applicability_build": "A one-file plugin tsconfig.context.json declaration project is referenced by Core source and package-build configs; the Core build script builds it before tsc -p. Core's existing rootDir/output layout is unchanged. shared-runtime.types.ts outside this export checks Core-path type equality plus wrong-value controls. These three build configs, build.ts and the compile-only guard are not portable-runtime inputs.",
@@ -73,7 +74,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "86c2eb1c4b0008444fc8686db4074fe5d74696e423bee62336a6d669088960de"
+      "sha256": "4c47390adec67b6e5124787dae4f5bb5e9fa2e0b0bcfa64919e21acd977a0565"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -129,7 +130,7 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "9c894e87099f6ceccd1b21acecb69bfe62890831823628cf0a3e60d9e396d3b5"
+      "sha256": "3bf397944ecaa1fd1d5f2efebc15ff8217c5e5fe4e050500a4b82e0f7ebf8127"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
