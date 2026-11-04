@@ -559,12 +559,10 @@ const layer = Layer.effect(
             // The Session is about to go idle, which leaves the background summary time to finish.
             if (!outcome.needsContinuation)
               yield* compaction.precompute(
-                SessionHistory.loadPresentedEntries(db, sessionID, "latest").pipe(
-                  Effect.map((history) => ({
+                SessionHistory.load(db, sessionID, "latest").pipe(
+                  Effect.map((messages) => ({
                     ...loaded,
-                    messages: history.entries.map((entry) => entry.message),
-                    presentation: history.presentation,
-                    ...(history.presentation ? { watermark: history.presentation.watermark } : {}),
+                    messages,
                   })),
                 ),
               )

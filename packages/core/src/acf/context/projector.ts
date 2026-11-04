@@ -1,6 +1,6 @@
 export * as ContextProjector from "./projector.js"
 
-import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm"
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm"
 import { Array, DateTime, Effect, Schema } from "effect"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import type { ContextRecord } from "@opencode/plugin/effect/acf-context"
@@ -216,43 +216,5 @@ export const register = Effect.fn("ContextProjector.register")(function* (
         .run()
         .pipe(Effect.orDie)
     }),
-  )
-  yield* bus.project(AcfContextEvent.Released, (event) =>
-    Effect.gen(function* () {
-      // Overwrite owner/closure retirements too: release must never be undone by a later revert.
-      yield* db
-        .update(ContextRecordTable)
-        .set({ retired_rev: event.durable.seq, retired_reason: "released" })
-        .where(eq(ContextRecordTable.session_id, event.data.sessionID))
-        .run()
-        .pipe(Effect.orDie)
-      yield* db
-        .update(ContextSessionTable)
-        .set({
-          revision: event.durable.seq,
-          released_seq: event.durable.seq,
-          state_version: null,
-          state: null,
-          template: null,
-        })
-        .where(eq(ContextSessionTable.session_id, event.data.sessionID))
-        .run()
-        .pipe(Effect.orDie)
-    }),
-  )
-  yield* bus.project(AcfContextEvent.Reenrolled, (event) =>
-    db
-      .update(ContextSessionTable)
-      .set({
-        revision: event.durable.seq,
-        released_seq: null,
-        owner: null,
-        state_version: null,
-        state: null,
-        template: null,
-      })
-      .where(and(eq(ContextSessionTable.session_id, event.data.sessionID), isNotNull(ContextSessionTable.released_seq)))
-      .run()
-      .pipe(Effect.orDie),
   )
 })

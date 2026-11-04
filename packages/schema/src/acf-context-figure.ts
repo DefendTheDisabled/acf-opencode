@@ -7,7 +7,7 @@ import { SessionID } from "./session-id.js"
 export const Value = Schema.Struct({
   figure: Schema.Finite,
   limit: Schema.Finite,
-  status: Schema.Literals(["active", "absent", "incompatible", "failing", "released"]),
+  status: Schema.Literals(["active", "absent", "incompatible", "failing"]),
 }).annotate({ identifier: "AcfContextFigure.Value" })
 export type Value = typeof Value.Type
 export const Updated = Event.ephemeral({

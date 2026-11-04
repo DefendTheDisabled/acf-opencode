@@ -1,7 +1,6 @@
 export * as ContextFixture from "./fixture.js"
 
 import { DateTime, Effect, Schema } from "effect"
-import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -124,6 +123,3 @@ export const enroll = Effect.fn(function* (fixture: Effect.Success<ReturnType<ty
   if (!state) throw new Error("Fixture enrollment failed")
   return state
 })
-
-export const release = (fixture: Effect.Success<ReturnType<typeof seed>>) =>
-  fixture.bus.publish(AcfContextEvent.Released, { sessionID: fixture.id, owner: "icm" })

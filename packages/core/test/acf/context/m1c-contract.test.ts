@@ -4,7 +4,7 @@ import { Deferred, Effect, Exit, Fiber, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { Session } from "@opencode/schema/session"
 import { ContextLifecycle } from "@opencode/core/acf/context/lifecycle"
-import { ContextReadingTable } from "@opencode/core/acf/context/sql"
+import { ContextReadingTable, ContextRecordTable, ContextSessionTable } from "@opencode/core/acf/context/sql"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { SessionPartTable } from "@opencode/core/session/sql"
@@ -16,18 +16,22 @@ import { testEffect } from "../../lib/effect.js"
 const it = testEffect(ContextFixture.layer)
 // These are explicit source/API blockers, not silently skipped or fake-completed cases. The test executes to
 // the unsupported stimulus, verifies its precise discrimination, and does NOT claim the fixture passed.
+// `operation` is the FIRST retire(...) that default ingress cannot drive: its root targets user/synthetic rows and
+// MessageContentUpdated updates assistants only. `retires` is how many retire steps the merged fixture holds; the
+// opt-in internal guard must drive each of them through the native hash guard. The walk fixture's first stimulus is
+// retire(k) and it holds two, because C0 replaced its release / re-enroll prefix with that retire(k).
 const blocked = new Map([
-  ["content-changed-retirement-never-revives-on-revert", "retire(c)"],
-  ["content-change-walk-reports-only-stamps-it-changed", "retire(r)"],
-  ["repeated-retirement-never-weakens-content-changed-state", "retire(old)"],
+  ["content-changed-retirement-never-revives-on-revert", { operation: "retire(c)", retires: 1 }],
+  ["content-change-walk-reports-only-stamps-it-changed", { operation: "retire(k)", retires: 2 }],
+  ["repeated-retirement-never-weakens-content-changed-state", { operation: "retire(old)", retires: 1 }],
 ])
 
-test("M1c frozen fixture inventory is exact (2 + 4 + 4 + 28), no dropped/duplicated cases", () => {
+test("M1c frozen fixture inventory is exact (0 + 4 + 4 + 27), no dropped/duplicated cases", () => {
   expect(M1cAdapter.sources.map((source) => source.cases.filter((fixture) => fixture.slice === "M1c").length)).toEqual([
-    2, 4, 4, 28,
+    0, 4, 4, 27,
   ])
-  expect(M1cAdapter.contracts).toHaveLength(38)
-  expect(new Set(M1cAdapter.contracts.map((fixture) => fixture.name)).size).toBe(38)
+  expect(M1cAdapter.contracts).toHaveLength(35)
+  expect(new Set(M1cAdapter.contracts.map((fixture) => fixture.name)).size).toBe(35)
 })
 
 for (const fixture of M1cAdapter.contracts) {
@@ -48,7 +52,7 @@ for (const fixture of M1cAdapter.contracts) {
           expect(errors).toHaveLength(1)
           expect(errors[0]).toBeInstanceOf(M1cAdapter.BlockedCase)
           if (errors[0] instanceof M1cAdapter.BlockedCase) {
-            expect(errors[0].operation).toBe(blocker)
+            expect(errors[0].operation).toBe(blocker.operation)
             expect(errors[0].evidence).toContain("updates assistants only")
             console.warn(`M1c BLOCKED (not a fixture pass): ${fixture.name}: ${errors[0].message}`)
           }
@@ -63,7 +67,7 @@ for (const fixture of M1cAdapter.contracts.filter((fixture) => blocked.has(fixtu
     Effect.gen(function* () {
       const result = yield* M1cAdapter.run(fixture, { internalGuard: true })
       expect(result.name).toBe(fixture.name)
-      expect(result.hashChanges).toBe(1)
+      expect(result.hashChanges).toBe(blocked.get(fixture.name)!.retires)
     }),
   )
 }
@@ -203,7 +207,7 @@ it.effect("callback timeout discriminates before/after budget and a successful r
     )
     const state = (yield* host.store.session(host.id))!
     const fiber = yield* Effect.forkChild(
-      host.hooks.lifecycle({ type: "compaction", sessionID: host.id, boundary: 1 }),
+      host.hooks.lifecycle({ type: "retired", sessionID: host.id, ids: ["stale"], reason: "content-changed" }),
       { startImmediately: true },
     )
     yield* Deferred.await(started)
@@ -215,14 +219,14 @@ it.effect("callback timeout discriminates before/after budget and a successful r
     expect(host.owners.status(state)).toBe("failing")
     slow.value = false
     yield* host.hooks.reconcile(state)
-    expect(calls).toEqual(["compaction", "reconcile"])
+    expect(calls).toEqual(["retired", "reconcile"])
     expect(host.owners.status(state)).toBe("active")
     yield* host.hooks.reconcile(state)
     expect(calls).toHaveLength(2)
   }),
 )
 
-it.effect("released native view and raw readers survive absent-owner release, fork and child revert", () =>
+it.effect("a legacy released row stays owned and its retired records stay retired through fork and child revert", () =>
   Effect.gen(function* () {
     const input = fixtureRows().filter((row) => ["msg_user", "msg_text"].includes(row.message.id))
     const host = yield* M1cAdapter.create(input)
@@ -237,9 +241,24 @@ it.effect("released native view and raw readers survive absent-owner release, fo
       host.id,
       fixtureRows().filter((row) => row.message.id === "msg_tail"),
     )
+    // Legacy stored data only. The removed Released projector stamped every record and the session row like this, and
+    // test homes may still hold it. Nothing produces it any more, so model the stored shape and leave the owner intact.
+    const legacy = (yield* host.store.session(host.id))!.revision
+    yield* host.db
+      .update(ContextRecordTable)
+      .set({ retired_rev: legacy, retired_reason: "released" })
+      .where(eq(ContextRecordTable.session_id, host.id))
+      .run()
+    yield* host.db
+      .update(ContextSessionTable)
+      .set({ released_seq: legacy, state_version: null, state: null, template: null })
+      .where(eq(ContextSessionTable.session_id, host.id))
+      .run()
+    // Treated as owned, not as a released or native session: the owner is intact and its status follows the registry.
+    expect(yield* host.release.status(host.id)).toMatchObject({ enrolled: true, owner: "icm", status: "active" })
+    expect((yield* host.store.records(host.id))[0]?.retired?.reason).toBe("released")
     yield* host.registration.dispose()
-    expect((yield* host.release.status(host.id)).status).toBe("absent")
-    yield* host.release.release(host.id)
+    expect(yield* host.release.status(host.id)).toMatchObject({ enrolled: true, owner: "icm", status: "absent" })
     const event = yield* host.bus.publish(SessionEvent.Forked, {
       sessionID: Session.ID.make("ses_release_control"),
       parentID: host.id,
@@ -247,13 +266,13 @@ it.effect("released native view and raw readers survive absent-owner release, fo
     })
     expect(ContextLifecycle.fact(event)?.type).toBe("fork")
     const child = { ...host, id: event.data.sessionID }
+    expect(yield* child.release.status(child.id)).toMatchObject({ enrolled: true, owner: "icm", status: "absent" })
     expect((yield* child.store.records(child.id))[0]?.retired?.reason).toBe("released")
     yield* child.bus.publish(SessionEvent.RevertEvent.Committed, {
       sessionID: child.id,
       to: SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_24`),
     })
     expect((yield* child.store.records(child.id))[0]?.retired?.reason).toBe("released")
-    expect((yield* child.store.session(child.id))?.releasedSeq).toBeDefined()
     expect((yield* M1cAdapter.rows(child)).map((row) => row.seq)).toEqual([1, 2])
   }),
 )

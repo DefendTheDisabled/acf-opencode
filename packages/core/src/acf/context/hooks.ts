@@ -37,7 +37,7 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
   const call: Interface["call"] = (state, hook, run) =>
     Effect.gen(function* () {
       const owner = state.owner === undefined ? undefined : owners.get(state.owner)
-      if (!owner || (state.releasedSeq !== undefined && hook !== "lifecycle")) return Option.none()
+      if (!owner) return Option.none()
       const started = performance.now()
       const result = yield* Effect.suspend(() => run(owner.input.hooks)).pipe(
         Effect.timeoutOption(HOOK_BUDGETS[hook]),
@@ -80,50 +80,38 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
   const lifecycle: Interface["lifecycle"] = (event) =>
     Effect.gen(function* () {
       const state = yield* store.session(event.sessionID)
-      if (state && (state.releasedSeq === undefined || event.type === "release"))
-        yield* call(state, "lifecycle", (hooks) => hooks.lifecycle(event))
+      if (state) yield* call(state, "lifecycle", (hooks) => hooks.lifecycle(event))
     })
-  yield* bus
-    .subscribe([
-      SessionEvent.Forked,
-      SessionEvent.RevertEvent.Committed,
-      SessionEvent.Compaction.Ended,
-      AcfContextEvent.Retired,
-    ])
-    .pipe(
-      Stream.runForEach((event) =>
-        Effect.suspend(() => {
-          if (event.type === AcfContextEvent.Retired.type) {
-            const data = event.data
-            if (data.reason !== "content-changed") return Effect.void
-            return lifecycle({ type: "retired", sessionID: data.sessionID, ids: data.ids, reason: data.reason })
-          }
-          const value = ContextLifecycle.fact(event)
-          return value && value.type !== "retired" ? lifecycle(value) : Effect.void
-        }).pipe(
-          Effect.catchCause((cause) => {
-            if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
-            owners.failed(event.data.sessionID)
-            pending.add(event.data.sessionID)
-            return Effect.logError("context lifecycle delivery failed", {
-              eventID: event.id,
-              eventType: event.type,
-              cause,
-            })
-          }),
-        ),
+  yield* bus.subscribe([SessionEvent.Forked, SessionEvent.RevertEvent.Committed, AcfContextEvent.Retired]).pipe(
+    Stream.runForEach((event) =>
+      Effect.suspend(() => {
+        if (event.type === AcfContextEvent.Retired.type) {
+          const data = event.data
+          if (data.reason !== "content-changed") return Effect.void
+          return lifecycle({ type: "retired", sessionID: data.sessionID, ids: data.ids, reason: data.reason })
+        }
+        const value = ContextLifecycle.fact(event)
+        return value && value.type !== "retired" ? lifecycle(value) : Effect.void
+      }).pipe(
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
+          owners.failed(event.data.sessionID)
+          pending.add(event.data.sessionID)
+          return Effect.logError("context lifecycle delivery failed", {
+            eventID: event.id,
+            eventType: event.type,
+            cause,
+          })
+        }),
       ),
-      Effect.forkScoped({ startImmediately: true }),
-    )
+    ),
+    Effect.forkScoped({ startImmediately: true }),
+  )
   return Service.of({
     call,
     lifecycle,
     reconcile: (state) =>
       Effect.gen(function* () {
-        if (state.releasedSeq !== undefined) {
-          pending.delete(state.sessionID)
-          return
-        }
         if (!pending.delete(state.sessionID)) return
         const result = yield* call(state, "lifecycle", (hooks) =>
           hooks.lifecycle({ type: "reconcile", sessionID: state.sessionID }),

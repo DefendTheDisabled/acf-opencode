@@ -78,7 +78,6 @@ export interface SessionState {
   readonly revision: number
   readonly state?: OwnerState
   readonly template: LabelTemplate | null
-  readonly releasedSeq?: number
   readonly enrolledSeq: number
   readonly fork?: { readonly parent: Session.ID; readonly through: number }
 }
@@ -164,7 +163,6 @@ export const session = Effect.fn("ContextStore.session")(function* (db: DB, sess
     ...(row.handover_id === null ? {} : { handoverID: row.handover_id }),
     ...(row.state_version === null ? {} : { state: { version: row.state_version, blob: row.state } }),
     template: row.template,
-    ...(row.released_seq === null ? {} : { releasedSeq: row.released_seq }),
     enrolledSeq: row.enrolled_seq,
     ...(row.fork_parent === null || row.fork_through === null
       ? {}

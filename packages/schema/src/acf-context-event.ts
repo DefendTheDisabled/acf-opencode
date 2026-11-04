@@ -118,16 +118,5 @@ export const HandedOver = Event.durable({
     rows: Schema.Array(SessionMessage.MediaInfo),
   },
 })
-export const Released = Event.durable({
-  type: "context.released",
-  ...options,
-  schema: { ...base, owner: Schema.String },
-})
-export const Reenrolled = Event.durable({
-  type: "context.reenrolled",
-  ...options,
-  schema: { ...base, owner: Schema.String },
-})
-
 // Deliberately absent from SessionEvent.Definitions and the public event manifest.
-export const DurableDefinitions = Event.inventory(Enrolled, Committed, Retired, Released, Reenrolled, HandedOver)
+export const DurableDefinitions = Event.inventory(Enrolled, Committed, Retired, HandedOver)

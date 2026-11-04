@@ -9,7 +9,6 @@ import type { Database } from "../../database/database.js"
 import type { SessionStored } from "../../session/stored.js"
 import type { ItemPositions } from "./identity.js"
 import type { LabelPlan } from "./labels.js"
-import type { ContextKept } from "./kept.js"
 import type { LabelTemplate } from "@opencode/plugin/effect/acf-context"
 import type { RecordEntry } from "./validate.js"
 import { lineage, type Lineage } from "./present.js"
@@ -30,7 +29,6 @@ export interface Presentation {
   readonly watermark: number
   readonly labels: readonly LabelPlan[]
   readonly items: ItemPositions
-  readonly kept: ContextKept.Facts
 }
 export interface Source {
   /** Absent for template-only presentation: the upstream SELECT then runs unchanged. */
@@ -69,7 +67,7 @@ export const open = Effect.fn("ContextLoad.open")(function* (
   snapshot?: Snapshot,
 ) {
   const state = snapshot ? snapshot.state : yield* ContextStore.session(db, sessionID)
-  if (state?.owner === undefined || state.releasedSeq !== undefined || state.handoverID !== undefined) return
+  if (state?.owner === undefined || state.handoverID !== undefined) return
   const records = snapshot?.records ?? metadata(yield* ContextStore.selections(db, sessionID))
   return yield* build(db, sessionID, state, records, snapshot?.entries, snapshot?.ordinals)
 })
@@ -197,7 +195,6 @@ export const build = Effect.fn("ContextLoad.build")(function* (
         watermark,
         labels: plan(shown, ordinals, state.template),
         items: ContextIdentity.items(rows.map((row) => row.message)),
-        kept: { records, seqs: new Map(shown.map((row) => [row.message.id, row.seq])), windows, newest: watermark },
       } satisfies Presentation,
     }
   })

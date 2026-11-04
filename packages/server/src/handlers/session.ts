@@ -7,8 +7,6 @@ import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextMeter } from "@opencode/core/acf/context/meter"
-import { SessionContext } from "@opencode/core/session/context"
-import { Database } from "@opencode/core/database/database"
 import { Form } from "@opencode/core/form"
 import { DateTime, Effect, Stream } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -239,33 +237,6 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         Effect.fn(function* (ctx) {
           const context = yield* ContextRelease.Service
           return { data: yield* context.status(ctx.params.sessionID) }
-        }),
-      )
-      .handle(
-        "session.contextRelease",
-        Effect.fn(function* (ctx) {
-          const release = yield* ContextRelease.Service
-          if (ctx.payload.mode === "confirm") {
-            yield* release.release(ctx.params.sessionID)
-            return {
-              data: { mode: "confirm" as const, released: (yield* release.status(ctx.params.sessionID)).released },
-            }
-          }
-          const context = yield* SessionContext.Service
-          const db = (yield* Database.Service).db
-          const result = yield* Effect.gen(function* () {
-            const selection = yield* context.select(ctx.params.sessionID)
-            const model = yield* context.resolveServing(selection.session)
-            return yield* ContextRelease.preview(db, selection, model)
-          }).pipe(Effect.catch((error) => new InvalidRequestError({ message: error.message })))
-          return { data: { mode: "preview" as const, ...result } }
-        }),
-      )
-      .handle(
-        "session.contextReenroll",
-        Effect.fn(function* (ctx) {
-          const context = yield* ContextRelease.Service
-          return { data: yield* context.reenroll(ctx.params.sessionID) }
         }),
       )
       .handle(

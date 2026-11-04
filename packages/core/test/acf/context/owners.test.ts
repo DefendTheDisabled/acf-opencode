@@ -3,7 +3,6 @@ import { Deferred, Effect, Exit, Fiber, Scope } from "effect"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
-import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextFixture } from "./fixture"
@@ -135,7 +134,7 @@ it.effect(
     }),
 )
 
-it.effect("incompatible absent failing active and released statuses reflect registry and per-session state", () =>
+it.effect("incompatible absent failing and active statuses reflect registry and per-session state", () =>
   Effect.gen(function* () {
     const fixture = yield* ContextFixture.seed()
     const state = yield* ContextFixture.enroll(fixture)
@@ -160,8 +159,6 @@ it.effect("incompatible absent failing active and released statuses reflect regi
     expect(fixture.owners.status(state)).toBe("incompatible")
     yield* fixture.owners.register("plugin", ContextFixture.registration())
     expect(fixture.owners.status(state)).toBe("active")
-    yield* ContextFixture.release(fixture)
-    expect(fixture.owners.status(yield* fixture.store.session(fixture.id))).toBe("released")
   }),
 )
 
@@ -182,36 +179,6 @@ it.effect("enrollment never claims a disposed owner after an awaited owns predic
     yield* Deferred.succeed(finish, true)
     expect(yield* Fiber.join(fiber)).toBeUndefined()
     expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
-  }),
-)
-
-it.effect("reenrollment applies only to released sessions and readback preserves old released records", () =>
-  Effect.gen(function* () {
-    const fixture = yield* ContextFixture.seed()
-    expect(yield* fixture.owners.reenroll(fixture.id)).toEqual({ ok: false, reason: "not-released" })
-    const state = yield* ContextFixture.enroll(fixture)
-    const commits = yield* ContextCommit.make(() => Effect.void).pipe(
-      Effect.provideService(ContextOwners.Service, fixture.owners),
-    )
-    const event = yield* commits.commit("plugin", fixture.id, {
-      base: state.revision,
-      author: { kind: "operator" },
-      records: [
-        { id: "old", kind: "omit", intervals: [{ lo: fixture.first.durable.seq, hi: fixture.first.durable.seq }] },
-      ],
-      state: { version: 1, blob: false },
-    })
-    expect(event.ok).toBe(true)
-    expect(yield* fixture.owners.reenroll(fixture.id)).toEqual({ ok: false, reason: "not-released" })
-    if (event.ok) expect((yield* fixture.store.session(fixture.id))?.revision).toBe(event.revision)
-    yield* ContextFixture.release(fixture)
-    expect(yield* fixture.owners.reenroll(fixture.id)).toEqual({ ok: true })
-    const reset = yield* fixture.store.session(fixture.id)
-    expect(reset?.owner).toBeUndefined()
-    expect(reset?.releasedSeq).toBeUndefined()
-    expect(reset?.state).toBeUndefined()
-    expect((yield* fixture.owners.enroll(fixture.input))?.owner).toBe("icm")
-    expect((yield* fixture.store.records(fixture.id))[0]?.retired?.reason).toBe("released")
   }),
 )
 
@@ -244,29 +211,5 @@ it.effect("a replacement during awaited owns cannot inherit a negative answer th
     expect(yield* Fiber.join(pending)).toBeUndefined()
     expect((yield* fixture.owners.enroll(fixture.input))?.owner).toBe("icm")
     expect(calls.count).toBe(1)
-  }),
-)
-
-it.effect("a released reset clears negatives from the previous policy lifetime", () =>
-  Effect.gen(function* () {
-    const fixture = yield* ContextFixture.seed()
-    const enabled = { value: false, calls: 0 }
-    yield* fixture.owners.register(
-      "plugin",
-      ContextFixture.registration({
-        owns: () =>
-          Effect.sync(() => {
-            enabled.calls++
-            return enabled.value
-          }),
-      }),
-    )
-    expect(yield* fixture.owners.enroll(fixture.input)).toBeUndefined()
-    enabled.value = true
-    expect((yield* fixture.owners.enroll({ ...fixture.input, agent: Agent.ID.make("other") }))?.owner).toBe("icm")
-    yield* ContextFixture.release(fixture)
-    expect(yield* fixture.owners.reenroll(fixture.id)).toEqual({ ok: true })
-    expect((yield* fixture.owners.enroll(fixture.input))?.owner).toBe("icm")
-    expect(enabled.calls).toBe(3)
   }),
 )
