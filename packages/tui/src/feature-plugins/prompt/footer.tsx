@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, createMemo, createSignal, Index, Match, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, Show, Switch } from "solid-js"
 import { contextUsage, formatContextUsage } from "../../util/session"
 import { useTerminalDimensions } from "@opentui/solid"
 import { TextAttributes } from "@opentui/core"
@@ -121,24 +121,28 @@ export function PromptFooter(props: {
                       </box>
                     )}
                   </Show>
-                  {/* Index, not For: these rebuild on every count change, and a rebuilt target loses a click mid-press. */}
-                  <Index
-                    each={[
-                      { label: count(props.tree?.shells ?? 0, "shell"), command: "session.shells" },
-                      { label: count(props.tree?.terminals ?? 0, "terminal"), command: "terminal.select" },
-                    ].filter((item) => item.label)}
-                  >
-                    {(item, index) => (
+                  {/* One fixed place each, kept while its count changes: a rebuilt target loses a click mid-press, and a
+                      shared place could change what a press opens. */}
+                  <Show when={count(props.tree?.shells ?? 0, "shell")}>
+                    {(label) => (
                       <>
-                        <Show when={index > 0 || subagents()}>
-                          <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={0}>
-                            {" · "}
-                          </text>
+                        <Show when={subagents()}>
+                          <FooterSeparator context={props.context} />
                         </Show>
-                        <FooterTarget context={props.context} label={item().label ?? ""} command={item().command} />
+                        <FooterTarget context={props.context} label={label()} command="session.shells" />
                       </>
                     )}
-                  </Index>
+                  </Show>
+                  <Show when={count(props.tree?.terminals ?? 0, "terminal")}>
+                    {(label) => (
+                      <>
+                        <Show when={subagents() || props.tree?.shells}>
+                          <FooterSeparator context={props.context} />
+                        </Show>
+                        <FooterTarget context={props.context} label={label()} command="terminal.select" />
+                      </>
+                    )}
+                  </Show>
                 </box>
               </Show>
               <Show when={props.sessionID && goal()}>
@@ -226,6 +230,14 @@ export default Plugin.define({
     })
   },
 })
+
+function FooterSeparator(props: { context: Plugin.Context }) {
+  return (
+    <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={0}>
+      {" · "}
+    </text>
+  )
+}
 
 /** A muted count that opens the Session Tree window on its view; brightens under the pointer. */
 function FooterTarget(props: { context: Plugin.Context; label: string; command: string }) {

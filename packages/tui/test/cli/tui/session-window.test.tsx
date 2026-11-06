@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Effect, FileSystem } from "effect"
-import { EmbeddedTerminalRenderable } from "@opentui/core"
+import { EmbeddedTerminalRenderable, TextareaRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Global } from "@opencode/util/global"
 import type { Config } from "../../../src/config"
@@ -93,7 +93,9 @@ const form = {
 }
 
 /** A fake backend for the family: subagents, running commands in two locations, and terminals per session. */
-function backend(options: { terminals?: boolean; refuse?: () => boolean; remote?: boolean } = {}) {
+function backend(
+  options: { terminals?: boolean; refuse?: () => boolean; remote?: boolean; unreadable?: boolean } = {},
+) {
   const sessions = family.map((item) =>
     options.remote && item.id === ids.review ? { ...item, location: { directory: elsewhere } } : item,
   )
@@ -123,6 +125,7 @@ function backend(options: { terminals?: boolean; refuse?: () => boolean; remote?
     if (url.pathname === "/api/session/active") return json({ data: { [ids.draft]: { type: "running" } } })
     if (url.pathname === "/api/shell") {
       const at = url.searchParams.get("location[directory]")
+      if (options.unreadable && at === elsewhere) return json({ message: "unavailable" }, { status: 500 })
       return json({
         location: { directory: at ?? "/tmp/opencode/packages/tui", project: { id: "proj_test", directory: home } },
         data: at === home ? shells : options.remote && at === elsewhere ? [lint] : [],
@@ -200,6 +203,7 @@ async function open(
     terminals?: boolean
     refuse?: () => boolean
     remote?: boolean
+    unreadable?: boolean
     width?: number
     height?: number
     tabs?: string[]
@@ -259,14 +263,16 @@ test("each way in opens its view; the root footer counts the family's commands a
   const footer = await app.waitForFrame((frame) => frame.includes("1 subagent · 2 shells · 1 terminal"))
   expect(footer).not.toContain("Subagents")
 
+  // The tree's rows end in a short session ID; Shell's rows (which also name sessions) do not.
+  const treeRows = (frame: string) => frame.includes("Draft test plan") && frame.includes(ids.draft.slice(-8))
   app.mockInput.pressArrow("down")
-  const tree = await app.waitForFrame((frame) => frame.includes("Draft test plan") && frame.includes("Terminals 1"))
+  const tree = await app.waitForFrame((frame) => treeRows(frame) && frame.includes("Terminals 1"))
   expect(viewRow(tree)).toMatch(/Sessions {3}Shell 2 {3}Terminals 1/)
   app.mockInput.pressEscape()
   await closed(app)
 
   leader(app, () => app.mockInput.pressKey("s"))
-  await app.waitForFrame((frame) => frame.includes("Draft test plan") && frame.includes("Shell 2"))
+  await app.waitForFrame((frame) => treeRows(frame) && frame.includes("Shell 2"))
   app.mockInput.pressEscape()
   await closed(app)
 
@@ -297,7 +303,7 @@ test("each way in opens its view; the root footer counts the family's commands a
   app.mockInput.pressEscape()
   await closed(app)
   await clickText(app, "1 subagent")
-  await app.waitForFrame((frame) => frame.includes("Draft test plan") && frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => treeRows(frame) && frame.includes("Sessions   Shell"))
 })
 
 test("Tab and Shift+Tab cycle the views and wrap; a click on a view's name shows it", async () => {
@@ -367,6 +373,51 @@ test("in a narrow window a command keeps its room; the session's label gives way
   expect(row).toContain("bun test --watch")
   expect(row).toContain("General: Dra")
   expect(row).not.toContain("General: Draft test plan")
+})
+
+test("the Shell selection follows its command when a newer one arrives; Ctrl+D stops the one chosen", async () => {
+  const { app, requests } = await open(ids.root)
+  await app.waitForFrame((frame) => frame.includes("2 shells"))
+  app.mockInput.pressKey("F5")
+  await app.waitForFrame((frame) => frame.includes("bun run dev"))
+  // The older command, second of two; the newer one arrives above it.
+  app.mockInput.pressArrow("down")
+  await app.renderOnce()
+  app.events.emit({
+    id: "evt_shell_newer",
+    created: 0,
+    type: "shell.created",
+    location: { directory: home },
+    data: { info: shell("sh_newer", "bun run lint --watch", ids.root, 9) },
+  } as never)
+  await app.waitForFrame((frame) => frame.includes("bun run lint --watch"))
+  app.mockInput.pressKey("d", { ctrl: true })
+  await app.waitFor(() => requests.removed.length === 1)
+  expect(requests.removed[0]!.pathname).toBe("/api/shell/sh_dev")
+})
+
+test("Shell keeps its selected command across a visit to another view", async () => {
+  const { app } = await open(ids.root)
+  await app.waitForFrame((frame) => frame.includes("2 shells"))
+  app.mockInput.pressKey("F5")
+  await app.waitForFrame((frame) => frame.includes("bun run dev"))
+  app.mockInput.pressArrow("down")
+  await app.renderOnce()
+  app.mockInput.pressTab()
+  await app.waitForFrame((frame) => frame.includes("+ New terminal"))
+  app.mockInput.pressTab({ shift: true })
+  await app.waitForFrame((frame) => frame.includes("bun run dev") && !frame.includes("+ New terminal"))
+  app.mockInput.pressEnter()
+  await app.waitForFrame((frame) => frame.includes("output of bun run dev"))
+})
+
+test("Shell says when a family location's commands could not be read", async () => {
+  const { app } = await open(ids.root, { remote: true, unreadable: true })
+  await app.waitForFrame((frame) => frame.includes("2 shells"))
+  app.mockInput.pressKey("F5")
+  const frame = await app.waitForFrame((frame) => frame.includes("could not be read"))
+  expect(frame).toContain("bun run dev")
+  expect(frame).not.toContain("pnpm lint")
 })
 
 test("a subagent working in another location has its commands read from there", async () => {
@@ -585,11 +636,11 @@ test("+ New terminal creates a terminal for the session on screen", async () => 
   await closed(app)
 })
 
-// Preservation: the chosen pane keeps the keyboard although the dialog hands it back to the prompt when it closes.
-// Upstream carries this: a session pane that is not the active one keeps its prompt unfocusable, so the hand-back
-// lands before the pane focuses (a new pane) or does nothing (the pane already shown). Unlike upstream's terminal-pane
-// walks this one is not skipped on Windows: it passes there (CP-ocp-101 build, Bun 1.4.2).
-test("choosing an existing terminal leaves the keyboard in it after the dialog's hand-back, also the one shown", async () => {
+// The chosen pane keeps the keyboard: the window closes without the dialog's hand-back to what had the keyboard when
+// it opened. From the prompt this is also upstream's doing (an inactive pane's prompt is unfocusable); from a
+// permission's rejection editor, which stays focusable, only the skipped hand-back keeps it. Unlike upstream's
+// terminal-pane walks this one is not skipped on Windows: it passes there (CP-ocp-101 build, Bun 1.4.2).
+test("choosing a terminal leaves the keyboard in it, from the prompt and from a rejection editor", async () => {
   await using state = await tmpdir()
   const setup = await createTestRenderer({ width: 120, height: 40, kittyKeyboard: true })
   await setup.renderer.setupTerminal()
@@ -597,6 +648,7 @@ test("choosing an existing terminal leaves the keyboard in it after the dialog's
   const ready = Promise.withResolvers<void>()
   const fake = backend()
   const input: string[] = []
+  const events = createEventStream()
   const calls = createFetch(async (url, request) => {
     if (url.pathname === "/api/experimental/persistent-pty/pty_root/snapshot")
       return json({
@@ -609,8 +661,11 @@ test("choosing an existing terminal leaves the keyboard in it after the dialog's
       })
     if (url.pathname === "/api/experimental/persistent-pty/pty_root/connect-token")
       return json({ data: { ticket: "fixture" } })
+    // With the server's continue_loop_on_deny on, Reject asks for a reason in an editor (CP-ocp-059).
+    if (url.pathname === "/api/config")
+      return json([{ type: "document", info: { experimental: { continue_loop_on_deny: true } } }])
     return fake.handler(url, request)
-  }, createEventStream())
+  }, events)
   const server = Bun.serve({
     port: 0,
     fetch(request, server) {
@@ -668,6 +723,34 @@ test("choosing an existing terminal leaves the keyboard in it after the dialog's
     await setup.waitForFrame((frame) => !frame.includes("+ New terminal"))
     await Bun.sleep(100)
     expect(setup.renderer.currentFocusedRenderable).toBeInstanceOf(EmbeddedTerminalRenderable)
+    await setup.mockInput.typeText("y")
+    await setup.waitFor(() => input.join("").includes("y"))
+
+    // A permission's rejection editor has the keyboard when the window opens; choosing the shown terminal leaves the
+    // keyboard in the terminal, not in that editor.
+    events.emit({
+      id: "evt_terminal_permission",
+      created: 30,
+      type: "permission.asked",
+      location: { directory: home },
+      data: { id: "per_terminal", sessionID: ids.root, action: "bash", resources: ["echo terminal-permission"] },
+    } as never)
+    await setup.waitForFrame((frame) => frame.includes("Permission required"))
+    setup.mockInput.pressKey("x", { ctrl: true })
+    setup.mockInput.pressArrow("left")
+    await setup.waitFor(() => !(setup.renderer.currentFocusedRenderable instanceof EmbeddedTerminalRenderable))
+    setup.mockInput.pressEscape()
+    await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === "session.permission.reject.message")
+    expect(setup.renderer.currentFocusedRenderable).toBeInstanceOf(TextareaRenderable)
+    setup.mockInput.pressKey("x", { ctrl: true })
+    setup.mockInput.pressArrow("down")
+    await setup.waitForFrame((frame) => frame.includes("+ New terminal"))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => !frame.includes("+ New terminal"))
+    await Bun.sleep(100)
+    expect(setup.renderer.currentFocusedRenderable).toBeInstanceOf(EmbeddedTerminalRenderable)
+    await setup.mockInput.typeText("r")
+    await setup.waitFor(() => input.join("").includes("r"))
     setup.renderer.destroy()
     await task
   } finally {

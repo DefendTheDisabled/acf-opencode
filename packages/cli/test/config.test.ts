@@ -109,6 +109,8 @@ test("a retired session.subagents setting is undocumented and ignored, whatever 
   )
   expect(changed).toEqual({ clock: "12h", session: { timestamps: "show" } })
   expect(await run(directory.path, read)).toEqual({ clock: "12h", session: { timestamps: "show" } })
+  // The update edits the file by path: the user's stale line stays as written.
+  expect(JSON.parse(await Bun.file(file).text())).toMatchObject({ clock: "12h", session: { subagents: "family" } })
 })
 
 // ACF CP-ocp-093: described notices open by click; session.notices "show" opens them all, toggled by an unbound key.

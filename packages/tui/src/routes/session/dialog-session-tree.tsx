@@ -500,23 +500,39 @@ export function DialogSessionTree(
   // CP-ocp-101: the window's views. Each view is its own list, mounted only while shown, so only its keys are live;
   // the family state above survives switching, and the tree's last selected row is restored on return.
   const [view, setShownView] = createSignal<SessionWindowView>(props.view ?? "sessions")
-  // Leaving the tree remembers its row, which the tree view starts on when it is shown again.
+  // Leaving the tree or Shell remembers its row, which that view starts on when it is shown again in this window.
   const setView = (next: SessionWindowView) => {
     if (next === shown()) return
     if (shown() === "sessions") treeFocus = selection?.selected?.value ?? treeFocus
+    if (shown() === "shell") shellFocus = shellSelection?.selected?.value ?? shellFocus
     setShownView(next)
   }
   const [output, setOutput] = createSignal<FamilyShell>()
   let treeFocus: string | undefined
   let shellFocus: string | undefined
+  let shellSelection: DialogSelectRef<string> | undefined
   const family = createMemo(() => sessionTreeRows(data.session.list(), rootID()))
   const depths = createMemo(() => new Map(family().map((row) => [row.session.id, row.depth])))
+  // Locations whose command list could not be read: their commands are missing from Shell, and Shell says so.
+  const [unread, setUnread] = createSignal<ReadonlySet<string>>(new Set())
   createEffect(() =>
     syncFamilyShells(
       data,
       family().map((row) => row.session),
+      (directory, ok) => {
+        if (unread().has(directory) !== ok) return
+        const next = new Set(unread())
+        if (ok) next.delete(directory)
+        else next.add(directory)
+        setUnread(next)
+      },
     ),
   )
+  const shellNote = () => {
+    const count = unread().size
+    if (count === 0) return undefined
+    return `Commands in ${count} location${count === 1 ? "" : "s"} could not be read and are not shown`
+  }
   const shells = createMemo(() =>
     familyShells(
       data,
@@ -568,6 +584,14 @@ export function DialogSessionTree(
   }))
   const viewRow = () => <WindowViews views={views()} current={shown()} onSelect={setView} />
   const loadNote = () => <Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>
+  const shellFooter = () => (
+    <Show when={note() || shellNote()}>
+      <box>
+        {loadNote()}
+        <Show when={shellNote()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>
+      </box>
+    </Show>
+  )
   const label = (sessionID: string) => {
     const session = data.session.get(sessionID)
     return session ? sessionTreeTitle(session, depths().get(sessionID) ?? 1) : sessionID
@@ -675,8 +699,11 @@ export function DialogSessionTree(
           stamp={treeStamp}
           stampWidth={stampWidth()}
           focus={shellFocus}
-          footer={loadNote()}
+          footer={shellFooter()}
           onOpen={setOutput}
+          ref={(value) => {
+            shellSelection = value
+          }}
         />
       </Match>
       <Match when={shown() === "terminals"}>

@@ -3,7 +3,7 @@ import { TextAttributes } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import type { LocationRef, SessionInfo, ShellInfo } from "@opencode/client"
 import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../../ui/dialog"
-import { DialogSelect, type DialogSelectOption } from "../../ui/dialog-select"
+import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
 import { useClient } from "../../context/client"
 import type { useData } from "../../context/data"
 import { useSessionTerminals } from "../../context/session-terminals"
@@ -19,13 +19,24 @@ export type SessionWindowView = "sessions" | "shell" | "terminals"
 export type FamilyShell = ShellInfo & { location: LocationRef }
 type Data = Pick<ReturnType<typeof useData>, "shell">
 
-/** Ask the store for the command list of every location the family's sessions use; cached per location. */
-export function syncFamilyShells(data: Data, sessions: readonly SessionInfo[]) {
+/**
+ * Ask the store for the command list of every location the family's sessions use; cached per location. `read` hears
+ * whether each location's list could be read, so a window can say which commands it cannot show.
+ */
+export function syncFamilyShells(
+  data: Data,
+  sessions: readonly SessionInfo[],
+  read?: (directory: string, ok: boolean) => void,
+) {
   const seen = new Set<string>()
   for (const session of sessions) {
-    if (seen.has(session.location.directory)) continue
-    seen.add(session.location.directory)
-    void data.shell.sync(session.location).catch(() => undefined)
+    const directory = session.location.directory
+    if (seen.has(directory)) continue
+    seen.add(directory)
+    void data.shell.sync(session.location).then(
+      () => read?.(directory, true),
+      () => read?.(directory, false),
+    )
   }
 }
 
@@ -76,6 +87,8 @@ export function ShellView(props: {
   focus?: string
   footer?: JSX.Element
   onOpen: (shell: FamilyShell) => void
+  /** The list, so the window can remember the selected command when it shows another view. */
+  ref?: (value: DialogSelectRef<string>) => void
 }) {
   const client = useClient()
   const toast = useToast()
@@ -103,11 +116,15 @@ export function ShellView(props: {
   const find = (id: string) => props.shells.find((shell) => shell.id === id)
   return (
     <DialogSelect
+      ref={props.ref}
       title="Session Tree"
       titleView={props.titleView}
       options={options()}
       renderFilter={false}
       focusTarget={untrack(() => props.focus)}
+      // The selection follows its command, not its row: newer commands arrive above it, and Ctrl+D must stop the one
+      // the user chose.
+      preserveSelection
       emptyView={
         <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
           <text fg={theme.text.muted}>No running shell commands</text>
@@ -164,9 +181,10 @@ export function TerminalsView(props: {
   // Opens on the terminal the pane shows, else the first, else "+ New terminal"; chosen once.
   const start = untrack(() => props.visibleTerminalID ?? entries()[0]?.id ?? NEW)
   const choose = (value: string) => {
-    // The chosen pane takes the keyboard. The dialog's hand-back to the prompt cannot take it back: a session pane that is
-    // not the active one keeps its prompt unfocusable (upstream's prompt and frame).
-    dialog.clear()
+    // The chosen pane takes the keyboard; the dialog must not hand it back afterwards to what had it when the window
+    // opened. The prompt would refuse it (an inactive pane's prompt is unfocusable), but a permission's rejection editor
+    // would take it.
+    dialog.clear({ refocus: false })
     const failed = () => {
       toast.show({ variant: "error", message: "Unable to load terminal" })
       props.restoreFocus?.()
