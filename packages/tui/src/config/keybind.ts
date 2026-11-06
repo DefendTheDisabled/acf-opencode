@@ -107,7 +107,7 @@ export const Definitions = {
   "session.copy": keybind("none", "Copy session transcript"),
   "session.copy.id": keybind("none", "Copy session ID"),
   "session.tree": keybind("none", "Open the session tree"),
-  "session.tree.interrupt": keybind("ctrl+d", "Stop the selected subagent in the session tree"),
+  "session.tree.interrupt": keybind("ctrl+d", "Stop the selected subagent or shell command in the session tree"),
   "session.shells": keybind("none", "Open the session tree on its running shell commands"),
   "session.move": keybind("none", "Manage workspaces"),
   "session.new": keybind("<leader>n", "Create a new session"),

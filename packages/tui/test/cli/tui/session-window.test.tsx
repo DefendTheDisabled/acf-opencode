@@ -107,6 +107,7 @@ function backend(
     shown: [] as string[],
     form: [] as unknown[],
     permission: [] as unknown[],
+    interrupted: [] as string[],
   }
   const shells = [shell("sh_dev", "bun run dev", ids.root, 1), shell("sh_watch", "bun test --watch", ids.draft, 2)]
   const terminals: Record<string, ReturnType<typeof pty>[]> = {
@@ -177,6 +178,10 @@ function backend(
     }
     if (url.pathname.startsWith(`/api/session/${ids.root}/permission/`)) {
       requests.permission.push(await request.json())
+      return new Response(null, { status: 204 })
+    }
+    if (/^\/api\/session\/[^/]+\/interrupt$/.test(url.pathname)) {
+      requests.interrupted.push(url.pathname)
       return new Response(null, { status: 204 })
     }
     const id = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
@@ -483,6 +488,27 @@ test("Ctrl+D stops the selected command in its own location; a refused stop says
   await app.waitFor(() => requests.removed.length === 2)
   expect(requests.removed[1]!.searchParams.get("location[directory]")).toBe(home)
   await app.waitForFrame((frame) => frame.includes("Stop failed"))
+})
+
+test("under ACF's keys Shell stops a command on the tree's stop key, and upstream's kill key does nothing there", async () => {
+  // ACF's cli.json moves the tree's stop (and the prompt's interrupt) to Ctrl+X K; upstream's kill keeps Ctrl+D.
+  const acf: Config.Info = {
+    ...config,
+    keybinds: { ...config.keybinds, "session.interrupt": "<leader>k", "session.tree.interrupt": "<leader>k" },
+  }
+  const { app, requests } = await open(ids.root, { config: acf })
+  await app.waitForFrame((frame) => frame.includes("2 shells"))
+  app.mockInput.pressKey("F5")
+  const shell = await app.waitForFrame((frame) => frame.includes("bun run dev") && frame.includes("stop ctrl+x k"))
+  expect(shell).not.toContain("kill")
+  app.mockInput.pressKey("d", { ctrl: true })
+  await app.renderOnce()
+  leader(app, () => app.mockInput.pressKey("k"))
+  await app.waitFor(() => requests.removed.length >= 1)
+  // The newest command is first. Ctrl+D's request, had it sent one, would have come first.
+  expect(requests.removed.map((url) => url.pathname)).toEqual(["/api/shell/sh_watch"])
+  expect(requests.interrupted).toEqual([])
+  expect(viewRow(app.captureCharFrame())).toContain("Shell 2")
 })
 
 test("the tree keeps its selected row across a visit to another view; the copy key copies only in the tree", async () => {

@@ -138,8 +138,9 @@ export function ShellView(props: {
       }}
       actions={[
         {
-          command: "composer.shell.kill",
-          title: "kill",
+          // One word and one key end the selected row in every view of the window (Sean, CP-ocp-101 §4 item 9).
+          command: "session.tree.interrupt",
+          title: "stop",
           side: "right",
           onTrigger: (option) => {
             const shell = find(option.value)
