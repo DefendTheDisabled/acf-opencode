@@ -1764,9 +1764,7 @@ export function Session(props: {
                     {(_) => {
                       const request = promptedPermissions()[0]
                       return request ? (
-                        <InteractivityProvider enabled={!sessionWindow.isOpen()}>
-                          <PermissionPrompt request={request} directory={session()?.location.directory} />
-                        </InteractivityProvider>
+                        <PermissionPrompt request={request} directory={session()?.location.directory} />
                       ) : null
                     }}
                   </Show>

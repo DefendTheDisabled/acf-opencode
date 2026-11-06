@@ -694,8 +694,9 @@ export function DialogSessionTree(
 
 /**
  * CP-ocp-101: a session view's Session Tree window and the commands that open it or move among siblings. The window
- * belongs to the view: it closes when the view goes away, and while it is open (`isOpen`) a request arriving below it
- * waits with its keyboard off, since a question form would otherwise take the window's keys.
+ * belongs to the view: it closes when the view goes away. While it is open (`isOpen`) a question form arriving below it
+ * is kept without keyboard: the form pushes its own key mode, which would otherwise take the window's keys. (A
+ * permission needs nothing: its keys are base-mode ones, which wait under any dialog.)
  */
 export function useSessionWindow(input: {
   session: () => SessionInfo | undefined

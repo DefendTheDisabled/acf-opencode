@@ -20,9 +20,10 @@ const ids = {
   other: "ses_other000FFFFFFFF",
   lone: "ses_lone0000GGGGGGGG",
 }
-// The family's location, which nothing announces: only the window's (and the footer's) sync loads its commands.
+// The family's location. The session view's own location load reads its commands too.
 const home = "/tmp/opencode"
-// A location no family session names; a command there arrives only as a live event.
+// Another location: a command there arrives as a live event, or, when a family session works there (`remote`), is read
+// only by the window's (and the footer's) load of the family's locations.
 const elsewhere = "/tmp/opencode/elsewhere"
 
 function info(id: string, title: string, created: number, parentID?: string) {
@@ -92,7 +93,11 @@ const form = {
 }
 
 /** A fake backend for the family: subagents, running commands in two locations, and terminals per session. */
-function backend(options: { terminals?: boolean; refuse?: () => boolean } = {}) {
+function backend(options: { terminals?: boolean; refuse?: () => boolean; remote?: boolean } = {}) {
+  const sessions = family.map((item) =>
+    options.remote && item.id === ids.review ? { ...item, location: { directory: elsewhere } } : item,
+  )
+  const lint = shell("sh_lint", "pnpm lint", ids.review, 3, elsewhere)
   const requests = {
     removed: [] as URL[],
     output: [] as string[],
@@ -111,7 +116,7 @@ function backend(options: { terminals?: boolean; refuse?: () => boolean } = {}) 
     if (url.pathname === "/api/session") {
       const parent = url.searchParams.get("parentID")
       return json({
-        data: family.filter((item) => (item.parentID ?? null) === (parent === "null" ? null : parent)),
+        data: sessions.filter((item) => (item.parentID ?? null) === (parent === "null" ? null : parent)),
         cursor: {},
       })
     }
@@ -120,14 +125,12 @@ function backend(options: { terminals?: boolean; refuse?: () => boolean } = {}) 
       const at = url.searchParams.get("location[directory]")
       return json({
         location: { directory: at ?? "/tmp/opencode/packages/tui", project: { id: "proj_test", directory: home } },
-        data: at === home ? shells : [],
+        data: at === home ? shells : options.remote && at === elsewhere ? [lint] : [],
       })
     }
     const command = url.pathname.match(/^\/api\/shell\/([^/]+)(\/output)?$/)
     if (command) {
-      const found = [...shells, shell("sh_lint", "pnpm lint", ids.review, 3, elsewhere)].find(
-        (item) => item.id === command[1],
-      )
+      const found = [...shells, lint].find((item) => item.id === command[1])
       if (request.method === "DELETE") {
         requests.removed.push(url)
         if (options.refuse?.()) return json({ message: "refused" }, { status: 500 })
@@ -169,7 +172,7 @@ function backend(options: { terminals?: boolean; refuse?: () => boolean } = {}) 
       return new Response(null, { status: 204 })
     }
     const id = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
-    const found = [...family, ...others].find((item) => item.id === id)
+    const found = [...sessions, ...others].find((item) => item.id === id)
     if (found) return json({ data: found })
     if (/^\/api\/session\/[^/]+\/message$/.test(url.pathname)) return json({ data: [], cursor: {} })
     if (/^\/api\/session\/[^/]+\/(inbox|permission|form)$/.test(url.pathname)) return json({ data: [] })
@@ -196,6 +199,7 @@ async function open(
     config?: Config.Info
     terminals?: boolean
     refuse?: () => boolean
+    remote?: boolean
     width?: number
     height?: number
     tabs?: string[]
@@ -354,6 +358,16 @@ test("Shell lists the family's commands from every location, newest first, each 
   expect(rows[2]).toContain("Root work")
 })
 
+test("a subagent working in another location has its commands read from there", async () => {
+  // Review works in `elsewhere`, and nothing announces its command: only the load of the family's locations finds it.
+  const { app } = await open(ids.root, { remote: true })
+  await app.waitForFrame((frame) => /[23] shells/.test(frame))
+  app.mockInput.pressKey("F5")
+  const frame = await app.waitForFrame((frame) => frame.includes("pnpm lint") && frame.includes("bun run dev"))
+  expect(frame.split("\n").find((line) => line.includes("pnpm lint"))).toContain("General: Review caching plan")
+  expect(viewRow(frame)).toContain("Shell 3")
+})
+
 test("Enter opens a command's output in the window; Esc, Ctrl+C and the viewer's esc each return to Shell on it", async () => {
   const { app, requests } = await open(ids.root)
   await app.waitForFrame((frame) => frame.includes("2 shells"))
@@ -462,6 +476,7 @@ test("a question that arrives under the window waits: the window keeps its keys,
   expect(requests.form).toEqual([{ answer: { target: "answerx" } }])
 })
 
+// Preservation: a permission's keys are base-mode ones, which wait under any dialog; nothing in CP-ocp-101 carries this.
 test("a permission that arrives under the window waits for it to close", async () => {
   const { app, requests } = await open(ids.root)
   await app.waitForFrame((frame) => frame.includes("2 shells"))
@@ -627,6 +642,19 @@ test("choosing an existing terminal leaves the keyboard in it, after the dialog'
     await setup.mockInput.typeText("z")
     await setup.waitFor(() => input.length > 0)
     expect(input.join("")).toBe("z")
+
+    // Back to the prompt, then choose the terminal the pane already shows: the pane takes the keyboard at once, before
+    // the hand-back fires, so only skipping the hand-back leaves the keyboard there.
+    setup.mockInput.pressKey("x", { ctrl: true })
+    setup.mockInput.pressArrow("left")
+    await setup.waitFor(() => !(setup.renderer.currentFocusedRenderable instanceof EmbeddedTerminalRenderable))
+    setup.mockInput.pressKey("x", { ctrl: true })
+    setup.mockInput.pressArrow("down")
+    await setup.waitForFrame((frame) => frame.includes("+ New terminal"))
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => !frame.includes("+ New terminal"))
+    await Bun.sleep(100)
+    expect(setup.renderer.currentFocusedRenderable).toBeInstanceOf(EmbeddedTerminalRenderable)
     setup.renderer.destroy()
     await task
   } finally {
