@@ -104,6 +104,7 @@ function backend(
     removed: [] as URL[],
     output: [] as string[],
     created: [] as string[],
+    shown: [] as string[],
     form: [] as unknown[],
     permission: [] as unknown[],
   }
@@ -146,14 +147,18 @@ function backend(
       const cursor = Number(url.searchParams.get("cursor") ?? 0)
       return json({ data: { output: cursor >= text.length ? "" : text, cursor: text.length, size: text.length } })
     }
-    // A shown terminal's pane reads its screen; without a socket here it shows no live output, which is not tested.
-    const screen = url.pathname.match(/^\/api\/experimental\/persistent-pty\/([^/]+)\/(snapshot|connect-token)$/)
+    // A shown terminal's pane reads its screen (recorded in `shown`); there is no socket here, so its connection is
+    // refused and it shows no live output, which is not tested.
+    const screen = url.pathname.match(
+      /^\/api\/experimental\/persistent-pty\/([^/]+)\/(snapshot|connect-token|connect)$/,
+    )
     if (screen) {
       const found = Object.values(terminals)
         .flat()
         .find((item) => item.id === screen[1])
-      if (!found) return json({ message: "missing" }, { status: 404 })
+      if (!found || screen[2] === "connect") return json({ message: "missing" }, { status: 404 })
       if (screen[2] === "connect-token") return json({ data: { ticket: "fixture" } })
+      requests.shown.push(found.id)
       return json({ data: { info: found, text: "", checkpoint: "", cursor: { x: 0, y: 0 } } })
     }
     const terminal = url.pathname.match(/^\/api\/experimental\/session\/([^/]+)\/terminal$/)?.[1]
@@ -616,6 +621,14 @@ test("a session with only a terminal shows it in the footer, and the count opens
   expect(terminals).toContain("htop")
 })
 
+test("in a narrow footer the counts keep their room and the palette hint gives way", async () => {
+  const { app } = await open(ids.root, { width: 76 })
+  const frame = await app.waitForFrame((frame) => frame.includes("1 terminal"))
+  const line = frame.split("\n").find((row) => row.includes("1 terminal")) ?? ""
+  expect(line).toContain("1 subagent · 2 shells · 1 terminal")
+  expect(line).not.toContain("commands")
+})
+
 test("the home screen shows no window counts", async () => {
   const { app } = await open(undefined as unknown as string)
   const frame = await app.waitForFrame((frame) => frame.includes("commands"))
@@ -623,7 +636,7 @@ test("the home screen shows no window counts", async () => {
   expect(frame).not.toContain("terminal")
 })
 
-test("+ New terminal creates a terminal for the session on screen", async () => {
+test("+ New terminal creates a terminal for the session on screen and shows it", async () => {
   const { app, requests } = await open(ids.root)
   await app.waitForFrame((frame) => frame.includes("1 terminal"))
   leader(app, () => app.mockInput.pressArrow("down"))
@@ -634,6 +647,8 @@ test("+ New terminal creates a terminal for the session on screen", async () => 
   await app.waitFor(() => requests.created.length === 1)
   expect(requests.created).toEqual([ids.root])
   await closed(app)
+  // Its pane reads the new terminal's screen.
+  await app.waitFor(() => requests.shown.includes("pty_new_1"))
 })
 
 // The chosen pane keeps the keyboard: the window closes without the dialog's hand-back to what had the keyboard when

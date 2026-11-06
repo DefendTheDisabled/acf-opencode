@@ -67,11 +67,19 @@ export function PromptFooter(props: {
   // Prompt hints read as disabled while the session does not own input, e.g. while a side panel is focused.
   const interactive = useInteractivity()
   const shortcut = (id: string) => props.context.keymap.shortcuts(id)[0]
+  // ACF CP-ocp-101: ACF's count row (spinner, counts, separators) keeps its room; usage and the palette hint give way.
+  const counts = createMemo(() => {
+    if (!props.tree || !live()) return 0
+    const labels = [subagents(), count(props.tree.shells, "shell"), count(props.tree.terminals, "terminal")].filter(
+      (label): label is string => Boolean(label),
+    )
+    return labels.reduce((sum, label) => sum + stringWidth(label), 0) + 3 * (labels.length - 1) + (subagents() ? 2 : 0)
+  })
   const layout = createMemo(() => {
     const command = shortcut("command.palette.show")
-    if (status().length === 0) return { usage: false, shortcuts: dimensions().width >= 44 }
+    if (status().length === 0) return { usage: false, shortcuts: dimensions().width - counts() >= 44 }
     return promptFooterLayout({
-      width: Math.max(0, dimensions().width - 8),
+      width: Math.max(0, dimensions().width - counts() - 8),
       usage: status(),
       shortcuts: command ? [`${command} commands`] : [],
     })
