@@ -2,7 +2,7 @@ import { expect } from "bun:test"
 import { Effect, Fiber, Option, Stream } from "effect"
 import { LLMRequest } from "@opencode/ai/effect"
 import { AnthropicMessages } from "@opencode/ai/protocols"
-import { TestClock } from "effect/testing"
+import { TestClock, TestConsole } from "effect/testing"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import type { SQL } from "drizzle-orm"
 import {
@@ -231,22 +231,31 @@ it.effect("XR-1 before does zero stored-state reads with an empty owner registry
 )
 
 for (const name of ["preRender", "project", "floor", "prepared"] as const)
-  it.effect(`${name} wait ends at its budget; only a preRender timeout leaves the status active`, () =>
-    Effect.gen(function* () {
-      const f = yield* setup()
-      const fiber = yield* f.hooks
-        .call(f.state, name, () => Effect.never)
-        .pipe(Effect.forkChild({ startImmediately: true }))
-      yield* drain
-      yield* TestClock.adjust(HOOK_BUDGETS[name] + 1)
-      expect(Option.isNone(yield* Fiber.join(fiber))).toBe(true)
-      expect(f.owners.status(f.state)).toBe(name === "preRender" ? "active" : "failing")
-      expect(Option.isNone(yield* f.hooks.call(f.state, name, () => Effect.die("throw")))).toBe(true)
-      expect(f.owners.status(f.state)).toBe("failing")
-      expect(Option.isSome(yield* f.hooks.call(f.state, name, () => Effect.void))).toBe(true)
-      expect(f.owners.status(f.state)).toBe("active")
-    }),
-  )
+  for (const status of ["active", "failing"] as const)
+    it.effect(`Q-AN ${name} timeout preserves only observation-hook status from ${status}; throws still fail`, () =>
+      Effect.gen(function* () {
+        const f = yield* setup()
+        if (status === "failing") f.owners.failed(f.id)
+        const before = (yield* TestConsole.logLines).length
+        const fiber = yield* f.hooks
+          .call(f.state, name, () => Effect.never)
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        yield* drain
+        yield* TestClock.adjust(HOOK_BUDGETS[name] + 1)
+        expect(Option.isNone(yield* Fiber.join(fiber))).toBe(true)
+        expect(f.owners.status(f.state)).toBe(name === "preRender" || name === "prepared" ? status : "failing")
+        const warning = (yield* TestConsole.logLines)
+          .slice(before)
+          .map((line) => JSON.stringify(line))
+          .join("\n")
+        expect(warning).toContain("context-owner hook unavailable")
+        expect(warning).toContain(name)
+        expect(Option.isNone(yield* f.hooks.call(f.state, name, () => Effect.die("throw")))).toBe(true)
+        expect(f.owners.status(f.state)).toBe("failing")
+        expect(Option.isSome(yield* f.hooks.call(f.state, name, () => Effect.void))).toBe(true)
+        expect(f.owners.status(f.state)).toBe("active")
+      }),
+    )
 
 it.effect("an overrunning preRender stores no inactive notice, while a throwing preRender does", () =>
   Effect.gen(function* () {

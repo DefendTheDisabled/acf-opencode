@@ -50,8 +50,8 @@ export const call = <A>(input: {
       input.succeeded()
       return result
     }
-    // An async overrun is not an inactive owner. Throws above still mark either hook failing.
-    if (input.hook !== "preRender" && input.hook !== "owns") input.failed()
+    // Async preRender/prepared/owns overruns leave status unchanged. Throws above still mark failing.
+    if (input.hook !== "preRender" && input.hook !== "prepared" && input.hook !== "owns") input.failed()
     yield* Effect.logWarning("context-owner hook unavailable", {
       sessionID: input.sessionID,
       owner: input.owner,

@@ -393,6 +393,58 @@ it.effect("W-1 real return advances the next PreRenderFacts revision and preserv
   }),
 )
 
+it.effect("Q-AN a prepared timeout followed by a late preRender stores no inactive notice on the next load", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.register()
+    const state = (yield* f.owners.enroll({
+      sessionID: f.session.id,
+      agent: Agent.defaultID,
+      model: f.run.model.ref,
+    }))!
+    expect(
+      yield* f.commits.commit("icm", f.session.id, {
+        base: state.revision,
+        author: { kind: "preparation" },
+        records: [
+          {
+            id: "qan-carrier",
+            kind: "carrier",
+            anchor: SessionMessage.ID.fromEvent(f.original.id),
+            text: "managed summary",
+          },
+        ],
+      }),
+    ).toMatchObject({ ok: true })
+    // Live management records make the inactive-notice guard meaningful.
+    const prepared = yield* Deferred.make<void>()
+    f.overrides.prepared = () => Deferred.succeed(prepared, undefined).pipe(Effect.andThen(Effect.never))
+    const first = yield* f.prompt().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(prepared)
+    yield* TestClock.adjust(HOOK_BUDGETS.prepared + 1)
+    yield* Fiber.join(first)
+    const status = f.owners.status(yield* f.store.session(f.session.id))
+
+    const before = yield* Deferred.make<void>()
+    f.overrides.preRender = () => Deferred.succeed(before, undefined).pipe(Effect.andThen(Effect.never))
+    f.overrides.prepared = () => Effect.void
+    const second = yield* f.prompt().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(before)
+    yield* TestClock.adjust(HOOK_BUDGETS.preRender + 1)
+    yield* Fiber.join(second)
+    const notices = (yield* SessionHistory.load(f.db, f.session.id, f.run.model.ref)).filter(
+      (row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context",
+    )
+    // Assert durable output before the saved status so old-code calibration reaches the real notice failure.
+    expect(notices).toEqual([])
+    expect(status).toBe("active")
+    expect(f.before).toHaveLength(2)
+    expect(f.prepared).toHaveLength(2)
+    expect(f.run.requests).toHaveLength(2)
+    expect(JSON.stringify(f.run.requests[1])).not.toContain("Context management is inactive")
+  }),
+)
+
 for (const failure of ["throw", "timeout"] as const)
   it.effect(
     `no-row owns ${failure} is asked once per load; only a throw stores one failing notice, then enrollment recovers`,
