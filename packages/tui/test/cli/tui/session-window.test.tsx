@@ -632,6 +632,31 @@ test.each([76, 60])(
   },
 )
 
+test("a footer count that goes to zero mid-click opens nothing", async () => {
+  const { app } = await open(ids.root)
+  const frame = await app.waitForFrame((frame) => frame.includes("2 shells · 1 terminal"))
+  const rows = frame.split("\n")
+  const y = rows.findIndex((row) => row.includes("2 shells"))
+  const x = rows[y]!.indexOf("2 shells") + 1
+  await app.mockMouse.pressDown(x, y)
+  // Both commands exit between press and release; "1 terminal" moves into the place that was pressed.
+  for (const id of ["sh_dev", "sh_watch"])
+    app.events.emit({
+      id: `evt_exit_${id}`,
+      created: 0,
+      type: "shell.exited",
+      location: { directory: home },
+      data: { id },
+    } as never)
+  await app.waitForFrame((frame) => !frame.includes("shells") && frame.includes("1 subagent · 1 terminal"))
+  await app.mockMouse.release(x, y)
+  await app.renderOnce()
+  await Bun.sleep(50)
+  const after = app.captureCharFrame()
+  expect(after).not.toContain("+ New terminal")
+  expect(after).not.toContain("Sessions   Shell")
+})
+
 test("the home screen shows no window counts", async () => {
   const { app } = await open(undefined as unknown as string)
   const frame = await app.waitForFrame((frame) => frame.includes("commands"))
@@ -667,7 +692,10 @@ test("choosing a terminal leaves the keyboard in it, from the prompt and from a 
   const fake = backend()
   const input: string[] = []
   const events = createEventStream()
+  let refuseCreate = false
   const calls = createFetch(async (url, request) => {
+    if (refuseCreate && request.method === "POST" && url.pathname.endsWith("/terminal"))
+      return json({ message: "refused" }, { status: 500 })
     if (url.pathname === "/api/experimental/persistent-pty/pty_root/snapshot")
       return json({
         data: {
@@ -769,6 +797,22 @@ test("choosing a terminal leaves the keyboard in it, from the prompt and from a 
     expect(setup.renderer.currentFocusedRenderable).toBeInstanceOf(EmbeddedTerminalRenderable)
     await setup.mockInput.typeText("r")
     await setup.waitFor(() => input.join("").includes("r"))
+
+    // A terminal that cannot be created gives the keyboard back to what had it: the rejection editor again.
+    const editor = "session.permission.reject.message"
+    setup.mockInput.pressKey("x", { ctrl: true })
+    setup.mockInput.pressArrow("left")
+    await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === editor)
+    refuseCreate = true
+    setup.mockInput.pressKey("x", { ctrl: true })
+    setup.mockInput.pressArrow("down")
+    await setup.waitForFrame((frame) => frame.includes("+ New terminal"))
+    setup.mockInput.pressArrow("down")
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes("Unable to load terminal"))
+    await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === editor)
+    await setup.mockInput.typeText("w")
+    await setup.waitFor(() => (setup.renderer.currentFocusedRenderable as TextareaRenderable).plainText.includes("w"))
     setup.renderer.destroy()
     await task
   } finally {

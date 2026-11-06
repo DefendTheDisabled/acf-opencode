@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, createMemo, createSignal, Match, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, Show, Switch, type JSX } from "solid-js"
 import { contextUsage, formatContextUsage } from "../../util/session"
 import { useTerminalDimensions } from "@opentui/solid"
 import { TextAttributes } from "@opentui/core"
@@ -120,13 +120,9 @@ export function PromptFooter(props: {
                 <box flexDirection="row" flexShrink={0}>
                   <Show when={subagents()}>
                     {(value) => (
-                      <box
-                        flexShrink={0}
-                        flexDirection="row"
-                        onMouseUp={() => props.context.keymap.dispatch("session.tree")}
-                      >
+                      <FooterTarget context={props.context} command="session.tree">
                         <Spinner color={props.context.theme.hue.interactive[200]}>{value()}</Spinner>
-                      </box>
+                      </FooterTarget>
                     )}
                   </Show>
                   {/* One fixed place each, kept while its count changes: a rebuilt target loses a click mid-press, and a
@@ -247,19 +243,37 @@ function FooterSeparator(props: { context: Plugin.Context }) {
   )
 }
 
-/** A muted count that opens the Session Tree window on its view; brightens under the pointer. */
-function FooterTarget(props: { context: Plugin.Context; label: string; command: string }) {
+/**
+ * A muted count that opens the Session Tree window on its view; brightens under the pointer. It opens only on a release
+ * that follows a press on it: when a count goes to zero mid-click, the target moving into its place must not take the
+ * release.
+ */
+function FooterTarget(props: { context: Plugin.Context; command: string; label?: string; children?: JSX.Element }) {
   const [hovered, setHovered] = createSignal(false)
+  let pressed = false
   return (
     <box
       flexShrink={0}
+      flexDirection="row"
       onMouseOver={() => setHovered(true)}
-      onMouseOut={() => setHovered(false)}
-      onMouseUp={() => props.context.keymap.dispatch(props.command)}
+      onMouseOut={() => {
+        setHovered(false)
+        pressed = false
+      }}
+      onMouseDown={(event: { button: number }) => {
+        pressed = event.button === 0
+      }}
+      onMouseUp={() => {
+        if (!pressed) return
+        pressed = false
+        props.context.keymap.dispatch(props.command)
+      }}
     >
-      <text fg={hovered() ? props.context.theme.text.base : props.context.theme.text.muted} wrapMode="none">
-        {props.label}
-      </text>
+      {props.children ?? (
+        <text fg={hovered() ? props.context.theme.text.base : props.context.theme.text.muted} wrapMode="none">
+          {props.label}
+        </text>
+      )}
     </box>
   )
 }

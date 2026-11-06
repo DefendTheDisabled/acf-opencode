@@ -733,17 +733,25 @@ export function useSessionWindow(input: {
 }) {
   const dialog = useDialog()
   const data = useData()
+  const renderer = useRenderer()
   const navigate = useRoute().navigate
   const key = Symbol("session-window")
   const [isOpen, setOpen] = createSignal(false)
   const open = (view?: SessionWindowView) => {
+    // What had the keyboard, given back if a chosen terminal cannot be shown (the window then skips the dialog's own
+    // hand-back): a permission's rejection editor, say, or else the prompt.
+    const previous = dialog.stack.length === 0 ? renderer.currentFocusedRenderable : null
+    const restore = () => {
+      if (previous && !previous.isDestroyed && previous.parent) return previous.focus()
+      input.restoreFocus()
+    }
     dialog.replace(
       () => (
         <DialogSessionTree
           view={view}
           terminals={input.terminals()}
           visibleTerminalID={input.visibleTerminalID()}
-          restoreFocus={input.restoreFocus}
+          restoreFocus={restore}
         />
       ),
       () => setOpen(false),
