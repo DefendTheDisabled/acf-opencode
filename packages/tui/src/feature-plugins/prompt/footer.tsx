@@ -90,7 +90,7 @@ export function PromptFooter(props: {
       <Match when={props.mode === "normal"}>
         <Switch>
           <Match when={goal() || live() || status().length > 0}>
-            <box flexDirection="row" flexShrink={props.showDetails && layout().usage ? 0 : 1} minWidth={0}>
+            <box flexDirection="row" flexShrink={(props.showDetails && layout().usage) || tree() ? 0 : 1} minWidth={0}>
               <Show when={live() && !tree()}>
                 <box
                   flexShrink={0}
@@ -115,9 +115,9 @@ export function PromptFooter(props: {
                 {/* ACF CP-ocp-070 C16 / CP-ocp-101: running subagents with a spinner in v1's active-task colour, v1
                     primary, which v2 calls hue.interactive (step 200 is the v1 colour); it opens the Session Tree
                     window. The family's shell commands and the session's terminals are their own targets, opening the
-                    window on those views. Where the row is too narrow for every count, they are cut at its edge
-                    instead of running into the palette hint beside it. */}
-                <box flexDirection="row" flexShrink={1} minWidth={0} overflow="hidden">
+                    window on those views. The counts do not shrink: the location beside them gives way, and the
+                    layout above drops usage and the palette hint first. */}
+                <box flexDirection="row" flexShrink={0}>
                   <Show when={subagents()}>
                     {(value) => (
                       <box

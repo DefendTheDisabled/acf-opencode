@@ -621,13 +621,16 @@ test("a session with only a terminal shows it in the footer, and the count opens
   expect(terminals).toContain("htop")
 })
 
-test("in a narrow footer the counts keep their room and the palette hint gives way", async () => {
-  const { app } = await open(ids.root, { width: 76 })
-  const frame = await app.waitForFrame((frame) => frame.includes("1 terminal"))
-  const line = frame.split("\n").find((row) => row.includes("1 terminal")) ?? ""
-  expect(line).toContain("1 subagent · 2 shells · 1 terminal")
-  expect(line).not.toContain("commands")
-})
+test.each([76, 60])(
+  "in a narrow footer (%s columns) the counts keep their room; the hint and location give way",
+  async (width) => {
+    const { app } = await open(ids.root, { width })
+    const frame = await app.waitForFrame((frame) => frame.includes("1 terminal"))
+    const line = frame.split("\n").find((row) => row.includes("1 terminal")) ?? ""
+    expect(line).toContain("1 subagent · 2 shells · 1 terminal")
+    expect(line).not.toContain("commands")
+  },
+)
 
 test("the home screen shows no window counts", async () => {
   const { app } = await open(undefined as unknown as string)
