@@ -608,7 +608,7 @@ export function DialogSessionTree(
       ref={(value) => {
         selection = value
       }}
-      title="Sessions"
+      title="Session Tree"
       titleView={viewRow()}
       options={options()}
       renderFilter={false}
@@ -690,4 +690,74 @@ export function DialogSessionTree(
       <Match when={shown() === "sessions"}>{treeView()}</Match>
     </Switch>
   )
+}
+
+/**
+ * CP-ocp-101: a session view's Session Tree window and the commands that open it or move among siblings. The window
+ * belongs to the view: it closes when the view goes away, and while it is open (`isOpen`) a request arriving below it
+ * waits with its keyboard off, since a question form would otherwise take the window's keys.
+ */
+export function useSessionWindow(input: {
+  session: () => SessionInfo | undefined
+  terminals: () => boolean | undefined
+  visibleTerminalID: () => string | undefined
+  restoreFocus: () => void
+}) {
+  const dialog = useDialog()
+  const data = useData()
+  const navigate = useRoute().navigate
+  const key = Symbol("session-window")
+  const [isOpen, setOpen] = createSignal(false)
+  const open = (view?: SessionWindowView) => {
+    dialog.replace(
+      () => (
+        <DialogSessionTree
+          view={view}
+          terminals={input.terminals()}
+          visibleTerminalID={input.visibleTerminalID()}
+          restoreFocus={input.restoreFocus}
+        />
+      ),
+      () => setOpen(false),
+      { key, size: "xlarge" },
+    )
+    setOpen(true)
+  }
+  onCleanup(() => {
+    if (dialog.key === key) dialog.clear()
+  })
+  const sibling = (direction: 1 | -1) => {
+    const current = input.session()
+    if (current?.parentID) {
+      const siblings = data.session
+        .list()
+        .filter((item) => item.parentID === current.parentID)
+        .toSorted((a, b) => a.time.created - b.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      const index = siblings.findIndex((item) => item.id === current.id)
+      const next = siblings.length < 2 ? undefined : siblings[(index + direction + siblings.length) % siblings.length]
+      if (next) navigate({ type: "session", sessionID: next.id })
+    }
+    dialog.clear()
+  }
+  const commands = () => [
+    { title: "Session tree", id: "session.tree", group: "Session", run: () => open() },
+    { title: "Shell commands", id: "session.shells", group: "Session", run: () => open("shell") },
+    {
+      title: "Go to next sibling session",
+      id: "session.child.next",
+      group: "Session",
+      palette: undefined,
+      enabled: !!input.session()?.parentID,
+      run: () => sibling(1),
+    },
+    {
+      title: "Go to previous sibling session",
+      id: "session.child.previous",
+      group: "Session",
+      palette: undefined,
+      enabled: !!input.session()?.parentID,
+      run: () => sibling(-1),
+    },
+  ]
+  return { open, isOpen, commands }
 }

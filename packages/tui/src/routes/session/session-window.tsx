@@ -100,7 +100,7 @@ export function ShellView(props: {
   const find = (id: string) => props.shells.find((shell) => shell.id === id)
   return (
     <DialogSelect
-      title="Sessions"
+      title="Session Tree"
       titleView={props.titleView}
       options={options()}
       renderFilter={false}
@@ -172,7 +172,7 @@ export function TerminalsView(props: {
   }
   return (
     <DialogSelect
-      title="Sessions"
+      title="Session Tree"
       titleView={props.titleView}
       options={options()}
       renderFilter={false}
@@ -184,7 +184,8 @@ export function TerminalsView(props: {
   )
 }
 
-// "Sessions" is Sean's name for the default view (SAMS opencode-pr:2295/2309); the window is still the Session Tree.
+// "Sessions" is Sean's name for the default view (SAMS opencode-pr:2309): sessions hold agents, tasks and subagents.
+// The window is still the Session Tree, the name its lists carry; the view row stands in their header.
 export function viewLabel(view: SessionWindowView, count: number) {
   const name = view === "sessions" ? "Sessions" : view === "shell" ? "Shell" : "Terminals"
   return count > 0 && view !== "sessions" ? `${name} ${count}` : name

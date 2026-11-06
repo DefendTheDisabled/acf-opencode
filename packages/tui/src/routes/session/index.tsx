@@ -79,8 +79,7 @@ import { UsageLimitNotice, useLimitNotice, useUsageAlerts } from "../../componen
 import { useStorage } from "../../context/storage"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
-import { DialogSessionTree } from "./dialog-session-tree"
-import type { SessionWindowView } from "./session-window"
+import { useSessionWindow } from "./dialog-session-tree"
 import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
 import { filetype } from "../../util/filetype"
@@ -239,31 +238,15 @@ export function Session(props: {
       item.delivery === "queue" ? [{ id: item.id, text: item.payload.text, payload: item.payload }] : [],
     ),
   )
-  // ACF CP-ocp-101: the Session Tree window — sessions, shell commands and terminals — replaces upstream's bottom
-  // panel. It belongs to this view: it closes when the view goes away, and a request arriving while it is open waits
-  // below it, keyboard off, until it closes (a question form would otherwise take the window's keys).
-  const windowKey = Symbol("session-window")
-  const [windowOpen, setWindowOpen] = createSignal(false)
-  const openWindow = (view?: SessionWindowView) => {
-    dialog.replace(
-      () => (
-        <DialogSessionTree
-          view={view}
-          terminals={props.terminals}
-          visibleTerminalID={props.visibleTerminalID}
-          restoreFocus={() => promptRef.current?.focus()}
-        />
-      ),
-      () => setWindowOpen(false),
-      { key: windowKey, size: "xlarge" },
-    )
-    setWindowOpen(true)
-  }
-  props.onTerminalPicker?.(() => openWindow("terminals"))
-  onCleanup(() => {
-    props.onTerminalPicker?.(undefined)
-    if (dialog.key === windowKey) dialog.clear()
+  // ACF CP-ocp-101: the Session Tree window — sessions, shell commands and terminals — replaces upstream's panel.
+  const sessionWindow = useSessionWindow({
+    session,
+    terminals: () => props.terminals,
+    visibleTerminalID: () => props.visibleTerminalID,
+    restoreFocus: () => promptRef.current?.focus(),
   })
+  props.onTerminalPicker?.(() => sessionWindow.open("terminals"))
+  onCleanup(() => props.onTerminalPicker?.(undefined))
   const disabled = createMemo(() => promptedPermissions().length > 0 || forms().length > 0)
 
   const renderer = useRenderer()
@@ -275,18 +258,6 @@ export function Session(props: {
   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
   const groupExploration = createMemo(() => config.session?.grouping !== "none")
   const verbosity = createMemo(() => config.session?.verbosity ?? defaultVerbosity)
-  const goSibling = (direction: 1 | -1) => {
-    const current = session()
-    if (!current?.parentID) return
-    const siblings = data.session
-      .list()
-      .filter((item) => item.parentID === current.parentID)
-      .toSorted((a, b) => a.time.created - b.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    if (siblings.length < 2) return
-    const index = siblings.findIndex((item) => item.id === current.id)
-    const next = siblings[(index + direction + siblings.length) % siblings.length]
-    if (next) navigate({ type: "session", sessionID: next.id })
-  }
   // High opens exploration and instruction summaries by default; everything else starts collapsed.
   const groupExpanded = (groupID: string, kind: GroupKind) =>
     sessionTabs.groupExpanded(sessionID, groupID) ??
@@ -1528,43 +1499,10 @@ export function Session(props: {
         // it only opens from an empty prompt, so Down in a draft never covers it with a dialog; clicks and the
         // palette use session.tree, which always opens.
         if (!session()?.parentID && (promptRef.current?.current.text ?? "") !== "") return
-        openWindow()
+        sessionWindow.open()
       },
     },
-    {
-      title: "Session tree",
-      id: "session.tree",
-      group: "Session",
-      run: () => openWindow(),
-    },
-    {
-      title: "Shell commands",
-      id: "session.shells",
-      group: "Session",
-      run: () => openWindow("shell"),
-    },
-    {
-      title: "Go to next sibling session",
-      id: "session.child.next",
-      group: "Session",
-      palette: undefined,
-      enabled: !!session()?.parentID,
-      run: () => {
-        goSibling(1)
-        dialog.clear()
-      },
-    },
-    {
-      title: "Go to previous sibling session",
-      id: "session.child.previous",
-      group: "Session",
-      palette: undefined,
-      enabled: !!session()?.parentID,
-      run: () => {
-        goSibling(-1)
-        dialog.clear()
-      },
-    },
+    ...sessionWindow.commands(),
     {
       title: "View queued prompts",
       id: "session.queued_prompts",
@@ -1826,7 +1764,7 @@ export function Session(props: {
                     {(_) => {
                       const request = promptedPermissions()[0]
                       return request ? (
-                        <InteractivityProvider enabled={!windowOpen()}>
+                        <InteractivityProvider enabled={!sessionWindow.isOpen()}>
                           <PermissionPrompt request={request} directory={session()?.location.directory} />
                         </InteractivityProvider>
                       ) : null
@@ -1838,7 +1776,7 @@ export function Session(props: {
                     {(_) => {
                       const form = forms()[0]
                       return form ? (
-                        <InteractivityProvider enabled={!windowOpen()}>
+                        <InteractivityProvider enabled={!sessionWindow.isOpen()}>
                           <FormPrompt form={form} />
                         </InteractivityProvider>
                       ) : null
