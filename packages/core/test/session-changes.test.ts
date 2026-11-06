@@ -106,6 +106,143 @@ const check = Effect.fn(function* (replica: Replica, sessionID = id) {
 })
 
 describe("S14 changes", () => {
+  it.effect("Q-AO capture before a bounded page preserves a later insert and an earlier-row update", () =>
+    Effect.gen(function* () {
+      const { bus, store } = yield* seed()
+      const assistantMessageID = SessionMessage.ID.make("msg_qao_earlier")
+      yield* bus.publish(SessionEvent.Step.Started, { sessionID: id, assistantMessageID, agent, model, started: 0 })
+      yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "unchanged row" })
+      const captured = yield* store.changesRevision({ sessionID: id })
+      const page = yield* store.messages({ sessionID: id, order: "asc", afterSeq: -1, limit: 1 })
+      expect(page.map((message) => message.id)).toEqual([assistantMessageID])
+      const inserted = yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "inserted after capture" })
+      yield* bus.publish(SessionEvent.Step.Ended, {
+        sessionID: id,
+        assistantMessageID,
+        finish: "stop",
+        cost,
+        tokens,
+      })
+      const changed = yield* store.changes({ sessionID: id, after: captured.revision })
+      expect(changed.reset).toBe(false)
+      expect(changed.entries.map((entry) => entry.message.id)).toEqual([
+        assistantMessageID,
+        SessionMessage.ID.fromEvent(inserted.id),
+      ])
+      expect(changed.entries[0].message).not.toEqual(page[0])
+      expect((yield* store.messages({ sessionID: id })).find((message) => message.id === assistantMessageID)).toEqual(
+        changed.entries[0].message,
+      )
+    }),
+  )
+
+  it.effect("Q-AO capture resets after a native revert removes a row", () =>
+    Effect.gen(function* () {
+      const { bus, store } = yield* seed()
+      const boundary = yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "boundary" })
+      const removed = yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "remove this row" })
+      const captured = yield* store.changesRevision({ sessionID: id })
+      yield* bus.publish(SessionEvent.RevertEvent.Committed, {
+        sessionID: id,
+        to: SessionMessage.ID.fromEvent(boundary.id),
+      })
+      const changed = yield* store.changes({ sessionID: id, after: captured.revision })
+      expect(changed.reset).toBe(true)
+      expect(changed.entries.map((entry) => entry.message.id)).not.toContain(SessionMessage.ID.fromEvent(removed.id))
+    }),
+  )
+
+  it.effect("Q-AO capture equals the full changes revision at the same completed-import state", () =>
+    Effect.gen(function* () {
+      const { bus, store } = yield* seed()
+      yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "existing" })
+      const captured = yield* store.changesRevision({ sessionID: id })
+      const full = yield* store.changes({ sessionID: id })
+      expect(captured).toEqual({ revision: full.revision })
+      expect(JSON.parse(captured.revision).imported).toBe(true)
+      expect(yield* store.changes({ sessionID: id, after: captured.revision })).toEqual({
+        revision: captured.revision,
+        reset: false,
+        entries: [],
+      })
+    }),
+  )
+
+  it.effect("Q-AO missing-session capture gives the same NotFoundError as changes", () =>
+    Effect.gen(function* () {
+      const { store } = yield* seed()
+      const sessionID = Session.ID.make("ses_qao_missing")
+      const captured = yield* store.changesRevision({ sessionID }).pipe(Effect.flip)
+      const full = yield* store.changes({ sessionID }).pipe(Effect.flip)
+      expect(captured).toBeInstanceOf(Session.NotFoundError)
+      expect(captured).toMatchObject({ _tag: full._tag, sessionID: full.sessionID })
+    }),
+  )
+
+  it.effect("Q-AO handmade, wrong-life and wrong-nonce cursors still reset", () =>
+    Effect.gen(function* () {
+      const { bus, store } = yield* seed()
+      yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "baseline" })
+      const captured = yield* store.changesRevision({ sessionID: id })
+      const token = JSON.parse(captured.revision)
+      for (const after of [
+        String(token.seq),
+        JSON.stringify({ seq: token.seq }),
+        JSON.stringify({ ...token, life: "wrong-life" }),
+        JSON.stringify({ ...token, nonce: "wrong-nonce" }),
+      ]) {
+        const changed = yield* store.changes({ sessionID: id, after })
+        expect(changed.reset).toBe(true)
+        expect(changed.entries).toHaveLength(1)
+      }
+      expect((yield* store.changes({ sessionID: id, after: captured.revision })).reset).toBe(false)
+    }),
+  )
+
+  it.effect("Q-AO capture constructs no message-row select, while the full baseline does", () =>
+    Effect.gen(function* () {
+      const { db, bus, store } = yield* seed()
+      yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "nonempty baseline" })
+      const reads = { messages: 0 }
+      const select = db.select
+      const stub = spyOn(db, "select").mockImplementation(
+        (...args: unknown[]) =>
+          new Proxy(Reflect.apply(select, db, args), {
+            get(target, key) {
+              const method = Reflect.get(target, key, target)
+              if (key !== "from" || typeof method !== "function") return method
+              return (table: unknown) => {
+                if (table === SessionMessageTable) reads.messages++
+                return Reflect.apply(method, target, [table])
+              }
+            },
+          }),
+      )
+      yield* Effect.gen(function* () {
+        const full = yield* store.changes({ sessionID: id })
+        expect(full.entries).toHaveLength(1)
+        expect(reads.messages).toBeGreaterThan(0)
+        reads.messages = 0
+        expect(yield* store.changesRevision({ sessionID: id })).toEqual({ revision: full.revision })
+        expect(reads.messages).toBe(0)
+      }).pipe(Effect.ensuring(Effect.sync(() => stub.mockRestore())))
+    }),
+  )
+
+  it.effect("Q-AO incomplete migration captures retain fresh tickets and always reset", () =>
+    Effect.gen(function* () {
+      const { store } = yield* seed()
+      const stub = spyOn(V1Migration, "status").mockImplementation(() => Effect.succeed({ status: "required" }))
+      yield* Effect.gen(function* () {
+        const first = yield* store.changesRevision({ sessionID: id })
+        const second = yield* store.changesRevision({ sessionID: id })
+        expect(first.revision).not.toBe(second.revision)
+        expect(JSON.parse(first.revision).imported).toBe(false)
+        expect((yield* store.changes({ sessionID: id, after: first.revision })).reset).toBe(true)
+      }).pipe(Effect.ensuring(Effect.sync(() => stub.mockRestore())))
+    }),
+  )
+
   it.effect("T14.1/3/5 first, empty, unchanged, malformed, foreign and future cursors", () =>
     Effect.gen(function* () {
       const { db, bus, store } = yield* seed()

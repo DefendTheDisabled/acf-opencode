@@ -55,6 +55,7 @@ export type MessagesInput = {
 }
 
 export interface Interface {
+  readonly changesRevision: (input: { sessionID: Session.ID }) => Effect.Effect<{ revision: string }, NotFoundError>
   readonly changes: (input: { sessionID: Session.ID; after?: string }) => Effect.Effect<
     {
       revision: string
@@ -159,6 +160,11 @@ const layer = Layer.effect(
       db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
 
     return Service.of({
+      changesRevision: Effect.fn("SessionStore.changesRevision")(function* (input) {
+        const captured = yield* db.transaction(() => SessionChangeLog.capture(db, input.sessionID)).pipe(Effect.orDie)
+        if (!captured) return yield* new NotFoundError({ sessionID: input.sessionID })
+        return { revision: JSON.stringify(captured.token) }
+      }),
       changes: Effect.fn("SessionStore.changes")(function* (input) {
         const read = yield* SessionChangeLog.read(db, input.sessionID, input.after)
         if (!read) return yield* new NotFoundError({ sessionID: input.sessionID })

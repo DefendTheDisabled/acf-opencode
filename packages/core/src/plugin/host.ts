@@ -649,6 +649,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
     },
     session: {
       changes: sessions.changes,
+      changesRevision: sessions.changesRevision,
       hook: (name, callback, options) => hooks.register("session", name, callback, options),
       messages: sessions.messages,
       refreshInstructions: sessions.refreshInstructions,

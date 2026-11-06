@@ -315,6 +315,13 @@ export type SessionDomain = Pick<
     readonly changes?: (
       input: typeof SessionInput.Changes.Type,
     ) => Effect.Effect<typeof SessionInput.ChangesResult.Type, unknown>
+    /** ACF (CP-ocp-097 Q-AO): the current `changes()` revision for this session, with no rows read.
+     * Pass it as `after` to `changes()` to receive everything after it; `reset: true` there means start over.
+     * Pair it with bounded `messages({ order: "asc", afterSeq, limit })` pages to build a baseline that yields between reads.
+     * Absent on stock hosts. */
+    readonly changesRevision?: (
+      input: typeof SessionInput.Ref.Type,
+    ) => Effect.Effect<typeof SessionInput.ChangesRevisionResult.Type, unknown>
     /** ACF: the current instruction values replace the copy at the start of requests, and earlier non-date updates leave
      * the model's view (rows kept). No reread, compaction, inbox item or wake. Feature-detect on stock hosts. */
     readonly refreshInstructions?: (
