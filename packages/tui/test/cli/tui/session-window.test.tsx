@@ -358,6 +358,17 @@ test("Shell lists the family's commands from every location, newest first, each 
   expect(rows[2]).toContain("Root work")
 })
 
+test("in a narrow window a command keeps its room; the session's label gives way", async () => {
+  const { app } = await open(ids.root, { width: 60 })
+  await app.waitForFrame((frame) => frame.includes("2 shells"))
+  app.mockInput.pressKey("F5")
+  const frame = await app.waitForFrame((frame) => frame.includes("Shell 2") && frame.includes("bun run dev"))
+  const row = frame.split("\n").find((line) => line.includes("bun test")) ?? ""
+  expect(row).toContain("bun test --watch")
+  expect(row).toContain("General: Dra")
+  expect(row).not.toContain("General: Draft test plan")
+})
+
 test("a subagent working in another location has its commands read from there", async () => {
   // Review works in `elsewhere`, and nothing announces its command: only the load of the family's locations finds it.
   const { app } = await open(ids.root, { remote: true })

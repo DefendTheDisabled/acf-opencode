@@ -82,18 +82,21 @@ export function ShellView(props: {
   const theme = useTheme().surface("dialog")
   const dimensions = useTerminalDimensions()
   const options = createMemo(() => {
-    // Dialog width less row chrome (12), the gap before the label (1), the label and its gap (1), and the stamp.
-    const titleWidth = Math.max(
-      16,
-      Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - LABEL_WIDTH - 1 - props.stampWidth,
-    )
+    // Dialog width less row chrome (12), the two gaps (1 each) and the stamp, shared by the command and the session's
+    // label. The command comes first: the label gives way below its 28 columns before the command has under half, and
+    // goes when fewer than 8 would be left for it.
+    const room = Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 2 - props.stampWidth
+    const fit = Math.min(LABEL_WIDTH, room - Math.max(16, Math.floor(room / 2)))
+    const labelWidth = fit >= 8 ? fit : 0
+    const titleWidth = Math.max(16, room - labelWidth)
     return props.shells.map((shell): DialogSelectOption<string> => {
-      const label = Locale.truncateWidth(props.label(String(shell.metadata.sessionID ?? "")), LABEL_WIDTH)
+      const label = Locale.truncateWidth(props.label(String(shell.metadata.sessionID ?? "")), labelWidth)
+      const column = labelWidth ? `${label}${" ".repeat(Math.max(0, labelWidth - stringWidth(label)))} ` : ""
       return {
         title: shell.command.split("\n", 1)[0] ?? "",
         value: shell.id,
         titleWidth,
-        footer: `${label}${" ".repeat(Math.max(0, LABEL_WIDTH - stringWidth(label)))} ${props.stamp(shell.time.started)}`,
+        footer: `${column}${props.stamp(shell.time.started)}`,
       }
     })
   })
