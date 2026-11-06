@@ -574,9 +574,11 @@ test("+ New terminal creates a terminal for the session on screen", async () => 
   await closed(app)
 })
 
-// The chosen pane takes the keyboard at once; the window must not hand it back to the prompt a moment later. Unlike
-// upstream's terminal-pane walks this one is not skipped on Windows: it passes there (CP-ocp-101 build, Bun 1.4.2).
-test("choosing an existing terminal leaves the keyboard in it, after the dialog's hand-back would have fired", async () => {
+// Preservation: the chosen pane keeps the keyboard although the dialog hands it back to the prompt when it closes.
+// Upstream carries this: a session pane that is not the active one keeps its prompt unfocusable, so the hand-back
+// lands before the pane focuses (a new pane) or does nothing (the pane already shown). Unlike upstream's terminal-pane
+// walks this one is not skipped on Windows: it passes there (CP-ocp-101 build, Bun 1.4.2).
+test("choosing an existing terminal leaves the keyboard in it after the dialog's hand-back, also the one shown", async () => {
   await using state = await tmpdir()
   const setup = await createTestRenderer({ width: 120, height: 40, kittyKeyboard: true })
   await setup.renderer.setupTerminal()
@@ -644,7 +646,7 @@ test("choosing an existing terminal leaves the keyboard in it, after the dialog'
     expect(input.join("")).toBe("z")
 
     // Back to the prompt, then choose the terminal the pane already shows: the pane takes the keyboard at once, before
-    // the hand-back fires, so only skipping the hand-back leaves the keyboard there.
+    // the hand-back fires.
     setup.mockInput.pressKey("x", { ctrl: true })
     setup.mockInput.pressArrow("left")
     await setup.waitFor(() => !(setup.renderer.currentFocusedRenderable instanceof EmbeddedTerminalRenderable))

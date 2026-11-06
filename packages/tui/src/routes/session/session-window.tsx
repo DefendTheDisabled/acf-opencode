@@ -161,8 +161,9 @@ export function TerminalsView(props: {
   // Opens on the terminal the pane shows, else the first, else "+ New terminal"; chosen once.
   const start = untrack(() => props.visibleTerminalID ?? entries()[0]?.id ?? NEW)
   const choose = (value: string) => {
-    // The chosen pane takes the keyboard; the dialog must not hand it back to the prompt afterwards.
-    dialog.clear({ refocus: false })
+    // The chosen pane takes the keyboard. The dialog's hand-back to the prompt cannot take it back: a session pane that is
+    // not the active one keeps its prompt unfocusable (upstream's prompt and frame).
+    dialog.clear()
     const failed = () => {
       toast.show({ variant: "error", message: "Unable to load terminal" })
       props.restoreFocus?.()
