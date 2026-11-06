@@ -80,16 +80,35 @@ test("accepts session.timestamps and prompt.project and documents them in the sc
   expect(decode({}).prompt).toBeUndefined()
 })
 
-// ACF CP-ocp-070 F2: one switch for the subagent interface, absent (upstream's panel) unless configured.
-test("accepts session.subagents panel or tree and documents it in the schema", () => {
+// ACF CP-ocp-101: CP-ocp-070's session.subagents switch is retired — the Session Tree is the only interface. A cli.json
+// that still carries it, with any value, loads the rest of its settings and keeps working with the settings dialog.
+test("a retired session.subagents setting is undocumented and ignored, whatever its value", async () => {
   const document = Schema.toJsonSchemaDocument(Config.Info)
-  expect(document).toHaveProperty(
-    ["schema", "properties", "session", "anyOf", 0, "properties", "subagents", "anyOf", 0],
-    { type: "string", enum: ["panel", "tree"] },
-  )
+  expect(document).not.toHaveProperty(["schema", "properties", "session", "anyOf", 0, "properties", "subagents"])
   const decode = Schema.decodeUnknownSync(Config.Info)
-  expect(decode({ session: { subagents: "tree" } })).toMatchObject({ session: { subagents: "tree" } })
-  expect(() => decode({ session: { subagents: "family" } })).toThrow()
+  for (const subagents of ["panel", "tree", "family"]) {
+    const decoded = decode({ session: { subagents, timestamps: "show" } })
+    expect(decoded).toEqual({ session: { timestamps: "show" } })
+  }
+  await using directory = await tmpdir()
+  const file = path.join(directory.path, "cli.json")
+  await Bun.write(file, JSON.stringify({ clock: "24h", session: { subagents: "family", timestamps: "show" } }, null, 2))
+  const read = Effect.gen(function* () {
+    const service = yield* Config.Service
+    return yield* service.get()
+  })
+  expect(await run(directory.path, read)).toEqual({ clock: "24h", session: { timestamps: "show" } })
+  const changed = await run(
+    directory.path,
+    Effect.gen(function* () {
+      const service = yield* Config.Service
+      return yield* service.update((draft) => {
+        draft.clock = "12h"
+      })
+    }),
+  )
+  expect(changed).toEqual({ clock: "12h", session: { timestamps: "show" } })
+  expect(await run(directory.path, read)).toEqual({ clock: "12h", session: { timestamps: "show" } })
 })
 
 // ACF CP-ocp-093: described notices open by click; session.notices "show" opens them all, toggled by an unbound key.

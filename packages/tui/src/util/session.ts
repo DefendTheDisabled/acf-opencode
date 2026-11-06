@@ -7,16 +7,7 @@ type SessionNode = {
   parentID?: string | null
 }
 
-/**
- * The subagent tree of `sessionID`'s family, root excluded. With `filter`, rows are kept by `keep`, and
- * `pin` (the session on screen) is always listed; ancestors of every listed row are added as `context`
- * rows, and connectors are computed over the listed rows only, so no `└─` points at a hidden row.
- */
-export function sessionFamily<T extends SessionNode>(
-  sessions: readonly T[],
-  sessionID: string,
-  filter?: { keep: (session: T) => boolean; pin?: string },
-) {
+export function sessionFamily<T extends SessionNode>(sessions: readonly T[], sessionID: string) {
   const byID = new Map(sessions.map((session) => [session.id, session]))
   const current = byID.get(sessionID)
   if (!current) return []
@@ -34,21 +25,8 @@ export function sessionFamily<T extends SessionNode>(
     return parent ? root(parent) : session
   }
 
-  const top = root(current)
-  const listed = new Set<string>()
-  function list(session: T | undefined): void {
-    if (!session || session.id === top.id || listed.has(session.id)) return
-    listed.add(session.id)
-    list(session.parentID ? byID.get(session.parentID) : undefined)
-  }
-  if (filter) {
-    sessions.filter((session) => root(session).id === top.id && filter.keep(session)).forEach(list)
-    const pinned = filter.pin ? byID.get(filter.pin) : undefined
-    if (pinned && root(pinned).id === top.id) list(pinned)
-  }
-
-  function walk(parentID: string, ancestors: boolean[]): Array<{ session: T; prefix: string; context?: true }> {
-    const group = (children.get(parentID) ?? []).filter((session) => !filter || listed.has(session.id))
+  function walk(parentID: string, ancestors: boolean[]): Array<{ session: T; prefix: string }> {
+    const group = children.get(parentID) ?? []
     return group.flatMap((session, index) => {
       const last = index === group.length - 1
       const prefix =
@@ -58,12 +36,11 @@ export function sessionFamily<T extends SessionNode>(
               .slice(1)
               .map((ancestor) => (ancestor ? "   " : "│  "))
               .join("") + (last ? "└─ " : "├─ ")
-      const row = filter && !filter.keep(session) ? { session, prefix, context: true as const } : { session, prefix }
-      return [row, ...walk(session.id, [...ancestors, last])]
+      return [{ session, prefix }, ...walk(session.id, [...ancestors, last])]
     })
   }
 
-  return walk(top.id, [])
+  return walk(root(current).id, [])
 }
 
 export function contextUsage(

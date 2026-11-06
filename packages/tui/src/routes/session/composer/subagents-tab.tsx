@@ -13,8 +13,6 @@ import { Keymap } from "../../../context/keymap"
 import { useComposerTab } from "./context"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { sessionFamily } from "../../../util/session"
-import { errorMessage } from "../../../util/error"
-import { useToast } from "../../../ui/toast"
 
 interface SubagentEntry {
   sessionID: string
@@ -23,8 +21,6 @@ interface SubagentEntry {
   status: string
   current: boolean
   prefix: string
-  /** Listed only to place the session on screen or a listed descendant in the tree; shown dimmed. */
-  context: boolean
 }
 
 export function SubagentsTab(props: { sessionID: string }) {
@@ -36,7 +32,6 @@ export function SubagentsTab(props: { sessionID: string }) {
   const navigate = useRoute().navigate
   const composer = useComposerTab()
   const shortcuts = Keymap.useShortcuts()
-  const toast = useToast()
 
   const session = createMemo(() => data.session.get(props.sessionID))
   const [store, setStore] = createStore({ selected: 0 })
@@ -47,30 +42,26 @@ export function SubagentsTab(props: { sessionID: string }) {
     const current = session()
     if (!current) return []
 
-    // The filter is applied inside the tree so the session on screen and the ancestors of every listed row
-    // stay listed (dimmed when filtered out): a child view never shows a panel that omits itself.
-    const result = sessionFamily<SessionInfo>(data.session.list(), current.id, {
-      keep: (session) => (data.session.status(session.id) === "running") === filter.active,
-      pin: route.sessionID,
-    }).map(({ session, prefix, context }): SubagentEntry => {
-      const title = withTimestampedFallback(session)
-      const agentMatch = title.match(/@(\w+) subagent/)
-      return {
-        sessionID: session.id,
-        agent: session.agent
-          ? Locale.titlecase(session.agent)
-          : agentMatch
-            ? Locale.titlecase(agentMatch[1])
-            : "Subagent",
-        title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
-        status: data.session.status(session.id),
-        current: session.id === route.sessionID,
-        prefix,
-        context: context === true,
-      }
-    })
+    const result = sessionFamily<SessionInfo>(data.session.list(), current.id).map(
+      ({ session, prefix }): SubagentEntry => {
+        const title = withTimestampedFallback(session)
+        const agentMatch = title.match(/@(\w+) subagent/)
+        return {
+          sessionID: session.id,
+          agent: session.agent
+            ? Locale.titlecase(session.agent)
+            : agentMatch
+              ? Locale.titlecase(agentMatch[1])
+              : "Subagent",
+          title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
+          status: data.session.status(session.id),
+          current: session.id === route.sessionID,
+          prefix,
+        }
+      },
+    )
 
-    return result
+    return result.filter((entry) => (filter.active ? entry.status === "running" : entry.status !== "running"))
   })
 
   let selectedSessionID = ""
@@ -198,10 +189,7 @@ export function SubagentsTab(props: { sessionID: string }) {
         run() {
           const entry = selectedEntry()
           if (!entry || entry.status !== "running") return
-          // A failed stop is shown rather than left looking successful (CP-ocp-066 C-2).
-          void client.api.session
-            .interrupt({ sessionID: entry.sessionID })
-            .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
+          void client.api.session.interrupt({ sessionID: entry.sessionID })
         },
       },
     ],
@@ -210,7 +198,10 @@ export function SubagentsTab(props: { sessionID: string }) {
   return (
     <Show when={composer.active("subagents")}>
       <scrollbox scrollbarOptions={{ visible: false }} maxHeight={5} ref={(r: ScrollBoxRenderable) => (scroll = r)}>
-        <Show when={entries().length > 0}>
+        <Show
+          when={entries().length > 0}
+          fallback={<text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>}
+        >
           <For each={entries()}>
             {(entry, index) => {
               const active = createMemo(() => index() === store.selected)
@@ -241,11 +232,9 @@ export function SubagentsTab(props: { sessionID: string }) {
                       fg={
                         active()
                           ? theme.text.action.primary.focused
-                          : entry.context
-                            ? theme.text.muted
-                            : entry.current
-                              ? theme.text.action.primary.selected
-                              : theme.text.action.primary.base
+                          : entry.current
+                            ? theme.text.action.primary.selected
+                            : theme.text.action.primary.base
                       }
                       attributes={active() ? TextAttributes.BOLD : undefined}
                       wrapMode="none"
@@ -263,11 +252,6 @@ export function SubagentsTab(props: { sessionID: string }) {
               )
             }}
           </For>
-        </Show>
-        {/* Context rows alone (the session on screen and its ancestors) are not matches: still say so, after the
-            rows, so a row's index stays its scroll position. */}
-        <Show when={entries().every((entry) => entry.context)}>
-          <text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>
         </Show>
       </scrollbox>
     </Show>

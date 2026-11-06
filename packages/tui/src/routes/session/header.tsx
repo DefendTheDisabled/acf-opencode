@@ -16,7 +16,7 @@ import { contextUsage, formatContextUsage } from "../../util/session"
 import { BREADCRUMB_ELISION, BREADCRUMB_SEPARATOR, fitBreadcrumb, formatSessionIdShort } from "../../util/session-id"
 import { useSpeedLabel } from "../../feature-plugins/acf/speed"
 
-// ACF CP-ocp-070 C8: the navigation header inside a subagent (session.subagents: "tree") — where you are, and moving
+// ACF CP-ocp-070 C8: the navigation header inside a subagent — where you are, and moving
 // from there. v1's two lines (Group 1b), with titles instead of agent names in the path.
 
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })

@@ -25,7 +25,6 @@ const sessions = {
   "child-a": session("child-a", "First", "parent"),
   "child-b": session("child-b", "Second", "parent"),
   "child-c": session("child-c", "Third", "parent"),
-  "child-d": session("child-d", "Fourth", "parent"),
 }
 
 const state = await tmpdir()
@@ -87,7 +86,6 @@ async function renderComposer(
         data.session.sync("child-a"),
         data.session.sync("child-b"),
         data.session.sync("child-c"),
-        data.session.sync("child-d"),
         data.shell.sync(),
       ])
         .then(() => wait(() => data.session.status("child-a") === "running"))
@@ -205,10 +203,7 @@ test("the inactive subagent filter only changes with its toggle", async () => {
     composer.app.mockInput.pressKey("a", { ctrl: true })
     await composer.app.renderOnce()
     expect(composer.app.captureCharFrame()).toContain("First")
-    // ACF CP-ocp-070 (CP 4.5a): the finished session on screen stays listed as a context row; other finished
-    // sessions are still filtered out.
-    expect(composer.app.captureCharFrame()).toContain("Third")
-    expect(composer.app.captureCharFrame()).not.toContain("Fourth")
+    expect(composer.app.captureCharFrame()).not.toContain("Third")
   } finally {
     composer.app.renderer.destroy()
   }
@@ -326,25 +321,3 @@ async function wait(fn: () => boolean, timeout = 2000) {
     await Bun.sleep(10)
   }
 }
-
-// ACF CP-ocp-070 C18: a tab name selects its tab on click, as the left and right keys do.
-test("clicking a tab name selects that tab", async () => {
-  const composer = await renderComposer("subagents", {})
-  try {
-    const frame = composer.app.captureCharFrame()
-    expect(frame).toContain("First")
-    const lines = frame.split("\n")
-    const row = lines.findIndex((line) => line.includes("Subagents") && line.includes("Shell"))
-    expect(row).toBeGreaterThanOrEqual(0)
-    await composer.app.mockMouse.click(lines[row]!.indexOf("Shell") + 1, row)
-    await composer.app.renderOnce()
-    expect(composer.app.captureCharFrame()).toContain("bun test")
-    expect(composer.app.captureCharFrame()).not.toContain("First")
-    const back = composer.app.captureCharFrame().split("\n")
-    await composer.app.mockMouse.click(back[row]!.indexOf("Subagents") + 1, row)
-    await composer.app.renderOnce()
-    expect(composer.app.captureCharFrame()).toContain("First")
-  } finally {
-    composer.app.renderer.destroy()
-  }
-})

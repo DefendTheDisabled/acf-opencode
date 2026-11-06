@@ -186,7 +186,7 @@ test.each([44, 60, 68, 120])(
       width,
       height: 40,
       args: { sessionID: child.id },
-      config: { animations: false, session: { subagents: "tree" } },
+      config: { animations: false },
       fetch: state.fetch,
     })
     await setup.ready
@@ -219,7 +219,7 @@ test.each([120, 44])("Fast root footer and subagent header at %s×40; no child p
       width,
       height: 40,
       args: { sessionID: state.sessions[child ? 1 : 0]!.id },
-      config: { animations: false, session: { subagents: "tree" } },
+      config: { animations: false },
       fetch: state.fetch,
     })
     await setup.ready
@@ -250,7 +250,7 @@ test("a second TUI follows another client's root metadata event immediately", as
     width: 120,
     height: 40,
     args: { sessionID: "ses_speed_child" },
-    config: { animations: false, session: { subagents: "tree" } },
+    config: { animations: false },
     fetch: state.fetch,
   })
   await setup.ready

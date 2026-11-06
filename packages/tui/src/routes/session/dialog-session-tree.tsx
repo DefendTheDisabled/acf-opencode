@@ -1,6 +1,6 @@
-import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js"
 import type { RGBA } from "@opentui/core"
-import { useTerminalDimensions } from "@opentui/solid"
+import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { useBindings } from "@opentui/keymap/solid"
 import type { SessionInfo } from "@opencode/client"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
@@ -20,10 +20,24 @@ import { formatSessionIdShort } from "../../util/session-id"
 import { stringWidth } from "../../util/string-width"
 import { sessionStatusGutter } from "../../component/dialog-session-list"
 import { Spinner } from "../../component/spinner"
+import { DialogShellOutput } from "../../component/dialog-shell-output"
+import { Keymap } from "../../context/keymap"
+import { useSessionTerminals } from "../../context/session-terminals"
 import { sessionPath } from "./header"
+import {
+  familyShells,
+  ShellView,
+  syncFamilyShells,
+  TerminalsView,
+  viewLabel,
+  WindowViews,
+  type FamilyShell,
+  type SessionWindowView,
+} from "./session-window"
 
-// ACF CP-ocp-070 C6: the Session Tree (session.subagents: "tree") — the whole family of the session on screen, for
-// seeing and choosing. A re-derivation of v1's dialog (Groups 1c, 24, 25) on v2's DialogSelect.
+// ACF CP-ocp-070 C6: the Session Tree — the whole family of the session on screen, for seeing and choosing. A
+// re-derivation of v1's dialog (Groups 1c, 24, 25) on v2's DialogSelect. CP-ocp-101: it is the one window for
+// subagents, shell commands and terminals, replacing upstream's bottom panel; Shell and Terminals are its other views.
 
 export type SessionTreeRow = {
   session: SessionInfo
@@ -250,7 +264,17 @@ export async function loadFamily(
   return { state: "done", failed: failed.size, truncated: queue.length > 0 }
 }
 
-export function DialogSessionTree() {
+export function DialogSessionTree(
+  props: {
+    view?: SessionWindowView
+    /** The server supports persistent terminals: the Terminals view is offered. */
+    terminals?: boolean
+    /** The terminal the session's right pane shows, if any. */
+    visibleTerminalID?: string
+    /** Gives the keyboard back to the prompt when a chosen terminal could not be shown. */
+    restoreFocus?: () => void
+  } = {},
+) {
   const dialog = useDialog()
   const route = useRoute()
   const current = useRouteData("session")
@@ -261,6 +285,8 @@ export function DialogSessionTree() {
   const toast = useToast()
   const dimensions = useTerminalDimensions()
   const config = useConfig()
+  const renderer = useRenderer()
+  const terminals = useSessionTerminals()
   let selection: DialogSelectRef<string> | undefined
   let pressed: string | undefined
 
@@ -471,19 +497,127 @@ export function DialogSessionTree() {
     return undefined
   })
 
-  const view = (
+  // CP-ocp-101: the window's views. Each view is its own list, mounted only while shown, so only its keys are live;
+  // the family state above survives switching, and the tree's last selected row is restored on return.
+  const [view, setShownView] = createSignal<SessionWindowView>(props.view ?? "sessions")
+  // Leaving the tree remembers its row, which the tree view starts on when it is shown again.
+  const setView = (next: SessionWindowView) => {
+    if (next === shown()) return
+    if (shown() === "sessions") treeFocus = selection?.selected?.value ?? treeFocus
+    setShownView(next)
+  }
+  const [output, setOutput] = createSignal<FamilyShell>()
+  let treeFocus: string | undefined
+  let shellFocus: string | undefined
+  const family = createMemo(() => sessionTreeRows(data.session.list(), rootID()))
+  const depths = createMemo(() => new Map(family().map((row) => [row.session.id, row.depth])))
+  createEffect(() =>
+    syncFamilyShells(
+      data,
+      family().map((row) => row.session),
+    ),
+  )
+  const shells = createMemo(() =>
+    familyShells(
+      data,
+      family().map((row) => row.session.id),
+    ),
+  )
+  const terminalCount = () => (props.terminals ? terminals.get(current.sessionID).terminals.length : 0)
+  const views = createMemo(() => [
+    { id: "sessions" as const, label: viewLabel("sessions", 0) },
+    { id: "shell" as const, label: viewLabel("shell", shells().length) },
+    ...(props.terminals ? [{ id: "terminals" as const, label: viewLabel("terminals", terminalCount()) }] : []),
+  ])
+  const shown = createMemo(() => (views().some((item) => item.id === view()) ? view() : "sessions"))
+  const cycle = (step: 1 | -1) => {
+    const list = views()
+    const index = list.findIndex((item) => item.id === shown())
+    setView(list[(index + step + list.length) % list.length]!.id)
+  }
+  Keymap.createLayer(() => ({
+    mode: "modal",
+    enabled: output() === undefined,
+    commands: [
+      { bind: "tab", title: "Next view", group: "Dialog", run: () => cycle(1) },
+      { bind: "shift+tab", title: "Previous view", group: "Dialog", run: () => cycle(-1) },
+    ],
+  }))
+  // The output viewer opens in the window, over the Shell list, as upstream's opened over its panel: every way back
+  // returns to that list. A text selection is cleared first, as the dialog's own Esc and Ctrl+C do.
+  const back = () => {
+    shellFocus = output()?.id
+    setOutput(undefined)
+    dialog.setCentered(false)
+  }
+  Keymap.createLayer(() => ({
+    mode: "modal",
+    priority: 1,
+    enabled: output() !== undefined,
+    commands: [
+      {
+        bind: "escape,ctrl+c",
+        title: "Back to shell commands",
+        group: "Dialog",
+        run: () => {
+          if (renderer.getSelection()) return renderer.clearSelection()
+          back()
+        },
+      },
+    ],
+  }))
+  const viewRow = () => <WindowViews views={views()} current={shown()} onSelect={setView} />
+  const loadNote = () => <Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>
+  const label = (sessionID: string) => {
+    const session = data.session.get(sessionID)
+    return session ? sessionTreeTitle(session, depths().get(sessionID) ?? 1) : sessionID
+  }
+
+  const treeView = () => {
+    const list = treeList()
+    // A viewed-session refresh can replace a named command's handler, so the list's own copy binding can resolve to
+    // the route's "copy the session on screen". An inline binding keeps Copy tree-local; its priority puts it ahead of
+    // the list's, whichever registered last, and it lives only while the tree is shown.
+    useBindings(() => ({
+      mode: "modal",
+      priority: 1,
+      bindings: config.data.keybinds.get("session.copy.id").map((binding) => ({
+        ...binding,
+        cmd: () => {
+          const id = selection?.selected?.value
+          if (id && !id.startsWith(FOLD)) copy(id)
+        },
+      })),
+    }))
+    // Native mouse-up targets the row at release. Remember the row selected by mouse-down before it bubbles here.
+    return (
+      <box
+        onMouseDown={(event) => {
+          if (event.button === 0) pressed = selection?.selected?.value
+        }}
+        onMouseUp={() => {
+          pressed = undefined
+        }}
+      >
+        {list}
+      </box>
+    )
+  }
+  const treeList = () => (
     <DialogSelect
       ref={(value) => {
         selection = value
       }}
-      title="Session Tree"
+      title="Sessions"
+      titleView={viewRow()}
       options={options()}
       renderFilter={false}
       current={current.sessionID}
-      focusTarget={target()}
+      focusTarget={treeFocus ?? target()}
       preserveSelection={settled()}
       emptyView={settled() ? undefined : <box />}
-      footer={<Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>}
+      footer={loadNote()}
+      footerHints={[{ title: "views", label: "tab" }]}
       onSelect={(option) => {
         const sessionID = pressed ?? option.value
         pressed = undefined
@@ -528,28 +662,32 @@ export function DialogSessionTree() {
       ]}
     />
   )
-  // A viewed-session refresh can replace a named command's handler. An inline binding keeps Copy tree-local.
-  useBindings(() => ({
-    mode: "modal",
-    bindings: config.data.keybinds.get("session.copy.id").map((binding) => ({
-      ...binding,
-      cmd: () => {
-        const id = selection?.selected?.value
-        if (id && !id.startsWith(FOLD)) copy(id)
-      },
-    })),
-  }))
-  // Native mouse-up targets the row at release. Remember the row selected by mouse-down before it bubbles here.
   return (
-    <box
-      onMouseDown={(event) => {
-        if (event.button === 0) pressed = selection?.selected?.value
-      }}
-      onMouseUp={() => {
-        pressed = undefined
-      }}
-    >
-      {view}
-    </box>
+    <Switch>
+      <Match when={output()}>
+        {(shell) => <DialogShellOutput shell={shell()} location={shell().location} onBack={back} />}
+      </Match>
+      <Match when={shown() === "shell"}>
+        <ShellView
+          titleView={viewRow()}
+          shells={shells()}
+          label={label}
+          stamp={treeStamp}
+          stampWidth={stampWidth()}
+          focus={shellFocus}
+          footer={loadNote()}
+          onOpen={setOutput}
+        />
+      </Match>
+      <Match when={shown() === "terminals"}>
+        <TerminalsView
+          titleView={viewRow()}
+          sessionID={current.sessionID}
+          visibleTerminalID={props.visibleTerminalID}
+          restoreFocus={props.restoreFocus}
+        />
+      </Match>
+      <Match when={shown() === "sessions"}>{treeView()}</Match>
+    </Switch>
   )
 }
