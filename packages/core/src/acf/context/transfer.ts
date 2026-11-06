@@ -1,6 +1,6 @@
 export * as ContextTransfer from "./transfer.js"
 
-import { Effect, Option, Schema } from "effect"
+import { Effect, Schema } from "effect"
 import { eq } from "drizzle-orm"
 import type { AcfContextTransfer } from "@opencode/schema/acf-context-transfer"
 import type { SessionTransfer } from "@opencode/schema/session-transfer"
@@ -57,11 +57,11 @@ export const notify = Effect.fn("ContextTransfer.notify")(function* (
   instances: Instance.Interface,
   info: Session.Info,
   revision: number,
-) {
+): Effect.fn.Return<void> {
   if (instances.live && !(yield* instances.live(info))) return
   yield* Effect.gen(function* () {
-    const hooks = yield* Effect.serviceOption(ContextHooks.Service)
-    if (Option.isSome(hooks)) yield* hooks.value.lifecycle({ type: "import", sessionID: info.id, revision })
+    const hooks = yield* ContextHooks.Service
+    yield* hooks.lifecycle({ type: "import", sessionID: info.id, revision })
   }).pipe(
     instances.provide(info),
     Effect.catchCause((cause) =>
