@@ -141,7 +141,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     const expired = name === "owns" && result.kind === "returned" && now() - started > budget
     if (result.kind === "timeout" || expired) {
       runtime.warnings.push({ hook: name, budget })
-      if (name !== "owns" && name !== "preRender") return failure()
+      if (name !== "owns" && name !== "preRender" && name !== "prepared") return failure()
       return undefined
     }
     if (result.kind === "failed") return failure()
@@ -306,7 +306,10 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const author = state.rows.find((row) => row.message.id === authorID)!
       state.owner = caller
       state.revision = revision
-      if (importing) state.enrolledSeq = revision
+      if (importing) {
+        state.enrolledSeq = revision
+        decisions.clear()
+      }
       const retired = new Set(result.retire)
       const authors = new Map(state.commits.map((commit) => [commit.revision, commit.authorSeq]))
       state.entries = [...state.entries, ...result.records.map((entry) => ({ ...entry, createdSeq: revision }))].map(
