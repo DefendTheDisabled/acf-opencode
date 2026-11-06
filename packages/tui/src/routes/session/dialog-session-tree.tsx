@@ -741,8 +741,11 @@ export function useSessionWindow(input: {
     // What had the keyboard, given back if a chosen terminal cannot be shown (the window then skips the dialog's own
     // hand-back): a permission's rejection editor, say, or else the prompt.
     const previous = dialog.stack.length === 0 ? renderer.currentFocusedRenderable : null
+    // As the dialog's own hand-back does: never under a dialog opened since, and only to what is still on screen.
     const restore = () => {
-      if (previous && !previous.isDestroyed && previous.parent) return previous.focus()
+      if (dialog.stack.length > 0) return
+      for (let node = previous?.isDestroyed ? null : previous?.parent; node; node = node.parent)
+        if (node === renderer.root) return previous?.focus()
       input.restoreFocus()
     }
     dialog.replace(

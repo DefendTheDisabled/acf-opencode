@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Effect, FileSystem } from "effect"
-import { EmbeddedTerminalRenderable, TextareaRenderable } from "@opentui/core"
+import { EmbeddedTerminalRenderable, InputRenderable, TextareaRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Global } from "@opencode/util/global"
 import type { Config } from "../../../src/config"
@@ -693,9 +693,15 @@ test("choosing a terminal leaves the keyboard in it, from the prompt and from a 
   const input: string[] = []
   const events = createEventStream()
   let refuseCreate = false
+  // When set, a refused creation waits for it, so another dialog can open first.
+  let createGate: Promise<void> | undefined
+  let refused = 0
   const calls = createFetch(async (url, request) => {
-    if (refuseCreate && request.method === "POST" && url.pathname.endsWith("/terminal"))
+    if (refuseCreate && request.method === "POST" && url.pathname.endsWith("/terminal")) {
+      await createGate
+      refused++
       return json({ message: "refused" }, { status: 500 })
+    }
     if (url.pathname === "/api/experimental/persistent-pty/pty_root/snapshot")
       return json({
         data: {
@@ -813,6 +819,23 @@ test("choosing a terminal leaves the keyboard in it, from the prompt and from a 
     await setup.waitFor(() => setup.renderer.currentFocusedRenderable?.id === editor)
     await setup.mockInput.typeText("w")
     await setup.waitFor(() => (setup.renderer.currentFocusedRenderable as TextareaRenderable).plainText.includes("w"))
+
+    // A refusal that arrives after another dialog has opened leaves the keyboard in that dialog.
+    const gate = Promise.withResolvers<void>()
+    createGate = gate.promise
+    setup.mockInput.pressKey("x", { ctrl: true })
+    setup.mockInput.pressArrow("down")
+    await setup.waitForFrame((frame) => frame.includes("+ New terminal"))
+    setup.mockInput.pressArrow("down")
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => !frame.includes("+ New terminal"))
+    setup.mockInput.pressKey("p", { ctrl: true })
+    await setup.waitFor(() => setup.renderer.currentFocusedRenderable instanceof InputRenderable)
+    const before = refused
+    gate.resolve()
+    await setup.waitFor(() => refused > before)
+    await Bun.sleep(50)
+    expect(setup.renderer.currentFocusedRenderable).toBeInstanceOf(InputRenderable)
     setup.renderer.destroy()
     await task
   } finally {
