@@ -74,7 +74,7 @@ export function WindowViews(props: {
   )
 }
 
-const VIEWS_HINT = { title: "views", label: "tab" }
+const VIEWS_HINT = { title: "view", label: "tab" }
 const LABEL_WIDTH = 28
 
 export function ShellView(props: {

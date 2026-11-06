@@ -50,8 +50,8 @@ test("idle branches fold after the active ones, at every level, counting every s
     "root",
     "├─ busy",
     "│  ├─ busy.run",
-    "│  └─ ▸ 2 inactive subagents",
-    "└─ ▸ 3 inactive subagents",
+    "│  └─ ▸ 2 inactive sessions",
+    "└─ ▸ 3 inactive sessions",
   ])
   const fold = rows().at(-1)!.fold!
   expect(fold).toEqual({ key: "root", members: ["quiet", "quiet.child", "alone"], last: 45, open: false })
@@ -62,8 +62,8 @@ test("an open fold shows its branches after it at their own depth, in rank order
     "root",
     "├─ busy",
     "│  ├─ busy.run",
-    "│  └─ ▸ 2 inactive subagents",
-    "├─ ▾ 3 inactive subagents",
+    "│  └─ ▸ 2 inactive sessions",
+    "├─ ▾ 3 inactive sessions",
     "├─ quiet [root]",
     "│  └─ quiet.child [root]",
     "└─ alone [root]",
@@ -83,9 +83,9 @@ test("a fold is a filter: open folds keep each row's depth, and showing every br
     "root",
     "├─ busy",
     "│  ├─ busy.run",
-    "│  └─ ▸ 2 inactive subagents",
+    "│  └─ ▸ 2 inactive sessions",
     "├─ alone",
-    "├─ ▾ 2 inactive subagents",
+    "├─ ▾ 2 inactive sessions",
     "└─ quiet [root]",
     "   └─ quiet.child [root]",
   ])
@@ -96,14 +96,14 @@ test("a running descendant keeps its whole branch, and the session on screen kee
     "root",
     "├─ quiet",
     "│  └─ quiet.child",
-    "└─ ▸ 5 inactive subagents",
+    "└─ ▸ 5 inactive sessions",
   ])
   // Viewing idle quiet.child keeps quiet; alone is then the only idle branch at the root, so it is shown as itself.
   expect(show(rows([], "quiet.child"))).toEqual([
     "root",
     "├─ busy",
     "│  ├─ busy.run",
-    "│  └─ ▸ 2 inactive subagents",
+    "│  └─ ▸ 2 inactive sessions",
     "├─ quiet",
     "│  └─ quiet.child",
     "└─ alone",
@@ -119,5 +119,5 @@ test("a lone idle session is shown as itself, not as a fold of one", () => {
     "│  └─ busy.idle1",
     "└─ alone",
   ])
-  expect(foldTitle({ key: "root", members: ["alone"], last: 0, open: false })).toBe("▸ 1 inactive subagent")
+  expect(foldTitle({ key: "root", members: ["alone"], last: 0, open: false })).toBe("▸ 1 inactive session")
 })

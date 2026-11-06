@@ -94,7 +94,13 @@ const form = {
 
 /** A fake backend for the family: subagents, running commands in two locations, and terminals per session. */
 function backend(
-  options: { terminals?: boolean; refuse?: () => boolean; remote?: boolean; unreadable?: boolean } = {},
+  options: {
+    terminals?: boolean
+    refuse?: () => boolean
+    remote?: boolean
+    unreadable?: boolean
+    exited?: boolean
+  } = {},
 ) {
   const sessions = family.map((item) =>
     options.remote && item.id === ids.review ? { ...item, location: { directory: elsewhere } } : item,
@@ -111,7 +117,9 @@ function backend(
   }
   const shells = [shell("sh_dev", "bun run dev", ids.root, 1), shell("sh_watch", "bun test --watch", ids.draft, 2)]
   const terminals: Record<string, ReturnType<typeof pty>[]> = {
-    [ids.root]: [pty("pty_root", ids.root, "pwsh")],
+    [ids.root]: [
+      { ...pty("pty_root", ids.root, "pwsh"), ...(options.exited ? { status: "exited", exitCode: 0 } : {}) },
+    ],
     [ids.lone]: [pty("pty_lone", ids.lone, "htop")],
   }
   const handler: FetchHandler = async (url, request) => {
@@ -214,6 +222,7 @@ async function open(
     refuse?: () => boolean
     remote?: boolean
     unreadable?: boolean
+    exited?: boolean
     width?: number
     height?: number
     tabs?: string[]
@@ -270,7 +279,7 @@ const leader = (app: App, key: () => void) => {
 test("each way in opens its view; the root footer counts the family's commands and the session's terminals", async () => {
   const { app } = await open(ids.root, { config: stale })
   // The family's two commands (the root's and a subagent's), not only the root's own; the root's one terminal.
-  const footer = await app.waitForFrame((frame) => frame.includes("1 subagent · 2 shells · 1 terminal"))
+  const footer = await app.waitForFrame((frame) => frame.includes("1 session · 2 shells · 1 terminal"))
   expect(footer).not.toContain("Subagents")
 
   // The tree's rows end in a short session ID; Shell's rows (which also name sessions) do not.
@@ -312,7 +321,7 @@ test("each way in opens its view; the root footer counts the family's commands a
   await app.waitForFrame((frame) => frame.includes("+ New terminal"))
   app.mockInput.pressEscape()
   await closed(app)
-  await clickText(app, "1 subagent")
+  await clickText(app, "1 session")
   await app.waitForFrame((frame) => treeRows(frame) && frame.includes("Sessions   Shell"))
 })
 
@@ -647,13 +656,56 @@ test("a session with only a terminal shows it in the footer, and the count opens
   expect(terminals).toContain("htop")
 })
 
+// CP-ocp-101 v0.5 (Sean): the footer counts a terminal only while it runs out of sight.
+const footerRow = (frame: string) => frame.split("\n").find((row) => row.includes("2 shells")) ?? ""
+const terminalCount = (frame: string) => /\d terminal/.test(footerRow(frame))
+
+test("a terminal shown in the right pane is not counted; the same terminal is counted once its pane closes", async () => {
+  const keys: Config.Info = { ...config, keybinds: { ...config.keybinds, "terminal.toggle": "f7" } }
+  const { app, requests } = await open(ids.root, { config: keys })
+  await app.waitForFrame((frame) => footerRow(frame).includes("1 session · 2 shells · 1 terminal"))
+  app.mockInput.pressKey("F7")
+  await app.waitFor(() => requests.shown.includes("pty_root"))
+  await app.waitForFrame((frame) => footerRow(frame).includes("1 session · 2 shells") && !terminalCount(frame))
+  // The shown terminal holds the keyboard; a click on the transcript gives it back before the pane is closed.
+  await app.mockMouse.click(10, 5)
+  app.mockInput.pressKey("F7")
+  await app.waitForFrame((frame) => footerRow(frame).includes("1 session · 2 shells · 1 terminal"))
+})
+
+test("an exited terminal is not counted, and Terminals still lists it", async () => {
+  const { app } = await open(ids.root, { exited: true })
+  await app.waitForFrame((frame) => footerRow(frame).includes("1 session · 2 shells"))
+  // The window's Terminals count shows the terminal list has loaded; the footer still counts none.
+  app.mockInput.pressArrow("down")
+  await app.waitForFrame((frame) => viewRow(frame).includes("Terminals 1"))
+  app.mockInput.pressEscape()
+  await closed(app)
+  expect(terminalCount(app.captureCharFrame())).toBe(false)
+  leader(app, () => app.mockInput.pressArrow("down"))
+  const terminals = await app.waitForFrame((frame) => frame.includes("+ New terminal"))
+  expect(terminals.split("\n").find((row) => row.includes("pwsh"))).toContain("exited")
+})
+
+test("the window's hint reads view tab in each view", async () => {
+  const { app } = await open(ids.root)
+  await app.waitForFrame((frame) => frame.includes("2 shells"))
+  app.mockInput.pressArrow("down")
+  const marks = ["Draft test plan", "bun run dev", "+ New terminal"]
+  for (const mark of marks) {
+    const frame = await app.waitForFrame((frame) => frame.includes(mark) && frame.includes("view tab"))
+    expect(frame).not.toContain("views tab")
+    app.mockInput.pressTab()
+  }
+})
+
 test.each([76, 60])(
   "in a narrow footer (%s columns) the counts keep their room; the hint and location give way",
   async (width) => {
     const { app } = await open(ids.root, { width })
     const frame = await app.waitForFrame((frame) => frame.includes("1 terminal"))
     const line = frame.split("\n").find((row) => row.includes("1 terminal")) ?? ""
-    expect(line).toContain("1 subagent · 2 shells · 1 terminal")
+    expect(line).toContain("1 session · 2 shells · 1 terminal")
     expect(line).not.toContain("commands")
   },
 )
@@ -674,7 +726,7 @@ test("a footer count that goes to zero mid-click opens nothing", async () => {
       location: { directory: home },
       data: { id },
     } as never)
-  await app.waitForFrame((frame) => !frame.includes("shells") && frame.includes("1 subagent · 1 terminal"))
+  await app.waitForFrame((frame) => !frame.includes("shells") && frame.includes("1 session · 1 terminal"))
   await app.mockMouse.release(x, y)
   await app.renderOnce()
   await Bun.sleep(50)

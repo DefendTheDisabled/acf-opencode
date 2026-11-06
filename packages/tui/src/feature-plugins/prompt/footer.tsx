@@ -36,7 +36,8 @@ export function PromptFooter(props: {
     const count = props.context.data.session
       .family(props.sessionID)
       .filter((id) => id !== props.sessionID && props.context.data.session.status(id) === "running").length
-    return count ? `${count} subagent${count === 1 ? "" : "s"}` : undefined
+    // ACF CP-ocp-101 v0.5 (Sean): ACF's count names running child sessions "sessions"; upstream's says "subagents".
+    return count ? `${count} ${props.tree ? "session" : "subagent"}${count === 1 ? "" : "s"}` : undefined
   })
   const shells = createMemo(() => {
     if (!props.sessionID) return 0
@@ -217,10 +218,15 @@ export default Plugin.define({
             family().flatMap((id) => data.session.get(id) ?? []),
           ),
         )
-        const counts = createMemo(() => ({
-          shells: familyShells(data, family()).length,
-          terminals: props.sessionID && terminals.available() ? terminals.get(props.sessionID).terminals.length : 0,
-        }))
+        // CP-ocp-101 v0.5 (Sean): a terminal counts only while it runs out of sight. The selected terminal is the one
+        // the right pane shows: opening the sidebar or a panel deselects it (session-frame.tsx).
+        const hidden = () => {
+          if (!props.sessionID || !terminals.available()) return 0
+          const value = terminals.get(props.sessionID)
+          return value.terminals.filter((item) => item.status !== "exited" && item.id !== value.selectedTerminalID)
+            .length
+        }
+        const counts = createMemo(() => ({ shells: familyShells(data, family()).length, terminals: hidden() }))
         return (
           <PromptFooter
             context={context}

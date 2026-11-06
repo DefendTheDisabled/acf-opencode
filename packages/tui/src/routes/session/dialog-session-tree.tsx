@@ -190,7 +190,7 @@ export function foldTreeRows(
 
 export function foldTitle(fold: TreeFold) {
   const count = fold.members.length
-  return `${fold.open ? "▾" : "▸"} ${count} inactive subagent${count === 1 ? "" : "s"}`
+  return `${fold.open ? "▾" : "▸"} ${count} inactive session${count === 1 ? "" : "s"}`
 }
 
 /** Root rows keep their title; descendants read `Agent: title`, as v2's subagent panel names them. */
@@ -493,7 +493,7 @@ export function DialogSessionTree(
     const value = load()
     if (value.state === "loading") return "Loading the family…"
     if (value.failed > 0) return `${value.failed} session${value.failed === 1 ? "" : "s"} could not be loaded`
-    if (value.truncated) return `Stopped after ${FAMILY_LIMIT} sessions; some subagents are not shown`
+    if (value.truncated) return `Stopped after ${FAMILY_LIMIT} sessions; some are not shown`
     return undefined
   })
 
@@ -641,7 +641,7 @@ export function DialogSessionTree(
       preserveSelection={settled()}
       emptyView={settled() ? undefined : <box />}
       footer={loadNote()}
-      footerHints={[{ title: "views", label: "tab" }]}
+      footerHints={[{ title: "view", label: "tab" }]}
       onSelect={(option) => {
         const sessionID = pressed ?? option.value
         pressed = undefined
@@ -650,8 +650,8 @@ export function DialogSessionTree(
         dialog.clear()
       }}
       bindings={[
-        { bind: "right", title: "Expand inactive subagents", group: "Dialog", run: () => arrow(true) },
-        { bind: "left", title: "Collapse inactive subagents", group: "Dialog", run: () => arrow(false) },
+        { bind: "right", title: "Expand inactive sessions", group: "Dialog", run: () => arrow(true) },
+        { bind: "left", title: "Collapse inactive sessions", group: "Dialog", run: () => arrow(false) },
       ]}
       actions={[
         {

@@ -66,22 +66,22 @@ async function render(tree: { shells: number; terminals: number } | undefined, r
   return { app, dispatched, primary, accent }
 }
 
-test("ACF counts: subagents open the tree, shells and terminals open their views, in v1's active-task colour", async () => {
+test("ACF counts: running sessions open the tree, shells and terminals open their views, in v1's active-task colour", async () => {
   const { app, dispatched, primary, accent } = await render({ shells: 1, terminals: 2 }, true)
   try {
     const frame = app.captureCharFrame()
     // The spinner (⋯ with animations off) and the count, both in v1's primary, not v2's dark accent purple.
-    expect(frame).toContain("⋯ 1 subagent")
+    expect(frame).toContain("⋯ 1 session")
     expect(frame).toContain("1 shell")
-    expect(frame).not.toContain("↓ 1 subagent")
+    expect(frame).not.toContain("subagent")
     const span = app
       .captureSpans()
       .lines.flatMap((line) => line.spans)
-      .find((item) => item.text.includes("1 subagent"))
+      .find((item) => item.text.includes("1 session"))
     expect(primary).not.toEqual(accent)
     expect(span?.fg).toEqual(primary as NonNullable<typeof span>["fg"])
-    expect(frame).toContain("1 subagent · 1 shell · 2 terminals")
-    await app.mockMouse.click(frame.indexOf("1 subagent") + 1, 0)
+    expect(frame).toContain("1 session · 1 shell · 2 terminals")
+    await app.mockMouse.click(frame.indexOf("1 session") + 1, 0)
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
     await app.mockMouse.click(frame.indexOf("2 terminals") + 1, 0)
     expect(dispatched).toEqual(["session.tree", "session.shells", "terminal.select"])
@@ -95,6 +95,7 @@ test("without ACF's counts the component keeps upstream's one target and wording
   try {
     const frame = app.captureCharFrame()
     expect(frame).toContain("↓ 1 subagent")
+    expect(frame).not.toContain("session")
     expect(frame).not.toContain("⋯")
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
     expect(dispatched).toEqual(["session.child.first"])
@@ -108,7 +109,7 @@ test("ACF counts: a session with only a terminal still shows the line, and its t
   try {
     const frame = app.captureCharFrame()
     expect(frame).toContain("1 terminal")
-    expect(frame).not.toContain("subagent")
+    expect(frame).not.toContain("session")
     expect(frame).not.toContain("shell")
     expect(frame).not.toContain(" · 1 terminal")
     await app.mockMouse.click(frame.indexOf("1 terminal") + 1, 0)
