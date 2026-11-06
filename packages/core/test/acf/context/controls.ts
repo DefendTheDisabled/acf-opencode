@@ -1,5 +1,6 @@
 import type {
   CommitInput,
+  ImportCommitInput,
   PreparedInput,
   ProjectInput,
   PreRenderFacts,
@@ -1112,7 +1113,48 @@ export async function runControls() {
     request,
     sources: new Map(),
   }
-  for (const hook of ["project", "floor", "prepared", "lifecycle"] as const) {
+  {
+    equal(shared.HOOK_BUDGETS.prepared, 25, "the real prepared wait budget is 25 ms")
+    const observation = createFake(rows, { sessionID: SESSION })
+    const owner = scripted({
+      prepared: [{ kind: "timeout" }, { kind: "throw" }, { kind: "timeout" }, { kind: "return", value: undefined }],
+    })
+    await observation.domain.register(owner.registration)
+    await observation.drive.enroll(facts())
+    const input: Omit<PreparedInput, "population" | "intervals"> = {
+      sessionID: SESSION,
+      assistantMessageID: id("msg_prepared_observation"),
+      attempt: 0,
+      revision: (await observation.domain.view(SESSION, { presented: false })).revision,
+      boundary: "local",
+      request,
+    }
+    for (const [attempt, expected] of [
+      { status: "active", warnings: 1 },
+      { status: "failing", warnings: 1 },
+      { status: "failing", warnings: 2 },
+      { status: "active", warnings: 2 },
+    ].entries()) {
+      await observation.drive.prepared({ ...input, attempt })
+      equal(observation.drive.status().status, expected.status, "prepared timeout preserves status; throw fails")
+      equal(observation.drive.warnings().length, expected.warnings, "only the two prepared timeouts warn")
+    }
+    equal(
+      observation.drive.warnings(),
+      [
+        { hook: "prepared", budget: 25 },
+        { hook: "prepared", budget: 25 },
+      ],
+      "prepared observes the final request before transport and warns at its real budget",
+    )
+    equal(
+      owner.calls.map((entry) => entry.hook),
+      ["prepared", "prepared", "prepared", "prepared"],
+      "prepared fixtures ran",
+    )
+    passed.push("prepared25ms timeouts warn without changing active/failing status; throws fail and success recovers")
+  }
+  for (const hook of ["project", "floor", "lifecycle"] as const) {
     const protection = createFake(rows, { sessionID: SESSION, budgets: { [hook]: 2 } })
     const unavailable = scripted({ [hook]: [{ kind: "timeout" }] })
     await protection.domain.register(unavailable.registration)
@@ -1120,17 +1162,12 @@ export async function runControls() {
     if (hook === "project") await protection.drive.project(project)
     if (hook === "floor")
       await protection.drive.floor({ mode: "prepare", sessionID: SESSION, revision: 0, projected: 0, tailSeq: 25 })
-    if (hook === "prepared")
-      await protection.drive.prepared({
-        sessionID: SESSION,
-        assistantMessageID: id("msg_next"),
-        revision: 0,
-        attempt: 1,
-        boundary: "local",
-        request,
-      })
     if (hook === "lifecycle") await protection.drive.lifecycle({ type: "reconcile", sessionID: SESSION })
-    equal(protection.drive.status().status, "failing", `${hook} timeout still fails; only owns/preRender are warn-only`)
+    equal(
+      protection.drive.status().status,
+      "failing",
+      `${hook} timeout still fails; owns/preRender/prepared are warn-only`,
+    )
     equal(protection.drive.warnings(), [{ hook, budget: 2 }], "other hook timeouts also warn")
   }
   await slow.drive.project(project)
@@ -1617,5 +1654,155 @@ export async function runControls() {
       "mock-clock synchronous owns overruns discard false/true without caching or changing status; in-budget false declines and other hooks keep answers",
     )
   }
+  // Keep one registration: replacement would clear the negative cache and hide XR-1.
+  for (const action of [
+    { accepted: true, reconcile: true },
+    { accepted: true, reconcile: false },
+    { accepted: false, reconcile: false },
+  ]) {
+    const imported = createFake(rows, { sessionID: SESSION })
+    const owner = scripted(action.reconcile ? { lifecycle: [{ kind: "throw" }] } : {})
+    const decision = { answer: false, calls: 0 }
+    await imported.domain.register({
+      ...owner.registration,
+      owns: async () => {
+        decision.calls++
+        return decision.answer
+      },
+    })
+    const alternate: PreRenderFacts = {
+      ...facts(),
+      model: { id: "alternate", providerID: "test" } as PreRenderFacts["model"],
+    }
+    await imported.drive.enroll(facts())
+    await imported.drive.enroll(alternate)
+    await imported.drive.enroll(facts())
+    equal(decision.calls, 2, "two session input keys are cached negative before import")
+    equal(owner.calls, [], "a declined unenrolled session calls no owner hooks")
+    const input: ImportCommitInput = {
+      base: 0,
+      author: { kind: "import", anchor: id("msg_tail") },
+      records: [{ kind: "carrier", id: "xr1", anchor: id("msg_user"), text: "imported summary" }],
+      groups: [{ author: { legacy: "own-row" }, records: ["xr1"] }],
+      state: { version: 1, blob: { imported: true } },
+    }
+    match(
+      await imported.domain.commit(SESSION, { ...input, base: 1 }),
+      { ok: false, rejected: [{ code: "stale-base" }] },
+      "refused import",
+    )
+    const before = imported.drive.snapshot()
+    match(
+      await imported.domain.commit(SESSION, { ...input, dryRun: true }),
+      { ok: true, revision: 0 },
+      "dry-run import",
+    )
+    equal(imported.drive.snapshot(), before, "dry-run import has no durable effects")
+    await imported.drive.enroll(facts())
+    equal(decision.calls, 2, "refused and dry-run imports do not discard the negative answer")
+    decision.answer = action.accepted
+    match(await imported.domain.commit(SESSION, input), { ok: true }, "import enrolls the declined session")
+    const view = await imported.domain.view(SESSION, { presented: false })
+    match(view, { owner: "icm", enrolledSeq: view.revision }, "the import itself performs enrollment")
+    equal(owner.calls, [], "an owner's import commit has no lifecycle callback")
+    if (action.reconcile) {
+      // As in native XR-1, a failed lifecycle delivery, not the import, makes reconciliation pending.
+      await imported.drive.retire(["xr1"])
+      equal(imported.drive.status().status, "failing", "the lifecycle failure makes reconcile pending")
+    }
+    const ready = await imported.domain.view(SESSION, { presented: false })
+    await imported.drive.preRender(facts())
+    equal(decision.calls, 3, "import enrollment discards the cached negative without re-registering")
+    if (!action.accepted) {
+      match(imported.drive.status(), { enrolled: true, mode: "native" }, "a fresh false still hands the session over")
+      equal(imported.drive.snapshot().handoverID !== undefined, true, "decline after import writes a handover")
+      equal(owner.calls, [], "the still-declined import runs neither preRender nor reconcile")
+      continue
+    }
+    match(
+      owner.calls,
+      [
+        ...(action.reconcile
+          ? [
+              {
+                hook: "lifecycle",
+                input: { type: "retired", sessionID: SESSION, ids: ["xr1"], reason: "content-changed" },
+              },
+              { hook: "lifecycle", input: { type: "reconcile", sessionID: SESSION } },
+            ]
+          : []),
+        { hook: "preRender", input: { sessionID: SESSION, revision: ready.revision } },
+      ],
+      action.reconcile
+        ? "a fresh true retries the failed lifecycle delivery before preRender"
+        : "an import without a lifecycle failure calls only preRender, never reconcile",
+    )
+    await imported.drive.preRender(alternate)
+    equal(decision.calls, 4, "the import discards every cached input key for this session")
+    match(imported.drive.status(), { enrolled: true, mode: "managed" }, "imported session stays managed")
+    equal(
+      imported.drive.snapshot().enrolledSeq,
+      view.enrolledSeq,
+      "preRender does not enroll the imported session again",
+    )
+    match(
+      await imported.domain.commit(SESSION, {
+        base: ready.revision,
+        author: { kind: "operator" },
+        records: [],
+        state: { version: 1, blob: { imported: true, updated: true } },
+      }),
+      { ok: true },
+      "ordinary state commit after import",
+    )
+    await imported.drive.preRender(facts())
+    equal(decision.calls, 4, "ordinary commits retain the successful owns cache")
+    equal(
+      owner.calls.filter(
+        (entry) => entry.hook === "lifecycle" && (entry.input as { type: string }).type === "reconcile",
+      ).length,
+      action.reconcile ? 1 : 0,
+      "only the failed lifecycle callback is reconciled, once",
+    )
+  }
+  {
+    // A second import in the loop would be refused by import-not-empty (there are prior commits).
+    // Start from normal enrollment, then make its first import: this import must keep the existing cache and stamp.
+    const existing = createFake(rows, { sessionID: SESSION })
+    const owner = scripted()
+    const calls = { owns: 0 }
+    await existing.domain.register({
+      ...owner.registration,
+      owns: async () => {
+        calls.owns++
+        return true
+      },
+    })
+    await existing.drive.enroll(facts())
+    const before = await existing.domain.view(SESSION, { presented: false })
+    match(
+      await existing.domain.commit(SESSION, {
+        base: before.revision,
+        author: { kind: "import", anchor: id("msg_tail") },
+        records: [{ kind: "carrier", id: "xr1-owned", anchor: id("msg_user"), text: "already enrolled import" }],
+        groups: [{ author: { legacy: "own-row" }, records: ["xr1-owned"] }],
+      }),
+      { ok: true },
+      "an already-enrolled owner may import before it has context commits",
+    )
+    equal(existing.drive.snapshot().enrolledSeq, before.enrolledSeq, "an already-enrolled import keeps its enrollment")
+    equal(owner.calls, [], "an already-enrolled import has no lifecycle callback")
+    const imported = await existing.domain.view(SESSION, { presented: false })
+    await existing.drive.preRender(facts())
+    equal(calls.owns, 1, "an already-enrolled import keeps the successful owns cache")
+    match(
+      owner.calls,
+      [{ hook: "preRender", input: { sessionID: SESSION, revision: imported.revision } }],
+      "an already-enrolled import schedules no reconcile",
+    )
+  }
+  passed.push(
+    "XR-1 import enrollment discards input caches; true admits hooks, false hands over, and only failed lifecycle delivery reconciles",
+  )
   return passed
 }

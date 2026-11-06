@@ -458,9 +458,20 @@ export type LifecycleEvent =
   | { readonly type: "reconcile"; readonly sessionID: Session.ID }
 /** Shared mechanism: owner policy runs at host-controlled preparation and lifecycle seams. */
 export interface OwnerHooks {
+  /** In an owned session, Core calls preRender before every load whose primary request fires the context hook:
+   * the first attempt, every later attempt (retry, continue, output limit, late round, RecoverFull, refusal),
+   * and each floor re-render. Never called in a native, handed-over or owns-declined session.
+   * Called before, not necessarily finished before; a preRender may have no context hook after it.
+   * Handover can take effect at any load; that load's context hook then has no preRender before it.
+   * A gate-managed but unenrolled session gets none. The context hook fires for every session's primary request,
+   * owned or not, so preRender is the only signal that a preparation is owned. It carries no attempt identity;
+   * the context event's assistantMessageID names the attempt. */
   readonly preRender: (facts: PreRenderFacts) => Effect.Effect<void>
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
   readonly floor: (input: FloorInput) => Effect.Effect<FloorResult>
+  /** The prepared wait budget is 25 ms. A throw marks the owner failing; a timeout warns without changing status.
+   * Core waits up to the budget before transport. The request is final and nothing prepared returns can change it,
+   * so lateness costs only the wait. */
   readonly prepared: (input: PreparedInput) => Effect.Effect<void>
   readonly lifecycle: (event: LifecycleEvent) => Effect.Effect<void>
 }
@@ -497,7 +508,8 @@ export interface RegisterInput {
    * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
    * with no enrollment or handover. Other hooks keep their existing overrun policy.
    * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
-   * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement. */
+   * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement
+   * or when an import enrolls the session. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Effect.Effect<boolean>
   readonly labels?: LabelTemplate | null
   readonly hooks: OwnerHooks

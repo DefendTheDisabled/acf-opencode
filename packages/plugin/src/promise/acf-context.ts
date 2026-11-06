@@ -66,9 +66,20 @@ export type {
 } from "../effect/acf-context-types.js"
 
 export interface OwnerHooks {
+  /** In an owned session, Core calls preRender before every load whose primary request fires the context hook:
+   * the first attempt, every later attempt (retry, continue, output limit, late round, RecoverFull, refusal),
+   * and each floor re-render. Never called in a native, handed-over or owns-declined session.
+   * Called before, not necessarily finished before; a preRender may have no context hook after it.
+   * Handover can take effect at any load; that load's context hook then has no preRender before it.
+   * A gate-managed but unenrolled session gets none. The context hook fires for every session's primary request,
+   * owned or not, so preRender is the only signal that a preparation is owned. It carries no attempt identity;
+   * the context event's assistantMessageID names the attempt. */
   readonly preRender: (facts: Contract.PreRenderFacts) => Promise<void>
   readonly project: (input: Contract.ProjectInput) => Promise<Contract.Projection>
   readonly floor: (input: Contract.FloorInput) => Promise<Contract.FloorResult>
+  /** The prepared wait budget is 25 ms. A throw marks the owner failing; a timeout warns without changing status.
+   * Core waits up to the budget before transport. The request is final and nothing prepared returns can change it,
+   * so lateness costs only the wait. */
   readonly prepared: (input: Contract.PreparedInput) => Promise<void>
   readonly lifecycle: (event: Contract.LifecycleEvent) => Promise<void>
 }
@@ -82,7 +93,8 @@ export interface RegisterInput extends Pick<Contract.RegisterInput, "owner" | "a
    * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
    * with no enrollment or handover. Other hooks keep their existing overrun policy.
    * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
-   * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement. */
+   * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement
+   * or when an import enrolls the session. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Promise<boolean>
   readonly hooks: OwnerHooks
 }
