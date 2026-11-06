@@ -393,7 +393,8 @@ function init() {
   }))
 
   return {
-    clear() {
+    // ACF CP-ocp-101: `refocus: false` leaves the keyboard where the dialog's action put it (a chosen terminal pane).
+    clear(options?: { refocus?: boolean }) {
       for (const item of store.stack) {
         if (item.onClose) item.onClose()
       }
@@ -402,7 +403,7 @@ function init() {
         setStore("centered", false)
         setStore("stack", [])
       })
-      refocus()
+      if (options?.refocus !== false) refocus()
     },
     replace(input: () => JSX.Element, onClose?: () => void, options?: { key?: unknown; size?: DialogSize }) {
       if (store.stack.length === 0) {

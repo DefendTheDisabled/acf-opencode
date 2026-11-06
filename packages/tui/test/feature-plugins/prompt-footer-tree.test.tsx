@@ -10,10 +10,10 @@ import { TestTuiContexts } from "../fixture/tui-environment"
 import { directory } from "../fixture/tui-client"
 import { tmpdir } from "../fixture/fixture"
 
-// ACF CP-ocp-070 C16: in tree mode the running-subagent count is a spinner in v1's active-task colour (v1 `primary`,
-// v2 `hue.interactive[200]`) that opens the session tree, and the shell count is its own click target; panel mode keeps
-// upstream's single target.
-async function render(tree: boolean, running: boolean) {
+// ACF CP-ocp-070 C16 / CP-ocp-101: with ACF's counts the running-subagent count is a spinner in v1's active-task colour
+// (v1 `primary`, v2 `hue.interactive[200]`) that opens the Session Tree window, and the shell and terminal counts are
+// their own click targets; without them the component keeps upstream's single target (the app always passes them).
+async function render(tree: { shells: number; terminals: number } | undefined, running: boolean) {
   await using state = await tmpdir()
   const dispatched: string[] = []
   let primary: unknown
@@ -66,8 +66,8 @@ async function render(tree: boolean, running: boolean) {
   return { app, dispatched, primary, accent }
 }
 
-test("tree mode: subagent count opens the tree, shell count opens the shells, in v1's active-task colour", async () => {
-  const { app, dispatched, primary, accent } = await render(true, true)
+test("ACF counts: subagents open the tree, shells and terminals open their views, in v1's active-task colour", async () => {
+  const { app, dispatched, primary, accent } = await render({ shells: 1, terminals: 2 }, true)
   try {
     const frame = app.captureCharFrame()
     // The spinner (⋯ with animations off) and the count, both in v1's primary, not v2's dark accent purple.
@@ -80,22 +80,39 @@ test("tree mode: subagent count opens the tree, shell count opens the shells, in
       .find((item) => item.text.includes("1 subagent"))
     expect(primary).not.toEqual(accent)
     expect(span?.fg).toEqual(primary as NonNullable<typeof span>["fg"])
+    expect(frame).toContain("1 subagent · 1 shell · 2 terminals")
     await app.mockMouse.click(frame.indexOf("1 subagent") + 1, 0)
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
-    expect(dispatched).toEqual(["session.tree", "session.shells"])
+    await app.mockMouse.click(frame.indexOf("2 terminals") + 1, 0)
+    expect(dispatched).toEqual(["session.tree", "session.shells", "terminal.select"])
   } finally {
     app.renderer.destroy()
   }
 })
 
-test("panel mode: one target, upstream wording", async () => {
-  const { app, dispatched } = await render(false, true)
+test("without ACF's counts the component keeps upstream's one target and wording", async () => {
+  const { app, dispatched } = await render(undefined, true)
   try {
     const frame = app.captureCharFrame()
     expect(frame).toContain("↓ 1 subagent")
     expect(frame).not.toContain("⋯")
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
     expect(dispatched).toEqual(["session.child.first"])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("ACF counts: a session with only a terminal still shows the line, and its target opens Terminals", async () => {
+  const { app, dispatched } = await render({ shells: 0, terminals: 1 }, false)
+  try {
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("1 terminal")
+    expect(frame).not.toContain("subagent")
+    expect(frame).not.toContain("shell")
+    expect(frame).not.toContain(" · 1 terminal")
+    await app.mockMouse.click(frame.indexOf("1 terminal") + 1, 0)
+    expect(dispatched).toEqual(["terminal.select"])
   } finally {
     app.renderer.destroy()
   }

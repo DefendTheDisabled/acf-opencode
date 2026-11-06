@@ -17,7 +17,6 @@ import path from "node:path"
 import { EOL, tmpdir } from "node:os"
 import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
-import { createStore } from "solid-js/store"
 import { useData } from "../../context/data"
 import { SplitBorder } from "../../ui/border"
 import { useTuiTerminalEnvironment } from "../../context/runtime"
@@ -80,8 +79,8 @@ import { UsageLimitNotice, useLimitNotice, useUsageAlerts } from "../../componen
 import { useStorage } from "../../context/storage"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
-import { Composer } from "./composer"
-import { DialogSessionTree } from "./dialog-session-tree"
+import { useSessionWindow } from "./dialog-session-tree"
+import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
@@ -97,7 +96,6 @@ import { deduplicateVisibleImages } from "../../prompt/attachment"
 import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
-import { closePickerOnForm, closePickerOnPermission } from "./picker-close"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
@@ -240,26 +238,15 @@ export function Session(props: {
       item.delivery === "queue" ? [{ id: item.id, text: item.payload.text, payload: item.payload }] : [],
     ),
   )
-  const [composer, setComposer] = createStore({
-    open: false,
-    tab: undefined as string | undefined,
+  // ACF CP-ocp-101: the Session Tree window — sessions, shell commands and terminals — replaces upstream's panel.
+  const sessionWindow = useSessionWindow({
+    session,
+    terminals: () => props.terminals,
+    visibleTerminalID: () => props.visibleTerminalID,
+    restoreFocus: () => promptRef.current?.focus(),
   })
-  props.onTerminalPicker?.(() => setComposer({ open: true, tab: "terminals" }))
+  props.onTerminalPicker?.(() => sessionWindow.open("terminals"))
   onCleanup(() => props.onTerminalPicker?.(undefined))
-  createEffect(() => {
-    if (props.promptMuted && composer.open) setComposer("open", false)
-  })
-  closePickerOnPermission({
-    first: () => promptedPermissions()[0]?.id,
-    open: () => composer.open,
-    child: () => !!session()?.parentID,
-    close: () => setComposer("open", false),
-  })
-  closePickerOnForm({
-    first: () => forms()[0]?.id,
-    open: () => composer.open,
-    close: () => setComposer("open", false),
-  })
   const disabled = createMemo(() => promptedPermissions().length > 0 || forms().length > 0)
 
   const renderer = useRenderer()
@@ -271,24 +258,6 @@ export function Session(props: {
   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
   const groupExploration = createMemo(() => config.session?.grouping !== "none")
   const verbosity = createMemo(() => config.session?.verbosity ?? defaultVerbosity)
-  // ACF CP-ocp-070 F2: "tree" swaps upstream's subagent panel for a session tree dialog, a navigation header inside a
-  // subagent and a panel for shells and terminals only.
-  const treeMode = createMemo(() => config.session?.subagents === "tree")
-  // Upstream keeps the panel open inside a subagent; tree mode leaves that place empty for a future subagent composer.
-  const forcedPanel = createMemo(() => !treeMode() && !!session()?.parentID && forms().length === 0)
-  const openTree = () => dialog.replace(() => <DialogSessionTree />)
-  const goSibling = (direction: 1 | -1) => {
-    const current = session()
-    if (!current?.parentID) return
-    const siblings = data.session
-      .list()
-      .filter((item) => item.parentID === current.parentID)
-      .toSorted((a, b) => a.time.created - b.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    if (siblings.length < 2) return
-    const index = siblings.findIndex((item) => item.id === current.id)
-    const next = siblings[(index + direction + siblings.length) % siblings.length]
-    if (next) navigate({ type: "session", sessionID: next.id })
-  }
   // High opens exploration and instruction summaries by default; everything else starts collapsed.
   const groupExpanded = (groupID: string, kind: GroupKind) =>
     sessionTabs.groupExpanded(sessionID, groupID) ??
@@ -1526,64 +1495,14 @@ export function Session(props: {
       id: "session.child.first",
       group: "Session",
       run: () => {
-        // Tree mode keeps the key's meaning, "see the subagents", on the session tree. At the root it only opens
-        // from an empty prompt, so Down in a draft never covers it with a dialog; clicks and the palette use
-        // session.tree, which always opens.
-        if (treeMode()) {
-          if (!session()?.parentID && (promptRef.current?.current.text ?? "") !== "") return
-          setComposer("open", false)
-          openTree()
-          return
-        }
-        if (composer.open || session()?.parentID) setComposer("open", false)
-        else setComposer({ open: true, tab: "subagents" })
-        dialog.clear()
+        // ACF CP-ocp-070/101: the key keeps its meaning, "see the subagents", on the Session Tree window. At the root
+        // it only opens from an empty prompt, so Down in a draft never covers it with a dialog; clicks and the
+        // palette use session.tree, which always opens.
+        if (!session()?.parentID && (promptRef.current?.current.text ?? "") !== "") return
+        sessionWindow.open()
       },
     },
-    ...(treeMode()
-      ? [
-          {
-            title: "Session tree",
-            id: "session.tree",
-            group: "Session",
-            run: () => {
-              setComposer("open", false)
-              openTree()
-            },
-          },
-          {
-            title: "Shell commands",
-            id: "session.shells",
-            group: "Session",
-            run: () => {
-              setComposer({ open: true, tab: "shell" })
-              dialog.clear()
-            },
-          },
-          {
-            title: "Go to next sibling session",
-            id: "session.child.next",
-            group: "Session",
-            palette: undefined,
-            enabled: !!session()?.parentID,
-            run: () => {
-              goSibling(1)
-              dialog.clear()
-            },
-          },
-          {
-            title: "Go to previous sibling session",
-            id: "session.child.previous",
-            group: "Session",
-            palette: undefined,
-            enabled: !!session()?.parentID,
-            run: () => {
-              goSibling(-1)
-              dialog.clear()
-            },
-          },
-        ]
-      : []),
+    ...sessionWindow.commands(),
     {
       title: "View queued prompts",
       id: "session.queued_prompts",
@@ -1636,27 +1555,14 @@ export function Session(props: {
     bindings: [...baseAndUnfocusedCommands, ...baseCommands()].map((command) => command.id),
   }))
 
-  // ACF CP-ocp-070 C14/C15: while the panel holds the keyboard (its own `composer` mode), the configured copy key
-  // still copies the session on screen, and inside a subagent — where upstream's panel cannot be closed — Ctrl+P still
-  // opens the command palette. At the root Esc closes the panel first, as upstream does.
-  Keymap.createLayer(() => ({
-    mode: "composer",
-    bindings: ["session.copy.id", ...(session()?.parentID ? ["command.palette.show"] : [])],
-  }))
-
-  // ACF CP-ocp-070 C7: in tree mode nothing holds the keyboard inside a subagent, so Esc and Ctrl+C go to the parent
-  // there, as the forced panel's do upstream; neither quits the app from a subagent. This layer outranks the interrupt
-  // below, so Esc stays navigation even where Esc is also the interrupt key.
-  // Only while nothing else owns the bottom of the view: no panel, dialog, permission or form (a subagent view shows no
+  // ACF CP-ocp-070 C7: nothing holds the keyboard inside a subagent, so Esc and Ctrl+C go to the parent there, as
+  // upstream's forced panel's did; neither quits the app from a subagent. This layer outranks the interrupt below, so
+  // Esc stays navigation even where Esc is also the interrupt key.
+  // Only while nothing else owns the bottom of the view: no dialog, permission or form (a subagent view shows no
   // permissions today and forms take their own mode; the condition keeps their keys theirs regardless).
   const subagentKeys = createMemo(
     () =>
-      treeMode() &&
-      !!session()?.parentID &&
-      !composer.open &&
-      dialog.stack.length === 0 &&
-      promptedPermissions().length === 0 &&
-      forms().length === 0,
+      !!session()?.parentID && dialog.stack.length === 0 && promptedPermissions().length === 0 && forms().length === 0,
   )
   Keymap.createLayer(() => ({
     enabled: subagentKeys,
@@ -1674,7 +1580,7 @@ export function Session(props: {
     ],
   }))
 
-  // ACF CP-ocp-070: a subagent has no prompt in tree mode, so its interrupt lives here. Deliberate keys and clicks
+  // ACF CP-ocp-070: a subagent has no prompt, so its interrupt lives here. Deliberate keys and clicks
   // stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
   // The route is keyed by session, so a first press never carries over to another session.
   const [stopArmedAt, setStopArmedAt] = createSignal(0)
@@ -1703,7 +1609,6 @@ export function Session(props: {
     on(
       () => route.sessionID,
       () => {
-        setComposer("open", false)
         clearMessageNavigation()
       },
     ),
@@ -1772,7 +1677,7 @@ export function Session(props: {
           paddingRight={dimensions().width < 44 ? 1 : 2}
         >
           <Show when={session()}>
-            <Show when={treeMode() && session()?.parentID}>
+            <Show when={session()?.parentID}>
               <SubagentHeader sessionID={route.sessionID} width={contentWidth()} armed={stopArmedAt() > 0} />
             </Show>
             <box flexGrow={1} minHeight={0} position="relative">
@@ -1849,30 +1754,11 @@ export function Session(props: {
               </Show>
             </box>
             <box flexShrink={0}>
-              <Show when={!composer.open && !disabled() && queuedPrompts().length > 0}>
+              <Show when={!disabled() && queuedPrompts().length > 0}>
                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
               </Show>
               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
-              <Composer
-                sessionID={route.sessionID}
-                open={composer.open || forcedPanel()}
-                defaultTab={composer.tab ?? (forcedPanel() ? "subagents" : undefined)}
-                subagents={!treeMode()}
-                compact={treeMode()}
-                onClose={() => {
-                  const parent = session()?.parentID
-                  // In tree mode the panel is only ever opened on purpose, so Esc closes it, also inside a subagent.
-                  if (parent && !treeMode()) {
-                    navigate({ type: "session", sessionID: parent })
-                    return
-                  }
-                  setComposer("open", false)
-                }}
-                terminals={props.terminals}
-                visibleTerminalID={props.visibleTerminalID}
-              />
               <Switch>
-                <Match when={composer.open || forcedPanel()}>{null}</Match>
                 <Match when={promptedPermissions().length > 0}>
                   <Show when={promptedPermissions()[0]?.id} keyed>
                     {(_) => {
@@ -1887,13 +1773,17 @@ export function Session(props: {
                   <Show when={forms()[0]?.id} keyed>
                     {(_) => {
                       const form = forms()[0]
-                      return form ? <FormPrompt form={form} /> : null
+                      return form ? (
+                        <InteractivityProvider enabled={!sessionWindow.isOpen()}>
+                          <FormPrompt form={form} />
+                        </InteractivityProvider>
+                      ) : null
                     }}
                   </Show>
                 </Match>
-                {/* ACF CP-ocp-070 C7: a subagent gets no typing box in tree mode. This is the place a multi-caller
-                    composer for subagents will occupy; nothing else is drawn here. */}
-                <Match when={treeMode() && !!session()?.parentID}>{null}</Match>
+                {/* ACF CP-ocp-070 C7: a subagent gets no typing box. This is the place a multi-caller composer for
+                    subagents will occupy; nothing else is drawn here. */}
+                <Match when={!!session()?.parentID}>{null}</Match>
                 <Match when={session() && currentLocation.error?.location.directory === session()!.location.directory}>
                   <SessionLocationMissing
                     directory={session()!.location.directory}
@@ -3677,10 +3567,11 @@ function Subagent(props: ToolProps) {
       }}
       status={
         // ACF's sync/async vocabulary on screen (CP-ocp-066; v1 showed "Task (async)"); the Job underneath stays a
-        // native background job. Tree mode shows it from the start for a call that asked to run async (ACF's `async`,
-        // upstream's `background`), so the title does not rewrap when the call returns.
+        // native background job. It shows from the start for a call that asked to run async (ACF's `async`, upstream's
+        // `background`), so the title does not rewrap when the call returns.
         isBackgroundSubagent(props.metadata, props.part.state.status) ||
-        (status.tree() && (props.input.async === true || props.input.background === true)) ? (
+        props.input.async === true ||
+        props.input.background === true ? (
           <StatusBadge>Async</StatusBadge>
         ) : undefined
       }
@@ -3711,7 +3602,7 @@ export function isBackgroundSubagent(
 }
 
 /**
- * The subagent card's status line in tree mode (CP-ocp-072; v1's Task card, acf-main 59a3033282): one line, reserved
+ * The subagent card's status line (CP-ocp-072; v1's Task card, acf-main 59a3033282): one line, reserved
  * from the start, so the card keeps its height while the subagent works and when it finishes.
  *
  * While it runs, the line follows v2's own store, loaded the way v2 loads any session (`session.sync`,
@@ -3724,13 +3615,11 @@ function useSubagentStatus(input: {
   running: Accessor<boolean>
   part: Accessor<SessionMessageAssistantTool>
 }) {
-  const ctx = use()
   const data = useData()
   const client = useClient()
   const pathFormatter = usePathFormatter()
-  const tree = createMemo(() => ctx.config.session?.subagents === "tree")
   // A failed call keeps no line (v1's failed sync Task), even when its subagent later runs again for another call.
-  const shown = createMemo(() => tree() && input.part().state.status !== "error")
+  const shown = createMemo(() => input.part().state.status !== "error")
   const finished = createMemo(() => !input.running() && input.part().state.status === "completed")
   const messages = createMemo(() => {
     const id = input.sessionID()
@@ -3803,7 +3692,7 @@ function useSubagentStatus(input: {
     return result ? `↳ ${formatCompletedSubagentDetail(result.calls, Locale.duration(result.duration))}` : "↳ …"
   })
   const retrying = createMemo(() => input.running() && Boolean(latest().retry))
-  return { tree, detail, retrying }
+  return { detail, retrying }
 }
 
 /** What a running subagent is doing, from its messages: a retry of its latest model call or compaction, else its

@@ -10,7 +10,8 @@ import { DialogFooter, DialogHeader, DialogLayout, useDialog } from "../ui/dialo
 
 const PAGE_BYTES = 64 * 1024
 
-export function DialogShellOutput(props: { shell: ShellInfo; location: LocationRef }) {
+// ACF CP-ocp-101: `onBack` makes the header's esc return to the list that opened the viewer instead of closing it.
+export function DialogShellOutput(props: { shell: ShellInfo; location: LocationRef; onBack?: () => void }) {
   const client = useClient()
   const dialog = useDialog()
   const theme = useTheme().surface("dialog")
@@ -104,6 +105,7 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
       header={
         <DialogHeader
           gap={dimensions().width < 60 ? 1 : 2}
+          onClose={props.onBack}
           titleView={
             <text fg={theme.text.base} attributes={TextAttributes.BOLD} flexGrow={1}>
               Shell output

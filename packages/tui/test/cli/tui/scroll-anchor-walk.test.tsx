@@ -138,7 +138,6 @@ afterEach(async () => {
 
 const config: Config.Info = {
   animations: false,
-  session: { subagents: "tree" },
   keybinds: { "session.page.up": "f8", "session.last": "f9" },
 }
 

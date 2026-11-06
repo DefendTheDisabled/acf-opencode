@@ -1,12 +1,14 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createMemo, createSignal, Match, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, Show, Switch, type JSX } from "solid-js"
 import { contextUsage, formatContextUsage } from "../../util/session"
 import { useTerminalDimensions } from "@opentui/solid"
 import { TextAttributes } from "@opentui/core"
 import { useInteractivity } from "../../context/interactivity"
 import { stringWidth } from "../../util/string-width"
-import { useConfig } from "../../config"
 import { Spinner } from "../../component/spinner"
+import { useData } from "../../context/data"
+import { useSessionTerminals } from "../../context/session-terminals"
+import { familyShells, syncFamilyShells } from "../../routes/session/session-window"
 import { createGoal, GoalStatus } from "./goal"
 
 const money = new Intl.NumberFormat("en-US", {
@@ -19,10 +21,14 @@ export function PromptFooter(props: {
   sessionID?: string
   mode: "normal" | "shell"
   showDetails: boolean
-  /** ACF CP-ocp-070 C16: session.subagents: "tree" styling and click targets. */
-  tree?: boolean
+  /**
+   * ACF CP-ocp-070 C16 / CP-ocp-101: ACF's styling and click targets, with the family's running shell commands and the
+   * session's terminals counted by the registration. Omitted, the footer is upstream's.
+   */
+  tree?: { shells: number; terminals: number }
 }) {
-  const tree = () => props.tree === true
+  const tree = () => props.tree !== undefined
+  const count = (value: number, noun: string) => (value ? `${value} ${noun}${value === 1 ? "" : "s"}` : undefined)
   const dimensions = useTerminalDimensions()
   const [liveHovered, setLiveHovered] = createSignal(false)
   const subagents = createMemo(() => {
@@ -54,16 +60,26 @@ export function PromptFooter(props: {
       cost > 0 ? money.format(cost) : undefined,
     ].filter((item): item is string => Boolean(item))
   })
-  const live = createMemo(() => Boolean(subagents() || shells()))
+  const live = createMemo(() =>
+    props.tree ? Boolean(subagents() || props.tree.shells || props.tree.terminals) : Boolean(subagents() || shells()),
+  )
   const goal = createGoal(props.context, () => props.sessionID)
   // Prompt hints read as disabled while the session does not own input, e.g. while a side panel is focused.
   const interactive = useInteractivity()
   const shortcut = (id: string) => props.context.keymap.shortcuts(id)[0]
+  // ACF CP-ocp-101: ACF's count row (spinner, counts, separators) keeps its room; usage and the palette hint give way.
+  const counts = createMemo(() => {
+    if (!props.tree || !live()) return 0
+    const labels = [subagents(), count(props.tree.shells, "shell"), count(props.tree.terminals, "terminal")].filter(
+      (label): label is string => Boolean(label),
+    )
+    return labels.reduce((sum, label) => sum + stringWidth(label), 0) + 3 * (labels.length - 1) + (subagents() ? 2 : 0)
+  })
   const layout = createMemo(() => {
     const command = shortcut("command.palette.show")
-    if (status().length === 0) return { usage: false, shortcuts: dimensions().width >= 44 }
+    if (status().length === 0) return { usage: false, shortcuts: dimensions().width - counts() >= 44 }
     return promptFooterLayout({
-      width: Math.max(0, dimensions().width - 8),
+      width: Math.max(0, dimensions().width - counts() - 8),
       usage: status(),
       shortcuts: command ? [`${command} commands`] : [],
     })
@@ -74,7 +90,7 @@ export function PromptFooter(props: {
       <Match when={props.mode === "normal"}>
         <Switch>
           <Match when={goal() || live() || status().length > 0}>
-            <box flexDirection="row" flexShrink={props.showDetails && layout().usage ? 0 : 1} minWidth={0}>
+            <box flexDirection="row" flexShrink={(props.showDetails && layout().usage) || tree() ? 0 : 1} minWidth={0}>
               <Show when={live() && !tree()}>
                 <box
                   flexShrink={0}
@@ -96,41 +112,39 @@ export function PromptFooter(props: {
                 </box>
               </Show>
               <Show when={live() && tree()}>
-                {/* ACF CP-ocp-070 C16 (session.subagents: "tree"): running subagents with a spinner in v1's active-task
-                    colour, v1 primary, which v2 calls hue.interactive (step 200 is the v1 colour); it opens the session
-                    tree. Shells are their own target. */}
+                {/* ACF CP-ocp-070 C16 / CP-ocp-101: running subagents with a spinner in v1's active-task colour, v1
+                    primary, which v2 calls hue.interactive (step 200 is the v1 colour); it opens the Session Tree
+                    window. The family's shell commands and the session's terminals are their own targets, opening the
+                    window on those views. The counts do not shrink: the location beside them gives way, and the
+                    layout above drops usage and the palette hint first. */}
                 <box flexDirection="row" flexShrink={0}>
                   <Show when={subagents()}>
                     {(value) => (
-                      <box
-                        flexShrink={0}
-                        flexDirection="row"
-                        onMouseUp={() => props.context.keymap.dispatch("session.tree")}
-                      >
+                      <FooterTarget context={props.context} command="session.tree">
                         <Spinner color={props.context.theme.hue.interactive[200]}>{value()}</Spinner>
-                      </box>
+                      </FooterTarget>
                     )}
                   </Show>
-                  <Show when={subagents() && shells()}>
-                    <text fg={props.context.theme.text.muted} wrapMode="none">
-                      {" · "}
-                    </text>
+                  {/* One fixed place each, kept while its count changes: a rebuilt target loses a click mid-press, and a
+                      shared place could change what a press opens. */}
+                  <Show when={count(props.tree?.shells ?? 0, "shell")}>
+                    {(label) => (
+                      <>
+                        <Show when={subagents()}>
+                          <FooterSeparator context={props.context} />
+                        </Show>
+                        <FooterTarget context={props.context} label={label()} command="session.shells" />
+                      </>
+                    )}
                   </Show>
-                  <Show when={shells()}>
-                    {(value) => (
-                      <box
-                        flexShrink={0}
-                        onMouseOver={() => setLiveHovered(true)}
-                        onMouseOut={() => setLiveHovered(false)}
-                        onMouseUp={() => props.context.keymap.dispatch("session.shells")}
-                      >
-                        <text
-                          fg={liveHovered() ? props.context.theme.text.base : props.context.theme.text.muted}
-                          wrapMode="none"
-                        >
-                          {value()}
-                        </text>
-                      </box>
+                  <Show when={count(props.tree?.terminals ?? 0, "terminal")}>
+                    {(label) => (
+                      <>
+                        <Show when={subagents() || props.tree?.shells}>
+                          <FooterSeparator context={props.context} />
+                        </Show>
+                        <FooterTarget context={props.context} label={label()} command="terminal.select" />
+                      </>
                     )}
                   </Show>
                 </box>
@@ -192,20 +206,77 @@ export default Plugin.define({
     context.ui.slot({
       append: "prompt.footer",
       render: (props) => {
-        const config = useConfig().data
+        // ACF CP-ocp-101: always ACF's footer; the counts are what the Session Tree window's Shell and Terminals
+        // views list, read the same way.
+        const data = useData()
+        const terminals = useSessionTerminals()
+        const family = createMemo(() => (props.sessionID ? data.session.family(props.sessionID) : []))
+        createEffect(() =>
+          syncFamilyShells(
+            data,
+            family().flatMap((id) => data.session.get(id) ?? []),
+          ),
+        )
+        const counts = createMemo(() => ({
+          shells: familyShells(data, family()).length,
+          terminals: props.sessionID && terminals.available() ? terminals.get(props.sessionID).terminals.length : 0,
+        }))
         return (
           <PromptFooter
             context={context}
             sessionID={props.sessionID}
             mode={props.mode}
             showDetails={props.showDetails}
-            tree={config.session?.subagents === "tree"}
+            tree={counts()}
           />
         )
       },
     })
   },
 })
+
+function FooterSeparator(props: { context: Plugin.Context }) {
+  return (
+    <text fg={props.context.theme.text.muted} wrapMode="none" flexShrink={0}>
+      {" · "}
+    </text>
+  )
+}
+
+/**
+ * A muted count that opens the Session Tree window on its view; brightens under the pointer. It opens only on a release
+ * that follows a press on it: when a count goes to zero mid-click, the target moving into its place must not take the
+ * release.
+ */
+function FooterTarget(props: { context: Plugin.Context; command: string; label?: string; children?: JSX.Element }) {
+  const [hovered, setHovered] = createSignal(false)
+  let pressed = false
+  return (
+    <box
+      flexShrink={0}
+      flexDirection="row"
+      onMouseOver={() => setHovered(true)}
+      onMouseOut={() => {
+        setHovered(false)
+        pressed = false
+      }}
+      onMouseDown={(event: { button: number }) => {
+        pressed = event.button === 0
+      }}
+      onMouseUp={() => {
+        if (!pressed) return
+        pressed = false
+        props.context.keymap.dispatch(props.command)
+      }}
+    >
+      {props.children ?? (
+        <text fg={hovered() ? props.context.theme.text.base : props.context.theme.text.muted} wrapMode="none">
+          {props.label}
+        </text>
+      )}
+    </box>
+  )
+}
 
 function promptFooterLayout(input: { width: number; usage: string[]; shortcuts: string[] }) {
   const usage = input.usage.join(" · ")
