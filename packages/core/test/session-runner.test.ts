@@ -11719,13 +11719,14 @@ for (const probe of ["control", "read", "write"] as const)
       const owners = yield* ContextOwners.Service
       const captured = yield* Effect.context<never>()
       const started = yield* Deferred.make<void>()
-      const attempted = yield* Deferred.make<void>()
+      const published = yield* Deferred.make<void>()
+      // Fork from the test root, not owns: an owns child would inherit a misplaced transaction connection.
       const writer =
         probe === "write"
           ? yield* Effect.gen(function* () {
               yield* Deferred.await(started)
-              yield* Deferred.succeed(attempted, undefined)
               yield* s.bus.publish(SessionEvent.Renamed, { sessionID, title: "write during owns" })
+              yield* Deferred.succeed(published, undefined)
             }).pipe(Effect.forkChild)
           : undefined
       const registration = yield* owners.register(
@@ -11738,9 +11739,8 @@ for (const probe of ["control", "read", "write"] as const)
                 yield* Effect.promise(() => Effect.runPromiseWith(captured)(ContextStore.session(s.db, sessionID)))
               if (probe === "write") {
                 yield* Deferred.succeed(started, undefined)
-                yield* Deferred.await(attempted)
-                // Let the concurrent publish acquire its session lock before owns returns.
-                yield* Effect.sleep("25 millis")
+                // The root-context publish must finish before owns answers. No wall-clock scheduling assumption.
+                yield* Deferred.await(published)
               }
               return true
             }),
@@ -11762,6 +11762,12 @@ for (const probe of ["control", "read", "write"] as const)
           ),
       })
       const loaded = yield* Effect.gen(function* () {
+        if (probe === "write") {
+          // Exercise the production runner's ordering, not just a test's copy of resolve-then-load.
+          yield* s.llm.push(TestLLM.text("Enrollment ordered", "enrollment-ordered"))
+          yield* s.runPrompt("Check enrollment before loading history")
+          return yield* context.load(selection)
+        }
         const serving = yield* context.serving(selection.session)
         yield* ownership.resolve({ sessionID, agent: selection.agent.id, model: serving.served.ref })
         return yield* context.load(selection)
