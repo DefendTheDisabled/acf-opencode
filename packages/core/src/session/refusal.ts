@@ -3,7 +3,7 @@ export * as SessionRefusal from "./refusal.js"
 import { Media, Message } from "@opencode/ai"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { Effect, Schema } from "effect"
-import { isDeepStrictEqual } from "node:util"
+import { isDeepStrictEqual, types } from "node:util"
 import { TuiEvent } from "@opencode/schema/tui-event"
 import type { Bus } from "../bus.js"
 import type { PluginHooks } from "../plugin/hooks.js"
@@ -178,22 +178,50 @@ export const guard = (
         const items = message.id === undefined ? undefined : ids.get(message.id)
         return items?.length === 1 ? { key: membership.get(items[0]!), original: items[0] } : {}
       }
-      const returned = draft.messages.map((message) => ({ message, ...match(message) }))
+      const values = draft.messages
+      // Only native map guarantees a fresh ordinary result; retain custom array operations unchanged.
+      const indexed =
+        !types.isProxy(values) &&
+        Array.isArray(values) &&
+        Object.getPrototypeOf(values) === Array.prototype &&
+        !Object.hasOwn(values, "constructor") &&
+        !Object.hasOwn(values, "map")
+      const returned = values.map((message) => ({ message, ...match(message) }))
       const kept = new Map<Key, Message[]>()
       const ranks = new Map([...groups.keys()].map((key, index) => [key, index]))
       const order = returned.flatMap((item, index) =>
         item.key !== undefined && returned[index - 1]?.key !== item.key ? [item.key] : [],
       )
+      const buckets = new Map<Key, typeof returned>()
+      const moved = new Set<Key>()
+      if (indexed) {
+        returned.forEach((item) => {
+          if (item.key === undefined) return
+          const entries = buckets.get(item.key) ?? []
+          entries.push(item)
+          buckets.set(item.key, entries)
+        })
+        const cursor = { rank: -1 }
+        for (const key of order) {
+          const rank = ranks.get(key)
+          if (rank === undefined) continue
+          if (cursor.rank > rank) moved.add(key)
+          cursor.rank = Math.max(cursor.rank, rank)
+        }
+      }
       for (const [key, original] of groups) {
-        const entries = returned.filter((item) => item.key === key)
+        const entries = indexed ? (buckets.get(key) ?? []) : returned.filter((item) => item.key === key)
         const messages = entries.map((item) => item.message)
         const tokens = entries.flatMap((item) => (item.original ? [item.original] : []))
         const duplicated = new Set(tokens).size !== tokens.length || new Set(messages).size !== messages.length
         if (duplicated) mark("duplicated", key)
         if (
-          order.some(
-            (item, index) => item === key && order.slice(0, index).some((prior) => ranks.get(prior)! > ranks.get(key)!),
-          )
+          indexed
+            ? moved.has(key)
+            : order.some(
+                (item, index) =>
+                  item === key && order.slice(0, index).some((prior) => ranks.get(prior)! > ranks.get(key)!),
+              )
         )
           mark("moved", key)
         if (typeof key !== "string" || !declarations.has(key)) {
