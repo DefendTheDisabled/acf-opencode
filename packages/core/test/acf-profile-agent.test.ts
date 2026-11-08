@@ -1,0 +1,112 @@
+import { describe, expect, test } from "bun:test"
+import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { Permission } from "@opencode/schema/permission"
+import { ProfileAgent } from "@opencode/core/acf/profiles/agent"
+import { Wildcard } from "@opencode/core/util/wildcard"
+
+const ref = Model.Ref.parse
+const base: Permission.Ruleset = Object.freeze([
+  { action: "*", resource: "*", effect: "deny" },
+  { action: "icm_compress", resource: "*", effect: "allow" },
+  { action: "read", resource: "agent-specific", effect: "ask" },
+])
+const definition: ProfileAgent.Definition = {
+  ...Agent.Info.default(Agent.ID.make("associate")),
+  permissions: base,
+  system: 'Common role.\n<acf-model ids="test/m">\nM role.\n</acf-model>\n',
+  modelPermissions: Object.freeze({
+    "test/m": Object.freeze([{ action: "*", resource: "*", effect: "deny" as const }]),
+    "test/n": Object.freeze([{ action: "courtlistener_*", resource: "one", effect: "ask" as const }]),
+  }),
+}
+
+describe("ProfileAgent.permissions", () => {
+  test("appends the operation model after the entire native prefix, then session rules; no mutation", () => {
+    const session: Permission.Ruleset = [{ action: "icm_compress", resource: "*", effect: "allow" }]
+    const result = ProfileAgent.permissions(definition, ref("test/m#max"), session)
+    expect(result).toEqual([...base, { action: "*", resource: "*", effect: "deny" }, ...session])
+    expect(result.slice(0, base.length)).toEqual([...base])
+    expect(base).toHaveLength(3)
+    expect(definition.modelPermissions?.["test/m"]).toHaveLength(1)
+    expect(result).not.toBe(base)
+  })
+
+  test("model keys ignore variant but not provider, model id, or wildcard spelling", () => {
+    expect(ProfileAgent.permissions(definition, ref("test/m#low"))).toEqual(
+      ProfileAgent.permissions(definition, ref("test/m#high")),
+    )
+    expect(ProfileAgent.permissions(definition, ref("other/m"))).toBe(base)
+    expect(ProfileAgent.permissions(definition, ref("test/other"))).toBe(base)
+    const literal = {
+      ...definition,
+      modelPermissions: { "test/*": [{ action: "read", resource: "*", effect: "allow" as const }] },
+    }
+    expect(ProfileAgent.permissions(literal, ref("test/m"))).toBe(base)
+  })
+
+  test("a model-local literal leaves every other model's owner-default prefix in place", () => {
+    const local = {
+      ...definition,
+      modelPermissions: { "test/m": [{ action: "icm_compress", resource: "*", effect: "deny" as const }] },
+    }
+    expect(ProfileAgent.permissions(local, ref("test/m"))).toEqual([
+      ...base,
+      { action: "icm_compress", resource: "*", effect: "deny" },
+    ])
+    expect(ProfileAgent.permissions(local, ref("test/n"))).toBe(base)
+    expect(ProfileAgent.permissions(local, ref("test/n"))[1]).toEqual({
+      action: "icm_compress",
+      resource: "*",
+      effect: "allow",
+    })
+  })
+
+  test("no model rules is an identity projection, and full allow/ask/deny rules are retained", () => {
+    expect(ProfileAgent.permissions({ permissions: base }, ref("test/m"))).toBe(base)
+    const full: Permission.Ruleset = [
+      { action: "read", resource: "*", effect: "allow" },
+      { action: "write", resource: "*", effect: "ask" },
+      { action: "execute", resource: "*", effect: "deny" },
+    ]
+    expect(
+      ProfileAgent.permissions({ permissions: base, modelPermissions: { "test/m": full } }, ref("test/m")),
+    ).toEqual([...base, ...full])
+  })
+})
+
+describe("ProfileAgent.needsModelRules", () => {
+  test("only requested action matters, not map presence, selected key, resource, or rule effect", () => {
+    const agent = {
+      modelPermissions: {
+        "test/unselected": [{ action: "courtlistener_*", resource: "one", effect: "allow" as const }],
+      },
+    }
+    expect(ProfileAgent.needsModelRules(agent, "read")).toBe(false)
+    expect(ProfileAgent.needsModelRules(agent, "courtlistener_search")).toBe(true)
+    expect(ProfileAgent.needsModelRules({}, "courtlistener_search")).toBe(false)
+    expect(ProfileAgent.needsModelRules(agent, "COURTLISTENER_SEARCH")).toBe(
+      Wildcard.match("COURTLISTENER_SEARCH", "courtlistener_*"),
+    )
+  })
+})
+
+describe("ProfileAgent.resolve", () => {
+  test("resolves each model from unfiltered definition rather than filtering a previous model twice", () => {
+    const m = ProfileAgent.resolve(definition, ref("test/m"))
+    const n = ProfileAgent.resolve(definition, ref("test/n"))
+    expect(m.agent.system).toBe("Common role.\nM role.\n")
+    expect(n.agent.system).toBe("Common role.\n")
+    expect(m.agent.permissions).toEqual(ProfileAgent.permissions(definition, ref("test/m")))
+    expect(n.agent.permissions).toEqual(ProfileAgent.permissions(definition, ref("test/n")))
+    expect(definition.system).toContain("<acf-model")
+    expect(definition.permissions).toBe(base)
+  })
+
+  test("native no-system/untagged definitions preserve their exact object and bytes", () => {
+    for (const system of [undefined, "", " \t\r\n", "ordinary role"]) {
+      const native = { ...Agent.Info.default(Agent.ID.make("native")), system }
+      expect(ProfileAgent.resolve(native, ref("test/m")).agent).toBe(native)
+    }
+  })
+})
