@@ -178,6 +178,8 @@ export const step = Effect.fn("InterlinkTest.step")(function* (
     model: ref(model),
     started: 0,
   })
+  // Native order: a response's tools run only after it has streamed (CP-102 `forCall` requires `time.streamed`).
+  yield* bus.publish(SessionEvent.Step.Streamed, { sessionID, assistantMessageID })
   return assistantMessageID
 })
 

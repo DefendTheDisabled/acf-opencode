@@ -3,7 +3,7 @@ export * as InterlinkSql from "./sql.js"
 import { sql } from "drizzle-orm"
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
-import type { AcfOrigin } from "@opencode/schema/acf-origin"
+import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { Location } from "@opencode/schema/location"
 import type { Model } from "@opencode/schema/model"
 import type { Session } from "@opencode/schema/session"
@@ -65,7 +65,7 @@ export const InterlinkTable = sqliteTable(
     sender_session: text().$type<Session.ID>(),
     sender_message: text().$type<SessionMessage.ID>(),
     sender_call: text(),
-    sender_identity: text({ mode: "json" }).$type<AcfOrigin.Identity>(),
+    sender_identity: text({ mode: "json" }).$type<AcfAgentIdentity.Info>(),
     recipient_session: text().$type<Session.ID>().notNull(),
     /** Set when this task starts the recipient session. */
     created: integer({ mode: "boolean" }).notNull(),

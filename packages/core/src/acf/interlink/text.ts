@@ -87,7 +87,9 @@ export const refusal = {
   noReturnTool: (sessionID: string) =>
     `${sessionID} cannot use Interlink, so it could never return a task. Send a message instead, or contact another session.`,
   profileUnknown: (sessionID: string, reason: string) =>
-    `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+    reason === "catalog-unavailable"
+      ? `The model profile of ${sessionID} cannot be verified: its project's plugins or configuration have not loaded completely (catalog-unavailable). Try again shortly, or check that project's configuration.`
+      : `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
   changed: "The target's agent or profile changed while waiting for your answer; send again.",
   evidence: (reason: string) => `This call's sender cannot be identified: ${reason}.`,
   target: "Give exactly one of sessionID and target_project.",

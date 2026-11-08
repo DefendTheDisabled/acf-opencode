@@ -3,6 +3,7 @@ export * as AcfInterlink from "./service.js"
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
 import { Cause, Clock, Context, DateTime, Effect, Exit, Layer, Schema, Stream } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
@@ -28,6 +29,7 @@ import { SessionHistory } from "../../session/history.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "../../session/sql.js"
 import { SessionStore } from "../../session/store.js"
 import { Tool } from "../../tool.js"
+import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkIdentity } from "./identity.js"
 import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./sql.js"
@@ -79,7 +81,7 @@ export interface SenderRef {
   readonly sessionID: SessionID
   readonly messageID: ID
   readonly callID: string
-  readonly identity: AcfOrigin.Identity
+  readonly identity: AcfAgentIdentity.Info
 }
 
 export interface DeliverInput {
@@ -112,7 +114,7 @@ export interface TaskView {
   readonly state: InterlinkSql.TaskState
   readonly reason?: string
   readonly caller?: SessionID
-  readonly callerIdentity?: AcfOrigin.Identity
+  readonly callerIdentity?: AcfAgentIdentity.Info
   readonly recipient: SessionID
   readonly admitted: InterlinkSql.Admitted
   readonly created: number
@@ -136,7 +138,7 @@ export interface View {
 /** A target read in its own loaded Location, after its plugins have activated (§2.3 send step 1.3–1.4). */
 export interface Inspection {
   /** P-2: the current selection and profile membership. */
-  readonly identity: AcfOrigin.Identity
+  readonly identity: AcfAgentIdentity.Info
   /** The recorded agent no longer resolves in the target's project. */
   readonly missing: boolean
   /** D-21: whether the target's agent would be shown `interlink`, by the exact whole-tool check. */
@@ -146,9 +148,17 @@ export interface Inspection {
 /** A new session's target, read in its project's Location after activation (P-3, §2.4 step 3). */
 export interface Catalog {
   readonly agent: Agent.Info | undefined
+  /**
+   * CP-102's P-3 read of that agent: `unavailable` (catalog-unavailable) when the target generation is not verified
+   * complete. For a profiled agent whose requested profile exists, the active preflight's model is `selection`;
+   * `problem` is the preflight's refusal (unknown or ambiguous profile, no model, model or variant not served).
+   */
+  readonly read?: ProfileIdentity.Catalog
+  readonly selection?: Model.Ref
+  readonly problem?: string
   /** D-21: whether the agent would be shown `interlink` in a fresh session there. */
   readonly reachable: boolean
-  /** The provider/model pairs the Location can serve, for the model preflight. */
+  /** The provider/model pairs the Location can serve, for the raw-model preflight of an unprofiled agent. */
   readonly available: ReadonlySet<string>
 }
 
@@ -204,11 +214,12 @@ export interface Interface {
    * P-1: the sender's authorship, frozen at tool execute entry from the issuing assistant row, before any ask or
    * wait. Missing or conflicting issuing evidence refuses the send.
    */
-  readonly sender: (
-    context: Pick<Tool.Context, "sessionID" | "agent" | "messageID">,
-  ) => Effect.Effect<AcfOrigin.Identity, Refused>
-  /** Persisted facts for a session whose Location may be cold: never loads it. */
-  readonly stored: (session: SessionSchema.Info) => Effect.Effect<AcfOrigin.Identity>
+  readonly sender: (context: Tool.Context) => Effect.Effect<AcfAgentIdentity.Info, Refused>
+  /**
+   * P-2 without loading anything: the stored facts, or the current selection when the calling Location is the
+   * session's own and verified complete. Never boots a project.
+   */
+  readonly stored: (session: SessionSchema.Info) => Effect.Effect<AcfAgentIdentity.Info>
   readonly work: (sessionID: SessionID) => Effect.Effect<Work>
   /** A native subagent call in this session, by its call ID or its notification ID. */
   readonly native: (sessionID: SessionID, id: string) => Effect.Effect<NativeCall | undefined>
@@ -239,7 +250,7 @@ export interface Interface {
    * P-3 `catalog(agent, { activate: true })`: loads the target project's Location, waits for its plugins and reads
    * the agent there. Used only for a new session, after the caller's directory gate.
    */
-  readonly catalog: (location: Location.Ref, agent: Agent.ID) => Effect.Effect<Catalog, Refused>
+  readonly catalog: (location: Location.Ref, agent: Agent.ID, profile?: string) => Effect.Effect<Catalog, Refused>
   /** Resolves a directory's owning project without persisting it (§2.4 step 1 preflight). */
   readonly preflight: (directory: string) => Effect.Effect<string | undefined>
   /**
@@ -350,7 +361,8 @@ const live: readonly InterlinkSql.Admitted[] = ["pending", "admitted"]
 
 const make = (settings: Settings) =>
   Effect.gen(function* () {
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
     const bus = yield* Bus.Service
     const store = yield* SessionStore.Service
     const execution = yield* SessionExecution.Service
@@ -567,7 +579,7 @@ const make = (settings: Settings) =>
       readonly at: number
     }): InterlinkSql.Payload => {
       const relation = { kind: input.kind, ...(input.task === undefined ? {} : { task: input.task }) }
-      const from = InterlinkIdentity.format(input.sender.identity)
+      const from = InterlinkIdentity.label(input.sender.identity)
       return {
         type: "synthetic",
         text: `${InterlinkText.label({ kind: input.kind, from, task: input.task, at: input.at })}\n${input.prompt}`,
@@ -914,13 +926,24 @@ const make = (settings: Settings) =>
         ...(decided.type === "noop" ? { closed: false } : { closed: true }),
       }
     })
+    /** CP-102 P-2 with the services it reads; a session or agent gone meanwhile keeps the stored facts. */
+    const readIdentity = (session: SessionSchema.Info) =>
+      ProfileIdentity.read(session.id).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(SessionStore.Service, store),
+        Effect.catchTags({
+          "Session.NotFoundError": () => Effect.succeed(InterlinkIdentity.stored(session)),
+          "Session.AgentNotFoundError": () => Effect.succeed(InterlinkIdentity.stored(session)),
+        }),
+      )
+
     const inspect: Interface["inspect"] = Effect.fn("AcfInterlink.inspect")(function* (session) {
-      const projectInfo = (yield* projectService.list({ archived: true })).find((item) => item.id === session.projectID)
       return yield* Effect.gen(function* () {
         yield* Plugin.awaitActivation
         const agent = (yield* (yield* Agent.Service).select(session.agent)).info
-        const identity = InterlinkIdentity.read(session, agent, projectInfo)
-        if (agent === undefined) return { identity, missing: true, reachable: false }
+        if (agent === undefined) return { identity: InterlinkIdentity.stored(session), missing: true, reachable: false }
+        // P-2 in the target's own settled Location (CP-102 `read`).
+        const identity = yield* readIdentity(session)
         const tools = yield* Tool.Service
         const permissions = Permission.merge(agent.permissions, session.permissions ?? [])
         const snapshot = yield* tools.snapshot(permissions)
@@ -940,12 +963,24 @@ const make = (settings: Settings) =>
     const projectOf = (projectID: string) =>
       projectService.list({ archived: true }).pipe(Effect.map((list) => list.find((item) => item.id === projectID)))
 
+    // P-1 (CP-102 `forCall`), at tool execute entry before any ask or wait: the issuing assistant header frozen.
+    // In the sender's own (running, so already built) Location, so the snapshot can carry its agent's label.
     const sender: Interface["sender"] = Effect.fn("AcfInterlink.sender")(function* (context) {
       const session = yield* store.get(context.sessionID)
       if (session === undefined)
         return yield* new Refused({ message: InterlinkText.refusal.unknown(context.sessionID) })
-      return yield* InterlinkIdentity.forCall(store, context, session, yield* projectOf(session.projectID)).pipe(
-        Effect.mapError((error) => new Refused({ message: InterlinkText.refusal.evidence(error.reason) })),
+      return yield* ProfileIdentity.forCall(context).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(SessionStore.Service, store),
+        instances.provide(session),
+        Effect.catchTags({
+          "Session.NotFoundError": () =>
+            Effect.fail(new Refused({ message: InterlinkText.refusal.unknown(context.sessionID) })),
+          "ProfileIdentity.EvidenceError": (error) =>
+            Effect.fail(new Refused({ message: InterlinkText.refusal.evidence(error.message) })),
+          "FileSystem.DirectoryNotFoundError": () =>
+            Effect.fail(new Refused({ message: InterlinkText.refusal.unavailable(context.sessionID) })),
+        }),
       )
     })
 
@@ -1136,7 +1171,7 @@ const make = (settings: Settings) =>
           : { parentID: null, limit: input.limit, order: "desc", project: Project.ID.make(input.project) },
       )
 
-    const catalog: Interface["catalog"] = Effect.fn("AcfInterlink.catalog")(function* (where, agentID) {
+    const catalog: Interface["catalog"] = Effect.fn("AcfInterlink.catalog")(function* (where, agentID, profile) {
       return yield* Effect.gen(function* () {
         yield* Plugin.awaitActivation
         const agent = yield* (yield* Agent.Service).get(agentID)
@@ -1144,11 +1179,23 @@ const make = (settings: Settings) =>
         const available = new Set(models.map((model) => `${model.providerID}/${model.id}`))
         if (agent === undefined) return { agent, reachable: false, available }
         const snapshot = yield* (yield* Tool.Service).snapshot(agent.permissions)
-        return {
-          agent,
-          reachable: snapshot.definitions.some((definition) => definition.name === InterlinkText.name),
-          available,
-        }
+        const reachable = snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
+        // CP-102 P-3 in this (current, activated) Location: passive first, then the profile preflight when it applies.
+        // The passive read never preflights, so its only failure is the agent vanishing meanwhile: unverified.
+        const read: ProfileIdentity.Catalog = yield* ProfileIdentity.catalog(agentID).pipe(
+          Effect.catch(() => Effect.succeed({ state: "unavailable", reason: "catalog-unavailable" } as const)),
+        )
+        const profiles = read.state === "ready" ? read.profiles : []
+        if (profiles.length === 0 || (profile !== undefined && !profiles.some((item) => item.alias === profile)))
+          return { agent, read, reachable, available }
+        const preflight = yield* ProfileIdentity.catalog(agentID, {
+          activate: true,
+          ...(profile === undefined ? {} : { profile }),
+        }).pipe(
+          Effect.map((value) => ({ selection: value.state === "ready" ? value.selection : undefined })),
+          Effect.catch((error) => Effect.succeed({ problem: preflightProblem(error) })),
+        )
+        return { agent, read, reachable, available, ...preflight }
       }).pipe(
         Effect.provide(locations.get(LocationServiceMap.canonical(where))),
         Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
@@ -1156,6 +1203,11 @@ const make = (settings: Settings) =>
         ),
       )
     })
+
+    const preflightProblem = (error: unknown) =>
+      typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
+        ? error.message
+        : "the model could not be checked"
 
     const preflight: Interface["preflight"] = (directory) =>
       projectService
@@ -2122,8 +2174,7 @@ const make = (settings: Settings) =>
         }),
       session: (sessionID) => store.get(sessionID),
       sender,
-      stored: (session) =>
-        projectOf(session.projectID).pipe(Effect.map((info) => InterlinkIdentity.stored(session, info))),
+      stored: readIdentity,
       work,
       native,
       children,
@@ -2220,7 +2271,7 @@ const disabled = Effect.gen(function* () {
     order: () => Effect.void,
     session: () => none(undefined),
     sender: () => refuse,
-    stored: (session) => none(InterlinkIdentity.stored(session, undefined)),
+    stored: (session) => none(InterlinkIdentity.stored(session)),
     work: () => none({ running: [], owed: [] }),
     native: () => none(undefined),
     children: () => none([]),

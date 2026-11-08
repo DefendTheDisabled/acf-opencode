@@ -198,7 +198,12 @@ describe("native Interlink, boot", () => {
           expect((yield* texts(a.session.id)).filter((item) => item.includes("do not resend it"))).toHaveLength(1)
           // Rows written after this boot started are left to their own calls.
           const fresh = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "after boot" })).id
-          yield* db.update(Table).set({ receipted: false }).where(eq(Table.id, fresh as SessionMessage.ID)).run().pipe(Effect.orDie)
+          yield* db
+            .update(Table)
+            .set({ receipted: false })
+            .where(eq(Table.id, fresh as SessionMessage.ID))
+            .run()
+            .pipe(Effect.orDie)
           yield* service.afterRecovery({ complete: false, wakes: new Set() })
           expect((yield* rowOf(fresh))!.receipted).toBe(false)
         }),

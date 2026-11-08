@@ -1,9 +1,7 @@
 export * as AcfOrigin from "./acf-origin.js"
 
 import { Schema } from "effect"
-import { Agent } from "./agent.js"
-import { Model } from "./model.js"
-import { Project } from "./project.js"
+import { AcfAgentIdentity } from "./acf-agent-identity.js"
 import { optional } from "./schema.js"
 import { SessionID } from "./session-id.js"
 import { SessionMessage } from "./session-message.js"
@@ -32,48 +30,15 @@ export const channels = {
   plugin: (id: string) => `plugin:${id}`,
 } as const
 
-/** CP-ocp-102 contract §3: current membership of the selected provider/model in the agent's profile list. */
-export const Profile = Schema.Union([
-  Schema.Struct({ state: Schema.tag("none") }),
-  Schema.Struct({ state: Schema.tag("known"), alias: Schema.String }),
-  Schema.Struct({ state: Schema.tag("unknown"), reason: Schema.String }),
-]).annotate({ identifier: "AcfOrigin.Profile" })
-export type Profile = typeof Profile.Type
-
-/** The model Core resolved for the identified attempt, or unknown without contemporaneous evidence. */
-export const Served = Schema.Union([
-  Schema.Struct({
-    state: Schema.tag("known"),
-    model: Model.Ref,
-    assistantMessageID: SessionMessage.ID.pipe(optional),
-  }),
-  Schema.Struct({ state: Schema.tag("unknown") }),
-]).annotate({ identifier: "AcfOrigin.Served" })
-export type Served = typeof Served.Type
-
 /**
- * The frozen identity snapshot (CP-ocp-102 contract §2). A sender's snapshot is taken once at send, from the issuing
- * assistant row; its selected model and profile are unknown by construction and are never filled in from a later
- * Session read. Never a display label, never parsed, never repainted.
+ * A sender the harness itself recorded. `sessionID` is the native ID used to open it. `identity` is CP-ocp-102's
+ * frozen identity snapshot (`AcfAgentIdentity.Info`, its single home), taken once at send from the issuing assistant
+ * row (P-1): its selected model and profile are unknown by construction and are never filled in from a later Session
+ * read. Never a display label, never parsed, never repainted.
  */
-export const Identity = Schema.Struct({
-  sessionID: SessionID,
-  projectID: Project.ID.pipe(optional),
-  projectLabel: Schema.String.pipe(optional),
-  agentID: Agent.ID.pipe(optional),
-  agentLabel: Schema.String.pipe(optional),
-  parentID: SessionID.pipe(optional),
-  selectedModel: Model.Ref.pipe(optional),
-  profile: Profile,
-  served: Served,
-  scope: Schema.Literals(["selection", "attempt"]),
-}).annotate({ identifier: "AcfOrigin.Identity" })
-export interface Identity extends Schema.Schema.Type<typeof Identity> {}
-
-/** A sender the harness itself recorded. `sessionID` is the native ID used to open it. */
 export const Sender = Schema.Struct({
   sessionID: SessionID,
-  identity: Identity,
+  identity: AcfAgentIdentity.Info,
 }).annotate({ identifier: "AcfOrigin.Sender" })
 export interface Sender extends Schema.Schema.Type<typeof Sender> {}
 

@@ -98,7 +98,7 @@ const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessio
       view.held,
       now,
       (task) =>
-        `- ${task.id} from ${task.callerIdentity ? InterlinkIdentity.format(task.callerIdentity) : (task.caller ?? "unknown")} · opened ${ago(now, task.created)} · input ${task.admitted}${task.followups > 0 ? ` · ${task.followups} follow-up(s)` : ""}${task.description ? ` · ${task.description}` : ""}`,
+        `- ${task.id} from ${task.callerIdentity ? InterlinkIdentity.label(task.callerIdentity) : (task.caller ?? "unknown")} · opened ${ago(now, task.created)} · input ${task.admitted}${task.followups > 0 ? ` · ${task.followups} follow-up(s)` : ""}${task.description ? ` · ${task.description}` : ""}`,
     ),
     ...tasks(
       "Open tasks you sent",
@@ -125,7 +125,7 @@ const one = Effect.fnUntraced(function* (
   const state = running.has(session.id) ? "running" : session.outcome === "interrupted" ? "stopped" : "idle"
   const view = yield* service.view(session.id, { limit: OPEN_LIMIT })
   return [
-    `${InterlinkIdentity.format(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))}${session.parentID === undefined ? "" : ` · subagent of ${session.parentID}`}`,
+    `${InterlinkIdentity.label(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))}${session.parentID === undefined ? "" : ` · subagent of ${session.parentID}`}`,
     ...tasks(
       "Open tasks it holds",
       view.held,
@@ -154,11 +154,11 @@ const active = Effect.fnUntraced(function* (
   const inProject = (session: Session) => project === undefined || session.projectID === project.id
   const describe = Effect.fnUntraced(function* (session: Session, state: string) {
     if (!(yield* service.live(session)))
-      return `- ${InterlinkIdentity.format(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))} · profile not verified (project not loaded)`
+      return `- ${InterlinkIdentity.label(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))} · profile not verified (project not loaded)`
     const read = yield* service.inspect(session).pipe(Effect.option)
     const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
     const profile = identity.profile.state === "known" ? ` · profile ${identity.profile.alias}` : ""
-    return `- ${InterlinkIdentity.format(identity)} · ${state} · last activity ${ago(now, updated(session))}${profile}`
+    return `- ${InterlinkIdentity.label(identity)} · ${state} · last activity ${ago(now, updated(session))}${profile}`
   })
   // Every running record is read and shown: the running set is never truncated.
   const running = (yield* service.running()).filter(
@@ -220,7 +220,7 @@ const task = Effect.fnUntraced(function* (service: AcfInterlink.Interface, calle
   const answer = row.return_id === null ? undefined : yield* service.text(row.return_id)
   return [
     `Task ${row.id}: ${row.state}${row.reason === null ? "" : ` (${row.reason})`}`,
-    `Caller: ${row.sender_identity ? InterlinkIdentity.format(row.sender_identity) : (row.sender_session ?? "unknown")}`,
+    `Caller: ${row.sender_identity ? InterlinkIdentity.label(row.sender_identity) : (row.sender_session ?? "unknown")}`,
     `Recipient: ${row.recipient_session}`,
     `Opened ${ago(now, row.time_created)}${row.time_closed === null ? "" : ` · closed ${ago(now, row.time_closed)}`} · input ${row.admitted} · follow-ups ${row.followups}${row.ends === null ? "" : ` · turns ended before return ${row.ends}`}`,
     "",

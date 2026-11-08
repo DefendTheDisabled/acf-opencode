@@ -5,7 +5,7 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Tool as ToolSchema } from "@opencode/schema/tool"
 import { Effect, Schema } from "effect"
 import path from "path"
-import { AcfOrigin } from "@opencode/schema/acf-origin"
+import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { Agent } from "../../agent.js"
 import { FileAccess } from "../../file-access.js"
 import { Location } from "../../location.js"
@@ -117,7 +117,7 @@ export const Plugin = {
       const profile = read.identity.profile
       if (profile.state === "unknown")
         return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
-      const resources = InterlinkIdentity.resources(read.identity.agentID ?? "", profile)
+      const resources = InterlinkIdentity.resources(read.identity.agentID ?? recipient.agent ?? "", profile)
       return { recipient, identity: read.identity, resources }
     })
 
@@ -133,7 +133,7 @@ export const Plugin = {
         action: InterlinkText.action,
         resources: checked.resources,
         source: source(context),
-        metadata: { kind, target: InterlinkIdentity.format(checked.identity) },
+        metadata: { kind, target: InterlinkIdentity.label(checked.identity) },
       })
 
     /**
@@ -253,10 +253,15 @@ export const Plugin = {
       // 3. Agent and model, read in the target project's own Location.
       const where = Location.Ref.make({ directory: AbsolutePath.make(path.resolve(match.directory)) })
       const agentID = Agent.ID.make(input.agent)
-      const read = yield* service.catalog(where, agentID).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const read = yield* service
+        .catalog(where, agentID, input.model_profile)
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       if (read.agent === undefined) return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
       if (read.agent.hidden) return yield* fail(InterlinkText.refusal.hiddenAgent(input.agent))
-      const profiles = read.agent.modelProfiles ?? []
+      // CP-102 P-3: an unverified target generation cannot show whether the agent is profiled; refuse as unknown.
+      if (read.read?.state !== "ready")
+        return yield* fail(InterlinkText.refusal.profileUnknown(`agent ${input.agent}`, "catalog-unavailable"))
+      const profiles = read.read.profiles
       const aliases = profiles.map((profile) => profile.alias)
       if (profiles.length > 0 && input.model !== undefined)
         return yield* fail(InterlinkText.refusal.rawModel(input.agent, aliases))
@@ -270,7 +275,7 @@ export const Plugin = {
             : profiles.find((profile) => profile.alias === input.model_profile)
       if (profiles.length > 0 && chosen === undefined)
         return yield* fail(InterlinkText.refusal.noProfile(input.agent, input.model_profile ?? "", aliases))
-      const profile: AcfOrigin.Profile =
+      const profile: AcfAgentIdentity.Profile =
         chosen === undefined ? { state: "none" } : { state: "known", alias: chosen.alias }
       const resources = InterlinkIdentity.resources(read.agent.id, profile)
       // The caller's `interlink` rule, which may ask.
@@ -286,8 +291,12 @@ export const Plugin = {
         },
       })
       if (!read.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(`agent ${read.agent.id}`))
+      // A profiled agent starts on the preflighted profile model (P-3 active); an unprofiled one on the raw model
+      // given, checked against what its project serves, or on its native default when none is given.
+      if (chosen !== undefined && read.selection === undefined)
+        return yield* fail(read.problem ?? InterlinkText.refusal.unavailableModel(chosen.alias))
       const model =
-        chosen?.model ??
+        read.selection ??
         (input.model === undefined
           ? undefined
           : yield* Effect.try({ try: () => Model.Ref.parse(input.model!), catch: () => undefined }).pipe(
@@ -466,7 +475,7 @@ export const Plugin = {
           (value) => value.receipt,
         )
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-      return accepted(sent.receipt, context.sessionID, InterlinkIdentity.format(sent.identityNow))
+      return accepted(sent.receipt, context.sessionID, InterlinkIdentity.label(sent.identityNow))
     })
 
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {

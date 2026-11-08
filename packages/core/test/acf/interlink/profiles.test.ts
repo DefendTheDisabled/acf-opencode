@@ -1,0 +1,203 @@
+// CP-ocp-103 §3 slice P: Interlink consumes CP-ocp-102's identity library (P-1 forCall, P-2 read, P-3 catalog). These
+// prove what the consumer owns: the sender snapshot is the issuing header, unverified generations refuse, and a
+// profiled new session starts on the preflighted profile model.
+import { beforeEach, describe, expect } from "bun:test"
+import { Effect } from "effect"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { Database } from "@opencode/core/database/database"
+import { Plugin } from "@opencode/core/plugin/service"
+import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionMessage } from "@opencode/core/session/message"
+import {
+  allow,
+  call,
+  configuration,
+  enabled,
+  execution,
+  location,
+  metadata,
+  party,
+  ref,
+  text,
+  withDir,
+} from "./harness"
+
+const Table = InterlinkSql.InterlinkTable
+
+beforeEach(() => {
+  execution.running.clear()
+  execution.wakes.length = 0
+})
+
+const rows = Effect.fn("InterlinkProfilesTest.rows")(function* () {
+  const { db } = yield* Database.Service
+  return yield* db.select().from(Table).all().pipe(Effect.orDie)
+})
+
+/** Principals that may start sessions in other project directories, plus a profiled target agent. */
+const starting = {
+  ...configuration,
+  providers: {
+    test: { models: { parent: {}, other: { variants: [{ id: "fast" }] }, third: { variants: [{ id: "fast" }] } } },
+  },
+  agents: {
+    ...configuration.agents,
+    principal: {
+      ...configuration.agents.principal,
+      permissions: [...allow, { action: "external_directory", resource: "*", effect: "allow" }],
+    },
+    profiled: {
+      mode: "primary",
+      permissions: allow,
+      model_profiles: [
+        { alias: "one", model: "test/parent" },
+        { alias: "two", model: "test/other#fast" },
+        { alias: "gone", model: "test/missing" },
+        // Served model, unserved variant: only the P-3 preflight can tell.
+        { alias: "odd", model: "test/third#turbo" },
+      ],
+    },
+  },
+}
+
+const complete = (scoped: Effect.Success<ReturnType<typeof party>>["scoped"]) =>
+  Plugin.Service.use((plugins) => Effect.succeed(plugins.contextInventory?.().complete)).pipe(Effect.provide(scoped))
+
+describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
+  enabled.live("the sender snapshot is the streamed issuing header; an unstreamed one refuses and writes nothing", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, starting)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        // A later selection change must not reach the frozen snapshot.
+        const sent = yield* call(a, "interlink", { kind: "message", sessionID: b.session.id, prompt: "hello" })
+        expect(sent.status).toBe("completed")
+        yield* sessions.switchModel({ sessionID: a.session.id, model: ref("test/other") })
+
+        const [row] = (yield* rows()).filter((item) => item.id === metadata(sent).id)
+        expect(row.sender_identity).toMatchObject({
+          sessionID: a.session.id,
+          agentID: "principal",
+          agentLabel: "principal",
+          profile: { state: "unknown", reason: "selection-unavailable" },
+          served: { state: "known", model: ref("test/parent"), assistantMessageID: row.sender_message },
+          scope: "attempt",
+        })
+        expect(row.sender_identity?.selectedModel).toBeUndefined()
+        // The admitted input's origin carries the same snapshot, by value.
+        expect(row.payload).toBeTruthy()
+        expect(AcfOrigin.read(row.payload?.metadata)?.sender?.identity).toEqual(row.sender_identity ?? undefined)
+        // Negative control: an issuing response that never streamed is not accepted evidence (CP-102 P-1).
+        const bus = yield* Bus.Service
+        const unstreamed = SessionMessage.ID.create()
+        yield* bus.publish(SessionEvent.Step.Started, {
+          sessionID: a.session.id,
+          assistantMessageID: unstreamed,
+          agent: Agent.ID.make("principal"),
+          model: ref("test/parent"),
+          started: 0,
+        })
+        const before = (yield* rows()).length
+        const refused = yield* call(
+          a,
+          "interlink",
+          { kind: "message", sessionID: b.session.id, prompt: "again" },
+          { messageID: unstreamed },
+        )
+        expect(refused.status).toBe("error")
+        expect(text(refused)).toContain("cannot be identified")
+        expect((yield* rows()).length).toBe(before)
+      }),
+    ),
+  )
+
+  enabled.live("an unverified target generation refuses as catalog-unavailable; a verified one admits", () =>
+    withDir((home) =>
+      withDir((broken) =>
+        Effect.gen(function* () {
+          const a = yield* party(yield* location(home, starting), "principal")
+          const good = yield* party(yield* location(home, starting), "principal")
+          // A plugin entry the normalizer drops: activation settles, but its inventory is not loss-free.
+          const bad = yield* party(yield* location(broken, { ...starting, plugins: [42] }), "principal")
+          // Calibrate the instrument: the native signal is complete at home and incomplete in the broken project.
+          expect(yield* complete(good.scoped)).toBe(true)
+          expect(yield* complete(bad.scoped)).toBe(false)
+          const ok = yield* call(a, "interlink", { kind: "message", sessionID: good.session.id, prompt: "x" })
+          expect(ok.status).toBe("completed")
+          const refused = yield* call(a, "interlink", { kind: "message", sessionID: bad.session.id, prompt: "x" })
+          expect(refused.status).toBe("error")
+          expect(text(refused)).toContain("cannot be verified")
+          const start = yield* call(a, "interlink", {
+            kind: "task",
+            target_project: broken,
+            agent: "principal",
+            prompt: "x",
+          })
+          expect(start.status).toBe("error")
+          expect(text(start)).toContain("cannot be verified")
+          expect((yield* rows()).filter((item) => item.recipient_session === bad.session.id)).toEqual([])
+          expect((yield* rows()).filter((item) => item.created)).toEqual([])
+        }),
+      ),
+    ),
+  )
+
+  enabled.live("a profiled new session starts on the preflighted profile model; an unserved profile refuses", () =>
+    withDir((home) =>
+      withDir((other) =>
+        Effect.gen(function* () {
+          const a = yield* party(yield* location(home, starting), "principal")
+          yield* party(yield* location(other, starting), "principal")
+          const sessions = yield* Session.Service
+          const started = yield* call(a, "interlink", {
+            kind: "task",
+            target_project: other,
+            agent: "profiled",
+            model_profile: "two",
+            prompt: "work",
+          })
+          expect(started.status).toBe("completed")
+          const created = yield* sessions.get(Session.ID.make(metadata(started).recipient))
+          expect(created.model).toEqual(ref("test/other#fast"))
+          // The default profile is the first one.
+          const first = yield* call(a, "interlink", {
+            kind: "task",
+            target_project: other,
+            agent: "profiled",
+            prompt: "work",
+          })
+          // Native creation records the default variant; the profile's provider and model are what P-3 chose.
+          expect((yield* sessions.get(Session.ID.make(metadata(first).recipient))).model).toMatchObject({
+            providerID: "test",
+            id: "parent",
+          })
+          const before = (yield* rows()).length
+          const gone = yield* call(a, "interlink", {
+            kind: "task",
+            target_project: other,
+            agent: "profiled",
+            model_profile: "gone",
+            prompt: "work",
+          })
+          expect(gone.status).toBe("error")
+          expect(text(gone)).toContain("missing")
+          const odd = yield* call(a, "interlink", {
+            kind: "task",
+            target_project: other,
+            agent: "profiled",
+            model_profile: "odd",
+            prompt: "work",
+          })
+          expect(odd.status).toBe("error")
+          expect((yield* rows()).length).toBe(before)
+        }),
+      ),
+    ),
+  )
+})
