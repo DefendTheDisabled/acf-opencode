@@ -135,6 +135,29 @@ test("off: no asks list, and no other session's questions are read", async () =>
   expect(state.requests).not.toContain("/api/session/ses_peer/permission")
 })
 
+test("off: a child's question shown before its tool call has synced names only what the request carries", async () => {
+  // Native, with Interlink and the asks list off: the root view prompts its child's question while the child's call
+  // is not yet in this client (its messages are empty here). Upstream rendered an invented "General Subagent".
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    config: { animations: false },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [
+        ask("per_mine", "ses_mine", {
+          action: "subagent",
+          resources: ["worker"],
+          source: { type: "tool", messageID: "msg_mine", id: "call_mine" },
+        }),
+      ],
+    }),
+  })
+  const frame = await app.waitForFrame((value) => value.includes("Details not loaded"), { maxPasses: 200 })
+  expect(frame).toContain("Worker Subagent")
+  expect(frame).not.toContain("General Subagent")
+  expect(listed(frame)).toEqual([])
+})
+
 test("on: lists the question from outside this view's family and answers it for the session that asked", async () => {
   const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
   await using app = await createAppFixture({
