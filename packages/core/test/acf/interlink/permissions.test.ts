@@ -1,13 +1,13 @@
 // CP-ocp-103 §2.3 send step 1, §2.11 and proofs 16/17: profile resources, fail-closed unknown profiles, the recheck
 // after an ask, cold targets (sent to after a load; listed without one) and a target whose activation is held.
 import { beforeEach, describe, expect } from "bun:test"
-import { Deferred, Effect, Fiber } from "effect"
+import { Deferred, Effect, Fiber, RcMap } from "effect"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Permission } from "@opencode/core/permission"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Session } from "@opencode/core/session"
-import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import {
   allow,
   call,
@@ -145,15 +145,17 @@ describe("native Interlink, permissions and targets", () => {
               agent: Agent.ID.make("principal"),
               model: ref("test/parent"),
             })
-            const service = yield* AcfInterlink.Service
-            expect(yield* service.live(target)).toBe(false)
+            // The map itself, not the service's own probe, is the instrument here.
+            const locations = yield* LocationServiceMap.Service
+            const built = RcMap.has(locations.rcMap, LocationServiceMap.canonical(coldWhere))
+            expect(yield* built).toBe(false)
             const listed = text(yield* call(a, "session_status", { mode: "active" }))
             expect(listed).toContain(`${target.id} · idle`)
             expect(listed).toContain("profile not verified (project not loaded)")
-            expect(yield* service.live(target)).toBe(false)
+            expect(yield* built).toBe(false)
             const sent = yield* call(a, "interlink", { kind: "task", sessionID: target.id, prompt: "wake up" })
             expect(sent.status).toBe("completed")
-            expect(yield* service.live(target)).toBe(true)
+            expect(yield* built).toBe(true)
             expect(yield* sessions.inbox(target.id)).toHaveLength(1)
           }),
         ),
@@ -184,7 +186,8 @@ describe("native Interlink, permissions and targets", () => {
           })
           const refused = yield* call(a, "interlink", { sessionID: target.id, prompt: "no" })
           expect(text(refused)).toContain("Permission denied")
-          expect(yield* (yield* AcfInterlink.Service).live(target)).toBe(false)
+          const locations = yield* LocationServiceMap.Service
+          expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(target.location))).toBe(false)
         }),
       ),
     ),

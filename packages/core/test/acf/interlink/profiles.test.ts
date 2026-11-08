@@ -2,12 +2,14 @@
 // prove what the consumer owns: the sender snapshot is the issuing header, unverified generations refuse, and a
 // profiled new session starts on the preflighted profile model.
 import { beforeEach, describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { Effect, RcMap } from "effect"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { Database } from "@opencode/core/database/database"
+import { Location } from "@opencode/core/location"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Plugin } from "@opencode/core/plugin/service"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
@@ -63,6 +65,13 @@ const starting = {
     },
   },
 }
+
+/** An instrument independent of the service under test: is the Location built or booting in the shared map? */
+const built = (where: Location.Ref) =>
+  Effect.gen(function* () {
+    const locations = yield* LocationServiceMap.Service
+    return yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(where))
+  })
 
 const complete = (scoped: Effect.Success<ReturnType<typeof party>>["scoped"]) =>
   Plugin.Service.use((plugins) => Effect.succeed(plugins.contextInventory?.().complete)).pipe(Effect.provide(scoped))
@@ -146,7 +155,7 @@ describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
           const listed = text(yield* call(a, "session_status", { mode: "active" }))
           expect(listed).toContain(`${bad.session.id} · idle`)
           expect(listed.split("\n").find((line) => line.includes(bad.session.id))).toContain(
-            "profile not verified (catalog-unavailable)",
+            "profile not verified (project loaded, but its plugins or configuration did not load completely)",
           )
           expect(listed.split("\n").find((line) => line.includes(good.session.id))).not.toContain("not verified")
           expect((yield* rows()).filter((item) => item.created)).toEqual([])
@@ -204,6 +213,51 @@ describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
           expect(odd.status).toBe("error")
           expect((yield* rows()).length).toBe(before)
         }),
+      ),
+    ),
+  )
+
+  enabled.live("discovery tells a cold project, a loaded verified one and a loaded incomplete one apart", () =>
+    withDir((home) =>
+      withDir((cold) =>
+        withDir((broken) =>
+          Effect.gen(function* () {
+            const homeWhere = yield* location(home, starting)
+            const a = yield* party(homeWhere, "principal")
+            const sessions = yield* Session.Service
+            // Loaded and verified: a profiled peer in the caller's own project.
+            const warm = yield* sessions.create({
+              location: homeWhere,
+              agent: Agent.ID.make("profiled"),
+              model: ref("test/parent"),
+            })
+            // Cold: a session in a project whose Location nothing has built.
+            const coldWhere = yield* location(cold, starting)
+            const asleep = yield* sessions.create({
+              location: coldWhere,
+              agent: Agent.ID.make("profiled"),
+              model: ref("test/parent"),
+            })
+            // Loaded, but its configuration scan is incomplete.
+            const bad = yield* party(yield* location(broken, { ...starting, plugins: [42] }), "principal")
+            expect(yield* built(coldWhere)).toBe(false)
+            const listed = text(yield* call(a, "session_status", { mode: "active" })).split("\n")
+            const line = (id: string) => listed.find((item) => item.includes(id)) ?? ""
+            expect(line(warm.id)).toContain("· profile one")
+            expect(line(warm.id)).not.toContain("not verified")
+            expect(line(asleep.id)).toContain("profile not verified (project not loaded)")
+            expect(line(bad.session.id)).toContain("project loaded, but its plugins or configuration did not load")
+            expect(line(bad.session.id)).not.toContain("project not loaded")
+            // Listing never loads a project.
+            expect(yield* built(coldWhere)).toBe(false)
+            // A send loads the cold project and is admitted; the incomplete one stays refused with its own cause.
+            const sent = yield* call(a, "interlink", { kind: "message", sessionID: asleep.id, prompt: "x" })
+            expect(sent.status).toBe("completed")
+            expect(yield* built(coldWhere)).toBe(true)
+            const refused = yield* call(a, "interlink", { kind: "message", sessionID: bad.session.id, prompt: "x" })
+            expect(text(refused)).toContain("have not loaded completely")
+          }),
+        ),
       ),
     ),
   )

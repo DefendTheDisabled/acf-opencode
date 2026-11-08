@@ -1,7 +1,7 @@
 export * as AcfInterlink from "./service.js"
 
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
-import { Cause, Clock, Context, DateTime, Effect, Exit, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, Context, DateTime, Effect, Exit, Layer, RcMap, Schema, Stream } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
@@ -926,6 +926,14 @@ const make = (settings: Settings) =>
         ...(decided.type === "noop" ? { closed: false } : { closed: true }),
       }
     })
+    /**
+     * Whether the session's Location is built or booting, read without loading it: the same probe the global Instance
+     * binding uses (`effect/app-node-builder.ts:16`), taken from the map this service holds, so it does not depend on
+     * where the node is built. The Location-scoped binding has no `live` (`location-services.ts:87-92`).
+     */
+    const loaded = (session: SessionSchema.Info) =>
+      RcMap.has(locations.rcMap, LocationServiceMap.canonical(session.location))
+
     /** CP-102 P-2 with the services it reads; a session or agent gone meanwhile keeps the stored facts. */
     const readIdentity = (session: SessionSchema.Info) =>
       ProfileIdentity.read(session.id).pipe(
@@ -2086,7 +2094,7 @@ const make = (settings: Settings) =>
       for (const holder of holders) {
         const session = yield* store.get(holder.id)
         if (session === undefined) continue
-        if (instances.live !== undefined && !(yield* instances.live(session))) continue
+        if (!(yield* loaded(session))) continue
         yield* replyTool(holder.id)
       }
       // Wake each idle recipient of an input this boot admitted, under the wake rule (§2.5).
@@ -2151,7 +2159,7 @@ const make = (settings: Settings) =>
         for (const holder of holders) {
           const session = yield* store.get(holder.id)
           if (session === undefined) continue
-          if (instances.live !== undefined && !(yield* instances.live(session))) continue
+          if (!(yield* loaded(session))) continue
           yield* replyTool(holder.id)
         }
       }).pipe(
@@ -2186,7 +2194,7 @@ const make = (settings: Settings) =>
       catalog,
       preflight,
       start,
-      live: (session) => (instances.live === undefined ? Effect.succeed(true) : instances.live(session)),
+      live: loaded,
       resume,
       byCall,
       row,

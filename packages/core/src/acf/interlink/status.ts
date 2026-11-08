@@ -157,12 +157,15 @@ const active = Effect.fnUntraced(function* (
       return `- ${InterlinkIdentity.label(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))} · profile not verified (project not loaded)`
     const read = yield* service.inspect(session).pipe(Effect.option)
     const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
-    // An unknown profile is shown with its reason (catalog-unavailable: the project did not load completely).
+    // An unknown profile is shown with its reason. A loaded project whose plugin or configuration scan is incomplete
+    // (CP-102's inventory guard) reads catalog-unavailable: told apart from a cold one, which is never loaded here.
     const profile =
       identity.profile.state === "known"
         ? ` · profile ${identity.profile.alias}`
         : identity.profile.state === "unknown"
-          ? ` · profile not verified (${identity.profile.reason})`
+          ? identity.profile.reason === "catalog-unavailable"
+            ? " · profile not verified (project loaded, but its plugins or configuration did not load completely)"
+            : ` · profile not verified (${identity.profile.reason})`
           : ""
     return `- ${InterlinkIdentity.label(identity)} · ${state} · last activity ${ago(now, updated(session))}${profile}`
   })
