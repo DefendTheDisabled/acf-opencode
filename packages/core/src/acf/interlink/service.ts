@@ -480,14 +480,10 @@ const make = (settings: Settings) =>
         .where(and(eq(Table.id, id), inArray(Table.admitted, live)))
         .run()
         .pipe(Effect.orDie)
-      const closed = yield* db
-        .update(Table)
-        .set({ state: "closed", reason: "undeliverable", time_closed: at })
-        .where(and(eq(Table.id, id), eq(Table.kind, "task"), eq(Table.state, OPEN)))
-        .returning(closing)
-        .get()
-        .pipe(Effect.orDie)
-      if (closed !== undefined) yield* record(closed.recipient, [closed])
+      yield* closeTasks(
+        { state: "closed", reason: "undeliverable", time_closed: at },
+        and(eq(Table.id, id), eq(Table.kind, "task")),
+      )
     })
 
     /**
@@ -768,6 +764,48 @@ const make = (settings: Settings) =>
       )
     })
 
+    /**
+     * Closes the open tasks `where` selects and stores their measurements: the shape of every closure but a return.
+     * `where` selects one recipient's tasks; `state = open` is added here, so a closure that lost a race writes nothing.
+     */
+    const closeTasks = (
+      set: { readonly state: InterlinkSql.TaskState; readonly reason?: string; readonly time_closed: number },
+      where: ReturnType<typeof and>,
+    ) =>
+      db
+        .update(Table)
+        .set(set)
+        .where(and(where, eq(Table.state, OPEN)))
+        .returning(closing)
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.tap((closed) => (closed.length === 0 ? Effect.void : record(closed[0].recipient, closed))),
+        )
+
+    /** Withdraws inputs not yet read (or only those in `from`), with their payload. */
+    const withdraw = (ids: ID | readonly ID[], from: readonly InterlinkSql.Admitted[] = live) =>
+      db
+        .update(Table)
+        .set({ admitted: "withdrawn", payload: null })
+        .where(
+          and(
+            typeof ids === "string" ? eq(Table.id, ids) : inArray(Table.id, [...ids]),
+            inArray(Table.admitted, [...from]),
+          ),
+        )
+        .run()
+        .pipe(Effect.orDie, Effect.asVoid)
+
+    /** `SessionInbox.cancel`'s own body, for a caller already in the recipient's gate; an entry already gone is fine. */
+    const cancelInbox = (sessionID: SessionID, id: ID) =>
+      bus.publish(SessionEvent.InboxCancelled, { sessionID, inboxID: id }).pipe(
+        Effect.catchDefect((defect) =>
+          defect instanceof SessionInbox.LifecycleConflict ? Effect.void : Effect.die(defect),
+        ),
+        Effect.asVoid,
+      )
+
     const answer: Interface["answer"] = Effect.fn("AcfInterlink.answer")(function* (input) {
       yield* ensure
       const task = yield* row(input.task)
@@ -922,32 +960,14 @@ const make = (settings: Settings) =>
             if (found.type !== "absent") yield* settle(task, found)
           }
           const fresh = (yield* row(task))!
-          const measurement = (yield* measured(recipient, [fresh])).get(task)!
           const at = yield* now
           // The one conditional write that decides the cancel. A return does not take this gate and may close the task
           // between the read above and this write; only the write's winner withdraws, tells or reports a closure
           // (A1-02). A losing cancel changes nothing and its receipt says the task was already closed.
-          const closeTask = db
-            .update(Table)
-            .set({
-              state: "cancelled",
-              time_closed: at,
-              ...measurement,
-              ...(close.reason === undefined ? {} : { reason: close.reason }),
-            })
-            .where(and(eq(Table.id, task), eq(Table.state, OPEN)))
-            .returning({ id: Table.id })
-            .get()
-            .pipe(
-              Effect.orDie,
-              Effect.map((won) => won !== undefined),
-            )
-          const withdraw = db
-            .update(Table)
-            .set({ admitted: "withdrawn", payload: null })
-            .where(and(eq(Table.id, task), inArray(Table.admitted, live)))
-            .run()
-            .pipe(Effect.orDie)
+          const closeTask = closeTasks(
+            { state: "cancelled", time_closed: at, ...(close.reason === undefined ? {} : { reason: close.reason }) },
+            eq(Table.id, task),
+          ).pipe(Effect.map((closed) => closed.length > 0))
           const decide = <A>(effect: Effect.Effect<A>) =>
             db.transaction(() => effect, { behavior: "immediate" }).pipe(Effect.orDie)
           const outcome = (won: boolean) => (won ? { type: "closed" as const } : { type: "noop" as const })
@@ -958,7 +978,7 @@ const make = (settings: Settings) =>
             const won = yield* decide(
               Effect.gen(function* () {
                 const won = yield* closeTask
-                if (won && !preparing) yield* withdraw
+                if (won && !preparing) yield* withdraw(task)
                 return won
               }),
             )
@@ -968,19 +988,10 @@ const make = (settings: Settings) =>
             const found = yield* presence(recipient, task)
             const won = yield* closeTask
             if (!won) return outcome(won)
-            if (found.type === "inbox") {
-              // The inbox cancellation body, inside this section, as `SessionInbox.cancel`'s own body does. The
-              // projector marks the input withdrawn; the task is already closed, so it keeps this cancel's outcome.
-              yield* bus
-                .publish(SessionEvent.InboxCancelled, { sessionID: recipient, inboxID: task })
-                .pipe(
-                  Effect.catchDefect((defect) =>
-                    defect instanceof SessionInbox.LifecycleConflict ? Effect.void : Effect.die(defect),
-                  ),
-                )
-            }
-            // Absent: removed by an undo whose reconcile has not run, so never re-admitted and nothing published.
-            yield* withdraw
+            // In the inbox: the projector marks the input withdrawn; the task is already closed, so it keeps this
+            // cancel's outcome. Absent: removed by an undo whose reconcile has not run, so nothing is published.
+            if (found.type === "inbox") yield* cancelInbox(recipient, task)
+            yield* withdraw(task)
             return outcome(won)
           }
           if (fresh.admitted === "read") {
@@ -1353,14 +1364,8 @@ const make = (settings: Settings) =>
               }
               return { row: yield* row(id) }
             }
-            const withdraw = db
-              .update(Table)
-              .set({ admitted: "withdrawn", payload: null })
-              .where(and(eq(Table.id, id), inArray(Table.admitted, live)))
-              .run()
-              .pipe(Effect.orDie)
             if (found.type === "absent") {
-              yield* withdraw
+              yield* withdraw(id)
               return { row: yield* row(id) }
             }
             if (found.type === "transcript") {
@@ -1376,15 +1381,9 @@ const make = (settings: Settings) =>
               return { row: yield* row(id), notify: notified }
             }
             if (current.state === "cancelled") {
-              // The cancellation body, in this gate, as `SessionInbox.cancel`'s own body does; no notice.
-              yield* bus
-                .publish(SessionEvent.InboxCancelled, { sessionID, inboxID: id })
-                .pipe(
-                  Effect.catchDefect((defect) =>
-                    defect instanceof SessionInbox.LifecycleConflict ? Effect.void : Effect.die(defect),
-                  ),
-                )
-              yield* withdraw
+              // Cancelled while it waited in the inbox: the cancellation body, in this gate; no notice.
+              yield* cancelInbox(sessionID, id)
+              yield* withdraw(id)
               return { row: yield* row(id) }
             }
             // Stopped: the input stays readable beside the Stop notice, with no wake.
@@ -1405,12 +1404,7 @@ const make = (settings: Settings) =>
       const create = current.payload?.create
       if (current.state !== OPEN || create === undefined || current.payload === null) {
         // Decided before its session existed (a cancel or a Stop): nothing is created, the input is withdrawn.
-        yield* db
-          .update(Table)
-          .set({ admitted: "withdrawn", payload: null })
-          .where(and(eq(Table.id, current.id), inArray(Table.admitted, live)))
-          .run()
-          .pipe(Effect.orDie)
+        yield* withdraw(current.id)
         return yield* row(current.id)
       }
       if ((yield* store.get(sessionID)) === undefined) {
@@ -1822,29 +1816,15 @@ const make = (settings: Settings) =>
           .transaction(
             () =>
               Effect.gen(function* () {
-                const closed = yield* db
-                  .update(Table)
-                  .set({ state: "closed", reason: "no return tool", time_closed: at })
-                  .where(and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
-                  .returning(closing)
-                  .all()
-                  .pipe(Effect.orDie)
+                const closed = yield* closeTasks(
+                  { state: "closed", reason: "no return tool", time_closed: at },
+                  and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+                )
                 if (closed.length === 0) return []
-                yield* record(sessionID, closed)
-                yield* db
-                  .update(Table)
-                  .set({ admitted: "withdrawn", payload: null })
-                  .where(
-                    and(
-                      inArray(
-                        Table.id,
-                        closed.map((item) => item.id),
-                      ),
-                      eq(Table.admitted, "pending"),
-                    ),
-                  )
-                  .run()
-                  .pipe(Effect.orDie)
+                yield* withdraw(
+                  closed.map((item) => item.id),
+                  ["pending"],
+                )
                 return yield* Effect.forEach(closed, (item) =>
                   item.caller === null
                     ? Effect.succeed(undefined)
@@ -1948,16 +1928,11 @@ const make = (settings: Settings) =>
               .transaction(
                 () =>
                   Effect.gen(function* () {
-                    const closed = yield* db
-                      .update(Table)
-                      .set({ state: "closed", reason: "undo", time_closed: at })
-                      .where(and(eq(Table.id, current.id), eq(Table.state, OPEN)))
-                      .returning(closing)
-                      .get()
-                      .pipe(Effect.orDie)
-                    if (closed === undefined) return undefined
-                    yield* record(sessionID, [closed])
-                    if (current.sender_session === null) return undefined
+                    const closed = yield* closeTasks(
+                      { state: "closed", reason: "undo", time_closed: at },
+                      eq(Table.id, current.id),
+                    )
+                    if (closed.length === 0 || current.sender_session === null) return undefined
                     return yield* tellOnce({
                       kind: "closed",
                       recipient: current.sender_session,
@@ -1992,15 +1967,11 @@ const make = (settings: Settings) =>
         .transaction(
           () =>
             Effect.gen(function* () {
-              const closed = yield* db
-                .update(Table)
-                .set({ state: "closed", reason: "deleted", time_closed: at })
-                .where(and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
-                .returning(closing)
-                .all()
-                .pipe(Effect.orDie)
               // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
-              yield* record(sessionID, closed)
+              const closed = yield* closeTasks(
+                { state: "closed", reason: "deleted", time_closed: at },
+                and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+              )
               yield* db
                 .update(Table)
                 .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
@@ -2059,14 +2030,7 @@ const make = (settings: Settings) =>
             () =>
               Effect.gen(function* () {
                 const decided: Notified[] = []
-                const closed = yield* db
-                  .update(Table)
-                  .set({ state: "stopped", time_closed: at })
-                  .where(and(inArray(Table.id, held), eq(Table.state, OPEN)))
-                  .returning(closing)
-                  .all()
-                  .pipe(Effect.orDie)
-                yield* record(sessionID, closed)
+                const closed = yield* closeTasks({ state: "stopped", time_closed: at }, inArray(Table.id, held))
                 for (const item of closed) {
                   if (item.caller === null) continue
                   const id = yield* notice({
@@ -2208,11 +2172,12 @@ const make = (settings: Settings) =>
       return { complete, wakes }
     })
 
-    const afterRecovery: Interface["afterRecovery"] = Effect.fn("AcfInterlink.afterRecovery")(function* (result) {
-      if (!state.ready) return
-      const wakes = new Set(result.wakes)
-      if (!result.complete) yield* stage(wakes, started.at)
-      // The reply-tool check for holders whose Location recovery loaded; any other holder is checked at its next send.
+    /**
+     * The reply-tool check (§2.7) for every holder of an open task whose Location is loaded; a cold holder is checked
+     * at its next send instead, so nothing here loads a Location. `LIVE` is the partial index's own predicate, which
+     * SQLite needs as a literal term to use that index; `kind = task AND state = open` already implies it.
+     */
+    const loadedHolders = Effect.gen(function* () {
       const holders = yield* db
         .selectDistinct({ id: Table.recipient_session })
         .from(Table)
@@ -2221,10 +2186,17 @@ const make = (settings: Settings) =>
         .pipe(Effect.orDie)
       for (const holder of holders) {
         const session = yield* store.get(holder.id)
-        if (session === undefined) continue
-        if (!(yield* loaded(session))) continue
+        if (session === undefined || !(yield* loaded(session))) continue
         yield* replyTool(holder.id)
       }
+    })
+
+    const afterRecovery: Interface["afterRecovery"] = Effect.fn("AcfInterlink.afterRecovery")(function* (result) {
+      if (!state.ready) return
+      const wakes = new Set(result.wakes)
+      if (!result.complete) yield* stage(wakes, started.at)
+      // The reply-tool check for holders whose Location recovery loaded; any other holder is checked at its next send.
+      yield* loadedHolders
       // Wake each idle recipient of an input this boot admitted, under the wake rule (§2.5).
       for (const id of wakes) {
         if (yield* execution.isActive(id)) continue
@@ -2279,19 +2251,7 @@ const make = (settings: Settings) =>
         }
         if (event.type === SessionEvent.AgentSelected.type) return yield* replyTool(event.data.sessionID)
         // Agent definitions changed in some Location: check holders whose Location is loaded.
-        if (!state.ready) return
-        const holders = yield* db
-          .selectDistinct({ id: Table.recipient_session })
-          .from(Table)
-          .where(and(sql.raw(InterlinkSql.LIVE), eq(Table.kind, "task"), eq(Table.state, OPEN)))
-          .all()
-          .pipe(Effect.orDie)
-        for (const holder of holders) {
-          const session = yield* store.get(holder.id)
-          if (session === undefined) continue
-          if (!(yield* loaded(session))) continue
-          yield* replyTool(holder.id)
-        }
+        if (state.ready) yield* loadedHolders
       }).pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
