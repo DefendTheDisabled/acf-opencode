@@ -1,10 +1,9 @@
 export * as InterlinkLifecycle from "./lifecycle.js"
 
-import { and, asc, eq, gt, inArray, sql } from "drizzle-orm"
+import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Duration, Effect, Fiber, Option } from "effect"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionNotice } from "../../session/notice.js"
-import { SessionMessageTable } from "../../session/sql.js"
 import { InterlinkSql } from "./sql.js"
 import { InterlinkText } from "./text.js"
 import {
@@ -532,49 +531,6 @@ export const make = (
       }
     })
 
-    /**
-     * Recipients whose open task's input waits in the inbox after a lost wake (OE-04). One indexed read of the open
-     * tasks admitted before this boot, then per recipient one indexed read of its idle markers after the admission
-     * (`session_message_session_type_seq_idx`). `admitted` here means in the inbox: the stage's presence reconcile has
-     * already re-admitted, under the gate, every such input a revert removed, and promotion marks an input `read` in
-     * its own transaction. The idle, revert and Stop checks are the wake loop's own.
-     */
-    const lostWakes = Effect.gen(function* () {
-      const waiting = yield* db
-        .select({ id: Table.id, recipient: Table.recipient_session, admission: Table.enqueued_seq })
-        .from(Table)
-        .where(
-          and(
-            sql.raw(InterlinkSql.LIVE),
-            eq(Table.kind, "task"),
-            eq(Table.state, OPEN),
-            eq(Table.admitted, "admitted"),
-            sql`${Table.time_created} < ${started.at}`,
-          ),
-        )
-        .all()
-        .pipe(Effect.orDie)
-      const found = new Set<SessionID>()
-      for (const item of waiting) {
-        if (found.has(item.recipient) || item.admission === null) continue
-        const since = yield* db
-          .select({ seq: SessionMessageTable.seq })
-          .from(SessionMessageTable)
-          .where(
-            and(
-              eq(SessionMessageTable.session_id, item.recipient),
-              eq(SessionMessageTable.type, "idle"),
-              gt(SessionMessageTable.seq, item.admission),
-            ),
-          )
-          .limit(1)
-          .all()
-          .pipe(Effect.orDie)
-        if (since.length === 0) found.add(item.recipient)
-      }
-      return found
-    })
-
     const afterRecovery: Interface["afterRecovery"] = Effect.fn("AcfInterlink.afterRecovery")(function* (result) {
       if (!state.ready) return
       const wakes = new Set(result.wakes)
@@ -586,13 +542,7 @@ export const make = (
       }
       // The reply-tool check for holders whose Location recovery loaded; any other holder is checked at its next send.
       yield* loadedHolders
-      // A lost wake (OE-04, pending Sean): an open task's input admitted before this boot, still in its recipient's
-      // inbox, with no run of that recipient since. Its admission's wake was taken in memory (§2.5), and native restart
-      // resumes only sessions with an execution claim, so a crash between the two leaves it waiting with no signal.
-      // Any run since the admission ended with an idle marker, and then native has already decided what waits: a Stop
-      // or a failure leaves queued input until new input arrives, and this does not override that.
-      for (const item of yield* lostWakes) wakes.add(item)
-      // Wake each idle recipient of an input this boot admitted or found waiting, under the wake rule (§2.5).
+      // Wake each idle recipient of an input this boot admitted, under the wake rule (§2.5).
       for (const id of wakes) {
         if (yield* execution.isActive(id)) continue
         const session = yield* store.get(id)
