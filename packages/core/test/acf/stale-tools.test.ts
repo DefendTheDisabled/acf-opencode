@@ -560,6 +560,55 @@ it.effect("overlapping scans complete their own snapshots; an old winner only ca
   ),
 )
 
+it.effect("boundary capture and full fallback use the same window across a concurrent completed compaction", () =>
+  Effect.gen(function* () {
+    const run = (baseline: boolean) =>
+      scope(
+        Effect.gen(function* () {
+          const f = yield* seed()
+          yield* start(f.bus)
+          yield* running(f.bus)
+          const reader = baseline ? full(f.store) : f.store
+          const events: unknown[] = []
+          const publishing: Bus.Interface = {
+            ...f.bus,
+            publish: (...args) => {
+              if (args[0].type === SessionEvent.Tool.Failed.type) events.push(args[1])
+              return f.bus.publish(...args)
+            },
+          }
+          const latest = SessionHistory.latestCompaction
+          const gate = { armed: true }
+          const stub = spyOn(SessionHistory, "latestCompaction").mockImplementation((...args) =>
+            Effect.gen(function* () {
+              const boundary = yield* latest(...args)
+              if (gate.armed) {
+                gate.armed = false
+                yield* f.bus.publish(SessionEvent.Compaction.Started, { sessionID: id, reason: "auto" })
+                yield* f.bus.publish(SessionEvent.Compaction.Ended, {
+                  sessionID: id,
+                  reason: "auto",
+                  model,
+                  text: "concurrent summary",
+                  cost: ended.cost,
+                  tokens,
+                })
+              }
+              return boundary
+            }),
+          )
+          yield* settleStaleTools(reader, publishing, id).pipe(Effect.ensuring(Effect.sync(() => stub.mockRestore())))
+          yield* f.db.delete(SessionMessageTable).where(eq(SessionMessageTable.type, "compaction")).run()
+          yield* settleStaleTools(reader, publishing, id)
+          return events
+        }),
+      )
+    const expected = yield* run(true)
+    expect(expected).toHaveLength(1)
+    expect(yield* run(false)).toEqual(expected)
+  }),
+)
+
 it.effect("transfer differential: same ID replacement has a new life and unfinished assistants survive", () =>
   Effect.gen(function* () {
     const run = (baseline: boolean) =>

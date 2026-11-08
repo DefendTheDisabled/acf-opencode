@@ -314,8 +314,10 @@ export const staleToolPredicate = sql`case when exists (
 export const staleTools = Effect.fn("SessionHistory.staleTools")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
+  /** A prepared reader reuses its observed window; null is an observed absence, not a fresh lookup. */
+  boundary?: { readonly seq: number } | null,
 ) {
-  const compaction = yield* latestCompaction(db, sessionID, "latest")
+  const compaction = boundary === undefined ? yield* latestCompaction(db, sessionID, "latest") : boundary
   const rows = yield* db
     .select()
     .from(SessionMessageTable)

@@ -21,7 +21,12 @@ import { Money } from "@opencode/schema/money"
 import { eq } from "drizzle-orm"
 
 const out = process.argv[2]
-if (!out || !out.replaceAll("\\", "/").endsWith("/cp097-stale-local/micro.json"))
+if (
+  !out ||
+  !["/cp097-stale-local/micro.json", "/cp097-stale-local/micro-final.json"].some((suffix) =>
+    out.replaceAll("\\", "/").endsWith(suffix),
+  )
+)
   throw new Error("Exact aggregate destination required")
 const id = Session.ID.make("ses_micro")
 const agent = Agent.ID.make("build")

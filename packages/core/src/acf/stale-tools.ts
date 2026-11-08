@@ -103,7 +103,7 @@ export function make(db: DB) {
       : undefined
     // Recover only statement failures, never the original query, decoder, or publications.
     const messages = yield* rows === undefined
-      ? SessionHistory.staleTools(db, sessionID)
+      ? SessionHistory.staleTools(db, sessionID, boundary ?? null)
       : SessionHistory.decodeMessageRows(db, rows)
     const once = { done: false }
     return {
