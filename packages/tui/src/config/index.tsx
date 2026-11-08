@@ -191,6 +191,11 @@ export const Info = Schema.Struct({
       permissions: Schema.optional(Schema.Literals(["prompt", "autoaccept"])).annotate({
         description: "Prompt for permission requests or accept them automatically",
       }),
+      // ACF CP-ocp-104 §2.4.
+      pending_asks: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Show permission questions waiting in other sessions above the prompt, to answer from any view (default false)",
+      }),
     }),
   ).annotate({ description: "Session transcript presentation settings" }),
   tabs: Schema.optional(

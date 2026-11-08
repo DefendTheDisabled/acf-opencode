@@ -23,6 +23,7 @@ import {
   type ThemeMode,
 } from "@opentui/core"
 import { RouteProvider, useRoute } from "./context/route"
+import { syncActiveRequests } from "./context/pending-requests"
 import {
   Switch,
   Match,
@@ -546,6 +547,15 @@ function App() {
     void client.api.session
       .environment({ sessionID: session.id, variables: terminalEnvironment.variables })
       .catch(toast.error)
+  })
+  // ACF CP-ocp-104 §2.4: with the asks list on, the questions of every active session are synced for the life of the
+  // application, not only while the Open dialog is mounted, so they reach whatever view is open. A question asked
+  // while this client was disconnected is re-read on reconnection: the client drops every cached read when the
+  // connection is lost (client/src/solid/data.ts, its connection-status effect), and this effect then runs again.
+  const pendingAsks = createMemo(() => config.data.session?.pending_asks === true)
+  createEffect(() => {
+    if (!pendingAsks() || client.connection.status() !== "connected") return
+    syncActiveRequests(data)
   })
   const [layout, updateLayout] = useStorage().store<{ verticalTabsWidth?: number }>("layout", {
     initial: { verticalTabsWidth: SESSION_SIDEBAR_WIDTH },
