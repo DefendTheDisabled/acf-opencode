@@ -122,6 +122,12 @@ export const refusal = {
     `Agent "${agent}" has model profiles (${aliases.join(", ")}); choose one with model_profile, not model.`,
   unprofiled: (agent: string) => `Agent "${agent}" has no model profiles; model_profile does not apply.`,
   unavailableModel: (model: string) => `Model ${model} is not available in the target project.`,
+  perTurn: (limit: number) =>
+    `You have sent ${limit} Interlink tasks and messages in this turn, the most allowed (experimental.interlink.per_turn or the agent's interlink_per_turn). End the turn or wait for replies.`,
+  resetPending: (sessionID: string) =>
+    `The exchange limit with ${sessionID} is waiting on the user's answer to a reset request; nothing more can be sent to it until then.`,
+  resetRejected: (sessionID: string) =>
+    `The user declined to reset the exchange limit with ${sessionID}; nothing more can be sent to it in this turn.`,
 }
 
 /** The kind word in a label line. */
@@ -152,6 +158,21 @@ export const notice = {
   cancelled: (task: string, reason?: string) =>
     `Task ${task} was cancelled by its caller; no answer is needed.${reason ? ` Reason: ${reason}` : ""}`,
   undeliverable: (task: string) => `Task ${task} could not be delivered: its recipient no longer exists.`,
+  stopped: (task: string, at: number) =>
+    `Task ${task} was stopped by the user at ${localTime(at)}. No reply comes with this notice; its recipient may still report back when it next runs.`,
+  stoppedTasks: (tasks: readonly string[]) =>
+    `The user stopped this session. These Interlink tasks you held are now closed as stopped: ${tasks.join(", ")}. Each caller was told. You may still return any of them; a return reaches its caller.`,
+  callerStopped: (tasks: readonly string[]) =>
+    `The user stopped the session that sent you ${tasks.length === 1 ? "task" : "tasks"} ${tasks.join(", ")}. ${tasks.length === 1 ? "It stays" : "They stay"} open; a return still reaches that session and wakes it.`,
+  recipientDeleted: (task: string) => `Task ${task} is closed: its recipient session was deleted.`,
+  callerDeleted: (task: string) =>
+    `Task ${task} is cancelled: the session that sent it was deleted. No answer is needed.`,
+  undone: (task: string) => `Task ${task} is closed: the user undid it in the recipient's session.`,
+  noReturnTool: (task: string) =>
+    `Task ${task} is closed: its recipient can no longer use Interlink, so it cannot return it.`,
+  withdrawn: (task: string) => `Task ${task} was withdrawn by the user before its recipient read it.`,
+  deliveredBeforeRestart: (id: string) =>
+    `Your interlink call shows as failed after a restart, but it was delivered as ${id}; do not resend it.`,
 }
 
 export const receipt = {

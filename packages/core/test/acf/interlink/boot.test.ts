@@ -1,0 +1,293 @@
+// CP-ocp-103 slice A3, module side (§2.10, §2.14): the boot stage and its bound, lost admissions, decided notices,
+// the receipt check, a new-session task a crash left before its session, and a malformed row that must not stall
+// native delivery. The `process.ts` wiring is a late seam; these call the stage and the after-recovery step directly.
+import { beforeEach, describe, expect } from "bun:test"
+import { and, eq, sql } from "drizzle-orm"
+import { Effect } from "effect"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
+import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SessionSchema } from "@opencode/core/session/schema"
+import { SessionInboxTable } from "@opencode/core/session/sql"
+import { call, disabled, enabled, execution, location, metadata, party, withDir, withSettings } from "./harness"
+
+const Table = InterlinkSql.InterlinkTable
+const unbounded = withSettings({ bootStageMs: -1 })
+
+beforeEach(() => {
+  execution.running.clear()
+  execution.wakes.length = 0
+})
+
+const rowOf = (id: string) =>
+  Database.Service.use(({ db }) =>
+    db
+      .select()
+      .from(Table)
+      .where(eq(Table.id, id as SessionMessage.ID))
+      .get()
+      .pipe(Effect.orDie),
+  )
+
+const inbox = (sessionID: Session.ID) => Session.Service.use((sessions) => sessions.inbox(sessionID))
+
+const texts = (sessionID: Session.ID) =>
+  inbox(sessionID).pipe(
+    Effect.map((items) =>
+      items.flatMap((item) => (item.type === "synthetic" || item.type === "user" ? [item.payload.text] : [])),
+    ),
+  )
+
+/** A crash after the row was written and before its admission: the inbox entry never existed. */
+const loseAdmission = (recipient: Session.ID, id: string) =>
+  Database.Service.use(({ db }) =>
+    Effect.gen(function* () {
+      yield* db
+        .delete(SessionInboxTable)
+        .where(and(eq(SessionInboxTable.id, id as SessionMessage.ID), eq(SessionInboxTable.session_id, recipient)))
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .update(Table)
+        .set({ admitted: "pending", enqueued_seq: null, time_admitted: null })
+        .where(eq(Table.id, id as SessionMessage.ID))
+        .run()
+        .pipe(Effect.orDie)
+    }),
+  )
+
+const backdate = (id: string) =>
+  Database.Service.use(({ db }) =>
+    db
+      .update(Table)
+      .set({ time_created: sql`${Table.time_created} - 60000` })
+      .where(eq(Table.id, id as SessionMessage.ID))
+      .run()
+      .pipe(Effect.orDie),
+  )
+
+describe("native Interlink, boot", () => {
+  disabled.live("with no table the stage issues no query and is complete", () =>
+    Effect.gen(function* () {
+      const service = yield* AcfInterlink.Service
+      const boot = yield* service.boot
+      expect(boot.complete).toBe(true)
+      expect(boot.wakes.size).toBe(0)
+    }),
+  )
+
+  enabled.live("a lost admission is completed by the stage and woken only after recovery", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const id = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "lost" })).id
+        yield* loseAdmission(b.session.id, id)
+        yield* backdate(id)
+        execution.wakes.length = 0
+        const service = yield* AcfInterlink.Service
+        const boot = yield* service.boot
+        expect(boot.complete).toBe(true)
+        expect((yield* rowOf(id))!.admitted).toBe("admitted")
+        expect((yield* inbox(b.session.id)).map((item) => item.id)).toContain(id as SessionMessage.ID)
+        // Collected during the stage, before native recovery; woken after it.
+        expect(execution.wakes).toHaveLength(0)
+        expect([...boot.wakes]).toEqual([b.session.id])
+        yield* service.afterRecovery(boot)
+        expect(execution.wakes).toEqual([b.session.id])
+      }),
+    ),
+  )
+
+  unbounded.live("a stage past its bound fails open; the after-recovery step re-reads and finishes the work", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const id = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "late" })).id
+        yield* loseAdmission(b.session.id, id)
+        yield* backdate(id)
+        const service = yield* AcfInterlink.Service
+        const boot = yield* service.boot
+        expect(boot.complete).toBe(false)
+        expect((yield* rowOf(id))!.admitted).toBe("pending")
+        execution.wakes.length = 0
+        yield* service.afterRecovery(boot)
+        expect((yield* rowOf(id))!.admitted).toBe("admitted")
+        expect(execution.wakes).toEqual([b.session.id])
+      }),
+    ),
+  )
+
+  enabled.live("decided notices a crash left unadmitted are admitted at boot; passive ones never wake", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const id = metadata(yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "t" })).id
+        const service = yield* AcfInterlink.Service
+        const closure = (yield* service.captureStop(b.session.id, "stop-boot"))!
+        const decided = yield* closure.commit
+        // The crash came before `notify`.
+        for (const item of decided) yield* backdate(item.id)
+        expect((yield* rowOf(id))!.state).toBe("stopped")
+        execution.wakes.length = 0
+        const boot = yield* service.boot
+        expect((yield* texts(a.session.id)).some((item) => item.includes("stopped by the user"))).toBe(true)
+        expect((yield* texts(b.session.id)).some((item) => item.includes("The user stopped this session"))).toBe(true)
+        expect([...boot.wakes]).toEqual([a.session.id])
+        yield* service.afterRecovery(boot)
+        expect(execution.wakes).toEqual([a.session.id])
+      }),
+    ),
+  )
+
+  enabled.live(
+    "the receipt check tells a sender once when its part lacks the receipt, and never when it holds it",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir)
+          const a = yield* party(where, "principal")
+          const b = yield* party(where, "principal")
+          const bus = yield* Bus.Service
+          const { db } = yield* Database.Service
+          const missing = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "no part" })).id
+          const held = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "with part" })).id
+          // The second call's tool part holds its successful receipt, as the runner stores it.
+          const heldRow = (yield* rowOf(held))!
+          const part = {
+            sessionID: a.session.id,
+            assistantMessageID: heldRow.sender_message!,
+            id: heldRow.sender_call!,
+          }
+          yield* bus.publish(SessionEvent.Tool.Input.Started, { ...part, name: "interlink" })
+          yield* bus.publish(SessionEvent.Tool.Called, { ...part, input: { prompt: "with part" }, executed: true })
+          yield* bus.publish(SessionEvent.Tool.Success, {
+            ...part,
+            content: [{ type: "text", text: "Accepted" }],
+            metadata: { id: held },
+            executed: true,
+          })
+          // A crash after admission and before the receipt reached either result.
+          yield* db
+            .update(Table)
+            .set({ receipted: false })
+            .where(sql`${Table.id} IN (${missing}, ${held})`)
+            .run()
+            .pipe(Effect.orDie)
+          yield* backdate(missing)
+          yield* backdate(held)
+          const service = yield* AcfInterlink.Service
+          yield* service.afterRecovery(yield* service.boot)
+          const told = (yield* texts(a.session.id)).filter((item) => item.includes("do not resend it"))
+          expect(told).toHaveLength(1)
+          expect(told[0]).toContain(missing)
+          expect((yield* rowOf(missing))!.receipted).toBe(true)
+          expect((yield* rowOf(held))!.receipted).toBe(true)
+          // A second boot finds nothing left to check.
+          yield* service.afterRecovery(yield* service.boot)
+          expect((yield* texts(a.session.id)).filter((item) => item.includes("do not resend it"))).toHaveLength(1)
+          // Rows written after this boot started are left to their own calls.
+          const fresh = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "after boot" })).id
+          yield* db.update(Table).set({ receipted: false }).where(eq(Table.id, fresh as SessionMessage.ID)).run().pipe(Effect.orDie)
+          yield* service.afterRecovery({ complete: false, wakes: new Set() })
+          expect((yield* rowOf(fresh))!.receipted).toBe(false)
+        }),
+      ),
+  )
+
+  enabled.live("a new-session task a crash left before its session is created and admitted at boot", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        // Any send creates the table; then the crashed start's row, written before its session.
+        yield* call(a, "interlink", { sessionID: b.session.id, prompt: "warm" })
+        const { db } = yield* Database.Service
+        const id = SessionMessage.ID.create()
+        const sessionID = SessionSchema.ID.create()
+        const prior = (yield* db.select().from(Table).all().pipe(Effect.orDie))[0]
+        yield* db
+          .insert(Table)
+          .values({
+            id,
+            schema_version: InterlinkSql.SCHEMA_VERSION,
+            kind: "task",
+            sender_session: a.session.id,
+            sender_message: prior.sender_message,
+            sender_call: "call_crashed",
+            sender_identity: prior.sender_identity,
+            recipient_session: sessionID,
+            created: true,
+            payload: {
+              ...prior.payload!,
+              type: "user",
+              text: "[Interlink task · from principal · task] \nstart over there",
+              delivery: "queue",
+              create: { location: where, agent: "principal" },
+            },
+            admitted: "pending",
+            state: "open",
+            followups: 0,
+            receipted: false,
+            time_created: Date.now() - 60000,
+          })
+          .run()
+          .pipe(Effect.orDie)
+        const service = yield* AcfInterlink.Service
+        const boot = yield* service.boot
+        const created = yield* Session.Service.use((sessions) => sessions.get(sessionID))
+        expect(created.parentID).toBeUndefined()
+        const row = (yield* rowOf(id))!
+        expect(row.admitted).toBe("admitted")
+        expect(row.created_at).not.toBeNull()
+        expect((yield* inbox(sessionID)).map((item) => [item.id, item.type, item.delivery])).toEqual([
+          [id, "user", "queue"],
+        ])
+        expect(boot.wakes.has(sessionID)).toBe(true)
+      }),
+    ),
+  )
+
+  enabled.live("a malformed Interlink row never stalls native delivery of the input with its ID (ISC 87)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        yield* call(a, "interlink", { sessionID: b.session.id, prompt: "warm" })
+        const sessions = yield* Session.Service
+        yield* sessions.synthetic({ sessionID: b.session.id, text: "native input", resume: false })
+        const native = (yield* sessions.inbox(b.session.id)).find(
+          (item) => item.type === "synthetic" && item.payload.text === "native input",
+        )!
+        const { db } = yield* Database.Service
+        // A row with this ID whose JSON cannot be decoded.
+        yield* db
+          .run(
+            sql`INSERT INTO _acf_interlink (id, schema_version, kind, recipient_session, created, payload, admitted, followups, time_created) VALUES (${native.id}, 1, 'message', ${b.session.id}, 0, 'not json {', 'admitted', 0, 0)`,
+          )
+          .pipe(Effect.orDie)
+        // Promote everything waiting: the native input is delivered, and the projector's UPDATE decodes nothing.
+        const bus = yield* Bus.Service
+        while (((yield* SessionInbox.promote(db, bus, b.session.id, "input")) ?? 0) > 0) {}
+        const delivered = yield* sessions.messages({ sessionID: b.session.id })
+        expect(delivered.some((message) => message.id === native.id)).toBe(true)
+        const status = yield* db
+          .all<{ admitted: string }>(sql`SELECT admitted FROM _acf_interlink WHERE id = ${native.id}`)
+          .pipe(Effect.orDie)
+        expect(status[0].admitted).toBe("read")
+      }),
+    ),
+  )
+})

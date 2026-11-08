@@ -4,6 +4,8 @@ import { sql } from "drizzle-orm"
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
 import type { AcfOrigin } from "@opencode/schema/acf-origin"
+import type { Location } from "@opencode/schema/location"
+import type { Model } from "@opencode/schema/model"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { Database } from "../../database/database.js"
@@ -12,6 +14,12 @@ import type { Database } from "../../database/database.js"
 // venue and never at construction. No foreign key to sessions: a deletion must close tasks and tell the other party.
 
 type DB = Database.Interface["db"]
+
+/**
+ * The rows boot may have work for (§2.14): an input not yet read, an open task, or a sender row whose receipt was
+ * never returned. A partial index over exactly this predicate keeps the idle boot to one indexed query.
+ */
+export const LIVE = "(admitted IN ('pending', 'admitted') OR (kind = 'task' AND state = 'open') OR receipted = 0)"
 
 export const SCHEMA_VERSION = 1
 
@@ -38,6 +46,12 @@ export interface Payload {
   readonly delivery: "steer" | "queue"
   /** Whether admission wakes an idle recipient. Passive stored notices never do. */
   readonly wake: boolean
+  /** A new session's first task: what boot needs to create the session if a crash came before it (§2.14). */
+  readonly create?: {
+    readonly location: Location.Ref
+    readonly agent: string
+    readonly model?: Model.Ref
+  }
 }
 
 export const InterlinkTable = sqliteTable(
@@ -73,6 +87,11 @@ export const InterlinkTable = sqliteTable(
     time_admitted: integer(),
     time_read: integer(),
     time_closed: integer(),
+    /**
+     * A sender row's tool call returned its receipt: `false` until then, `null` for harness notices. Only rows left
+     * `false` by a crash are receipt-checked at boot (§2.14), so the check never rescans settled history.
+     */
+    receipted: integer({ mode: "boolean" }),
   },
   (table) => [
     index("_acf_interlink_recipient_state_idx").on(table.recipient_session, table.state),
@@ -80,17 +99,19 @@ export const InterlinkTable = sqliteTable(
     index("_acf_interlink_recipient_admitted_idx").on(table.recipient_session, table.admitted),
     index("_acf_interlink_task_idx").on(table.task),
     uniqueIndex("_acf_interlink_sender_call_idx").on(table.sender_session, table.sender_message, table.sender_call),
+    index("_acf_interlink_live_idx").on(table.id).where(sql.raw(LIVE)),
   ],
 )
 export type Row = typeof InterlinkTable.$inferSelect
 
 const statements = [
-  "CREATE TABLE IF NOT EXISTS _acf_interlink (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, notice TEXT, task TEXT, sender_session TEXT, sender_message TEXT, sender_call TEXT, sender_identity TEXT, recipient_session TEXT NOT NULL, created INTEGER NOT NULL, created_at INTEGER, payload TEXT, admitted TEXT NOT NULL, admitted_reason TEXT, enqueued_seq INTEGER, read_seq INTEGER, state TEXT, reason TEXT, return_id TEXT, followups INTEGER NOT NULL, ends INTEGER, models TEXT, stop_intent TEXT, time_created INTEGER NOT NULL, time_admitted INTEGER, time_read INTEGER, time_closed INTEGER)",
+  "CREATE TABLE IF NOT EXISTS _acf_interlink (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, notice TEXT, task TEXT, sender_session TEXT, sender_message TEXT, sender_call TEXT, sender_identity TEXT, recipient_session TEXT NOT NULL, created INTEGER NOT NULL, created_at INTEGER, payload TEXT, admitted TEXT NOT NULL, admitted_reason TEXT, enqueued_seq INTEGER, read_seq INTEGER, state TEXT, reason TEXT, return_id TEXT, followups INTEGER NOT NULL, ends INTEGER, models TEXT, stop_intent TEXT, time_created INTEGER NOT NULL, time_admitted INTEGER, time_read INTEGER, time_closed INTEGER, receipted INTEGER)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_recipient_state_idx ON _acf_interlink(recipient_session, state)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_sender_state_idx ON _acf_interlink(sender_session, state)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_recipient_admitted_idx ON _acf_interlink(recipient_session, admitted)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_task_idx ON _acf_interlink(task)",
   "CREATE UNIQUE INDEX IF NOT EXISTS _acf_interlink_sender_call_idx ON _acf_interlink(sender_session, sender_message, sender_call)",
+  `CREATE INDEX IF NOT EXISTS _acf_interlink_live_idx ON _acf_interlink(id) WHERE ${LIVE}`,
 ]
 
 /** Creates the table and its indexes; idempotent. Called only from the managed venue's first write. */

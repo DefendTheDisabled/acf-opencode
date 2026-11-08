@@ -15,6 +15,7 @@ import { Permission } from "../../permission.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
 import { InterlinkIdentity } from "./identity.js"
+import type { InterlinkLimits } from "./limits.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
@@ -110,6 +111,8 @@ export const Plugin = {
         return yield* fail(InterlinkText.refusal.denied(recipientID))
       const read = yield* service.inspect(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       if (read.missing) return yield* fail(InterlinkText.refusal.unknownAgent(recipientID, recipient.agent ?? ""))
+      // §2.7: a send to a holder that can no longer see the tool closes the tasks it holds.
+      if (!read.reachable) yield* service.replyTool(recipient.id, false)
       if (kind === "task" && !read.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
       if (profile.state === "unknown")
@@ -118,13 +121,13 @@ export const Plugin = {
       return { recipient, identity: read.identity, resources }
     })
 
-    /** The send's assertion over all its resources, which may ask, then the recheck in the same loaded Location. */
-    const authorize = Effect.fnUntraced(function* (
+    /** The send's assertion over all its resources, which may ask (§2.11). */
+    const authorize = (
       context: Tool.Context,
       checked: Effect.Success<ReturnType<typeof target>>,
       kind: "task" | "message",
-    ) {
-      yield* ctx.permission.assert({
+    ) =>
+      ctx.permission.assert({
         sessionID: context.sessionID,
         agent: context.agent,
         action: InterlinkText.action,
@@ -132,7 +135,32 @@ export const Plugin = {
         source: source(context),
         metadata: { kind, target: InterlinkIdentity.format(checked.identity) },
       })
-      // A fresh read of the session and its loaded Location: the selection may have moved while the ask waited.
+
+    /**
+     * §2.13 the pair-limit reset ask: native Allow once or Reject, with no `save`. Its default is ask; a configured
+     * allow resets without asking, and a deny is Q3's plain refusal.
+     */
+    const resetAsk = (context: Tool.Context, resources: readonly string[]) => (info: InterlinkLimits.Ask) =>
+      ctx.permission.assert({
+        sessionID: context.sessionID,
+        agent: context.agent,
+        action: InterlinkText.resetAction,
+        resources: [...resources],
+        source: source(context),
+        metadata: {
+          interlink_reset: {
+            pair: [...info.pair],
+            count: info.count,
+            limit: info.limit,
+            since: info.since,
+            sender: info.sender,
+            recent: info.recent.map((item) => ({ ...item })),
+          },
+        },
+      })
+
+    /** After any ask, a fresh read of the session and its loaded Location: the selection may have moved meanwhile. */
+    const recheck = Effect.fnUntraced(function* (checked: Effect.Success<ReturnType<typeof target>>) {
       const current = yield* service.session(checked.recipient.id)
       if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(checked.recipient.id))
       const again = yield* service.inspect(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
@@ -268,15 +296,21 @@ export const Plugin = {
       if (model !== undefined && !read.available.has(`${model.providerID}/${model.id}`))
         return yield* fail(InterlinkText.refusal.unavailableModel(`${model.providerID}/${model.id}`))
       // 4–5. Create the root session and admit the first task.
+      // A new pair: only the per-turn limit applies; the task counts as the pair's first exchange (§2.13).
       const receipt = yield* service
-        .start({
-          sender,
-          location: where,
-          agent: read.agent.id,
-          ...(model === undefined ? {} : { model }),
-          prompt: input.prompt,
-          description: input.description,
-        })
+        .counted(
+          { sender: context.sessionID },
+          () => Effect.void,
+          service.start({
+            sender,
+            location: where,
+            agent: read.agent.id,
+            ...(model === undefined ? {} : { model }),
+            prompt: input.prompt,
+            description: input.description,
+          }),
+          (value) => value,
+        )
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       return accepted(receipt, context.sessionID, `${read.agent.id} (new session ${receipt.recipient})`)
     })
@@ -347,17 +381,24 @@ export const Plugin = {
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         if (closing !== undefined)
           return accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
-        // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return).
+        // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return); its row is written only
+        // after the counted gates pass (Fresh R3).
+        const caller = yield* service.session(task.sender_session!)
         const receipt = yield* service
-          .deliver({
-            kind: "message",
-            sender,
-            recipient: task.sender_session!,
-            task: task.id,
-            prompt: input.prompt,
-            description: input.description,
-            delivery: input.delivery,
-          })
+          .counted(
+            { sender: context.sessionID, recipient: task.sender_session! },
+            resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
+            service.deliver({
+              kind: "message",
+              sender,
+              recipient: task.sender_session!,
+              task: task.id,
+              prompt: input.prompt,
+              description: input.description,
+              delivery: input.delivery,
+            }),
+            (value) => value,
+          )
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         return accepted(receipt, context.sessionID, receipt.recipient, InterlinkText.receipt.asMessage(task.id))
       }
@@ -376,17 +417,23 @@ export const Plugin = {
         const party = yield* service.session(other)
         if (party === undefined) return yield* fail(InterlinkText.refusal.recipientGone(other))
         if (party.parentID !== undefined) return yield* fail(InterlinkText.refusal.subagentRecipient(other))
+        // Authorized by the task, but still a counted message (§2.13).
         const receipt = yield* service
-          .deliver({
-            kind: "message",
-            sender,
-            recipient: other,
-            task: task.id,
-            prompt: input.prompt,
-            description: input.description,
-            delivery: input.delivery,
-            followup: isCaller && task.state === "open",
-          })
+          .counted(
+            { sender: context.sessionID, recipient: other },
+            resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
+            service.deliver({
+              kind: "message",
+              sender,
+              recipient: other,
+              task: task.id,
+              prompt: input.prompt,
+              description: input.description,
+              delivery: input.delivery,
+              followup: isCaller && task.state === "open",
+            }),
+            (value) => value,
+          )
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         return accepted(receipt, context.sessionID, receipt.recipient)
       }
@@ -398,18 +445,28 @@ export const Plugin = {
       if (input.sessionID === undefined) return yield* fail(InterlinkText.refusal.target)
 
       const checked = yield* target(context, input.sessionID, kind)
-      const identityNow = yield* authorize(context, checked, kind)
-      const receipt = yield* service
-        .deliver({
-          kind,
-          sender,
-          recipient: checked.recipient.id,
-          prompt: input.prompt,
-          description: input.description,
-          delivery: input.delivery,
-        })
+      yield* authorize(context, checked, kind)
+      // §2.13 counted gates, then the recheck after any ask (§2.11), then admission.
+      const sent = yield* service
+        .counted(
+          { sender: context.sessionID, recipient: checked.recipient.id },
+          resetAsk(context, checked.resources),
+          Effect.gen(function* () {
+            const identityNow = yield* recheck(checked)
+            const receipt = yield* service.deliver({
+              kind,
+              sender,
+              recipient: checked.recipient.id,
+              prompt: input.prompt!,
+              description: input.description,
+              delivery: input.delivery,
+            })
+            return { receipt, identityNow }
+          }),
+          (value) => value.receipt,
+        )
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-      return accepted(receipt, context.sessionID, InterlinkIdentity.format(identityNow))
+      return accepted(sent.receipt, context.sessionID, InterlinkIdentity.format(sent.identityNow))
     })
 
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
@@ -430,7 +487,15 @@ export const Plugin = {
         description: InterlinkText.description,
         input: Input,
         output: Schema.String,
-        execute,
+        // The receipt reached the tool's result: boot's receipt check no longer needs this row (§2.14).
+        execute: (input: Input, context: Tool.Context) =>
+          execute(input, context).pipe(
+            Effect.tap((done) =>
+              done.metadata.id === undefined || done.metadata.kind === "cancel"
+                ? Effect.void
+                : service.confirm(done.metadata.id as AcfInterlink.ID),
+            ),
+          ),
       })
       editor.add({
         name: InterlinkText.statusName,

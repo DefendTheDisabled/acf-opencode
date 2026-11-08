@@ -19,6 +19,7 @@ import { KV } from "@opencode/core/kv"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
+import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { Project } from "@opencode/core/project"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
@@ -115,6 +116,9 @@ const replacements = (settings: Partial<AcfInterlink.Settings>) =>
 
 export const enabled = testEffect(AppNodeBuilder.build(nodes, replacements({ enabled: true })))
 export const disabled = testEffect(AppNodeBuilder.build(nodes, replacements({})))
+/** An enabled graph with other limits, for the §2.13 and §2.14 tests. */
+export const withSettings = (settings: Partial<AcfInterlink.Settings>) =>
+  testEffect(AppNodeBuilder.build(nodes, replacements({ enabled: true, ...settings })))
 
 export const allow = [{ action: "interlink", resource: "*", effect: "allow" }]
 
@@ -220,3 +224,38 @@ export const metadata = (result: { readonly metadata?: Record<string, unknown> }
       acf_interlink: Schema.Struct({ sessions: Schema.Array(Schema.String) }),
     }),
   )(result.metadata)
+
+/** The session ends a native turn: an idle marker, as a finished execution writes one. */
+export const idle = Effect.fn("InterlinkTest.idle")(function* (sessionID: Session.ID) {
+  const bus = yield* Bus.Service
+  yield* bus.publish(SessionEvent.Execution.Started, { sessionID })
+  yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID })
+})
+
+/** Waits for the session Location's pending permission request, as a user would see it. */
+export const asked = (scoped: Party["scoped"], action?: string) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const pending = yield* Permission.Service.use((permission) => permission.list()).pipe(Effect.provide(scoped))
+      const found = pending.find((item) => action === undefined || item.action === action)
+      if (found !== undefined) return found
+      yield* Effect.sleep("5 millis")
+    }
+    return yield* Effect.die(new Error("no permission request was raised"))
+  })
+
+export const pendingAsks = (scoped: Party["scoped"]) =>
+  Permission.Service.use((permission) => permission.list()).pipe(Effect.provide(scoped))
+
+export const reply = (scoped: Party["scoped"], requestID: Permission.ID, decision: Permission.Reply) =>
+  Permission.Service.use((permission) => permission.reply({ requestID, reply: decision })).pipe(Effect.provide(scoped))
+
+/** Waits until a condition holds, for effects the service's committed-stream subscriber takes after a commit. */
+export const eventually = <E, R>(check: Effect.Effect<boolean, E, R>) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      if (yield* check) return
+      yield* Effect.sleep("5 millis")
+    }
+    return yield* Effect.die(new Error("condition did not hold"))
+  })

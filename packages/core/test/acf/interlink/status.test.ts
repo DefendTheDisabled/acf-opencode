@@ -306,34 +306,32 @@ describe("native Interlink, session_status (§2.7)", () => {
       }),
     ),
   )
-  enabled.live(
-    "report groups tasks by the returning model and counts follow-ups, unreturned closes and turn ends",
-    () =>
-      withDir((dir) =>
-        Effect.gen(function* () {
-          const where = yield* location(dir)
-          const a = yield* party(where, "principal")
-          const b = yield* party(where, "principal")
-          const send = (prompt: string) =>
-            call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt }).pipe(
-              Effect.map((result) => metadata(result).id),
-            )
-          const plain = yield* send("plain")
-          const followed = yield* send("followed")
-          const dropped = yield* send("dropped")
-          yield* call(a, "interlink", { task: followed, prompt: "and this" })
-          yield* call(b, "interlink", { kind: "return", task: plain, prompt: "done" })
-          yield* call(b, "interlink", { kind: "return", task: followed, prompt: "done too" })
-          yield* call(a, "interlink", { cancel: dropped })
-          const report = text(yield* call(a, "session_status", { mode: "report" }))
-          expect(report).toContain("parent: 2 task(s)")
-          expect(report).toContain("- returned without a follow-up: 1; after one or more: 1")
-          expect(report).toContain("- turns ended before return: 0:2")
-          expect(report).toMatch(/- median time to return: \d+s/)
-          // A close that is not a return has no returning model.
-          expect(report).toContain("unknown model: 1 task(s)")
-          expect(report).toContain("- cancelled: 1; stopped: 0")
-        }),
-      ),
+  enabled.live("report groups tasks by the model acting at the return or close; counts follow-ups and turn ends", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const send = (prompt: string) =>
+          call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt }).pipe(
+            Effect.map((result) => metadata(result).id),
+          )
+        const plain = yield* send("plain")
+        const followed = yield* send("followed")
+        const dropped = yield* send("dropped")
+        yield* call(a, "interlink", { task: followed, prompt: "and this" })
+        yield* call(b, "interlink", { kind: "return", task: plain, prompt: "done" })
+        yield* call(b, "interlink", { kind: "return", task: followed, prompt: "done too" })
+        yield* call(a, "interlink", { cancel: dropped })
+        const report = text(yield* call(a, "session_status", { mode: "report" }))
+        // A cancel's model is the one its issuing row served (§2.12): here the caller's.
+        expect(report).toContain("parent: 3 task(s)")
+        expect(report).toContain("- returned without a follow-up: 1; after one or more: 1")
+        expect(report).toContain("- turns ended before return: 0:2")
+        expect(report).toMatch(/- median time to return: \d+s/)
+        expect(report).toContain("- cancelled: 1; stopped: 0")
+        expect(report).not.toContain("unknown model")
+      }),
+    ),
   )
 })

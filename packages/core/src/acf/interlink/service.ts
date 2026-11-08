@@ -1,7 +1,7 @@
 export * as AcfInterlink from "./service.js"
 
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
-import { Cause, Clock, Context, DateTime, Effect, Layer, Schema } from "effect"
+import { Cause, Clock, Context, DateTime, Effect, Exit, Layer, Schema, Stream } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
@@ -29,6 +29,7 @@ import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "../../
 import { SessionStore } from "../../session/store.js"
 import { Tool } from "../../tool.js"
 import { InterlinkIdentity } from "./identity.js"
+import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./sql.js"
 import { InterlinkText } from "./text.js"
 
@@ -273,11 +274,78 @@ export interface Interface {
   readonly closedTasks: () => Effect.Effect<readonly Row[]>
   /** The exact text of a task's prompt or return, from a named retained source, or undefined when none remains. */
   readonly text: (id: ID) => Effect.Effect<string | undefined>
+  /**
+   * §2.13 counted gates for one send, in order: the per-turn limit, a rejected-turn latch, a pending reset ask and
+   * the pair limit, whose reset ask `ask` raises. `send` runs only after they pass; a send that then fails gives its
+   * slot back. With no `recipient` (a send that starts a new session) only the per-turn limit applies.
+   */
+  readonly counted: <A, E, R>(
+    input: { readonly sender: SessionID; readonly recipient?: SessionID; readonly perTurn?: number },
+    ask: (info: InterlinkLimits.Ask) => Effect.Effect<void, E, R>,
+    send: Effect.Effect<A, E | Refused, R>,
+    receiptOf: (value: A) => Receipt,
+  ) => Effect.Effect<A, E | Refused, R>
+  /** The sender's tool call returned its receipt; boot's receipt check skips the row from now on (§2.14). */
+  readonly confirm: (id: ID) => Effect.Effect<void>
+  /**
+   * §2.7 reply tool withdrawn: when a session holding open tasks would no longer be shown `interlink`, its open
+   * tasks close `closed (no return tool)`, inputs still `pending` are withdrawn and each caller is told once.
+   * `reachable` is passed when the caller has just checked it; otherwise it is read in the loaded Location.
+   */
+  readonly replyTool: (sessionID: SessionID, reachable?: boolean) => Effect.Effect<void>
+  /** §2.10 presence reconcile for one session, in its inbox gate; returns the inputs it re-admitted. */
+  readonly reconcile: (sessionID: SessionID) => Effect.Effect<readonly ID[]>
+  /** §2.8 deletion rules for a deleted session, as a recipient and as a caller. */
+  readonly deleted: (sessionID: SessionID) => Effect.Effect<void>
+  /**
+   * §2.8 item 1: the Stop capture. A read that takes no lock or gate and writes nothing. `undefined` when the stopped
+   * session holds no open task and sent none: an empty capture writes nothing and forks nothing.
+   */
+  readonly captureStop: (sessionID: SessionID, stopID: string) => Effect.Effect<StopClosure | undefined>
+  /** §2.14 boot step 1, bounded by `boot_stage_ms`: never longer than its bound, failing open. */
+  readonly boot: Effect.Effect<Boot>
+  /** §2.14 boot step 3, after native recovery: finish what the stage did not reach, then wake re-admitted inputs. */
+  readonly afterRecovery: (boot: Boot) => Effect.Effect<void>
+}
+
+/** A Stop's closure, in its two parts (§2.8 item 4). */
+export interface StopClosure {
+  readonly held: readonly ID[]
+  readonly sent: readonly ID[]
+  /**
+   * One conditional transaction on Interlink's own table, taking no lock: open held tasks close `stopped`, and the
+   * notices are decided only for what it closed or what is still open. Returns the decided notices.
+   */
+  readonly commit: Effect.Effect<readonly Notified[]>
+  /** Admits the decided notices, each in its recipient's own section. */
+  readonly notify: (decided: readonly Notified[]) => Effect.Effect<void>
+}
+
+export interface Notified {
+  readonly recipient: SessionID
+  readonly id: ID
+}
+
+export interface Boot {
+  /** Whether the stage reached every row before its bound. */
+  readonly complete: boolean
+  /** Sessions with an input this boot admitted that would wake them: woken after recovery when idle (§2.14). */
+  readonly wakes: ReadonlySet<SessionID>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/Interlink") {}
 
 const OPEN: InterlinkSql.TaskState = "open"
+
+/** The committed native events the service acts on after they commit (§2.8, §2.10, §2.13). */
+const watched = [
+  SessionEvent.InboxEnqueued,
+  SessionEvent.InboxCancelled,
+  SessionEvent.Deleted,
+  SessionEvent.RevertEvent.Committed,
+  SessionEvent.AgentSelected,
+  Agent.Event.Updated,
+] as const
 const live: readonly InterlinkSql.Admitted[] = ["pending", "admitted"]
 
 const make = (settings: Settings) =>
@@ -384,7 +452,7 @@ const make = (settings: Settings) =>
      * Admission inside the recipient's inbox gate (§2.5). Only the gate's unlocked primitives run here; the section is
      * a row read, a presence lookup and at most one admission. The caller holds the Stop ordering lock.
      */
-    const admitInGate = (recipient: SessionID, id: ID) =>
+    const admitInGate = (recipient: SessionID, id: ID, collect?: Set<SessionID>) =>
       SessionInbox.serialized(
         recipient,
         Effect.gen(function* () {
@@ -437,20 +505,24 @@ const make = (settings: Settings) =>
           }
           const after = yield* presence(recipient, id)
           if (after.type !== "absent") yield* settle(id, after)
-          // The wake rule (§2.5): taken in the admission's own section, never deferred.
+          // The wake rule (§2.5): taken in the admission's own section, never deferred. A passive notice never wakes.
+          // Boot collects instead, and wakes after native recovery (§2.14).
+          // wake is the row's own decision: false exactly for a passive stored notice (`notice`).
           if (
             payload.wake &&
-            marker === undefined &&
             after.type === "inbox" &&
             !session.revert &&
             !(yield* state.ordering.stopped(recipient))
-          )
-            yield* execution.wake(recipient)
+          ) {
+            if (collect === undefined) yield* execution.wake(recipient)
+            else collect.add(recipient)
+          }
           return yield* row(id)
         }),
       )
 
-    const admitUnder = (recipient: SessionID, id: ID) => state.ordering.withLock(admitInGate(recipient, id))
+    const admitUnder = (recipient: SessionID, id: ID, collect?: Set<SessionID>) =>
+      state.ordering.withLock(admitInGate(recipient, id, collect))
 
     const receipt = (current: Row | undefined, repeated: boolean, closed?: boolean) =>
       current === undefined
@@ -542,6 +614,7 @@ const make = (settings: Settings) =>
               admitted: "pending",
               state: input.kind === "task" ? OPEN : null,
               followups: 0,
+              receipted: false,
               time_created: at,
             })
             if (input.followup && input.task !== undefined)
@@ -645,6 +718,7 @@ const make = (settings: Settings) =>
                 }),
                 admitted: "pending",
                 followups: 0,
+                receipted: false,
                 time_created: at,
               })
               return true
@@ -657,6 +731,24 @@ const make = (settings: Settings) =>
       return yield* receipt(admitted, false, true)
     })
 
+    /** Whether a notice of this kind about this task was already decided for this recipient. */
+    const told = Effect.fnUntraced(function* (task: ID, kind: InterlinkSql.Notice, recipient: SessionID) {
+      const found = yield* db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(
+          and(
+            eq(Table.task, task),
+            eq(Table.kind, "notice"),
+            eq(Table.notice, kind),
+            eq(Table.recipient_session, recipient),
+          ),
+        )
+        .get()
+        .pipe(Effect.orDie)
+      return found !== undefined
+    })
+
     /** A harness notice row, decided once; its ID is allocated with the decision. */
     const notice = Effect.fnUntraced(function* (input: {
       readonly kind: InterlinkSql.Notice
@@ -665,6 +757,8 @@ const make = (settings: Settings) =>
       readonly text: string
       /** A passive stored notice: always steered, never waking, never a turn. */
       readonly passive: boolean
+      /** The Stop that decided it. */
+      readonly stop?: string
     }) {
       const at = yield* now
       const id = SessionMessage.ID.create()
@@ -693,9 +787,106 @@ const make = (settings: Settings) =>
         },
         admitted: "pending",
         followups: 0,
+        ...(input.stop === undefined ? {} : { stop_intent: input.stop }),
         time_created: at,
       })
       return id
+    })
+
+    /** Tells a party once: the notice is decided only if none of its kind exists for that task and recipient. */
+    const tellOnce = Effect.fnUntraced(function* (input: Parameters<typeof notice>[0]) {
+      if (yield* told(input.task, input.kind, input.recipient)) return undefined
+      return { recipient: input.recipient, id: yield* notice(input) } satisfies Notified
+    })
+
+    const admitAll = (decided: readonly (Notified | undefined)[], collect?: Set<SessionID>) =>
+      Effect.forEach(
+        decided.filter((item) => item !== undefined),
+        (item) => Effect.uninterruptible(admitUnder(item.recipient, item.id, collect)),
+        { discard: true },
+      )
+
+    /**
+     * §2.8 cancel, classified and acted on in the recipient's gate from the row and the current native presence.
+     * Used by a caller's own cancel and by a caller's deletion; `notify` is the text a recipient that already read the
+     * task is told.
+     */
+    const withdrawIn = Effect.fnUntraced(function* (
+      task: ID,
+      close: { readonly reason?: string; readonly models?: readonly string[] },
+      notify: string,
+    ) {
+      const first = yield* row(task)
+      if (first === undefined) return { type: "noop" as const }
+      const recipient = first.recipient_session
+      return yield* SessionInbox.serialized(
+        recipient,
+        Effect.gen(function* () {
+          const current = yield* row(task)
+          if (current === undefined || current.state !== OPEN) return { type: "noop" as const }
+          const at = yield* now
+          if (current.admitted === "pending") {
+            const found = yield* presence(recipient, task)
+            if (found.type !== "absent") yield* settle(task, found)
+          }
+          const fresh = (yield* row(task))!
+          const closeTask = db
+            .update(Table)
+            .set({
+              state: "cancelled",
+              time_closed: at,
+              ...(close.reason === undefined ? {} : { reason: close.reason }),
+              ...(close.models === undefined ? {} : { models: [...(fresh.models ?? []), ...close.models] }),
+            })
+            .where(and(eq(Table.id, task), eq(Table.state, OPEN)))
+            .run()
+            .pipe(Effect.orDie)
+          const withdraw = db
+            .update(Table)
+            .set({ admitted: "withdrawn", payload: null })
+            .where(and(eq(Table.id, task), inArray(Table.admitted, live)))
+            .run()
+            .pipe(Effect.orDie)
+          if (fresh.admitted === "pending") {
+            // No inbox entry. A new session's first task still under preparation is decided as a task only: the
+            // first-task step settles its input from native presence (§2.4).
+            const preparing = fresh.created && fresh.payload?.type === "user"
+            yield* db
+              .transaction(() => (preparing ? closeTask : closeTask.pipe(Effect.andThen(withdraw))), {
+                behavior: "immediate",
+              })
+              .pipe(Effect.orDie)
+            return { type: "closed" as const }
+          }
+          if (fresh.admitted === "admitted") {
+            const found = yield* presence(recipient, task)
+            yield* closeTask
+            if (found.type === "inbox") {
+              // The inbox cancellation body, inside this section, as `SessionInbox.cancel`'s own body does. The
+              // projector marks the input withdrawn; the task is already closed, so it keeps this cancel's outcome.
+              yield* bus
+                .publish(SessionEvent.InboxCancelled, { sessionID: recipient, inboxID: task })
+                .pipe(
+                  Effect.catchDefect((defect) =>
+                    defect instanceof SessionInbox.LifecycleConflict ? Effect.void : Effect.die(defect),
+                  ),
+                )
+              yield* withdraw
+              return { type: "closed" as const }
+            }
+            // Removed by an undo whose reconcile has not run: never re-admitted, nothing published.
+            yield* withdraw
+            return { type: "closed" as const }
+          }
+          if (fresh.admitted === "read") {
+            yield* closeTask
+            const id = yield* notice({ kind: "cancelled", recipient, task, text: notify, passive: false })
+            return { type: "notify" as const, decided: { recipient, id } satisfies Notified }
+          }
+          yield* closeTask
+          return { type: "closed" as const }
+        }),
+      )
     })
 
     const cancel: Interface["cancel"] = Effect.fn("AcfInterlink.cancel")(function* (input) {
@@ -705,80 +896,16 @@ const make = (settings: Settings) =>
         return yield* new Refused({ message: InterlinkText.refusal.unknownTask(input.task) })
       if (task.sender_session !== input.sender.sessionID)
         return yield* new Refused({ message: InterlinkText.refusal.notCaller(input.task) })
-      const recipient = task.recipient_session
-      // Classified and acted on in the recipient's gate, from the row and the current native presence (§2.8).
+      // §2.12: the model acting at a cancel is the one its issuing row served, when that row establishes it.
+      const served = input.sender.identity.served
       const decided = yield* Effect.uninterruptible(
-        SessionInbox.serialized(
-          recipient,
-          Effect.gen(function* () {
-            const current = yield* row(input.task)
-            if (current === undefined || current.state !== OPEN) return { type: "noop" as const, current }
-            const at = yield* now
-            if (current.admitted === "pending") {
-              const found = yield* presence(recipient, input.task)
-              if (found.type !== "absent") yield* settle(input.task, found)
-            }
-            const fresh = (yield* row(input.task))!
-            const close = db
-              .update(Table)
-              .set({ state: "cancelled", time_closed: at })
-              .where(and(eq(Table.id, input.task), eq(Table.state, OPEN)))
-              .run()
-              .pipe(Effect.orDie)
-            const withdraw = db
-              .update(Table)
-              .set({ admitted: "withdrawn", payload: null })
-              .where(and(eq(Table.id, input.task), inArray(Table.admitted, live)))
-              .run()
-              .pipe(Effect.orDie)
-            if (fresh.admitted === "pending") {
-              // No inbox entry. A new session's first task still under preparation is decided as a task only: the
-              // first-task step settles its input from native presence (§2.4).
-              const preparing = fresh.created && fresh.payload?.type === "user"
-              yield* db
-                .transaction(() => (preparing ? close : close.pipe(Effect.andThen(withdraw))), {
-                  behavior: "immediate",
-                })
-                .pipe(Effect.orDie)
-              return { type: "closed" as const }
-            }
-            if (fresh.admitted === "admitted") {
-              const found = yield* presence(recipient, input.task)
-              yield* close
-              if (found.type === "inbox") {
-                // The inbox cancellation body, inside this section, as `SessionInbox.cancel`'s own body does. The
-                // projector marks the input withdrawn; the task is already closed, so it keeps this cancel's outcome.
-                yield* bus
-                  .publish(SessionEvent.InboxCancelled, { sessionID: recipient, inboxID: input.task })
-                  .pipe(
-                    Effect.catchDefect((defect) =>
-                      defect instanceof SessionInbox.LifecycleConflict ? Effect.void : Effect.die(defect),
-                    ),
-                  )
-                yield* withdraw
-                return { type: "closed" as const }
-              }
-              // Removed by an undo whose reconcile has not run: never re-admitted, nothing published.
-              yield* withdraw
-              return { type: "closed" as const }
-            }
-            if (fresh.admitted === "read") {
-              yield* close
-              const id = yield* notice({
-                kind: "cancelled",
-                recipient,
-                task: input.task,
-                text: InterlinkText.notice.cancelled(input.task, input.reason),
-                passive: false,
-              })
-              return { type: "notify" as const, id }
-            }
-            yield* close
-            return { type: "closed" as const }
-          }),
+        withdrawIn(
+          input.task,
+          { models: served.state === "known" ? [served.model.id] : [] },
+          InterlinkText.notice.cancelled(input.task, input.reason),
         ),
       )
-      if (decided.type === "notify") yield* Effect.uninterruptible(admitUnder(recipient, decided.id))
+      if (decided.type === "notify") yield* admitAll([decided.decided])
       const after = yield* receipt(yield* row(input.task), false)
       return {
         ...after,
@@ -787,7 +914,6 @@ const make = (settings: Settings) =>
         ...(decided.type === "noop" ? { closed: false } : { closed: true }),
       }
     })
-
     const inspect: Interface["inspect"] = Effect.fn("AcfInterlink.inspect")(function* (session) {
       const projectInfo = (yield* projectService.list({ archived: true })).find((item) => item.id === session.projectID)
       return yield* Effect.gen(function* () {
@@ -1040,7 +1166,7 @@ const make = (settings: Settings) =>
      * §2.4 step 5.4: the first task's settlement from native presence, under the Stop ordering lock and in the new
      * session's gate. A Stop or a cancel during the prompt's preparation decided the task; this settles the input.
      */
-    const settleFirst = (sessionID: SessionID, id: ID) =>
+    const settleFirst = (sessionID: SessionID, id: ID, collect?: Set<SessionID>) =>
       state.ordering.withLock(
         SessionInbox.serialized(
           sessionID,
@@ -1060,8 +1186,10 @@ const make = (settings: Settings) =>
                 session !== undefined &&
                 !session.revert &&
                 !(yield* state.ordering.stopped(sessionID))
-              )
-                yield* execution.wake(sessionID)
+              ) {
+                if (collect === undefined) yield* execution.wake(sessionID)
+                else collect.add(sessionID)
+              }
               return { row: yield* row(id) }
             }
             const withdraw = db
@@ -1130,10 +1258,19 @@ const make = (settings: Settings) =>
         sender_identity: input.sender.identity,
         recipient_session: sessionID,
         created: true,
-        payload: { ...payload, type: "user" },
+        payload: {
+          ...payload,
+          type: "user",
+          create: {
+            location: input.location,
+            agent: input.agent,
+            ...(input.model === undefined ? {} : { model: input.model }),
+          },
+        },
         admitted: "pending",
         state: OPEN,
         followups: 0,
+        receipted: false,
         time_created: at,
       })
       const written = yield* row(id)
@@ -1290,6 +1427,692 @@ const make = (settings: Settings) =>
       return field(part.state.input, "prompt")
     })
 
+    // ---- §2.13 limits -------------------------------------------------------------------------------------------
+
+    const limits = InterlinkLimits.make(settings.pairLimit)
+
+    /** The session's latest idle marker: the boundary of its current native turn (§2.13). */
+    const lastIdle = (sessionID: SessionID) =>
+      db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "idle")))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+
+    /**
+     * Counted sends (tasks and messages that were not refused) a session made in its current turn: those whose
+     * issuing assistant row comes after its latest idle marker, by transcript position.
+     */
+    const sentSince = (sender: SessionID, seq: number) =>
+      state.ready
+        ? db
+            .select({ count: sql<number>`count(*)` })
+            .from(Table)
+            .innerJoin(
+              SessionMessageTable,
+              and(eq(SessionMessageTable.id, Table.sender_message), eq(SessionMessageTable.session_id, sender)),
+            )
+            .where(
+              and(
+                eq(Table.sender_session, sender),
+                inArray(Table.kind, ["task", "message"]),
+                sql`${Table.admitted} != 'undeliverable'`,
+                sql`${SessionMessageTable.seq} > ${seq}`,
+              ),
+            )
+            .get()
+            .pipe(
+              Effect.orDie,
+              Effect.map((result) => result?.count ?? 0),
+            )
+        : Effect.succeed(0)
+
+    /**
+     * How the reset ask ended. An explicit Reject is a decline (a defect, ending the step) or a decline with feedback;
+     * a no-reply decline, an interruption or anything else is not a Reject and leaves no latch (GPT M-07).
+     */
+    const outcome = (exit: Exit.Exit<unknown, unknown>): "allowed" | "rejected" | "other" => {
+      if (Exit.isSuccess(exit)) return "allowed"
+      const error = Cause.squash(exit.cause)
+      if (error instanceof Permission.DeclinedError) return "rejected"
+      const tagged = typeof error === "object" && error !== null ? (error as { _tag?: unknown; error?: unknown }) : {}
+      if (tagged._tag === "Tool.Error" && tagged.error instanceof Permission.CorrectedError) return "rejected"
+      return "other"
+    }
+
+    const gates: Interface["counted"] = (input, ask, send, receiptOf) =>
+      Effect.gen(function* () {
+        const idle = yield* lastIdle(input.sender)
+        const perTurn = input.perTurn ?? settings.perTurn
+        if ((yield* sentSince(input.sender, idle?.seq ?? -1)) >= perTurn)
+          return yield* new Refused({ message: InterlinkText.refusal.perTurn(perTurn) })
+        const turn = String(idle?.seq ?? -1)
+        const at = yield* now
+        const recipient = input.recipient
+        if (recipient === undefined) {
+          // A send that starts a new session: its pair is new, so the task is that pair's first exchange.
+          const value = yield* send
+          const sent = receiptOf(value)
+          if (
+            !sent.repeated &&
+            limits.enter({ sender: input.sender, recipient: sent.recipient, turn, at }).type === "pass"
+          )
+            limits.record(input.sender, sent.recipient, { id: sent.id, kind: sent.kind, from: input.sender, at })
+          return value
+        }
+        const gate = limits.enter({ sender: input.sender, recipient, turn, at })
+        if (gate.type === "rejected")
+          return yield* new Refused({ message: InterlinkText.refusal.resetRejected(recipient) })
+        if (gate.type === "asking")
+          return yield* new Refused({ message: InterlinkText.refusal.resetPending(recipient) })
+        if (gate.type === "ask")
+          yield* ask({
+            pair: [input.sender, recipient],
+            count: gate.count,
+            limit: limits.limit,
+            since: gate.since,
+            sender: input.sender,
+            recent: gate.recent,
+          }).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => limits.settle({ sender: input.sender, recipient, turn, at, outcome: outcome(exit) })),
+            ),
+          )
+        const value = yield* send.pipe(Effect.onError(() => Effect.sync(() => limits.release(input.sender, recipient))))
+        const sent = receiptOf(value)
+        if (sent.repeated) limits.release(input.sender, recipient)
+        else limits.record(input.sender, recipient, { id: sent.id, kind: sent.kind, from: input.sender, at })
+        return value
+      })
+
+    const confirm: Interface["confirm"] = (id) =>
+      state.ready
+        ? db
+            .update(Table)
+            .set({ receipted: true })
+            .where(and(eq(Table.id, id), eq(Table.receipted, false)))
+            .run()
+            .pipe(Effect.orDie, Effect.asVoid)
+        : Effect.void
+
+    // ---- §2.7 reply tool withdrawn -----------------------------------------------------------------------------
+
+    const holding = (sessionID: SessionID) =>
+      db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(and(eq(Table.recipient_session, sessionID), eq(Table.state, OPEN), eq(Table.kind, "task")))
+        .all()
+        .pipe(Effect.orDie)
+
+    const replyTool: Interface["replyTool"] = Effect.fn("AcfInterlink.replyTool")(function* (sessionID, reachable) {
+      if (!state.ready) return
+      if ((yield* holding(sessionID)).length === 0) return
+      const sees =
+        reachable ??
+        (yield* Effect.gen(function* () {
+          const session = yield* store.get(sessionID)
+          // A deleted holder is handled by the deletion rules.
+          if (session === undefined) return true
+          return yield* inspect(session).pipe(
+            Effect.map((read) => !read.missing && read.reachable),
+            // A Location that cannot be read now is not evidence the tool was withdrawn.
+            Effect.orElseSucceed(() => true),
+          )
+        }))
+      if (sees) return
+      const at = yield* now
+      // In the holder's gate, so no admission of these inputs falls between the decision and the withdrawal.
+      const decided = yield* SessionInbox.serialized(
+        sessionID,
+        db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const closed = yield* db
+                  .update(Table)
+                  .set({ state: "closed", reason: "no return tool", time_closed: at })
+                  .where(and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+                  .returning({ id: Table.id, caller: Table.sender_session })
+                  .all()
+                  .pipe(Effect.orDie)
+                if (closed.length === 0) return []
+                yield* db
+                  .update(Table)
+                  .set({ admitted: "withdrawn", payload: null })
+                  .where(
+                    and(
+                      inArray(
+                        Table.id,
+                        closed.map((item) => item.id),
+                      ),
+                      eq(Table.admitted, "pending"),
+                    ),
+                  )
+                  .run()
+                  .pipe(Effect.orDie)
+                return yield* Effect.forEach(closed, (item) =>
+                  item.caller === null
+                    ? Effect.succeed(undefined)
+                    : tellOnce({
+                        kind: "unanswerable",
+                        recipient: item.caller,
+                        task: item.id,
+                        text: InterlinkText.notice.noReturnTool(item.id),
+                        passive: false,
+                      }),
+                )
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie),
+      )
+      yield* admitAll(decided)
+    })
+
+    // ---- §2.10 presence reconcile ------------------------------------------------------------------------------
+
+    const reconcileIn = Effect.fnUntraced(function* (sessionID: SessionID, collect?: Set<SessionID>) {
+      if (!state.ready) return [] as ID[]
+      const result = yield* SessionInbox.serialized(
+        sessionID,
+        Effect.gen(function* () {
+          const readmitted: ID[] = []
+          const decided: Notified[] = []
+          const session = yield* store.get(sessionID)
+          if (session === undefined) return { readmitted, decided }
+          // Re-admit: still `admitted` (not read, not withdrawn) yet absent from both inbox and transcript, so a
+          // revert deleted it. Once, under its original ID, in original order.
+          const admitted = yield* db
+            .select()
+            .from(Table)
+            .where(and(eq(Table.recipient_session, sessionID), eq(Table.admitted, "admitted")))
+            .orderBy(asc(Table.enqueued_seq))
+            .all()
+            .pipe(Effect.orDie)
+          for (const current of admitted) {
+            if ((yield* presence(sessionID, current.id)).type !== "absent") continue
+            const payload = current.payload
+            if (payload === null) {
+              yield* undeliverable(current.id, "no stored input")
+              continue
+            }
+            const marker = SessionNotice.marker(payload.metadata)
+            const item =
+              payload.type === "user"
+                ? {
+                    type: "user" as const,
+                    payload: SessionInbox.UserPayload.make({ text: payload.text, metadata: payload.metadata }),
+                    delivery: payload.delivery,
+                  }
+                : {
+                    type: "synthetic" as const,
+                    payload: SessionInbox.SyntheticPayload.make({
+                      text: payload.text,
+                      description: payload.description,
+                      metadata: payload.metadata,
+                    }),
+                    delivery: marker === undefined ? payload.delivery : ("steer" as const),
+                  }
+            const ok = yield* inbox.admit({ id: current.id, sessionID, item }).pipe(
+              Effect.as(true),
+              Effect.catchTag("SessionInbox.LifecycleConflict", () => Effect.succeed(false)),
+            )
+            if (!ok) {
+              yield* undeliverable(current.id, "conflicting input")
+              continue
+            }
+            const after = yield* presence(sessionID, current.id)
+            if (after.type !== "inbox") continue
+            yield* db
+              .update(Table)
+              .set({ enqueued_seq: after.seq })
+              .where(and(eq(Table.id, current.id), eq(Table.admitted, "admitted")))
+              .run()
+              .pipe(Effect.orDie)
+            readmitted.push(current.id)
+            if (collect !== undefined && payload.wake && !session.revert) collect.add(sessionID)
+          }
+          // Close: an open task whose read input is gone from the transcript was undone.
+          const reads = yield* db
+            .select()
+            .from(Table)
+            .where(
+              and(
+                eq(Table.recipient_session, sessionID),
+                eq(Table.kind, "task"),
+                eq(Table.state, OPEN),
+                eq(Table.admitted, "read"),
+              ),
+            )
+            .all()
+            .pipe(Effect.orDie)
+          for (const current of reads) {
+            if ((yield* presence(sessionID, current.id)).type !== "absent") continue
+            const at = yield* now
+            const told = yield* db
+              .transaction(
+                () =>
+                  Effect.gen(function* () {
+                    const closed = yield* db
+                      .update(Table)
+                      .set({ state: "closed", reason: "undo", time_closed: at })
+                      .where(and(eq(Table.id, current.id), eq(Table.state, OPEN)))
+                      .returning({ id: Table.id })
+                      .get()
+                      .pipe(Effect.orDie)
+                    if (closed === undefined || current.sender_session === null) return undefined
+                    return yield* tellOnce({
+                      kind: "closed",
+                      recipient: current.sender_session,
+                      task: current.id,
+                      text: InterlinkText.notice.undone(current.id),
+                      passive: false,
+                    })
+                  }),
+                { behavior: "immediate" },
+              )
+              .pipe(Effect.orDie)
+            if (told !== undefined) decided.push(told)
+          }
+          return { readmitted, decided }
+        }),
+      )
+      yield* admitAll(result.decided, collect)
+      return result.readmitted
+    })
+
+    const reconcile: Interface["reconcile"] = (sessionID) => reconcileIn(sessionID)
+
+    // ---- §2.8 deletion -------------------------------------------------------------------------------------------
+
+    const deleted: Interface["deleted"] = Effect.fn("AcfInterlink.deleted")(function* (sessionID) {
+      limits.drop(sessionID)
+      if (!state.ready) return
+      const at = yield* now
+      // A recipient deleted: its open tasks close `closed (deleted)`, unread inputs become undeliverable with the
+      // payload cleared, and the callers are told.
+      const decided = yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const closed = yield* db
+                .update(Table)
+                .set({ state: "closed", reason: "deleted", time_closed: at })
+                .where(and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+                .returning({ id: Table.id, caller: Table.sender_session })
+                .all()
+                .pipe(Effect.orDie)
+              yield* db
+                .update(Table)
+                .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
+                .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
+                .run()
+                .pipe(Effect.orDie)
+              return yield* Effect.forEach(closed, (item) =>
+                item.caller === null || item.caller === sessionID
+                  ? Effect.succeed(undefined)
+                  : tellOnce({
+                      kind: "closed",
+                      recipient: item.caller,
+                      task: item.id,
+                      text: InterlinkText.notice.recipientDeleted(item.id),
+                      passive: false,
+                    }),
+              )
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+      // A caller deleted: its open tasks are cancelled as by a cancel; a recipient that already read one is told.
+      const sent = yield* db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(and(eq(Table.sender_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+        .all()
+        .pipe(Effect.orDie)
+      const withdrawn = yield* Effect.forEach(sent, (item) =>
+        Effect.uninterruptible(
+          withdrawIn(item.id, { reason: "caller deleted" }, InterlinkText.notice.callerDeleted(item.id)),
+        ).pipe(Effect.map((result) => (result.type === "notify" ? result.decided : undefined))),
+      )
+      yield* admitAll([...decided, ...withdrawn])
+    })
+
+    // ---- §2.8 Stop capture ---------------------------------------------------------------------------------------
+
+    const captureStop: Interface["captureStop"] = Effect.fn("AcfInterlink.captureStop")(function* (sessionID, stopID) {
+      if (!state.ready) return undefined
+      const openBy = (column: typeof Table.recipient_session | typeof Table.sender_session) =>
+        db
+          .select({ id: Table.id })
+          .from(Table)
+          .where(and(eq(column, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((rows) => rows.map((item) => item.id)),
+          )
+      const held = yield* openBy(Table.recipient_session)
+      const sent = yield* openBy(Table.sender_session)
+      if (held.length === 0 && sent.length === 0) return undefined
+      const commit = Effect.gen(function* () {
+        const at = yield* now
+        return yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const decided: Notified[] = []
+                const closed =
+                  held.length === 0
+                    ? []
+                    : yield* db
+                        .update(Table)
+                        .set({ state: "stopped", time_closed: at, stop_intent: stopID })
+                        .where(and(inArray(Table.id, held), eq(Table.state, OPEN)))
+                        .returning({ id: Table.id, caller: Table.sender_session })
+                        .all()
+                        .pipe(Effect.orDie)
+                for (const item of closed) {
+                  if (item.caller === null) continue
+                  const id = yield* notice({
+                    kind: "stopped",
+                    recipient: item.caller,
+                    task: item.id,
+                    text: InterlinkText.notice.stopped(item.id, at),
+                    passive: false,
+                    stop: stopID,
+                  })
+                  decided.push({ recipient: item.caller, id })
+                }
+                if (closed.length > 0) {
+                  const id = yield* notice({
+                    kind: "stopped-tasks",
+                    recipient: sessionID,
+                    task: closed[0].id,
+                    text: InterlinkText.notice.stoppedTasks(closed.map((item) => item.id)),
+                    passive: true,
+                    stop: stopID,
+                  })
+                  decided.push({ recipient: sessionID, id })
+                }
+                // Tasks the stopped session sent change no state; each recipient gets one passive notice (S-7).
+                const still =
+                  sent.length === 0
+                    ? []
+                    : yield* db
+                        .select({ id: Table.id, recipient: Table.recipient_session })
+                        .from(Table)
+                        .where(and(inArray(Table.id, sent), eq(Table.state, OPEN)))
+                        .all()
+                        .pipe(Effect.orDie)
+                const byRecipient = new Map<SessionID, ID[]>()
+                for (const item of still)
+                  byRecipient.set(item.recipient, [...(byRecipient.get(item.recipient) ?? []), item.id])
+                for (const [recipient, tasks] of byRecipient) {
+                  const id = yield* notice({
+                    kind: "caller-stopped",
+                    recipient,
+                    task: tasks[0],
+                    text: InterlinkText.notice.callerStopped(tasks),
+                    passive: true,
+                    stop: stopID,
+                  })
+                  decided.push({ recipient, id })
+                }
+                return decided
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie)
+      })
+      return { held, sent, commit, notify: (decided) => admitAll(decided) } satisfies StopClosure
+    })
+
+    // ---- §2.14 boot ------------------------------------------------------------------------------------------------
+
+    /** §2.4's remaining steps for a new-session task a crash left before its session existed. */
+    const firstAtBoot = Effect.fnUntraced(function* (current: Row, collect: Set<SessionID>) {
+      const sessionID = current.recipient_session
+      const create = current.payload?.create
+      if (current.state !== OPEN || create === undefined || current.payload === null) {
+        yield* db
+          .update(Table)
+          .set({ admitted: "withdrawn", payload: null })
+          .where(and(eq(Table.id, current.id), inArray(Table.admitted, live)))
+          .run()
+          .pipe(Effect.orDie)
+        return
+      }
+      yield* sessions
+        .create({
+          id: sessionID,
+          location: create.location,
+          agent: Agent.ID.make(create.agent),
+          ...(create.model === undefined ? {} : { model: create.model }),
+        })
+        .pipe(Effect.orDie)
+      yield* sessions
+        .prompt({
+          sessionID,
+          id: current.id,
+          text: current.payload.text,
+          metadata: current.payload.metadata,
+          delivery: "queue",
+          resume: false,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Interlink first task was not admitted at boot", { sessionID, id: current.id }).pipe(
+              Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+            ),
+          ),
+        )
+      const settled = yield* Effect.uninterruptible(settleFirst(sessionID, current.id, collect))
+      if (settled.notify !== undefined) yield* admitAll([{ recipient: sessionID, id: settled.notify }], collect)
+    })
+
+    /** §2.14 receipt check: the row's own evidence that it was admitted, against the sender's tool part. */
+    const receiptCheck = Effect.fnUntraced(function* (id: ID, collect: Set<SessionID>) {
+      const current = yield* row(id)
+      if (current === undefined || current.receipted !== false) return
+      if (current.admitted === "admitted" || current.admitted === "read") {
+        const sender = current.sender_session
+        const read =
+          current.sender_message === null || current.sender_call === null
+            ? undefined
+            : yield* toolParts(current.sender_message)
+        const part = read?.parts.find((item) => item.id === current.sender_call)
+        const success =
+          part !== undefined && part.state.status === "completed" && field(part.state.metadata, "id") === current.id
+        if (!success && sender !== null) {
+          const told = yield* tellOnce({
+            kind: "delivered-before-restart",
+            recipient: sender,
+            task: current.id,
+            text: InterlinkText.notice.deliveredBeforeRestart(current.id),
+            passive: true,
+          })
+          yield* admitAll([told], collect)
+        }
+      }
+      // A refused or still-pending input makes no receipt claim; either way the row is settled for the check.
+      if (current.admitted !== "pending") yield* confirm(current.id)
+    })
+
+    /**
+     * The stage's work in priority order: party checks and deletions; the presence reconcile and lost admissions;
+     * decided notices; the receipt check. Every step re-reads its evidence when it runs and writes conditionally, so a
+     * rerun after recovery is safe. Only rows from before this boot are touched.
+     */
+    const stage = Effect.fnUntraced(function* (collect: Set<SessionID>, before: number, deadline?: number) {
+      const late = Effect.map(Clock.currentTimeMillis, (at) => deadline !== undefined && at > deadline)
+      const rows = yield* db
+        .select()
+        .from(Table)
+        .where(and(sql.raw(InterlinkSql.LIVE), sql`${Table.time_created} < ${before}`))
+        .all()
+        .pipe(Effect.orDie)
+      if (rows.length === 0) return true
+      const uncreated = (item: Row) => item.created && item.created_at === null && item.admitted === "pending"
+      // 1. Party checks and deletions.
+      const parties = new Set<SessionID>()
+      for (const item of rows) {
+        if (item.kind !== "task" || item.state !== OPEN) continue
+        if (!uncreated(item)) parties.add(item.recipient_session)
+        if (item.sender_session !== null) parties.add(item.sender_session)
+      }
+      for (const id of parties) {
+        if (yield* late) return false
+        if ((yield* store.get(id)) === undefined) yield* deleted(id)
+      }
+      // 2. New-session tasks, the presence reconcile, then lost admissions.
+      for (const item of rows.filter(uncreated)) {
+        if (yield* late) return false
+        if ((yield* store.get(item.recipient_session)) === undefined) yield* firstAtBoot(item, collect)
+      }
+      const recipients = new Set(rows.filter((item) => item.kind !== "notice").map((item) => item.recipient_session))
+      for (const id of recipients) {
+        if (yield* late) return false
+        yield* reconcileIn(id, collect)
+        for (const item of rows.filter((entry) => entry.recipient_session === id && entry.kind !== "notice")) {
+          if (item.admitted !== "pending") continue
+          if (item.created) {
+            const created = (yield* row(item.id))?.created_at ?? null
+            if (created !== null) yield* Effect.uninterruptible(settleFirst(id, item.id, collect))
+            continue
+          }
+          yield* Effect.uninterruptible(admitUnder(id, item.id, collect))
+        }
+      }
+      // 3. Decided notices not yet admitted.
+      for (const item of rows.filter((entry) => entry.kind === "notice" && entry.admitted === "pending")) {
+        if (yield* late) return false
+        yield* Effect.uninterruptible(admitUnder(item.recipient_session, item.id, collect))
+      }
+      // 4. The receipt check.
+      for (const item of rows.filter((entry) => entry.receipted === false)) {
+        if (yield* late) return false
+        yield* receiptCheck(item.id, collect)
+      }
+      return true
+    })
+
+    const started = { at: 0 }
+
+    const boot: Interface["boot"] = Effect.gen(function* () {
+      const wakes = new Set<SessionID>()
+      started.at = yield* now
+      if (!state.ready) return { complete: true, wakes }
+      const complete = yield* stage(wakes, started.at, started.at + settings.bootStageMs).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError("Interlink boot stage failed; native recovery continues").pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                Effect.as(false),
+              ),
+        ),
+      )
+      return { complete, wakes }
+    })
+
+    const afterRecovery: Interface["afterRecovery"] = Effect.fn("AcfInterlink.afterRecovery")(function* (result) {
+      if (!state.ready) return
+      const wakes = new Set(result.wakes)
+      if (!result.complete) yield* stage(wakes, started.at)
+      // The reply-tool check for holders whose Location recovery loaded; any other holder is checked at its next send.
+      const holders = yield* db
+        .selectDistinct({ id: Table.recipient_session })
+        .from(Table)
+        .where(and(sql.raw(InterlinkSql.LIVE), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+        .all()
+        .pipe(Effect.orDie)
+      for (const holder of holders) {
+        const session = yield* store.get(holder.id)
+        if (session === undefined) continue
+        if (instances.live !== undefined && !(yield* instances.live(session))) continue
+        yield* replyTool(holder.id)
+      }
+      // Wake each idle recipient of an input this boot admitted, under the wake rule (§2.5).
+      for (const id of wakes) {
+        if (yield* execution.isActive(id)) continue
+        const session = yield* store.get(id)
+        if (session === undefined || session.revert || (yield* state.ordering.stopped(id))) continue
+        yield* execution.wake(id)
+      }
+    })
+
+    // ---- The committed-stream subscriber ----------------------------------------------------------------------
+
+    /** Steps taken after a native event commits; each failure is logged and isolated, never stalling the stream. */
+    const handle = (event: Bus.SubscribePayload<typeof watched>) =>
+      Effect.gen(function* () {
+        if (event.type === SessionEvent.InboxEnqueued.type) {
+          // A user-channel input resets that session's pair counts (§2.13); a retried admission publishes nothing.
+          const item = event.data.item
+          if (item.type !== "user") return
+          const origin = AcfOrigin.read(item.payload.metadata)
+          if (origin?.kind === "user" && origin.channel === AcfOrigin.channels.tui)
+            limits.reset(event.data.sessionID, yield* now)
+          return
+        }
+        if (event.type === SessionEvent.InboxCancelled.type) {
+          // A withdrawal by another client: the projector closed the task; its caller is told here, once (§2.8).
+          if (!state.ready) return
+          const current = yield* row(event.data.inboxID)
+          if (
+            current === undefined ||
+            current.kind !== "task" ||
+            current.state !== "cancelled" ||
+            current.reason !== "withdrawn by user" ||
+            current.sender_session === null
+          )
+            return
+          const told = yield* tellOnce({
+            kind: "closed",
+            recipient: current.sender_session,
+            task: current.id,
+            text: InterlinkText.notice.withdrawn(current.id),
+            passive: false,
+          })
+          yield* admitAll([told])
+          return
+        }
+        if (event.type === SessionEvent.Deleted.type) return yield* deleted(event.data.sessionID)
+        if (event.type === SessionEvent.RevertEvent.Committed.type) {
+          yield* reconcile(event.data.sessionID)
+          return
+        }
+        if (event.type === SessionEvent.AgentSelected.type) return yield* replyTool(event.data.sessionID)
+        // Agent definitions changed in some Location: check holders whose Location is loaded.
+        if (!state.ready) return
+        const holders = yield* db
+          .selectDistinct({ id: Table.recipient_session })
+          .from(Table)
+          .where(and(sql.raw(InterlinkSql.LIVE), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+          .all()
+          .pipe(Effect.orDie)
+        for (const holder of holders) {
+          const session = yield* store.get(holder.id)
+          if (session === undefined) continue
+          if (instances.live !== undefined && !(yield* instances.live(session))) continue
+          yield* replyTool(holder.id)
+        }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError("Interlink lifecycle step failed", { type: event.type }).pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+              ),
+        ),
+      )
+
+    yield* bus.subscribe(watched).pipe(Stream.runForEach(handle), Effect.forkScoped({ startImmediately: true }))
     return Service.of({
       enabled: settings.enabled,
       settings,
@@ -1323,6 +2146,14 @@ const make = (settings: Settings) =>
       finished,
       closedTasks,
       text,
+      counted: gates,
+      confirm,
+      replyTool,
+      reconcile,
+      deleted,
+      captureStop,
+      boot,
+      afterRecovery,
     })
   })
 
@@ -1412,6 +2243,14 @@ const disabled = Effect.gen(function* () {
     finished: () => none([]),
     closedTasks: () => none([]),
     text: () => none(undefined),
+    counted: (_input, _ask, send) => send,
+    confirm: () => Effect.void,
+    replyTool: () => Effect.void,
+    reconcile: () => none([]),
+    deleted: () => Effect.void,
+    captureStop: () => none(undefined),
+    boot: none({ complete: true, wakes: new Set() }),
+    afterRecovery: () => Effect.void,
   })
 })
 
