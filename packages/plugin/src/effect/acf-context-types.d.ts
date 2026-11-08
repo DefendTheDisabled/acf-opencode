@@ -496,6 +496,10 @@ export interface ContextOwnerConflict {
   readonly owner: string
   readonly current: string
 }
+export interface OwnsFacts {
+  /** parentID is the session's parent, undefined for a top-level session; an owner may use it to treat subagents differently. */
+  readonly parentID: Session.ID | undefined
+}
 export interface RegisterInput {
   /** Host integrity: must equal the registering plugin's stable ID. */
   readonly owner: string
@@ -505,12 +509,15 @@ export interface RegisterInput {
   /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
    * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
    * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
-   * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
-   * with no enrollment or handover. Other hooks keep their existing overrun policy.
-   * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
+   * In the enrollment path (no context row, no owner, or handed over), a late answer is used and cached with a warning
+   * while its registration and enrollment are current. In an enrolled session, a late answer is no answer:
+   * warning only, unchanged status, uncached; the session stays under its owner and a late decline never hands it over.
+   * On a throw or a still-pending async answer at the budget, a session with no context row or owner stays managed
+   * for the gate but is not enrolled for that load, and Core asks again next load. A handed-over session stays
+   * native until a current true. Other hooks keep their existing overrun policy.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement
-   * or when an import enrolls the session. */
-  readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Effect.Effect<boolean>
+   * or when an import enrolls the session. parentID is immutable, so it does not change the answer cache key. */
+  readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref, facts: OwnsFacts) => Effect.Effect<boolean>
   readonly labels?: LabelTemplate | null
   readonly hooks: OwnerHooks
 }

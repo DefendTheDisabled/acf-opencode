@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.59 at741e0f4b (corrected prepared grounds; initial dispatchb74820f0): Q-AM preRender call order, Q-AN prepared25ms timeout warning without status change, and XR-1 import-enrollment owns-cache discard; child of1b7a9c3faa without rebasing; API major1 and features unchanged",
+  "contract": "CP-ocp-097 v0.67 atbd6cbd51, Q-AR and Q-AS (Q-AR initially22856b65): Promise-form owns/five hooks return T|Promise<T>; completed late owns answers are used only on the enrollment path, while enrolled late answers are discarded; OwnsFacts.parentID is the additive fourth argument in both forms. Child ofe3cfb86bfa without rebasing; API major1/features and21 export paths unchanged",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -20,7 +20,7 @@
   "hook_contract": {
     "preRender": "Call-order documentation only: before every owned primary-request load, including first/later attempts and floor re-renders; never native/handed-over/owns-declined. Called before need not mean finished, the converse need not hold, handover may apply at any load, an unenrolled gate-managed session gets none, the context hook runs for every primary session and preRender has no attempt identity. No host attempt simulator or new field is added.",
     "prepared": "The unchanged budget is25ms. A timeout warns without changing active or failing status; a throw still fails, and a later success restores active. Core waits up to the budget before transport on the final request. Nothing prepared returns can change it, so lateness costs only the wait. Four scripted fake fixtures check each settlement at the real budget; project/floor/lifecycle timeout failures and prepared finally cleanup remain.",
-    "import_enrollment": "A successful import enrollment clears this fake session's cached owns answers; it schedules NO lifecycle callback (R2). Same-registration false-to-true runs preRender and retries reconcile only when a prior lifecycle delivery failed; the confusable import without that failure runs preRender alone. False-stays-false re-asks owns, hands over and runs neither hook. Two input keys, dry-run/refusal no-effects, no second enrollment, ordinary-commit cache retention and an already-enrolled owner's valid first import retaining cache/stamp are controlled. One fake represents one session/Location; no SDK, Harness or fixture-driver type shape changed. These are fake control fixtures, not new JSON/native-adapter cases."
+    "import_enrollment": "A successful import enrollment clears this fake session's cached owns answers; it schedules NO lifecycle callback (R2). Same-registration false-to-true runs preRender and retries reconcile only when a prior lifecycle delivery failed; the confusable import without that failure runs preRender alone. False-stays-false re-asks owns, hands over and runs neither hook. Two input keys, dry-run/refusal no-effects, no second enrollment, ordinary-commit cache retention and an already-enrolled owner's valid first import retaining cache/stamp are controlled. One fake represents one session/Location. The XR-1 delta added no SDK or driver shape; the later Q-AR/Q-AS unions and parent facts are explicitly commissioned."
   },
   "unit_applicability": "omit/non-recoverable replace/dropItem may link to a same-commit, same-author/group carrier. Stored anchorSeq remains original. Masks are structural; an unmasked linked record follows unmasked live presenting carriers through masked carrier superseders. With none reached it keeps its own anchor test. lineage(allUnretiredMetadata, population) takes flat id/kind/anchorSeq/supersedes/retired facts, including masked records, and reduces the DAG in O(records + edges). Live edges retain results keyed by absent retired carrier IDs; no retired history/body read is needed. applies(entry, population, index) is the shared unit gate; carriers also retain their own anchor bounds. In-force bodies must pass the same index as PresentOptions.lineage. Main and kept calls are separate; unlinked records, hideCarrier and owner retirement are unchanged.",
   "applicability_runtime": "contains, lineage, applies and Lineage/LineageEntry live in plugin/src/effect/acf-context.ts with no runtime imports. The Promise SDK and existing Core module paths re-export the same function objects; metadata() remains Core-only. applies takes structural unit?/anchorSeq? facts, not RecordEntry. That SDK relocation itself added or removed no export paths.",
@@ -28,7 +28,8 @@
   "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq row other than an assistant without time.completed. The old completed-tail override is a negative control through the actual dispatcher. A native in-progress row after the binding necessarily also fails settledness: its omit reports after-author and not-settled. A separate omit reaching into an empty seq gap isolates after-author alone, with no production validation change.",
   "retirement_plan": "validate().retire includes explicit roots and all reached consumers, including already-retired ones, for earlier-author attribution. validate().closure and CommitResult.closure report only newly retired consumers. Apply the internal retire plan, not the public closure report. Permanent released/content-changed stamps are unchanged.",
   "native_retirement_fixture": "content-change-overrides-owner-retirement-before-revert retains the omit o but puts it in carrier c's unit with a live text replacement p targeting the real assistant msg_text ordinal0. Owner retirement of o closes c but leaves p live. retire(p) maps in native M1cAdapter.retire to a real SessionEvent.MessageContentUpdated assistant-text rewrite, not a Retired event or an omit hash. Unit-atomic closure upgrades o/c to permanent content-changed; exact o stamp survives revert. The inspected native helper requires a live hash-bearing root and has no user-row ingress blocker on this assistant target. No product retirement policy is widened.",
-  "owns_synchronous_overrun": "For owns only, a returned answer with elapsed time greater than its budget is no answer: warn, keep status, do not cache/enroll/handover, retry next load. The fake's optional now() is a monotonic invocation-clock seam, separate from durable Snapshot.clock, defaulting to performance.now. The JSON configure action owns=overrun-false advances a mock clock past the real50ms on its first call and returns false, then true on the same registration's next call. Native adapters must move the same synchronous clock used to measure owns elapsed time; changing an unrelated asynchronous timeout clock is insufficient. Controls cover false/true and active/failing status, with/without enrollment, and false at0 and exactly50ms; other hook answers retain their existing policy. Non-elapsed controls inject a fixed invocation clock to avoid scheduler-stall dependence. The fake's warnings are test observations, not a complete native over-budget logger. No wall-clock performance claim is made.",
+  "owns_synchronous_overrun": "Q-AR narrows17.18(4): a completed late owns answer on the enrollment path (no owner/context row or handed over) is used and cached, with a warning and ordinary successful-answer status settlement; true enrolls/returns and false leaves native. In an enrolled session it remains no answer: warn, preserve status, no cache or handover, retry next load. A pending async answer at the deadline is still no answer; a fresh session stays gate-managed without enrollment, and settling the old Promise cannot retroactively decline/enroll it. Current registration and enrollment stamp are checked before settlement; changed enrollment re-asks. The optional now() is a mock invocation clock separate from durable Snapshot.clock. The existing overrun-false configure action is now a plain synchronous callback: first false after51ms, then true only if asked again. Its portable case is split into cached pre-enrollment and discarded post-enrollment cases. Controls also cover late true, handed-over return/decline, active/failing status, false at0/exactly50ms and unchanged other-hook policy. Core's actual synchronous adapter fast path is NOT implemented or proved by this fake, and no run-queue/wall-clock performance claim is made.",
+  "owns_facts": "OwnsFacts is defined once in the authoritative common declaration and exposed by Effect type exports and Promise named exports. Both owns signatures take the required fourth facts argument; Promise owns and all five hooks explicitly allow T|Promise<T>, while Effect return forms stay Effect. parentID is immutable Session.Info metadata, undefined at the top level, and does not extend the answer cache key. The fake captures optional constructor parentID separately from its context Snapshot and fork-origin fact, and passes {parentID} on every owns call. Top-level acceptance, subagent decline, cached answers and an owner declaring three parameters are controlled. Public consumer probes cover both forms, synchronous/asynchronous Promise returns, required/readonly parent facts and the unchanged Effect return. Native Core must fill the facts from the Session.Info already held at both resolution sites; no extra query or session-metadata wire is modeled here.",
   "stored_siblings": "Revert or fork may revive a predecessor beside a target-lived withholding. duplicate-sibling rejects only a pair containing a record new in this commit; stored live collisions are tolerated. Same-commit retire IDs are excluded, and the original new-existing/new-new guards remain. The fake invokes the same validator with all decoded rows; touched is a scope/cost filter, not a separate conflict rule. Existing presentation is unchanged: the newer commit wins same-field replacements, while any live dropItem removes its whole call regardless of replacement age. A record-ID tie-break is not implemented for replacements; valid new-new uniqueness makes equal-revision collisions unreachable.",
   "core_retirement": "Only Core-initiated content-change retirement calls closure(entries, roots, {units:true}): expand every reached unit and continue through consumers transitively. Apply roots plus the returned IDs, upgrading owner/closure stamps to permanent content-changed, preserving existing permanent stamps; lifecycle IDs list only changed stamps. Owner retirement uses the default per-record closure.",
   "fork_units": "The carrier, every linked record and the carrier anchor as a target are copied whole or not at all. Per-record author/target eligibility is computed first, then any ineligible unit member excludes the entire unit. The test-only reopen driver models time.completed being cleared by reused session.step.started, not a full event replay.",
@@ -41,7 +42,7 @@
     "commits": "After stale-base, caller authorization and handed-over priority, floor-window is collected before the shared validator's other rejections. Presentation operations use the existing invalidation predicate: nonempty records, retire or supersede arrays, or a supplied labels value including null. State/delta-only commits remain allowed. Refusal changes no durable state or invalidation count.",
     "exemption": "Only the returned floor primary/fallback uses a private domain binding carrying its snapshot-tail author and exemption. Public preparation authors are not exempt, and a concurrent commit cannot inherit either the exemption or old tail while publication awaits invalidation. Public asOwner exposes no exemption parameter.",
     "cleanup": "The fake closes on every no-acceptance finish, a failed batch publication, or prepared's finally path. The native-mode early-return case isolates unconditional prepared cleanup; an owner prepared throw is separately caught by the hook wrapper and returns through the normal body. The fake has no host render-loop interruption primitive; native must use ensuring around the whole render loop, including failures/interruption before prepared.",
-    "adoption": "Six JSON cases form the new QAL slice. The existing floor dispatcher now honors step.mode=late instead of always forcing prepare; native adapters must adopt that branch. Callback/publication interleaving, re-render preRender, another session and failed cleanup have fake-only controls, so native needs corresponding live Core tests. The rejection-code count becomes17. The later v0.50 synchronous-owns fixture raises Part2 from10 to11; M1c35, import23 and the21 export paths are unchanged. Another process writing to the same session remains outside the one-home guarantee.",
+    "adoption": "Six JSON cases form the QAL slice. The floor dispatcher honors step.mode=late instead of always forcing prepare. Callback/publication interleaving, re-render preRender, another session and failed cleanup have fake-only controls, so native needs corresponding live Core tests. Rejection codes stay17. The v0.50 synchronous-owns fixture raised Part2 from10 to11; Q-AR now splits that case into two, adding one Part2 case. M1c35, import23 and the21 export paths are unchanged. Another process writing to the same session remains outside the one-home guarantee.",
     "limits": "Any explicit labels value is a template operation, even unchanged/null; owners should omit unchanged labels from state-only commits. A superseding record must be new, so valid supersession already contains records; supersede-only is tested as invalid-refusal collection, not an independent valid mutation. An allowed state-only write during owner.floor computation still advances revision and can stale primary and fallback; the window prevents presentation-changing background writes, not every possible wasted floor."
   },
   "part2": {
@@ -51,7 +52,7 @@
     "units": "The marked boundary and contiguous copies form one administrative row unit, distinct from coverage-record units. A fork at/inside extends through its end and remaps the pointer to the child boundary; before excludes it. Revert at/inside normalizes to the boundary, even after return. Row marks survive return/restart; raw View keys plus raw bodies are sufficient for latest-handover discovery, so View has no new field. copyOf is opaque provenance and is not remapped.",
     "decoder_limit": "The gate still applies the baseline structural body schema to committed and effective records: unknown kinds and schema failures refuse, extras are accepted, and entry metadata/retirement reasons are outside this body predicate. By v0.47, presentation-changing additions must be a new kind or a new major, never an optional field on an existing kind; optional record fields carry only non-presentation information. No strictification or per-record capability envelope is added. Rollback across a context-schema change restores the pre-deploy backup.",
     "native_commit_policy": "After CAS and caller authorization, an active handover refuses every commit, state-only included, with handed-over and no effect. Handover advances the revision, so a racing old-base commit is stale-base. Return clears the active pointer and permits commits again; a later handover refuses them again. Historical marks alone do not prohibit writes after return.",
-    "native_obligations": "Core owns activation/source inventory and the actual resolver/gate using owns50ms and the ruled failure semantics, atomic event publication/delta check, upstream local loader and withRecentText/media/provider fidelity, clearing host-only coverage/notice authority, instruction epoch advancement, stats/copy exclusion, handover pointer/whole-unit fork reservation and real transfer. Native adapters must adopt Domain.api and configure/status/handover/returned drivers plus the mocked-clock overrun-false configure action and a synchronous movable invocation clock. The never-enrolled candidate reads active after healthy registration, without a durable owner row, as v0.47 specified. Code count17, M1c census [0,4,4,27] remains35, Part2 becomes11 and QAL is6. Mid-call registration/disposal and cross-input gate controls are fake-only, so native needs its own tests for those properties beyond the JSON suite. The converted owner-retired omit case now has a live hash-bearing assistant stimulus; the other explicitly blocked row-update cases keep their separate native obligations. No runtime, deployment or native execution proof is claimed."
+    "native_obligations": "Core owns activation/source inventory and the actual resolver/gate using owns50ms and the ruled failure semantics, atomic event publication/delta check, upstream local loader and withRecentText/media/provider fidelity, clearing host-only coverage/notice authority, instruction epoch advancement, stats/copy exclusion, handover pointer/whole-unit fork reservation and real transfer. Q-AR's actual adapter synchronous fast path remains Core work; Q-AS must pass Session.Info.parentID at both resolution sites and update three-argument native call sites. Native adapters must adopt the plain synchronous overrun-false configure action with the same movable invocation clock used to measure owns. The healthy never-enrolled candidate reads active without a durable owner row. Code count17, M1c [0,4,4,27] remains35, QAL remains6, Part2 is now [0,0,0,12]; full JSON census170 cases/866 steps. Mid-call registration/disposal, cross-input gate and mid-call import/enrollment changes have fake-only controls. In particular this fake checks the durable enrollment stamp before using an answer and immediately re-resolves a changed stamp; native0ea9 uses a lazily refreshed in-memory stamp map, so its owner-import-while-owns-pending path needs a durable recheck or a disclosed one-load residual. This is source-derived, not a native reproduction. The converted owner-retired omit has a live assistant update stimulus; other blocked row-update cases keep separate obligations. No runtime, deployment or native execution proof is claimed."
   },
   "paths": [
     "packages/plugin/src/effect/acf-context-types.d.ts",
@@ -79,7 +80,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "fc8ae3408f96157b6a757fa20f9e973638e77bcc5c06f8ffa2bcdabebe822236"
+      "sha256": "33f3499b7e09dfae54885f400142157f3dca34e8971e0822e99262cd93dd1adf"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -87,7 +88,7 @@
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "17aa169429fbc06f7b5da4a2580a9e7cd35dbfe0392a213ffede9a6ec7f78b40"
+      "sha256": "3ca04bb6c44b7712a5bacd2f9e1ea7a9af86486326c7840d84e1c35978f60ebd"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
@@ -107,7 +108,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "6ebb58c8ad97d92fc20ed9ac1dcbac68b28f71d63c4ac1db995da791fdc82037"
+      "sha256": "6d0e5f4468c132f77b0887b4810d80392dade84df1133a7ccf3c281d81e47a17"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -115,7 +116,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake-adapter.ts",
-      "sha256": "24994113300b27a599db82592b439ddd5131bc96aa4a7c82ef3e0a5d70553ec5"
+      "sha256": "26fede9e39db1f8bb80d15522a044e74867414ebae05ea04046bf34be344413c"
     },
     {
       "path": "packages/core/test/acf/context/fork.ts",
@@ -131,11 +132,11 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "eaf223f3a4d980d9fbbe216af16c565206f4dc06189c4267895c5661e197dc5e"
+      "sha256": "292b5aec1c4d450578b97e4d4a15a081363d125167391ff6f69ac8f80c68ef53"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "90b5ac5c3db1078e2f0e7a045f7ccb46072d41e7bda7cb8bbadc01197afaa66d"
+      "sha256": "c311e40c43ef9e97e27992487d63f140ee428536bc0cbd506304c89837639b83"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -151,7 +152,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "92b4d5ef4352d94e614beae6482410dde2dc1381c4fa28378435d52f4b07de2a"
+      "sha256": "06978e83fcad3cb5f19ec6701d424b93bbfbfb05ab870e64c02908312fa7db29"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

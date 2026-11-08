@@ -50,7 +50,7 @@ export function fakeAdapter(): ContractAdapter {
             api: input.api ?? owner.registration.api,
             requires: input.requires,
             labels: template,
-            owns: async () => {
+            owns: () => {
               if (input.owns === "throw") throw new Error("scripted owns")
               if (input.owns === "timeout") return new Promise<boolean>(() => {})
               if (input.owns === "overrun-false") {
