@@ -311,3 +311,73 @@ test("proof 30: a limit question chosen from the list offers Allow once and Reje
   expect(frame).not.toContain("Allow always")
   expect(frame).toContain("100 of 100 exchanges")
 })
+
+// B4 audit B4-02: a foreign patch is answered from the request alone, so every file it changes must be on screen.
+test("audit B4-02: foreign native patch consent shows every resource", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+  const first = "--- first.txt\n+++ first.txt\n@@ -1 +1 @@\n-old\n+new\n"
+  const second = "--- second.txt\n+++ second.txt\n@@ -1 +1 @@\n-before\n+after\n"
+  await using app = await createAppFixture({
+    width: 120,
+    height: 35,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [],
+      peer: [
+        ask("per_patch", "ses_peer", {
+          action: "edit",
+          resources: ["first.txt", "second.txt"],
+          source: { type: "tool", messageID: "msg_patch", id: "call_patch" },
+          metadata: {
+            filepath: "first.txt, second.txt",
+            diff: first + second,
+            files: [
+              { path: "first.txt", patch: first },
+              { path: "second.txt", patch: second },
+            ],
+          },
+        }),
+      ],
+    }),
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("△ Peer work (principal)"), { maxPasses: 200 })
+  await openChosen(app)
+  const frame = await app.waitForFrame((frame) => frame.includes("Details not loaded") && frame.includes("first.txt"), {
+    maxPasses: 200,
+  })
+  expect(frame).toContain("second.txt")
+  expect(frame).toContain("Also changes (diff not shown):")
+})
+
+// B4 audit B4-01: a foreign grep shows the search scope its request carries.
+test("audit B4-01: foreign native grep consent shows the request's scope", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+  await using app = await createAppFixture({
+    width: 120,
+    height: 35,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [],
+      peer: [
+        ask("per_grep", "ses_peer", {
+          action: "grep",
+          resources: ["needle"],
+          source: { type: "tool", messageID: "msg_grep", id: "call_grep" },
+          metadata: { root: ".", path: "private-root", include: "*.case", literal: true },
+        }),
+      ],
+    }),
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("△ Peer work (principal)"), { maxPasses: 200 })
+  await openChosen(app)
+  const frame = await app.waitForFrame(
+    (frame) => frame.includes("Details not loaded") && frame.includes("Pattern: needle"),
+    { maxPasses: 200 },
+  )
+  expect(frame).toContain("path: private-root")
+  expect(frame).toContain("include: *.case")
+})

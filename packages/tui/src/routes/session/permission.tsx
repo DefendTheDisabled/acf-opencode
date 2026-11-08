@@ -274,7 +274,19 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
           )
           const presentationBody = (flat?: boolean) =>
             props.request.action === "edit" ? (
-              <EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />
+              // ACF CP-ocp-104 2.4: a loaded edit has no lines; one shown from the request alone lists the request's
+              // other files and metadata above its diff.
+              <Show
+                when={current.lines.length > 0}
+                fallback={<EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />}
+              >
+                <box flexDirection="column" gap={1}>
+                  <box paddingLeft={1}>
+                    <For each={current.lines}>{(line) => <text fg={theme.text.muted}>{line}</text>}</For>
+                  </box>
+                  <EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />
+                </box>
+              </Show>
             ) : props.request.action === "external_directory" ? (
               <Show when={current.lines.length > 0}>
                 <box paddingLeft={1} gap={1}>

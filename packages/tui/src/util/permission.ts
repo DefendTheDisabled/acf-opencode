@@ -61,6 +61,17 @@ const READS_INPUT = new Set([
   "lsp",
 ])
 
+// Request metadata a native body already shows when its call is not loaded: an edit's diff and file list, a fetch's
+// URL, a search's query and provider. Every other key the request carries is listed under the body.
+const SHOWN_METADATA: Record<string, readonly string[]> = {
+  edit: ["files", "diff", "filepath"],
+  webfetch: ["url"],
+  websearch: ["query", "provider"],
+}
+
+// A presentation plus the resources its body shows, by identity, so the request-only fallback lists only the others.
+type Presented = PermissionPresentation & { shown?: readonly string[] }
+
 // The one place that reads `metadata.petition`. Request metadata crosses the SDK JSON boundary, so any shape can
 // arrive here and none may throw. Only the shape `request_access` raises is a petition (packages/core/src/acf/
 // permission/plugin.ts): a non-empty `originalRequestID`, a string `reason` (empty is valid and shows the label
@@ -89,35 +100,53 @@ export function permissionPresentation(
   source: PermissionPresentationInput,
   formatPath: (value: string) => string = (value) => value,
 ): PermissionPresentation {
-  const result = source.petition
+  const result: Presented = source.petition
     ? {
         ...present({ ...source, metadata: withoutPetition(source.metadata) }, formatPath),
         petition: source.petition,
       }
     : present(source, formatPath)
-  return source.sourceAbsent ? absent(source, result, formatPath) : result
+  const shown = source.sourceAbsent ? absent(source, result) : result
+  return Object.fromEntries(Object.entries(shown).filter(([key]) => key !== "shown")) as PermissionPresentation
 }
 
-// A body built without the call's input: every resource the request names is shown, under the notice.
-function absent(
-  source: PermissionPresentationInput,
-  result: PermissionPresentation,
-  formatPath: (value: string) => string,
-): PermissionPresentation {
-  if (!READS_INPUT.has(canonicalToolName(source.action))) return result
-  // Case is ignored: a title may titlecase the resource it shows ("worker" as "Worker Subagent").
-  const shown = [result.title, ...result.lines].join("\n").toLowerCase()
-  const missing = source.resources
-    .filter((item): item is string => typeof item === "string")
-    .filter((item) => !shown.includes(item.toLowerCase()) && !shown.includes(formatPath(item).toLowerCase()))
-  return { ...result, lines: [...result.lines, ...missing.map((item) => `- ${item}`)], incomplete: DETAILS_NOT_LOADED }
+// A body built without the call's input shows everything the request carries, under the notice: every resource its
+// body does not already show, then the request's own metadata, as the plugin fallback shows it.
+function absent(source: PermissionPresentationInput, result: Presented): Presented {
+  const action = canonicalToolName(source.action)
+  if (!READS_INPUT.has(action)) return result
+  const shown = result.shown ?? []
+  const others = source.resources
+    .filter((item): item is string => typeof item === "string" && !shown.includes(item))
+    .map((item) => `- ${item}`)
+  const omitted = SHOWN_METADATA[action] ?? []
+  const carried = buildMetadataDisplay(
+    Object.fromEntries(
+      Object.entries(dict(source.metadata)).filter(
+        ([key, value]) => value !== undefined && key !== "petition" && !omitted.includes(key),
+      ),
+    ),
+  )
+  return {
+    ...result,
+    lines: [
+      ...result.lines,
+      // An edit's body is its first file's diff; the request's other files are listed, not drawn.
+      ...(action === "edit" && others.length > 0 ? ["Also changes (diff not shown):"] : []),
+      ...others,
+      ...(carried.reason ? [carried.reason] : []),
+      ...carried.rows.map((row) => `${row.label}: ${row.value}`),
+      ...carried.notices,
+    ],
+    incomplete: DETAILS_NOT_LOADED,
+  }
 }
 
 function withoutPetition(metadata: unknown) {
   return Object.fromEntries(Object.entries(dict(metadata)).filter(([key]) => key !== "petition"))
 }
 
-function present(source: PermissionPresentationInput, formatPath: (value: string) => string): PermissionPresentation {
+function present(source: PermissionPresentationInput, formatPath: (value: string) => string): Presented {
   const action = canonicalToolName(source.action)
   const input = normalizeInput(action, source.input)
   const metadata = { ...dict(source.toolMetadata), ...dict(source.metadata) }
@@ -134,6 +163,7 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       diff,
       patch: diff ? undefined : text(input.patchText) || undefined,
       file,
+      shown: [file],
     }
   }
 
@@ -144,6 +174,7 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       icon: "→",
       title: `${title} ${formatPath(value)}`,
       lines: value ? [`Path: ${formatPath(value)}`] : [],
+      shown: [value],
     }
   }
 
@@ -154,6 +185,7 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       icon: "✱",
       title: `${title} "${pattern}"`,
       lines: pattern ? [`Pattern: ${pattern}`] : [],
+      shown: [pattern],
     }
   }
 
@@ -163,6 +195,7 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       icon: "#",
       title: "Shell command",
       lines: command ? [`$ ${command}`] : resources.map((item) => `- ${item}`),
+      shown: command ? [] : resources,
     }
   }
 
@@ -174,6 +207,7 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       icon: "#",
       title: agent ? `${Locale.titlecase(agent)} Subagent` : "Subagent",
       lines: description ? [`◉ ${description}`] : [],
+      shown: [agent],
     }
   }
 
@@ -183,6 +217,7 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       icon: "%",
       title: `WebFetch ${url}`,
       lines: url ? [`URL: ${url}`] : [],
+      shown: [url],
     }
   }
 
@@ -193,6 +228,7 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       icon: "◈",
       title: query ? `${title} "${query}"` : title,
       lines: query ? [`Query: ${query}`] : [],
+      shown: [query],
     }
   }
 

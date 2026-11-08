@@ -66,6 +66,113 @@ describe("a question whose tool call is not loaded", () => {
     })
   })
 
+  // B4 audit B4-01: the request's own metadata is the only account of a call this client has not loaded.
+  test("audit B4-01: an unloaded native grep keeps the request's scope metadata", () => {
+    const value = absent({
+      action: "grep",
+      resources: ["needle"],
+      metadata: { root: ".", path: "private-root", include: "*.case", literal: true },
+    })
+    expect(JSON.stringify(value)).toContain("private-root")
+    expect(JSON.stringify(value)).toContain("*.case")
+    // What native grep sends (core/src/tool/plugin/grep.ts): the reserved path row first, then the rest in order.
+    expect(value).toEqual({
+      icon: "✱",
+      title: 'Grep "needle"',
+      lines: ["Pattern: needle", "path: private-root", "root: .", "include: *.case", "literal: true"],
+      incomplete: DETAILS_NOT_LOADED,
+    })
+  })
+
+  test("every native branch with request metadata shows the keys its body does not", () => {
+    // glob sends root, path and limit; an absent key (undefined before JSON) is never shown as a value.
+    expect(
+      absent({
+        action: "glob",
+        resources: ["**/*.ts"],
+        metadata: { root: "src", path: "src", limit: 50, caseSensitive: undefined },
+      }).lines,
+    ).toEqual(["Pattern: **/*.ts", "path: src", "root: src", "limit: 50"])
+    // webfetch sends its whole input; the URL it already shows is not repeated.
+    expect(
+      absent({
+        action: "webfetch",
+        resources: ["https://example.com/x"],
+        metadata: { url: "https://example.com/x", format: "markdown", timeout: 30 },
+      }).lines,
+    ).toEqual(["URL: https://example.com/x", "format: markdown", "timeout: 30"])
+    // websearch sends its whole input; its query is the title.
+    expect(
+      absent({ action: "websearch", resources: ["opencode"], metadata: { query: "opencode", numResults: 8 } }),
+    ).toMatchObject({ title: 'Web Search "opencode"', lines: ["Query: opencode", "numResults: 8"] })
+    // A request reason leads its rows, as in the plugin fallback.
+    expect(absent({ action: "read", resources: ["a.txt"], metadata: { reason: "Check the config" } }).lines).toEqual([
+      "Path: a.txt",
+      "Check the config",
+    ])
+  })
+
+  test("a loaded call renders as today: no request metadata rows and no notice", () => {
+    const input = {
+      action: "grep",
+      resources: ["needle"],
+      metadata: { root: ".", path: "private-root", include: "*.case", literal: true },
+      input: { pattern: "needle", path: "private-root" },
+    }
+    expect(permissionPresentation(input)).toEqual({ icon: "✱", title: 'Grep "needle"', lines: ["Pattern: needle"] })
+    expect(
+      permissionPresentation({
+        ...input,
+        action: "webfetch",
+        resources: ["https://e.x"],
+        input: { url: "https://e.x" },
+      }),
+    ).toEqual({ icon: "%", title: "WebFetch https://e.x", lines: ["URL: https://e.x"] })
+  })
+
+  // B4 audit B4-02: coverage is by identity, not by the resource appearing somewhere in the text.
+  test("audit B4-02: one resource is not consent for its substring", () => {
+    const value = absent({ action: "read", resources: ["data.txt", "a.txt"] })
+    expect(value.lines).toContain("- a.txt")
+    expect(value.lines).toEqual(["Path: data.txt", "- a.txt"])
+    // Case differs, so the identity differs: both are shown.
+    expect(absent({ action: "read", resources: ["A.txt", "a.txt"] }).lines).toEqual(["Path: A.txt", "- a.txt"])
+  })
+
+  test("audit B4-02: an unloaded patch lists every file it changes; its diff stays the first file's", () => {
+    const first = "--- first.txt\n+++ first.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    const second = "--- second.txt\n+++ second.txt\n@@ -1 +1 @@\n-before\n+after\n"
+    // What native patch sends (core/src/tool/plugin/patch.ts): every target, an aggregate diff and one patch per file.
+    const value = absent({
+      action: "edit",
+      resources: ["first.txt", "second.txt"],
+      metadata: {
+        filepath: "first.txt, second.txt",
+        diff: first + second,
+        files: [
+          { path: "first.txt", patch: first },
+          { path: "second.txt", patch: second },
+        ],
+      },
+    })
+    expect(value).toEqual({
+      icon: "→",
+      title: "Edit first.txt",
+      lines: ["Also changes (diff not shown):", "- second.txt"],
+      diff: first,
+      file: "first.txt",
+      incomplete: DETAILS_NOT_LOADED,
+    })
+    // One file: nothing more to list, and a loaded edit keeps no lines.
+    expect(absent({ action: "edit", resources: ["first.txt"], metadata: { files: [{ patch: first }] } }).lines).toEqual(
+      [],
+    )
+    expect(
+      permissionPresentation({ action: "edit", resources: ["first.txt", "second.txt"], metadata: { diff: first } })
+        .lines,
+    ).toEqual([])
+  })
+
   test("a body that never reads the call's input is unchanged and carries no notice", () => {
     for (const input of [
       { action: "external_directory", resources: ["C:/outside/*"] },
