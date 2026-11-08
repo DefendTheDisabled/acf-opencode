@@ -11,6 +11,7 @@ export const call = <A>(input: {
   readonly sessionID: Session.ID
   readonly owner: string
   readonly hook: keyof typeof HOOK_BUDGETS
+  readonly enrolling?: boolean
   readonly current: () => boolean
   readonly failed: () => void
   readonly succeeded: () => void
@@ -18,8 +19,17 @@ export const call = <A>(input: {
 }): Effect.Effect<Option.Option<A>> =>
   Effect.gen(function* () {
     const budget = HOOK_BUDGETS[input.hook]
-    const started = performance.now()
-    const result = yield* Effect.suspend(input.run).pipe(
+    const timing = { elapsed: 0 }
+    const result = yield* Effect.suspend(() => {
+      const started = performance.now()
+      return input.run().pipe(
+        // Capture completion in the work fiber, not after its parent's queued continuation.
+        Effect.map((value) => {
+          timing.elapsed = performance.now() - started
+          return value
+        }),
+      )
+    }).pipe(
       Effect.timeoutOption(budget),
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
@@ -35,7 +45,7 @@ export const call = <A>(input: {
     )
     if (!input.current()) return Option.none()
     if (Option.isSome(result)) {
-      const elapsed = performance.now() - started
+      const elapsed = timing.elapsed
       if (elapsed > budget) {
         yield* Effect.logWarning("context-owner hook over budget", {
           sessionID: input.sessionID,
@@ -44,8 +54,8 @@ export const call = <A>(input: {
           budget,
           elapsed,
         })
-        // A synchronous predicate cannot be preempted, but its late answer is still not ownership evidence.
-        if (input.hook === "owns") return Option.none()
+        // A late decline cannot hand over an enrolled session. Before enrollment, a definite answer closes the gap.
+        if (input.hook === "owns" && !input.enrolling) return Option.none()
       }
       input.succeeded()
       return result

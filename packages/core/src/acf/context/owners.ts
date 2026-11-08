@@ -18,6 +18,7 @@ import { ContextInvoke } from "./invoke.js"
 
 export interface EnrollmentInput {
   readonly sessionID: Session.ID
+  readonly parentID: Session.ID | undefined
   readonly agent: Agent.ID
   readonly model: Model.Ref
 }
@@ -68,7 +69,11 @@ export interface Interface {
   readonly allowed: (state: ContextStore.SessionState) => boolean
   /** An external enrollment changes policy inputs even when the session, agent and model stay the same. */
   readonly refresh: (state: EnrollmentResult, sessionID: Session.ID) => void
-  readonly decide: (input: EnrollmentInput, expected?: string) => Effect.Effect<Decision | undefined>
+  readonly decide: (
+    input: EnrollmentInput,
+    expected?: string,
+    enrolling?: boolean,
+  ) => Effect.Effect<Decision | undefined>
   readonly failed: (sessionID: Session.ID) => void
   readonly succeeded: (sessionID: Session.ID) => void
   /** At M1b's pre-render load point, before choosing raw versus presented history. */
@@ -106,7 +111,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     failures.clear()
     reasons.clear()
   }
-  const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected) {
+  const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected, enrolling = false) {
     const owner = slot.owner
     if (!owner || (expected !== undefined && expected !== owner.input.owner)) return
     const enrollment = enrollments.get(input.sessionID)
@@ -118,6 +123,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
             sessionID: input.sessionID,
             owner: owner.input.owner,
             hook: "owns",
+            enrolling,
             current: () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment,
             failed: () => {
               failures.add(input.sessionID)
@@ -126,7 +132,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
             succeeded: () => void failures.delete(input.sessionID),
             run: () =>
               owner.input
-                .owns(input.sessionID, input.agent, input.model)
+                .owns(input.sessionID, input.agent, input.model, { parentID: input.parentID })
                 .pipe(
                   Effect.flatMap((answer) =>
                     typeof answer === "boolean"
@@ -231,7 +237,9 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
       if (!slot.owner) return
       const state = yield* store.session(input.sessionID)
       refresh(state, input.sessionID)
-      const decision = yield* decide(input, state?.owner)
+      const decision = yield* decide(input, state?.owner, !state?.owner || state.handoverID !== undefined)
+      // An import can enroll while owns is pending. Do not return its obsolete no-owner snapshot as native.
+      if (enrollments.get(input.sessionID) !== state?.enrolledSeq) return yield* store.session(input.sessionID)
       if (!decision || Option.isNone(decision.answer) || !decision.answer.value || !decision.current()) return state
       const owner = decision.owner
       if (!state?.owner || state.handoverID !== undefined || owner.source !== state.ownerSource) {

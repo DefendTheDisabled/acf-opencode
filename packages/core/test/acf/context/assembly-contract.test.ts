@@ -11,7 +11,7 @@ const it = testEffect(ContextFixture.layer)
 const contracts = M1cAdapter.sources.flatMap((source) =>
   source.cases.map((fixture) => ({ ...fixture, file: source.file })),
 )
-test("Part 2 assembly inventory includes all 169 frozen cases, 865 steps and 17 refusal codes", () => {
+test("Part 2 assembly inventory includes all 170 frozen cases, 866 steps and 17 refusal codes", () => {
   expect(new Set(contracts.map((fixture) => fixture.name)).size).toBe(contracts.length)
   const report = {
     files: M1cAdapter.sources.map((source) => ({
@@ -23,13 +23,13 @@ test("Part 2 assembly inventory includes all 169 frozen cases, 865 steps and 17 
     steps: contracts.reduce((count, fixture) => count + fixture.steps.length, 0),
     imports: contracts.filter((fixture) => fixture.slice === "M3").length,
   }
-  expect(report.cases).toBe(169)
-  expect(report.steps).toBe(865)
+  expect(report.cases).toBe(170)
+  expect(report.steps).toBe(866)
   expect(report.imports).toBe(23)
-  for (const [slice, count] of Object.entries({ M1a: 43, M1b: 46, M1c: 35, M2a: 5, M3: 23, Part2: 11, QAL: 6 }))
+  for (const [slice, count] of Object.entries({ M1a: 43, M1b: 46, M1c: 35, M2a: 5, M3: 23, Part2: 12, QAL: 6 }))
     expect(contracts.filter((fixture) => fixture.slice === slice)).toHaveLength(count)
   for (const [slice, counts] of [
-    ["Part2", [0, 0, 0, 11]],
+    ["Part2", [0, 0, 0, 12]],
     ["QAL", [0, 0, 0, 6]],
     ["M1c", [0, 4, 4, 27]],
   ] as const)

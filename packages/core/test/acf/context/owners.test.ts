@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Deferred, Effect, Exit, Fiber, Option, Scope } from "effect"
-import { TestClock } from "effect/testing"
+import { TestClock, TestConsole } from "effect/testing"
 import { eq } from "drizzle-orm"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -251,7 +251,7 @@ it.effect("owns uses the exported 50ms deadline, warns without failure, and disc
 for (const answer of [true, false])
   for (const failing of [false, true])
     it.effect(
-      `synchronous late owns ${answer} leaves status ${failing ? "failing" : "active"}, no row/cache; an in-budget answer is cached`,
+      `synchronous late owns ${answer} is used and cached before enrollment, recovering ${failing ? "failing" : "active"} status`,
       () =>
         Effect.gen(function* () {
           const fixture = yield* ContextFixture.seed()
@@ -271,19 +271,18 @@ for (const answer of [true, false])
           const original = Object.getOwnPropertyDescriptor(performance, "now")
           Object.defineProperty(performance, "now", { configurable: true, value: () => clock.value })
           yield* Effect.gen(function* () {
-            expect(yield* fixture.owners.enroll(fixture.input)).toBeUndefined()
-            expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
-            expect(fixture.owners.mode(undefined, fixture.id)).toBe("managed")
-            expect(fixture.owners.status(undefined, fixture.id)).toBe(failing ? "failing" : "active")
-            expect(fixture.owners.reason(fixture.id)).toBeUndefined()
-            clock.value = 0
-            clock.late = false
+            const warnings = (yield* TestConsole.logLines).length
             const state = yield* fixture.owners.enroll(fixture.input)
             expect(state?.owner).toBe(answer ? "icm" : undefined)
             expect(fixture.owners.mode(state, fixture.id)).toBe(answer ? "managed" : "native")
             expect(fixture.owners.status(state, fixture.id)).toBe("active")
+            expect(fixture.owners.reason(fixture.id)).toBeUndefined()
+            expect(JSON.stringify((yield* TestConsole.logLines).slice(warnings))).toContain("hook over budget")
+            clock.value = 0
+            clock.late = false
             yield* fixture.owners.enroll(fixture.input)
-            expect(clock.calls).toBe(2)
+            yield* fixture.owners.enroll(fixture.input)
+            expect(clock.calls).toBe(1)
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {

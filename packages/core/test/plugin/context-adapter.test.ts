@@ -79,7 +79,7 @@ it.live("Promise context forwards all methods and hook values by reference and r
         const registration: Parameters<PromiseDomain["register"]>[0] = {
           owner: "logical-icm",
           api: 1,
-          owns: async (...args) => {
+          owns: (...args) => {
             hooks.push(["owns", ...args])
             return true
           },
@@ -103,11 +103,6 @@ it.live("Promise context forwards all methods and hook values by reference and r
             },
           },
         }
-        // Plain JS can bypass the Promise-only type. Match the other SDK adapters without widening that type.
-        Reflect.set(registration, "owns", (...args: Parameters<typeof registration.owns>) => {
-          hooks.push(["owns", ...args])
-          return true
-        })
         captured.registration = await context.context.register(registration)
       },
     })
@@ -117,7 +112,8 @@ it.live("Promise context forwards all methods and hook values by reference and r
     const api = captured.api
     if (!input || !api || !captured.registration) throw new Error("Registration was not adapted")
     const initial = facts()
-    expect(yield* input.owns(initial.sessionID, initial.agent, initial.model)).toBe(true)
+    const parent = { parentID: undefined }
+    expect(yield* input.owns(initial.sessionID, initial.agent, initial.model, parent)).toBe(true)
     yield* input.hooks.preRender(initial)
     const request = ai.request({ model: LanguageModel.make({ id: "fixture", provider: "fixture", route: routes[0]! }) })
     const project: ProjectInput = {
@@ -141,6 +137,7 @@ it.live("Promise context forwards all methods and hook values by reference and r
     yield* input.hooks.lifecycle(lifecycle)
     expect(hooks.map((entry) => entry[0])).toEqual(["owns", "preRender", "project", "floor", "prepared", "lifecycle"])
     expect(hooks[0]?.[3]).toBe(initial.model)
+    expect(hooks[0]?.[4]).toBe(parent)
     expect(hooks[1]?.[1]).toBe(initial)
     expect(hooks[2]?.[1]).toBe(project)
     expect(hooks[4]?.[1]).toBe(prepared)

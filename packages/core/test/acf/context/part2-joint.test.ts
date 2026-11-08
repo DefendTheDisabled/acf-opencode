@@ -202,7 +202,7 @@ const setup = Effect.fn(function* (source: PluginSchema.Source = ICM) {
     sessions
       .prompt({ sessionID: session.id, text: "continue", resume: false })
       .pipe(Effect.andThen(runner.drain({ sessionID: session.id, force: false })))
-  const input = { sessionID: session.id, agent: Agent.defaultID, model: run.model.ref }
+  const input = { sessionID: session.id, parentID: session.parentID, agent: Agent.defaultID, model: run.model.ref }
   const handover: ContextOwnership.Handover = (sessionID, value) =>
     ContextHandover.handover(sessionID, value).pipe(
       Effect.provideService(Database.Service, database),

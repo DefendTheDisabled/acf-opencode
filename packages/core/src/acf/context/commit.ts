@@ -297,6 +297,10 @@ export const make = Effect.fn("ContextCommit.make")(function* (
                 input,
                 prepared,
                 invalidate,
+                (id) =>
+                  Effect.gen(function* () {
+                    owners.refresh(yield* store.session(id), id)
+                  }),
                 owner.source,
               )
             const event = yield* bus.publish(AcfContextEvent.Committed, {

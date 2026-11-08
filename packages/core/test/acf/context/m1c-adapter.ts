@@ -674,7 +674,13 @@ export const fork = Effect.fn(function* (host: Host, input: ForkInput) {
     },
     { id: Event.ID.make(input.eventID) },
   )
-  const child = { ...host, id: input.sessionID, input: { ...host.input, sessionID: input.sessionID } }
+  const session = yield* host.raw.get(input.sessionID)
+  if (!session) return yield* Effect.die("Native fork did not create its session")
+  const child = {
+    ...host,
+    id: input.sessionID,
+    input: { ...host.input, sessionID: input.sessionID, parentID: session.parentID },
+  }
   const unit = handovers(raw).find((unit) => last !== undefined && unit.from <= last.seq && last.seq <= unit.to)
   const through = unit?.to ?? input.through
   const selected = raw.filter(

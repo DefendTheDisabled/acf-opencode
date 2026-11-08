@@ -65,7 +65,8 @@ export const seed = Effect.fn(function* (id = Session.ID.make("ses_service")) {
   })
   const first = yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "target" })
   const second = yield* bus.publish(SessionEvent.Synthetic, { sessionID: id, text: "author" })
-  return { id, db, bus, store, raw, owners, first, second, input: { sessionID: id, agent, model } }
+  const input: ContextOwners.EnrollmentInput = { sessionID: id, parentID: undefined, agent, model }
+  return { id, db, bus, store, raw, owners, first, second, input }
 })
 
 /** Seed the actual split-part format, using native externalization/codecs and the native sequence reservation.

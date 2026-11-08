@@ -1,7 +1,13 @@
-import { Effect } from "effect"
+import { Effect, Predicate } from "effect"
 import type { Context, Scope } from "effect"
 import type { ContextDomain as HostContext } from "../effect/acf-context.js"
 import type { ContextDomain } from "./acf-context.js"
+
+const callback = <A>(run: () => A | Promise<A>): Effect.Effect<A> =>
+  Effect.suspend(() => {
+    const value = run()
+    return Predicate.isPromiseLike(value) ? Effect.promise(() => Promise.resolve(value)) : Effect.succeed(value)
+  })
 
 /** Promise callbacks follow the house adapter convention, including plain-JS synchronous returns. */
 export function contextFromEffect(host: HostContext, runtime: Context.Context<Scope.Scope>): ContextDomain {
@@ -12,13 +18,13 @@ export function contextFromEffect(host: HostContext, runtime: Context.Context<Sc
       const registration = await run(
         host.register({
           ...input,
-          owns: (...args) => Effect.promise(() => Promise.resolve(input.owns(...args))),
+          owns: (...args) => callback(() => input.owns(...args)),
           hooks: {
-            preRender: (input2) => Effect.promise(() => Promise.resolve(input.hooks.preRender(input2))),
-            project: (input2) => Effect.promise(() => Promise.resolve(input.hooks.project(input2))),
-            floor: (input2) => Effect.promise(() => Promise.resolve(input.hooks.floor(input2))),
-            prepared: (input2) => Effect.promise(() => Promise.resolve(input.hooks.prepared(input2))),
-            lifecycle: (input2) => Effect.promise(() => Promise.resolve(input.hooks.lifecycle(input2))),
+            preRender: (input2) => callback(() => input.hooks.preRender(input2)),
+            project: (input2) => callback(() => input.hooks.project(input2)),
+            floor: (input2) => callback(() => input.hooks.floor(input2)),
+            prepared: (input2) => callback(() => input.hooks.prepared(input2)),
+            lifecycle: (input2) => callback(() => input.hooks.lifecycle(input2)),
           },
         }),
       )
