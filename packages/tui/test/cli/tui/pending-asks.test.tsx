@@ -79,8 +79,11 @@ describe("pendingAsks", () => {
 })
 
 // The view is a root with one running child; a second root is running elsewhere. Both the child and the other root
-// have a question pending.
-function server(state: { late: boolean; requests: string[]; replies: { path: string; body: unknown }[] }) {
+// have a question pending unless a test gives its own lists.
+function server(
+  state: { late: boolean; requests: string[]; replies: { path: string; body: unknown }[] },
+  lists: { mine?: PermissionRequest[]; peer?: PermissionRequest[] } = {},
+) {
   const sessions: Record<string, SessionInfo> = {
     ses_view: info("ses_view", "My session"),
     ses_mine: info("ses_mine", "My child (@explore subagent)", { parentID: "ses_view", agent: "explore" }),
@@ -88,9 +91,11 @@ function server(state: { late: boolean; requests: string[]; replies: { path: str
   }
   const permissions = (): Record<string, PermissionRequest[]> => ({
     ses_view: [],
-    ses_mine: [ask("per_mine", "ses_mine", { action: "read", resources: ["mine.txt"] })],
+    ses_mine: lists.mine ?? [ask("per_mine", "ses_mine", { action: "read", resources: ["mine.txt"] })],
     ses_peer: [
-      ask("per_peer", "ses_peer", { source: { type: "tool", messageID: "msg_peer", id: "call_peer" } }),
+      ...(lists.peer ?? [
+        ask("per_peer", "ses_peer", { source: { type: "tool", messageID: "msg_peer", id: "call_peer" } }),
+      ]),
       ...(state.late ? [ask("per_late", "ses_peer", { action: "read", resources: ["late-question.txt"] })] : []),
     ],
   })
@@ -177,4 +182,109 @@ test("on: a reconnection re-reads the questions of every active session", async 
   app.events.disconnect()
   const frame = await app.waitForFrame((value) => value.includes("late-question.txt"), { maxPasses: 200 })
   expect(listed(frame)).toHaveLength(2)
+})
+
+// The exchange-limit question as CP-ocp-103 raises it: no `save`, so the native prompt offers Allow once and Reject.
+const reset = (id: string, sessionID: string) =>
+  ask(id, sessionID, {
+    action: "interlink_reset",
+    resources: ["principal@proj:ses_view principal@proj:ses_peer"],
+    metadata: {
+      interlink_reset: {
+        pair: ["principal@proj:ses_view", "principal@proj:ses_peer"],
+        sender: "principal@proj:ses_peer",
+        count: 100,
+        limit: 100,
+        since: 0,
+        recent: [],
+      },
+    },
+  })
+
+async function openChosen(app: Awaited<ReturnType<typeof createAppFixture>>) {
+  app.mockInput.pressKey("p", { ctrl: true })
+  await app.waitForFrame((value) => value.includes("Commands"), { maxPasses: 200 })
+  await app.mockInput.typeText("Answer pending")
+  await app.waitForFrame((value) => value.includes("Answer pending questions"), { maxPasses: 200 })
+  app.mockInput.pressEnter()
+}
+
+test("on: a chosen question answered elsewhere gives the bottom back to this view's own prompt", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state),
+  })
+  await app.waitForFrame((value) => value.includes("△ Peer work (principal)") && value.includes("mine.txt"), {
+    maxPasses: 200,
+  })
+  await openChosen(app)
+  await app.waitForFrame((value) => value.includes("Details not loaded") && !value.includes("mine.txt"), {
+    maxPasses: 200,
+  })
+  app.events.emit({
+    id: "evt_peer_replied",
+    created: 0,
+    type: "permission.replied",
+    data: { sessionID: "ses_peer", requestID: "per_peer", reply: "once" },
+  })
+  const frame = await app.waitForFrame((value) => !value.includes("Details not loaded") && value.includes("mine.txt"), {
+    maxPasses: 200,
+  })
+  expect(listed(frame)).toEqual([])
+  expect(state.replies).toEqual([])
+})
+
+test("on: the list does not take typing focus", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, { mine: [] }),
+  })
+  await app.waitForFrame((value) => value.includes("△ Peer work (principal)"), { maxPasses: 200 })
+  await app.mockInput.typeText("typed into the composer")
+  const frame = await app.waitForFrame((value) => value.includes("typed into the composer"), { maxPasses: 200 })
+  expect(listed(frame)).toHaveLength(1)
+})
+
+test("auto-accept: this view answers its own ordinary question and still prompts its own limit question", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true, permissions: "autoaccept" } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [ask("per_mine", "ses_mine", { action: "read", resources: ["mine.txt"] }), reset("per_reset", "ses_mine")],
+    }),
+  })
+  await app.waitFor(() => state.replies.length > 0)
+  await app.waitForFrame((value) => value.includes("Reset the Interlink exchange limit"), { maxPasses: 200 })
+  expect(state.replies).toEqual([
+    { path: "/api/session/ses_mine/permission/per_mine/reply", body: expect.objectContaining({ decision: "once" }) },
+  ])
+})
+
+test("proof 30: a limit question chosen from the list offers Allow once and Reject only", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, { mine: [], peer: [reset("per_reset", "ses_peer")] }),
+  })
+  await app.waitForFrame((value) => value.includes("△ Peer work (principal)"), { maxPasses: 200 })
+  await openChosen(app)
+  const frame = await app.waitForFrame(
+    (value) => value.includes("Reset the Interlink exchange limit") && value.includes("Allow once"),
+    {
+      maxPasses: 200,
+    },
+  )
+  expect(frame).toContain("Reject")
+  expect(frame).not.toContain("Allow always")
+  expect(frame).toContain("100 of 100 exchanges")
 })
