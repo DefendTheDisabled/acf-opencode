@@ -96,6 +96,7 @@ import type { ProjectedPrompt } from "../../prompt/codec"
 import { deduplicateVisibleImages } from "../../prompt/attachment"
 import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
+import { permissionAutoAnswered } from "../../util/permission"
 import { PermissionPrompt } from "./permission"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
@@ -222,7 +223,13 @@ export function Session(props: {
       (sessionID) => data.session.permission.list(sessionID) ?? [],
     )
   })
-  const promptedPermissions = createMemo(() => (local.permission.mode === "autoaccept" ? [] : permissions()))
+  // ACF CP-ocp-104 §2.4 (review B-05): the Interlink exchange-limit question is never answered automatically, so in
+  // auto-accept mode it is still the one prompted here.
+  const promptedPermissions = createMemo(() =>
+    local.permission.mode === "autoaccept"
+      ? permissions().filter((request) => !permissionAutoAnswered(request.action))
+      : permissions(),
+  )
   const forms = createMemo(() => {
     const global = data.session.form.list("global", location()) ?? []
     if (session()?.parentID) return global
@@ -282,6 +289,7 @@ export function Session(props: {
   createEffect(() => {
     if (local.permission.mode !== "autoaccept") return
     permissions().forEach((request) => {
+      if (!permissionAutoAnswered(request.action)) return
       if (autoApproved.has(request.id)) return
       autoApproved.add(request.id)
       void data.session.permission

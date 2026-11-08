@@ -228,8 +228,12 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
     const current = toolPart(props.request.source)
     const verified = current?.name === "request_access" ? toolPart(petition()?.originalSource) : undefined
     const part = petition() ? verified : current
-    if (part && part.state.status !== "streaming") return { input: part.state.input, metadata: part.state.metadata }
-    return { input: undefined, metadata: undefined }
+    if (part && part.state.status !== "streaming")
+      return { input: part.state.input, metadata: part.state.metadata, absent: false }
+    // ACF CP-ocp-104 §2.4: the request names a call this client has not loaded (another session's question, or a
+    // child's call this view has not synced), so its body is shown from the request alone. A petition keeps its own
+    // rule above, which already falls back to the request's resources, and its fitted layout.
+    return { input: undefined, metadata: undefined, absent: !petition() && props.request.source !== undefined }
   })
 
   const theme = useTheme()
@@ -264,6 +268,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               input: source().input,
               toolMetadata: source().metadata,
               petition: petition(),
+              sourceAbsent: source().absent,
             },
             pathFormatter.format,
           )
@@ -314,6 +319,13 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                   </text>
                   <text fg={theme.text.base}>{current.title}</text>
                 </box>
+              </Show>
+              <Show when={current.incomplete}>
+                {(notice) => (
+                  <box paddingLeft={4} flexShrink={0}>
+                    <text fg={theme.text.feedback.warning.base}>{notice()}</text>
+                  </box>
+                )}
               </Show>
             </box>
           )

@@ -10,6 +10,14 @@ const retryLimit = 2
 
 const retryDelayMs = 1000
 
+// Whether auto-approve may answer a request of this action. The native Interlink exchange-limit question
+// (`interlink_reset`, ACF CP-ocp-103 §2.13) is the user's own check on two agents' exchanges, so it always waits for the
+// user and stays answerable in the session view (CP-ocp-104 §2.4, review B-05). A configured `interlink_reset: allow`
+// still resets without raising it.
+export function permissionAutoAnswered(action: string) {
+  return action !== "interlink_reset"
+}
+
 // Auto-approves permission requests on one server connection for the projects
 // the client-local settings cover: the app-wide default, unless a project overrides it.
 export function createPermissionAutoApprover(input: { sdk: ServerSDK; data: Data }) {
@@ -129,6 +137,7 @@ export function createPermissionAutoApprover(input: { sdk: ServerSDK; data: Data
   // A request from a session this client has not loaded needs that session's
   // project before a per-project choice can apply to it.
   function consider(permission: PermissionRequest) {
+    if (!permissionAutoAnswered(permission.action)) return
     if (covers(undefined) || input.data.session.get(permission.sessionID)) return approve(permission)
     void input.sdk.api.session
       .get({ sessionID: permission.sessionID })
@@ -143,6 +152,7 @@ export function createPermissionAutoApprover(input: { sdk: ServerSDK; data: Data
   ) {
     // covers() guards the retry timer path: the user may disable the setting
     // between a failed reply and its scheduled retry.
+    if (!permissionAutoAnswered(permission.action)) return
     if (state.disposed || !covers(projectID) || state.responded.has(permission.id)) return
     remember(permission.id)
     input.sdk.api.permission

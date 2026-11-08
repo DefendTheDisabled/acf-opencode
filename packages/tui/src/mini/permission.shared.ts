@@ -56,7 +56,7 @@ export function permissionInfo(request: MiniPermissionRequest, directory?: strin
   // original command.
   const petition = permissionPetition(request.metadata)
   const state = petition ? undefined : request.tool?.state
-  const info = permissionPresentation(
+  const presented = permissionPresentation(
     {
       action: request.action,
       resources: request.resources,
@@ -64,9 +64,13 @@ export function permissionInfo(request: MiniPermissionRequest, directory?: strin
       input: state?.status === "streaming" ? undefined : state?.input,
       toolMetadata: state?.status === "streaming" ? undefined : state?.metadata,
       petition,
+      // ACF CP-ocp-104 §2.4: the request names a call the footer has not joined to it.
+      sourceAbsent: !petition && request.source !== undefined && request.tool === undefined,
     },
     (value) => toolPath(value, { home: true, directory }),
   )
+  // The footer draws only `lines`, so the notice leads them.
+  const info = presented.incomplete ? { ...presented, lines: [presented.incomplete, ...presented.lines] } : presented
   if (!mono) return info
   return {
     ...info,

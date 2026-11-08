@@ -1,6 +1,6 @@
 import type { ConfigEntry } from "@opencode/client"
 import { Locale } from "./locale"
-import { buildMetadataDisplay, type MetadataDisplay } from "./permission-metadata"
+import { buildMetadataDisplay, consentValue, type MetadataDisplay } from "./permission-metadata"
 import { canonicalToolName, finiteNumber, webSearchProviderLabel } from "./tool-display"
 
 type Dict = Record<string, unknown>
@@ -27,6 +27,9 @@ export type PermissionPresentation = {
   metadata?: MetadataDisplay
   // Set only for a petition, to show above whichever body the original request has.
   petition?: PermissionPetition
+  // ACF CP-ocp-104 §2.4 (review B-07): set when the request's tool call is not loaded here, so a body that would show
+  // the call's input shows the request's own resources and metadata instead, under this notice.
+  incomplete?: string
 }
 
 export type PermissionPresentationInput = {
@@ -37,7 +40,26 @@ export type PermissionPresentationInput = {
   toolMetadata?: unknown
   // Parsed from `metadata` by `permissionPetition`. Its internal key is then left out of every metadata read.
   petition?: PermissionPetition
+  // The request names a tool call whose part this client has not loaded (a question from another session, or a
+  // child's call the view has not synced). Then no input is known, and nothing the request did not carry is shown.
+  sourceAbsent?: boolean
 }
+
+export const DETAILS_NOT_LOADED = "Details not loaded: shown from the request alone."
+
+// Branches whose body reads the tool call's input; the others show only what the request carries.
+const READS_INPUT = new Set([
+  "edit",
+  "read",
+  "list",
+  "glob",
+  "grep",
+  "shell",
+  "subagent",
+  "webfetch",
+  "websearch",
+  "lsp",
+])
 
 // The one place that reads `metadata.petition`. Request metadata crosses the SDK JSON boundary, so any shape can
 // arrive here and none may throw. Only the shape `request_access` raises is a petition (packages/core/src/acf/
@@ -67,11 +89,28 @@ export function permissionPresentation(
   source: PermissionPresentationInput,
   formatPath: (value: string) => string = (value) => value,
 ): PermissionPresentation {
-  if (!source.petition) return present(source, formatPath)
-  return {
-    ...present({ ...source, metadata: withoutPetition(source.metadata) }, formatPath),
-    petition: source.petition,
-  }
+  const result = source.petition
+    ? {
+        ...present({ ...source, metadata: withoutPetition(source.metadata) }, formatPath),
+        petition: source.petition,
+      }
+    : present(source, formatPath)
+  return source.sourceAbsent ? absent(source, result, formatPath) : result
+}
+
+// A body built without the call's input: every resource the request names is shown, under the notice.
+function absent(
+  source: PermissionPresentationInput,
+  result: PermissionPresentation,
+  formatPath: (value: string) => string,
+): PermissionPresentation {
+  if (!READS_INPUT.has(canonicalToolName(source.action))) return result
+  // Case is ignored: a title may titlecase the resource it shows ("worker" as "Worker Subagent").
+  const shown = [result.title, ...result.lines].join("\n").toLowerCase()
+  const missing = source.resources
+    .filter((item): item is string => typeof item === "string")
+    .filter((item) => !shown.includes(item.toLowerCase()) && !shown.includes(formatPath(item).toLowerCase()))
+  return { ...result, lines: [...result.lines, ...missing.map((item) => `- ${item}`)], incomplete: DETAILS_NOT_LOADED }
 }
 
 function withoutPetition(metadata: unknown) {
@@ -128,17 +167,18 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
   }
 
   if (action === "subagent") {
-    const agent = text(input.agent) || "general"
+    // With the call not loaded, the agent is the one the request names (its resource), never an assumed default.
+    const agent = text(input.agent) || (source.sourceAbsent ? resources[0] || "" : "general")
     const description = text(input.description)
     return {
       icon: "#",
-      title: `${Locale.titlecase(agent)} Subagent`,
+      title: agent ? `${Locale.titlecase(agent)} Subagent` : "Subagent",
       lines: description ? [`◉ ${description}`] : [],
     }
   }
 
   if (action === "webfetch") {
-    const url = text(input.url) || text(metadata.url)
+    const url = text(input.url) || text(metadata.url) || (source.sourceAbsent ? resources[0] || "" : "")
     return {
       icon: "%",
       title: `WebFetch ${url}`,
@@ -158,13 +198,14 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
 
   if (action === "lsp") {
     const file = text(input.path)
-    const operation = text(input.operation) || "request"
+    // "request" names a loaded call that gave no operation; with no call loaded the operation is simply unknown.
+    const operation = text(input.operation) || (source.sourceAbsent ? "" : "request")
     const line = finiteNumber(input.line)
     const character = finiteNumber(input.character)
     const position = line !== undefined && character !== undefined ? `${line}:${character}` : undefined
     return {
       icon: "→",
-      title: `LSP ${operation}${file ? ` ${formatPath(file)}${position ? `:${position}` : ""}` : ""}`,
+      title: `LSP${operation ? ` ${operation}` : ""}${file ? ` ${formatPath(file)}${position ? `:${position}` : ""}` : ""}`,
       lines: [
         ...(input.operation ? [`Operation: ${operation}`] : []),
         ...(file ? [`Path: ${formatPath(file)}`] : []),
@@ -188,6 +229,47 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
       icon: "⟳",
       title: "Continue after repeated failures",
       lines: ["This keeps the session running despite repeated failures."],
+    }
+  }
+
+  // ACF CP-ocp-104 §2.4: native Interlink's two asks. Both read only the request's own metadata, which CP-ocp-103's
+  // tool writes; every value is shown as consent text.
+  if (action === "interlink") {
+    const own = dict(source.metadata)
+    const target = text(own.target) || resources[0] || ""
+    const kind = text(own.kind)
+    return {
+      icon: "⇄",
+      title: target ? `Contact ${consentValue(target)}` : "Contact another session",
+      lines: [...(kind ? [`Sends: ${consentValue(kind)}`] : []), ...resources.map((item) => `- ${consentValue(item)}`)],
+    }
+  }
+
+  if (action === "interlink_reset") {
+    const reset = dict(dict(source.metadata).interlink_reset)
+    const pair = (Array.isArray(reset.pair) ? reset.pair : []).filter(
+      (item): item is string => typeof item === "string",
+    )
+    const sender = text(reset.sender)
+    const other = pair.find((item) => item !== sender) ?? ""
+    const count = finiteNumber(reset.count)
+    const limit = finiteNumber(reset.limit)
+    const since = finiteNumber(reset.since)
+    const recent = (Array.isArray(reset.recent) ? reset.recent : []).map(dict).slice(-3)
+    return {
+      icon: "⇄",
+      title: "Reset the Interlink exchange limit",
+      lines: [
+        ...(sender || other ? [`Between ${consentValue(sender || "?")} and ${consentValue(other || "?")}`] : []),
+        ...(count !== undefined && limit !== undefined
+          ? [`${count} of ${limit} exchanges${since !== undefined ? ` since ${Locale.datetime(since)}` : ""}`]
+          : []),
+        ...recent.map(
+          (item) =>
+            `${text(item.from) === sender ? "→" : "←"} ${consentValue(text(item.kind) || "message")}: ${consentValue(text(item.first) || "(no text)")}`,
+        ),
+        "The sender waits for your answer.",
+      ],
     }
   }
 
@@ -220,6 +302,13 @@ function wildcardDirectory(value: string) {
   const prefix = value.slice(0, -1)
   if (/^[\\/]+$/.test(prefix) || /^[A-Za-z]:[\\/]$/.test(prefix)) return prefix
   return prefix.replace(/[\\/]+$/, "")
+}
+
+// Whether auto-accept may answer a request of this action. The Interlink exchange-limit question (CP-ocp-103 §2.13)
+// is the user's own check on two agents' exchanges, so it always waits for the user (ACF CP-ocp-104 §2.4, review B-05).
+// A configured `interlink_reset: allow` still resets without raising it.
+export function permissionAutoAnswered(action: string) {
+  return action !== "interlink_reset"
 }
 
 export function permissionAlwaysLines(input: { action: string; save?: ReadonlyArray<string> }): string[] {
