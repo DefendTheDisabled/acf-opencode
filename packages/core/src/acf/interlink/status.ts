@@ -157,7 +157,13 @@ const active = Effect.fnUntraced(function* (
       return `- ${InterlinkIdentity.label(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))} · profile not verified (project not loaded)`
     const read = yield* service.inspect(session).pipe(Effect.option)
     const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
-    const profile = identity.profile.state === "known" ? ` · profile ${identity.profile.alias}` : ""
+    // An unknown profile is shown with its reason (catalog-unavailable: the project did not load completely).
+    const profile =
+      identity.profile.state === "known"
+        ? ` · profile ${identity.profile.alias}`
+        : identity.profile.state === "unknown"
+          ? ` · profile not verified (${identity.profile.reason})`
+          : ""
     return `- ${InterlinkIdentity.label(identity)} · ${state} · last activity ${ago(now, updated(session))}${profile}`
   })
   // Every running record is read and shown: the running set is never truncated.

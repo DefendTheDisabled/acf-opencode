@@ -142,6 +142,13 @@ describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
           expect(start.status).toBe("error")
           expect(text(start)).toContain("cannot be verified")
           expect((yield* rows()).filter((item) => item.recipient_session === bad.session.id)).toEqual([])
+          // Discovery shows the same fact rather than hiding the session.
+          const listed = text(yield* call(a, "session_status", { mode: "active" }))
+          expect(listed).toContain(`${bad.session.id} · idle`)
+          expect(listed.split("\n").find((line) => line.includes(bad.session.id))).toContain(
+            "profile not verified (catalog-unavailable)",
+          )
+          expect(listed.split("\n").find((line) => line.includes(good.session.id))).not.toContain("not verified")
           expect((yield* rows()).filter((item) => item.created)).toEqual([])
         }),
       ),
