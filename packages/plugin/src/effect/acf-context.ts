@@ -21,6 +21,23 @@ export const HOOK_BUDGETS = {
 export const contains = (intervals: readonly SeqInterval[], seq: number) =>
   intervals.some((item) => item.lo <= seq && seq <= item.hi)
 
+/** Exact user-only classification for decoded stored rows: synthetic, plain-object acf, own literal true.
+ * Plain objects have Object.prototype or null as prototype; arrays and other objects are not namespaces.
+ * SQL positive: type = 'synthetic' AND coalesce(json_type(data,'$.metadata.acf.userOnly') = 'true', 0).
+ * Keep the type condition. A missing path is SQL NULL: coalesce before negating, never a bare NOT(comparison).
+ * json_extract alone would conflate JSON true with numeric 1. Raw readers still retain the row and its seq. */
+export function userOnly(message: {
+  readonly type: string
+  readonly metadata?: Readonly<Record<string, unknown>>
+}): boolean {
+  if (message.type !== "synthetic") return false
+  const acf = message.metadata?.acf
+  if (acf === null || typeof acf !== "object") return false
+  const prototype = Object.getPrototypeOf(acf)
+  if (prototype !== Object.prototype && prototype !== null) return false
+  return Object.hasOwn(acf, "userOnly") && (acf as { readonly userOnly?: unknown }).userOnly === true
+}
+
 /** Host integrity (coverage): a consumed unit follows the carrier that now presents it in this population.
  * Build once from all UNRETIRED metadata, including masked carriers.
  * The validated supersede DAG is reduced in O(records + edges), without materializing transitive root sets.

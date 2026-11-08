@@ -23,6 +23,7 @@ import type { PresentOptions } from "../../../src/acf/context/present.js"
 import type { LabelPlan } from "../../../src/acf/context/labels.js"
 import type { ForkInput } from "./fork.js"
 import type { HandoverInput, HandoverResult } from "./handover.js"
+import { userOnly } from "../../../../plugin/src/promise/acf-context.js"
 import fixtures from "./fixtures.json" with { type: "json" }
 import audit from "./audit-fixtures.json" with { type: "json" }
 import consumer from "./consumer-fixtures.json" with { type: "json" }
@@ -123,6 +124,8 @@ export interface Harness {
     readonly append: (row: StoredRow) => void
     /** Simulate reused session.step.started clearing an assistant's time.completed. */
     readonly reopen: (id: SessionMessage.ID) => void
+    /** Stored-state projection of an assistant terminal update; does not create a new row. */
+    readonly complete: (id: SessionMessage.ID) => void
     readonly floor: (input: FloorInput) => Promise<{ readonly accepted: number; readonly floor: FloorOutcome }>
     readonly prepared: (input: Omit<PreparedInput, "population" | "intervals">) => Promise<PreparedInput | undefined>
     readonly present: (
@@ -233,6 +236,7 @@ export async function runContracts(
   for (const fixture of cases) {
     if (slice && fixture.slice !== slice) continue
     const selected = rows.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id))
+    equal(new Set(selected.map((row) => row.seq)).size, selected.length, `${fixture.name}: fixture seqs must be unique`)
     const state = {
       host: await adapter.create(selected, fixture.enroll !== false),
       watermark: undefined as number | undefined,
@@ -286,7 +290,7 @@ export async function runContracts(
           .filter((row) => {
             const message = bodies.get(row.id)
             if (!message) throw new Error(`${name}: fixture or adapter defect: missing raw body for binding`)
-            return message.type !== "assistant" || message.time.completed !== undefined
+            return !userOnly(message) && (message.type !== "assistant" || message.time.completed !== undefined)
           })
           .reduce<(typeof view.rows)[number] | undefined>(
             (previous, row) => (!previous || row.seq > previous.seq ? row : previous),
@@ -308,6 +312,10 @@ export async function runContracts(
       }
       if (step.op === "reopen") {
         host.drive.reopen(step.id as SessionMessage.ID)
+        continue
+      }
+      if (step.op === "complete") {
+        host.drive.complete(step.id as SessionMessage.ID)
         continue
       }
       if (step.op === "revert") {
@@ -445,7 +453,15 @@ export async function runContracts(
           ...(input.commit ? { commit: { ...input.commit, base: input.commit.base ?? view.revision } } : {}),
           ...(input.fallback ? { fallback: { ...input.fallback, base: input.fallback.base ?? view.revision } } : {}),
         })
-        const tailSeq = Math.max(...view.rows.map((row) => row.seq))
+        const bodies = await host.domain.bodies(session, undefined, { presented: false })
+        const eligible = new Set(
+          bodies
+            .filter(
+              (message) => !userOnly(message) && (message.type !== "assistant" || message.time.completed !== undefined),
+            )
+            .map((message) => message.id),
+        )
+        const tailSeq = Math.max(-1, ...view.rows.filter((row) => eligible.has(row.id)).map((row) => row.seq))
         match(
           await host.drive.floor({
             ...(step.mode === "late"

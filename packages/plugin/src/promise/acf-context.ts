@@ -8,6 +8,7 @@ export {
   CONTEXT_API_FEATURES,
   HOOK_BUDGETS,
   contains,
+  userOnly,
   lineage,
   applies,
   type Lineage,

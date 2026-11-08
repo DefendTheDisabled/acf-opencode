@@ -2,6 +2,7 @@ import { Schema } from "effect"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { Model } from "@opencode/schema/model"
 import type { ContextRowMetadata, PresentedRow, StoredRow } from "../../../../plugin/src/effect/acf-context-types.js"
+import { userOnly } from "../../../../plugin/src/effect/acf-context.js"
 
 export interface HandoverInput {
   readonly eventID?: string
@@ -57,7 +58,7 @@ export function materialize(
     }),
   }
   const selected = rows.filter((row) => {
-    if (row === head) return false
+    if (row === head || userOnly(row.message)) return false
     const message = row.message
     // Exact CP-094 InstructionState.kind(): only rebaselinable updates are skipped, not dates or mixed legacy rows.
     return !(
