@@ -62,14 +62,14 @@ export const status = {
     "With no mode: your open tasks, held and sent, your running subagent work, and the 10 items you most recently finished.",
     '"session": the same for the sessions you name, where you may see them.',
     '"active": contactable top-level sessions running now, then the 10 most recently active idle ones.',
-    '"task": one Interlink task: its record, its prompt and its return, to the two parties only.',
+    '"task": one Interlink task: its record, its prompt and its return, to the two parties only. Or one of your own subagent calls, by its call ID or notification ID: its exact prompt.',
     '"report": measurement of returned and unreturned tasks.',
   ].join("\n"),
   field: {
     mode: 'One of "session", "active", "task" or "report". Omit for your own view.',
     sessionIDs: 'For "session": the sessions to show.',
     project: 'For "active": only sessions in this project (its ID, name or directory).',
-    task: 'For "task": the task or call ID to look up.',
+    task: 'For "task": an Interlink task or return ID, or a subagent call or notification ID from your session.',
   },
 }
 

@@ -59,7 +59,7 @@ const work = (value: AcfInterlink.Work, now: number) => [
   value.running.length === 0 ? "Running subagent work: none" : `Running subagent work: ${value.running.length}`,
   ...value.running.map(
     (item) =>
-      `- ${item.agent} ${item.sessionID}: ${item.description} · started ${ago(now, item.started)} · last activity ${ago(now, item.activity)}`,
+      `- ${item.agent} ${item.sessionID}: ${item.first ?? item.description}${item.callID === undefined ? "" : ` · call ${item.callID}`}${item.notificationID === undefined ? "" : ` · notification ${item.notificationID}`} · started ${ago(now, item.started)} · last activity ${ago(now, item.activity)}`,
   ),
   ...(value.owed.length === 0
     ? []
@@ -197,7 +197,23 @@ const active = Effect.fnUntraced(function* (
 const task = Effect.fnUntraced(function* (service: AcfInterlink.Interface, caller: Caller, id: string, now: number) {
   const found = yield* service.row(id as AcfInterlink.ID)
   const row = found?.kind === "return" && found.task !== null ? yield* service.row(found.task) : found
-  if (row === undefined || row.kind !== "task") return [`No Interlink task ${id}.`]
+  if (row === undefined || row.kind !== "task") {
+    // A native subagent call of the caller's own session, by its call ID or notification ID (§2.7).
+    const call = yield* service.native(caller.sessionID, id)
+    if (call === undefined) return [`No Interlink task or subagent call ${id} in this session.`]
+    return [
+      `Subagent call ${call.callID}: ${call.status}${call.agent === undefined ? "" : ` · ${call.agent}`}${call.childID === undefined ? "" : ` · session ${call.childID}`}${call.notificationID === undefined ? "" : ` · notification ${call.notificationID}`}`,
+      ...(call.description === undefined ? [] : [`Description: ${call.description}`]),
+      ...(call.created
+        ? [
+            'This call started the subagent; its first input began with the harness line "You are a subagent spawned by another session."',
+          ]
+        : []),
+      "",
+      "Prompt:",
+      call.prompt ?? "original text removed (undo or deletion)",
+    ]
+  }
   if (row.sender_session !== caller.sessionID && row.recipient_session !== caller.sessionID)
     return [`Task ${row.id}: not visible; only its two parties may read it.`]
   const prompt = yield* service.text(row.id)

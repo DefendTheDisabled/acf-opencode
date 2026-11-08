@@ -24,7 +24,8 @@ import { SessionInbox } from "../../session/inbox.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionNotice } from "../../session/notice.js"
 import { SessionSchema } from "../../session/schema.js"
-import { SessionInboxTable, SessionMessageTable } from "../../session/sql.js"
+import { SessionHistory } from "../../session/history.js"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "../../session/sql.js"
 import { SessionStore } from "../../session/store.js"
 import { Tool } from "../../tool.js"
 import { InterlinkIdentity } from "./identity.js"
@@ -167,8 +168,28 @@ export interface Work {
     readonly description: string
     readonly started?: number
     readonly activity?: number
+    /** The running call in the current assistant message, for a foreground call. */
+    readonly callID?: string
+    /** The prompt's first line, from that running call. */
+    readonly first?: string
+    /** A background launch's notification ID. */
+    readonly notificationID?: string
   }>
   readonly owed: ReadonlyArray<{ readonly kind: string; readonly label: string }>
+}
+
+/** One native `subagent` call, as its own tool part in the calling session records it (§2.7 `task`). */
+export interface NativeCall {
+  readonly callID: string
+  readonly messageID: SessionMessage.ID
+  readonly status: string
+  readonly prompt?: string
+  readonly description?: string
+  readonly agent?: string
+  readonly childID?: string
+  readonly notificationID?: string
+  /** The call started a new child, so the delivered text began with the native harness line. */
+  readonly created: boolean
 }
 
 export interface Interface {
@@ -188,6 +209,8 @@ export interface Interface {
   /** Persisted facts for a session whose Location may be cold: never loads it. */
   readonly stored: (session: SessionSchema.Info) => Effect.Effect<AcfOrigin.Identity>
   readonly work: (sessionID: SessionID) => Effect.Effect<Work>
+  /** A native subagent call in this session, by its call ID or its notification ID. */
+  readonly native: (sessionID: SessionID, id: string) => Effect.Effect<NativeCall | undefined>
   /** Its own subagent sessions that are not running, newest by last activity, at most `limit` returned. */
   readonly children: (sessionID: SessionID, limit: number) => Effect.Effect<ReadonlyArray<SessionSchema.Info>>
   /** Every running session, children included. */
@@ -800,7 +823,136 @@ const make = (settings: Settings) =>
       )
     })
 
+    const field = (value: unknown, key: string) => {
+      if (typeof value !== "object" || value === null) return undefined
+      const found = (value as Record<string, unknown>)[key]
+      return typeof found === "string" ? found : undefined
+    }
+
+    const firstLine = (text: string | undefined) => text?.split("\n", 1)[0]?.slice(0, 200)
+
+    type ToolPart = Extract<SessionMessage.Assistant["content"][number], { readonly type: "tool" }>
+
+    /** One stored message's tool parts, read through the store so inline content and `session_part` rows agree. */
+    const toolParts = Effect.fnUntraced(function* (messageID: SessionMessage.ID) {
+      const found = yield* store.messageWithRefs(messageID)
+      if (found === undefined || found.message.type !== "assistant") return undefined
+      return {
+        sessionID: found.sessionID,
+        parts: found.message.content.filter((part): part is ToolPart => part.type === "tool"),
+      }
+    })
+
+    /**
+     * The running `subagent` calls of the session's current assistant message. A stored running part has its input
+     * but no metadata (progress is ephemeral, `session-event.ts:556`), so a call names its child only by its input's
+     * `sessionID` (a reused child); a new child names its creating call by its `subagent_call` marker
+     * (`subagent.ts:211`). Keyed by both. One indexed read of the latest assistant row, then that message.
+     */
+    const runningCalls = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const calls = new Map<string, { callID: string; first?: string }>()
+      const latest = yield* db
+        .select({ id: SessionMessageTable.id })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "assistant")))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      if (latest === undefined) return calls
+      const read = yield* toolParts(latest.id)
+      for (const part of read?.parts ?? []) {
+        if (part.name !== "subagent" || part.state.status !== "running") continue
+        const first = firstLine(field(part.state.input, "prompt"))
+        const call = { callID: part.id, ...(first === undefined ? {} : { first }) }
+        calls.set(`call:${part.id}`, call)
+        const child = field(part.state.input, "sessionID")
+        if (child !== undefined) calls.set(`session:${child}`, call)
+      }
+      return calls
+    })
+
+    /** The child's creating call, from its durable `subagent_call` marker. */
+    const creatingCall = (child: SessionSchema.Info | undefined) => {
+      const metadata = child?.metadata as Record<string, unknown> | undefined
+      return field(metadata?.subagent_call, "callID")
+    }
+
+    const native: Interface["native"] = Effect.fn("AcfInterlink.native")(function* (sessionID, id) {
+      // Candidate assistant rows of this session whose content holds a `subagent` part with that call or
+      // notification ID, in either storage shape (`session_part` rows replace inline content), as
+      // `SessionHistory.staleTools` filters (`history.ts:302–329`). This reads that session's assistant rows; it runs
+      // only for an explicit `task` lookup. Rows JSON1 cannot read stay candidates and the decoder decides.
+      const matches = (value: ReturnType<typeof sql>) => sql`(json_extract(${value}, '$.type') = 'tool'
+        and json_extract(${value}, '$.name') = 'subagent'
+        and (json_extract(${value}, '$.id') = ${id} or json_extract(${value}, '$.state.metadata.notificationID') = ${id}))`
+      const rows = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, "assistant"),
+            sql`case when exists (
+              select 1 from ${SessionPartTable} where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
+            ) then exists (
+              select 1 from ${SessionPartTable}
+              where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
+                and case when json_valid(${SessionPartTable.data}) then ${matches(sql`${SessionPartTable.data}`)} else 1 end
+            ) else case when json_valid(${SessionMessageTable.data}) then exists (
+              select 1 from json_each(${SessionMessageTable.data}, '$.content') as part
+              where ${matches(sql`part.value`)}
+            ) else 1 end end`,
+          ),
+        )
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(20)
+        .all()
+        .pipe(Effect.orDie)
+      const decoded = yield* SessionHistory.decodeMessageRowsWithRefs(db, rows).pipe(
+        Effect.orElseSucceed(() => [] as SessionMessage.MediaInfo[]),
+      )
+      const found = decoded
+        .flatMap((message) =>
+          message.type === "assistant"
+            ? message.content.flatMap((part) =>
+                part.type === "tool" && part.name === "subagent" ? [{ messageID: message.id, part }] : [],
+              )
+            : [],
+        )
+        .find(
+          (item) =>
+            item.part.id === id ||
+            (item.part.state.status !== "streaming" && field(item.part.state.metadata, "notificationID") === id),
+        )
+      if (found === undefined) return undefined
+      const part = found.part
+      const input = part.state.status === "streaming" ? undefined : part.state.input
+      const metadata = part.state.status === "streaming" ? undefined : part.state.metadata
+      const prompt = field(input, "prompt")
+      const description = field(input, "description")
+      const agent = field(input, "agent")
+      // A running foreground call has no metadata yet; a call that created its child is named by the child's marker.
+      const child =
+        field(metadata, "sessionID") ??
+        field(input, "sessionID") ??
+        (yield* store.childOf(sessionID, { messageID: found.messageID, callID: part.id }))
+      const notificationID = field(metadata, "notificationID")
+      return {
+        callID: part.id,
+        messageID: found.messageID,
+        status: field(metadata, "status") ?? part.state.status,
+        ...(prompt === undefined ? {} : { prompt }),
+        ...(description === undefined ? {} : { description }),
+        ...(agent === undefined ? {} : { agent }),
+        ...(child === undefined ? {} : { childID: child }),
+        ...(notificationID === undefined ? {} : { notificationID }),
+        // `subagent.ts:239–242`: only a call without `sessionID` creates a child and prefixes the harness line.
+        created: field(input, "sessionID") === undefined,
+      } satisfies NativeCall
+    })
     const work: Interface["work"] = Effect.fn("AcfInterlink.work")(function* (sessionID) {
+      const calls = yield* runningCalls(sessionID)
       const running = yield* Effect.forEach(
         (yield* jobs.live).filter(
           (job) =>
@@ -811,12 +963,18 @@ const make = (settings: Settings) =>
             const recovery = job.recovery as Extract<Job.Recovery, { kind: "subagent" }>
             const info = yield* jobs.get(job.id)
             const child = yield* store.get(recovery.childSessionID)
+            const creating = creatingCall(child)
+            const call =
+              calls.get(`session:${recovery.childSessionID}`) ??
+              (creating === undefined ? undefined : calls.get(`call:${creating}`))
             return {
               sessionID: recovery.childSessionID,
               agent: recovery.agent,
               description: recovery.description,
               ...(info === undefined ? {} : { started: info.started_at }),
               ...(child === undefined ? {} : { activity: DateTime.toEpochMillis(child.time.updated) }),
+              ...(call === undefined ? {} : call),
+              ...(info?.notificationID === undefined ? {} : { notificationID: info.notificationID }),
             }
           }),
       )
@@ -1109,15 +1267,27 @@ const make = (settings: Settings) =>
             .pipe(Effect.orDie)
         : Effect.succeed([])
 
-    /** §2.7 "Exact text": the payload while unread, then the recipient's transcript message with that ID. */
+    /**
+     * §2.7 "Exact text": the sender's body, byte-exact, from the first retained source of: the payload while unread,
+     * the recipient's transcript message with that ID, the sender's own tool-call input. The first two hold the
+     * harness label as their first line (`inputPayload`), which is not the sender's text and is cut.
+     */
     const text: Interface["text"] = Effect.fnUntraced(function* (id: ID) {
       const current = yield* row(id)
       if (current === undefined) return undefined
-      if (current.payload !== null) return current.payload.text
+      const body = (delivered: string) => delivered.slice(delivered.indexOf("\n") + 1)
+      if (current.payload !== null) return body(current.payload.text)
       const stored = yield* store.message(id)
-      if (stored === undefined || stored.sessionID !== current.recipient_session) return undefined
-      const message = stored.message
-      return message.type === "synthetic" || message.type === "user" ? message.text : undefined
+      if (stored !== undefined && stored.sessionID === current.recipient_session) {
+        const message = stored.message
+        if (message.type === "synthetic" || message.type === "user") return body(message.text)
+      }
+      if (current.sender_message === null || current.sender_call === null) return undefined
+      const read = yield* toolParts(current.sender_message)
+      if (read === undefined || read.sessionID !== current.sender_session) return undefined
+      const part = read.parts.find((item) => item.id === current.sender_call && item.name === InterlinkText.name)
+      if (part === undefined || part.state.status === "streaming") return undefined
+      return field(part.state.input, "prompt")
     })
 
     return Service.of({
@@ -1132,6 +1302,7 @@ const make = (settings: Settings) =>
       stored: (session) =>
         projectOf(session.projectID).pipe(Effect.map((info) => InterlinkIdentity.stored(session, info))),
       work,
+      native,
       children,
       running: runningSessions,
       roots,
@@ -1220,6 +1391,7 @@ const disabled = Effect.gen(function* () {
     sender: () => refuse,
     stored: (session) => none(InterlinkIdentity.stored(session, undefined)),
     work: () => none({ running: [], owed: [] }),
+    native: () => none(undefined),
     children: () => none([]),
     running: () => none([]),
     roots: () => none([]),
