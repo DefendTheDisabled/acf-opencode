@@ -36,11 +36,14 @@ export type TaskState = "open" | "returned" | "cancelled" | "stopped" | "closed"
 export type Owed =
   /** A cancel's recipient side: withdraw its unread input, or, if the recipient read it, tell it with this text. */
   | { readonly type: "cancel"; readonly text: string }
-  /** A withdrawal by the user (another client): tell the caller, and record the task's measurements. */
-  | { readonly type: "withdrawal" }
+  /**
+   * A withdrawal by the user (another client): tell the caller, and record the task's measurements up to `seq`, the
+   * withdrawal event's position, so a finisher that runs later measures the same window as one that runs at once.
+   */
+  | { readonly type: "withdrawal"; readonly seq: number }
 
 /** `Owed` for a withdrawal, as the native withdrawal's projector writes it in that withdrawal's own transaction. */
-export const WITHDRAWAL = JSON.stringify({ type: "withdrawal" } satisfies Owed)
+export const withdrawal = (seq: number) => JSON.stringify({ type: "withdrawal", seq } satisfies Owed)
 
 /** The exact admission input, kept while it may still be admitted or re-admitted. */
 export interface Payload {

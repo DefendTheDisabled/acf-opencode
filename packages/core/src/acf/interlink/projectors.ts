@@ -26,8 +26,9 @@ export const project = (db: DB, bus: Bus.Interface, state: { readonly ready: boo
     )
     // A withdrawal by another client closes the task only when the entry is that task's own input, and only if
     // Interlink's own cancel had not closed it first; the task row is its own input's row, so it is the same UPDATE.
-    // That close records the caller's notice as owed in this same transaction (§2.4a): the subscriber tells the caller
-    // and records the measurements, and boot does if a crash came first.
+    // That close records the caller's notice as owed in this same transaction (§2.4a), with the event's position as
+    // the end of the task's measurement window: the subscriber tells the caller and records the measurements, and
+    // boot does if a crash came first, over the same window.
     yield* bus.project(SessionEvent.InboxCancelled, (event) =>
       state.ready
         ? db
@@ -38,7 +39,7 @@ export const project = (db: DB, bus: Bus.Interface, state: { readonly ready: boo
               state: sql`CASE WHEN ${Table.kind} = 'task' AND ${Table.state} = 'open' THEN 'cancelled' ELSE ${Table.state} END`,
               reason: sql`CASE WHEN ${Table.kind} = 'task' AND ${Table.state} = 'open' THEN 'withdrawn by user' ELSE ${Table.reason} END`,
               time_closed: sql`CASE WHEN ${Table.kind} = 'task' AND ${Table.state} = 'open' THEN ${event.created ?? null} ELSE ${Table.time_closed} END`,
-              owed: sql`CASE WHEN ${Table.kind} = 'task' AND ${Table.state} = 'open' THEN ${InterlinkSql.WITHDRAWAL} ELSE ${Table.owed} END`,
+              owed: sql`CASE WHEN ${Table.kind} = 'task' AND ${Table.state} = 'open' THEN ${InterlinkSql.withdrawal(event.durable.seq)} ELSE ${Table.owed} END`,
             })
             .where(and(eq(Table.id, event.data.inboxID), inArray(Table.admitted, live)))
             .run()

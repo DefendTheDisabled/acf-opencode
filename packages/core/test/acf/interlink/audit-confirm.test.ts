@@ -476,7 +476,10 @@ enabled.live("C8 LIVE and its index retain unread inputs, read open tasks and ow
           expected.push(id)
       }
     // Closed history but for what its close still owes: kept until a finisher discharges it.
-    for (const owed of [{ type: "cancel", text: "t" }, { type: "withdrawal" }] satisfies InterlinkSql.Owed[]) {
+    for (const owed of [
+      { type: "cancel", text: "t" },
+      { type: "withdrawal", seq: 0 },
+    ] satisfies InterlinkSql.Owed[]) {
       const id = SessionMessage.ID.create()
       yield* db
         .insert(Table)
@@ -599,6 +602,7 @@ enabled.live("C9b the boot's recipient-wide reconcile finishes a later row's owe
       expect((yield* service.row(fresh))?.owed).toBeNull()
       expect((yield* sessions.inbox(b.session.id)).some((item) => item.id === fresh)).toBe(false)
       expect(yield* notices(fresh, b.session.id)).toHaveLength(0)
+      expect(execution.wakes).toEqual([])
       expect((yield* service.row(old))?.admitted).toBe("admitted")
       expect((yield* sessions.inbox(b.session.id)).some((item) => item.id === old)).toBe(true)
     }),
@@ -726,7 +730,7 @@ enabled.live(
             reason: "withdrawn by user",
             time_closed: prior.time_created,
             time_created: prior.time_created - 60000,
-            owed: { type: "withdrawal" },
+            owed: { type: "withdrawal", seq: prior.enqueued_seq ?? 0 },
           })
           .where(eq(Table.id, id))
           .run()
@@ -764,7 +768,7 @@ enabled.live("O5 the native withdrawal's projector records what the caller is ow
         )
         .pipe(Effect.orDie)
       yield* sessions.cancelInbox({ sessionID: b.session.id, inboxID: id })
-      expect((yield* service.row(id))?.owed).toEqual({ type: "withdrawal" })
+      expect((yield* service.row(id))?.owed).toEqual({ type: "withdrawal", seq: expect.any(Number) })
       yield* db.run(sql.raw("DROP TRIGGER audit_confirm_hold")).pipe(Effect.orDie)
       yield* service.afterRecovery(yield* service.boot)
       expect(yield* notices(id, a.session.id, "closed")).toHaveLength(1)
@@ -837,7 +841,7 @@ enabled.live("O7 a deleted party ends what was owed to or about it", () =>
           state: "cancelled",
           reason: "withdrawn by user",
           time_closed: 1,
-          owed: { type: "withdrawal" },
+          owed: { type: "withdrawal", seq: 0 },
         })
         .where(eq(Table.id, fromC))
         .run()

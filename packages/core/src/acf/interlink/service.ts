@@ -138,7 +138,7 @@ const make = (settings: Settings) =>
         if (event.type === SessionEvent.InboxCancelled.type) {
           // A withdrawal by another client: the projector closed the task and recorded what it owes the caller;
           // finished here, with the measurements up to the withdrawal itself (2.8, 2.4a).
-          return yield* withdrawn(event.data.inboxID, event.durable.seq)
+          return yield* withdrawn(event.data.inboxID)
         }
         if (event.type === SessionEvent.Deleted.type) return yield* deleted(event.data.sessionID)
         if (event.type === SessionEvent.RevertEvent.Committed.type) {

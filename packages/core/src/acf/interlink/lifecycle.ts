@@ -126,7 +126,8 @@ export const make = (
      * The presence reconcile of one recipient, in its gate. It acts on any of the recipient's rows, whenever written:
      * each step's evidence (a cancel still owed; an admitted input gone from both inbox and transcript; an open task
      * whose read input left the transcript) means the same for a current row as for an old one, and every live writer
-     * of that evidence holds this gate. `before`, given by boot, limits only which re-admissions boot wakes (CF-03).
+     * of that evidence holds this gate. `before`, given by boot, limits only which re-admissions boot wakes (CF-03);
+     * a notice decided here wakes by its own rule, whatever the age of the row it is about (OE-02).
      */
     const reconcileIn = Effect.fnUntraced(function* (sessionID: SessionID, collect?: Set<SessionID>, before?: number) {
       if (!state.ready) return [] as ID[]
@@ -322,17 +323,18 @@ export const make = (
 
     /**
      * Finishes what a withdrawal by the user still owes (§2.4a): the native withdrawal's projector closed the task and
-     * recorded it as owed in that withdrawal's own transaction. In one transaction: the task's measurements (up to the
-     * withdrawal when its event is at hand, else up to now), the caller's notice, and the discharge. The committed-stream
-     * subscriber calls this, and boot does for a withdrawal whose subscriber step a crash cut off.
+     * recorded it as owed in that withdrawal's own transaction, with the withdrawal event's position. In one
+     * transaction: the task's measurements up to that position, the caller's notice, and the discharge. The
+     * committed-stream subscriber calls this, and boot does for a withdrawal whose subscriber step a crash cut off; both
+     * measure the same window (OE-03).
      */
-    const withdrawn = Effect.fnUntraced(function* (id: ID, until?: number, collect?: Set<SessionID>) {
+    const withdrawn = Effect.fnUntraced(function* (id: ID, collect?: Set<SessionID>) {
       if (!state.ready) return
       const told = yield* atomically(
         Effect.gen(function* () {
           const current = yield* row(id)
           if (current === undefined || current.owed?.type !== "withdrawal") return undefined
-          yield* record(current.recipient_session, [current], until)
+          yield* record(current.recipient_session, [current], current.owed.seq)
           const caller = current.sender_session
           const told =
             caller === null || (yield* store.get(caller)) === undefined
@@ -411,9 +413,10 @@ export const make = (
      * owed effects to callers; decided notices. Every step re-reads its evidence when it runs and writes conditionally,
      * so a rerun after recovery is safe. The stage selects only rows from before this boot, so it never finishes an
      * in-flight call's admission or first task as a crashed one. The presence reconcile it runs for those recipients
-     * also acts on their later rows, on evidence that means the same for a current row (`reconcileIn`), and wakes only
-     * for rows from before this boot (CF-03). There is no receipt check (cut 3, disclosed in §2.14): a call a restart
-     * cut off after its admission can show as failed though delivered. A task sent that way is listed among the
+     * also acts on their later rows, on evidence that means the same for a current row (`reconcileIn`). The cutoff
+     * bounds what the stage selects and which re-admitted original inputs it wakes for (CF-03); a notice it decides,
+     * even about a later row, follows that notice's own wake rule, as it would live (OE-02). There is no receipt check
+     * (cut 3, disclosed in §2.14): a call a restart cut off after its admission can show as failed though delivered. A task sent that way is listed among the
      * sender's open tasks in `session_status`; a message sent again is an ordinary extra input.
      */
     const stage = Effect.fnUntraced(function* (collect: Set<SessionID>, before: number) {
@@ -458,7 +461,7 @@ export const make = (
       }
       // 3. Owed effects to callers: a withdrawal by the user whose subscriber step a crash cut off (§2.4a).
       for (const item of rows.filter((entry) => entry.owed?.type === "withdrawal")) {
-        yield* withdrawn(item.id, undefined, collect)
+        yield* withdrawn(item.id, collect)
       }
       // 4. Decided notices not yet admitted.
       for (const item of rows.filter((entry) => entry.kind === "notice" && entry.admitted === "pending")) {
