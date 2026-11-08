@@ -106,6 +106,22 @@ export const refusal = {
   stopping: "The recipient is being stopped by the user; send again in a moment.",
   prompt: "A task, return or message needs a prompt.",
   disabled: "Interlink is not enabled on this server.",
+  firstFailed: (sessionID: string) =>
+    `The new session ${sessionID} was created, but its first task could not be admitted; the task is closed.`,
+  noProject: (target: string) => `No project matches "${target}". Use a known project's ID, name or directory.`,
+  manyProjects: (target: string, matches: readonly string[]) =>
+    `"${target}" matches more than one project: ${matches.join(", ")}. Use its ID.`,
+  ownership: (directory: string) => `${directory} does not belong to the selected project now; no session was created.`,
+  agentMissing: (agent: string) => `No agent "${agent}" exists in the target project.`,
+  hiddenAgent: (agent: string) =>
+    `Agent "${agent}" is not offered for new sessions: it is an internal agent or a retained legacy one.`,
+  noAgent: "A task that starts a new session needs agent.",
+  noProfile: (agent: string, alias: string, aliases: readonly string[]) =>
+    `Agent "${agent}" has no model profile "${alias}". Its profiles: ${aliases.join(", ")}.`,
+  rawModel: (agent: string, aliases: readonly string[]) =>
+    `Agent "${agent}" has model profiles (${aliases.join(", ")}); choose one with model_profile, not model.`,
+  unprofiled: (agent: string) => `Agent "${agent}" has no model profiles; model_profile does not apply.`,
+  unavailableModel: (model: string) => `Model ${model} is not available in the target project.`,
 }
 
 /** The kind word in a label line. */

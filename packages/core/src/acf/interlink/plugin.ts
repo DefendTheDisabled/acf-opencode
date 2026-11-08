@@ -4,7 +4,13 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Tool as ToolSchema } from "@opencode/schema/tool"
 import { Effect, Schema } from "effect"
+import path from "path"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
+import { FileAccess } from "../../file-access.js"
+import { Location } from "../../location.js"
+import { Model } from "../../model.js"
+import { AbsolutePath } from "../../schema.js"
 import { Permission } from "../../permission.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
@@ -59,6 +65,7 @@ export const Plugin = {
     if (!service.enabled) return
     const agents = yield* Agent.Service
     const permission = yield* Permission.Service
+    const files = yield* FileAccess.Service
 
     yield* ctx.permission.defaults([
       { action: InterlinkText.action, resource: "*", effect: "deny" },
@@ -125,7 +132,10 @@ export const Plugin = {
         source: source(context),
         metadata: { kind, target: InterlinkIdentity.format(checked.identity) },
       })
-      const again = yield* service.inspect(checked.recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      // A fresh read of the session and its loaded Location: the selection may have moved while the ask waited.
+      const current = yield* service.session(checked.recipient.id)
+      if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(checked.recipient.id))
+      const again = yield* service.inspect(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       const resources =
         again.identity.profile.state === "unknown"
           ? undefined
@@ -167,6 +177,109 @@ export const Plugin = {
         sessions: [sender, receipt.recipient],
         receipt,
       })
+
+    /** §2.4: a task that starts a new top-level session. The sender check (§2.3 step 1.1) has already run. */
+    const startSession = Effect.fnUntraced(function* (
+      input: Input & { target_project: string; prompt: string },
+      context: Tool.Context,
+      sender: AcfInterlink.SenderRef,
+    ) {
+      if (input.agent === undefined) return yield* fail(InterlinkText.refusal.noAgent)
+      // 1. Project: by ID, name or one of its directories; never created.
+      const wanted = input.target_project
+      const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value)
+      const directories = (project: { canonical: string; sandboxes: readonly string[] }) => [
+        project.canonical,
+        ...project.sandboxes,
+      ]
+      const matches = (yield* service.projects()).flatMap((project) => {
+        if (project.id === wanted || project.name === wanted) return [{ project, directory: project.canonical }]
+        const directory = directories(project).find((item) => fold(path.resolve(item)) === fold(path.resolve(wanted)))
+        return directory === undefined ? [] : [{ project, directory }]
+      })
+      if (matches.length === 0) return yield* fail(InterlinkText.refusal.noProject(wanted))
+      if (matches.length > 1)
+        return yield* fail(
+          InterlinkText.refusal.manyProjects(
+            wanted,
+            matches.map((match) => match.project.name ?? match.project.id),
+          ),
+        )
+      const match = matches[0]
+      // Preflight without persisting: refuse before anything is written if ownership moved.
+      if ((yield* service.preflight(match.directory)) !== match.project.id)
+        return yield* fail(InterlinkText.refusal.ownership(match.directory))
+      // 2. Directory gate in the caller's session, by native containment.
+      const directory = yield* files
+        .resolve({ path: match.directory, kind: "directory" })
+        .pipe(Effect.catchCause(() => fail(InterlinkText.refusal.ownership(match.directory))))
+      yield* files.authorizeExternal([directory], context).pipe(
+        Effect.catchTag("Permission.BlockedError", (error) => fail(error.message)),
+        Effect.catchTag("Permission.CorrectedError", (error) => fail(error.feedback)),
+        Effect.catchTag("Session.NotFoundError", () => fail(InterlinkText.refusal.unknown(context.sessionID))),
+        Effect.catchIf(
+          (error): error is Error => error instanceof Error,
+          (error) => fail(error.message),
+        ),
+      )
+      // 3. Agent and model, read in the target project's own Location.
+      const where = Location.Ref.make({ directory: AbsolutePath.make(path.resolve(match.directory)) })
+      const agentID = Agent.ID.make(input.agent)
+      const read = yield* service.catalog(where, agentID).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      if (read.agent === undefined) return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
+      if (read.agent.hidden) return yield* fail(InterlinkText.refusal.hiddenAgent(input.agent))
+      const profiles = read.agent.modelProfiles ?? []
+      const aliases = profiles.map((profile) => profile.alias)
+      if (profiles.length > 0 && input.model !== undefined)
+        return yield* fail(InterlinkText.refusal.rawModel(input.agent, aliases))
+      if (profiles.length === 0 && input.model_profile !== undefined)
+        return yield* fail(InterlinkText.refusal.unprofiled(input.agent))
+      const chosen =
+        profiles.length === 0
+          ? undefined
+          : input.model_profile === undefined
+            ? profiles[0]
+            : profiles.find((profile) => profile.alias === input.model_profile)
+      if (profiles.length > 0 && chosen === undefined)
+        return yield* fail(InterlinkText.refusal.noProfile(input.agent, input.model_profile ?? "", aliases))
+      const profile: AcfOrigin.Profile =
+        chosen === undefined ? { state: "none" } : { state: "known", alias: chosen.alias }
+      const resources = InterlinkIdentity.resources(read.agent.id, profile)
+      // The caller's `interlink` rule, which may ask.
+      yield* ctx.permission.assert({
+        sessionID: context.sessionID,
+        agent: context.agent,
+        action: InterlinkText.action,
+        resources,
+        source: source(context),
+        metadata: {
+          kind: "task",
+          target: `${read.agent.id} in ${match.project.name ?? match.project.id} (new session)`,
+        },
+      })
+      if (!read.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(`agent ${read.agent.id}`))
+      const model =
+        chosen?.model ??
+        (input.model === undefined
+          ? undefined
+          : yield* Effect.try({ try: () => Model.Ref.parse(input.model!), catch: () => undefined }).pipe(
+              Effect.catch(() => fail(InterlinkText.refusal.unavailableModel(input.model!))),
+            ))
+      if (model !== undefined && !read.available.has(`${model.providerID}/${model.id}`))
+        return yield* fail(InterlinkText.refusal.unavailableModel(`${model.providerID}/${model.id}`))
+      // 4–5. Create the root session and admit the first task.
+      const receipt = yield* service
+        .start({
+          sender,
+          location: where,
+          agent: read.agent.id,
+          ...(model === undefined ? {} : { model }),
+          prompt: input.prompt,
+          description: input.description,
+        })
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      return accepted(receipt, context.sessionID, `${read.agent.id} (new session ${receipt.recipient})`)
+    })
 
     const execute = Effect.fnUntraced(function* (input: Input, context: Tool.Context) {
       const ref = { sessionID: context.sessionID, messageID: context.messageID, callID: context.id }
@@ -280,7 +393,7 @@ export const Plugin = {
 
       if (kind === "task" && input.target_project !== undefined) {
         if (input.sessionID !== undefined) return yield* fail(InterlinkText.refusal.target)
-        return yield* fail("Starting a new session with target_project is not available yet.")
+        return yield* startSession(input as Input & { target_project: string; prompt: string }, context, sender)
       }
       if (input.sessionID === undefined) return yield* fail(InterlinkText.refusal.target)
 

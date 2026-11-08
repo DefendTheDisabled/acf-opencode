@@ -20,6 +20,7 @@ import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
+import { Project } from "@opencode/core/project"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
@@ -100,6 +101,7 @@ const nodes = LayerNode.group([
   SessionExecution.node,
   LocationServiceMap.node,
   SdkPlugins.node,
+  Project.node,
   AcfInterlink.node,
 ])
 

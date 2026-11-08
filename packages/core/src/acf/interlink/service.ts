@@ -1,7 +1,7 @@
 export * as AcfInterlink from "./service.js"
 
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
-import { Clock, Context, DateTime, Effect, Layer, Schema } from "effect"
+import { Cause, Clock, Context, DateTime, Effect, Layer, Schema } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
@@ -9,6 +9,11 @@ import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
 import { Instance } from "../../instance/service.js"
 import { Job } from "../../job.js"
+import { Location } from "../../location.js"
+import { LocationServiceMap } from "../../location-service-map.js"
+import { Model } from "../../model.js"
+import { AbsolutePath } from "../../schema.js"
+import { Session } from "../../session.js"
 import { Permission } from "../../permission.js"
 import { Plugin } from "../../plugin/service.js"
 import { Project } from "../../project.js"
@@ -136,6 +141,24 @@ export interface Inspection {
   readonly reachable: boolean
 }
 
+/** A new session's target, read in its project's Location after activation (P-3, §2.4 step 3). */
+export interface Catalog {
+  readonly agent: Agent.Info | undefined
+  /** D-21: whether the agent would be shown `interlink` in a fresh session there. */
+  readonly reachable: boolean
+  /** The provider/model pairs the Location can serve, for the model preflight. */
+  readonly available: ReadonlySet<string>
+}
+
+export interface StartInput {
+  readonly sender: SenderRef
+  readonly location: Location.Ref
+  readonly agent: Agent.ID
+  readonly model?: Model.Ref
+  readonly prompt: string
+  readonly description?: string
+}
+
 /** A session's running subagent work and owed native results, from live evidence (§2.7). */
 export interface Work {
   readonly running: ReadonlyArray<{
@@ -188,6 +211,19 @@ export interface Interface {
   /** The row an earlier execution of this exact tool call wrote, if any (L-076). */
   readonly byCall: (sender: Pick<SenderRef, "sessionID" | "messageID" | "callID">) => Effect.Effect<Row | undefined>
   readonly row: (id: ID) => Effect.Effect<Row | undefined>
+  /**
+   * P-3 `catalog(agent, { activate: true })`: loads the target project's Location, waits for its plugins and reads
+   * the agent there. Used only for a new session, after the caller's directory gate.
+   */
+  readonly catalog: (location: Location.Ref, agent: Agent.ID) => Effect.Effect<Catalog, Refused>
+  /** Resolves a directory's owning project without persisting it (§2.4 step 1 preflight). */
+  readonly preflight: (directory: string) => Effect.Effect<string | undefined>
+  /**
+   * Starts a new top-level session with a task as its first input (§2.4): the row first, then the session under a
+   * pre-allocated ID, then `Session.prompt` outside both locks with `resume: false`, then the first-task settlement
+   * in the new session's gate.
+   */
+  readonly start: (input: StartInput) => Effect.Effect<Receipt, Refused>
   /** Sends a task or a message to an existing top-level session, after the caller's checks have passed. */
   readonly deliver: (input: DeliverInput) => Effect.Effect<Receipt, Refused>
   /**
@@ -231,6 +267,8 @@ const make = (settings: Settings) =>
     const instances = yield* Instance.Service
     const projectService = yield* Project.Service
     const jobs = yield* Job.Service
+    const sessions = yield* Session.Service
+    const locations = yield* LocationServiceMap.Service
     const state = { ordering: unordered, ready: false }
     // Until the table exists no reader or projector issues SQL against it (§2.3, §2.10).
     if (settings.enabled) state.ready = yield* InterlinkSql.exists(db)
@@ -814,6 +852,171 @@ const make = (settings: Settings) =>
           : { parentID: null, limit: input.limit, order: "desc", project: Project.ID.make(input.project) },
       )
 
+    const catalog: Interface["catalog"] = Effect.fn("AcfInterlink.catalog")(function* (where, agentID) {
+      return yield* Effect.gen(function* () {
+        yield* Plugin.awaitActivation
+        const agent = yield* (yield* Agent.Service).get(agentID)
+        const models = yield* (yield* Model.Service).available()
+        const available = new Set(models.map((model) => `${model.providerID}/${model.id}`))
+        if (agent === undefined) return { agent, reachable: false, available }
+        const snapshot = yield* (yield* Tool.Service).snapshot(agent.permissions)
+        return {
+          agent,
+          reachable: snapshot.definitions.some((definition) => definition.name === InterlinkText.name),
+          available,
+        }
+      }).pipe(
+        Effect.provide(locations.get(LocationServiceMap.canonical(where))),
+        Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
+          Effect.fail(new Refused({ message: InterlinkText.refusal.unavailable(where.directory) })),
+        ),
+      )
+    })
+
+    const preflight: Interface["preflight"] = (directory) =>
+      projectService
+        .resolve(AbsolutePath.make(directory), { persist: false })
+        .pipe(Effect.map((resolved) => resolved.id as string))
+
+    /**
+     * §2.4 step 5.4: the first task's settlement from native presence, under the Stop ordering lock and in the new
+     * session's gate. A Stop or a cancel during the prompt's preparation decided the task; this settles the input.
+     */
+    const settleFirst = (sessionID: SessionID, id: ID) =>
+      state.ordering.withLock(
+        SessionInbox.serialized(
+          sessionID,
+          Effect.gen(function* () {
+            const current = yield* row(id)
+            if (current === undefined || current.admitted !== "pending") return { row: current }
+            const found = yield* presence(sessionID, id)
+            if (current.state === OPEN) {
+              if (found.type === "absent") {
+                yield* undeliverable(id, "the first prompt failed")
+                return { row: yield* row(id) }
+              }
+              yield* settle(id, found)
+              const session = yield* store.get(sessionID)
+              if (
+                found.type === "inbox" &&
+                session !== undefined &&
+                !session.revert &&
+                !(yield* state.ordering.stopped(sessionID))
+              )
+                yield* execution.wake(sessionID)
+              return { row: yield* row(id) }
+            }
+            const withdraw = db
+              .update(Table)
+              .set({ admitted: "withdrawn", payload: null })
+              .where(and(eq(Table.id, id), inArray(Table.admitted, live)))
+              .run()
+              .pipe(Effect.orDie)
+            if (found.type === "absent") {
+              yield* withdraw
+              return { row: yield* row(id) }
+            }
+            if (found.type === "transcript") {
+              yield* settle(id, found)
+              if (current.state !== "cancelled") return { row: yield* row(id) }
+              const notified = yield* notice({
+                kind: "cancelled",
+                recipient: sessionID,
+                task: id,
+                text: InterlinkText.notice.cancelled(id),
+                passive: false,
+              })
+              return { row: yield* row(id), notify: notified }
+            }
+            if (current.state === "cancelled") {
+              // The cancellation body, in this gate, as `SessionInbox.cancel`'s own body does; no notice.
+              yield* bus
+                .publish(SessionEvent.InboxCancelled, { sessionID, inboxID: id })
+                .pipe(
+                  Effect.catchDefect((defect) =>
+                    defect instanceof SessionInbox.LifecycleConflict ? Effect.void : Effect.die(defect),
+                  ),
+                )
+              yield* withdraw
+              return { row: yield* row(id) }
+            }
+            // Stopped: the input stays readable beside the Stop notice, with no wake.
+            yield* settle(id, found)
+            return { row: yield* row(id) }
+          }),
+        ),
+      )
+
+    const start: Interface["start"] = Effect.fn("AcfInterlink.start")(function* (input) {
+      yield* ensure
+      const at = yield* now
+      const id = SessionMessage.ID.create()
+      const sessionID = SessionSchema.ID.create()
+      const payload = inputPayload({
+        kind: "task",
+        sender: input.sender,
+        task: id,
+        prompt: input.prompt,
+        description: input.description,
+        delivery: "queue",
+        at,
+      })
+      // The row first, with its payload: a crash after this leaves a pending new-session task boot can settle.
+      yield* insert({
+        id,
+        schema_version: InterlinkSql.SCHEMA_VERSION,
+        kind: "task",
+        sender_session: input.sender.sessionID,
+        sender_message: input.sender.messageID,
+        sender_call: input.sender.callID,
+        sender_identity: input.sender.identity,
+        recipient_session: sessionID,
+        created: true,
+        payload: { ...payload, type: "user" },
+        admitted: "pending",
+        state: OPEN,
+        followups: 0,
+        time_created: at,
+      })
+      const written = yield* row(id)
+      if (written === undefined || written.recipient_session !== sessionID) {
+        const earlier = yield* byCall(input.sender)
+        if (earlier !== undefined) return yield* resume(earlier)
+      }
+      // Top-level, under the pre-allocated ID; provenance stays out of session metadata, which children inherit.
+      yield* sessions
+        .create({
+          id: sessionID,
+          location: input.location,
+          agent: input.agent,
+          ...(input.model === undefined ? {} : { model: input.model }),
+        })
+        .pipe(Effect.orDie)
+      // Outside both locks: it takes the gate itself and its preparation awaits activation and prompt hooks.
+      // The first task always queues and never wakes here.
+      yield* sessions
+        .prompt({
+          sessionID,
+          id,
+          text: payload.text,
+          metadata: payload.metadata,
+          delivery: "queue",
+          resume: false,
+        })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Interlink first task was not admitted", { sessionID, id }).pipe(
+              Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+            ),
+          ),
+        )
+      const settled = yield* Effect.uninterruptible(settleFirst(sessionID, id))
+      if (settled.notify !== undefined) yield* Effect.uninterruptible(admitUnder(sessionID, settled.notify))
+      if (settled.row?.admitted === "undeliverable")
+        return yield* new Refused({ message: InterlinkText.refusal.firstFailed(sessionID) })
+      return yield* receipt(settled.row, false)
+    })
+
     const resume: Interface["resume"] = (current) =>
       Effect.uninterruptible(admitUnder(current.recipient_session, current.id)).pipe(
         Effect.flatMap((after) => receipt(after, true, current.kind === "return" ? true : undefined)),
@@ -935,6 +1138,9 @@ const make = (settings: Settings) =>
       project: projectOf,
       projects: () => projectService.list(),
       inspect,
+      catalog,
+      preflight,
+      start,
       live: (session) => (instances.live === undefined ? Effect.succeed(true) : instances.live(session)),
       resume,
       byCall,
@@ -1020,6 +1226,9 @@ const disabled = Effect.gen(function* () {
     project: () => none(undefined),
     projects: () => none([]),
     inspect: () => refuse,
+    catalog: () => refuse,
+    preflight: () => none(undefined),
+    start: () => refuse,
     live: () => none(false),
     resume: () => Effect.die(new Error("Interlink is disabled")),
     byCall: () => none(undefined),
@@ -1043,6 +1252,8 @@ const deps = [
   Instance.node,
   Project.node,
   Job.node,
+  Session.node,
+  LocationServiceMap.node,
 ] as const
 
 /** The managed service path supplies the enabling settings (§2.1); every other entrypoint gets the disabled node. */
