@@ -74,15 +74,13 @@ export const make = (
     const replyTool: Interface["replyTool"] = Effect.fn("AcfInterlink.replyTool")(function* (sessionID, known) {
       if (!state.ready) return
       if ((yield* holding(sessionID)).length === 0) return
+      // Read once: the check below needs it, and the callers' notice names the agent the holder now runs.
+      const session = yield* store.get(sessionID)
       const sees =
         known ??
-        (yield* Effect.gen(function* () {
-          const session = yield* store.get(sessionID)
-          // A deleted holder is handled by the deletion rules.
-          if (session === undefined) return true
-          // A Location that cannot be read now is not evidence the tool was withdrawn.
-          return yield* reachable(session).pipe(Effect.orElseSucceed(() => true))
-        }))
+        // A deleted holder is handled by the deletion rules. A Location that cannot be read now is not evidence the
+        // tool was withdrawn.
+        (session === undefined ? true : yield* reachable(session).pipe(Effect.orElseSucceed(() => true)))
       if (sees) return
       const at = yield* now
       // In the holder's gate, so no admission of these inputs falls between the decision and the withdrawal.
@@ -113,7 +111,7 @@ export const make = (
                         kind: "unanswerable",
                         recipient: item.caller,
                         task: item.id,
-                        text: InterlinkText.notice.noReturnTool(item.id),
+                        text: InterlinkText.notice.noReturnTool(item.id, session?.agent),
                         passive: false,
                       }),
                 )

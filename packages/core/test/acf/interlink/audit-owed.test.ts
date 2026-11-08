@@ -434,7 +434,12 @@ enabled.live(
           expect(beforeRepair).toBe(true)
           expect((yield* sessions.inbox(first.recipient_session)).some((item) => item.id === first.id)).toBe(true)
           expect(execution.wakes.filter((item) => item === first.recipient_session)).toHaveLength(0)
-          expect(yield* notices(first.id, a.session.id, "unanswerable")).toHaveLength(1)
+          const told = yield* notices(first.id, a.session.id, "unanswerable")
+          expect(told).toHaveLength(1)
+          // The caller learns why the task closed, and which agent the new session now runs.
+          expect(told[0]?.payload?.text).toContain(
+            `${first.id} is closed: its recipient session now runs agent "plain", which cannot use Interlink`,
+          )
         }),
       ),
     ),

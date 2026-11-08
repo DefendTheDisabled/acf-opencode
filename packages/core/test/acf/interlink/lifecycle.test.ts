@@ -199,8 +199,11 @@ describe("native Interlink, lifecycle", () => {
         yield* sessions.switchAgent({ sessionID: b.session.id, agent: Agent.ID.make("principal") })
         yield* sessions.switchAgent({ sessionID: b.session.id, agent: Agent.ID.make("plain") })
         yield* Effect.sleep("50 millis")
+        // The caller is told why, naming the agent the recipient now runs (OE-01's notice).
         expect(
-          (yield* waiting(a.session.id)).filter((item) => item.includes("can no longer use Interlink")),
+          (yield* waiting(a.session.id)).filter((item) =>
+            item.includes(`${id} is closed: its recipient session now runs agent "plain", which cannot use Interlink`),
+          ),
         ).toHaveLength(1)
         // Status is an observation only: it writes nothing.
         const status = yield* call(a, "session_status", { mode: "task", task: id })
