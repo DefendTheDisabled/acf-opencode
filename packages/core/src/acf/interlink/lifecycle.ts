@@ -331,8 +331,8 @@ export const make = (
      * Finishes what a withdrawal by the user still owes (§2.4a): the native withdrawal's projector closed the task and
      * recorded it as owed in that withdrawal's own transaction, with the withdrawal event's position. In one
      * transaction: the task's measurements up to that position, the caller's notice, and the discharge. The
-     * committed-stream subscriber calls this, and boot does for a withdrawal whose subscriber step a crash cut off; both
-     * measure the same window (OE-03).
+     * committed-stream subscriber calls this, and boot does for a withdrawal whose subscriber step a crash cut off;
+     * both measure the same window (OE-03).
      */
     const withdrawn = Effect.fnUntraced(function* (id: ID, collect?: Set<SessionID>) {
       if (!state.ready) return
@@ -422,8 +422,9 @@ export const make = (
      * also acts on their later rows, on evidence that means the same for a current row (`reconcileIn`). The cutoff
      * bounds what the stage selects and which re-admitted original inputs it wakes for (CF-03); a notice it decides,
      * even about a later row, follows that notice's own wake rule, as it would live (OE-02). There is no receipt check
-     * (cut 3, disclosed in §2.14): a call a restart cut off after its admission can show as failed though delivered. A task sent that way is listed among the
-     * sender's open tasks in `session_status`; a message sent again is an ordinary extra input.
+     * (cut 3, disclosed in §2.14): a call a restart cut off after its admission can show as failed though delivered. A
+     * task sent that way is listed among the sender's open tasks in `session_status`; a message sent again is an
+     * ordinary extra input.
      */
     const stage = Effect.fnUntraced(function* (collect: Set<SessionID>, before: number) {
       const rows = yield* db
