@@ -3,7 +3,7 @@
 // native delivery. The `process.ts` wiring is a late seam; these call the stage and the after-recovery step directly.
 import { beforeEach, describe, expect } from "bun:test"
 import { and, eq, sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Fiber, Stream } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { Bus } from "@opencode/core/bus"
@@ -103,6 +103,66 @@ describe("native Interlink, boot", () => {
         expect(execution.wakes).toEqual([b.session.id])
       }),
     ),
+  )
+
+  enabled.live(
+    "an input admitted or read before its row settled is settled from native presence, never admitted twice",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir)
+          const a = yield* party(where, "principal")
+          const b = yield* party(where, "principal")
+          const c = yield* party(where, "principal")
+          const waiting = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "waiting" })).id
+          const read = metadata(yield* call(a, "interlink", { sessionID: c.session.id, prompt: "read" })).id
+          const { db } = yield* Database.Service
+          const bus = yield* Bus.Service
+          const payloads = new Map([
+            [waiting, (yield* rowOf(waiting))!.payload],
+            [read, (yield* rowOf(read))!.payload],
+          ])
+          yield* SessionInbox.promote(db, bus, c.session.id, "input")
+          expect((yield* rowOf(read))!.admitted).toBe("read")
+          // A crash between native admission and the row's settle: the row still says pending, its payload kept.
+          for (const id of [waiting, read])
+            yield* db
+              .update(Table)
+              .set({
+                admitted: "pending",
+                payload: payloads.get(id)!,
+                enqueued_seq: null,
+                read_seq: null,
+                time_admitted: null,
+                time_read: null,
+              })
+              .where(eq(Table.id, id as SessionMessage.ID))
+              .run()
+              .pipe(Effect.orDie)
+          yield* backdate(waiting)
+          yield* backdate(read)
+          const events: string[] = []
+          const watch = yield* bus.subscribe([SessionEvent.InboxEnqueued]).pipe(
+            Stream.runForEach((event) => Effect.sync(() => events.push(event.data.inboxID))),
+            Effect.forkChild,
+          )
+          execution.wakes.length = 0
+          const service = yield* AcfInterlink.Service
+          const boot = yield* service.boot
+          yield* Effect.sleep("20 millis")
+          yield* Fiber.interrupt(watch)
+          expect(boot.complete).toBe(true)
+          expect(events).toEqual([])
+          const settled = (yield* rowOf(waiting))!
+          expect(settled.admitted).toBe("admitted")
+          expect(settled.enqueued_seq).not.toBeNull()
+          expect((yield* inbox(b.session.id)).filter((item) => item.id === waiting)).toHaveLength(1)
+          expect((yield* rowOf(read))!.admitted).toBe("read")
+          expect(yield* inbox(c.session.id)).toHaveLength(0)
+          // The waiting input is woken by the ordinary wake rule; the read one is not.
+          expect([...boot.wakes]).toEqual([b.session.id])
+        }),
+      ),
   )
 
   unbounded.live("a stage past its bound fails open; the after-recovery step re-reads and finishes the work", () =>

@@ -492,7 +492,9 @@ const make = (settings: Settings) =>
 
     /**
      * Admission inside the recipient's inbox gate (§2.5). Only the gate's unlocked primitives run here; the section is
-     * a row read, a presence lookup and at most one admission. The caller holds the Stop ordering lock.
+     * a row read, at most one admission and a presence lookup. The caller holds the Stop ordering lock. An input an
+     * earlier attempt already admitted or that was already read needs no check of its own: `inbox.admit` reconciles
+     * first-wins against the inbox and the transcript (`inbox.ts:177-190`) and publishes nothing for it.
      */
     const admitInGate = (recipient: SessionID, id: ID, collect?: Set<SessionID>) =>
       SessionInbox.serialized(
@@ -503,11 +505,6 @@ const make = (settings: Settings) =>
           const session = yield* store.get(recipient)
           if (session === undefined) {
             yield* undeliverable(id, "deleted")
-            return yield* row(id)
-          }
-          const before = yield* presence(recipient, id)
-          if (before.type !== "absent") {
-            yield* settle(id, before)
             return yield* row(id)
           }
           const payload = current.payload
