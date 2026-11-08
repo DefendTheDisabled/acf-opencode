@@ -306,8 +306,9 @@ export interface Interface {
   readonly text: (id: ID) => Effect.Effect<string | undefined>
   /**
    * §2.13 counted gates for one send, in order: the per-turn limit, a rejected-turn latch, a pending reset ask and
-   * the pair limit, whose reset ask `ask` raises. `send` runs only after they pass; a send that then fails gives its
-   * slot back. With no `recipient` (a send that starts a new session) only the per-turn limit applies.
+   * the pair limit, whose reset ask `ask` raises. `send` runs only after they pass, told whether that ask was raised;
+   * a send that then fails gives its slot back. With no `recipient` (a send that starts a new session) only the
+   * per-turn limit applies.
    */
   readonly counted: <A, E, R>(
     input: {
@@ -318,7 +319,7 @@ export interface Interface {
       readonly first: string
     },
     ask: (info: InterlinkLimits.Ask) => Effect.Effect<void, E, R>,
-    send: Effect.Effect<A, E | Refused, R>,
+    send: (asked: boolean) => Effect.Effect<A, E | Refused, R>,
     receiptOf: (value: A) => Receipt,
   ) => Effect.Effect<A, E | Refused, R>
   /** The sender's tool call returned its receipt; boot's receipt check skips the row from now on (§2.14). */
@@ -1657,44 +1658,42 @@ const make = (settings: Settings) =>
 
     const limits = InterlinkLimits.make(settings.pairLimit)
 
-    /** The session's latest idle marker: the boundary of its current native turn (§2.13). */
-    const lastIdle = (sessionID: SessionID) =>
-      db
-        .select({ seq: SessionMessageTable.seq })
-        .from(SessionMessageTable)
-        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "idle")))
-        .orderBy(desc(SessionMessageTable.seq))
-        .limit(1)
-        .get()
-        .pipe(Effect.orDie)
-
     /**
-     * Counted sends (tasks and messages that were not refused) a session made in its current turn: those whose
-     * issuing assistant row comes after its latest idle marker, by transcript position.
+     * The sender's current native turn (§2.13), in one read: its latest idle marker, and the counted sends (tasks and
+     * messages that were not refused) whose issuing assistant row comes after that marker, by transcript position.
+     * Before the table exists nothing was ever sent, so only the marker is read.
      */
-    const sentSince = (sender: SessionID, seq: number) =>
-      state.ready
-        ? db
-            .select({ count: sql<number>`count(*)` })
-            .from(Table)
-            .innerJoin(
-              SessionMessageTable,
-              and(eq(SessionMessageTable.id, Table.sender_message), eq(SessionMessageTable.session_id, sender)),
-            )
-            .where(
-              and(
-                eq(Table.sender_session, sender),
-                inArray(Table.kind, ["task", "message"]),
-                sql`${Table.admitted} != 'undeliverable'`,
-                sql`${SessionMessageTable.seq} > ${seq}`,
-              ),
-            )
-            .get()
-            .pipe(
-              Effect.orDie,
-              Effect.map((result) => result?.count ?? 0),
-            )
-        : Effect.succeed(0)
+    const turnOf = (sender: SessionID) => {
+      const idle = db
+        .select({ seq: sql<number>`max(${SessionMessageTable.seq})` })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sender), eq(SessionMessageTable.type, "idle")))
+      if (!state.ready)
+        return idle.get().pipe(
+          Effect.orDie,
+          Effect.map((result) => ({ idle: result?.seq ?? null, count: 0 })),
+        )
+      return db
+        .select({ idle: sql<number | null>`(${idle})`, count: sql<number>`count(*)` })
+        .from(Table)
+        .innerJoin(
+          SessionMessageTable,
+          and(eq(SessionMessageTable.id, Table.sender_message), eq(SessionMessageTable.session_id, sender)),
+        )
+        .where(
+          and(
+            eq(Table.sender_session, sender),
+            inArray(Table.kind, ["task", "message"]),
+            sql`${Table.admitted} != 'undeliverable'`,
+            sql`${SessionMessageTable.seq} > coalesce((${idle}), -1)`,
+          ),
+        )
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((result) => ({ idle: result?.idle ?? null, count: result?.count ?? 0 })),
+        )
+    }
 
     /**
      * How the reset ask ended. An explicit Reject is a decline (a defect, ending the step) or a decline with feedback;
@@ -1711,16 +1710,15 @@ const make = (settings: Settings) =>
 
     const gates: Interface["counted"] = (input, ask, send, receiptOf) =>
       Effect.gen(function* () {
-        const idle = yield* lastIdle(input.sender)
+        const current = yield* turnOf(input.sender)
         const perTurn = input.perTurn ?? settings.perTurn
-        if ((yield* sentSince(input.sender, idle?.seq ?? -1)) >= perTurn)
-          return yield* new Refused({ message: InterlinkText.refusal.perTurn(perTurn) })
-        const turn = String(idle?.seq ?? -1)
+        if (current.count >= perTurn) return yield* new Refused({ message: InterlinkText.refusal.perTurn(perTurn) })
+        const turn = String(current.idle ?? -1)
         const at = yield* now
         const recipient = input.recipient
         if (recipient === undefined) {
           // A send that starts a new session: its pair is new, so the task is that pair's first exchange.
-          const value = yield* send
+          const value = yield* send(false)
           const sent = receiptOf(value)
           if (
             !sent.repeated &&
@@ -1753,7 +1751,9 @@ const make = (settings: Settings) =>
               Effect.sync(() => limits.settle({ sender: input.sender, recipient, turn, at, outcome: outcome(exit) })),
             ),
           )
-        const value = yield* send.pipe(Effect.onError(() => Effect.sync(() => limits.release(input.sender, recipient))))
+        const value = yield* send(gate.type === "ask").pipe(
+          Effect.onError(() => Effect.sync(() => limits.release(input.sender, recipient))),
+        )
         const sent = receiptOf(value)
         if (sent.repeated) limits.release(input.sender, recipient)
         else
@@ -2421,7 +2421,7 @@ const disabled = Effect.gen(function* () {
     finished: () => none([]),
     measurements: () => none([]),
     text: () => none(undefined),
-    counted: (_input, _ask, send) => send,
+    counted: (_input, _ask, send) => send(false),
     confirm: () => Effect.void,
     replyTool: () => Effect.void,
     reconcile: () => none([]),

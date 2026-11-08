@@ -121,20 +121,28 @@ export const Plugin = {
       return { recipient, identity: read.identity, resources }
     })
 
-    /** The send's assertion over all its resources, which may ask (§2.11). */
-    const authorize = (
+    /**
+     * The send's assertion over all its resources, which may ask (§2.11). Returns whether it could have asked: an
+     * evaluated allow is what `assert` would find too, so it is not asserted again and nothing is rechecked.
+     */
+    const authorize = Effect.fnUntraced(function* (
       context: Tool.Context,
       checked: Effect.Success<ReturnType<typeof target>>,
       kind: "task" | "message",
-    ) =>
-      ctx.permission.assert({
+    ) {
+      const input = {
         sessionID: context.sessionID,
         agent: context.agent,
         action: InterlinkText.action,
         resources: checked.resources,
         source: source(context),
         metadata: { kind, target: InterlinkIdentity.label(checked.identity) },
-      })
+      }
+      if (yield* permission.allows(input).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(false))))
+        return false
+      yield* ctx.permission.assert(input)
+      return true
+    })
 
     /**
      * §2.13 the pair-limit reset ask: native Allow once or Reject, with no `save`. Its default is ask; a configured
@@ -277,7 +285,8 @@ export const Plugin = {
         return yield* fail(InterlinkText.refusal.noProfile(input.agent, input.model_profile ?? "", aliases))
       const profile: AcfAgentIdentity.Profile =
         chosen === undefined ? { state: "none" } : { state: "known", alias: chosen.alias }
-      const resources = InterlinkIdentity.resources(read.agent.id, profile)
+      const agent = read.agent.id
+      const resources = InterlinkIdentity.resources(agent, profile)
       // The caller's `interlink` rule, which may ask.
       yield* ctx.permission.assert({
         sessionID: context.sessionID,
@@ -310,14 +319,15 @@ export const Plugin = {
         .counted(
           { sender: context.sessionID, first: InterlinkText.firstLine(input.prompt) },
           () => Effect.void,
-          service.start({
-            sender,
-            location: where,
-            agent: read.agent.id,
-            ...(model === undefined ? {} : { model }),
-            prompt: input.prompt,
-            description: input.description,
-          }),
+          () =>
+            service.start({
+              sender,
+              location: where,
+              agent,
+              ...(model === undefined ? {} : { model }),
+              prompt: input.prompt,
+              description: input.description,
+            }),
           (value) => value,
         )
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
@@ -365,6 +375,7 @@ export const Plugin = {
 
       const kind = input.kind ?? "message"
       if (input.prompt === undefined || input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
+      const prompt = input.prompt
       const named = creation.filter((field) => input[field] !== undefined)
       if (kind !== "task" && named.length > 0) return yield* fail(InterlinkText.refusal.taskOnly(named))
       if (input.sessionID !== undefined && named.length > 0)
@@ -401,15 +412,16 @@ export const Plugin = {
               first: InterlinkText.firstLine(input.prompt),
             },
             resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
-            service.deliver({
-              kind: "message",
-              sender,
-              recipient: task.sender_session!,
-              task: task.id,
-              prompt: input.prompt,
-              description: input.description,
-              delivery: input.delivery,
-            }),
+            () =>
+              service.deliver({
+                kind: "message",
+                sender,
+                recipient: task.sender_session!,
+                task: task.id,
+                prompt,
+                description: input.description,
+                delivery: input.delivery,
+              }),
             (value) => value,
           )
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
@@ -435,16 +447,17 @@ export const Plugin = {
           .counted(
             { sender: context.sessionID, recipient: other, first: InterlinkText.firstLine(input.prompt) },
             resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
-            service.deliver({
-              kind: "message",
-              sender,
-              recipient: other,
-              task: task.id,
-              prompt: input.prompt,
-              description: input.description,
-              delivery: input.delivery,
-              followup: isCaller && task.state === "open",
-            }),
+            () =>
+              service.deliver({
+                kind: "message",
+                sender,
+                recipient: other,
+                task: task.id,
+                prompt,
+                description: input.description,
+                delivery: input.delivery,
+                followup: isCaller && task.state === "open",
+              }),
             (value) => value,
           )
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
@@ -458,24 +471,25 @@ export const Plugin = {
       if (input.sessionID === undefined) return yield* fail(InterlinkText.refusal.target)
 
       const checked = yield* target(context, input.sessionID, kind)
-      yield* authorize(context, checked, kind)
-      // §2.13 counted gates, then the recheck after any ask (§2.11), then admission.
+      const authorizeAsked = yield* authorize(context, checked, kind)
+      // §2.13 counted gates, then the recheck only if the rule or the reset ask asked (§2.11), then admission.
       const sent = yield* service
         .counted(
           { sender: context.sessionID, recipient: checked.recipient.id, first: InterlinkText.firstLine(input.prompt!) },
           resetAsk(context, checked.resources),
-          Effect.gen(function* () {
-            const identityNow = yield* recheck(checked)
-            const receipt = yield* service.deliver({
-              kind,
-              sender,
-              recipient: checked.recipient.id,
-              prompt: input.prompt!,
-              description: input.description,
-              delivery: input.delivery,
-            })
-            return { receipt, identityNow }
-          }),
+          (resetAsked) =>
+            Effect.gen(function* () {
+              const identityNow = authorizeAsked || resetAsked ? yield* recheck(checked) : checked.identity
+              const receipt = yield* service.deliver({
+                kind,
+                sender,
+                recipient: checked.recipient.id,
+                prompt: input.prompt!,
+                description: input.description,
+                delivery: input.delivery,
+              })
+              return { receipt, identityNow }
+            }),
           (value) => value.receipt,
         )
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))

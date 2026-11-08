@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect } from "bun:test"
 import { Effect, Exit, Fiber } from "effect"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
+import { Agent } from "@opencode/core/agent"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
 import {
@@ -16,6 +17,7 @@ import {
   metadata,
   party,
   pendingAsks,
+  ref,
   reply,
   text,
   withDir,
@@ -118,6 +120,51 @@ describe("native Interlink, slice A2 limits", () => {
         expect((yield* Fiber.join(next)).status).toBe("completed")
       }),
     ),
+  )
+
+  limited.live(
+    "a reset ask is an ask: a target whose profile moved while it waited is refused; an unmoved one is admitted (§2.11)",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, {
+            agents: {
+              ...configuration.agents,
+              profiled: {
+                mode: "primary",
+                permissions: allow,
+                model_profiles: [
+                  { alias: "one", model: "test/parent" },
+                  { alias: "two", model: "test/other" },
+                ],
+              },
+            },
+          })
+          const a = yield* party(where, "principal")
+          const sessions = yield* Session.Service
+          const target = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/parent"),
+          })
+          const to = (prompt: string) => call(a, "interlink", { sessionID: target.id, prompt })
+          // The `interlink` rule allows, so only the reset ask can make the send wait.
+          for (const index of [1, 2, 3]) expect((yield* to(`m${index}`)).status).toBe("completed")
+          const steady = yield* to("steady").pipe(Effect.forkChild)
+          yield* reply(a.scoped, (yield* asked(a.scoped, "interlink_reset")).id, "once")
+          expect((yield* Fiber.join(steady)).status).toBe("completed")
+          yield* idle(a.session.id)
+          for (const index of [5, 6]) expect((yield* to(`m${index}`)).status).toBe("completed")
+          const moving = yield* to("moving").pipe(Effect.forkChild)
+          const ask = yield* asked(a.scoped, "interlink_reset")
+          yield* sessions.switchModel({ sessionID: target.id, model: ref("test/other") })
+          yield* reply(a.scoped, ask.id, "once")
+          expect(text(yield* Fiber.join(moving))).toBe(
+            "The target's agent or profile changed while waiting for your answer; send again.",
+          )
+          expect((yield* sessions.inbox(target.id)).map((item) => item.id)).toHaveLength(6)
+        }),
+      ),
   )
 
   limited.live("a configured allow resets without asking; a configured deny is a plain refusal with no latch", () =>
