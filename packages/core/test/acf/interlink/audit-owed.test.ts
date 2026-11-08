@@ -12,6 +12,7 @@ import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
@@ -467,6 +468,143 @@ enabled.live("Q5n an ordinary pending input is still withdrawn when its recipien
       expect((yield* sessions.inbox(b.session.id)).some((item) => item.id === id)).toBe(false)
       expect(execution.wakes.filter((item) => item === b.session.id)).toHaveLength(0)
       expect(yield* notices(id, a.session.id, "unanswerable")).toHaveLength(1)
+    }),
+  ),
+)
+
+// R5, from the OE confirmation audit (2026-11-08T12-00, Appendix A). A first task's input promoted and then undone
+// before the first-task step settles it, then a restart: promotion's projector already wrote `read` in native's own
+// transaction, so boot sees an undone read task, closes it `closed (undo)` and never prompts it again. This corrects
+// the frame check's undo-then-crash residual, which assumed the row would still read `pending`.
+enabled.live("R5 a first task promoted then undone before its settlement is closed at boot, not prompted again", () =>
+  withDir((home) =>
+    withDir((other) =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>()
+        const prepare = yield* Deferred.make<void>()
+        const settling = yield* Deferred.make<void>()
+        const finish = yield* Deferred.make<void>()
+        const gate = { armed: true, prompts: 0 }
+        yield* SdkPlugins.Service.use((sdk) =>
+          sdk.register({
+            id: "audit.r5.undo",
+            effect: (host) =>
+              host.session
+                .hook("prompt", (event) => {
+                  if (!event.prompt.text.includes("R5-FIRST-UNDO")) return Effect.void
+                  gate.prompts++
+                  return Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(prepare)))
+                })
+                .pipe(Effect.asVoid),
+          }),
+        )
+        const a = yield* party(yield* location(home, starting), "principal")
+        yield* party(yield* location(other, starting), "principal")
+        const service = yield* AcfInterlink.Service
+        const sessions = yield* Session.Service
+        const db = (yield* Database.Service).db
+        const bus = yield* Bus.Service
+        const messageID = yield* step(a.session.id, "principal")
+        const sending = yield* call(
+          a,
+          "interlink",
+          { kind: "task", target_project: other, agent: "principal", prompt: "R5-FIRST-UNDO" },
+          { messageID, id: "undo-first" },
+        ).pipe(Effect.forkChild)
+        yield* Deferred.await(entered)
+        const first = (yield* service.byCall({ sessionID: a.session.id, messageID, callID: "undo-first" }))!
+        // One barrier before the first-task step's ordering section, outside both locks; later sections pass.
+        yield* service.order({
+          stopped: () => Effect.succeed(false),
+          withLock: (effect) =>
+            Effect.suspend(() => {
+              if (!gate.armed) return effect
+              gate.armed = false
+              return Deferred.succeed(settling, undefined).pipe(
+                Effect.andThen(Deferred.await(finish)),
+                Effect.andThen(effect),
+              )
+            }),
+        })
+        yield* Effect.gen(function* () {
+          yield* Deferred.succeed(prepare, undefined)
+          yield* Deferred.await(settling)
+          expect((yield* service.row(first.id))?.admitted).toBe("pending")
+          expect((yield* sessions.inbox(first.recipient_session)).some((item) => item.id === first.id)).toBe(true)
+          expect(yield* SessionInbox.promote(db, bus, first.recipient_session, "input")).toBe(1)
+          expect((yield* service.row(first.id))?.admitted).toBe("read")
+          yield* sessions.revert.stage({ sessionID: first.recipient_session, messageID: first.id, files: false })
+          yield* sessions.revert.commit(first.recipient_session)
+          yield* service.afterRecovery(yield* service.boot)
+          const after = (yield* service.row(first.id))!
+          expect(after.admitted).toBe("read")
+          expect([after.state, after.reason]).toEqual(["closed", "undo"])
+          expect((yield* sessions.inbox(first.recipient_session)).some((item) => item.id === first.id)).toBe(false)
+          expect(gate.prompts).toBe(1)
+        }).pipe(
+          Effect.ensuring(
+            Deferred.succeed(prepare, undefined).pipe(Effect.andThen(Deferred.succeed(finish, undefined))),
+          ),
+        )
+        yield* Fiber.join(sending)
+        expect(gate.prompts).toBe(1)
+      }),
+    ),
+  ),
+)
+
+// R6, from the same audit: the positive side of Q3. A boot-finished user withdrawal counts the work done before the
+// withdrawal and excludes work done after it, measured at the withdrawal's actual event position, which the projector
+// stored in the owed value. A stored position of 0 (or any earlier one) loses the work before the close.
+enabled.live("R6 a boot-finished withdrawal counts the work before its event and none after", () =>
+  withDir((dir) =>
+    Effect.gen(function* () {
+      const where = yield* location(dir)
+      const a = yield* party(where, "principal")
+      const b = yield* party(where, "principal")
+      const service = yield* AcfInterlink.Service
+      const sessions = yield* Session.Service
+      const db = (yield* Database.Service).db
+      const bus = yield* Bus.Service
+      const id = metadata(yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "r6 task" }))
+        .id as SessionMessage.ID
+      const captured = { seq: 0 }
+      yield* bus.project(SessionEvent.InboxCancelled, (event) =>
+        Effect.sync(() => {
+          if (event.data.inboxID === id) captured.seq = event.durable.seq
+        }),
+      )
+      yield* db.run(sql.raw("CREATE TABLE audit_r6_owed (id TEXT NOT NULL, owed TEXT NOT NULL)")).pipe(Effect.orDie)
+      yield* db
+        .run(
+          sql.raw(
+            "CREATE TRIGGER audit_r6_copy AFTER UPDATE OF owed ON _acf_interlink WHEN NEW.owed IS NOT NULL BEGIN INSERT INTO audit_r6_owed VALUES (NEW.id, NEW.owed); END",
+          ),
+        )
+        .pipe(Effect.orDie)
+      const before = yield* step(b.session.id, "principal", "test/before-withdrawal")
+      yield* endStep(b.session.id, before)
+      yield* idle(b.session.id)
+      yield* sessions.cancelInbox({ sessionID: b.session.id, inboxID: id })
+      yield* eventually(service.row(id).pipe(Effect.map((row) => row?.owed === null && row.ends !== null)))
+      const direct = (yield* service.row(id))!
+      expect([direct.ends, direct.models]).toEqual([1, ["before-withdrawal"]])
+      // Replay the projector's own retained value, as a lost subscriber step leaves it.
+      yield* db
+        .run(
+          sql`UPDATE _acf_interlink SET owed = (SELECT owed FROM audit_r6_owed WHERE id = ${id}), ends = NULL, models = NULL WHERE id = ${id}`,
+        )
+        .pipe(Effect.orDie)
+      expect(captured.seq).toBeGreaterThan(0)
+      expect((yield* service.row(id))?.owed).toEqual({ type: "withdrawal", seq: captured.seq })
+      const after = yield* step(b.session.id, "principal", "test/after-withdrawal")
+      yield* endStep(b.session.id, after)
+      yield* idle(b.session.id)
+      yield* service.afterRecovery(yield* service.boot)
+      const recovered = (yield* service.row(id))!
+      expect([recovered.ends, recovered.models]).toEqual([1, ["before-withdrawal"]])
+      expect(recovered.owed).toBeNull()
+      expect(yield* notices(id, a.session.id, "closed")).toHaveLength(1)
     }),
   ),
 )
