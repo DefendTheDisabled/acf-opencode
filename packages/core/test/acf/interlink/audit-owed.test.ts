@@ -2,7 +2,7 @@
 // graph: Q1 a cancel notice's rollback and native dedupe; Q2 a notice boot decides about a later row (OE-02); Q3 a
 // boot-finished withdrawal's measurement window (OE-03); Q4 the restart wake of a waiting input (OE-04); Q5 closes
 // during a first task's preparation (OE-01). Each test's own comment states what it expects and why.
-import { beforeEach, expect, test } from "bun:test"
+import { beforeEach, expect } from "bun:test"
 import { eq, and, sql } from "drizzle-orm"
 import { Clock, Deferred, Effect, Exit, Fiber } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
@@ -379,8 +379,94 @@ for (const closing of ["cancel", "stop"] as const)
     ),
   )
 
-test.todo(
-  "Q5 first preparation versus reply-tool withdrawal (Session.switchAgent while the first prompt's hook waits): OE-01, " +
-    "the fifth first-task window; its outcome (withdraw after it lands, or a Stop-like task-only close) awaits the " +
-    "feature lead's decision under CP-103 §6.2",
+// OE-01 (pending Sean's answer): a reply-tool withdrawal decided while the first task's native preparation waits. While
+// that input is `pending` no closer writes its input fact; the first-task step settles it from native presence and
+// honours the close: Stop-like, the input is delivered, with no wake, and the caller is told once.
+enabled.live(
+  "Q5 first preparation versus reply-tool: the input is delivered, as after a Stop, and the caller told",
+  () =>
+    withDir((home) =>
+      withDir((other) =>
+        Effect.gen(function* () {
+          const entered = yield* Deferred.make<void>()
+          const prepare = yield* Deferred.make<void>()
+          yield* SdkPlugins.Service.use((sdk) =>
+            sdk.register({
+              id: "audit.owed.reply-tool",
+              effect: (host) =>
+                host.session
+                  .hook("prompt", (event) =>
+                    event.prompt.text.includes("CLASS-FIRST-HOLD")
+                      ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(prepare)))
+                      : Effect.void,
+                  )
+                  .pipe(Effect.asVoid),
+            }),
+          )
+          const a = yield* party(yield* location(home, starting), "principal")
+          yield* party(yield* location(other, starting), "principal")
+          const service = yield* AcfInterlink.Service
+          const sessions = yield* Session.Service
+          const messageID = yield* step(a.session.id, "principal")
+          const sending = yield* call(
+            a,
+            "interlink",
+            { kind: "task", target_project: other, agent: "principal", prompt: "CLASS-FIRST-HOLD" },
+            { messageID, id: "first" },
+          ).pipe(Effect.forkChild)
+          yield* Deferred.await(entered)
+          const first = (yield* service.byCall({ sessionID: a.session.id, messageID, callID: "first" }))!
+          yield* Effect.gen(function* () {
+            // The real trigger: the new session changes to an agent without Interlink while its prompt hook waits.
+            yield* sessions.switchAgent({ sessionID: first.recipient_session, agent: Agent.ID.make("plain") })
+            yield* eventually(service.row(first.id).pipe(Effect.map((row) => row?.state === "closed")))
+          }).pipe(Effect.ensuring(Deferred.succeed(prepare, undefined)))
+          const sent = yield* Fiber.join(sending).pipe(Effect.exit)
+          const beforeRepair = (yield* sessions.inbox(first.recipient_session)).some((item) => item.id === first.id)
+          yield* service.reconcile(first.recipient_session)
+          yield* service.afterRecovery(yield* service.boot)
+          const after = (yield* service.row(first.id))!
+          expect(Exit.isSuccess(sent)).toBe(true)
+          expect(after.state).toBe("closed")
+          expect(after.admitted).toBe("admitted")
+          expect(after.owed).toBeNull()
+          expect(beforeRepair).toBe(true)
+          expect((yield* sessions.inbox(first.recipient_session)).some((item) => item.id === first.id)).toBe(true)
+          expect(execution.wakes.filter((item) => item === first.recipient_session)).toHaveLength(0)
+          expect(yield* notices(first.id, a.session.id, "unanswerable")).toHaveLength(1)
+        }),
+      ),
+    ),
+)
+// Q5's confusable negative: an ordinary input still `pending` is Interlink's own to admit, so the reply-tool close still
+// withdraws it, and nothing admits it later.
+enabled.live("Q5n an ordinary pending input is still withdrawn when its recipient loses the reply tool", () =>
+  withDir((dir) =>
+    Effect.gen(function* () {
+      const where = yield* location(dir)
+      const a = yield* party(where, "principal")
+      const b = yield* party(where, "principal")
+      const service = yield* AcfInterlink.Service
+      const sessions = yield* Session.Service
+      const db = (yield* Database.Service).db
+      const id = metadata(yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "in flight" }))
+        .id as SessionMessage.ID
+      // The tuple of a send whose admission has not run yet: the row written, nothing in the inbox.
+      yield* db.delete(SessionInboxTable).where(eq(SessionInboxTable.id, id)).run().pipe(Effect.orDie)
+      yield* db
+        .update(Table)
+        .set({ admitted: "pending", enqueued_seq: null, time_admitted: null })
+        .where(eq(Table.id, id))
+        .run()
+        .pipe(Effect.orDie)
+      execution.wakes.length = 0
+      yield* sessions.switchAgent({ sessionID: b.session.id, agent: Agent.ID.make("plain") })
+      yield* eventually(service.row(id).pipe(Effect.map((row) => row?.state === "closed")))
+      expect((yield* service.row(id))?.admitted).toBe("withdrawn")
+      yield* service.afterRecovery(yield* service.boot)
+      expect((yield* sessions.inbox(b.session.id)).some((item) => item.id === id)).toBe(false)
+      expect(execution.wakes.filter((item) => item === b.session.id)).toHaveLength(0)
+      expect(yield* notices(id, a.session.id, "unanswerable")).toHaveLength(1)
+    }),
+  ),
 )

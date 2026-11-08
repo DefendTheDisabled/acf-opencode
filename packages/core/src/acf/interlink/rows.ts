@@ -307,6 +307,7 @@ export const make = (base: InterlinkBase.Part) =>
       id: Table.id,
       recipient: Table.recipient_session,
       caller: Table.sender_session,
+      created: Table.created,
       enqueued_seq: Table.enqueued_seq,
       read_seq: Table.read_seq,
     }

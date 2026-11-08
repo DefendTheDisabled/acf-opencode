@@ -97,8 +97,13 @@ export const make = (
                   and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
                 )
                 if (closed.length === 0) return []
+                // Withdraw only what Interlink alone would still admit: an ordinary input still `pending`, whose
+                // admission re-reads this row in this gate. A new session's first task is admitted by native
+                // `Session.prompt`, which never reads it, so while its input is `pending` no closer writes its input
+                // fact; the first-task step settles it from native presence, honouring this close: delivered, with no
+                // wake, as after a Stop (§2.4a, §2.7; OE-01).
                 yield* withdraw(
-                  closed.map((item) => item.id),
+                  closed.filter((item) => !item.created).map((item) => item.id),
                   ["pending"],
                 )
                 return yield* Effect.forEach(closed, (item) =>
