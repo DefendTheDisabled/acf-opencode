@@ -191,6 +191,37 @@ test("on: lists the question from outside this view's family and answers it for 
   ])
 })
 
+// Sean's chord (November 8), shipped in ACF's TUI config by CP-105 rather than as a source default: the configured
+// `<leader>p` opens the only pending question, and without that config the same keys do nothing ("none").
+for (const configured of [true, false])
+  test(`on: ctrl+x p ${configured ? "opens the question when ACF's config binds it" : "does nothing with the source default"}`, async () => {
+    const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+    await using app = await createAppFixture({
+      width: 120,
+      config: {
+        animations: false,
+        session: { pending_asks: true },
+        ...(configured ? { keybinds: { "session.pending_asks": "<leader>p" } } : {}),
+      },
+      args: { sessionID: "ses_view" },
+      fetch: server(state),
+    })
+    await app.waitForFrame((value) => value.includes("△ Peer work (principal)") && value.includes("mine.txt"), {
+      maxPasses: 200,
+    })
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("p")
+    if (configured) {
+      const answering = await app.waitForFrame((value) => value.includes("Details not loaded"), { maxPasses: 200 })
+      expect(answering).toContain("git push origin main")
+      return
+    }
+    await Bun.sleep(150)
+    const frame = await app.waitForFrame(() => true, { maxPasses: 20 })
+    expect(frame).not.toContain("Details not loaded")
+    expect(listed(frame)).toHaveLength(1)
+  })
+
 test("on: a reconnection re-reads the questions of every active session", async () => {
   const state = { late: false, requests: [] as string[], replies: [] }
   await using app = await createAppFixture({
