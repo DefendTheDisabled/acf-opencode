@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.67 atbd6cbd51, Q-AR and Q-AS (Q-AR initially22856b65): Promise-form owns/five hooks return T|Promise<T>; completed late owns answers are used only on the enrollment path, while enrolled late answers are discarded; OwnsFacts.parentID is the additive fourth argument in both forms. Child ofe3cfb86bfa without rebasing; API major1/features and21 export paths unchanged",
+  "contract": "CP-ocp-097 v0.73 at440c1cef5ebf482a55bd2efd5c74a8270c43a7da, Q-AT user-only synthetic notes: shared exact predicate, lean mark, note-free counts/presentation, transparent intervals, target/anchor refusals, eligible author/floor tails and raw lifecycle retention. Direct child of91c3041c4332a19d2fe5d6df076090744615cb86 without rebasing. API major1/features[] and21 export paths unchanged; actual SDK constant remains CONTEXT_API_VERSION",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -25,7 +25,30 @@
   "unit_applicability": "omit/non-recoverable replace/dropItem may link to a same-commit, same-author/group carrier. Stored anchorSeq remains original. Masks are structural; an unmasked linked record follows unmasked live presenting carriers through masked carrier superseders. With none reached it keeps its own anchor test. lineage(allUnretiredMetadata, population) takes flat id/kind/anchorSeq/supersedes/retired facts, including masked records, and reduces the DAG in O(records + edges). Live edges retain results keyed by absent retired carrier IDs; no retired history/body read is needed. applies(entry, population, index) is the shared unit gate; carriers also retain their own anchor bounds. In-force bodies must pass the same index as PresentOptions.lineage. Main and kept calls are separate; unlinked records, hideCarrier and owner retirement are unchanged.",
   "applicability_runtime": "contains, lineage, applies and Lineage/LineageEntry live in plugin/src/effect/acf-context.ts with no runtime imports. The Promise SDK and existing Core module paths re-export the same function objects; metadata() remains Core-only. applies takes structural unit?/anchorSeq? facts, not RecordEntry. That SDK relocation itself added or removed no export paths.",
   "applicability_build": "A one-file plugin tsconfig.context.json declaration project is referenced by Core source and package-build configs; the Core build script builds it before tsc -p. Core's existing rootDir/output layout is unchanged. shared-runtime.types.ts outside this export checks Core-path type equality plus wrong-value controls. These three build configs, build.ts and the compile-only guard are not portable-runtime inputs.",
-  "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq row other than an assistant without time.completed. The old completed-tail override is a negative control through the actual dispatcher. A native in-progress row after the binding necessarily also fails settledness: its omit reports after-author and not-settled. A separate omit reaching into an empty seq gap isolates after-author alone, with no production validation change.",
+  "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq non-user-only row other than an assistant without time.completed. The floor dispatcher derives the same eligible saved tail from raw bodies, not a raw max seq. U/A/N binds U for preparation/operator/floor; a later load binds completed A even though N is newer. The private floor binding remains pinned if A completes during computation. Existing position/settledness checks and raw newest/CAS watermarks remain; interval transparency does not waive unrelated validation.",
+  "user_only_notes": {
+    "predicate": "One import-free SDK userOnly(message) function, re-exported by Promise and directly used by C0. Exact synthetic type, plain Object.prototype/null-prototype acf, own literal boolean true. Absent/false/string/numeric/unrelated/scalar/null/array/non-plain marks are confusable controls. SQL documentation keeps type='synthetic' and coalesce(json_type(data,'$.metadata.acf.userOnly') = 'true',0); bare NOT is not NULL-safe. No runtime SQL or timing is proved here.",
+    "readback": "ViewRow.userOnly?:true is the only lean metadata addition; ordinary keys omit it. Raw rows/bodies keep notes and raw clock includes their seq. Generic drive.append inserts them without a context revision or cache-hold invalidation. The intended ctx.session.note direct-store/no-input/no-wake/no-caller-metadata/blank-title-error contract and sanitizer retaining exactly acf.userOnly:true are comments, not new session APIs or fake S14 implementations.",
+    "ordinals": "NUMBERED_TYPES and numbered(type) stay unchanged. Row eligibility excludes notes in fromCounts, resolve before mapped assignment, numberedThrough, and plan. Prefix/gap counts supplied by a real SQL driver must subtract notes over the same ranges; JSON-read cost is separate from the old covering-only measurement. The frozen map itself, its maximum and its seq cut are retained, including a suppressed note entry, so historical holes and every other number stay fixed.",
+    "presentation": "No note slot even without omission, without an owner, in handed-over native mode or when explicitly kept. No label/label-only plan even if a caller supplies a note ordinal. Covering omit/unit records remain unchanged and normalized[]; notes are not keep-only. Direct replace/drop targets and carrier anchors collect keep-only-target after record-shape validation, before position/tool/field checks; other applicable refusals remain. A missing tool callID is a later semantic schema error and aggregates; a structurally wrong value short-circuits schema-only.",
+    "lifecycle": "Fork already copies raw metadata and whole coverage units; no fork algorithm change. Revert deletes notes by the existing inclusive seq cutoff. Both presentation and the direct pure materialize boundary exclude notes from handover copies while retaining originals. Upstream population.skipped, interval geometry, raw RecordView coverage targets and historical explicit import-author semantics are unchanged.",
+    "driver": "No drive.note or fake session.note is needed: existing append accepts real decoded described synthetics. Harness.drive.complete(id) and one complete DSL step project an assistant terminal update without a new row, refusing unfinished tools; native adapters must implement that test driver. It is not full event/usage replay.",
+    "harness_correction": "The old C0 floor dispatcher used raw max(seq), even for an unfinished assistant without notes. It now mirrors the eligible native load tail required by U/A/N. The fake also checks eligibility of an explicit pinned binding instead of accepting an unfinished assistant or note. This corrects the harness outside note-bearing populations too; it is disclosed, not a no-note byte-equivalence proof. Invalid saved tails refuse unknown-author (batch and per-record) without selecting another row or mutating durable state.",
+    "census": {
+      "cases": 185,
+      "steps": 927,
+      "stored_rows": 75,
+      "codes": 17,
+      "controls": 44,
+      "qat_cases": 15,
+      "qat_steps": 61,
+      "m1c": 35,
+      "qal": 6,
+      "part2": 12,
+      "imports": 23
+    },
+    "scope": "Portable contract/fake only. Native converter/recent-text/SQL counts and JSON cost, API/bus/S14/cache, actual sanitizer/importer, TUI grouping/badge, kept/cut and every model sink remain the separate Core build. No note-bearing database is semantically safe on old Core merely because its schema decodes it. No host, provider, migration, runtime or deployment acceptance follows. Earlier native0ea Q-AR currentness disclosure below is historical; a801 is this task's native comparison target."
+  },
   "retirement_plan": "validate().retire includes explicit roots and all reached consumers, including already-retired ones, for earlier-author attribution. validate().closure and CommitResult.closure report only newly retired consumers. Apply the internal retire plan, not the public closure report. Permanent released/content-changed stamps are unchanged.",
   "native_retirement_fixture": "content-change-overrides-owner-retirement-before-revert retains the omit o but puts it in carrier c's unit with a live text replacement p targeting the real assistant msg_text ordinal0. Owner retirement of o closes c but leaves p live. retire(p) maps in native M1cAdapter.retire to a real SessionEvent.MessageContentUpdated assistant-text rewrite, not a Retired event or an omit hash. Unit-atomic closure upgrades o/c to permanent content-changed; exact o stamp survives revert. The inspected native helper requires a live hash-bearing root and has no user-row ingress blocker on this assistant target. No product retirement policy is widened.",
   "owns_synchronous_overrun": "Q-AR narrows17.18(4): a completed late owns answer on the enrollment path (no owner/context row or handed over) is used and cached, with a warning and ordinary successful-answer status settlement; true enrolls/returns and false leaves native. In an enrolled session it remains no answer: warn, preserve status, no cache or handover, retry next load. A pending async answer at the deadline is still no answer; a fresh session stays gate-managed without enrollment, and settling the old Promise cannot retroactively decline/enroll it. Current registration and enrollment stamp are checked before settlement; changed enrollment re-asks. The optional now() is a mock invocation clock separate from durable Snapshot.clock. The existing overrun-false configure action is now a plain synchronous callback: first false after51ms, then true only if asked again. Its portable case is split into cached pre-enrollment and discarded post-enrollment cases. Controls also cover late true, handed-over return/decline, active/failing status, false at0/exactly50ms and unchanged other-hook policy. Core's actual synchronous adapter fast path is NOT implemented or proved by this fake, and no run-queue/wall-clock performance claim is made.",
@@ -46,6 +69,7 @@
     "limits": "Any explicit labels value is a template operation, even unchanged/null; owners should omit unchanged labels from state-only commits. A superseding record must be new, so valid supersession already contains records; supersede-only is tested as invalid-refusal collection, not an independent valid mutation. An allowed state-only write during owner.floor computation still advances revision and can stale primary and fallback; the window prevents presentation-changing background writes, not every possible wasted floor."
   },
   "part2": {
+    "native_obligations_status": "The native_obligations paragraph below is historical91 Q-AR/Q-AS source0ea evidence/census, retained verbatim. Q-AR/Q-AS subsequently landed at the current comparison target a801; this Q-AT task does not reopen that residual. Current C0 inventory and native-only Q-AT duties are in user_only_notes above.",
     "scope": "The C0 mechanisms and the three formerly open facets are ruled by v0.47: caller-ID registration, first Location owner, same-ID generation replacement, major/features negotiation, owns cache/discrimination, monotone append, removals and explicit handover/return drivers. One fake represents one Location/session; asOwner shares its registration slot among callers. There is no plugin inventory or production ownership resolver here, and no whole-Core acceptance claim.",
     "owns": "HOOK_BUDGETS.owns=50ms, exported through both SDK forms. The same wrapper serves owns and the other hooks: a throw marks failing; owns/preRender/prepared timeouts warn without changing status, while project/floor/lifecycle timeouts remain failing. Failed owns is neither a decline nor a cached answer. Only current boolean false declines; generation and session/agent/model inputs still scope boolean caching, discarded on registration replacement or import enrollment. Failure keeps an existing managed row managed; an unenrolled session is managed for the gate but is not enrolled, and is retried at the next load. A handed-over session still returns only after true. The private ownsBudget option is removed. The no-row gate flag is runtime-only, tracks the latest non-stale input resolution including cache hits, and is not a Snapshot field. Wait budgets cannot pre-empt synchronous work.",
     "handover": "Materialize the already-selected local presentation, preserving presented summary/recent and body model/error/time/native parts, copying pre-head carriers first, skipping exactly rebaselinable instruction updates, retaining date/mixed/rebaselined rows, fresh msg_ IDs/copyOf, zero usage/cost on every token-bearing assistant or completed/failed compaction copy, and no assistant snapshot. Failed compactions can carry usage (compaction.ts899-906; message-updater.ts460-472), so zeroing only assistants is insufficient. It does not rebuild upstream withRecentText/media or construct a provider request. Native mode suppresses records, stripping, labels and owner hooks without clearing the stored template. Return clears the active pointer and advances enrolledSeq, retaining state and records.",
@@ -80,15 +104,15 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "33f3499b7e09dfae54885f400142157f3dca34e8971e0822e99262cd93dd1adf"
+      "sha256": "35b1c77f681c764f360129313e48edde8b57bc372f3c7a1813ec75888e534d14"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
-      "sha256": "8ad4f00253ac70771f83c997ae355fa59b4c5667881fd43c630370e8d81664ca"
+      "sha256": "e9ef1bed2c736d6710dc8f06e164736b52687bc626bfcbca2a820951439813bb"
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "3ca04bb6c44b7712a5bacd2f9e1ea7a9af86486326c7840d84e1c35978f60ebd"
+      "sha256": "1f48f18bbd265ce26d6b67ec5fd5f3c6e8c8d13075cec68abfea2115d87ee676"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
@@ -96,19 +120,19 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "ee39a6c33eed42b6c160ba6402f24fde952646274b8e7bc0aac1dfbe5e31e8d6"
+      "sha256": "8c2c23cf970d92f5510bee7726dcb2574bc0e931c10f89a0c6e4a4cf060eaf57"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
-      "sha256": "1a2f1f7705f0cb1cd83cc17dfd91197fad1a469c30a9fe2a6ed1fc86a4974343"
+      "sha256": "c381ff3ed593a42106887ea42dc1f4c4ccbdaf7e2c54c81ab4af9f44b5d3eaa0"
     },
     {
       "path": "packages/core/src/acf/context/labels.ts",
-      "sha256": "7311c4e52d1fb31a43059f439ae62ae53708100c546374e34e04b1cb4a15f7b7"
+      "sha256": "bc5a3d2604bdde56e1dc173f29674ddf7bb2488e4789af5960798acbf9eb843e"
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "6d0e5f4468c132f77b0887b4810d80392dade84df1133a7ccf3c281d81e47a17"
+      "sha256": "7f9baa83e27dfaabfac512f0037afbdf0f7f5e64e25d1c7cad26b6f0027fa6b1"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -124,7 +148,7 @@
     },
     {
       "path": "packages/core/test/acf/context/handover.ts",
-      "sha256": "ce6867bfe6e98587bfa2ed733898e5a98704039f9b66bbe9aa3ce2adf11249a1"
+      "sha256": "166cd6ed210205956e8a8b6bd709c9852cffd3fc3534e8704a978ae2d0608b1f"
     },
     {
       "path": "packages/core/test/acf/context/population.ts",
@@ -132,11 +156,11 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "292b5aec1c4d450578b97e4d4a15a081363d125167391ff6f69ac8f80c68ef53"
+      "sha256": "c8e9a32f4782f10298b09b815d43e45e1bcfd143f1c231380a3db44f8e350f05"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "c311e40c43ef9e97e27992487d63f140ee428536bc0cbd506304c89837639b83"
+      "sha256": "6aa31b8feda3f7bbd04be634db505d2491e2712d4a341145affef3c93954744d"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -152,7 +176,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "06978e83fcad3cb5f19ec6701d424b93bbfbfb05ab870e64c02908312fa7db29"
+      "sha256": "6dfdc330db49a62f5c567070613d8a9c664678fd91f91e71ccb4f4a8eb82a74e"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

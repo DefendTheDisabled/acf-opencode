@@ -5,9 +5,10 @@ import type {
   PresentedRow,
   StoredRow,
 } from "../../../../plugin/src/effect/acf-context-types.js"
+import { userOnly } from "../../../../plugin/src/effect/acf-context.js"
 
-/** ICM-originated default: v1's type-only addressing set, used only with a template.
- * Changing its meaning requires CONTEXT_API_VERSION to change. */
+/** ICM-originated default: v1's type set, used only with a template. Major-1 baseline row eligibility also
+ * excludes user-only synthetics. Changing the established numbered-set meaning needs another major. */
 export const NUMBERED_TYPES = [
   "user",
   "synthetic",
@@ -18,6 +19,7 @@ export const NUMBERED_TYPES = [
   "compaction",
 ] as const
 export const numbered = (type: string) => NUMBERED_TYPES.some((item) => item === type)
+const eligible = (row: PresentedRow) => numbered(row.message.type) && !userOnly(row.message)
 /** Shared mechanism: render an ordinal using the caller's template literals. */
 export const render = (ordinal: number, template: LabelTemplate) =>
   template.separator +
@@ -26,19 +28,20 @@ export const render = (ordinal: number, template: LabelTemplate) =>
   String(ordinal).padStart(template.minDigits, "0") +
   template.close
 
-/** Shared mechanism: count only index keys. The SQL driver supplies prefix and gap counts, never row bodies. */
+/** Shared mechanism: counts use eligible keys only, excluding user-only rows in prefix and gaps too.
+ * The SQL driver subtracts marked-synthetic counts over the SAME ranges; those JSON reads are not covering-only. */
 export function fromCounts(rows: readonly StoredRow[], prefix: number, gaps: readonly number[]) {
   const state = { next: prefix }
   return new Map(
     rows.map((row, index): readonly [SessionMessage.ID, number | undefined] => {
       state.next += gaps[index] ?? 0
-      if (!numbered(row.message.type)) return [row.message.id, undefined]
+      if (!eligible(row)) return [row.message.id, undefined]
       return [row.message.id, state.next++]
     }),
   )
 }
 
-/** Shared mechanism: native ordinals and the import-cut count come from covering-index counts.
+/** Shared mechanism: native ordinals and the import-cut count exclude user-only rows in every region.
  * ICM-originated default: imported v1 ordinals override native values and define the continuation after their cut. */
 export function resolve(
   rows: readonly StoredRow[],
@@ -50,7 +53,7 @@ export function resolve(
   const maximum = Math.max(-1, ...mapped.values())
   return new Map(
     rows.map((row): readonly [SessionMessage.ID, number | undefined] => {
-      if (!numbered(row.message.type)) return [row.message.id, undefined]
+      if (!eligible(row)) return [row.message.id, undefined]
       if (mapped.has(row.message.id)) return [row.message.id, mapped.get(row.message.id)!]
       if (continuation && row.seq <= continuation.through) return [row.message.id, undefined]
       const ordinal = native.get(row.message.id)
@@ -71,7 +74,7 @@ export function ordinals(rows: readonly StoredRow[], imported: readonly LabelOrd
     fromCounts(sorted, 0, []),
     imported,
     imported.length
-      ? { through, numberedThrough: sorted.filter((row) => row.seq <= through && numbered(row.message.type)).length }
+      ? { through, numberedThrough: sorted.filter((row) => row.seq <= through && eligible(row)).length }
       : undefined,
   )
 }
@@ -100,7 +103,7 @@ export function plan(
   if (!template || !template.emit) return []
   return rows.flatMap((row): LabelPlan[] => {
     const message = row.message
-    if (message.id.startsWith("ctx_") || !numbered(message.type)) return []
+    if (message.id.startsWith("ctx_") || !eligible(row)) return []
     const id = message.id as SessionMessage.ID
     const ordinal = ordinals.get(id)
     if (ordinal === undefined) return []

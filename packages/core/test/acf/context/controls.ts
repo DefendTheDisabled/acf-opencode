@@ -26,7 +26,8 @@ const id = (value: string) => value as SessionMessage.ID
 const createFake: typeof create = (rows, options) => create(rows, { now: () => 0, ...options })
 export async function runControls() {
   const passed: string[] = []
-  const rows = fixtureRows().filter((row) => row.seq <= 25)
+  // Keep the historical no-note control population unchanged; Q-AT has dedicated populations below.
+  const rows = fixtureRows().filter((row) => row.seq <= 25 && !row.message.id.startsWith("msg_note_"))
   equal(shared.HOOK_BUDGETS.owns, 50, "the real owns wait budget is 50 ms")
   equal(promise.HOOK_BUDGETS === shared.HOOK_BUDGETS, true, "both SDK forms export the same budget object")
   equal(
@@ -1957,6 +1958,286 @@ export async function runControls() {
     equal(owns.length, 3, "the legacy owner declares only three parameters")
     equal(await legacy.drive.enroll(facts(0, session)), true, "a three-parameter synchronous owner still works")
     passed.push("OwnsFacts parentID permits cached subagent policy; three-parameter owners still work")
+  }
+  {
+    equal(promise.userOnly === shared.userOnly, true, "both SDK forms export the one classifier object")
+    const duplicate = await runContracts(fakeAdapter(), undefined, [
+      { name: "qat-duplicate-seq", rows: ["msg_notice", "msg_note_prefix"], steps: [] },
+    ]).then(
+      () => false,
+      (error: unknown) =>
+        error instanceof Error && error.message.startsWith("qat-duplicate-seq: fixture seqs must be unique"),
+    )
+    equal(duplicate, true, "the actual dispatcher refuses a confusable fixture population with duplicate durable seqs")
+    for (const [acf, expected] of [
+      [undefined, false],
+      [null, false],
+      [false, false],
+      [1, false],
+      ["true", false],
+      [[], false],
+      [{}, false],
+      [{ userOnly: false }, false],
+      [{ userOnly: "true" }, false],
+      [{ userOnly: 1 }, false],
+      [{ other: true }, false],
+      [{ userOnly: true }, true],
+      [{ other: "kept", userOnly: true }, true],
+      [Object.assign(Object.create(null), { userOnly: true }), true],
+      [Object.assign([], { userOnly: true }), false],
+      [Object.assign(new Date(0), { userOnly: true }), false],
+      [Object.create({ userOnly: true }), false],
+    ] as const)
+      equal(
+        shared.userOnly({ type: "synthetic", metadata: { acf } }),
+        expected,
+        "only a plain-object literal boolean mark classifies",
+      )
+    equal(shared.userOnly({ type: "synthetic" }), false, "absent metadata is ordinary")
+    for (const type of ["user", "assistant", "compaction", "system"])
+      equal(
+        shared.userOnly({ type, metadata: { acf: { userOnly: true } } }),
+        false,
+        "the synthetic type condition is mandatory",
+      )
+    passed.push("Q-AT exact synthetic/plain-object/literal-boolean predicate and SDK object identity")
+  }
+  {
+    const all = fixtureRows()
+    const row = (name: string) => all.find((row) => row.message.id === name)!
+    const selected = [
+      row("msg_user"),
+      row("msg_text"),
+      row("msg_note_import_before"),
+      row("msg_unit_after"),
+      row("msg_appended"),
+      row("msg_note_import_after"),
+      row("msg_note_following"),
+    ]
+    const native = fromCounts(selected, 0, [])
+    equal(
+      selected.map((row) => native.get(row.message.id)),
+      [0, 1, undefined, 2, 3, undefined, 4],
+      "notes never increment shown-key/native counts",
+    )
+    const imported = [
+      { messageID: id("msg_user"), ordinal: 10 },
+      { messageID: id("msg_note_import_before"), ordinal: 90 },
+      { messageID: id("msg_unit_after"), ordinal: 20 },
+    ]
+    const resolved = ordinals(selected, imported)
+    equal(
+      selected.map((row) => resolved.get(row.message.id)),
+      [10, undefined, undefined, 20, 91, undefined, 92],
+      "numberedThrough and continuation share note-free counts; frozen maximum stays intact",
+    )
+    const lastNoteMap = [
+      { messageID: id("msg_user"), ordinal: 10 },
+      { messageID: id("msg_note_import_after"), ordinal: 90 },
+    ]
+    const lastNote = ordinals(selected, lastNoteMap)
+    equal(
+      [
+        lastNote.get(id("msg_appended")),
+        lastNote.get(id("msg_note_import_after")),
+        lastNote.get(id("msg_note_following")),
+      ],
+      [undefined, undefined, 91],
+      "suppressing a mapped note never rebuilds its frozen maximum or seq cut",
+    )
+    const partial = fromCounts([row("msg_appended"), row("msg_note_following")], 3, [0, 0])
+    equal([...partial.values()], [3, 4], "partial-body prefix/gap counts must already subtract notes")
+    equal(
+      [...fromCounts([row("msg_note_import_before"), row("msg_note_following")], 3, [2, 0]).values()],
+      [undefined, 5],
+      "a note adds no count but must not swallow a preceding ordinary-row gap",
+    )
+    equal(
+      plan([row("msg_note_import_before")], new Map([[id("msg_note_import_before"), 90]]), template),
+      [],
+      "even an explicit imported ordinal cannot create a note label or label-only plan",
+    )
+    equal(present([row("msg_note_import_before")], []), [], "a note alone has no presentation slot")
+    passed.push(
+      "Q-AT eligible prefix/gap/import-cut counts preserve every frozen number while suppressing note assignments",
+    )
+  }
+  {
+    const all = fixtureRows()
+    const initial = all.filter((row) => ["msg_user", "msg_text"].includes(row.message.id))
+    const note = all.find((row) => row.message.id === "msg_note_prefix")!
+    const counter = { invalidations: 0 }
+    const subject = createFake(initial, {
+      sessionID: SESSION,
+      invalidate: async () => {
+        counter.invalidations++
+      },
+    })
+    await subject.domain.register(scripted().registration)
+    await subject.drive.enroll(facts())
+    const before = subject.drive.snapshot()
+    subject.drive.append(note)
+    const raw = await subject.domain.view(SESSION, { presented: false })
+    equal(raw.revision, before.revision, "appending a note is not a context commit")
+    equal(subject.drive.snapshot().clock, note.seq, "the raw durable clock still includes the note")
+    equal(counter.invalidations, 0, "a note insertion does not invalidate the model cache hold")
+    const key = raw.rows.find((row) => row.id === note.message.id)!
+    equal(
+      Object.keys(key).sort(),
+      ["id", "keepOnly", "seq", "type", "userOnly"],
+      "lean keys expose only the true classification bit, never note metadata/body/ordinal",
+    )
+    equal(
+      raw.rows.filter((row) => row.id !== note.message.id).some((row) => Object.hasOwn(row, "userOnly")),
+      false,
+      "ordinary lean keys omit the bit entirely",
+    )
+    equal(
+      await subject.domain.bodies(SESSION, [note.message.id], { presented: false }),
+      [note.message],
+      "raw bodies retain the full receipt",
+    )
+    const completed = createFake(
+      all.filter((row) => ["msg_user", "msg_note_step", "msg_note_tail"].includes(row.message.id)),
+      { sessionID: SESSION },
+    )
+    const owner = scripted()
+    await completed.domain.register({
+      ...owner.registration,
+      hooks: {
+        ...owner.registration.hooks,
+        floor: () => {
+          completed.drive.complete(id("msg_note_step"))
+          return {
+            commit: {
+              base: completed.drive.snapshot().revision,
+              records: [{ kind: "carrier", id: "saved-tail", anchor: id("msg_user"), text: "saved" }],
+            },
+          }
+        },
+      },
+    })
+    await completed.drive.enroll(facts())
+    match(
+      await completed.drive.floor({
+        mode: "prepare",
+        sessionID: SESSION,
+        revision: completed.drive.snapshot().revision,
+        projected: 0,
+        tailSeq: 1,
+      }),
+      { accepted: 1 },
+      "a completion during floor computation cannot replace the saved eligible tail",
+    )
+    equal(
+      (await completed.domain.view(SESSION, { presented: false })).commits.at(-1)?.authorSeq,
+      1,
+      "the floor pins U even after A completes",
+    )
+    const invalid = createFake(
+      all.filter((row) => ["msg_user", "msg_note_step", "msg_note_tail"].includes(row.message.id)),
+      { sessionID: SESSION },
+    )
+    await invalid.domain.register({
+      ...owner.registration,
+      hooks: {
+        ...owner.registration.hooks,
+        floor: () => ({
+          commit: {
+            base: invalid.drive.snapshot().revision,
+            records: [{ kind: "carrier", id: "bad-tail", anchor: id("msg_user"), text: "must refuse" }],
+          },
+        }),
+      },
+    })
+    await invalid.drive.enroll(facts())
+    for (const tailSeq of [130, 132]) {
+      const before = invalid.drive.snapshot()
+      const result = await invalid.drive.floor({
+        mode: "prepare",
+        sessionID: SESSION,
+        revision: before.revision,
+        projected: 0,
+        tailSeq,
+      })
+      match(
+        result,
+        {
+          accepted: 0,
+          results: [
+            { ok: false, rejected: [{ code: "unknown-author" }, { code: "unknown-author", record: "bad-tail" }] },
+          ],
+        },
+        "an explicitly ineligible saved tail is refused, never normalized into another author",
+      )
+      equal(invalid.drive.snapshot(), before, "an unfinished assistant or note cannot author a floor commit")
+    }
+    passed.push(
+      "Q-AT note insertion advances only raw state; lean keys are bit-only and the floor preserves its saved author",
+    )
+  }
+  {
+    const selected = fixtureRows().filter((row) => ["msg_user", "msg_text", "msg_note_prefix"].includes(row.message.id))
+    const result = materialize(selected, { owner: "icm", seq: 200, eventID: "evt_qat_direct", model: facts().model })
+    equal(
+      result.copies.map((row) => marking(row.message)?.copyOf),
+      [id("msg_user"), id("msg_text")],
+      "the pure handover copy boundary excludes notes even without a presenting loader",
+    )
+    equal(
+      selected.some((row) => shared.userOnly(row.message)),
+      true,
+      "copy exclusion leaves original raw note input intact",
+    )
+    const reverting = createFake(
+      fixtureRows().filter((row) =>
+        ["msg_user", "msg_text", "msg_note_prefix", "msg_note_gap", "msg_tail"].includes(row.message.id),
+      ),
+      { sessionID: SESSION },
+    )
+    await reverting.drive.revert(15)
+    equal(
+      reverting.drive.snapshot().rows.map((row) => row.message.id),
+      [id("msg_user"), id("msg_text"), id("msg_note_prefix")],
+      "the inclusive revert deletes later notes but retains earlier receipts",
+    )
+    equal(
+      reverting.drive.snapshot().rows.filter((row) => shared.userOnly(row.message)).length,
+      1,
+      "the surviving earlier note retains its mark",
+    )
+    const all = fixtureRows()
+    const kickoff = all.find((row) => row.message.id === "msg_goal_first")!
+    const newest = all.find((row) => row.message.id === "msg_goal_new")!
+    const original = all.find((row) => row.message.id === "msg_note_import_before")!
+    const note = {
+      ...original,
+      message: {
+        ...original.message,
+        metadata: { ...original.message.metadata, source: "goal", goalID: kickoff.message.metadata?.goalID },
+      },
+    }
+    const target = [kickoff, newest, note]
+    const expected = [kickoff.message.id, newest.message.id].sort()
+    equal(
+      goals(target)
+        .map((row) => row.id)
+        .sort(),
+      expected,
+      "notes are excluded before goal extrema selection",
+    )
+    equal([...keepOnly(target)].sort(), expected, "a marked synthetic does not acquire a keep-only goal role")
+    equal(
+      [
+        ...keepOnly(target, [
+          ...goals(target),
+          { id: note.message.id, seq: note.seq, goalID: String(kickoff.message.metadata?.goalID) },
+        ]),
+      ].sort(),
+      expected,
+      "known decoded notes cannot enter an otherwise correct provided goal projection",
+    )
+    passed.push("Q-AT pure handover materialization excludes receipts while raw lifecycle storage retains them")
   }
   return passed
 }

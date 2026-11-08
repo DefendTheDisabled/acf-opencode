@@ -31,11 +31,21 @@ export interface StoredRow {
   readonly seq: number
   readonly message: SessionMessage.Info
 }
-/** Administrative metadata.acf written on new handover rows, retained on return and ordinary transfer.
- * copyOf is provenance (possibly in the parent), not a same-session foreign key; fork keeps its value. */
+/** Reserved metadata.acf for handover provenance and user-only synthetic rows.
+ * Handover marks survive return and ordinary transfer. copyOf is provenance (possibly in the parent),
+ * not a same-session foreign key; fork keeps its value. */
 export interface ContextRowMetadata {
   readonly handover?: { readonly owner: string }
   readonly copyOf?: SessionMessage.ID | `ctx_${string}`
+  /** A synthetic with this literal mark is user-only, never a presentation slot or ordinal; other row types are not.
+   * Intended ctx.session.note({sessionID,title,body}) -> {id}: direct durable store, no admission/inbox input,
+   * wake/resume, title generation or staged-revert commit. Core constructs the mark; no caller metadata is accepted.
+   * A blank title is a schema error. The durable insert moves changesRevision, not the context revision, and does
+   * not invalidate the cache hold or demand another preparation. There is no dedupe/exactly-once promise.
+   * Raw fork/transfer preserve the mark and body. Sanitized export retains exactly acf.userOnly:true beside
+   * redaction; all other metadata, title and body remain redacted. The redacted description stays non-blank
+   * for human display. Notes require note-aware Core on replay. */
+  readonly userOnly?: true
 }
 /** Shared mechanism: presentation-only products are not stored SessionMessage rows (whose IDs start with msg_). */
 export type CarrierMessage = Omit<SessionMessage.Synthetic, "id"> & { readonly id: `ctx_${string}` }
@@ -131,16 +141,19 @@ export type ContextRecord = RecordBase &
     | { readonly kind: "hideCarrier"; readonly carrier: string }
   )
 /** Host integrity: undo-consistent position rules. Tool-call targets precede the author strictly; operator and
- * preparation targets are at or before their bound, and an omit cannot reach into the future. */
+ * preparation targets are at or before their bound. Raw interval bounds still apply: a note after the eligible
+ * author is future for an omit, despite the note having no presentation slot. */
 export type Author =
   | { readonly kind: "tool-call"; readonly messageID: SessionMessage.ID; readonly callID: string }
-  /** Outside the floor, Core binds the newest row that is not an assistant without time.completed (projector.ts:208). */
+  /** Core binds the newest non-user-only row that is not an assistant without time.completed. */
   | { readonly kind: "preparation" }
-  /** The same stored predicate as preparation; the floor instead binds its loaded snapshot tail. */
+  /** The same predicate as preparation; the floor pins its loaded snapshot's eligible tail, never a note. */
   | { readonly kind: "operator" }
+  /** Historical explicit anchor, not R-C4-derived; note exclusion does not change this existing import contract. */
   | { readonly kind: "import"; readonly anchor: SessionMessage.ID }
 /** Shared mechanism: bulk import has explicit historical authors.
- * ICM-originated default: legacy own-row groups serve the v1 converter window. */
+ * ICM-originated default: legacy own-row groups serve the v1 converter window. Explicit/legacy historical
+ * authors retain their existing row semantics (including marked rows); R-C4 governs only Core-bound authors. */
 export type ImportAuthor =
   | { readonly messageID: SessionMessage.ID; readonly callID: string }
   | { readonly messageID: SessionMessage.ID }
@@ -195,7 +208,8 @@ export type RejectionCode =
   | "not-settled"
   /** Host integrity: author-bound operations cannot hide or edit future rows. */
   | "after-author"
-  /** Host integrity: protect instruction, switch, checkpoint and goal structure. */
+  /** Host integrity: protect instruction, switch, checkpoint and goal structure. Direct replacement/drop targets
+   * and carrier anchors on user-only rows also refuse; interval coverage is transparent, not keep-only. */
   | "keep-only-target"
   /** Host integrity: per-item tool edits require a settled local result, not provider-owned content. */
   | "not-local-terminal"
@@ -237,6 +251,8 @@ export type CommitResult =
 export interface RecordView {
   readonly id: string
   readonly kind: ContextRecord["kind"]
+  /** Raw coverage, not model membership: an omit lists covered rows minus its effective keeps, including notes
+   * and upstream-skipped rows. This is distinct from a replace/dropItem's direct target or carrier anchor. */
   readonly targets: readonly SessionMessage.ID[]
   /** Shared mechanism: absent for a withholding record, whose lifetime follows its target. */
   readonly authorMessageID?: SessionMessage.ID
@@ -270,6 +286,8 @@ export interface ViewRow {
   readonly type: SessionMessage.Type
   /** Host integrity: this row's host role prevents whole-row omission. */
   readonly keepOnly: boolean
+  /** Lean classification bit only: a user-only synthetic is not keep-only and has no ordinal or presentation slot. */
+  readonly userOnly?: true
   /** Shared mechanism: derived from stored numbered keys, including unshown rows. */
   readonly ordinal?: number
 }
@@ -381,6 +399,8 @@ export type FloorInput = {
   readonly revision: Revision
   /** Late mode: the same unchanged cached owner project figure as target, or 0 when unknown. */
   readonly projected: number
+  /** Saved newest eligible author at this load: skip user-only rows and assistants without time.completed.
+   * The separate raw watermark still includes notes; a later load may bind an assistant that has since completed. */
   readonly tailSeq: number
 } & (
   | { readonly mode: "prepare" }
@@ -421,7 +441,8 @@ export interface PreparedInput {
   readonly revision: Revision
   readonly boundary: Boundary
   readonly population: Population
-  /** Shown intervals read in the main population: includes skipped seqs, excludes the kept slice. */
+  /** Main-population intervals: may include skipped/user-only seqs without slots; excludes the kept slice.
+   * Actual membership subtracts upstream skipped rows and user-only rows without changing seq geometry. */
   readonly intervals: readonly SeqInterval[]
   readonly request: LLMRequest
 }

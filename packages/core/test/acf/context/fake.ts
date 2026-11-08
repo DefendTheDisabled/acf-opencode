@@ -1,4 +1,9 @@
-import { CONTEXT_API_FEATURES, CONTEXT_API_VERSION, HOOK_BUDGETS } from "../../../../plugin/src/promise/acf-context.js"
+import {
+  CONTEXT_API_FEATURES,
+  CONTEXT_API_VERSION,
+  HOOK_BUDGETS,
+  userOnly,
+} from "../../../../plugin/src/promise/acf-context.js"
 import type {
   CommitResult,
   CommitView,
@@ -161,7 +166,11 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const range = settings.population ?? { lo: selected.boundary, hi: Number.MAX_SAFE_INTEGER }
       const floor = state.rows.find((row) => row.message.id === state.handoverID)?.seq ?? 0
       return state.rows.filter(
-        (row) => row.seq >= Math.max(floor, range.lo) && row.seq <= range.hi && !selected.skipped.includes(row.seq),
+        (row) =>
+          !userOnly(row.message) &&
+          row.seq >= Math.max(floor, range.lo) &&
+          row.seq <= range.hi &&
+          !selected.skipped.includes(row.seq),
       )
     }
     if (settings.population) return present(state.rows, state.entries, { ...settings, template: state.template })
@@ -236,6 +245,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
             id,
             type: row.message.type,
             keepOnly: protecteds.has(id as SessionMessage.ID),
+            ...(userOnly(row.message) ? { userOnly: true as const } : {}),
             ...(ordinal === undefined ? {} : { ordinal }),
           }
         }),
@@ -280,8 +290,16 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       if (state.handoverID !== undefined) return { ok: false, rejected: [{ code: "handed-over" }] }
       const binding = floor?.bound ?? runtime.bound
       const bound = binding
-        ? state.rows.find((row) => row.message.id === binding)
-        : state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
+        ? state.rows.find(
+            (row) =>
+              row.message.id === binding &&
+              !userOnly(row.message) &&
+              (row.message.type !== "assistant" || row.message.time.completed !== undefined),
+          )
+        : state.rows.findLast(
+            (row) =>
+              !userOnly(row.message) && (row.message.type !== "assistant" || row.message.time.completed !== undefined),
+          )
       const result = validate(input, {
         rows: state.rows,
         entries: state.entries,
@@ -621,6 +639,26 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       state.rows = state.rows.map((row) =>
         row.message.id === id && row.message.type === "assistant"
           ? { ...row, message: { ...row.message, time: { ...row.message.time, completed: undefined } } }
+          : row,
+      )
+    },
+    /** Stored-state projection of a terminal assistant update, not full event/usage replay. */
+    complete(id: SessionMessage.ID) {
+      const row = state.rows.find((row) => row.message.id === id)
+      if (
+        row?.message.type !== "assistant" ||
+        row.message.content.some((part) => part.type === "tool" && !["completed", "error"].includes(part.state.status))
+      )
+        throw new Error("Completing requires an assistant with no unfinished tools")
+      state.rows = state.rows.map((row) =>
+        row.message.id === id && row.message.type === "assistant"
+          ? {
+              ...row,
+              message: {
+                ...row.message,
+                time: { ...row.message.time, completed: state.rows.at(-1)!.message.time.created },
+              },
+            }
           : row,
       )
     },
