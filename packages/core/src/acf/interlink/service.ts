@@ -148,14 +148,12 @@ export interface View {
   readonly sent: Counted
 }
 
-/** A target read in its own loaded Location, after its plugins have activated (§2.3 send step 1.3–1.4). */
-export interface Inspection {
+/** A target's identity read in its own loaded Location, after its plugins have activated (§2.3 send step 1.3–1.4). */
+export interface Identified {
   /** P-2: the current selection and profile membership. */
   readonly identity: AcfAgentIdentity.Info
   /** The recorded agent no longer resolves in the target's project. */
   readonly missing: boolean
-  /** D-21: whether the target's agent would be shown `interlink`, by the exact whole-tool check. */
-  readonly reachable: boolean
 }
 
 /** A new session's target, read in its project's Location after activation (P-3, §2.4 step 3). */
@@ -248,10 +246,15 @@ export interface Interface {
   readonly project: (projectID: string) => Effect.Effect<Project.Info | undefined>
   readonly projects: () => Effect.Effect<ReadonlyArray<Project.Info>>
   /**
-   * Loads the target's Location (building it when cold, as its own wake would), waits for its plugins and reads it
-   * there. Never selects, switches or writes.
+   * Loads the target's Location (building it when cold, as its own wake would), waits for its plugins and reads its
+   * identity there. Never selects, switches or writes.
    */
-  readonly inspect: (session: SessionSchema.Info) => Effect.Effect<Inspection, Refused>
+  readonly identify: (session: SessionSchema.Info) => Effect.Effect<Identified, Refused>
+  /**
+   * D-21 in the target's loaded Location, as `identify` loads it: whether its agent would be shown `interlink`, by the
+   * exact whole-tool check. False when the agent no longer resolves.
+   */
+  readonly reachable: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
   /** Whether the target's Location is already loaded, without loading it. */
   readonly live: (session: SessionSchema.Info) => Effect.Effect<boolean>
   /**
@@ -1038,26 +1041,40 @@ const make = (settings: Settings) =>
         }),
       )
 
-    const inspect: Interface["inspect"] = Effect.fn("AcfInterlink.inspect")(function* (session) {
-      return yield* Effect.gen(function* () {
+    /** The session's own Location, loaded and with its plugins activated, and its agent there (if it still resolves). */
+    const located = <A, E, R>(
+      session: SessionSchema.Info,
+      body: (agent: Agent.Info | undefined) => Effect.Effect<A, E, R>,
+    ) =>
+      Effect.gen(function* () {
         yield* Plugin.awaitActivation
-        const agent = (yield* (yield* Agent.Service).select(session.agent)).info
-        if (agent === undefined) return { identity: InterlinkIdentity.stored(session), missing: true, reachable: false }
-        // P-2 in the target's own settled Location (CP-102 `read`).
-        const identity = yield* readIdentity(session)
-        const tools = yield* Tool.Service
-        const permissions = Permission.merge(agent.permissions, session.permissions ?? [])
-        const snapshot = yield* tools.snapshot(permissions)
-        return {
-          identity,
-          missing: false,
-          reachable: snapshot.definitions.some((definition) => definition.name === InterlinkText.name),
-        }
+        return yield* body((yield* (yield* Agent.Service).select(session.agent)).info)
       }).pipe(
         instances.provide(session),
         Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
           Effect.fail(new Refused({ message: InterlinkText.refusal.unavailable(session.id) })),
         ),
+      )
+
+    const identify: Interface["identify"] = Effect.fn("AcfInterlink.identify")(function* (session) {
+      return yield* located(session, (agent) =>
+        agent === undefined
+          ? Effect.succeed({ identity: InterlinkIdentity.stored(session), missing: true })
+          : // P-2 in the target's own settled Location (CP-102 `read`).
+            Effect.map(readIdentity(session), (identity) => ({ identity, missing: false })),
+      )
+    })
+
+    const reachable: Interface["reachable"] = Effect.fn("AcfInterlink.reachable")(function* (session) {
+      return yield* located(session, (agent) =>
+        agent === undefined
+          ? Effect.succeed(false)
+          : Effect.gen(function* () {
+              const snapshot = yield* (yield* Tool.Service).snapshot(
+                Permission.merge(agent.permissions, session.permissions ?? []),
+              )
+              return snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
+            }),
       )
     })
 
@@ -1787,20 +1804,17 @@ const make = (settings: Settings) =>
         .all()
         .pipe(Effect.orDie)
 
-    const replyTool: Interface["replyTool"] = Effect.fn("AcfInterlink.replyTool")(function* (sessionID, reachable) {
+    const replyTool: Interface["replyTool"] = Effect.fn("AcfInterlink.replyTool")(function* (sessionID, known) {
       if (!state.ready) return
       if ((yield* holding(sessionID)).length === 0) return
       const sees =
-        reachable ??
+        known ??
         (yield* Effect.gen(function* () {
           const session = yield* store.get(sessionID)
           // A deleted holder is handled by the deletion rules.
           if (session === undefined) return true
-          return yield* inspect(session).pipe(
-            Effect.map((read) => !read.missing && read.reachable),
-            // A Location that cannot be read now is not evidence the tool was withdrawn.
-            Effect.orElseSucceed(() => true),
-          )
+          // A Location that cannot be read now is not evidence the tool was withdrawn.
+          return yield* reachable(session).pipe(Effect.orElseSucceed(() => true))
         }))
       if (sees) return
       const at = yield* now
@@ -2309,7 +2323,8 @@ const make = (settings: Settings) =>
       roots,
       project: projectOf,
       projects: () => projectService.list(),
-      inspect,
+      identify,
+      reachable,
       catalog,
       preflight,
       start,
@@ -2406,7 +2421,8 @@ const disabled = Effect.gen(function* () {
     roots: () => none([]),
     project: () => none(undefined),
     projects: () => none([]),
-    inspect: () => refuse,
+    identify: () => refuse,
+    reachable: () => refuse,
     catalog: () => refuse,
     preflight: () => none(undefined),
     start: () => refuse,

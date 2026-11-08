@@ -109,11 +109,12 @@ export const Plugin = {
         !(yield* contactable(context, [InterlinkIdentity.resource(recipient.agent)]))
       )
         return yield* fail(InterlinkText.refusal.denied(recipientID))
-      const read = yield* service.inspect(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const read = yield* service.identify(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       if (read.missing) return yield* fail(InterlinkText.refusal.unknownAgent(recipientID, recipient.agent ?? ""))
       // §2.7: a send to a holder that can no longer see the tool closes the tasks it holds.
-      if (!read.reachable) yield* service.replyTool(recipient.id, false)
-      if (kind === "task" && !read.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
+      const reachable = yield* service.reachable(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      if (!reachable) yield* service.replyTool(recipient.id, false)
+      if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
       if (profile.state === "unknown")
         return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
@@ -171,7 +172,7 @@ export const Plugin = {
     const recheck = Effect.fnUntraced(function* (checked: Effect.Success<ReturnType<typeof target>>) {
       const current = yield* service.session(checked.recipient.id)
       if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(checked.recipient.id))
-      const again = yield* service.inspect(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const again = yield* service.identify(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       const resources =
         again.identity.profile.state === "unknown"
           ? undefined

@@ -33,7 +33,7 @@ export interface Caller {
 const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, caller: Caller, session: Session) {
   if (!(yield* caller.visible(session))) return undefined
   if (!(yield* service.live(session))) return { identity: yield* service.stored(session), cold: true }
-  const read = yield* service.inspect(session).pipe(Effect.option)
+  const read = yield* service.identify(session).pipe(Effect.option)
   const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
   if (identity.profile.state === "known" && !(yield* caller.visible(session, identity.profile))) return undefined
   return { identity, cold: false }
