@@ -146,6 +146,16 @@ export const localTime = (at: number) => {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} ${sign}${hours}:${minutes}`
 }
 
+/** A text's first non-blank line, trimmed and cut to 120 characters: the reset ask's view of one exchange (2.13). */
+export const firstLine = (text: string | undefined) => {
+  const line = (text ?? "")
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find((item) => item.length > 0)
+  if (line === undefined) return ""
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line
+}
+
 /**
  * The harness-written first line of every Interlink input (§2.6): stored text, written once at admission and never
  * rendered per request. A plain message omits the task unless it cites one.

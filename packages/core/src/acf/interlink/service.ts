@@ -291,7 +291,13 @@ export interface Interface {
    * slot back. With no `recipient` (a send that starts a new session) only the per-turn limit applies.
    */
   readonly counted: <A, E, R>(
-    input: { readonly sender: SessionID; readonly recipient?: SessionID; readonly perTurn?: number },
+    input: {
+      readonly sender: SessionID
+      readonly recipient?: SessionID
+      readonly perTurn?: number
+      /** The first line of the send's text, kept in the pair's recent exchanges for the reset ask. */
+      readonly first: string
+    },
     ask: (info: InterlinkLimits.Ask) => Effect.Effect<void, E, R>,
     send: Effect.Effect<A, E | Refused, R>,
     receiptOf: (value: A) => Receipt,
@@ -1555,7 +1561,13 @@ const make = (settings: Settings) =>
             !sent.repeated &&
             limits.enter({ sender: input.sender, recipient: sent.recipient, turn, at }).type === "pass"
           )
-            limits.record(input.sender, sent.recipient, { id: sent.id, kind: sent.kind, from: input.sender, at })
+            limits.record(input.sender, sent.recipient, {
+              id: sent.id,
+              kind: sent.kind,
+              from: input.sender,
+              at,
+              first: input.first,
+            })
           return value
         }
         const gate = limits.enter({ sender: input.sender, recipient, turn, at })
@@ -1579,7 +1591,14 @@ const make = (settings: Settings) =>
         const value = yield* send.pipe(Effect.onError(() => Effect.sync(() => limits.release(input.sender, recipient))))
         const sent = receiptOf(value)
         if (sent.repeated) limits.release(input.sender, recipient)
-        else limits.record(input.sender, recipient, { id: sent.id, kind: sent.kind, from: input.sender, at })
+        else
+          limits.record(input.sender, recipient, {
+            id: sent.id,
+            kind: sent.kind,
+            from: input.sender,
+            at,
+            first: input.first,
+          })
         return value
       })
 

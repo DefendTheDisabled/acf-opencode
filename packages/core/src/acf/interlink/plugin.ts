@@ -308,7 +308,7 @@ export const Plugin = {
       // A new pair: only the per-turn limit applies; the task counts as the pair's first exchange (§2.13).
       const receipt = yield* service
         .counted(
-          { sender: context.sessionID },
+          { sender: context.sessionID, first: InterlinkText.firstLine(input.prompt) },
           () => Effect.void,
           service.start({
             sender,
@@ -395,7 +395,11 @@ export const Plugin = {
         const caller = yield* service.session(task.sender_session!)
         const receipt = yield* service
           .counted(
-            { sender: context.sessionID, recipient: task.sender_session! },
+            {
+              sender: context.sessionID,
+              recipient: task.sender_session!,
+              first: InterlinkText.firstLine(input.prompt),
+            },
             resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
             service.deliver({
               kind: "message",
@@ -429,7 +433,7 @@ export const Plugin = {
         // Authorized by the task, but still a counted message (§2.13).
         const receipt = yield* service
           .counted(
-            { sender: context.sessionID, recipient: other },
+            { sender: context.sessionID, recipient: other, first: InterlinkText.firstLine(input.prompt) },
             resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
             service.deliver({
               kind: "message",
@@ -458,7 +462,7 @@ export const Plugin = {
       // §2.13 counted gates, then the recheck after any ask (§2.11), then admission.
       const sent = yield* service
         .counted(
-          { sender: context.sessionID, recipient: checked.recipient.id },
+          { sender: context.sessionID, recipient: checked.recipient.id, first: InterlinkText.firstLine(input.prompt!) },
           resetAsk(context, checked.resources),
           Effect.gen(function* () {
             const identityNow = yield* recheck(checked)

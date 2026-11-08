@@ -15,6 +15,8 @@ export interface Exchange {
   readonly kind: string
   readonly from: SessionID
   readonly at: number
+  /** The first line of its text (`InterlinkText.firstLine`), so the reset ask can show what the pair has been sending. */
+  readonly first: string
 }
 
 interface Pair {

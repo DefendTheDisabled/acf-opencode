@@ -51,14 +51,31 @@ describe("native Interlink, slice A2 limits", () => {
           const where = yield* location(dir)
           const a = yield* party(where, "principal")
           const b = yield* party(where, "principal")
-          for (const index of [1, 2, 3]) expect((yield* send(a, b, `m${index}`)).status).toBe("completed")
+          expect((yield* send(a, b, "\n  m1 first line  \nsecond line")).status).toBe("completed")
+          expect((yield* send(b, a, `${"x".repeat(130)}`)).status).toBe("completed")
+          expect((yield* send(a, b, "m3")).status).toBe("completed")
           const fourth = yield* send(a, b, "m4").pipe(Effect.forkChild)
           const ask = yield* asked(a.scoped, "interlink_reset")
-          const info = (ask.metadata as { interlink_reset: { count: number; limit: number; pair: string[] } })
-            .interlink_reset
+          const info = (
+            ask.metadata as {
+              interlink_reset: {
+                count: number
+                limit: number
+                pair: string[]
+                recent: { from: string; first: string; kind: string }[]
+              }
+            }
+          ).interlink_reset
           expect(info.count).toBe(3)
           expect(info.limit).toBe(3)
           expect([...info.pair].sort()).toEqual([a.session.id, b.session.id].sort())
+          // CP-104's ask body shows what the pair has been sending: each exchange's first non-blank line, trimmed and
+          // cut to 120 characters, with its sender, oldest first.
+          expect(info.recent.map((item) => [item.from, item.kind, item.first])).toEqual([
+            [a.session.id, "message", "m1 first line"],
+            [b.session.id, "message", `${"x".repeat(119)}…`],
+            [a.session.id, "message", "m3"],
+          ])
           // Either direction of the pair is refused at once while the ask is with the user.
           const meanwhile = yield* send(b, a, "reply")
           expect(text(meanwhile)).toContain("waiting on the user's answer")
