@@ -335,9 +335,9 @@ export interface Interface {
   readonly deleted: (sessionID: SessionID) => Effect.Effect<void>
   /**
    * §2.8 item 1: the Stop capture. A read that takes no lock or gate and writes nothing. `undefined` when the stopped
-   * session holds no open task and sent none: an empty capture writes nothing and forks nothing.
+   * session holds no open task: an empty capture writes nothing and forks nothing. Tasks it sent are not touched.
    */
-  readonly captureStop: (sessionID: SessionID, stopID: string) => Effect.Effect<StopClosure | undefined>
+  readonly captureStop: (sessionID: SessionID) => Effect.Effect<StopClosure | undefined>
   /** §2.14 boot step 1, bounded by `boot_stage_ms`: never longer than its bound, failing open. */
   readonly boot: Effect.Effect<Boot>
   /** §2.14 boot step 3, after native recovery: finish what the stage did not reach, then wake re-admitted inputs. */
@@ -347,10 +347,9 @@ export interface Interface {
 /** A Stop's closure, in its two parts (§2.8 item 4). */
 export interface StopClosure {
   readonly held: readonly ID[]
-  readonly sent: readonly ID[]
   /**
    * One conditional transaction on Interlink's own table, taking no lock: open held tasks close `stopped`, and the
-   * notices are decided only for what it closed or what is still open. Returns the decided notices.
+   * notices are decided only for what it closed. Returns the decided notices.
    */
   readonly commit: Effect.Effect<readonly Notified[]>
   /** Admits the decided notices, each in its recipient's own section. */
@@ -857,8 +856,6 @@ const make = (settings: Settings) =>
       readonly text: string
       /** A passive stored notice: always steered, never waking, never a turn. */
       readonly passive: boolean
-      /** The Stop that decided it. */
-      readonly stop?: string
     }) {
       const at = yield* now
       const id = SessionMessage.ID.create()
@@ -887,7 +884,6 @@ const make = (settings: Settings) =>
         },
         admitted: "pending",
         followups: 0,
-        ...(input.stop === undefined ? {} : { stop_intent: input.stop }),
         time_created: at,
       })
       return id
@@ -2032,21 +2028,19 @@ const make = (settings: Settings) =>
 
     // ---- §2.8 Stop capture ---------------------------------------------------------------------------------------
 
-    const captureStop: Interface["captureStop"] = Effect.fn("AcfInterlink.captureStop")(function* (sessionID, stopID) {
+    const captureStop: Interface["captureStop"] = Effect.fn("AcfInterlink.captureStop")(function* (sessionID) {
       if (!state.ready) return undefined
-      const openBy = (column: typeof Table.recipient_session | typeof Table.sender_session) =>
-        db
-          .select({ id: Table.id })
-          .from(Table)
-          .where(and(eq(column, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
-          .all()
-          .pipe(
-            Effect.orDie,
-            Effect.map((rows) => rows.map((item) => item.id)),
-          )
-      const held = yield* openBy(Table.recipient_session)
-      const sent = yield* openBy(Table.sender_session)
-      if (held.length === 0 && sent.length === 0) return undefined
+      const held = yield* db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.map((rows) => rows.map((item) => item.id)),
+        )
+      // Tasks the stopped session sent change nothing: their recipients keep working, and a return wakes it (§2.8).
+      if (held.length === 0) return undefined
       const commit = Effect.gen(function* () {
         const at = yield* now
         return yield* db
@@ -2054,16 +2048,13 @@ const make = (settings: Settings) =>
             () =>
               Effect.gen(function* () {
                 const decided: Notified[] = []
-                const closed =
-                  held.length === 0
-                    ? []
-                    : yield* db
-                        .update(Table)
-                        .set({ state: "stopped", time_closed: at, stop_intent: stopID })
-                        .where(and(inArray(Table.id, held), eq(Table.state, OPEN)))
-                        .returning(closing)
-                        .all()
-                        .pipe(Effect.orDie)
+                const closed = yield* db
+                  .update(Table)
+                  .set({ state: "stopped", time_closed: at })
+                  .where(and(inArray(Table.id, held), eq(Table.state, OPEN)))
+                  .returning(closing)
+                  .all()
+                  .pipe(Effect.orDie)
                 yield* record(sessionID, closed)
                 for (const item of closed) {
                   if (item.caller === null) continue
@@ -2073,7 +2064,6 @@ const make = (settings: Settings) =>
                     task: item.id,
                     text: InterlinkText.notice.stopped(item.id, at),
                     passive: false,
-                    stop: stopID,
                   })
                   decided.push({ recipient: item.caller, id })
                 }
@@ -2084,33 +2074,8 @@ const make = (settings: Settings) =>
                     task: closed[0].id,
                     text: InterlinkText.notice.stoppedTasks(closed.map((item) => item.id)),
                     passive: true,
-                    stop: stopID,
                   })
                   decided.push({ recipient: sessionID, id })
-                }
-                // Tasks the stopped session sent change no state; each recipient gets one passive notice (S-7).
-                const still =
-                  sent.length === 0
-                    ? []
-                    : yield* db
-                        .select({ id: Table.id, recipient: Table.recipient_session })
-                        .from(Table)
-                        .where(and(inArray(Table.id, sent), eq(Table.state, OPEN)))
-                        .all()
-                        .pipe(Effect.orDie)
-                const byRecipient = new Map<SessionID, ID[]>()
-                for (const item of still)
-                  byRecipient.set(item.recipient, [...(byRecipient.get(item.recipient) ?? []), item.id])
-                for (const [recipient, tasks] of byRecipient) {
-                  const id = yield* notice({
-                    kind: "caller-stopped",
-                    recipient,
-                    task: tasks[0],
-                    text: InterlinkText.notice.callerStopped(tasks),
-                    passive: true,
-                    stop: stopID,
-                  })
-                  decided.push({ recipient, id })
                 }
                 return decided
               }),
@@ -2118,7 +2083,7 @@ const make = (settings: Settings) =>
           )
           .pipe(Effect.orDie)
       })
-      return { held, sent, commit, notify: (decided) => admitAll(decided) } satisfies StopClosure
+      return { held, commit, notify: (decided) => admitAll(decided) } satisfies StopClosure
     })
 
     // ---- §2.14 boot ------------------------------------------------------------------------------------------------

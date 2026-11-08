@@ -197,7 +197,7 @@ describe("native Interlink, lifecycle", () => {
 
   describe("Stop capture (proof 9)", () => {
     enabled.live(
-      "one waking notice per caller, one passive list for the stopped session, one passive caller-stopped per recipient",
+      "one waking notice per caller and one passive list for the stopped session; tasks it sent are untouched",
       () =>
         withDir((dir) =>
           Effect.gen(function* () {
@@ -211,17 +211,18 @@ describe("native Interlink, lifecycle", () => {
             const toD = yield* task(b, d, "to d")
             const toD2 = yield* task(b, d, "to d again")
             const service = yield* AcfInterlink.Service
-            const closure = (yield* service.captureStop(b.session.id, "stop-1"))!
+            const before = (yield* waiting(d.session.id)).length
+            const closure = (yield* service.captureStop(b.session.id))!
             expect(closure.held.map(String).sort()).toEqual([fromA, fromC].sort())
-            expect(closure.sent.map(String).sort()).toEqual([toD, toD2].sort())
             // The capture is a read: nothing changed yet.
             expect((yield* rowOf(fromA))!.state).toBe("open")
             const decided = yield* closure.commit
             expect((yield* rowOf(fromA))!.state).toBe("stopped")
             expect((yield* rowOf(fromC))!.state).toBe("stopped")
-            // Tasks the stopped session sent change no state.
+            // Tasks the stopped session sent change no state, and their recipient is told nothing.
             expect((yield* rowOf(toD))!.state).toBe("open")
-            expect(decided).toHaveLength(4)
+            expect((yield* rowOf(toD2))!.state).toBe("open")
+            expect(decided).toHaveLength(3)
             execution.wakes.length = 0
             yield* closure.notify(decided)
             expect((yield* waiting(a.session.id)).filter((item) => item.includes("stopped by the user"))).toHaveLength(
@@ -233,13 +234,11 @@ describe("native Interlink, lifecycle", () => {
             expect(
               (yield* waiting(b.session.id)).filter((item) => item.includes("The user stopped this session")),
             ).toHaveLength(1)
-            const toldD = (yield* waiting(d.session.id)).filter((item) =>
-              item.includes("stopped the session that sent you"),
-            )
-            expect(toldD).toHaveLength(1)
-            expect(toldD[0]).toContain(toD)
-            expect(toldD[0]).toContain(toD2)
-            // Callers are woken; the stopped session and the idle recipient of a passive notice are not.
+            expect(yield* waiting(d.session.id)).toHaveLength(before)
+            expect(
+              (yield* rows()).filter((row) => row.kind === "notice" && row.recipient_session === d.session.id),
+            ).toHaveLength(0)
+            // Callers are woken; the stopped session is not.
             expect([...execution.wakes].sort()).toEqual([a.session.id, c.session.id].sort())
           }),
         ),
@@ -253,7 +252,7 @@ describe("native Interlink, lifecycle", () => {
           const b = yield* party(where, "principal")
           const id = yield* task(a, b)
           const service = yield* AcfInterlink.Service
-          const closure = (yield* service.captureStop(b.session.id, "stop-2"))!
+          const closure = (yield* service.captureStop(b.session.id))!
           expect(closure.held.map(String)).toEqual([id])
           yield* call(b, "interlink", { kind: "return", task: id, prompt: "made it" })
           const decided = yield* closure.commit
@@ -272,11 +271,13 @@ describe("native Interlink, lifecycle", () => {
           const b = yield* party(where, "principal")
           const e = yield* party(where, "principal")
           yield* call(a, "interlink", { sessionID: b.session.id, prompt: "a message, not a task" })
+          // A session that only sent a task holds none: its Stop touches nothing either.
+          yield* task(e, b, "e's task")
           const before = yield* rows()
           const service = yield* AcfInterlink.Service
-          expect(yield* service.captureStop(e.session.id, "stop-3")).toBeUndefined()
-          // A session that only exchanged messages holds and sent no task.
-          expect(yield* service.captureStop(a.session.id, "stop-4")).toBeUndefined()
+          expect(yield* service.captureStop(e.session.id)).toBeUndefined()
+          // A session that only exchanged messages holds no task.
+          expect(yield* service.captureStop(a.session.id)).toBeUndefined()
           expect(yield* rows()).toEqual(before)
         }),
       ),
@@ -290,7 +291,7 @@ describe("native Interlink, lifecycle", () => {
           const b = yield* party(where, "principal")
           yield* task(a, b)
           const service = yield* AcfInterlink.Service
-          const closure = (yield* service.captureStop(b.session.id, "stop-5"))!
+          const closure = (yield* service.captureStop(b.session.id))!
           yield* closure.notify(yield* closure.commit)
           const report = text(yield* call(a, "session_status", { mode: "report" }))
           expect(report).toContain("unknown model: 1 task(s)")

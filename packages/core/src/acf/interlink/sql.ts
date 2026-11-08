@@ -24,14 +24,7 @@ export const LIVE = "(admitted IN ('pending', 'admitted') OR (kind = 'task' AND 
 export const SCHEMA_VERSION = 1
 
 export type RowKind = "task" | "return" | "message" | "cancel" | "notice"
-export type Notice =
-  | "stopped"
-  | "stopped-tasks"
-  | "caller-stopped"
-  | "cancelled"
-  | "unanswerable"
-  | "closed"
-  | "delivered-before-restart"
+export type Notice = "stopped" | "stopped-tasks" | "cancelled" | "unanswerable" | "closed" | "delivered-before-restart"
 /** Input state. `read` means promoted into the transcript, not consumed by a provider request. */
 export type Admitted = "pending" | "admitted" | "read" | "withdrawn" | "undeliverable"
 export type TaskState = "open" | "returned" | "cancelled" | "stopped" | "closed"
@@ -82,7 +75,6 @@ export const InterlinkTable = sqliteTable(
     followups: integer().notNull(),
     ends: integer(),
     models: text({ mode: "json" }).$type<readonly string[]>(),
-    stop_intent: text(),
     time_created: integer().notNull(),
     time_admitted: integer(),
     time_read: integer(),
@@ -105,7 +97,7 @@ export const InterlinkTable = sqliteTable(
 export type Row = typeof InterlinkTable.$inferSelect
 
 const statements = [
-  "CREATE TABLE IF NOT EXISTS _acf_interlink (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, notice TEXT, task TEXT, sender_session TEXT, sender_message TEXT, sender_call TEXT, sender_identity TEXT, recipient_session TEXT NOT NULL, created INTEGER NOT NULL, created_at INTEGER, payload TEXT, admitted TEXT NOT NULL, admitted_reason TEXT, enqueued_seq INTEGER, read_seq INTEGER, state TEXT, reason TEXT, return_id TEXT, followups INTEGER NOT NULL, ends INTEGER, models TEXT, stop_intent TEXT, time_created INTEGER NOT NULL, time_admitted INTEGER, time_read INTEGER, time_closed INTEGER, receipted INTEGER)",
+  "CREATE TABLE IF NOT EXISTS _acf_interlink (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, notice TEXT, task TEXT, sender_session TEXT, sender_message TEXT, sender_call TEXT, sender_identity TEXT, recipient_session TEXT NOT NULL, created INTEGER NOT NULL, created_at INTEGER, payload TEXT, admitted TEXT NOT NULL, admitted_reason TEXT, enqueued_seq INTEGER, read_seq INTEGER, state TEXT, reason TEXT, return_id TEXT, followups INTEGER NOT NULL, ends INTEGER, models TEXT, time_created INTEGER NOT NULL, time_admitted INTEGER, time_read INTEGER, time_closed INTEGER, receipted INTEGER)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_recipient_state_idx ON _acf_interlink(recipient_session, state)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_sender_state_idx ON _acf_interlink(sender_session, state)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_recipient_admitted_idx ON _acf_interlink(recipient_session, admitted)",

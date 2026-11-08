@@ -176,8 +176,6 @@ export const notice = {
     `Task ${task} was stopped by the user at ${localTime(at)}. No reply comes with this notice; its recipient may still report back when it next runs.`,
   stoppedTasks: (tasks: readonly string[]) =>
     `The user stopped this session. These Interlink tasks you held are now closed as stopped: ${tasks.join(", ")}. Each caller was told. You may still return any of them; a return reaches its caller.`,
-  callerStopped: (tasks: readonly string[]) =>
-    `The user stopped the session that sent you ${tasks.length === 1 ? "task" : "tasks"} ${tasks.join(", ")}. ${tasks.length === 1 ? "It stays" : "They stay"} open; a return still reaches that session and wakes it.`,
   recipientDeleted: (task: string) => `Task ${task} is closed: its recipient session was deleted.`,
   callerDeleted: (task: string) =>
     `Task ${task} is cancelled: the session that sent it was deleted. No answer is needed.`,

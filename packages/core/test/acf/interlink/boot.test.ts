@@ -134,7 +134,7 @@ describe("native Interlink, boot", () => {
         const b = yield* party(where, "principal")
         const id = metadata(yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "t" })).id
         const service = yield* AcfInterlink.Service
-        const closure = (yield* service.captureStop(b.session.id, "stop-boot"))!
+        const closure = (yield* service.captureStop(b.session.id))!
         const decided = yield* closure.commit
         // The crash came before `notify`.
         for (const item of decided) yield* backdate(item.id)
