@@ -341,8 +341,7 @@ export interface Interface {
     send: (asked: boolean) => Effect.Effect<A, E | Refused, R>,
     receiptOf: (value: A) => Receipt,
   ) => Effect.Effect<A, E | Refused, R>
-  /** The sender's tool call returned its receipt; boot's receipt check skips the row from now on (§2.14). */
-  readonly confirm: (id: ID) => Effect.Effect<void>
+
   /**
    * §2.7 reply tool withdrawn: when a session holding open tasks would no longer be shown `interlink`, its open
    * tasks close `closed (no return tool)`, inputs still `pending` are withdrawn and each caller is told once.
@@ -689,7 +688,6 @@ const make = (settings: Settings) =>
               admitted: "pending",
               state: input.kind === "task" ? OPEN : null,
               followups: 0,
-              receipted: false,
               time_created: at,
             })
             // Counted only for the write that won the sender triple: a concurrent execution of the same call made
@@ -927,7 +925,6 @@ const make = (settings: Settings) =>
                 }),
                 admitted: "pending",
                 followups: 0,
-                receipted: false,
                 time_created: at,
               })
               return true
@@ -1611,7 +1608,6 @@ const make = (settings: Settings) =>
         admitted: "pending",
         state: OPEN,
         followups: 0,
-        receipted: false,
         time_created: at,
       })
       const written = yield* row(id)
@@ -1909,16 +1905,6 @@ const make = (settings: Settings) =>
         return value
       })
 
-    const confirm: Interface["confirm"] = (id) =>
-      state.ready
-        ? db
-            .update(Table)
-            .set({ receipted: true })
-            .where(and(eq(Table.id, id), eq(Table.receipted, false)))
-            .run()
-            .pipe(Effect.orDie, Effect.asVoid)
-        : Effect.void
-
     // ---- §2.7 reply tool withdrawn -----------------------------------------------------------------------------
 
     const holding = (sessionID: SessionID) =>
@@ -2203,38 +2189,12 @@ const make = (settings: Settings) =>
 
     // ---- §2.14 boot ------------------------------------------------------------------------------------------------
 
-    /** §2.14 receipt check: the row's own evidence that it was admitted, against the sender's tool part. */
-    const receiptCheck = Effect.fnUntraced(function* (id: ID, collect: Set<SessionID>) {
-      const current = yield* row(id)
-      if (current === undefined || current.receipted !== false) return
-      if (current.admitted === "admitted" || current.admitted === "read") {
-        const sender = current.sender_session
-        const read =
-          current.sender_message === null || current.sender_call === null
-            ? undefined
-            : yield* toolParts(current.sender_message)
-        const part = read?.parts.find((item) => item.id === current.sender_call)
-        const success =
-          part !== undefined && part.state.status === "completed" && field(part.state.metadata, "id") === current.id
-        if (!success && sender !== null) {
-          const told = yield* tellOnce({
-            kind: "delivered-before-restart",
-            recipient: sender,
-            task: current.id,
-            text: InterlinkText.notice.deliveredBeforeRestart(current.id),
-            passive: true,
-          })
-          yield* admitAll([told], collect)
-        }
-      }
-      // A refused or still-pending input makes no receipt claim; either way the row is settled for the check.
-      if (current.admitted !== "pending") yield* confirm(current.id)
-    })
-
     /**
      * The stage's work in priority order: party checks and deletions; the presence reconcile and lost admissions;
-     * decided notices; the receipt check. Every step re-reads its evidence when it runs and writes conditionally, so a
-     * rerun after recovery is safe. Only rows from before this boot are touched.
+     * decided notices. Every step re-reads its evidence when it runs and writes conditionally, so a rerun after
+     * recovery is safe. Only rows from before this boot are touched. There is no receipt check (cut 3, disclosed in
+     * §2.14): a call a restart cut off after its admission can show as failed though delivered. A task sent that way
+     * is listed among the sender's open tasks in `session_status`; a message sent again is an ordinary extra input.
      */
     const stage = Effect.fnUntraced(function* (collect: Set<SessionID>, before: number) {
       const rows = yield* db
@@ -2279,10 +2239,6 @@ const make = (settings: Settings) =>
       // 3. Decided notices not yet admitted.
       for (const item of rows.filter((entry) => entry.kind === "notice" && entry.admitted === "pending")) {
         yield* Effect.uninterruptible(admitUnder(item.recipient_session, item.id, collect))
-      }
-      // 4. The receipt check.
-      for (const item of rows.filter((entry) => entry.receipted === false)) {
-        yield* receiptCheck(item.id, collect)
       }
       return true
     })
@@ -2453,7 +2409,6 @@ const make = (settings: Settings) =>
       measurements,
       text,
       counted: gates,
-      confirm,
       replyTool,
       reconcile,
       deleted,
@@ -2551,7 +2506,6 @@ const disabled = Effect.gen(function* () {
     measurements: () => none([]),
     text: () => none(undefined),
     counted: (_input, _ask, send) => send(false),
-    confirm: () => Effect.void,
     replyTool: () => Effect.void,
     reconcile: () => none([]),
     deleted: () => Effect.void,

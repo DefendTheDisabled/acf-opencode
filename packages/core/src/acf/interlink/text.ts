@@ -183,8 +183,6 @@ export const notice = {
   noReturnTool: (task: string) =>
     `Task ${task} is closed: its recipient can no longer use Interlink, so it cannot return it.`,
   withdrawn: (task: string) => `Task ${task} was withdrawn by the user before its recipient read it.`,
-  deliveredBeforeRestart: (id: string) =>
-    `Your interlink call shows as failed after a restart, but it was delivered as ${id}; do not resend it.`,
 }
 
 export const receipt = {

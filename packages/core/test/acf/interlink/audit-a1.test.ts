@@ -709,7 +709,6 @@ const pendingTask = (
         admitted: "pending",
         state: "open",
         followups: 0,
-        receipted: false,
         time_created: 1,
       })
       .run()
@@ -766,7 +765,6 @@ const pendingStart = (
         admitted: "pending",
         state: "open",
         followups: 0,
-        receipted: false,
         time_created: 1,
       })
       .run()

@@ -211,66 +211,6 @@ describe("native Interlink, boot", () => {
     ),
   )
 
-  enabled.live(
-    "the receipt check tells a sender once when its part lacks the receipt, and never when it holds it",
-    () =>
-      withDir((dir) =>
-        Effect.gen(function* () {
-          const where = yield* location(dir)
-          const a = yield* party(where, "principal")
-          const b = yield* party(where, "principal")
-          const bus = yield* Bus.Service
-          const { db } = yield* Database.Service
-          const missing = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "no part" })).id
-          const held = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "with part" })).id
-          // The second call's tool part holds its successful receipt, as the runner stores it.
-          const heldRow = (yield* rowOf(held))!
-          const part = {
-            sessionID: a.session.id,
-            assistantMessageID: heldRow.sender_message!,
-            id: heldRow.sender_call!,
-          }
-          yield* bus.publish(SessionEvent.Tool.Input.Started, { ...part, name: "interlink" })
-          yield* bus.publish(SessionEvent.Tool.Called, { ...part, input: { prompt: "with part" }, executed: true })
-          yield* bus.publish(SessionEvent.Tool.Success, {
-            ...part,
-            content: [{ type: "text", text: "Accepted" }],
-            metadata: { id: held },
-            executed: true,
-          })
-          // A crash after admission and before the receipt reached either result.
-          yield* db
-            .update(Table)
-            .set({ receipted: false })
-            .where(sql`${Table.id} IN (${missing}, ${held})`)
-            .run()
-            .pipe(Effect.orDie)
-          yield* backdate(missing)
-          yield* backdate(held)
-          const service = yield* AcfInterlink.Service
-          yield* service.afterRecovery(yield* service.boot)
-          const told = (yield* texts(a.session.id)).filter((item) => item.includes("do not resend it"))
-          expect(told).toHaveLength(1)
-          expect(told[0]).toContain(missing)
-          expect((yield* rowOf(missing))!.receipted).toBe(true)
-          expect((yield* rowOf(held))!.receipted).toBe(true)
-          // A second boot finds nothing left to check.
-          yield* service.afterRecovery(yield* service.boot)
-          expect((yield* texts(a.session.id)).filter((item) => item.includes("do not resend it"))).toHaveLength(1)
-          // Rows written after this boot started are left to their own calls.
-          const fresh = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "after boot" })).id
-          yield* db
-            .update(Table)
-            .set({ receipted: false })
-            .where(eq(Table.id, fresh as SessionMessage.ID))
-            .run()
-            .pipe(Effect.orDie)
-          yield* service.afterRecovery({ complete: false, wakes: new Set() })
-          expect((yield* rowOf(fresh))!.receipted).toBe(false)
-        }),
-      ),
-  )
-
   enabled.live("a new-session task a crash left before its session is created and admitted at boot", () =>
     withDir((dir) =>
       Effect.gen(function* () {
@@ -305,7 +245,6 @@ describe("native Interlink, boot", () => {
             admitted: "pending",
             state: "open",
             followups: 0,
-            receipted: false,
             time_created: Date.now() - 60000,
           })
           .run()

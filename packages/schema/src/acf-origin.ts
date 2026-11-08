@@ -7,7 +7,7 @@ import { SessionID } from "./session-id.js"
 import { SessionMessage } from "./session-message.js"
 
 // ACF (CP-ocp-103 §2.6): who produced an admitted input, stored as `metadata.acf.origin`. This is the single home of
-// the DTO: Core re-exports it, CP-ocp-104/105 and plugins import it from here. Absent is normal (imported v1 rows and
+// the DTO: Core, CP-ocp-104/105 and plugins import it from here. Absent is normal (imported v1 rows and
 // every row written before Interlink carry none). After the first landing it evolves only by adding optional fields,
 // and readers ignore unknown fields and unknown kind or channel values.
 

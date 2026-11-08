@@ -534,15 +534,7 @@ export const Plugin = {
         description: InterlinkText.description,
         input: Input,
         output: Schema.String,
-        // The receipt reached the tool's result: boot's receipt check no longer needs this row (§2.14).
-        execute: (input: Input, context: Tool.Context) =>
-          execute(input, context).pipe(
-            Effect.tap((done) =>
-              done.metadata.id === undefined || done.metadata.kind === "cancel"
-                ? Effect.void
-                : service.confirm(done.metadata.id as AcfInterlink.ID),
-            ),
-          ),
+        execute: (input: Input, context: Tool.Context) => execute(input, context),
       })
       editor.add({
         name: InterlinkText.statusName,
