@@ -1,0 +1,489 @@
+export * as InterlinkLifecycle from "./lifecycle.js"
+
+import { and, asc, eq, inArray, sql } from "drizzle-orm"
+import { Cause, Duration, Effect, Fiber, Option } from "effect"
+import { SessionInbox } from "../../session/inbox.js"
+import { SessionNotice } from "../../session/notice.js"
+import { InterlinkSql } from "./sql.js"
+import { InterlinkText } from "./text.js"
+import {
+  Table,
+  OPEN,
+  live,
+  type ID,
+  type SessionID,
+  type Row,
+  type Interface,
+  type StopClosure,
+  type Notified,
+} from "./contract.js"
+import type { InterlinkBase } from "./base.js"
+import type { InterlinkRows } from "./rows.js"
+import type { InterlinkReads } from "./reads.js"
+import type { InterlinkSend } from "./send.js"
+import type { InterlinkGates } from "./gates.js"
+
+// Lifecycle: the reply tool withdrawn, the presence reconcile, deletion, Stop capture and boot. One of the
+// AcfInterlink service's parts (CP-ocp-103); service.ts composes them.
+
+export const make = (
+  base: InterlinkBase.Part,
+  rowPart: InterlinkRows.Part,
+  readPart: InterlinkReads.Part,
+  sendPart: InterlinkSend.Part,
+  gatePart: InterlinkGates.Part,
+) =>
+  Effect.gen(function* () {
+    const settings = base.settings
+    const db = base.db
+    const store = base.store
+    const execution = base.execution
+    const inbox = base.inbox
+    const scope = base.scope
+    const state = base.state
+    const now = base.now
+    const row = rowPart.row
+    const presence = rowPart.presence
+    const undeliverable = rowPart.undeliverable
+    const admitUnder = rowPart.admitUnder
+    const closeTasks = rowPart.closeTasks
+    const withdraw = rowPart.withdraw
+    const notice = rowPart.notice
+    const tellOnce = rowPart.tellOnce
+    const admitAll = rowPart.admitAll
+    const loaded = readPart.loaded
+    const reachable = readPart.reachable
+    const finishCancel = sendPart.finishCancel
+    const unfinishedCancel = sendPart.unfinishedCancel
+    const withdrawIn = sendPart.withdrawIn
+    const finishFirst = sendPart.finishFirst
+    const limits = gatePart.limits
+    // ---- §2.7 reply tool withdrawn -----------------------------------------------------------------------------
+
+    const holding = (sessionID: SessionID) =>
+      db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(and(eq(Table.recipient_session, sessionID), eq(Table.state, OPEN), eq(Table.kind, "task")))
+        .all()
+        .pipe(Effect.orDie)
+
+    const replyTool: Interface["replyTool"] = Effect.fn("AcfInterlink.replyTool")(function* (sessionID, known) {
+      if (!state.ready) return
+      if ((yield* holding(sessionID)).length === 0) return
+      const sees =
+        known ??
+        (yield* Effect.gen(function* () {
+          const session = yield* store.get(sessionID)
+          // A deleted holder is handled by the deletion rules.
+          if (session === undefined) return true
+          // A Location that cannot be read now is not evidence the tool was withdrawn.
+          return yield* reachable(session).pipe(Effect.orElseSucceed(() => true))
+        }))
+      if (sees) return
+      const at = yield* now
+      // In the holder's gate, so no admission of these inputs falls between the decision and the withdrawal.
+      const decided = yield* SessionInbox.serialized(
+        sessionID,
+        db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const closed = yield* closeTasks(
+                  { state: "closed", reason: "no return tool", time_closed: at },
+                  and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+                )
+                if (closed.length === 0) return []
+                yield* withdraw(
+                  closed.map((item) => item.id),
+                  ["pending"],
+                )
+                return yield* Effect.forEach(closed, (item) =>
+                  item.caller === null
+                    ? Effect.succeed(undefined)
+                    : tellOnce({
+                        kind: "unanswerable",
+                        recipient: item.caller,
+                        task: item.id,
+                        text: InterlinkText.notice.noReturnTool(item.id),
+                        passive: false,
+                      }),
+                )
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie),
+      )
+      yield* admitAll(decided)
+    })
+
+    // ---- §2.10 presence reconcile ------------------------------------------------------------------------------
+
+    const reconcileIn = Effect.fnUntraced(function* (sessionID: SessionID, collect?: Set<SessionID>) {
+      if (!state.ready) return [] as ID[]
+      const result = yield* SessionInbox.serialized(
+        sessionID,
+        Effect.gen(function* () {
+          const readmitted: ID[] = []
+          const decided: Notified[] = []
+          const session = yield* store.get(sessionID)
+          if (session === undefined) return { readmitted, decided }
+          // Re-admit: still `admitted` (not read, not withdrawn) yet absent from both inbox and transcript, so a
+          // revert deleted it. Once, under its original ID, in original order.
+          const admitted = yield* db
+            .select()
+            .from(Table)
+            .where(and(eq(Table.recipient_session, sessionID), eq(Table.admitted, "admitted")))
+            .orderBy(asc(Table.enqueued_seq))
+            .all()
+            .pipe(Effect.orDie)
+          for (const current of admitted) {
+            if (unfinishedCancel(current)) {
+              // A cancel won but its withdrawal did not finish (MF-05): finish it; a cancelled input is never re-admitted.
+              const told = yield* finishCancel(sessionID, current)
+              if (told !== undefined) decided.push(told)
+              continue
+            }
+            if ((yield* presence(sessionID, current.id)).type !== "absent") continue
+            const payload = current.payload
+            if (payload === null) {
+              yield* undeliverable(current.id, "no stored input")
+              continue
+            }
+            const marker = SessionNotice.marker(payload.metadata)
+            const item =
+              payload.type === "user"
+                ? {
+                    type: "user" as const,
+                    payload: SessionInbox.UserPayload.make({ text: payload.text, metadata: payload.metadata }),
+                    delivery: payload.delivery,
+                  }
+                : {
+                    type: "synthetic" as const,
+                    payload: SessionInbox.SyntheticPayload.make({
+                      text: payload.text,
+                      description: payload.description,
+                      metadata: payload.metadata,
+                    }),
+                    delivery: marker === undefined ? payload.delivery : ("steer" as const),
+                  }
+            const ok = yield* inbox.admit({ id: current.id, sessionID, item }).pipe(
+              Effect.as(true),
+              Effect.catchTag("SessionInbox.LifecycleConflict", () => Effect.succeed(false)),
+            )
+            if (!ok) {
+              yield* undeliverable(current.id, "conflicting input")
+              continue
+            }
+            const after = yield* presence(sessionID, current.id)
+            if (after.type !== "inbox") continue
+            yield* db
+              .update(Table)
+              .set({ enqueued_seq: after.seq })
+              .where(and(eq(Table.id, current.id), eq(Table.admitted, "admitted")))
+              .run()
+              .pipe(Effect.orDie)
+            readmitted.push(current.id)
+            if (collect !== undefined && payload.wake && !session.revert) collect.add(sessionID)
+          }
+          // Close: an open task whose read input is gone from the transcript was undone.
+          const reads = yield* db
+            .select()
+            .from(Table)
+            .where(
+              and(
+                eq(Table.recipient_session, sessionID),
+                eq(Table.kind, "task"),
+                eq(Table.state, OPEN),
+                eq(Table.admitted, "read"),
+              ),
+            )
+            .all()
+            .pipe(Effect.orDie)
+          for (const current of reads) {
+            if ((yield* presence(sessionID, current.id)).type !== "absent") continue
+            const at = yield* now
+            const told = yield* db
+              .transaction(
+                () =>
+                  Effect.gen(function* () {
+                    const closed = yield* closeTasks(
+                      { state: "closed", reason: "undo", time_closed: at },
+                      eq(Table.id, current.id),
+                    )
+                    if (closed.length === 0 || current.sender_session === null) return undefined
+                    return yield* tellOnce({
+                      kind: "closed",
+                      recipient: current.sender_session,
+                      task: current.id,
+                      text: InterlinkText.notice.undone(current.id),
+                      passive: false,
+                    })
+                  }),
+                { behavior: "immediate" },
+              )
+              .pipe(Effect.orDie)
+            if (told !== undefined) decided.push(told)
+          }
+          return { readmitted, decided }
+        }),
+      )
+      yield* admitAll(result.decided, collect)
+      return result.readmitted
+    })
+
+    const reconcile: Interface["reconcile"] = (sessionID) => reconcileIn(sessionID)
+
+    // ---- §2.8 deletion -------------------------------------------------------------------------------------------
+
+    const deleted: Interface["deleted"] = Effect.fn("AcfInterlink.deleted")(function* (sessionID) {
+      limits.drop(sessionID)
+      if (!state.ready) return
+      const at = yield* now
+      // A recipient deleted: its open tasks close `closed (deleted)`, unread inputs become undeliverable with the
+      // payload cleared, and the callers are told.
+      const decided = yield* db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
+              const closed = yield* closeTasks(
+                { state: "closed", reason: "deleted", time_closed: at },
+                and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+              )
+              yield* db
+                .update(Table)
+                .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
+                .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
+                .run()
+                .pipe(Effect.orDie)
+              return yield* Effect.forEach(closed, (item) =>
+                item.caller === null || item.caller === sessionID
+                  ? Effect.succeed(undefined)
+                  : tellOnce({
+                      kind: "closed",
+                      recipient: item.caller,
+                      task: item.id,
+                      text: InterlinkText.notice.recipientDeleted(item.id),
+                      passive: false,
+                    }),
+              )
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.orDie)
+      // A caller deleted: its open tasks are cancelled as by a cancel; a recipient that already read one is told.
+      const sent = yield* db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(and(eq(Table.sender_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+        .all()
+        .pipe(Effect.orDie)
+      const withdrawn = yield* Effect.forEach(sent, (item) =>
+        Effect.uninterruptible(
+          withdrawIn(item.id, { reason: "caller deleted" }, InterlinkText.notice.callerDeleted(item.id)),
+        ).pipe(Effect.map((result) => result.decided)),
+      )
+      yield* admitAll([...decided, ...withdrawn])
+    })
+
+    // ---- §2.8 Stop capture ---------------------------------------------------------------------------------------
+
+    const captureStop: Interface["captureStop"] = Effect.fn("AcfInterlink.captureStop")(function* (sessionID) {
+      if (!state.ready) return undefined
+      const held = yield* db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.map((rows) => rows.map((item) => item.id)),
+        )
+      // Tasks the stopped session sent change nothing: their recipients keep working, and a return wakes it (§2.8).
+      if (held.length === 0) return undefined
+      const commit = Effect.gen(function* () {
+        const at = yield* now
+        return yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                const decided: Notified[] = []
+                const closed = yield* closeTasks({ state: "stopped", time_closed: at }, inArray(Table.id, held))
+                for (const item of closed) {
+                  if (item.caller === null) continue
+                  const id = yield* notice({
+                    kind: "stopped",
+                    recipient: item.caller,
+                    task: item.id,
+                    text: InterlinkText.notice.stopped(item.id, at),
+                    passive: false,
+                  })
+                  decided.push({ recipient: item.caller, id })
+                }
+                if (closed.length > 0) {
+                  const id = yield* notice({
+                    kind: "stopped-tasks",
+                    recipient: sessionID,
+                    task: closed[0].id,
+                    text: InterlinkText.notice.stoppedTasks(closed.map((item) => item.id)),
+                    passive: true,
+                  })
+                  decided.push({ recipient: sessionID, id })
+                }
+                return decided
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie)
+      })
+      return { held, commit, notify: (decided) => admitAll(decided) } satisfies StopClosure
+    })
+
+    // ---- §2.14 boot ------------------------------------------------------------------------------------------------
+
+    /**
+     * The stage's work in priority order: party checks and deletions; the presence reconcile and lost admissions;
+     * decided notices. Every step re-reads its evidence when it runs and writes conditionally, so a rerun after
+     * recovery is safe. Only rows from before this boot are touched. There is no receipt check (cut 3, disclosed in
+     * §2.14): a call a restart cut off after its admission can show as failed though delivered. A task sent that way
+     * is listed among the sender's open tasks in `session_status`; a message sent again is an ordinary extra input.
+     */
+    const stage = Effect.fnUntraced(function* (collect: Set<SessionID>, before: number) {
+      const rows = yield* db
+        .select()
+        .from(Table)
+        .where(and(sql.raw(InterlinkSql.LIVE), sql`${Table.time_created} < ${before}`))
+        .all()
+        .pipe(Effect.orDie)
+      if (rows.length === 0) return true
+      const uncreated = (item: Row) => item.created && item.created_at === null && item.admitted === "pending"
+      // 1. Party checks and deletions.
+      const parties = new Set<SessionID>()
+      for (const item of rows) {
+        if (item.kind !== "task" || item.state !== OPEN) continue
+        if (!uncreated(item)) parties.add(item.recipient_session)
+        if (item.sender_session !== null) parties.add(item.sender_session)
+      }
+      for (const id of parties) {
+        if ((yield* store.get(id)) === undefined) yield* deleted(id)
+      }
+      // 2. New-session tasks, the presence reconcile, then lost admissions.
+      for (const item of rows.filter(uncreated)) {
+        const current = yield* row(item.id)
+        if (current !== undefined && (yield* store.get(item.recipient_session)) === undefined)
+          yield* finishFirst(current, collect)
+      }
+      const recipients = new Set(rows.filter((item) => item.kind !== "notice").map((item) => item.recipient_session))
+      for (const id of recipients) {
+        yield* reconcileIn(id, collect)
+        for (const item of rows.filter((entry) => entry.recipient_session === id && entry.kind !== "notice")) {
+          if (item.admitted !== "pending") continue
+          if (item.created) {
+            // Created, but its first prompt may never have run (a crash between the two): finish it, idempotently.
+            const current = yield* row(item.id)
+            if (current !== undefined && current.created_at !== null && current.admitted === "pending")
+              yield* finishFirst(current, collect)
+            continue
+          }
+          yield* Effect.uninterruptible(admitUnder(id, item.id, collect))
+        }
+      }
+      // 3. Decided notices not yet admitted.
+      for (const item of rows.filter((entry) => entry.kind === "notice" && entry.admitted === "pending")) {
+        yield* Effect.uninterruptible(admitUnder(item.recipient_session, item.id, collect))
+      }
+      return true
+    })
+
+    /** This boot: its start, the stage it began and the wakes that stage collects, for `afterRecovery`. */
+    const started: {
+      at: number
+      stage?: Fiber.Fiber<boolean>
+      wakes: Set<SessionID>
+    } = { at: 0, wakes: new Set() }
+
+    /**
+     * §2.14: the stage runs in its own fiber, in this service's scope, and boot waits for it at most `bootStageMs`
+     * (MF-02). The bound is on the whole stage, including waits on a held gate or a first preparation inside it: at the
+     * bound boot returns and native recovery proceeds, while the stage runs on. Nothing is interrupted; every step
+     * re-reads its evidence and writes conditionally, so finishing later is safe. `afterRecovery` waits for it.
+     */
+    const boot: Interface["boot"] = Effect.gen(function* () {
+      const wakes = new Set<SessionID>()
+      started.at = yield* now
+      started.wakes = wakes
+      started.stage = undefined
+      if (!state.ready) return { complete: true, wakes }
+      const fiber = yield* stage(wakes, started.at).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError("Interlink boot stage failed; native recovery continues").pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                Effect.as(false),
+              ),
+        ),
+        Effect.forkIn(scope, { startImmediately: true }),
+      )
+      started.stage = fiber
+      if (settings.bootStageMs <= 0) return { complete: false, wakes }
+      const done = yield* Fiber.join(fiber).pipe(Effect.timeoutOption(Duration.millis(settings.bootStageMs)))
+      return { complete: Option.isSome(done) && done.value, wakes }
+    })
+
+    /**
+     * The reply-tool check (§2.7) for every holder of an open task whose Location is loaded; a cold holder is checked
+     * at its next send instead, so nothing here loads a Location. `LIVE` is the partial index's own predicate, which
+     * SQLite needs as a literal term to use that index; `kind = task AND state = open` already implies it.
+     */
+    const loadedHolders = Effect.gen(function* () {
+      const holders = yield* db
+        .selectDistinct({ id: Table.recipient_session })
+        .from(Table)
+        .where(and(sql.raw(InterlinkSql.LIVE), eq(Table.kind, "task"), eq(Table.state, OPEN)))
+        .all()
+        .pipe(Effect.orDie)
+      for (const holder of holders) {
+        const session = yield* store.get(holder.id)
+        if (session === undefined || !(yield* loaded(session))) continue
+        yield* replyTool(holder.id)
+      }
+    })
+
+    const afterRecovery: Interface["afterRecovery"] = Effect.fn("AcfInterlink.afterRecovery")(function* (result) {
+      if (!state.ready) return
+      const wakes = new Set(result.wakes)
+      if (!result.complete) {
+        // The stage boot began runs on past its bound; wait for it, then rerun it once if it failed.
+        const finished = started.stage === undefined ? false : yield* Fiber.join(started.stage)
+        for (const id of started.wakes) wakes.add(id)
+        if (!finished) yield* stage(wakes, started.at)
+      }
+      // The reply-tool check for holders whose Location recovery loaded; any other holder is checked at its next send.
+      yield* loadedHolders
+      // Wake each idle recipient of an input this boot admitted, under the wake rule (§2.5).
+      for (const id of wakes) {
+        if (yield* execution.isActive(id)) continue
+        const session = yield* store.get(id)
+        if (session === undefined || session.revert || (yield* state.ordering.stopped(id))) continue
+        yield* execution.wake(id)
+      }
+    })
+
+    return {
+      holding,
+      replyTool,
+      reconcileIn,
+      reconcile,
+      deleted,
+      captureStop,
+      stage,
+      started,
+      boot,
+      loadedHolders,
+      afterRecovery,
+    }
+  })
+
+export type Part = Effect.Success<ReturnType<typeof make>>

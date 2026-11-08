@@ -1,0 +1,531 @@
+export * as InterlinkReads from "./reads.js"
+
+import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm"
+import { DateTime, Effect, RcMap } from "effect"
+import { Agent } from "../../agent.js"
+import { Database } from "../../database/database.js"
+import { Job } from "../../job.js"
+import { LocationServiceMap } from "../../location-service-map.js"
+import { Model } from "../../model.js"
+import { AbsolutePath } from "../../schema.js"
+import { Permission } from "../../permission.js"
+import { Plugin } from "../../plugin/service.js"
+import { Project } from "../../project.js"
+import { AttachedReturn } from "../../session/attached-return.js"
+import { SessionMessage } from "../../session/message.js"
+import { SessionSchema } from "../../session/schema.js"
+import { SessionHistory } from "../../session/history.js"
+import { SessionMessageTable, SessionPartTable } from "../../session/sql.js"
+import { SessionStore } from "../../session/store.js"
+import { Tool } from "../../tool.js"
+import { ProfileIdentity } from "../profiles/identity.js"
+import { InterlinkIdentity } from "./identity.js"
+import { InterlinkText } from "./text.js"
+import {
+  Table,
+  Refused,
+  OPEN,
+  type ID,
+  type SessionID,
+  type Row,
+  type TaskView,
+  type Counted,
+  type View,
+  type NativeCall,
+  type Interface,
+} from "./contract.js"
+import type { InterlinkBase } from "./base.js"
+import type { InterlinkRows } from "./rows.js"
+
+// Identity, discovery and status reads: the sender (P-1), targets in their own Location (P-2/P-3), native
+// subagent work and calls, session lists, and the `session_status` data. One of the AcfInterlink service's parts
+// (CP-ocp-103); service.ts composes them.
+
+export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
+  Effect.gen(function* () {
+    const database = base.database
+    const db = base.db
+    const store = base.store
+    const execution = base.execution
+    const instances = base.instances
+    const projectService = base.projectService
+    const jobs = base.jobs
+    const locations = base.locations
+    const state = base.state
+    const row = rowPart.row
+    const measure = rowPart.measure
+    const measured = rowPart.measured
+    /**
+     * Whether the session's Location is built or booting, read without loading it: the same probe the global Instance
+     * binding uses (`effect/app-node-builder.ts:16`), taken from the map this service holds, so it does not depend on
+     * where the node is built. The Location-scoped binding has no `live` (`location-services.ts:87-92`).
+     */
+    const loaded = (session: SessionSchema.Info) =>
+      RcMap.has(locations.rcMap, LocationServiceMap.canonical(session.location))
+
+    /** CP-102 P-2 with the services it reads; a session or agent gone meanwhile keeps the stored facts. */
+    const readIdentity = (session: SessionSchema.Info) =>
+      ProfileIdentity.read(session.id).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(SessionStore.Service, store),
+        Effect.catchTags({
+          "Session.NotFoundError": () => Effect.succeed(InterlinkIdentity.stored(session)),
+          "Session.AgentNotFoundError": () => Effect.succeed(InterlinkIdentity.stored(session)),
+        }),
+      )
+
+    /** The session's own Location, loaded and with its plugins activated, and its agent there (if it still resolves). */
+    const located = <A, E, R>(
+      session: SessionSchema.Info,
+      body: (agent: Agent.Info | undefined) => Effect.Effect<A, E, R>,
+    ) =>
+      Effect.gen(function* () {
+        yield* Plugin.awaitActivation
+        return yield* body((yield* (yield* Agent.Service).select(session.agent)).info)
+      }).pipe(
+        instances.provide(session),
+        Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
+          Effect.fail(new Refused({ message: InterlinkText.refusal.unavailable(session.id) })),
+        ),
+      )
+
+    const identify: Interface["identify"] = Effect.fn("AcfInterlink.identify")(function* (session) {
+      return yield* located(session, (agent) =>
+        agent === undefined
+          ? Effect.succeed({ identity: InterlinkIdentity.stored(session), missing: true })
+          : // P-2 in the target's own settled Location (CP-102 `read`).
+            Effect.map(readIdentity(session), (identity) => ({ identity, missing: false })),
+      )
+    })
+
+    const reachable: Interface["reachable"] = Effect.fn("AcfInterlink.reachable")(function* (session) {
+      return yield* located(session, (agent) =>
+        agent === undefined
+          ? Effect.succeed(false)
+          : Effect.gen(function* () {
+              const snapshot = yield* (yield* Tool.Service).snapshot(
+                Permission.merge(agent.permissions, session.permissions ?? []),
+              )
+              return snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
+            }),
+      )
+    })
+
+    const projectOf = (projectID: string) =>
+      projectService.list({ archived: true }).pipe(Effect.map((list) => list.find((item) => item.id === projectID)))
+
+    // P-1 (CP-102 `forCall`) at tool execute entry, before any ask or wait: the issuing assistant header, frozen. Labels
+    // use the agent ID (C-6), so no Location is provided here for the agent's display name.
+    const sender: Interface["sender"] = Effect.fn("AcfInterlink.sender")(function* (context) {
+      return yield* ProfileIdentity.forCall(context).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.provideService(SessionStore.Service, store),
+        Effect.catchTags({
+          "Session.NotFoundError": () =>
+            Effect.fail(new Refused({ message: InterlinkText.refusal.unknown(context.sessionID) })),
+          "ProfileIdentity.EvidenceError": (error) =>
+            Effect.fail(new Refused({ message: InterlinkText.refusal.evidence(error.message) })),
+        }),
+      )
+    })
+
+    const field = (value: unknown, key: string) => {
+      if (typeof value !== "object" || value === null) return undefined
+      const found = (value as Record<string, unknown>)[key]
+      return typeof found === "string" ? found : undefined
+    }
+
+    const firstLine = (text: string | undefined) => text?.split("\n", 1)[0]?.slice(0, 200)
+
+    type ToolPart = Extract<SessionMessage.Assistant["content"][number], { readonly type: "tool" }>
+
+    /** One stored message's tool parts, read through the store so inline content and `session_part` rows agree. */
+    const toolParts = Effect.fnUntraced(function* (messageID: SessionMessage.ID) {
+      const found = yield* store.messageWithRefs(messageID)
+      if (found === undefined || found.message.type !== "assistant") return undefined
+      return {
+        sessionID: found.sessionID,
+        parts: found.message.content.filter((part): part is ToolPart => part.type === "tool"),
+      }
+    })
+
+    /**
+     * The running `subagent` calls of the session's current assistant message. A stored running part has its input
+     * but no metadata (progress is ephemeral, `session-event.ts:556`), so a call names its child only by its input's
+     * `sessionID` (a reused child); a new child names its creating call by its `subagent_call` marker
+     * (`subagent.ts:211`). Keyed by both. One indexed read of the latest assistant row, then that message.
+     */
+    const runningCalls = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const calls = new Map<string, { callID: string; first?: string }>()
+      const latest = yield* db
+        .select({ id: SessionMessageTable.id })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "assistant")))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      if (latest === undefined) return calls
+      const read = yield* toolParts(latest.id)
+      for (const part of read?.parts ?? []) {
+        if (part.name !== "subagent" || part.state.status !== "running") continue
+        const first = firstLine(field(part.state.input, "prompt"))
+        const call = { callID: part.id, ...(first === undefined ? {} : { first }) }
+        calls.set(`call:${part.id}`, call)
+        const child = field(part.state.input, "sessionID")
+        if (child !== undefined) calls.set(`session:${child}`, call)
+      }
+      return calls
+    })
+
+    /** The child's creating call, from its durable `subagent_call` marker. */
+    const creatingCall = (child: SessionSchema.Info | undefined) => {
+      const metadata = child?.metadata as Record<string, unknown> | undefined
+      return field(metadata?.subagent_call, "callID")
+    }
+
+    const native: Interface["native"] = Effect.fn("AcfInterlink.native")(function* (sessionID, id) {
+      // Candidate assistant rows of this session whose content holds a `subagent` part with that call or
+      // notification ID, in either storage shape (`session_part` rows replace inline content), as
+      // `SessionHistory.staleTools` filters (`history.ts:302–329`). This reads that session's assistant rows; it runs
+      // only for an explicit `task` lookup. Rows JSON1 cannot read stay candidates and the decoder decides.
+      const matches = (value: ReturnType<typeof sql>) => sql`(json_extract(${value}, '$.type') = 'tool'
+        and json_extract(${value}, '$.name') = 'subagent'
+        and (json_extract(${value}, '$.id') = ${id} or json_extract(${value}, '$.state.metadata.notificationID') = ${id}))`
+      const rows = yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, "assistant"),
+            sql`case when exists (
+              select 1 from ${SessionPartTable} where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
+            ) then exists (
+              select 1 from ${SessionPartTable}
+              where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
+                and case when json_valid(${SessionPartTable.data}) then ${matches(sql`${SessionPartTable.data}`)} else 1 end
+            ) else case when json_valid(${SessionMessageTable.data}) then exists (
+              select 1 from json_each(${SessionMessageTable.data}, '$.content') as part
+              where ${matches(sql`part.value`)}
+            ) else 1 end end`,
+          ),
+        )
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(20)
+        .all()
+        .pipe(Effect.orDie)
+      const decoded = yield* SessionHistory.decodeMessageRowsWithRefs(db, rows).pipe(
+        Effect.orElseSucceed(() => [] as SessionMessage.MediaInfo[]),
+      )
+      const found = decoded
+        .flatMap((message) =>
+          message.type === "assistant"
+            ? message.content.flatMap((part) =>
+                part.type === "tool" && part.name === "subagent" ? [{ messageID: message.id, part }] : [],
+              )
+            : [],
+        )
+        .find(
+          (item) =>
+            item.part.id === id ||
+            (item.part.state.status !== "streaming" && field(item.part.state.metadata, "notificationID") === id),
+        )
+      if (found === undefined) return undefined
+      const part = found.part
+      const input = part.state.status === "streaming" ? undefined : part.state.input
+      const metadata = part.state.status === "streaming" ? undefined : part.state.metadata
+      const prompt = field(input, "prompt")
+      const description = field(input, "description")
+      const agent = field(input, "agent")
+      // A running foreground call has no metadata yet; a call that created its child is named by the child's marker.
+      const child =
+        field(metadata, "sessionID") ??
+        field(input, "sessionID") ??
+        (yield* store.childOf(sessionID, { messageID: found.messageID, callID: part.id }))
+      const notificationID = field(metadata, "notificationID")
+      return {
+        callID: part.id,
+        messageID: found.messageID,
+        status: field(metadata, "status") ?? part.state.status,
+        ...(prompt === undefined ? {} : { prompt }),
+        ...(description === undefined ? {} : { description }),
+        ...(agent === undefined ? {} : { agent }),
+        ...(child === undefined ? {} : { childID: child }),
+        ...(notificationID === undefined ? {} : { notificationID }),
+        // `subagent.ts:239–242`: only a call without `sessionID` creates a child and prefixes the harness line.
+        created: field(input, "sessionID") === undefined,
+      } satisfies NativeCall
+    })
+    const work: Interface["work"] = Effect.fn("AcfInterlink.work")(function* (sessionID) {
+      const calls = yield* runningCalls(sessionID)
+      const running = yield* Effect.forEach(
+        (yield* jobs.live).filter(
+          (job) =>
+            job.status === "running" && job.recovery.kind === "subagent" && job.recovery.parentSessionID === sessionID,
+        ),
+        (job) =>
+          Effect.gen(function* () {
+            const recovery = job.recovery as Extract<Job.Recovery, { kind: "subagent" }>
+            const info = yield* jobs.get(job.id)
+            const child = yield* store.get(recovery.childSessionID)
+            const creating = creatingCall(child)
+            const call =
+              calls.get(`session:${recovery.childSessionID}`) ??
+              (creating === undefined ? undefined : calls.get(`call:${creating}`))
+            return {
+              sessionID: recovery.childSessionID,
+              agent: recovery.agent,
+              description: recovery.description,
+              ...(info === undefined ? {} : { started: info.started_at }),
+              ...(child === undefined ? {} : { activity: DateTime.toEpochMillis(child.time.updated) }),
+              ...(call === undefined ? {} : call),
+              ...(info?.notificationID === undefined ? {} : { notificationID: info.notificationID }),
+            }
+          }),
+      )
+      const owed = (yield* AttachedReturn.owed(jobs, db, sessionID)).map((record) => ({
+        kind: record.recovery.kind,
+        label:
+          record.recovery.kind === "subagent"
+            ? `${record.recovery.agent} ${record.recovery.childSessionID}: ${record.recovery.description}`
+            : record.recovery.kind === "shell"
+              ? record.recovery.command
+              : record.id,
+      }))
+      return { running, owed }
+    })
+
+    const runningSessions: Interface["running"] = Effect.fn("AcfInterlink.running")(function* () {
+      const ids = yield* execution.active
+      const found = yield* Effect.forEach([...ids], (id) => store.get(id))
+      return found.filter((session) => session !== undefined)
+    })
+
+    const children: Interface["children"] = Effect.fn("AcfInterlink.children")(function* (sessionID, limit) {
+      const active = yield* execution.active
+      const running = (yield* runningSessions()).filter((session) => session.parentID === sessionID).length
+      const rows = yield* store.list({ parentID: sessionID, limit: limit + running, order: "desc" })
+      return rows.filter((session) => !active.has(session.id)).slice(0, limit)
+    })
+
+    const roots: Interface["roots"] = (input) =>
+      store.list(
+        input.project === undefined
+          ? { parentID: null, limit: input.limit, order: "desc" }
+          : { parentID: null, limit: input.limit, order: "desc", project: Project.ID.make(input.project) },
+      )
+
+    const catalog: Interface["catalog"] = Effect.fn("AcfInterlink.catalog")(function* (where, agentID, profile) {
+      return yield* Effect.gen(function* () {
+        yield* Plugin.awaitActivation
+        const agent = yield* (yield* Agent.Service).get(agentID)
+        const models = yield* (yield* Model.Service).available()
+        const available = new Set(models.map((model) => `${model.providerID}/${model.id}`))
+        if (agent === undefined) return { agent, reachable: false, available }
+        const snapshot = yield* (yield* Tool.Service).snapshot(agent.permissions)
+        const reachable = snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
+        // CP-102 P-3 in this (current, activated) Location: passive first, then the profile preflight when it applies.
+        // The passive read never preflights, so its only failure is the agent vanishing meanwhile: unverified.
+        const read: ProfileIdentity.Catalog = yield* ProfileIdentity.catalog(agentID).pipe(
+          Effect.catch(() => Effect.succeed({ state: "unavailable", reason: "catalog-unavailable" } as const)),
+        )
+        const profiles = read.state === "ready" ? read.profiles : []
+        if (profiles.length === 0 || (profile !== undefined && !profiles.some((item) => item.alias === profile)))
+          return { agent, read, reachable, available }
+        const preflight = yield* ProfileIdentity.catalog(agentID, {
+          activate: true,
+          ...(profile === undefined ? {} : { profile }),
+        }).pipe(
+          Effect.map((value) => ({ selection: value.state === "ready" ? value.selection : undefined })),
+          Effect.catch((error) => Effect.succeed({ problem: preflightProblem(error) })),
+        )
+        return { agent, read, reachable, available, ...preflight }
+      }).pipe(
+        Effect.provide(locations.get(LocationServiceMap.canonical(where))),
+        Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
+          Effect.fail(new Refused({ message: InterlinkText.refusal.unavailable(where.directory) })),
+        ),
+      )
+    })
+
+    const preflightProblem = (error: unknown) =>
+      typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
+        ? error.message
+        : "the model could not be checked"
+
+    const preflight: Interface["preflight"] = (directory) =>
+      projectService
+        .resolve(AbsolutePath.make(directory), { persist: false })
+        .pipe(Effect.map((resolved) => resolved.id as string))
+
+    const view = (row: Row): TaskView => ({
+      id: row.id,
+      state: row.state ?? OPEN,
+      ...(row.reason === null ? {} : { reason: row.reason }),
+      ...(row.sender_session === null ? {} : { caller: row.sender_session }),
+      ...(row.sender_identity === null ? {} : { callerIdentity: row.sender_identity }),
+      recipient: row.recipient_session,
+      admitted: row.admitted,
+      created: row.time_created,
+      ...(row.time_closed === null ? {} : { closed: row.time_closed }),
+      ...(row.payload?.description === undefined ? {} : { description: row.payload.description }),
+      followups: row.followups,
+    })
+
+    const counted = Effect.fnUntraced(function* (where: ReturnType<typeof and>, limit: number) {
+      if (!state.ready) return { items: [], total: 0 } satisfies Counted
+      const items = yield* db
+        .select()
+        .from(Table)
+        .where(where)
+        .orderBy(desc(Table.time_created))
+        .limit(limit)
+        .all()
+        .pipe(Effect.orDie)
+      const totals = yield* db
+        .select({ total: sql<number>`count(*)`, oldest: sql<number | null>`min(${Table.time_created})` })
+        .from(Table)
+        .where(where)
+        .get()
+        .pipe(Effect.orDie)
+      return {
+        items: items.map(view),
+        total: totals?.total ?? 0,
+        ...(totals?.oldest === null || totals?.oldest === undefined ? {} : { oldest: totals.oldest }),
+      } satisfies Counted
+    })
+
+    const open = Effect.fn("AcfInterlink.view")(function* (
+      sessionID: SessionID,
+      options?: { readonly limit?: number },
+    ) {
+      const limit = options?.limit ?? 20
+      return {
+        sessionID,
+        held: yield* counted(
+          and(eq(Table.recipient_session, sessionID), eq(Table.state, OPEN), eq(Table.kind, "task")),
+          limit,
+        ),
+        sent: yield* counted(
+          and(eq(Table.sender_session, sessionID), eq(Table.state, OPEN), eq(Table.kind, "task")),
+          limit,
+        ),
+      } satisfies View
+    })
+
+    const finished: Interface["finished"] = (sessionID, limit) =>
+      state.ready
+        ? db
+            .select()
+            .from(Table)
+            .where(
+              and(
+                eq(Table.kind, "task"),
+                isNotNull(Table.time_closed),
+                or(eq(Table.recipient_session, sessionID), eq(Table.sender_session, sessionID)),
+              ),
+            )
+            .orderBy(desc(Table.time_closed))
+            .limit(limit)
+            .all()
+            .pipe(
+              Effect.orDie,
+              Effect.map((rows) => rows.map(view)),
+            )
+        : Effect.succeed([])
+
+    const measurements: Interface["measurements"] = Effect.fn("AcfInterlink.measurements")(function* () {
+      if (!state.ready) return []
+      const rows = yield* db
+        .select({
+          id: Table.id,
+          state: Table.state,
+          reason: Table.reason,
+          followups: Table.followups,
+          ends: Table.ends,
+          models: Table.models,
+          created: Table.time_created,
+          closed: Table.time_closed,
+          recipient: Table.recipient_session,
+          enqueued_seq: Table.enqueued_seq,
+          read_seq: Table.read_seq,
+        })
+        .from(Table)
+        .where(eq(Table.kind, "task"))
+        .all()
+        .pipe(Effect.orDie)
+      const open = new Map<SessionID, (typeof rows)[number][]>()
+      for (const item of rows) {
+        if (item.state !== OPEN) continue
+        const list = open.get(item.recipient)
+        if (list === undefined) open.set(item.recipient, [item])
+        else list.push(item)
+      }
+      const current = new Map<ID, ReturnType<typeof measure>>()
+      for (const [recipient, tasks] of open)
+        for (const [id, value] of yield* measured(recipient, tasks)) current.set(id, value)
+      return rows.map((item) => ({
+        state: item.state ?? OPEN,
+        reason: item.reason,
+        followups: item.followups,
+        created: item.created,
+        closed: item.closed,
+        ...(current.get(item.id) ?? { ends: item.ends, models: item.models }),
+      }))
+    })
+
+    /**
+     * §2.7 "Exact text": the sender's body, byte-exact, from the first retained source of: the payload while unread,
+     * the recipient's transcript message with that ID, the sender's own tool-call input. The first two hold the
+     * harness label as their first line (`inputPayload`), which is not the sender's text and is cut.
+     */
+    const text: Interface["text"] = Effect.fnUntraced(function* (id: ID) {
+      const current = yield* row(id)
+      if (current === undefined) return undefined
+      const body = (delivered: string) => delivered.slice(delivered.indexOf("\n") + 1)
+      if (current.payload !== null) return body(current.payload.text)
+      const stored = yield* store.message(id)
+      if (stored !== undefined && stored.sessionID === current.recipient_session) {
+        const message = stored.message
+        if (message.type === "synthetic" || message.type === "user") return body(message.text)
+      }
+      if (current.sender_message === null || current.sender_call === null) return undefined
+      const read = yield* toolParts(current.sender_message)
+      if (read === undefined || read.sessionID !== current.sender_session) return undefined
+      const part = read.parts.find((item) => item.id === current.sender_call && item.name === InterlinkText.name)
+      if (part === undefined || part.state.status === "streaming") return undefined
+      return field(part.state.input, "prompt")
+    })
+
+    return {
+      loaded,
+      readIdentity,
+      located,
+      identify,
+      reachable,
+      projectOf,
+      sender,
+      field,
+      firstLine,
+      toolParts,
+      runningCalls,
+      creatingCall,
+      native,
+      work,
+      runningSessions,
+      children,
+      roots,
+      catalog,
+      preflightProblem,
+      preflight,
+      view,
+      counted,
+      open,
+      finished,
+      measurements,
+      text,
+    }
+  })
+
+export type Part = Effect.Success<ReturnType<typeof make>>
