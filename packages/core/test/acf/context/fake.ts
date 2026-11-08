@@ -62,6 +62,8 @@ export interface Snapshot {
 }
 export interface FakeOptions {
   readonly sessionID: Session.ID
+  /** Immutable host session metadata, separate from context state and the fork-origin fact. */
+  readonly parentID?: Session.ID
   readonly caller?: string
   readonly snapshot?: Snapshot
   /** Test instrumentation only; real budgets remain HOOK_BUDGETS. */
@@ -101,6 +103,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   const decisions = new Map<string, boolean>()
   const next = () => ++state.clock
   const now = options.now ?? (() => performance.now())
+  const parent = options.parentID
   const active = () => (state.owner ? registry.get(state.owner)?.input : undefined)
   const checkSession = (session: Session.ID) => {
     if (session !== options.sessionID) throw new Error("unknown fake session")
@@ -113,8 +116,9 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   }
   const call = async <T>(
     name: keyof typeof HOOK_BUDGETS,
-    fn: () => Promise<T>,
+    fn: () => T | Promise<T>,
     valid: () => boolean = () => true,
+    late = false,
   ): Promise<T | undefined> => {
     const timer = { id: undefined as ReturnType<typeof setTimeout> | undefined }
     const budget = options.budgets?.[name] ?? HOOK_BUDGETS[name]
@@ -141,6 +145,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     const expired = name === "owns" && result.kind === "returned" && now() - started > budget
     if (result.kind === "timeout" || expired) {
       runtime.warnings.push({ hook: name, budget })
+    }
+    if (result.kind === "timeout" || (expired && !late)) {
       if (name !== "owns" && name !== "preRender" && name !== "prepared") return failure()
       return undefined
     }
@@ -369,19 +375,22 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       for (const registration of registry.values()) {
         const owner = registration.input
         if (state.owner !== undefined && state.owner !== owner.owner) continue
+        const enrollment = state.enrolledSeq
+        const late = state.owner === undefined || state.handoverID !== undefined
         const key = JSON.stringify([registration.generation, facts.sessionID, facts.agent, facts.model])
         const owns = decisions.has(key)
           ? decisions.get(key)
           : await call(
               "owns",
               async () => {
-                const value = await owner.owns(facts.sessionID, facts.agent, facts.model)
+                const value = await owner.owns(facts.sessionID, facts.agent, facts.model, { parentID: parent })
                 if (typeof value !== "boolean") throw new Error("owns must return a boolean")
                 return value
               },
-              () => registry.get(owner.owner) === registration,
+              () => registry.get(owner.owner) === registration && state.enrolledSeq === enrollment,
+              late,
             )
-        if (registry.get(owner.owner) !== registration) return drive.enroll(facts)
+        if (registry.get(owner.owner) !== registration || state.enrolledSeq !== enrollment) return drive.enroll(facts)
         runtime.gate = state.owner === undefined && owns === undefined
         if (owns === undefined) return false
         decisions.set(key, owns)

@@ -139,7 +139,8 @@ export interface RegistrationInput {
   readonly caller?: string
   readonly api?: number
   readonly requires?: readonly string[]
-  /** overrun-false moves a mocked invocation clock past owns' budget on its first call, then returns true. */
+  /** overrun-false moves the invocation clock past owns' budget on its first synchronous call and returns false.
+   * If asked again it returns true: enrollment caches the decline; an enrolled session discards it and retries. */
   readonly owns?: boolean | "throw" | "timeout" | "overrun-false"
 }
 export interface ContractAdapter {

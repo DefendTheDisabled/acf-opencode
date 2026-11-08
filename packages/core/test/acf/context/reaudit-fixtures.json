@@ -5675,17 +5675,25 @@
       ]
     },
     {
-      "name": "part2-synchronous-late-owns-false-is-not-a-decline-or-cached-answer",
+      "name": "qar-late-synchronous-decline-before-enrollment-is-cached",
       "slice": "Part2",
       "enroll": false,
       "rows": ["msg_user", "msg_tools"],
       "steps": [
         { "op": "configure", "input": { "owns": "overrun-false" } },
         { "op": "enroll", "expect": false },
-        { "op": "status", "expect": { "enrolled": false, "mode": "managed", "status": "active" } },
+        { "op": "status", "expect": { "enrolled": false, "mode": "native", "status": "active" } },
         { "op": "enrollment", "input": { "phase": "absent" } },
-        { "op": "enroll", "expect": true },
-        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "native", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "absent" } }
+      ]
+    },
+    {
+      "name": "qar-late-synchronous-decline-after-enrollment-is-discarded",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
         { "op": "enrollment", "input": { "phase": "current" } },
         { "op": "configure", "input": { "owns": "overrun-false" } },
         { "op": "enroll", "expect": false },
