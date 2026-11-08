@@ -120,23 +120,37 @@ export const capture = Effect.fn("SessionChangeLog.capture")(function* (db: DB, 
   }
 })
 
+/** Metadata only; callers needing a joint snapshot own the read transaction. */
+export const inspect = Effect.fn("SessionChangeLog.inspect")(function* (
+  db: DB,
+  sessionID: Session.ID,
+  revision?: string,
+) {
+  const captured = yield* capture(db, sessionID)
+  if (!captured) return
+  const token = captured.token
+  const after = Option.getOrUndefined(decode(revision))
+  const reset =
+    !after ||
+    !token.imported ||
+    !after.imported ||
+    after.nonce !== token.nonce ||
+    after.sessionID !== token.sessionID ||
+    after.life !== token.life ||
+    after.seq > token.seq ||
+    captured.removed > after.seq
+  return { ...captured, after, reset }
+})
+
 export const read = Effect.fn("SessionChangeLog.read")(function* (db: DB, sessionID: Session.ID, revision?: string) {
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
-        const captured = yield* capture(db, sessionID)
+        const captured = yield* inspect(db, sessionID, revision)
         if (!captured) return
         const token = captured.token
-        const after = Option.getOrUndefined(decode(revision))
-        const reset =
-          !after ||
-          !token.imported ||
-          !after.imported ||
-          after.nonce !== token.nonce ||
-          after.sessionID !== token.sessionID ||
-          after.life !== token.life ||
-          after.seq > token.seq ||
-          captured.removed > after.seq
+        const after = captured.after
+        const reset = captured.reset
         const inserted = yield* db
           .select()
           .from(SessionMessageTable)

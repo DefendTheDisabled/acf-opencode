@@ -14,6 +14,7 @@ import { SessionMessage } from "./message.js"
 import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionTable } from "./sql.js"
 import { fromRow } from "./info.js"
+import { StaleTools } from "../acf/stale-tools.js"
 
 const ListInputBase = {
   workspaceID: Workspace.ID.pipe(Schema.optional),
@@ -69,6 +70,10 @@ export interface Interface {
   readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   readonly context: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   readonly staleTools: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
+  /** Complete only after every stale-tool failure has been published successfully. */
+  readonly prepareStaleTools: (
+    sessionID: Session.ID,
+  ) => Effect.Effect<{ messages: SessionMessage.Info[]; complete: Effect.Effect<void> }, MessageDecodeError>
   /** The Session's latest stored message position, or -1 when it has none (CP-ocp-065 C-2). */
   readonly lastSeq: (sessionID: Session.ID) => Effect.Effect<number>
   readonly message: (
@@ -228,6 +233,7 @@ const layer = Layer.effect(
       }),
       context: Effect.fn("SessionStore.context")((sessionID) => SessionHistory.load(db, sessionID, "latest")),
       staleTools: Effect.fn("SessionStore.staleTools")((sessionID) => SessionHistory.staleTools(db, sessionID)),
+      prepareStaleTools: StaleTools.make(db),
       lastSeq: Effect.fn("SessionStore.lastSeq")(function* (sessionID) {
         const row = yield* db
           .select({ seq: sql<number | null>`max(${SessionMessageTable.seq})` })
