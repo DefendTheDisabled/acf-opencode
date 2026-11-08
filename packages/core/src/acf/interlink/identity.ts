@@ -11,10 +11,12 @@ import { ProfileIdentity } from "../profiles/identity.js"
 
 /**
  * CP-102 contract §5 in the snapshot's own scope: the served model for authorship, the selected model for a current
- * view. The library returns nothing when the agent is unknown; Interlink then names the native session.
+ * view. The agent part is always the agent ID, never its configured display name (feature lead, C-6): IDs are what
+ * the Interlink CLI and ISC already show, they are stable and searchable, and a name may contain `:` or `@`. The
+ * library returns nothing when the agent is unknown; Interlink then names the native session.
  */
 export const label = (identity: AcfAgentIdentity.Info) =>
-  ProfileIdentity.format(identity, identity.scope) ??
+  ProfileIdentity.format({ ...identity, agentLabel: undefined }, identity.scope) ??
   `unknown agent@${identity.projectLabel ?? identity.projectID}:${identity.sessionID}`
 
 /** CP-102 contract §6: the bare agent resource. */

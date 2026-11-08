@@ -972,22 +972,17 @@ const make = (settings: Settings) =>
       projectService.list({ archived: true }).pipe(Effect.map((list) => list.find((item) => item.id === projectID)))
 
     // P-1 (CP-102 `forCall`), at tool execute entry before any ask or wait: the issuing assistant header frozen.
-    // In the sender's own (running, so already built) Location, so the snapshot can carry its agent's label.
+    // P-1 (CP-102 `forCall`) at tool execute entry, before any ask or wait: the issuing assistant header, frozen. Labels
+    // use the agent ID (C-6), so no Location is provided here for the agent's display name.
     const sender: Interface["sender"] = Effect.fn("AcfInterlink.sender")(function* (context) {
-      const session = yield* store.get(context.sessionID)
-      if (session === undefined)
-        return yield* new Refused({ message: InterlinkText.refusal.unknown(context.sessionID) })
       return yield* ProfileIdentity.forCall(context).pipe(
         Effect.provideService(Database.Service, database),
         Effect.provideService(SessionStore.Service, store),
-        instances.provide(session),
         Effect.catchTags({
           "Session.NotFoundError": () =>
             Effect.fail(new Refused({ message: InterlinkText.refusal.unknown(context.sessionID) })),
           "ProfileIdentity.EvidenceError": (error) =>
             Effect.fail(new Refused({ message: InterlinkText.refusal.evidence(error.message) })),
-          "FileSystem.DirectoryNotFoundError": () =>
-            Effect.fail(new Refused({ message: InterlinkText.refusal.unavailable(context.sessionID) })),
         }),
       )
     })

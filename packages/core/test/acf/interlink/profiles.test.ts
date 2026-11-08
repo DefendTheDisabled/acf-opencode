@@ -5,6 +5,7 @@ import { beforeEach, describe, expect } from "bun:test"
 import { Effect, RcMap } from "effect"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "@opencode/core/agent"
+import { Agent as AgentSchema } from "@opencode/schema/agent"
 import { Bus } from "@opencode/core/bus"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { Database } from "@opencode/core/database/database"
@@ -93,7 +94,6 @@ describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
         expect(row.sender_identity).toMatchObject({
           sessionID: a.session.id,
           agentID: "principal",
-          agentLabel: "principal",
           profile: { state: "unknown", reason: "selection-unavailable" },
           served: { state: "known", model: ref("test/parent"), assistantMessageID: row.sender_message },
           scope: "attempt",
@@ -259,6 +259,41 @@ describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
           }),
         ),
       ),
+    ),
+  )
+
+  enabled.live("labels name the agent by its ID; a configured name with ':' and '@' changes nothing (C-6)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, starting)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        // A display name that would break the composite and that the ID never shows.
+        yield* Agent.Service.use((agents) =>
+          agents.transform((editor) =>
+            editor.update(Agent.ID.make("principal"), (agent) => {
+              agent.name = AgentSchema.Name.make("Lead: P@1")
+            }),
+          ),
+        ).pipe(Effect.provide(a.scoped))
+        expect(
+          yield* Agent.Service.use((agents) => agents.get(Agent.ID.make("principal"))).pipe(Effect.provide(a.scoped)),
+        ).toMatchObject({
+          name: "Lead: P@1",
+        })
+        const sent = yield* call(a, "interlink", { kind: "message", sessionID: b.session.id, prompt: "hello" })
+        expect(sent.status).toBe("completed")
+        // The receipt names the recipient from its current read, which carries the name; the label still uses the ID.
+        expect(text(sent)).toContain(`principal:parent@`)
+        expect(text(sent)).not.toContain("Lead")
+        const [row] = (yield* rows()).filter((item) => item.id === metadata(sent).id)
+        const header = row.payload?.text.split("\n", 1)[0] ?? ""
+        expect(header).toContain(`from principal:parent@`)
+        expect(header).not.toContain("Lead")
+        const listed = text(yield* call(b, "session_status", { mode: "active" }))
+        expect(listed.split("\n").find((line) => line.includes(a.session.id))).toContain(`principal:parent@`)
+        expect(listed).not.toContain("Lead")
+      }),
     ),
   )
 })
