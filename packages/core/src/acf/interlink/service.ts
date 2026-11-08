@@ -732,9 +732,11 @@ const make = (settings: Settings) =>
     /** Where the task's window starts: its inbox enqueue, or its transcript position when it never waited. */
     const admission = (task: Pick<Row, "enqueued_seq" | "read_seq">) => task.enqueued_seq ?? task.read_seq
 
+    const unknownMeasure = { ends: null, models: null }
+
     /** A task's measurements from its recipient's window. A task never admitted has no window: both unknown. */
     const measure = (window: Window, since: number | null) => {
-      if (since === null) return { ends: null, models: null }
+      if (since === null) return unknownMeasure
       const models = window.models
         .filter((item) => item.last > since)
         .toSorted((a, b) => a.first - b.first)
@@ -745,12 +747,29 @@ const make = (settings: Settings) =>
       }
     }
 
-    /** Measurements for one recipient's tasks, from a single read starting at the earliest admission. */
+    /**
+     * Measurements for one recipient's tasks, from a single read starting at the earliest admission. A read that fails
+     * (a malformed stored row, say) leaves them unknown and is logged: a measurement never decides whether a task
+     * closes, a Stop included (migration reviewer, ISC 239).
+     */
     const measured = Effect.fnUntraced(function* (recipient: SessionID, tasks: readonly Admission[], until?: number) {
       const starts = tasks.map(admission).filter((seq) => seq !== null)
       const window =
-        starts.length === 0 ? { idle: [], models: [] } : yield* timeline(recipient, Math.min(...starts), until)
-      return new Map(tasks.map((task) => [task.id, measure(window, admission(task))]))
+        starts.length === 0
+          ? { idle: [], models: [] }
+          : yield* timeline(recipient, Math.min(...starts), until).pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.logWarning("Interlink measurement not readable; recorded as unknown").pipe(
+                      Effect.annotateLogs({ recipient, cause: Cause.pretty(cause) }),
+                      Effect.as(undefined),
+                    ),
+              ),
+            )
+      return new Map(
+        tasks.map((task) => [task.id, window === undefined ? unknownMeasure : measure(window, admission(task))]),
+      )
     })
 
     /** Stores the measurements of tasks a close just decided, all held by one recipient. */

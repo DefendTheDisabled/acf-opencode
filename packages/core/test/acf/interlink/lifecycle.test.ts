@@ -1,7 +1,8 @@
 // CP-ocp-103 slice A4 without the SubagentJob seam (§2.7, §2.8, §2.10): deletion, withdrawal by another client, the
 // undo presence reconcile, reply-tool withdrawal and the Stop capture's own closure (proof 9), through the real graph.
 import { beforeEach, describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { sql } from "drizzle-orm"
+import { Effect, Exit } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { Agent } from "@opencode/core/agent"
@@ -10,7 +11,20 @@ import { Database } from "@opencode/core/database/database"
 import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
-import { call, enabled, eventually, execution, location, metadata, party, text, withDir, type Party } from "./harness"
+import { SessionMessageTable } from "@opencode/core/session/sql"
+import {
+  call,
+  enabled,
+  eventually,
+  execution,
+  location,
+  metadata,
+  party,
+  step,
+  text,
+  withDir,
+  type Party,
+} from "./harness"
 
 const Table = InterlinkSql.InterlinkTable
 
@@ -279,6 +293,41 @@ describe("native Interlink, lifecycle", () => {
           // A session that only exchanged messages holds no task.
           expect(yield* service.captureStop(a.session.id)).toBeUndefined()
           expect(yield* rows()).toEqual(before)
+        }),
+      ),
+    )
+
+    enabled.live("a measurement that cannot be read never decides whether a Stop closes its tasks (ISC 239)", () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir)
+          const a = yield* party(where, "principal")
+          const b = yield* party(where, "principal")
+          const id = yield* task(a, b)
+          yield* step(b.session.id, "principal")
+          const { db } = yield* Database.Service
+          // A malformed stored row in the recipient's window: SQLite's json_extract raises on it.
+          yield* db
+            .run(
+              sql`UPDATE ${SessionMessageTable} SET data = '{not json' WHERE session_id = ${b.session.id} AND type = 'assistant'`,
+            )
+            .pipe(Effect.orDie)
+          const service = yield* AcfInterlink.Service
+          // The instrument: the window's own expression now fails on that row.
+          const probe = db.all(
+            sql`SELECT json_extract(data, '$.model.id') FROM ${SessionMessageTable} WHERE session_id = ${b.session.id} AND type = 'assistant'`,
+          )
+          expect(Exit.isFailure(yield* Effect.exit(probe))).toBe(true)
+          const closure = (yield* service.captureStop(b.session.id))!
+          const decided = yield* closure.commit
+          expect(decided).toHaveLength(2)
+          const closed = (yield* rowOf(id))!
+          expect(closed.state).toBe("stopped")
+          expect(closed.ends).toBeNull()
+          expect(closed.models).toBeNull()
+          execution.wakes.length = 0
+          yield* closure.notify(decided)
+          expect(execution.wakes).toEqual([a.session.id])
         }),
       ),
     )
