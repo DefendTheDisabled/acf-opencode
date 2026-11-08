@@ -7,6 +7,7 @@ import type { ContextDomain } from "@opencode/plugin/effect/acf-context"
 import type { RegisterInput } from "@opencode/plugin/promise/acf-context"
 import { contextFromEffect } from "@opencode/plugin/promise/acf-context-adapter"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextNotice } from "@opencode/core/acf/context/notice"
@@ -200,6 +201,46 @@ it.effect("Q-AR import enrollment invalidates an in-flight decline and the next 
     const next = yield* f.load()
     expect(next.mode).toBe("managed")
     expect(next.state?.owner).toBe("icm")
+    expect(calls.count).toBe(2)
+  }),
+)
+
+it.effect("Q-AR a decline during real Bus post-commit notification cannot expose imported ownership as native", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const called = Promise.withResolvers<void>()
+    const answer = Promise.withResolvers<boolean>()
+    const calls = { count: 0, returned: false }
+    const observed: Array<{ owner: string | undefined; mode: string; returned: boolean }> = []
+    yield* f.register(() => {
+      calls.count++
+      called.resolve()
+      return calls.count === 1 ? answer.promise : true
+    })
+    const pending = yield* f.load().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Effect.promise(() => called.promise)
+    yield* f.bus.listen((event) =>
+      event.type !== AcfContextEvent.Committed.type || observed.length
+        ? Effect.void
+        : Effect.gen(function* () {
+            const durable = yield* f.store.session(f.id)
+            answer.resolve(false)
+            const result = yield* Fiber.join(pending)
+            observed.push({ owner: durable?.owner, mode: result.mode, returned: calls.returned })
+          }).pipe(Effect.orDie),
+    )
+    const imported = yield* f.commits.commit("icm", f.id, {
+      base: 0,
+      author: { kind: "import", anchor: SessionMessage.ID.fromEvent(f.first.id) },
+      records: [],
+      groups: [],
+    })
+    calls.returned = true
+    expect(imported.ok).toBe(true)
+    // The actual listener awaited the load while publication was committed but had not returned.
+    expect(observed).toEqual([{ owner: "icm", mode: "managed", returned: false }])
+    expect(calls.count).toBe(1)
+    expect((yield* f.load()).mode).toBe("managed")
     expect(calls.count).toBe(2)
   }),
 )

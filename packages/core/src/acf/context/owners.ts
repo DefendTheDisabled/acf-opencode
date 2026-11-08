@@ -115,6 +115,13 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     const owner = slot.owner
     if (!owner || (expected !== undefined && expected !== owner.input.owner)) return
     const enrollment = enrollments.get(input.sessionID)
+    const valid = () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment
+    const current = Effect.gen(function* () {
+      if (!valid()) return false
+      // Publication may have committed an import but still be notifying observers before its eager refresh.
+      if (enrolling && expected === undefined) refresh(yield* store.session(input.sessionID), input.sessionID)
+      return valid()
+    })
     const key = JSON.stringify([input.agent, input.model.providerID, input.model.id, input.model.variant])
     const cached = answers.get(input.sessionID)?.get(key)
     const answer =
@@ -124,7 +131,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
             owner: owner.input.owner,
             hook: "owns",
             enrolling,
-            current: () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment,
+            current: () => current,
             failed: () => {
               failures.add(input.sessionID)
               reasons.set(input.sessionID, `${owner.input.owner} owns failed; it will be retried on the next load`)
@@ -142,7 +149,8 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
                 ),
           })
         : Option.some(cached)
-    if (slot.owner !== owner || enrollments.get(input.sessionID) !== enrollment) return
+    if (cached !== undefined && !(yield* current)) return
+    if (!valid()) return
     if (Option.isSome(answer)) {
       const session = answers.get(input.sessionID) ?? new Map<string, boolean>()
       session.set(key, answer.value)

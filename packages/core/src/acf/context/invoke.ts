@@ -12,13 +12,18 @@ export const call = <A>(input: {
   readonly owner: string
   readonly hook: keyof typeof HOOK_BUDGETS
   readonly enrolling?: boolean
-  readonly current: () => boolean
+  readonly current: () => boolean | Effect.Effect<boolean>
   readonly failed: () => void
   readonly succeeded: () => void
   readonly run: () => Effect.Effect<A>
 }): Effect.Effect<Option.Option<A>> =>
   Effect.gen(function* () {
     const budget = HOOK_BUDGETS[input.hook]
+    // Durable enrollment validation is settlement work, not time spent executing the plugin.
+    const current = Effect.suspend(() => {
+      const value = input.current()
+      return typeof value === "boolean" ? Effect.succeed(value) : value
+    })
     const timing = { elapsed: 0 }
     const result = yield* Effect.suspend(() => {
       const started = performance.now()
@@ -33,17 +38,21 @@ export const call = <A>(input: {
       Effect.timeoutOption(budget),
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
-        if (!input.current()) return Effect.succeed(Option.none())
-        input.failed()
-        return Effect.logWarning("context-owner hook failed", {
-          sessionID: input.sessionID,
-          owner: input.owner,
-          hook: input.hook,
-          cause,
-        }).pipe(Effect.as(Option.none()))
+        return current.pipe(
+          Effect.flatMap((valid) => {
+            if (!valid) return Effect.succeed(Option.none())
+            input.failed()
+            return Effect.logWarning("context-owner hook failed", {
+              sessionID: input.sessionID,
+              owner: input.owner,
+              hook: input.hook,
+              cause,
+            }).pipe(Effect.as(Option.none()))
+          }),
+        )
       }),
     )
-    if (!input.current()) return Option.none()
+    if (!(yield* current)) return Option.none()
     if (Option.isSome(result)) {
       const elapsed = timing.elapsed
       if (elapsed > budget) {

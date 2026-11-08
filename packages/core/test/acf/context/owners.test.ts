@@ -34,7 +34,8 @@ it.effect("no registered owner does not read or enroll and leaves stock mode nat
     expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
     const enrolled = yield* owners.enroll(fixture.input)
     expect(enrolled).toMatchObject({ owner: "icm", ownerSource: "icm-plugin" })
-    expect(reads.count).toBe(2)
+    // Initial read, post-callback durable currentness, then the enrolled row.
+    expect(reads.count).toBe(3)
     expect(owners.mode(enrolled, fixture.id)).toBe("managed")
   }),
 )
