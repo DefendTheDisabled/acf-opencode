@@ -1,6 +1,6 @@
-// CP-ocp-103 slice A3, module side (§2.10, §2.14): the boot stage and its bound, lost admissions, decided notices,
-// the receipt check, a new-session task a crash left before its session, and a malformed row that must not stall
-// native delivery. The `process.ts` wiring is a late seam; these call the stage and the after-recovery step directly.
+// CP-ocp-103 slice A3, module side (§2.10, §2.14): the boot stage and its bound, lost admissions, decided notices, a
+// new-session task a crash left before its session, and a malformed row that must not stall native delivery. The
+// `process.ts` wiring is a late seam; these call the stage and the after-recovery step directly.
 import { beforeEach, describe, expect } from "bun:test"
 import { and, eq, sql } from "drizzle-orm"
 import { Effect, Fiber, Stream } from "effect"

@@ -89,9 +89,6 @@ const make = (settings: Settings) =>
     const now = base.now
     const row = rowPart.row
     const byCall = rowPart.byCall
-    const record = rowPart.record
-    const tellOnce = rowPart.tellOnce
-    const admitAll = rowPart.admitAll
     const loaded = readPart.loaded
     const readIdentity = readPart.readIdentity
     const identify = readPart.identify
@@ -119,6 +116,7 @@ const make = (settings: Settings) =>
     const replyTool = lifePart.replyTool
     const reconcile = lifePart.reconcile
     const deleted = lifePart.deleted
+    const withdrawn = lifePart.withdrawn
     const captureStop = lifePart.captureStop
     const boot = lifePart.boot
     const loadedHolders = lifePart.loadedHolders
@@ -138,28 +136,9 @@ const make = (settings: Settings) =>
           return
         }
         if (event.type === SessionEvent.InboxCancelled.type) {
-          // A withdrawal by another client: the projector closed the task; its caller is told here, once (§2.8).
-          if (!state.ready) return
-          const current = yield* row(event.data.inboxID)
-          if (
-            current === undefined ||
-            current.kind !== "task" ||
-            current.state !== "cancelled" ||
-            current.reason !== "withdrawn by user" ||
-            current.sender_session === null
-          )
-            return
-          // Its measurements, up to the withdrawal itself: the projector writes no measurement (one UPDATE, no reads).
-          if (current.ends === null) yield* record(current.recipient_session, [current], event.durable.seq)
-          const told = yield* tellOnce({
-            kind: "closed",
-            recipient: current.sender_session,
-            task: current.id,
-            text: InterlinkText.notice.withdrawn(current.id),
-            passive: false,
-          })
-          yield* admitAll([told])
-          return
+          // A withdrawal by another client: the projector closed the task and recorded what it owes the caller;
+          // finished here, with the measurements up to the withdrawal itself (2.8, 2.4a).
+          return yield* withdrawn(event.data.inboxID, event.durable.seq)
         }
         if (event.type === SessionEvent.Deleted.type) return yield* deleted(event.data.sessionID)
         if (event.type === SessionEvent.RevertEvent.Committed.type) {

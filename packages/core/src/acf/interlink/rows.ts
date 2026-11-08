@@ -375,7 +375,13 @@ export const make = (base: InterlinkBase.Part) =>
      * Every caller runs it inside one transaction (`atomically`), so the measurement read ends at the close (MF-04).
      */
     const closeTasks = (
-      set: { readonly state: InterlinkSql.TaskState; readonly reason?: string; readonly time_closed: number },
+      set: {
+        readonly state: InterlinkSql.TaskState
+        readonly reason?: string
+        readonly time_closed: number
+        /** What the close still owes, when its transaction cannot finish it (§2.4a). */
+        readonly owed?: InterlinkSql.Owed
+      },
       where: ReturnType<typeof and>,
     ) =>
       db
@@ -400,6 +406,15 @@ export const make = (base: InterlinkBase.Part) =>
             inArray(Table.admitted, [...from]),
           ),
         )
+        .run()
+        .pipe(Effect.orDie, Effect.asVoid)
+
+    /** Discharges an owed effect of this type (§2.4a); a row that owes nothing, or owes another kind, is unchanged. */
+    const discharge = (id: ID, type: InterlinkSql.Owed["type"]) =>
+      db
+        .update(Table)
+        .set({ owed: null })
+        .where(and(eq(Table.id, id), sql`json_extract(${Table.owed}, '$.type') = ${type}`))
         .run()
         .pipe(Effect.orDie, Effect.asVoid)
 
@@ -507,6 +522,7 @@ export const make = (base: InterlinkBase.Part) =>
       record,
       closeTasks,
       withdraw,
+      discharge,
       cancelInbox,
       told,
       notice,

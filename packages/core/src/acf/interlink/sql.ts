@@ -16,10 +16,10 @@ import type { Database } from "../../database/database.js"
 type DB = Database.Interface["db"]
 
 /**
- * The rows boot may have work for (§2.14): an input not yet read, or an open task (read or not). A partial index over
- * exactly this predicate keeps the idle boot to one indexed query.
+ * The rows boot may have work for (§2.14): an input not yet read, an open task (read or not), or a close that still
+ * owes an effect. A partial index over exactly this predicate keeps the idle boot to one indexed query.
  */
-export const LIVE = "(admitted IN ('pending', 'admitted') OR (kind = 'task' AND state = 'open'))"
+export const LIVE = "(admitted IN ('pending', 'admitted') OR (kind = 'task' AND state = 'open') OR owed IS NOT NULL)"
 
 export const SCHEMA_VERSION = 1
 
@@ -28,6 +28,19 @@ export type Notice = "stopped" | "stopped-tasks" | "cancelled" | "unanswerable" 
 /** Input state. `read` means promoted into the transcript, not consumed by a provider request. */
 export type Admitted = "pending" | "admitted" | "read" | "withdrawn" | "undeliverable"
 export type TaskState = "open" | "returned" | "cancelled" | "stopped" | "closed"
+
+/**
+ * An effect a winning close still owes (§2.4a). Recorded in the transaction that decided the close and cleared in the
+ * transaction that finishes it; every finisher works from this fact, never from how far another actor has got.
+ */
+export type Owed =
+  /** A cancel's recipient side: withdraw its unread input, or, if the recipient read it, tell it with this text. */
+  | { readonly type: "cancel"; readonly text: string }
+  /** A withdrawal by the user (another client): tell the caller, and record the task's measurements. */
+  | { readonly type: "withdrawal" }
+
+/** `Owed` for a withdrawal, as the native withdrawal's projector writes it in that withdrawal's own transaction. */
+export const WITHDRAWAL = JSON.stringify({ type: "withdrawal" } satisfies Owed)
 
 /** The exact admission input, kept while it may still be admitted or re-admitted. */
 export interface Payload {
@@ -71,6 +84,7 @@ export const InterlinkTable = sqliteTable(
     read_seq: integer(),
     state: text().$type<TaskState>(),
     reason: text(),
+    owed: text({ mode: "json" }).$type<Owed>(),
     return_id: text().$type<SessionMessage.ID>(),
     followups: integer().notNull(),
     ends: integer(),
@@ -79,10 +93,6 @@ export const InterlinkTable = sqliteTable(
     time_admitted: integer(),
     time_read: integer(),
     time_closed: integer(),
-    /**
-     * A sender row's tool call returned its receipt: `false` until then, `null` for harness notices. Only rows left
-     * `false` by a crash are receipt-checked at boot (§2.14), so the check never rescans settled history.
-     */
   },
   (table) => [
     index("_acf_interlink_recipient_state_idx").on(table.recipient_session, table.state),
@@ -96,7 +106,7 @@ export const InterlinkTable = sqliteTable(
 export type Row = typeof InterlinkTable.$inferSelect
 
 const statements = [
-  "CREATE TABLE IF NOT EXISTS _acf_interlink (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, notice TEXT, task TEXT, sender_session TEXT, sender_message TEXT, sender_call TEXT, sender_identity TEXT, recipient_session TEXT NOT NULL, created INTEGER NOT NULL, created_at INTEGER, payload TEXT, admitted TEXT NOT NULL, admitted_reason TEXT, enqueued_seq INTEGER, read_seq INTEGER, state TEXT, reason TEXT, return_id TEXT, followups INTEGER NOT NULL, ends INTEGER, models TEXT, time_created INTEGER NOT NULL, time_admitted INTEGER, time_read INTEGER, time_closed INTEGER)",
+  "CREATE TABLE IF NOT EXISTS _acf_interlink (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, notice TEXT, task TEXT, sender_session TEXT, sender_message TEXT, sender_call TEXT, sender_identity TEXT, recipient_session TEXT NOT NULL, created INTEGER NOT NULL, created_at INTEGER, payload TEXT, admitted TEXT NOT NULL, admitted_reason TEXT, enqueued_seq INTEGER, read_seq INTEGER, state TEXT, reason TEXT, owed TEXT, return_id TEXT, followups INTEGER NOT NULL, ends INTEGER, models TEXT, time_created INTEGER NOT NULL, time_admitted INTEGER, time_read INTEGER, time_closed INTEGER)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_recipient_state_idx ON _acf_interlink(recipient_session, state)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_sender_state_idx ON _acf_interlink(sender_session, state)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_recipient_admitted_idx ON _acf_interlink(recipient_session, admitted)",

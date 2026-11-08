@@ -39,6 +39,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     const measured = rowPart.measured
     const closeTasks = rowPart.closeTasks
     const withdraw = rowPart.withdraw
+    const discharge = rowPart.discharge
     const cancelInbox = rowPart.cancelInbox
     const notice = rowPart.notice
     const tellOnce = rowPart.tellOnce
@@ -53,40 +54,46 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           Effect.gen(function* () {
             if (input.kind === "task" && (yield* state.ordering.stopped(input.recipient)))
               return yield* new Refused({ message: InterlinkText.refusal.stopping })
-            const won = yield* inserted({
-              id,
-              schema_version: InterlinkSql.SCHEMA_VERSION,
-              kind: input.kind,
-              task: input.kind === "task" ? null : (input.task ?? null),
-              sender_session: input.sender.sessionID,
-              sender_message: input.sender.messageID,
-              sender_call: input.sender.callID,
-              sender_identity: input.sender.identity,
-              recipient_session: input.recipient,
-              created: false,
-              payload: inputPayload({
-                kind: input.kind,
-                sender: input.sender,
-                task: input.kind === "task" ? id : input.task,
-                prompt: input.prompt,
-                description: input.description,
-                delivery,
-                at,
+            // The row and the follow-up it counts are one transaction, so a crash between them cannot lose the count.
+            yield* atomically(
+              Effect.gen(function* () {
+                const won = yield* inserted({
+                  id,
+                  schema_version: InterlinkSql.SCHEMA_VERSION,
+                  kind: input.kind,
+                  task: input.kind === "task" ? null : (input.task ?? null),
+                  sender_session: input.sender.sessionID,
+                  sender_message: input.sender.messageID,
+                  sender_call: input.sender.callID,
+                  sender_identity: input.sender.identity,
+                  recipient_session: input.recipient,
+                  created: false,
+                  payload: inputPayload({
+                    kind: input.kind,
+                    sender: input.sender,
+                    task: input.kind === "task" ? id : input.task,
+                    prompt: input.prompt,
+                    description: input.description,
+                    delivery,
+                    at,
+                  }),
+                  admitted: "pending",
+                  state: input.kind === "task" ? OPEN : null,
+                  followups: 0,
+                  time_created: at,
+                })
+                // Counted only for the write that won the sender triple: a concurrent execution of the same call made
+                // one effect, so it is one follow-up (SH-02).
+                if (won && input.followup && input.task !== undefined)
+                  yield* db
+                    .update(Table)
+                    .set({ followups: sql`${Table.followups} + 1` })
+                    .where(and(eq(Table.id, input.task), eq(Table.state, OPEN)))
+                    .run()
+                    .pipe(Effect.orDie)
               }),
-              admitted: "pending",
-              state: input.kind === "task" ? OPEN : null,
-              followups: 0,
-              time_created: at,
-            })
-            // Counted only for the write that won the sender triple: a concurrent execution of the same call made
-            // one effect, so it is one follow-up (SH-02).
-            if (won && input.followup && input.task !== undefined)
-              yield* db
-                .update(Table)
-                .set({ followups: sql`${Table.followups} + 1` })
-                .where(and(eq(Table.id, input.task), eq(Table.state, OPEN)))
-                .run()
-                .pipe(Effect.orDie)
+            )
+            // A lost sender triple leaves no row under `id`: undefined, then the earlier row is finished below.
             return yield* admitInGate(input.recipient, id)
           }),
         ),
@@ -174,39 +181,46 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     })
 
     /**
-     * §2.8 cancel, classified and acted on in the recipient's gate from the row and the current native presence.
-     * Used by a caller's own cancel and by a caller's deletion; `notify` is the text a recipient that already read the
-     * task is told.
-     */
-    /**
-     * A winning cancel's withdrawal that did not finish (MF-05): the task is `cancelled` but its input still
-     * `admitted`, as when a failure fell between the closing write and the native cancellation. Finished from the
-     * durable evidence, in the recipient's gate, by a repeated cancel, the presence reconcile or boot. An input the
-     * recipient read meanwhile was read cancelled, so it is told, as the cancel of a read task is.
+     * Finishes a cancel's owed recipient side (§2.4a) from native presence, in the recipient's gate: an input still
+     * waiting is withdrawn natively, one gone is withdrawn here, and one the recipient read (native promotion may have
+     * read it at any point after the close) is told, with the text the close recorded. The discharge shares the
+     * transaction of what it decides, so a failure leaves the fact for the next finisher. Never called for a first task
+     * still under preparation: only that task's own first-task step may read its input's absence as final.
      */
     const finishCancel = Effect.fnUntraced(function* (recipient: SessionID, current: Row) {
+      const text = current.owed?.type === "cancel" ? current.owed.text : InterlinkText.notice.cancelled(current.id)
       const found = yield* presence(recipient, current.id)
-      if (found.type === "transcript") {
-        yield* settle(current.id, found)
-        return yield* tellOnce({
-          kind: "cancelled",
-          recipient,
-          task: current.id,
-          text: InterlinkText.notice.cancelled(current.id),
-          passive: false,
-        })
-      }
+      if (found.type === "transcript")
+        return yield* atomically(
+          Effect.gen(function* () {
+            yield* settle(current.id, found)
+            const told = yield* tellOnce({ kind: "cancelled", recipient, task: current.id, text, passive: false })
+            yield* discharge(current.id, "cancel")
+            return told
+          }),
+        )
+      // Its own transaction: native, so it cannot join ours. If it fails, the owed fact stays.
       if (found.type === "inbox") yield* cancelInbox(recipient, current.id)
-      yield* withdraw(current.id)
+      yield* atomically(Effect.all([withdraw(current.id), discharge(current.id, "cancel")], { discard: true }))
       return undefined
     })
 
+    /** A cancel's recipient side still owed, and not a first task under preparation (that is its first-task step's). */
     const unfinishedCancel = (current: Row) =>
-      current.kind === "task" && current.state === "cancelled" && current.admitted === "admitted"
+      current.kind === "task" && current.owed?.type === "cancel" && current.admitted !== "pending"
 
-    /** What a cancel decided: a noop changed no task (it may still have finished an earlier cancel's withdrawal). */
-    type Withdrawal = { readonly type: "noop" | "closed"; readonly decided?: Notified }
+    /**
+     * What a cancel decided: a noop changed no task (it may still have finished an earlier cancel's owed effect).
+     * `first` marks a first task whose owed cancel is its first-task step's to finish.
+     */
+    type Withdrawal = { readonly type: "noop" | "closed"; readonly decided?: Notified; readonly first?: boolean }
 
+    /**
+     * §2.8 cancel, classified and acted on in the recipient's gate from the row and native presence. Used by a
+     * caller's own cancel and by a caller's deletion; `notify` is the text a recipient that read the task is told. Each
+     * winning close either finishes the recipient side in its own transaction (an unread input withdrawn, a read one
+     * told) or records it as owed there (§2.4a).
+     */
     const withdrawIn = Effect.fnUntraced(function* (task: ID, close: { readonly reason?: string }, notify: string) {
       const first = yield* row(task)
       if (first === undefined) return { type: "noop" } satisfies Withdrawal
@@ -217,6 +231,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           const current = yield* row(task)
           if (current === undefined) return { type: "noop" } satisfies Withdrawal
           if (current.state !== OPEN) {
+            // A repeated cancel is a finisher of what an earlier one still owes.
+            if (current.owed?.type === "cancel" && current.admitted === "pending")
+              return { type: "noop", first: true } satisfies Withdrawal
             if (!unfinishedCancel(current)) return { type: "noop" } satisfies Withdrawal
             const decided = yield* finishCancel(recipient, current)
             return { type: "noop", ...(decided === undefined ? {} : { decided }) } satisfies Withdrawal
@@ -225,24 +242,33 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             const found = yield* presence(recipient, task)
             if (found.type !== "absent") yield* settle(task, found)
           }
+          // Stable for this section: native admission and promotion both take this gate.
           const fresh = (yield* row(task))!
           const at = yield* now
           // The one conditional write that decides the cancel. A return does not take this gate and may close the task
-          // between the read above and this write; only the write's winner withdraws, tells or reports a closure
-          // (A1-02). A losing cancel changes nothing and its receipt says the task was already closed. It always runs
-          // in a transaction with what it decides, so its measurement ends at the close (MF-04).
-          const closeTask = closeTasks(
-            { state: "cancelled", time_closed: at, ...(close.reason === undefined ? {} : { reason: close.reason }) },
-            eq(Table.id, task),
-          ).pipe(Effect.map((closed) => closed.length > 0))
+          // between the read above and this write; only the write's winner withdraws, tells, records or reports a
+          // closure (A1-02). A losing cancel changes nothing and its receipt says the task was already closed. It always
+          // runs in a transaction with what it decides, so its measurement ends at the close (MF-04).
+          const closeTask = (owed?: InterlinkSql.Owed) =>
+            closeTasks(
+              {
+                state: "cancelled",
+                time_closed: at,
+                ...(close.reason === undefined ? {} : { reason: close.reason }),
+                ...(owed === undefined ? {} : { owed }),
+              },
+              eq(Table.id, task),
+            ).pipe(Effect.map((closed) => closed.length > 0))
+          const owed = { type: "cancel", text: notify } satisfies InterlinkSql.Owed
           const outcome = (won: boolean): Withdrawal => ({ type: won ? "closed" : "noop" })
           if (fresh.admitted === "pending") {
-            // No inbox entry. A new session's first task still under preparation is decided as a task only: the
-            // first-task step settles its input from native presence (§2.4).
+            // No inbox entry: withdrawn with the close. A new session's first task still under preparation is decided
+            // as a task only and its recipient side is owed: its first-task step settles the input from native
+            // presence once the preparation ends (§2.4), whatever native promotion did meanwhile.
             const preparing = fresh.created && fresh.payload?.type === "user"
             const won = yield* atomically(
               Effect.gen(function* () {
-                const won = yield* closeTask
+                const won = yield* closeTask(preparing ? owed : undefined)
                 if (won && !preparing) yield* withdraw(task)
                 return won
               }),
@@ -250,18 +276,18 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             return outcome(won)
           }
           if (fresh.admitted === "admitted") {
-            const won = yield* atomically(closeTask)
+            // The native cancellation is its own transaction, so the close records it as owed; it is finished here
+            // and, if this fails, by a repeated cancel, the reconcile or boot, from native presence (`finishCancel`).
+            const won = yield* atomically(closeTask(owed))
             if (!won) return outcome(won)
-            // The native cancellation is its own transaction. If it does not happen, the task is `cancelled` with its
-            // input `admitted`: a repeated cancel, the reconcile or boot finishes it (`finishCancel`).
-            const decided = yield* finishCancel(recipient, fresh)
+            const decided = yield* finishCancel(recipient, (yield* row(task))!)
             return { type: "closed", ...(decided === undefined ? {} : { decided }) } satisfies Withdrawal
           }
           if (fresh.admitted === "read") {
             // The closure and its notice are decided together, so a closure always has its notice.
             const decided = yield* atomically(
               Effect.gen(function* () {
-                if (!(yield* closeTask)) return undefined
+                if (!(yield* closeTask())) return undefined
                 return yield* notice({ kind: "cancelled", recipient, task, text: notify, passive: false })
               }),
             )
@@ -269,7 +295,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               ? ({ type: "noop" } satisfies Withdrawal)
               : ({ type: "closed", decided: { recipient, id: decided } } satisfies Withdrawal)
           }
-          return outcome(yield* atomically(closeTask))
+          // Withdrawn or undeliverable already: nothing reaches the recipient, so nothing is owed.
+          return outcome(yield* atomically(closeTask()))
         }),
       )
     })
@@ -285,6 +312,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         withdrawIn(input.task, {}, InterlinkText.notice.cancelled(input.task, input.reason)),
       )
       yield* admitAll([decided.decided])
+      // An owed first task with no first-task step running here (one failed, say) is finished now, outside the gate,
+      // by that step; one still running finishes it itself, so the cancel never waits on its preparation.
+      if (decided.first && !finishing.has(input.task)) {
+        const current = yield* row(input.task)
+        if (current !== undefined) yield* finishFirst(current)
+      }
       const after = yield* receipt(yield* row(input.task), false)
       return { ...after, kind: "cancel", task: input.task, closed: decided.type === "closed" }
     })
@@ -298,7 +331,14 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           sessionID,
           Effect.gen(function* () {
             const current = yield* row(id)
-            if (current === undefined || current.admitted !== "pending") return { row: current }
+            if (current === undefined) return { row: current }
+            // A cancel decided during the preparation owes its recipient side (§2.4a), finished from presence here
+            // whatever native promotion did before this step: the preparation has ended, so absence is final (CF-01).
+            if (current.state === "cancelled" && (current.owed?.type === "cancel" || current.admitted === "pending")) {
+              const told = yield* finishCancel(sessionID, current)
+              return { row: yield* row(id), ...(told === undefined ? {} : { notify: told.id }) }
+            }
+            if (current.admitted !== "pending") return { row: current }
             const found = yield* presence(sessionID, id)
             if (current.state === OPEN) {
               if (found.type === "absent") {
@@ -318,29 +358,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               }
               return { row: yield* row(id) }
             }
+            // Stopped (or otherwise closed): the input stays readable beside the Stop notice, with no wake; one the
+            // preparation never admitted is withdrawn.
             if (found.type === "absent") {
               yield* withdraw(id)
               return { row: yield* row(id) }
             }
-            if (found.type === "transcript") {
-              yield* settle(id, found)
-              if (current.state !== "cancelled") return { row: yield* row(id) }
-              const notified = yield* notice({
-                kind: "cancelled",
-                recipient: sessionID,
-                task: id,
-                text: InterlinkText.notice.cancelled(id),
-                passive: false,
-              })
-              return { row: yield* row(id), notify: notified }
-            }
-            if (current.state === "cancelled") {
-              // Cancelled while it waited in the inbox: the cancellation body, in this gate; no notice.
-              yield* cancelInbox(sessionID, id)
-              yield* withdraw(id)
-              return { row: yield* row(id) }
-            }
-            // Stopped: the input stays readable beside the Stop notice, with no wake.
             yield* settle(id, found)
             return { row: yield* row(id) }
           }),
@@ -367,8 +390,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           return yield* row(id)
         }
         if (current.state !== OPEN || create === undefined || current.payload === null) {
-          // Decided before its session existed (a cancel or a Stop), or deleted after: nothing is created.
-          yield* withdraw(id)
+          // Decided before its session existed (a cancel or a Stop), or deleted after: nothing is created, and a
+          // cancel's owed recipient side ends with the withdrawal.
+          yield* atomically(Effect.all([withdraw(id), discharge(id, "cancel")], { discard: true }))
           return yield* row(id)
         }
         // Top-level, under the pre-allocated ID; provenance stays out of session metadata, which children inherit.

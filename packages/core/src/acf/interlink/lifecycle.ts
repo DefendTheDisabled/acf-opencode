@@ -42,12 +42,15 @@ export const make = (
     const scope = base.scope
     const state = base.state
     const now = base.now
+    const atomically = base.atomically
     const row = rowPart.row
     const presence = rowPart.presence
     const undeliverable = rowPart.undeliverable
     const admitUnder = rowPart.admitUnder
+    const record = rowPart.record
     const closeTasks = rowPart.closeTasks
     const withdraw = rowPart.withdraw
+    const discharge = rowPart.discharge
     const notice = rowPart.notice
     const tellOnce = rowPart.tellOnce
     const admitAll = rowPart.admitAll
@@ -119,7 +122,13 @@ export const make = (
 
     // ---- §2.10 presence reconcile ------------------------------------------------------------------------------
 
-    const reconcileIn = Effect.fnUntraced(function* (sessionID: SessionID, collect?: Set<SessionID>) {
+    /**
+     * The presence reconcile of one recipient, in its gate. It acts on any of the recipient's rows, whenever written:
+     * each step's evidence (a cancel still owed; an admitted input gone from both inbox and transcript; an open task
+     * whose read input left the transcript) means the same for a current row as for an old one, and every live writer
+     * of that evidence holds this gate. `before`, given by boot, limits only which re-admissions boot wakes (CF-03).
+     */
+    const reconcileIn = Effect.fnUntraced(function* (sessionID: SessionID, collect?: Set<SessionID>, before?: number) {
       if (!state.ready) return [] as ID[]
       const result = yield* SessionInbox.serialized(
         sessionID,
@@ -128,8 +137,21 @@ export const make = (
           const decided: Notified[] = []
           const session = yield* store.get(sessionID)
           if (session === undefined) return { readmitted, decided }
+          // A cancel's recipient side still owed (§2.4a), whatever native promotion did meanwhile (CF-01). A first task
+          // still under preparation is left to its first-task step.
+          const owed = yield* db
+            .select()
+            .from(Table)
+            .where(and(eq(Table.recipient_session, sessionID), sql`${Table.owed} IS NOT NULL`))
+            .all()
+            .pipe(Effect.orDie)
+          for (const current of owed.filter(unfinishedCancel)) {
+            const told = yield* finishCancel(sessionID, current)
+            if (told !== undefined) decided.push(told)
+          }
           // Re-admit: still `admitted` (not read, not withdrawn) yet absent from both inbox and transcript, so a
-          // revert deleted it. Once, under its original ID, in original order.
+          // revert deleted it. Once, under its original ID, in original order. A cancelled input is never among them:
+          // its close recorded the cancel as owed, finished above.
           const admitted = yield* db
             .select()
             .from(Table)
@@ -138,12 +160,6 @@ export const make = (
             .all()
             .pipe(Effect.orDie)
           for (const current of admitted) {
-            if (unfinishedCancel(current)) {
-              // A cancel won but its withdrawal did not finish (MF-05): finish it; a cancelled input is never re-admitted.
-              const told = yield* finishCancel(sessionID, current)
-              if (told !== undefined) decided.push(told)
-              continue
-            }
             if ((yield* presence(sessionID, current.id)).type !== "absent") continue
             const payload = current.payload
             if (payload === null) {
@@ -184,7 +200,13 @@ export const make = (
               .run()
               .pipe(Effect.orDie)
             readmitted.push(current.id)
-            if (collect !== undefined && payload.wake && !session.revert) collect.add(sessionID)
+            if (
+              collect !== undefined &&
+              payload.wake &&
+              !session.revert &&
+              (before === undefined || current.time_created < before)
+            )
+              collect.add(sessionID)
           }
           // Close: an open task whose read input is gone from the transcript was undone.
           const reads = yield* db
@@ -257,6 +279,15 @@ export const make = (
                 .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
                 .run()
                 .pipe(Effect.orDie)
+              // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
+              yield* db
+                .update(Table)
+                .set({ owed: null })
+                .where(
+                  and(eq(Table.recipient_session, sessionID), sql`json_extract(${Table.owed}, '$.type') = 'cancel'`),
+                )
+                .run()
+                .pipe(Effect.orDie)
               return yield* Effect.forEach(closed, (item) =>
                 item.caller === null || item.caller === sessionID
                   ? Effect.succeed(undefined)
@@ -285,6 +316,39 @@ export const make = (
         ).pipe(Effect.map((result) => result.decided)),
       )
       yield* admitAll([...decided, ...withdrawn])
+    })
+
+    // ---- §2.8 withdrawal by the user ---------------------------------------------------------------------------
+
+    /**
+     * Finishes what a withdrawal by the user still owes (§2.4a): the native withdrawal's projector closed the task and
+     * recorded it as owed in that withdrawal's own transaction. In one transaction: the task's measurements (up to the
+     * withdrawal when its event is at hand, else up to now), the caller's notice, and the discharge. The committed-stream
+     * subscriber calls this, and boot does for a withdrawal whose subscriber step a crash cut off.
+     */
+    const withdrawn = Effect.fnUntraced(function* (id: ID, until?: number, collect?: Set<SessionID>) {
+      if (!state.ready) return
+      const told = yield* atomically(
+        Effect.gen(function* () {
+          const current = yield* row(id)
+          if (current === undefined || current.owed?.type !== "withdrawal") return undefined
+          yield* record(current.recipient_session, [current], until)
+          const caller = current.sender_session
+          const told =
+            caller === null || (yield* store.get(caller)) === undefined
+              ? undefined
+              : yield* tellOnce({
+                  kind: "closed",
+                  recipient: caller,
+                  task: id,
+                  text: InterlinkText.notice.withdrawn(id),
+                  passive: false,
+                })
+          yield* discharge(id, "withdrawal")
+          return told
+        }),
+      )
+      yield* admitAll([told], collect)
     })
 
     // ---- §2.8 Stop capture ---------------------------------------------------------------------------------------
@@ -344,10 +408,13 @@ export const make = (
 
     /**
      * The stage's work in priority order: party checks and deletions; the presence reconcile and lost admissions;
-     * decided notices. Every step re-reads its evidence when it runs and writes conditionally, so a rerun after
-     * recovery is safe. Only rows from before this boot are touched. There is no receipt check (cut 3, disclosed in
-     * §2.14): a call a restart cut off after its admission can show as failed though delivered. A task sent that way
-     * is listed among the sender's open tasks in `session_status`; a message sent again is an ordinary extra input.
+     * owed effects to callers; decided notices. Every step re-reads its evidence when it runs and writes conditionally,
+     * so a rerun after recovery is safe. The stage selects only rows from before this boot, so it never finishes an
+     * in-flight call's admission or first task as a crashed one. The presence reconcile it runs for those recipients
+     * also acts on their later rows, on evidence that means the same for a current row (`reconcileIn`), and wakes only
+     * for rows from before this boot (CF-03). There is no receipt check (cut 3, disclosed in §2.14): a call a restart
+     * cut off after its admission can show as failed though delivered. A task sent that way is listed among the
+     * sender's open tasks in `session_status`; a message sent again is an ordinary extra input.
      */
     const stage = Effect.fnUntraced(function* (collect: Set<SessionID>, before: number) {
       const rows = yield* db
@@ -376,7 +443,7 @@ export const make = (
       }
       const recipients = new Set(rows.filter((item) => item.kind !== "notice").map((item) => item.recipient_session))
       for (const id of recipients) {
-        yield* reconcileIn(id, collect)
+        yield* reconcileIn(id, collect, before)
         for (const item of rows.filter((entry) => entry.recipient_session === id && entry.kind !== "notice")) {
           if (item.admitted !== "pending") continue
           if (item.created) {
@@ -389,7 +456,11 @@ export const make = (
           yield* Effect.uninterruptible(admitUnder(id, item.id, collect))
         }
       }
-      // 3. Decided notices not yet admitted.
+      // 3. Owed effects to callers: a withdrawal by the user whose subscriber step a crash cut off (§2.4a).
+      for (const item of rows.filter((entry) => entry.owed?.type === "withdrawal")) {
+        yield* withdrawn(item.id, undefined, collect)
+      }
+      // 4. Decided notices not yet admitted.
       for (const item of rows.filter((entry) => entry.kind === "notice" && entry.admitted === "pending")) {
         yield* Effect.uninterruptible(admitUnder(item.recipient_session, item.id, collect))
       }
@@ -477,6 +548,7 @@ export const make = (
       reconcileIn,
       reconcile,
       deleted,
+      withdrawn,
       captureStop,
       stage,
       started,
