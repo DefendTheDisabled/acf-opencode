@@ -14,6 +14,7 @@ import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable } from "@opencode/core/session/sql"
@@ -43,6 +44,17 @@ const clock = (base: Clock.Clock, millis: Effect.Effect<number>): Clock.Clock =>
   monotonicTimeNanos: base.monotonicTimeNanos,
   sleep: (duration) => base.sleep(duration),
 })
+/**
+ * The recipient ran and was interrupted after the old row's admission, as by a Stop: the old input is left waiting by
+ * native's rule, not by a lost wake, so boot's lost-wake rule (OE-04) has nothing to wake for it.
+ */
+const interruptedSince = (sessionID: Session.ID) =>
+  Bus.Service.use((bus) =>
+    bus
+      .publish(SessionEvent.Execution.Started, { sessionID })
+      .pipe(Effect.andThen(bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "user" }))),
+  )
+
 const notices = (task: SessionMessage.ID, recipient: Session.ID, kind: InterlinkSql.Notice = "cancelled") =>
   Database.Service.use(({ db }) =>
     db
@@ -594,6 +606,7 @@ enabled.live("C9b the boot's recipient-wide reconcile finishes a later row's owe
         .where(eq(Table.id, fresh))
         .run()
         .pipe(Effect.orDie)
+      yield* interruptedSince(b.session.id)
       execution.wakes.length = 0
       yield* service.afterRecovery(yield* service.boot)
       // Finished from the same evidence a live finisher uses: withdrawn natively, nothing told, nothing woken for it,
@@ -883,6 +896,7 @@ enabled.live("O8 boot re-admits a later row's lost input but wakes only for rows
         .where(eq(Table.id, fresh))
         .run()
         .pipe(Effect.orDie)
+      yield* interruptedSince(b.session.id)
       execution.wakes.length = 0
       yield* service.afterRecovery(yield* service.boot)
       expect((yield* sessions.inbox(b.session.id)).some((item) => item.id === fresh)).toBe(true)

@@ -13,6 +13,7 @@ import { Database } from "@opencode/core/database/database"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { Tool } from "@opencode/core/tool"
@@ -203,13 +204,15 @@ enabled.live("Q2 a notice boot decides about a later row wakes its recipient onc
       expect((yield* sessions.inbox(b.session.id)).filter((item) => item.id === told[0].id)).toHaveLength(1)
       // The cutoff bounds selection and original-input wakes; this notice is newly decided and waking, so B wakes.
       expect(execution.wakes).toEqual([b.session.id])
-      // Once: neither another reconcile nor another boot decides, admits or wakes anything for it.
+      // Once: neither another reconcile nor another boot decides or admits anything for it, and the stage collects no
+      // wake for it. (B never ran in this fixture, so boot's lost-wake rule still wakes it for the old task: OE-04.)
       execution.wakes.length = 0
       yield* service.reconcile(b.session.id)
-      yield* service.afterRecovery(yield* service.boot)
+      const again = yield* service.boot
+      expect([...again.wakes]).toEqual([])
+      yield* service.afterRecovery(again)
       expect(yield* notices(fresh.id, b.session.id)).toHaveLength(1)
       expect((yield* sessions.inbox(b.session.id)).filter((item) => item.id === told[0].id)).toHaveLength(1)
-      expect(execution.wakes).toEqual([])
     }),
   ),
 )
@@ -264,60 +267,169 @@ enabled.live("Q3 a withdrawal finished at boot measures the same window as one f
   ),
 )
 
-// OE-04 is the feature lead's open decision (a task-specific restart signal, or an accepted silent-stall risk). This
-// records today's behaviour; it may gain an assertion once that is decided.
-for (const retained of ["admitted", "pending"] as const)
-  enabled.live(
-    `Q4 retained ${retained} input at restart: passive visibility, no recovery wake or caller signal (OE-04 pending)`,
-    () =>
-      withDir((dir) =>
-        Effect.gen(function* () {
-          const where = yield* location(dir)
-          const a = yield* party(where, "principal")
-          const b = yield* party(where, "principal")
-          const service = yield* AcfInterlink.Service
-          const sessions = yield* Session.Service
-          const db = (yield* Database.Service).db
-          const id = metadata(
-            yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "retained wake" }),
-          ).id as SessionMessage.ID
+// OE-04 (pending Sean's answer): boot finishes a lost wake. An open task's input admitted before the boot, still in its
+// recipient's inbox, with no run of that recipient since, is woken once after native recovery; the caller is told
+// nothing, because nothing went wrong that the task's own run does not settle.
+
+/** A task to B, admitted into B's inbox before the boot; its admission's wake is forgotten, as a crash would. */
+const waitingTask = (a: Party, b: Party, prompt = "lost wake") =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const id = metadata(yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt }))
+      .id as SessionMessage.ID
+    yield* db
+      .update(Table)
+      .set({ time_created: Date.now() - 60000 })
+      .where(eq(Table.id, id))
+      .run()
+      .pipe(Effect.orDie)
+    execution.wakes.length = 0
+    return id
+  })
+
+const wakesOf = (sessionID: Session.ID) => execution.wakes.filter((item) => item === sessionID).length
+
+for (const ran of ["never ran", "ran before", "was stopped before"] as const)
+  enabled.live(`Q4 a lost wake is finished once at boot (recipient ${ran})`, () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const service = yield* AcfInterlink.Service
+        const sessions = yield* Session.Service
+        const db = (yield* Database.Service).db
+        // A run that ended before the admission is no evidence about it: only a run since the admission is. Input that
+        // arrives after a Stop wakes the session (Sean, feedback 2 l.153), so a Stop before the admission does not hold it.
+        if (ran === "ran before") yield* idle(b.session.id)
+        if (ran === "was stopped before") {
+          const bus = yield* Bus.Service
+          yield* bus.publish(SessionEvent.Execution.Started, { sessionID: b.session.id })
+          yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID: b.session.id, reason: "user" })
+        }
+        const id = yield* waitingTask(a, b)
+        // The tuple left before a wake acquires a native execution claim. No actual process is killed.
+        expect(
+          (yield* db
+            .select({ claim: SessionTable.time_suspended })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, b.session.id))
+            .get()
+            .pipe(Effect.orDie))?.claim,
+        ).toBeNull()
+        yield* service.afterRecovery(yield* service.boot)
+        expect(wakesOf(b.session.id)).toBe(1)
+        expect((yield* service.row(id))?.state).toBe("open")
+        expect((yield* sessions.inbox(b.session.id)).filter((item) => item.id === id)).toHaveLength(1)
+        expect(yield* notices(id, a.session.id, "closed")).toHaveLength(0)
+        // Once: a second boot with the input still waiting and no run yet wakes it again, as the first did; a run
+        // since then (its idle marker) ends that.
+        yield* idle(b.session.id)
+        execution.wakes.length = 0
+        yield* service.afterRecovery(yield* service.boot)
+        expect(wakesOf(b.session.id)).toBe(0)
+      }),
+    ),
+  )
+
+// The confusable cases: each has an open-looking input somewhere, and none is a lost wake.
+const negatives = [
+  "a failed Stop commit (the run was interrupted after the admission)",
+  "a run that failed after the admission",
+  "a live Stop intent",
+  "a staged undo",
+  "a task already closed stopped",
+  "an input already read",
+  "a row written after this boot began",
+] as const
+for (const negative of negatives)
+  enabled.live(`Q4n no boot wake for ${negative}`, () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const service = yield* AcfInterlink.Service
+        const sessions = yield* Session.Service
+        const db = (yield* Database.Service).db
+        const bus = yield* Bus.Service
+        // Only for the staged undo: a person's prompt before the task, as the undo's boundary.
+        const boundary = SessionMessage.ID.create()
+        if (negative === "a staged undo") {
+          yield* sessions.prompt({ sessionID: b.session.id, id: boundary, text: "the person's prompt", resume: false })
+          expect(yield* SessionInbox.promote(db, bus, b.session.id, "input")).toBe(1)
+        }
+        const id = yield* waitingTask(a, b)
+        if (negative === "a failed Stop commit (the run was interrupted after the admission)") {
+          // Sean's Stop interrupted the run; its closure failed before it committed, so the task is still open.
+          yield* bus.publish(SessionEvent.Execution.Started, { sessionID: b.session.id })
+          yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID: b.session.id, reason: "user" })
+        }
+        if (negative === "a run that failed after the admission") {
+          yield* bus.publish(SessionEvent.Execution.Started, { sessionID: b.session.id })
+          yield* bus.publish(SessionEvent.Execution.Failed, {
+            sessionID: b.session.id,
+            error: { type: "unknown", message: "audit: provider failed" },
+          })
+        }
+        if (negative === "a live Stop intent")
+          yield* service.order({
+            stopped: (sessionID) => Effect.succeed(sessionID === b.session.id),
+            withLock: (e) => e,
+          })
+        if (negative === "a staged undo")
+          yield* sessions.revert.stage({ sessionID: b.session.id, messageID: boundary, files: false })
+        if (negative === "a task already closed stopped")
           yield* db
             .update(Table)
-            .set({ time_created: Date.now() - 60000 })
+            .set({ state: "stopped", time_closed: 1 })
             .where(eq(Table.id, id))
             .run()
             .pipe(Effect.orDie)
-          if (retained === "pending") {
-            yield* db.delete(SessionInboxTable).where(eq(SessionInboxTable.id, id)).run().pipe(Effect.orDie)
-            yield* db
-              .update(Table)
-              .set({ admitted: "pending", enqueued_seq: null, time_admitted: null })
-              .where(eq(Table.id, id))
-              .run()
-              .pipe(Effect.orDie)
-          }
-          // The tuple left before a wake acquires a native execution claim. No actual process is killed.
-          expect(
-            (yield* db
-              .select({ claim: SessionTable.time_suspended })
-              .from(SessionTable)
-              .where(eq(SessionTable.id, b.session.id))
-              .get()
-              .pipe(Effect.orDie))?.claim,
-          ).toBeNull()
-          execution.wakes.length = 0
-          yield* service.afterRecovery(yield* service.boot)
-          expect((yield* service.row(id))?.state).toBe("open")
-          expect((yield* sessions.inbox(b.session.id)).filter((item) => item.id === id)).toHaveLength(1)
-          expect(execution.wakes.filter((item) => item === b.session.id)).toHaveLength(retained === "pending" ? 1 : 0)
-          expect(yield* notices(id, a.session.id, "closed")).toHaveLength(0)
-          expect((yield* service.view(a.session.id)).sent.items.some((item) => item.id === id)).toBe(true)
-          execution.wakes.length = 0
-          yield* call(a, "interlink", { task: id, prompt: "a later message" })
-          expect(execution.wakes.filter((item) => item === b.session.id)).toHaveLength(1)
-        }),
-      ),
+        if (negative === "an input already read")
+          expect(yield* SessionInbox.promote(db, bus, b.session.id, "input")).toBe(1)
+        if (negative === "a row written after this boot began")
+          yield* db
+            .update(Table)
+            .set({ time_created: Date.now() + 60000 })
+            .where(eq(Table.id, id))
+            .run()
+            .pipe(Effect.orDie)
+        execution.wakes.length = 0
+        yield* service.afterRecovery(yield* service.boot)
+        expect(wakesOf(b.session.id)).toBe(0)
+        expect(yield* notices(id, a.session.id, "closed")).toHaveLength(0)
+      }),
+    ),
   )
+
+// A pending input is the stage's own to re-admit, and that re-admission wakes it: still exactly once.
+enabled.live("Q4p a retained pending input is re-admitted and woken once, not twice", () =>
+  withDir((dir) =>
+    Effect.gen(function* () {
+      const where = yield* location(dir)
+      const a = yield* party(where, "principal")
+      const b = yield* party(where, "principal")
+      const service = yield* AcfInterlink.Service
+      const sessions = yield* Session.Service
+      const db = (yield* Database.Service).db
+      const id = yield* waitingTask(a, b)
+      yield* db.delete(SessionInboxTable).where(eq(SessionInboxTable.id, id)).run().pipe(Effect.orDie)
+      yield* db
+        .update(Table)
+        .set({ admitted: "pending", enqueued_seq: null, time_admitted: null })
+        .where(eq(Table.id, id))
+        .run()
+        .pipe(Effect.orDie)
+      yield* service.afterRecovery(yield* service.boot)
+      expect(wakesOf(b.session.id)).toBe(1)
+      expect((yield* sessions.inbox(b.session.id)).filter((item) => item.id === id)).toHaveLength(1)
+      execution.wakes.length = 0
+      yield* call(a, "interlink", { task: id, prompt: "a later message" })
+      expect(wakesOf(b.session.id)).toBe(1)
+    }),
+  ),
+)
 
 // Q5: a cancel or a Stop decided while the first task's native preparation waits. The decided input fact matches what
 // arrives natively, and a closed first task never wakes its new session. The reply-tool close is OE-01 (end of file).
