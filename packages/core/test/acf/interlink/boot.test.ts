@@ -165,7 +165,7 @@ describe("native Interlink, boot", () => {
       ),
   )
 
-  unbounded.live("a stage past its bound fails open; the after-recovery step re-reads and finishes the work", () =>
+  unbounded.live("a stage past its bound runs on without holding recovery; after recovery waits for it and wakes", () =>
     withDir((dir) =>
       Effect.gen(function* () {
         const where = yield* location(dir)
@@ -175,9 +175,10 @@ describe("native Interlink, boot", () => {
         yield* loseAdmission(b.session.id, id)
         yield* backdate(id)
         const service = yield* AcfInterlink.Service
+        // A zero bound: boot returns at once and the stage it began runs on in its own fiber (MF-02); whether it has
+        // reached the input yet is timing, so only its result after recovery is asserted.
         const boot = yield* service.boot
         expect(boot.complete).toBe(false)
-        expect((yield* rowOf(id))!.admitted).toBe("pending")
         execution.wakes.length = 0
         yield* service.afterRecovery(boot)
         expect((yield* rowOf(id))!.admitted).toBe("admitted")

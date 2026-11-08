@@ -25,11 +25,16 @@ interface Pair {
   recent: Exchange[]
   /** A reset ask is with the user: counted sends between the two are refused until it settles. */
   asking: boolean
+  /**
+   * The run this count belongs to. Every restart of the count (a user-channel reset, an Allow) starts a new run, so a
+   * slot reserved in an earlier run is never refunded from this one (SH-03).
+   */
+  generation: number
 }
 
-/** What a counted send meets at the pair gate. */
+/** What a counted send meets at the pair gate. A pass holds a slot in the run named by `generation`. */
 export type Gate =
-  | { readonly type: "pass" }
+  | { readonly type: "pass"; readonly generation: number }
   | { readonly type: "ask"; readonly count: number; readonly since: number; readonly recent: readonly Exchange[] }
   | { readonly type: "asking" }
   | { readonly type: "rejected" }
@@ -50,6 +55,9 @@ export function make(limit: number) {
   /** An explicit Reject latches the pair for the rest of that sender turn: `pair key` + sender → turn marker. */
   const latches = new Map<string, string>()
   const latch = (pair: string, sender: SessionID) => `${pair}|${sender}`
+  /** Run numbers are never reused, even after a pair is dropped and made again. */
+  const runs = { last: 0 }
+  const run = () => ++runs.last
 
   return {
     limit,
@@ -65,7 +73,7 @@ export function make(limit: number) {
     }): Gate {
       const id = key(input.sender, input.recipient)
       if (latches.get(latch(id, input.sender)) === input.turn) return { type: "rejected" }
-      const pair = pairs.get(id) ?? { count: 0, since: input.at, recent: [], asking: false }
+      const pair = pairs.get(id) ?? { count: 0, since: input.at, recent: [], asking: false, generation: run() }
       pairs.set(id, pair)
       if (pair.asking) return { type: "asking" }
       if (pair.count >= limit) {
@@ -73,31 +81,35 @@ export function make(limit: number) {
         return { type: "ask", count: pair.count, since: pair.since, recent: [...pair.recent] }
       }
       pair.count += 1
-      return { type: "pass" }
+      return { type: "pass", generation: pair.generation }
     },
-    /** The reset ask settled. Allow once starts a new run with this send as its first; Reject latches the turn. */
+    /**
+     * The reset ask settled. Allow once starts a new run with this send as its first, and returns that run, whose slot
+     * the send now holds; Reject latches the turn.
+     */
     settle(input: {
       readonly sender: SessionID
       readonly recipient: SessionID
       readonly turn: string
       readonly at: number
       readonly outcome: "allowed" | "rejected" | "other"
-    }) {
+    }): number | undefined {
       const id = key(input.sender, input.recipient)
       const pair = pairs.get(id)
-      if (pair === undefined) return
+      if (pair === undefined) return undefined
       pair.asking = false
-      if (input.outcome === "allowed") {
-        pair.count = 1
-        pair.since = input.at
-        pair.recent = []
-      }
       if (input.outcome === "rejected") latches.set(latch(id, input.sender), input.turn)
+      if (input.outcome !== "allowed") return undefined
+      pair.count = 1
+      pair.since = input.at
+      pair.recent = []
+      pair.generation = run()
+      return pair.generation
     },
-    /** A passed send that did not happen gives its slot back. */
-    release(sender: SessionID, recipient: SessionID) {
+    /** A passed send that did not happen gives its slot back, only to the run it was taken from. */
+    release(sender: SessionID, recipient: SessionID, generation: number) {
       const pair = pairs.get(key(sender, recipient))
-      if (pair !== undefined && pair.count > 0) pair.count -= 1
+      if (pair !== undefined && pair.generation === generation && pair.count > 0) pair.count -= 1
     },
     /** A counted send that happened: kept for the reset ask's `recent`. */
     record(sender: SessionID, recipient: SessionID, exchange: Exchange) {
@@ -109,7 +121,7 @@ export function make(limit: number) {
     reset(sessionID: SessionID, at: number) {
       for (const [id, pair] of pairs) {
         if (!id.split(" ").includes(sessionID)) continue
-        pairs.set(id, { count: 0, since: at, recent: [], asking: pair.asking })
+        pairs.set(id, { count: 0, since: at, recent: [], asking: pair.asking, generation: run() })
       }
       for (const id of [...latches.keys()]) if (id.split("|")[0].split(" ").includes(sessionID)) latches.delete(id)
     },

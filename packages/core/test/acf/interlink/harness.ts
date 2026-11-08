@@ -28,6 +28,7 @@ import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionStore } from "@opencode/core/session/store"
 import { Tool } from "@opencode/core/tool"
 import { tmpdir } from "../../fixture/tmpdir"
 import { tempGlobalLayer } from "../../fixture/global"
@@ -120,6 +121,25 @@ export const disabled = testEffect(AppNodeBuilder.build(nodes, replacements({}))
 export const withSettings = (settings: Partial<AcfInterlink.Settings>) =>
   testEffect(AppNodeBuilder.build(nodes, replacements({ enabled: true, ...settings })))
 
+/** Rows the native session list returned to its callers, by call: the native row budget, not only what is shown. */
+export const listed: { readonly input: SessionStore.ListInput | undefined; readonly rows: number }[] = []
+const spiedStore = SessionStore.node.mapLayer((layer) =>
+  Layer.effect(
+    SessionStore.Service,
+    Effect.gen(function* () {
+      const real = yield* SessionStore.Service
+      return SessionStore.Service.of({
+        ...real,
+        list: (input) =>
+          real.list(input).pipe(Effect.tap((rows) => Effect.sync(() => listed.push({ input, rows: rows.length })))),
+      })
+    }),
+  ).pipe(Layer.provide(layer)),
+)
+/** An enabled graph whose native session list records what it returns (S01/SH-04). */
+export const spied = testEffect(
+  AppNodeBuilder.build(nodes, [...replacements({ enabled: true }), SessionStore.node.replace(spiedStore)]),
+)
 export const allow = [{ action: "interlink", resource: "*", effect: "allow" }]
 
 /** A project directory with Principal-style agents: `principal` may use Interlink; `plain` and `worker` may not. */

@@ -168,8 +168,14 @@ export const Plugin = {
         },
       })
 
-    /** After any ask, a fresh read of the session and its loaded Location: the selection may have moved meanwhile. */
-    const recheck = Effect.fnUntraced(function* (checked: Effect.Success<ReturnType<typeof target>>) {
+    /**
+     * After any ask, a fresh read of the session and its loaded Location: the selection may have moved meanwhile, and
+     * for a task the recipient may have lost the tool it would return with (D-21; MF-06), as at the first check.
+     */
+    const recheck = Effect.fnUntraced(function* (
+      checked: Effect.Success<ReturnType<typeof target>>,
+      kind: "task" | "message",
+    ) {
       const current = yield* service.session(checked.recipient.id)
       if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(checked.recipient.id))
       const again = yield* service.identify(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
@@ -179,6 +185,13 @@ export const Plugin = {
           : InterlinkIdentity.resources(again.identity.agentID ?? "", again.identity.profile)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
         return yield* fail(InterlinkText.refusal.changed)
+      if (
+        kind === "task" &&
+        !(yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused)))
+      ) {
+        yield* service.replyTool(current.id, false)
+        return yield* fail(InterlinkText.refusal.noReturnTool(current.id))
+      }
       return again.identity
     })
 
@@ -480,7 +493,7 @@ export const Plugin = {
           resetAsk(context, checked.resources),
           (resetAsked) =>
             Effect.gen(function* () {
-              const identityNow = authorizeAsked || resetAsked ? yield* recheck(checked) : checked.identity
+              const identityNow = authorizeAsked || resetAsked ? yield* recheck(checked, kind) : checked.identity
               const receipt = yield* service.deliver({
                 kind,
                 sender,
