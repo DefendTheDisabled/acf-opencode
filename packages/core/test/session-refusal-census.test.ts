@@ -6,6 +6,7 @@ import * as ts from "typescript"
 
 const sites = [
   ["acf/delegation/plugin.ts", 2],
+  ["acf/interlink/plugin.ts", 1],
   ["acf/speed/plugin.ts", 1],
   ["plugin/goal.ts", 1],
   ["plugin/identity.ts", 1],
@@ -118,7 +119,7 @@ test("T-17a actual source census and native lists pin 19 plugins/21 callbacks in
   }
   discovered.sort((a, b) => a[0].localeCompare(b[0], "en"))
   expect(discovered, "T-17 registration drift: update the census, actual activation and refuse/allow controls together").toEqual([...sites])
-  expect(discovered.reduce((sum, item) => sum + item[1], 0)).toBe(17)
+  expect(discovered.reduce((sum, item) => sum + item[1], 0)).toBe(18)
   const internal = await Bun.file(path.join(root, "plugin/internal.ts")).text()
   const pre = ["PlanPlugin.Plugin", "GoalPlugin.Plugin", "...ProviderPlugins", "PatchTool.Plugin", "...OptimizePlugin.Plugins", "VerbosityPlugin.Plugin", "IdentityPlugin.Plugin", "OpenCodeTools.Plugin", "ShellTool.Plugin", "SubagentTool.Plugin", "AcfDelegation.Plugin", "WebSearchTool.Plugin", "WarmingPlugin.Plugin"]
   expect(entries(internal, "pre").filter((entry) => pre.includes(entry))).toEqual(pre)
