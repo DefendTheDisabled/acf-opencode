@@ -1,6 +1,7 @@
 export * as InterlinkStatus from "./status.js"
 
 import { DateTime, Effect } from "effect"
+import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { SessionSchema } from "../../session/schema.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { AcfInterlink } from "./service.js"
@@ -17,9 +18,26 @@ type Session = SessionSchema.Info
 
 export interface Caller {
   readonly sessionID: SessionSchema.ID
-  /** Whether the caller may contact (and so see the workload of) a session: Allow or Ask, never asking. */
-  readonly visible: (session: Session) => Effect.Effect<boolean>
+  /**
+   * Whether the caller may contact (and so see the workload of) a session: Allow or Ask, never asking. Without a
+   * profile only the bare agent resource is evaluated; with one, the full set a send would assert.
+   */
+  readonly visible: (session: Session, profile?: AcfAgentIdentity.Profile) => Effect.Effect<boolean>
 }
+
+/**
+ * Whether a session is visible to the caller, and the identity to show (§2.7, §2.11). A cold target is judged on its
+ * bare agent resource and is never loaded. A loaded target is read in its own Location and judged on the full
+ * resource set a send would assert, its `#alias` included, so a profile the caller may not contact is not listed.
+ */
+const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, caller: Caller, session: Session) {
+  if (!(yield* caller.visible(session))) return undefined
+  if (!(yield* service.live(session))) return { identity: yield* service.stored(session), cold: true }
+  const read = yield* service.inspect(session).pipe(Effect.option)
+  const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
+  if (identity.profile.state === "known" && !(yield* caller.visible(session, identity.profile))) return undefined
+  return { identity, cold: false }
+})
 
 export interface Input {
   readonly mode?: "session" | "active" | "task" | "report"
@@ -121,11 +139,15 @@ const one = Effect.fnUntraced(function* (
 ) {
   const session = yield* service.session(id as SessionSchema.ID)
   if (session === undefined) return [`${id}: no such session`]
-  if (session.id !== caller.sessionID && !(yield* caller.visible(session))) return [`${id}: not visible`]
+  const seen =
+    session.id === caller.sessionID
+      ? { identity: yield* service.stored(session) }
+      : yield* reach(service, caller, session)
+  if (seen === undefined) return [`${id}: not visible`]
   const state = running.has(session.id) ? "running" : session.outcome === "interrupted" ? "stopped" : "idle"
   const view = yield* service.view(session.id, { limit: OPEN_LIMIT })
   return [
-    `${InterlinkIdentity.label(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))}${session.parentID === undefined ? "" : ` · subagent of ${session.parentID}`}`,
+    `${InterlinkIdentity.label(seen.identity)} · ${state} · last activity ${ago(now, updated(session))}${session.parentID === undefined ? "" : ` · subagent of ${session.parentID}`}`,
     ...tasks(
       "Open tasks it holds",
       view.held,
@@ -152,15 +174,16 @@ const active = Effect.fnUntraced(function* (
         )
   if (input.project !== undefined && project === undefined) return [`No project ${input.project}.`]
   const inProject = (session: Session) => project === undefined || session.projectID === project.id
+  /** The session's line, or undefined when the caller may not contact it. */
   const describe = Effect.fnUntraced(function* (session: Session, state: string) {
-    if (!(yield* service.live(session)))
-      return `- ${InterlinkIdentity.label(yield* service.stored(session))} · ${state} · last activity ${ago(now, updated(session))} · profile not verified (project not loaded)`
-    const read = yield* service.inspect(session).pipe(Effect.option)
-    const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
+    const seen = yield* reach(service, caller, session)
+    if (seen === undefined) return undefined
+    const identity = seen.identity
     // An unknown profile is shown with its reason. A loaded project whose plugin or configuration scan is incomplete
     // (CP-102's inventory guard) reads catalog-unavailable: told apart from a cold one, which is never loaded here.
-    const profile =
-      identity.profile.state === "known"
+    const profile = seen.cold
+      ? " · profile not verified (project not loaded)"
+      : identity.profile.state === "known"
         ? ` · profile ${identity.profile.alias}`
         : identity.profile.state === "unknown"
           ? identity.profile.reason === "catalog-unavailable"
@@ -174,11 +197,7 @@ const active = Effect.fnUntraced(function* (
     (session) => session.parentID === undefined && session.id !== caller.sessionID && inProject(session),
   )
   const runningIDs = new Set(running.map((session) => session.id))
-  const runningLines = yield* Effect.forEach(running, (session) =>
-    caller
-      .visible(session)
-      .pipe(Effect.flatMap((ok) => (ok ? describe(session, "running") : Effect.succeed(undefined)))),
-  )
+  const runningLines = yield* Effect.forEach(running, (session) => describe(session, "running"))
   // Then at most IDLE_CANDIDATES top-level rows, newest first; running roots take slots and are skipped.
   const candidates = yield* service.roots({
     ...(project === undefined ? {} : { project: project.id }),
@@ -188,8 +207,8 @@ const active = Effect.fnUntraced(function* (
   for (const session of candidates) {
     if (idle.length >= IDLE_LIMIT) break
     if (runningIDs.has(session.id) || session.id === caller.sessionID || session.parentID !== undefined) continue
-    if (!(yield* caller.visible(session))) continue
-    idle.push(yield* describe(session, "idle"))
+    const line = yield* describe(session, "idle")
+    if (line !== undefined) idle.push(line)
   }
   const shown = runningLines.filter((line) => line !== undefined)
   return [
@@ -231,7 +250,7 @@ const task = Effect.fnUntraced(function* (service: AcfInterlink.Interface, calle
     `Task ${row.id}: ${row.state}${row.reason === null ? "" : ` (${row.reason})`}`,
     `Caller: ${row.sender_identity ? InterlinkIdentity.label(row.sender_identity) : (row.sender_session ?? "unknown")}`,
     `Recipient: ${row.recipient_session}`,
-    `Opened ${ago(now, row.time_created)}${row.time_closed === null ? "" : ` · closed ${ago(now, row.time_closed)}`} · input ${row.admitted} · follow-ups ${row.followups}${row.ends === null ? "" : ` · turns ended before return ${row.ends}`}`,
+    `Opened ${ago(now, row.time_created)}${row.time_closed === null ? "" : ` · closed ${ago(now, row.time_closed)}`} · input ${row.admitted} · follow-ups ${row.followups}${row.ends === null ? "" : row.state === "returned" ? ` · turns ended before return ${row.ends}` : ` · turns ended ${row.ends}`}${row.models === null ? "" : ` · recipient model ${group(row.models)}`}`,
     "",
     "Prompt:",
     prompt ?? "original text removed (undo or deletion)",
@@ -248,39 +267,58 @@ const median = (values: readonly number[]) => {
   return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
 }
 
-/** §2.12 `report`, by the model acting at the return or close. */
+/** A task's model group: its recipient's one model in the task's window, "mixed" when several served, or unknown. */
+const group = (models: readonly string[] | null) =>
+  models === null || models.length === 0
+    ? "unknown model"
+    : models.length === 1
+      ? models[0]
+      : `mixed (${models.join(", ")})`
+
+/** `ends:tasks` pairs, fewest turn ends first. */
+const distribution = (values: readonly (number | null)[]) => {
+  const counts = new Map<number, number>()
+  for (const value of values) if (value !== null) counts.set(value, (counts.get(value) ?? 0) + 1)
+  if (counts.size === 0) return "n/a"
+  return [...counts]
+    .toSorted((a, b) => a[0] - b[0])
+    .map(([count, tasks]) => `${count}:${tasks}`)
+    .join(" ")
+}
+
+/**
+ * §2.12 `report`, by the recipient's model over each task's window: did that model return explicitly, or let its turns
+ * end without a return? Grouping is one pass with one bucket per model.
+ */
 const report = Effect.fnUntraced(function* (service: AcfInterlink.Interface) {
-  const rows = yield* service.closedTasks()
+  const rows = yield* service.measurements()
   if (rows.length === 0) return ["No Interlink tasks recorded."]
-  const groups = new Map<string, typeof rows>()
+  const groups = new Map<string, AcfInterlink.Measurement[]>()
   for (const row of rows) {
-    const model = row.models?.at(-1) ?? "unknown model"
-    groups.set(model, [...(groups.get(model) ?? []), row])
+    const key = group(row.models)
+    const bucket = groups.get(key)
+    if (bucket === undefined) groups.set(key, [row])
+    else bucket.push(row)
   }
   return [...groups].flatMap(([model, list]) => {
     const returned = list.filter((row) => row.state === "returned")
-    const times = returned.flatMap((row) => (row.time_closed === null ? [] : [row.time_closed - row.time_created]))
-    const middle = median(times)
-    const never = list.filter((row) => row.state === "closed" || row.state === "open")
+    const middle = median(returned.flatMap((row) => (row.closed === null ? [] : [row.closed - row.created])))
+    const never = list.filter((row) => row.state === "closed")
     const reasons = new Map<string, number>()
-    for (const row of never)
-      reasons.set(row.reason ?? row.state ?? "open", (reasons.get(row.reason ?? row.state ?? "open") ?? 0) + 1)
-    const ends = new Map<number, number>()
-    for (const row of returned) if (row.ends !== null) ends.set(row.ends, (ends.get(row.ends) ?? 0) + 1)
+    for (const row of never) reasons.set(row.reason ?? "closed", (reasons.get(row.reason ?? "closed") ?? 0) + 1)
+    const unanswered = list.filter((row) => row.state !== "returned" && row.state !== "open")
+    const open = list.filter((row) => row.state === "open")
     return [
       `${model}: ${list.length} task(s)`,
       `- returned without a follow-up: ${returned.filter((row) => row.followups === 0).length}; after one or more: ${returned.filter((row) => row.followups > 0).length}`,
       `- never returned: ${never.length}${never.length === 0 ? "" : ` (${[...reasons].map(([reason, count]) => `${reason} ${count}`).join(", ")})`}`,
-      `- cancelled: ${list.filter((row) => row.state === "cancelled").length}; stopped: ${list.filter((row) => row.state === "stopped").length}`,
+      `- cancelled: ${list.filter((row) => row.state === "cancelled").length}; stopped: ${list.filter((row) => row.state === "stopped").length}; open: ${open.length}`,
       `- median time to return: ${middle === undefined ? "n/a" : `${Math.round(middle / 1000)}s`}`,
-      `- turns ended before return: ${
-        ends.size === 0
-          ? "n/a"
-          : [...ends]
-              .toSorted((a, b) => a[0] - b[0])
-              .map(([count, tasks]) => `${count}:${tasks}`)
-              .join(" ")
-      }`,
+      `- turns ended before return: ${distribution(returned.map((row) => row.ends))}`,
+      `- turns ended in tasks closed without a return: ${distribution(unanswered.map((row) => row.ends))}`,
+      ...(open.length === 0
+        ? []
+        : [`- turns ended so far in open tasks: ${distribution(open.map((row) => row.ends))}`]),
     ]
   })
 })

@@ -11,7 +11,24 @@ import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { toolDefinitions } from "../../lib/tool"
-import { call, disabled, enabled, execution, location, metadata, party, scope, text, withDir } from "./harness"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionMessageTable } from "@opencode/core/session/sql"
+import { eq } from "drizzle-orm"
+import {
+  call,
+  disabled,
+  enabled,
+  endStep,
+  execution,
+  idle,
+  location,
+  metadata,
+  party,
+  scope,
+  step,
+  text,
+  withDir,
+} from "./harness"
 
 const Table = InterlinkSql.InterlinkTable
 
@@ -172,8 +189,35 @@ describe("native Interlink, slice A1", () => {
           expect(yield* promote(b.session.id)).toBe(1)
           execution.wakes.length = 0
 
-          // Final text alone delivers nothing and closes nothing (proof 1).
+          // Final text alone delivers nothing and closes nothing (proof 1): the recipient writes a final answer as
+          // text and ends its turn, as a model relapsing to turn-end text would.
+          const bus = yield* Bus.Service
+          const final = yield* step(b.session.id, "principal")
+          yield* bus.publish(SessionEvent.Text.Started, {
+            sessionID: b.session.id,
+            assistantMessageID: final,
+            ordinal: 0,
+          })
+          yield* bus.publish(SessionEvent.Text.Ended, {
+            sessionID: b.session.id,
+            assistantMessageID: final,
+            ordinal: 0,
+            text: "Here is the finished work, as final text.",
+          })
+          yield* endStep(b.session.id, final)
+          yield* idle(b.session.id)
+          const written = yield* Database.Service.use(({ db }) =>
+            db
+              .select({ data: SessionMessageTable.data })
+              .from(SessionMessageTable)
+              .where(eq(SessionMessageTable.id, final))
+              .get()
+              .pipe(Effect.orDie),
+          )
+          expect(JSON.stringify(written?.data)).toContain("Here is the finished work, as final text.")
           expect(yield* inbox(a.session.id)).toHaveLength(0)
+          expect((yield* rows()).find((row) => row.id === taskID)!.state).toBe("open")
+          execution.wakes.length = 0
 
           const returned = yield* call(b, "interlink", { kind: "return", task: taskID, prompt: "done" })
           expect(returned.status).toBe("completed")

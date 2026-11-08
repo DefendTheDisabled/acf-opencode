@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect } from "bun:test"
 import { Deferred, Effect } from "effect"
 import { eq } from "drizzle-orm"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -78,9 +79,9 @@ describe("native Interlink, session_status (§2.7)", () => {
             yield* call(b, "interlink", { kind: "return", task: id, prompt: `done ${index}` })
             tasks.push(id)
           }
-          // Thirty subagent sessions, one of them running: an ICM-scale family in miniature.
+          // Three hundred subagent sessions, one of them running: an ICM-scale family.
           const children: Session.ID[] = []
-          for (const index of Array.from({ length: 30 }, (_, i) => i))
+          for (const index of Array.from({ length: 300 }, (_, i) => i))
             children.push(
               (yield* sessions.create({
                 parentID: a.session.id,
@@ -88,7 +89,7 @@ describe("native Interlink, session_status (§2.7)", () => {
                 title: `child ${index}`,
               })).id,
             )
-          const running = children[29]
+          const running = children[299]
           execution.running.add(running)
           // Everything days old: the tasks two days ago, the children from five days back, the newest first.
           const now = Date.now()
@@ -101,7 +102,7 @@ describe("native Interlink, session_status (§2.7)", () => {
           for (const [index, child] of children.entries())
             yield* db
               .update(SessionTable)
-              .set({ time_updated: now - (5 + 30 - index) * DAY })
+              .set({ time_updated: now - (5 + 300 - index) * DAY })
               .where(eq(SessionTable.id, child))
               .run()
               .pipe(Effect.orDie)
@@ -113,8 +114,11 @@ describe("native Interlink, session_status (§2.7)", () => {
           expect(finished.slice(0, 4).every((line) => line.startsWith("- task "))).toBe(true)
           expect(finished.slice(4).every((line) => line.startsWith("- subagent "))).toBe(true)
           expect(own).not.toContain(running)
-          for (const child of children.slice(23, 29)) expect(own).toContain(child)
-          expect(own).not.toContain(children[22])
+          for (const child of children.slice(293, 299)) expect(own).toContain(child)
+          expect(own).not.toContain(children[292])
+          // What reaches Interlink is bounded too: ten children, though three hundred exist.
+          const service = yield* AcfInterlink.Service
+          expect(yield* service.children(a.session.id, 10)).toHaveLength(10)
           expect(own).toContain("2d ago")
 
           // `session <ID>` gives another session the same capped list.
@@ -122,6 +126,76 @@ describe("native Interlink, session_status (§2.7)", () => {
           expect(section(other, "Recently finished")).toHaveLength(10)
           expect(other).toContain(" · idle")
         }),
+      ),
+  )
+
+  enabled.live(
+    "active shows every running top-level session, then at most 10 idle of at most 100 candidates; project filter",
+    () =>
+      withDir((dir) =>
+        withDir((other) =>
+          Effect.gen(function* () {
+            // The caller may contact principal sessions but not plain ones.
+            const where = yield* location(dir, {
+              agents: {
+                ...configuration.agents,
+                principal: {
+                  ...configuration.agents.principal,
+                  permissions: [
+                    { action: "interlink", resource: "*", effect: "allow" },
+                    { action: "interlink", resource: "plain", effect: "deny" },
+                  ],
+                },
+              },
+            })
+            const elsewhere = yield* location(other)
+            const a = yield* party(where, "principal")
+            const sessions = yield* Session.Service
+            const { db } = yield* Database.Service
+            const now = Date.now()
+            const root = (location: typeof where, agent: string, age: number) =>
+              Effect.gen(function* () {
+                const session = yield* sessions.create({ location, agent: Agent.ID.make(agent) })
+                yield* db
+                  .update(SessionTable)
+                  .set({ time_updated: now - age })
+                  .where(eq(SessionTable.id, session.id))
+                  .run()
+                  .pipe(Effect.orDie)
+                return session.id
+              })
+            // A burst of 40 running roots, the newest rows, at the measured v1 maximum (opencode-pr:2220).
+            const running: string[] = []
+            for (const index of Array.from({ length: 40 }, (_, i) => i)) {
+              const id = yield* root(where, "principal", 1_000 + index)
+              execution.running.add(id)
+              running.push(id)
+            }
+            // 100 idle roots the caller may not contact fill the candidate budget; 5 contactable ones are older.
+            for (const index of Array.from({ length: 100 }, (_, i) => i)) yield* root(where, "plain", DAY + index)
+            const old: string[] = []
+            for (const index of [1, 2, 3, 4, 5]) old.push(yield* root(where, "principal", 30 * DAY + index))
+            // Another project's idle roots, for the filter.
+            const far: string[] = []
+            for (const index of [1, 2, 3]) far.push(yield* root(elsewhere, "principal", 2 * DAY + index))
+
+            const active = text(yield* call(a, "session_status", { mode: "active" }))
+            // The running set is never truncated: all 40, though the idle cap is 10.
+            expect(active).toContain("Running contactable sessions: 40")
+            for (const id of running) expect(active).toContain(id)
+            // The idle budget is spent on rows it may not show; the older contactable ones are pointed elsewhere.
+            for (const id of old) expect(active).not.toContain(id)
+            expect(active).toContain("Older contactable sessions may exist")
+            expect(active).not.toContain("- plain")
+
+            const filtered = text(yield* call(a, "session_status", { mode: "active", project: other }))
+            expect(filtered).toContain("Running contactable sessions: 0")
+            expect(filtered).toContain("Most recently active idle sessions: 3")
+            for (const id of far) expect(filtered).toContain(id)
+            for (const id of running) expect(filtered).not.toContain(id)
+            expect(filtered).not.toContain("Older contactable sessions may exist")
+          }),
+        ),
       ),
   )
 

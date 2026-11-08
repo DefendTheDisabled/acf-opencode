@@ -329,7 +329,7 @@ export const Plugin = {
       // L-076: a re-executed tool call finds the row its first execution wrote, and finishes that admission.
       const earlier = yield* service.byCall(ref)
       if (earlier !== undefined) {
-        const receipt = yield* service.resume(earlier)
+        const receipt = yield* service.resume(earlier).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         return accepted(receipt, context.sessionID, receipt.recipient)
       }
       const caller = yield* service.session(context.sessionID)
@@ -485,10 +485,16 @@ export const Plugin = {
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
       const text = yield* InterlinkStatus.render(service, input, {
         sessionID: context.sessionID,
-        visible: (session) =>
+        // The bare agent for a cold target; the full set, `#alias` included, once its profile is read (§2.7, A1-01).
+        visible: (session, profile) =>
           session.agent === undefined
             ? Effect.succeed(true)
-            : contactable(context, [InterlinkIdentity.resource(session.agent)]),
+            : contactable(
+                context,
+                profile === undefined
+                  ? [InterlinkIdentity.resource(session.agent)]
+                  : InterlinkIdentity.resources(session.agent, profile),
+              ),
       })
       return { output: text, content: text, metadata: { title: "session_status" } }
     })

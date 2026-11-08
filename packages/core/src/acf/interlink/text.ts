@@ -104,6 +104,8 @@ export const refusal = {
   cancelAlone: "Cancel is used alone: give only cancel, and optionally prompt as a reason.",
   callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
   recipientGone: (sessionID: string) => `${sessionID} no longer exists.`,
+  withdrawn: (id: string, sessionID: string) =>
+    `${id} to ${sessionID} was withdrawn before it was read (cancelled, stopped or withdrawn by the user); it is not delivered.`,
   unavailable: (sessionID: string) => `The project of ${sessionID} cannot be loaded; Interlink cannot reach it now.`,
   stopping: "The recipient is being stopped by the user; send again in a moment.",
   prompt: "A task, return or message needs a prompt.",
