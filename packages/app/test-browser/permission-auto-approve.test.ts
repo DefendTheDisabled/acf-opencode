@@ -91,3 +91,23 @@ test("only the exchange-limit question is withheld", () => {
   for (const action of ["interlink", "shell", "edit", "subagent", "external_directory", "mcp_query"])
     expect(permissionAutoAnswered(action)).toBe(true)
 })
+
+// The project avatar and the titlebar inbox share this attention state (shell/titlebar/inbox-model.ts uses it too).
+test("auto-approve hides the requests it answers from the attention state, not the Interlink limit question", async () => {
+  const { sessionRequests } = await import("@/shell/layout/project-avatar-state")
+  const session = { id: "ses_a", projectID: "prj", location: { directory: "/project" } }
+  const data = (pending: PermissionRequest[]) =>
+    ({
+      session: {
+        get: () => session,
+        family: () => [],
+        list: () => [session],
+        permission: { list: () => pending },
+        form: { list: () => [] },
+      },
+    }) as never
+  expect(sessionRequests(data([request("per_1", "shell")]), "ses_a", true, false).permission).toBe(true)
+  expect(sessionRequests(data([request("per_1", "shell")]), "ses_a", true, true).permission).toBe(false)
+  expect(sessionRequests(data([request("per_1", "interlink_reset")]), "ses_a", true, true).permission).toBe(true)
+  expect(sessionRequests(data([request("per_1", "interlink_reset")]), "ses_a", false, true).permission).toBe(true)
+})

@@ -14,6 +14,7 @@ import type { createNotificationCoordinator } from "@/shell/notifications/coordi
 import { ServerConnection } from "@/runtime/server/registry"
 import { sessionIDHasOpenTab, useTabs } from "@/shell/tabs/tabs"
 import { useServer } from "@/runtime/server/current"
+import { permissionAutoAnswered } from "@/session/requests/auto-approve"
 
 type NotificationTabs = Pick<ReturnType<typeof useTabs>, "addSessionTab" | "rememberSessionRoute" | "select">
 
@@ -312,9 +313,15 @@ export function createServerNotificationState(input: {
 
       if (kind !== "permission") return input.data.session.form.list(sessionID)?.some((form) => form.id === requestID)
 
-      if (settings.permissions.autoApproves(projectSettingsKey(input.sdk.scope, session.projectID))) return false
+      const request = input.data.session.permission.list(sessionID)?.find((item) => item.id === requestID)
 
-      return input.data.session.permission.list(sessionID)?.some((request) => request.id === requestID)
+      if (!request) return false
+
+      // ACF CP-ocp-104 §2.4: auto-approve silences only the requests it answers; the Interlink limit question alerts.
+      return !(
+        permissionAutoAnswered(request.action) &&
+        settings.permissions.autoApproves(projectSettingsKey(input.sdk.scope, session.projectID))
+      )
     }
 
     if (!pending()) return

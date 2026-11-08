@@ -2,6 +2,7 @@ import { createMemo, type Accessor } from "solid-js"
 import type { SessionInfo } from "@opencode/client/promise"
 import { useGlobal, useServerCtx } from "@/runtime/server/runtime"
 import { sessionPermissionRequest, sessionFormRequest } from "@/session/requests/session-request-tree"
+import { permissionAutoAnswered } from "@/session/requests/auto-approve"
 import { ServerConnection } from "@/runtime/server/registry"
 import { projectSettingsKey, useSettings } from "@/settings/model"
 
@@ -64,7 +65,13 @@ export function sessionRequests(data: ServerData, sessionId: string, root: boole
     : data.session.list()
 
   return {
-    permission: !autoApprove && !!sessionPermissionRequest(sessions, data.session.permission.list, sessionId),
+    // ACF CP-ocp-104 §2.4: auto-approve hides only the requests it answers; the Interlink limit question still shows.
+    permission: !!sessionPermissionRequest(
+      sessions,
+      data.session.permission.list,
+      sessionId,
+      autoApprove ? (request) => !permissionAutoAnswered(request.action) : undefined,
+    ),
     form: !!sessionFormRequest(sessions, data.session.form.list, sessionId),
   }
 }
