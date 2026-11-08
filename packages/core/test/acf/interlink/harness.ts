@@ -1,0 +1,220 @@
+// Native Interlink (CP-ocp-103) through the real host: the real AppNodeBuilder graph with the AcfInterlink global node,
+// every Location's real plugin host, permission service, tool registry and session/inbox machinery. The plugin is
+// registered through the host's SDK channel until its internal-list registration lands with the late seams (plan rule
+// 4); it receives exactly the services an internal plugin does. Only execution is faked, to observe wakes.
+import path from "path"
+import { Effect, Layer, Schema } from "effect"
+import { Money } from "@opencode/schema/money"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Global } from "@opencode/util/global"
+import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { AcfInterlinkPlugin } from "@opencode/core/acf/interlink/plugin"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
+import { Job } from "@opencode/core/job"
+import { KV } from "@opencode/core/kv"
+import { Location } from "@opencode/core/location"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Model } from "@opencode/core/model"
+import { Plugin } from "@opencode/core/plugin"
+import { SdkPlugins } from "@opencode/core/plugin/sdk"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionMessage } from "@opencode/core/session/message"
+import { Tool } from "@opencode/core/tool"
+import { tmpdir } from "../../fixture/tmpdir"
+import { tempGlobalLayer } from "../../fixture/global"
+import { offlineModels } from "../../fixture/models"
+import { testEffect } from "../../lib/effect"
+import { executeTool } from "../../lib/tool"
+
+export const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+export const ref = (input: string) => Model.Ref.parse(input)
+
+/** Sessions the fake executor reports as running, and every wake it received, in order. */
+export const execution = { running: new Set<string>(), wakes: [] as string[] }
+
+const executionNode = makeGlobalNode({
+  service: SessionExecution.Service,
+  layer: Layer.succeed(
+    SessionExecution.Service,
+    SessionExecution.Service.of({
+      active: Effect.sync(() => new Set([...execution.running].map((id) => Session.ID.make(id)))),
+      isActive: (sessionID) => Effect.sync(() => execution.running.has(sessionID)),
+      isStopping: () => Effect.succeed(false),
+      closing: () => Effect.succeed(Effect.void),
+      resume: () => Effect.void,
+      wake: (sessionID) =>
+        Effect.sync(() => {
+          execution.wakes.push(sessionID)
+        }),
+      interrupt: () => Effect.succeed(false),
+      awaitIdle: () => Effect.void,
+    }),
+  ),
+  deps: [],
+})
+
+/**
+ * Registers the real plugin through the host's SDK channel, with the services an internal plugin receives: the global
+ * AcfInterlink service and the activating Location's own Agent and Permission services (`PluginInternal.list` picks
+ * them from the Location the same way). Internal-list registration is a late seam (plan rule 4).
+ */
+const installed = new WeakSet<object>()
+export const install = Effect.fn("InterlinkTest.install")(function* () {
+  const sdk = yield* SdkPlugins.Service
+  if (installed.has(sdk)) return
+  installed.add(sdk)
+  const service = yield* AcfInterlink.Service
+  const locations = yield* LocationServiceMap.Service
+  const plugin = AcfInterlinkPlugin.Plugin
+  yield* sdk.register({
+    id: plugin.id,
+    effect: (host) =>
+      plugin.effect(host).pipe(
+        Effect.provide(
+          locations.get(
+            Location.Ref.make({
+              directory: host.location.directory,
+              ...(host.location.workspaceID === undefined ? {} : { workspaceID: host.location.workspaceID }),
+            }),
+          ),
+        ),
+        Effect.provideService(AcfInterlink.Service, service),
+        Effect.orDie,
+      ),
+  })
+})
+
+const nodes = LayerNode.group([
+  Database.node,
+  Bus.node,
+  Job.node,
+  KV.node,
+  Session.node,
+  SessionExecution.node,
+  LocationServiceMap.node,
+  SdkPlugins.node,
+  AcfInterlink.node,
+])
+
+const replacements = (settings: Partial<AcfInterlink.Settings>) =>
+  [
+    SessionExecution.node.replace(executionNode),
+    Global.node.replace(tempGlobalLayer),
+    offlineModels,
+    AcfInterlink.node.replace(AcfInterlink.configured(settings)),
+  ] satisfies LayerNode.Replacements
+
+export const enabled = testEffect(AppNodeBuilder.build(nodes, replacements({ enabled: true })))
+export const disabled = testEffect(AppNodeBuilder.build(nodes, replacements({})))
+
+export const allow = [{ action: "interlink", resource: "*", effect: "allow" }]
+
+/** A project directory with Principal-style agents: `principal` may use Interlink; `plain` and `worker` may not. */
+export const configuration = {
+  agents: {
+    principal: { mode: "primary", model: "test/parent", permissions: allow },
+    plain: { mode: "primary", model: "test/parent" },
+    worker: { mode: "subagent", model: "test/parent", permissions: allow },
+    secret: { mode: "primary", hidden: true, model: "test/parent", permissions: allow },
+  },
+}
+
+export const withDir = <A, E, R>(body: (dir: string) => Effect.Effect<A, E, R>) =>
+  Effect.acquireRelease(
+    Effect.promise(() => tmpdir()),
+    (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+  ).pipe(Effect.flatMap((dir) => body(dir.path)))
+
+/** A loaded Location with `configuration` and its plugins activated. */
+export const location = Effect.fn("InterlinkTest.location")(function* (dir: string, config: unknown = configuration) {
+  yield* install()
+  yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config)))
+  return Location.Ref.make({ directory: AbsolutePath.make(dir) })
+})
+
+export const scope = Effect.fn("InterlinkTest.scope")(function* (session: Session.Info) {
+  const locations = yield* LocationServiceMap.Service
+  const scoped = locations.get(session.location)
+  yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(scoped))
+  return scoped
+})
+
+/** A top-level session with a recorded issuing response, as a running turn would have. */
+export const party = Effect.fn("InterlinkTest.party")(function* (where: Location.Ref, agent: string) {
+  const sessions = yield* Session.Service
+  const session = yield* sessions.create({ location: where, agent: Agent.ID.make(agent), model: ref("test/parent") })
+  const scoped = yield* scope(session)
+  const registry = yield* Tool.Service.pipe(Effect.provide(scoped))
+  return { session, scoped, registry, agent }
+})
+
+export type Party = Effect.Success<ReturnType<typeof party>>
+
+/** An assistant step in the session: the issuing response a tool call belongs to. */
+export const step = Effect.fn("InterlinkTest.step")(function* (
+  sessionID: Session.ID,
+  agent: string,
+  model = "test/parent",
+) {
+  const bus = yield* Bus.Service
+  const assistantMessageID = SessionMessage.ID.create()
+  yield* bus.publish(SessionEvent.Step.Started, {
+    sessionID,
+    assistantMessageID,
+    agent: Agent.ID.make(agent),
+    model: ref(model),
+    started: 0,
+  })
+  return assistantMessageID
+})
+
+export const endStep = Effect.fn("InterlinkTest.endStep")(function* (
+  sessionID: Session.ID,
+  assistantMessageID: SessionMessage.ID,
+) {
+  const bus = yield* Bus.Service
+  yield* bus.publish(SessionEvent.Step.Ended, {
+    sessionID,
+    assistantMessageID,
+    finish: "stop",
+    cost: Money.USD.zero,
+    tokens,
+  })
+})
+
+let calls = 0
+
+/** Calls an Interlink tool as the party's agent, from a fresh issuing response unless one is given. */
+export const call = Effect.fn("InterlinkTest.call")(function* (
+  from: Party,
+  name: "interlink" | "session_status",
+  input: Record<string, unknown>,
+  options: { readonly messageID?: SessionMessage.ID; readonly id?: string } = {},
+) {
+  const messageID = options.messageID ?? (yield* step(from.session.id, from.agent))
+  return yield* executeTool(from.registry, {
+    sessionID: from.session.id,
+    agent: Agent.ID.make(from.agent),
+    messageID,
+    call: { type: "tool-call", id: options.id ?? `call_${++calls}`, name, input },
+  })
+})
+
+export const text = (result: { readonly output?: unknown; readonly error?: { readonly message?: string } }) =>
+  typeof result.output === "string" ? result.output : (result.error?.message ?? "")
+
+export const metadata = (result: { readonly metadata?: Record<string, unknown> }) =>
+  Schema.decodeUnknownSync(
+    Schema.Struct({
+      id: Schema.String,
+      recipient: Schema.String,
+      acf_interlink: Schema.Struct({ sessions: Schema.Array(Schema.String) }),
+    }),
+  )(result.metadata)

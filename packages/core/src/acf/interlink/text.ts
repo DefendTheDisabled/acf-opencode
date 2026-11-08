@@ -1,0 +1,148 @@
+export * as InterlinkText from "./text.js"
+
+// Model-facing text for native Interlink (CP-ocp-103 §2.2). It defines the system and does not coach; CP-ocp-105's
+// D1 review owns the final wording.
+
+export const name = "interlink"
+export const statusName = "session_status"
+/** The permission action both tools register under, and the pair-limit reset ask's action. */
+export const action = "interlink"
+export const resetAction = "interlink_reset"
+
+export const description = [
+  "Send tasks, returns and messages to other top-level OpenCode sessions on this server.",
+  "",
+  'A "task" asks the recipient for work and an answer. The call returns at once with the task\'s ID and a receipt that the input was accepted; it never waits for the work. The recipient may do the work, delegate it or decline it, and answers with a "return" citing the task.',
+  'Every task you hold is answered with kind "return". Your final text is not delivered to an Interlink caller. The first return closes the task.',
+  'A "message" (the default kind) sends text without asking for work. It may cite a task, and then goes to that task\'s other party.',
+  '"cancel" withdraws a task you sent.',
+  "Returns and messages start an idle recipient. A new task waits until the recipient's current turn ends.",
+  "Interlink connects top-level sessions only. A subagent session can neither send nor receive it, and reports to its parent session.",
+  "session_status shows the sessions you may contact and the tasks you hold and have sent.",
+].join("\n")
+
+/** The description with the agents the caller is not denied: the agents a new session may run (§2.2). */
+export const withCatalog = (
+  entries: ReadonlyArray<{ readonly id: string; readonly description?: string; readonly profiles: readonly string[] }>,
+) =>
+  entries.length === 0
+    ? description
+    : [
+        description,
+        "",
+        "Agents you may contact or start a session with:",
+        ...entries.map(
+          (entry) =>
+            `- ${entry.id}${entry.profiles.length === 0 ? "" : ` (profiles: ${entry.profiles.join(", ")})`}${entry.description ? `: ${entry.description}` : ""}`,
+        ),
+      ].join("\n")
+
+export const field = {
+  kind: 'What to send: "message" (default), "task" or "return".',
+  sessionID:
+    "The recipient: an existing top-level session other than yours. Omit it for a return, for a message citing a task, and when starting a new session.",
+  target_project:
+    'Task only: start a new top-level session in this project (its ID, name or directory) instead of contacting an existing one. Requires "agent".',
+  agent: "Task only, with target_project: the agent the new session runs.",
+  model_profile: "Task only, with target_project: the agent's model profile alias for the new session.",
+  model:
+    "Task only, with target_project: a provider/model reference for an agent without model profiles. Use only when the user explicitly asked for that model.",
+  task: "The task this concerns. Required for a return; optional for a message.",
+  prompt: "The body, delivered in full. For a cancel, an optional reason.",
+  delivery:
+    '"steer" enters the recipient\'s ongoing work between its model steps; "queue" waits until its current turn ends. Default: queue for a task, steer for a message or return.',
+  description: "A short label for the card the recipient and the user see.",
+  cancel: "Cancel a task you sent, by its ID. Use it alone; prompt may give a reason.",
+}
+
+export const status = {
+  description: [
+    "Live state of sessions and their Interlink tasks, not history. For older sessions and transcripts, use SAMS's session tools or an exact session ID.",
+    "",
+    "With no mode: your open tasks, held and sent, your running subagent work, and the 10 items you most recently finished.",
+    '"session": the same for the sessions you name, where you may see them.',
+    '"active": contactable top-level sessions running now, then the 10 most recently active idle ones.',
+    '"task": one Interlink task: its record, its prompt and its return, to the two parties only.',
+    '"report": measurement of returned and unreturned tasks.',
+  ].join("\n"),
+  field: {
+    mode: 'One of "session", "active", "task" or "report". Omit for your own view.',
+    sessionIDs: 'For "session": the sessions to show.',
+    project: 'For "active": only sessions in this project (its ID, name or directory).',
+    task: 'For "task": the task or call ID to look up.',
+  },
+}
+
+export const refusal = {
+  subagentSender:
+    "Interlink connects top-level sessions. This session is a subagent: report to your parent session, which can contact peers.",
+  subagentRecipient: (sessionID: string) =>
+    `${sessionID} is a subagent session. Interlink connects top-level sessions; contact the top-level session it belongs to.`,
+  self: "A session cannot send Interlink input to itself.",
+  unknown: (sessionID: string) =>
+    `No session ${sessionID} exists. Use session_status to find sessions you may contact.`,
+  unknownAgent: (sessionID: string, agent: string) =>
+    `${sessionID} runs agent "${agent}", which no longer exists in its project; new contact with it is refused.`,
+  denied: (sessionID: string) => `Permission denied: you may not contact ${sessionID}.`,
+  noReturnTool: (sessionID: string) =>
+    `${sessionID} cannot use Interlink, so it could never return a task. Send a message instead, or contact another session.`,
+  profileUnknown: (sessionID: string, reason: string) =>
+    `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+  changed: "The target's agent or profile changed while waiting for your answer; send again.",
+  evidence: (reason: string) => `This call's sender cannot be identified: ${reason}.`,
+  target: "Give exactly one of sessionID and target_project.",
+  creationFields: (fields: readonly string[]) =>
+    `${fields.join(", ")} apply only when starting a new session with target_project; contacting an existing session never selects or switches its agent, profile or model.`,
+  taskOnly: (fields: readonly string[]) => `${fields.join(", ")} apply only to a task that starts a new session.`,
+  returnTask: 'A return needs "task", the task it answers.',
+  notParty: (task: string) => `You are not a party to task ${task}.`,
+  notHolder: (task: string) => `Task ${task} is not held by you, so you cannot return it.`,
+  notCaller: (task: string) => `Task ${task} was not sent by you, so you cannot cancel it.`,
+  unknownTask: (task: string) => `No Interlink task ${task} exists.`,
+  cancelAlone: "Cancel is used alone: give only cancel, and optionally prompt as a reason.",
+  callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
+  recipientGone: (sessionID: string) => `${sessionID} no longer exists.`,
+  unavailable: (sessionID: string) => `The project of ${sessionID} cannot be loaded; Interlink cannot reach it now.`,
+  stopping: "The recipient is being stopped by the user; send again in a moment.",
+  prompt: "A task, return or message needs a prompt.",
+  disabled: "Interlink is not enabled on this server.",
+}
+
+/** The kind word in a label line. */
+type LabelKind = "task" | "return" | "message" | "notice"
+
+/** Local date and time with the machine's UTC offset, e.g. `2026-11-07 20:15 -06:00`. */
+export const localTime = (at: number) => {
+  const date = new Date(at)
+  const pad = (value: number) => String(value).padStart(2, "0")
+  const offset = -date.getTimezoneOffset()
+  const sign = offset >= 0 ? "+" : "-"
+  const hours = pad(Math.floor(Math.abs(offset) / 60))
+  const minutes = pad(Math.abs(offset) % 60)
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} ${sign}${hours}:${minutes}`
+}
+
+/**
+ * The harness-written first line of every Interlink input (§2.6): stored text, written once at admission and never
+ * rendered per request. A plain message omits the task unless it cites one.
+ */
+export const label = (input: { kind: LabelKind; from: string; task?: string; at: number }) =>
+  `[Interlink ${input.kind} · from ${input.from}${input.task === undefined ? "" : ` · task ${input.task}`} · ${localTime(input.at)}]`
+
+export const notice = {
+  label: (task: string | undefined, at: number) =>
+    `[Interlink notice${task === undefined ? "" : ` · task ${task}`} · ${localTime(at)}]`,
+  returnedAsMessage: (task: string) => `Task ${task} was already closed, so this return was delivered as a message.`,
+  cancelled: (task: string, reason?: string) =>
+    `Task ${task} was cancelled by its caller; no answer is needed.${reason ? ` Reason: ${reason}` : ""}`,
+  undeliverable: (task: string) => `Task ${task} could not be delivered: its recipient no longer exists.`,
+}
+
+export const receipt = {
+  accepted: (kind: string, id: string, recipient: string) =>
+    `Accepted ${kind} ${id} for ${recipient}. This confirms the input was accepted, not that it was read.`,
+  closed: (task: string) => `It closed task ${task}.`,
+  asMessage: (task: string) => `Task ${task} was already closed, so this was delivered as a message citing it.`,
+  cancelled: (task: string) => `Task ${task} is cancelled.`,
+  alreadyClosed: (task: string, state: string) => `Task ${task} is already ${state}; nothing was changed.`,
+}
