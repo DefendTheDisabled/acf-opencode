@@ -292,44 +292,47 @@ export const make = (
       const decided = !recipient
         ? []
         : yield* db
-        .transaction(
-          () =>
-            Effect.gen(function* () {
-              // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
-              const closed = yield* closeTasks(
-                { state: "closed", reason: "deleted", time_closed: at },
-                and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
-              )
-              yield* db
-                .update(Table)
-                .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
-                .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
-                .run()
-                .pipe(Effect.orDie)
-              // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
-              yield* db
-                .update(Table)
-                .set({ owed: null })
-                .where(
-                  and(eq(Table.recipient_session, sessionID), sql`json_extract(${Table.owed}, '$.type') = 'cancel'`),
-                )
-                .run()
-                .pipe(Effect.orDie)
-              return yield* Effect.forEach(closed, (item) =>
-                item.caller === null || item.caller === sessionID
-                  ? Effect.succeed(undefined)
-                  : tellOnce({
-                      kind: "closed",
-                      recipient: item.caller,
-                      task: item.id,
-                      text: InterlinkText.notice.recipientDeleted(item.id),
-                      passive: false,
-                    }),
-              )
-            }),
-          { behavior: "immediate" },
-        )
-        .pipe(Effect.orDie)
+            .transaction(
+              () =>
+                Effect.gen(function* () {
+                  // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
+                  const closed = yield* closeTasks(
+                    { state: "closed", reason: "deleted", time_closed: at },
+                    and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+                  )
+                  yield* db
+                    .update(Table)
+                    .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
+                    .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
+                    .run()
+                    .pipe(Effect.orDie)
+                  // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
+                  yield* db
+                    .update(Table)
+                    .set({ owed: null })
+                    .where(
+                      and(
+                        eq(Table.recipient_session, sessionID),
+                        sql`json_extract(${Table.owed}, '$.type') = 'cancel'`,
+                      ),
+                    )
+                    .run()
+                    .pipe(Effect.orDie)
+                  return yield* Effect.forEach(closed, (item) =>
+                    item.caller === null || item.caller === sessionID
+                      ? Effect.succeed(undefined)
+                      : tellOnce({
+                          kind: "closed",
+                          recipient: item.caller,
+                          task: item.id,
+                          text: InterlinkText.notice.recipientDeleted(item.id),
+                          passive: false,
+                        }),
+                  )
+                }),
+              { behavior: "immediate" },
+            )
+            .pipe(Effect.orDie)
       // A caller deleted: its open tasks are cancelled as by a cancel; a recipient that already read one is told.
       const sent = yield* db
         .select({ id: Table.id })
