@@ -1,6 +1,7 @@
 import type { SessionInboxEnqueued, SessionMessageAssistant, SessionMessageInfo } from "@opencode/client"
 import { MessageOrder } from "@opencode/client/message-order"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import { createEffect, on, onCleanup, type Accessor } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { useConfig } from "../../config"
@@ -52,6 +53,7 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
   const client = useClient()
   const config = useConfig()
   const [rows, setRows] = createStore<(SessionRow & { key?: string })[]>([])
+  const notes = { present: false }
   const revertBoundary = () => data.session.get(sessionID())?.revert?.messageID
   const turnTokens = () => Boolean(config.data.debug?.turn_tokens)
   const verbosity = () => config.data.session?.verbosity ?? defaultVerbosity
@@ -89,9 +91,13 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
         })
       }),
     )
+    notes.present = false
     setRows(
       reconcile(
-        reduce().map((row) => ({ ...row, key: rowKey(row) })),
+        reduce().map((row) => {
+          if (row.type === "message" && row.userOnly) notes.present = true
+          return { ...row, key: rowKey(row) }
+        }),
         { key: "key" },
       ),
     )
@@ -199,7 +205,7 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
 
   createEffect(on([turnTokens, verbosity], rebuild, { defer: true }))
 
-  const appendMessage = (messageID: string) =>
+  const appendMessage = (messageID: string, note = false) =>
     setRows(
       produce((draft) => {
         if (draft.some((row) => row.type === "message" && row.messageID === messageID)) return
@@ -207,8 +213,9 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
         const message = data.session.message.get(sessionID(), messageID)
         const index =
           message?.type === "compaction" && pending ? queuedStart(draft) : pending ? draft.length : queuedStart(draft)
-        if (!pending) completePrevious(draft, index)
-        draft.splice(index, 0, { type: "message", messageID })
+        if (!pending && !note) completePrevious(draft, index)
+        draft.splice(index, 0, note ? { type: "message", messageID, userOnly: true } : { type: "message", messageID })
+        if (note) notes.present = true
       }),
     )
 
@@ -239,6 +246,24 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
         draft.splice(index, 0, { type: "assistant-footer", messageID })
       }),
     )
+
+  // The no-note path returns before a scan or setter. Presence is maintained in existing rebuild/live passes.
+  const completeNoted = (messageID: string) => {
+    if (!notes.present) return
+    const last = rows.findLastIndex((row) => row.type === "message" && row.userOnly === true)
+    if (last < 0) {
+      notes.present = false
+      return
+    }
+    setRows(
+      produce((draft) => {
+        draft.forEach((row, index) => {
+          if (index >= last || row.type !== "group") return
+          if (groupRefs(row, true).some((ref) => ref.messageID === messageID)) row.completed = true
+        })
+      }),
+    )
+  }
 
   const removeFooter = (messageID: string) =>
     setRows(
@@ -280,7 +305,7 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
     data.on("session.instructions.updated", message),
     data.on("session.synthetic", (event) => {
       if (event.data.sessionID === sessionID() && event.data.description?.trim())
-        appendMessage(event.id.replace(/^evt_/, "msg_"))
+        appendMessage(event.id.replace(/^evt_/, "msg_"), userOnly({ type: "synthetic", metadata: event.data.metadata }))
     }),
     data.on("session.shell.started", message),
     data.on("session.agent.selected", message),
@@ -324,6 +349,7 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
     }),
     data.on("session.step.ended", (event) => {
       if (event.data.sessionID !== sessionID()) return
+      completeNoted(event.data.assistantMessageID)
       if (SnapshotNotices.due(event.data)) return rebuild()
       if (["tool-calls", "unknown"].includes(event.data.finish) && !SnapshotNotices.due(event.data)) return
       appendFooter(event.data.assistantMessageID)
@@ -331,6 +357,7 @@ export function createSessionRows(sessionID: Accessor<string>, onSynced?: (sessi
     }),
     data.on("session.step.failed", (event) => {
       if (event.data.sessionID !== sessionID()) return
+      completeNoted(event.data.assistantMessageID)
       if (SnapshotNotices.due(event.data)) return rebuild()
       appendFooter(event.data.assistantMessageID)
       if (turnTokens()) rebuild()
@@ -412,10 +439,14 @@ export function reduceSessionRows(
       if (message.type === "compaction" && message.status !== "running")
         shownError = message.status === "failed" ? message.error : undefined
       if (message.type === "compaction" && message.status === "completed" && usage) usage.previousTurnCache = undefined
+      const note = userOnly(message)
       rows.push({
-        entry: { type: "message", messageID: message.id },
-        path: messagePath(message, verbosity),
-        closesPrevious: !pending.has(message.id),
+        entry: note
+          ? { type: "message", messageID: message.id, userOnly: true }
+          : { type: "message", messageID: message.id },
+        path: note ? [] : messagePath(message, verbosity),
+        closesPrevious: !pending.has(message.id) && !note,
+        ended: true,
       })
       const carried = units.get(message.id)
       if (carried) rows.push({ entry: { type: "handover", messageID: message.id, count: carried } })
@@ -431,6 +462,7 @@ export function reduceSessionRows(
         entry: { type: "part", ref: { messageID: message.id, partID } },
         part,
         path: partPath(part, verbosity),
+        ...(message.time.completed === undefined ? {} : { ended: true as const }),
       })
     })
     const terminal = (message.finish && !["tool-calls", "unknown"].includes(message.finish)) || message.error

@@ -12,7 +12,7 @@ export type CacheUsage = {
 }
 
 export type SessionEntry =
-  | { type: "message"; messageID: string }
+  | { type: "message"; messageID: string; userOnly?: true }
   | { type: "compaction-queued"; inboxID: string }
   | { type: "handover"; messageID: string; count: number }
   | { type: "part"; ref: PartRef }
@@ -44,7 +44,11 @@ export type ProjectionEntry = {
   part?: AppendPart
   path?: readonly GroupKind[]
   closesPrevious?: boolean
+  ended?: true
 }
+
+const ended = (node: GroupNode<ProjectionEntry, GroupKind>): boolean =>
+  node.type === "entry" ? node.entry.ended === true : node.children.every(ended)
 
 /** Hydrate a fresh history batch in one pass rather than merging one leaf at a time. */
 export function projectEntries(entries: ProjectionEntry[]): SessionRow[] {
@@ -52,8 +56,10 @@ export function projectEntries(entries: ProjectionEntry[]): SessionRow[] {
   return nodes.map((node, index) => {
     if (node.type === "entry") return node.entry.entry
     const next = nodes[index + 1]
+    const note = next?.type === "entry" && next.entry.entry.type === "message" && next.entry.entry.userOnly === true
     const completed =
       (next !== undefined && (next.type === "group" || next.entry.closesPrevious !== false)) ||
+      (note && node.children.every(ended)) ||
       (node.kind === "reasoning" &&
         node.children.every(
           (child) =>

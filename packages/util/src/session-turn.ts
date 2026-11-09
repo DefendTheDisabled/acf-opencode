@@ -4,6 +4,7 @@ export * as SessionTurn from "./session-turn.js"
 export interface Message {
   readonly id: string
   readonly type: string
+  readonly metadata?: unknown
   readonly time: { readonly created: number; readonly streamed?: number; readonly completed?: number }
   readonly tokens?: { readonly output: number; readonly reasoning: number }
 }
@@ -48,6 +49,19 @@ export function legacy(messages: readonly Message[]) {
   return !messages.some((message) => message.type === "idle")
 }
 
+/** Kept local so util does not depend on plugin; cross-checked against the SDK predicate. */
+export function note(message: Message) {
+  if (message.type !== "synthetic") return false
+  const acf = (message.metadata as { readonly acf?: unknown } | undefined)?.acf
+  if (acf === null || typeof acf !== "object") return false
+  const prototype = Object.getPrototypeOf(acf)
+  return (
+    (prototype === Object.prototype || prototype === null) &&
+    Object.hasOwn(acf, "userOnly") &&
+    (acf as { readonly userOnly?: unknown }).userOnly === true
+  )
+}
+
 function inputIndex(messages: readonly Message[], end: number, legacy: boolean) {
   // Reading a sliced prefix subscribes every caller to unrelated historical messages, so walk
   // back only as far as the turn boundary: the nearest input in legacy sessions, otherwise the
@@ -56,6 +70,7 @@ function inputIndex(messages: readonly Message[], end: number, legacy: boolean) 
   for (let index = end - 1; index >= 0; index--) {
     const message = messages[index]
     if (message.type === "idle") return input
+    if (note(message)) continue
     if (message.type !== "user" && message.type !== "synthetic") continue
     if (legacy) return index
     input = index
