@@ -4,6 +4,7 @@ import { render, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import "./component/spinner-renderable"
 import { Effect, Latch } from "effect"
 import { Service, type Endpoint } from "@opencode/client/effect/service"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { OpenCode, type SessionInfo } from "@opencode/client"
 import { Global } from "@opencode/util/global"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
@@ -215,13 +216,21 @@ export type TuiInput = {
   log?: LogSink
 }
 
+/**
+ * ACF CP-ocp-104 §2.1: the terminal's own client names its route, on the first connection and on every managed
+ * reconnect. A server records it only where Interlink is on; others ignore it.
+ */
+export function clientHeaders(endpoint: Endpoint) {
+  return { ...Service.headers(endpoint), [AcfOrigin.headers.client]: AcfOrigin.channels.tui }
+}
+
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const log = input.log ?? (() => {})
   const global = yield* Global.Service
   const config = Config.resolve(yield* Effect.tryPromise(() => input.config.get()), {
     terminalSuspend: process.platform !== "win32",
   })
-  const headers = Service.headers(input.server.endpoint)
+  const headers = clientHeaders(input.server.endpoint)
   const options = {
     baseUrl: input.server.endpoint.url,
     headers,
@@ -240,7 +249,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
     ? {
         reconnect: async (signal: AbortSignal) => {
           const endpoint = await managed.reconnect(signal)
-          const next = { baseUrl: endpoint.url, headers: Service.headers(endpoint), fetch: noTimeoutFetch }
+          const next = { baseUrl: endpoint.url, headers: clientHeaders(endpoint), fetch: noTimeoutFetch }
           return { api: OpenCode.make(next), url: endpoint.url, headers: next.headers }
         },
         restart: managed.restart,
