@@ -12,8 +12,13 @@ const contracts = M1cAdapter.sources.flatMap((source) =>
 )
 const it = testEffect(ContextFixture.layer)
 
-test("native M2a inventory covers all 49 frozen hook/write aspects", () => {
-  expect(contracts.flatMap((fixture) => fixture.steps.filter((step) => operations.has(step.op)))).toHaveLength(49)
+test("native M2a inventory covers all 51 frozen hook/write aspects, including Q-AT", () => {
+  expect(contracts.flatMap((fixture) => fixture.steps.filter((step) => operations.has(step.op)))).toHaveLength(51)
+  expect(
+    contracts
+      .filter((fixture) => fixture.slice === "QAT")
+      .flatMap((fixture) => fixture.steps.filter((step) => operations.has(step.op))),
+  ).toHaveLength(2)
 })
 
 for (const fixture of contracts)

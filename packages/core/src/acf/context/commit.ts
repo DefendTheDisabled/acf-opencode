@@ -1,6 +1,6 @@
 export * as ContextCommit from "./commit.js"
 
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, ne, not, or, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type {
   CommitInput,
@@ -16,7 +16,7 @@ import { Bus } from "../../bus.js"
 import { KeyedMutex } from "../../effect/keyed-mutex.js"
 import { SessionBlob } from "../../session/blob.js"
 import { SessionHistory } from "../../session/history.js"
-import { SessionMessageTable } from "../../session/sql.js"
+import { SessionMessageTable, SessionMessageUserOnly } from "../../session/sql.js"
 import { ContextContent } from "./content.js"
 import { ContextOwners } from "./owners.js"
 import { ContextImport } from "./import.js"
@@ -75,6 +75,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
       and(
         eq(SessionMessageTable.session_id, sessionID),
         boundSeq === undefined ? undefined : eq(SessionMessageTable.seq, boundSeq),
+        not(SessionMessageUserOnly),
         or(
           ne(SessionMessageTable.type, "assistant"),
           sql`json_extract(${SessionMessageTable.data}, '$.time.completed') IS NOT NULL`,
@@ -175,6 +176,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
           and(
             eq(SessionMessageTable.session_id, sessionID),
             inArray(SessionMessageTable.type, ["synthetic", "user"]),
+            not(SessionMessageUserOnly),
             sql`json_extract(${SessionMessageTable.data}, '$.metadata.source') = 'goal'`,
           ),
         )

@@ -6,6 +6,7 @@ import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { SeqInterval } from "@opencode/plugin/effect/acf-context"
 import type { Database } from "../../database/database.js"
+import { SessionMessageUserOnly } from "../../session/sql.js"
 import { ContextLabelMap } from "./label-map.js"
 import { numbered, NUMBERED_TYPES } from "./labels.js"
 import { complement } from "./intervals.js"
@@ -14,13 +15,14 @@ export interface RowKey {
   readonly seq: number
   readonly id: SessionMessage.ID
   readonly type: SessionMessage.Type
+  readonly userOnly?: true
 }
 export interface Selection {
   readonly intervals: readonly SeqInterval[]
-  readonly skipped?: readonly Pick<RowKey, "seq" | "type">[]
+  readonly skipped?: readonly Pick<RowKey, "seq" | "type" | "userOnly">[]
 }
 
-/** One covering-index count statement for the prefix, gaps and (if imported) the import cut. No bodies. */
+/** One batched covering count minus marked synthetics (JSON reads), over prefix, gaps and the imported cut. */
 export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
@@ -52,7 +54,10 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
          NUMBERED_TYPES.map((type) => sql`${type}`),
          sql`,`,
        )})
-       AND m.seq BETWEEN json_extract(j.value,'$[0]') AND json_extract(j.value,'$[1]')) AS count
+        AND m.seq BETWEEN json_extract(j.value,'$[0]') AND json_extract(j.value,'$[1]'))
+      - (SELECT count(*) FROM session_message
+         WHERE session_id = ${sessionID} AND type = 'synthetic' AND ${SessionMessageUserOnly}
+         AND seq BETWEEN json_extract(j.value,'$[0]') AND json_extract(j.value,'$[1]')) AS count
     FROM json_each(${JSON.stringify(ranges)}) AS j
   `,
         )
@@ -62,7 +67,7 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
   const mapped = new Map(imported?.labels.map((row) => [row.messageID, row.ordinal]) ?? [])
   const numberedThrough = correction === undefined ? 0 : (gaps.get(correction) ?? 0)
   const skipped = (selection.skipped ?? [])
-    .filter((row) => numbered(row.type) && row.seq >= first && row.seq < last)
+    .filter((row) => !row.userOnly && numbered(row.type) && row.seq >= first && row.seq < last)
     .toSorted((left, right) => left.seq - right.seq)
   const cursor = { next: prefix.length ? (gaps.get(0) ?? 0) : 0, gap: 0, skipped: 0 }
   return new Map(
@@ -75,7 +80,7 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
         cursor.next++
         cursor.skipped++
       }
-      if (!numbered(row.type)) return [row.id, undefined]
+      if (row.userOnly || !numbered(row.type)) return [row.id, undefined]
       const native = cursor.next++
       if (mapped.has(row.id)) return [row.id, mapped.get(row.id)!]
       if (imported && row.seq <= through) return [row.id, undefined]

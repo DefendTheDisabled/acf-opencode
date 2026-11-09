@@ -2,7 +2,7 @@ export * as SessionRecentText from "./recent-text.js"
 
 import type { SessionMessage } from "./message.js"
 import type { SessionStored } from "./stored.js"
-import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { userOnly, type PresentedMessage } from "@opencode/plugin/effect/acf-context"
 
 const TOOL_OUTPUT_MAX_CHARS = 1_250
 
@@ -71,7 +71,7 @@ export const messageToText = (message: PresentedMessage | SessionStored.User): s
         .join("\n")
 
     case "synthetic":
-      return `[Synthetic context]: ${message.text}`
+      return userOnly(message) ? "" : `[Synthetic context]: ${message.text}`
 
     case "skill":
       return `[Skill activated: ${message.name}]\n${message.text}`

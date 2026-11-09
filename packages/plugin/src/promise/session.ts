@@ -304,6 +304,8 @@ export type SessionDomain = Pick<
   | "move"
   | "context"
 > & Pick<ExperimentalSessionApi, "wait" | "instructions"> & {
+  /** ACF Q-AT: a nonwaking, user-only chat receipt. No input, caller metadata, dedupe or context commit. Absent on stock hosts. */
+  readonly note?: (input: typeof SessionInput.Note.Encoded) => Promise<typeof SessionInput.NoteResult.Encoded>
   /** ACF: all stored rows (encoded), with no implicit limit; default order is descending. Absent on stock hosts. */
   readonly messages?: (
     input: typeof SessionInput.Messages.Encoded,

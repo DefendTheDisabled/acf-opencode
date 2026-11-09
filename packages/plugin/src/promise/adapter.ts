@@ -649,6 +649,15 @@ export function fromPromise(plugin: Plugin) {
               ),
           },
           session: {
+            note: host.session.note
+              ? (input) =>
+                  run(
+                    Schema.decodeUnknownEffect(SessionInput.Note)(input).pipe(
+                      Effect.flatMap(host.session.note!),
+                      Effect.flatMap(Schema.encodeEffect(SessionInput.NoteResult)),
+                    ),
+                  )
+              : undefined,
             invalidateCachePrefix: host.session.invalidateCachePrefix
               ? (input) =>
                   run(
