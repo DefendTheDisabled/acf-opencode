@@ -420,7 +420,9 @@ export const layer = Layer.effect(
       const observation =
         kind === "primary" && input.context
           ? yield* Option.isSome(contextPreparation)
-              ? contextPreparation.value.observe(input.context, request, sources)
+              ? contextPreparation.value.observe(input.context, request, sources, (measured) =>
+                  outputLimit(model.limit, { measured, estimated: 0 }, WINDOW_HEADROOM),
+                )
               : Effect.die("Managed request requires ContextPrepare.Service")
           : undefined
       const hasHttpHooks =
@@ -490,7 +492,7 @@ export const layer = Layer.effect(
 
       return {
         event: shaped,
-        request,
+        request: observation?.request ?? request,
         cacheHold: input.cacheHold,
         sources,
         ...(observation?.rerender
