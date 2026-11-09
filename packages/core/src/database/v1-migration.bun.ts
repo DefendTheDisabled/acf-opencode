@@ -625,6 +625,9 @@ export function transformSession(input: TransformInput): TransformResult {
       const snapshotFiles = V1Fidelity.paths(savedFiles, input.worktree)
       if (!snapshotFiles.resolved) accounting.add("unresolved-snapshot-paths", item.row.id)
       const finish = normalizeFinish(assistant.finish)
+      const interrupted =
+        assistant.time.completed === undefined && assistant.error === undefined && item !== messages.at(-1)
+      if (interrupted) accounting.add("assistant-interrupted-settled", item.row.id)
       return [
         row(item.row, {
           id: item.row.id,
@@ -667,7 +670,7 @@ export function transformSession(input: TransformInput): TransformResult {
           ...(assistant.error ? { error: migrateError(assistant.error) } : {}),
           time: {
             created: item.row.time_created,
-            ...(assistant.time.completed === undefined ? {} : { completed: item.row.time_updated }),
+            ...(assistant.time.completed === undefined && !interrupted ? {} : { completed: item.row.time_updated }),
           },
         }),
       ]
