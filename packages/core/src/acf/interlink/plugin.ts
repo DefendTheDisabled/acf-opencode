@@ -73,6 +73,10 @@ export const Plugin = {
       { action: InterlinkText.resetAction, resource: "*", effect: "ask" },
     ])
 
+    /** 2.13: the sending agent's own per-turn limit, when it sets `interlink_per_turn`. */
+    const perTurn = (context: Tool.Context) =>
+      agents.get(Agent.ID.make(context.agent)).pipe(Effect.map((agent) => agent?.interlinkPerTurn))
+
     const source = (context: Tool.Context): Permission.Source => ({
       type: "tool",
       messageID: context.messageID,
@@ -331,7 +335,7 @@ export const Plugin = {
       // A new pair: only the per-turn limit applies; the task counts as the pair's first exchange (§2.13).
       const receipt = yield* service
         .counted(
-          { sender: context.sessionID, first: InterlinkText.firstLine(input.prompt) },
+          { sender: context.sessionID, first: InterlinkText.firstLine(input.prompt), perTurn: yield* perTurn(context) },
           () => Effect.void,
           () =>
             service.start({
@@ -423,6 +427,7 @@ export const Plugin = {
             {
               sender: context.sessionID,
               recipient: task.sender_session!,
+              perTurn: yield* perTurn(context),
               first: InterlinkText.firstLine(input.prompt),
             },
             resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
@@ -459,7 +464,12 @@ export const Plugin = {
         // Authorized by the task, but still a counted message (§2.13).
         const receipt = yield* service
           .counted(
-            { sender: context.sessionID, recipient: other, first: InterlinkText.firstLine(input.prompt) },
+            {
+              sender: context.sessionID,
+              recipient: other,
+              first: InterlinkText.firstLine(input.prompt),
+              perTurn: yield* perTurn(context),
+            },
             resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
             () =>
               service.deliver({
@@ -489,7 +499,12 @@ export const Plugin = {
       // §2.13 counted gates, then the recheck only if the rule or the reset ask asked (§2.11), then admission.
       const sent = yield* service
         .counted(
-          { sender: context.sessionID, recipient: checked.recipient.id, first: InterlinkText.firstLine(input.prompt!) },
+          {
+            sender: context.sessionID,
+            recipient: checked.recipient.id,
+            first: InterlinkText.firstLine(input.prompt!),
+            perTurn: yield* perTurn(context),
+          },
           resetAsk(context, checked.resources),
           (resetAsked) =>
             Effect.gen(function* () {

@@ -38,4 +38,8 @@ export class Info extends Schema.Class<Info>("Config.Agent")({
     description:
       "Fresh subagents this agent may start per turn when it runs as a subagent. Unset means no cap; 0 disables nested delegation.",
   }),
+  interlink_per_turn: PositiveInt.pipe(optional).annotate({
+    description:
+      "Interlink tasks and messages this agent may send per turn, overriding experimental.interlink.per_turn.",
+  }),
 }) {}

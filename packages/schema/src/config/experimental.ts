@@ -25,6 +25,27 @@ export const ContentFilterFallback = Schema.Struct({
 }).annotate({ identifier: "ConfigExperimental.ContentFilterFallback" })
 export type ContentFilterFallback = typeof ContentFilterFallback.Type
 
+/** ACF native Interlink (CP-ocp-103 2.13). Only `enabled: true` turns it on; the block alone enables nothing. */
+export const Interlink = Schema.Struct({
+  enabled: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Turn on native Interlink, for the managed service only: sessions with the interlink permission can task and message other top-level sessions. Only true enables it; the block alone or its other keys do not. Read when the service starts. Defaults to false.",
+  }),
+  pair_limit: PositiveInt.pipe(optional).annotate({
+    description:
+      "Tasks and messages two sessions may exchange, in either direction, before the next one asks the user to reset the count. User input in either session resets it. Default 100.",
+  }),
+  per_turn: PositiveInt.pipe(optional).annotate({
+    description:
+      "Tasks and messages one session may send in one turn; later sends in that turn are refused. A per-agent interlink_per_turn overrides it. Default 64.",
+  }),
+  boot_stage_ms: NonNegativeInt.pipe(optional).annotate({
+    description:
+      "Milliseconds the service's start waits for Interlink's own recovery before resuming sessions; the rest continues after. 0 does not wait. Default 2000.",
+  }),
+}).annotate({ identifier: "ConfigExperimental.Interlink" })
+export type Interlink = typeof Interlink.Type
+
 export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   // Unknown absorbs undefined in the decoded type and makes SDK generation require this optional key.
   // Json still admits every config-file value; the policy owner validates its shape.
@@ -72,6 +93,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   }),
   subagent_depth: NonNegativeInt.pipe(optional).annotate({
     description: "Maximum subagent nesting depth. Defaults to 1.",
+  }),
+  interlink: Interlink.pipe(optional).annotate({
+    description:
+      "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn, boot_stage_ms }. Off unless enabled is true.",
   }),
   subagent_attached_return: Schema.Boolean.pipe(optional).annotate({
     description:
