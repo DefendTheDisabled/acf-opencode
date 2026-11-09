@@ -958,6 +958,10 @@ export function run(
       const profileColumn = (yield* db.all<{ name: string }>(sql`SELECT name FROM pragma_table_info('session')`)).some(
         (column) => column.name === "task_model_profile",
       )
+      // Context tables are optional; never initialize them or query per session when absent.
+      const contextTable = yield* db.get<{ name: string }>(
+        sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_acf_context_session'`,
+      )
       const directories = new Map<string, { project: Project.Resolved; path: string } | undefined>()
       let lookupTimedOut = false
       while (true) {
@@ -1032,6 +1036,28 @@ export function run(
                   set: { value: { phase: "sessions", cursor: nextID.id }, time_updated: Date.now() },
                 })
                 .run()
+              // Rewriting messages would cascade away context records but leave revision/state/readings behind.
+              if (
+                contextTable &&
+                (yield* tx.get<{ session_id: string }>(
+                  sql`SELECT session_id FROM _acf_context_session WHERE session_id = ${nextID.id}`,
+                ))
+              ) {
+                const counts = yield* tx.get<{ messages: number; parts: number }>(sql`
+                  SELECT (SELECT COUNT(*) FROM message WHERE session_id = ${nextID.id}) AS messages,
+                    (SELECT COUNT(*) FROM part WHERE session_id = ${nextID.id}) AS parts
+                `)
+                const accounting = V1Fidelity.accounting(counts!.messages, counts!.parts)
+                accounting.add("context-session-reimport-refused")
+                const report = accounting.finish(0)
+                const value = sql`${JSON.stringify(report)}`
+                yield* tx
+                  .insert(KVTable)
+                  .values({ key: V1Fidelity.reportKey(nextID.id), value })
+                  .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: Date.now() } })
+                  .run()
+                return report
+              }
               if (projectID !== nextID.project_id)
                 yield* Effect.logWarning("Reassigned V1 session with missing project", {
                   sessionID: nextID.id,
