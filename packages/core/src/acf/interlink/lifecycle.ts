@@ -71,6 +71,23 @@ export const make = (
         .all()
         .pipe(Effect.orDie)
 
+    /**
+     * Read first (ISC 308): one indexed existence read outside any gate or transaction, so a native event about a
+     * session Interlink has no row for costs that read and nothing more. It reads rows, not the Location's switch:
+     * rows kept from an earlier period with the switch on still need their deletion or undo handled.
+     */
+    const touches = (column: typeof Table.recipient_session | typeof Table.sender_session, sessionID: SessionID) =>
+      db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(eq(column, sessionID))
+        .limit(1)
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((found) => found !== undefined),
+        )
+
     const replyTool: Interface["replyTool"] = Effect.fn("AcfInterlink.replyTool")(function* (sessionID, known) {
       if (!state.ready) return
       if ((yield* holding(sessionID)).length === 0) return
@@ -134,6 +151,8 @@ export const make = (
      */
     const reconcileIn = Effect.fnUntraced(function* (sessionID: SessionID, collect?: Set<SessionID>, before?: number) {
       if (!state.ready) return [] as ID[]
+      // Every step below acts on rows whose recipient is this session; with none, the gate is never taken.
+      if (!(yield* touches(Table.recipient_session, sessionID))) return [] as ID[]
       const result = yield* SessionInbox.serialized(
         sessionID,
         Effect.gen(function* () {
@@ -265,10 +284,14 @@ export const make = (
     const deleted: Interface["deleted"] = Effect.fn("AcfInterlink.deleted")(function* (sessionID) {
       limits.drop(sessionID)
       if (!state.ready) return
+      const recipient = yield* touches(Table.recipient_session, sessionID)
+      if (!recipient && !(yield* touches(Table.sender_session, sessionID))) return
       const at = yield* now
       // A recipient deleted: its open tasks close `closed (deleted)`, unread inputs become undeliverable with the
       // payload cleared, and the callers are told.
-      const decided = yield* db
+      const decided = !recipient
+        ? []
+        : yield* db
         .transaction(
           () =>
             Effect.gen(function* () {
@@ -333,6 +356,9 @@ export const make = (
      */
     const withdrawn = Effect.fnUntraced(function* (id: ID, collect?: Set<SessionID>) {
       if (!state.ready) return
+      // Read first (ISC 308): a native cancellation of an input Interlink never wrote, or of one that owes nothing,
+      // ends at this primary-key read, before any transaction. The transaction below reads the row again.
+      if ((yield* row(id))?.owed?.type !== "withdrawal") return
       const told = yield* atomically(
         Effect.gen(function* () {
           const current = yield* row(id)

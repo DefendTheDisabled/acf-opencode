@@ -136,11 +136,11 @@ type Case = (typeof cases)[number]
 const claude = { provider: "claude-agent", id: "claude-opus-5-5" } as const
 type Gate = "open" | "workspace" | "spawner"
 type Policy = "allow" | "refuse"
-const configured = (attached: boolean) => [
+const configured = (attached: boolean, interlink = true) => [
   new Document({
     type: "document",
-    // CP-ocp-103: native Interlink is on in this Location, so its builtin registers.
-    info: new ConfigInfo({ experimental: { subagent_attached_return: attached, interlink: { enabled: true } } }),
+    // CP-ocp-103: native Interlink is on in this Location, so its builtin registers (off: it registers nothing).
+    info: new ConfigInfo({ experimental: { subagent_attached_return: attached, interlink: { enabled: interlink } } }),
   }),
 ]
 const privateGlobal = Layer.effect(
@@ -196,12 +196,14 @@ interface Seen {
   readonly after: string | undefined
   readonly subagent: string | undefined
 }
-const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = false) {
+/** CP-ocp-103: "absent" builds the roster without the Interlink builtin; "off" keeps it with its Location switch off. */
+type Interlink = "on" | "off" | "absent"
+const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = false, interlink: Interlink = "on") {
   const hooks = yield* PluginHooks.Service
   const bus = yield* Bus.Service
   const config = yield* Config.Test
   const global = yield* Global.Service
-  yield* config.setEntries(configured(true))
+  yield* config.setEntries(configured(true, interlink === "on"))
   const base = host()
   const registered: Slot[] = []
   const initialized: string[] = []
@@ -305,7 +307,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
   )
   const sourceAgent = yield* Agent.Service.pipe(Effect.provide(captured))
   const sourceModel = yield* Model.Service.pipe(Effect.provide(captured))
-  for (const plugin of plugins) {
+  for (const plugin of plugins.filter((item) => interlink !== "absent" || item.id !== AcfInterlinkPlugin.Plugin.id)) {
     // Production places externals between internal.pre and internal.post, not after all builtins.
     if (external && plugin.id === AcfSpeed.Plugin.id)
       yield* hooks.register("session", "context", (event) =>
@@ -464,10 +466,13 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     )
     if (ordinals.has(plugin.id)) initialized.push(plugin.id)
   }
-  const roster = gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")
-  expect(initialized).toHaveLength(gate === "open" ? 20 : 19)
+  const roster = (gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")).filter(
+    (slot) => interlink === "on" || slot[0] !== "acf.interlink",
+  )
+  const without = interlink === "on" ? 0 : 1
+  expect(initialized).toHaveLength((gate === "open" ? 20 : 19) - without)
   expect(initialized).toEqual([...new Set(roster.map((slot) => slot[0]))])
-  expect(registered).toHaveLength(gate === "open" ? 22 : 20)
+  expect(registered).toHaveLength((gate === "open" ? 22 : 20) - without)
   expect(registered).toEqual([...roster])
   expect(methods).toEqual(["chatgpt-browser", "chatgpt-headless", ...(gate === "open" ? ["claude-login"] : [])])
   const notice = (key: string, text: string) =>
@@ -843,6 +848,49 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
       expect(JSON.stringify(event.messages)).toBe(before)
       expect(event.tail).toEqual([])
       expect(f.state.zero).toBe(0)
+    }),
+  )
+})
+
+// CP-ocp-103 (ISC 308): a Location with Interlink off sends exactly what a build without the Interlink builtin sends,
+// although the builtin is in the roster. Bun runs a file's tests in order: the first two record, the third compares.
+const requestBytes = new Map<Interlink, string[]>()
+const recordRequests = (interlink: Interlink) =>
+  Effect.gen(function* () {
+    const f = yield* fixture("open", false, interlink)
+    const bytes: string[] = []
+    for (const item of [cases[0], cases[1]])
+      for (const policy of ["allow", "refuse"] as const) {
+        const event = yield* f.run(f.request(item, policy))
+        // Each test has its own temporary directory, which the base prompt names; that name is not a difference.
+        bytes.push(
+          JSON.stringify({
+            system: event.system,
+            messages: event.messages,
+            tail: event.tail,
+            tools: event.tools,
+            options: event.options,
+          }).replace(/opencode-core-test-[A-Za-z0-9]+/g, "opencode-core-test-*"),
+        )
+      }
+    requestBytes.set(interlink, bytes)
+    return bytes
+  })
+
+describe("CP-ocp-103 T-17: a Location with Interlink off sends the request a build without it sends", () => {
+  it.effect("records the requests of a build without the Interlink builtin", () =>
+    recordRequests("absent").pipe(Effect.asVoid),
+  )
+  it.effect("records the requests with Interlink on (confusable control)", () => recordRequests("on").pipe(Effect.asVoid))
+  it.effect("Interlink off: byte-equal to the build without it; on differs", () =>
+    Effect.gen(function* () {
+      const off = yield* recordRequests("off")
+      const absent = requestBytes.get("absent")
+      const on = requestBytes.get("on")
+      expect(absent).toBeDefined()
+      expect(on).toBeDefined()
+      expect(off).toEqual(absent!)
+      expect(on).not.toEqual(absent!)
     }),
   )
 })

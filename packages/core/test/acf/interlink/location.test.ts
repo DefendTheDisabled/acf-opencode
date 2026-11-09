@@ -3,10 +3,15 @@
 // on; a Location turned off mid-task leaves nothing stranded. Through the real graph and real Location reloads.
 import { beforeEach, describe, expect } from "bun:test"
 import path from "path"
-import { Effect, Fiber } from "effect"
+import { sql } from "drizzle-orm"
+import { Deferred, Effect, Fiber, Option } from "effect"
 import { Database as Native } from "bun:sqlite"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionMessage } from "@opencode/core/session/message"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Database } from "@opencode/core/database/database"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -221,7 +226,7 @@ const traced = <A, E, R>(body: Effect.Effect<A, E, R>) =>
         }),
       ),
     )
-    return { value, interlink: seen.filter((sql) => sql.includes("_acf_interlink")) }
+    return { value, all: seen, interlink: seen.filter((sql) => sql.includes("_acf_interlink")) }
   })
 
 describe("inert where no Location has it on (2.1)", () => {
@@ -263,6 +268,179 @@ describe("inert where no Location has it on (2.1)", () => {
         yield* task(c, a, "makes the table")
         const run = yield* traced(sweep(a, b))
         expect(run.interlink.length).toBeGreaterThan(0)
+      }),
+    ),
+  )
+})
+
+/**
+ * A Location with the switch off, once the table exists (ISC 308). After the first send anywhere the table serves the
+ * whole home, so a native event in a Location with the switch off reaches Interlink's handlers. Each handler reads
+ * first and stops there for a session Interlink has no row for: indexed reads only, no Interlink write, no Interlink
+ * transaction and no inbox gate.
+ */
+describe("a Location with the switch off, once the table exists (2.1, ISC 308)", () => {
+  const promote = (sessionID: Session.ID) =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      return yield* SessionInbox.promote(db, yield* Bus.Service, sessionID, "input")
+    })
+  const darkConfig = { ...configuration, experimental: { interlink: { enabled: false }, subagent_attached_return: true } }
+  const onConfig = { ...configuration, experimental: { interlink: { enabled: true }, subagent_attached_return: true } }
+  const attached = (config: typeof onConfig, value: boolean) => ({
+    ...config,
+    experimental: { ...config.experimental, subagent_attached_return: value },
+  })
+
+  /** Rows written to Interlink's table, counted by triggers, which fire only for rows actually changed. */
+  const audit = Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* db.run(sql.raw("CREATE TABLE IF NOT EXISTS audit_interlink_writes (op TEXT NOT NULL)")).pipe(Effect.orDie)
+    for (const op of ["INSERT", "UPDATE", "DELETE"])
+      yield* db
+        .run(
+          sql.raw(
+            `CREATE TRIGGER IF NOT EXISTS audit_interlink_${op.toLowerCase()} AFTER ${op} ON _acf_interlink ` +
+              `BEGIN INSERT INTO audit_interlink_writes VALUES ('${op}'); END`,
+          ),
+        )
+        .pipe(Effect.orDie)
+    yield* db.run(sql.raw("DELETE FROM audit_interlink_writes")).pipe(Effect.orDie)
+  })
+  const written = Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    return yield* db.all<{ op: string }>(sql.raw("SELECT op FROM audit_interlink_writes")).pipe(Effect.orDie)
+  })
+
+  /**
+   * Interlink's own transactions in a statement trace: one that opens on an Interlink statement and writes no event
+   * position. A native publish also runs Interlink's inline projectors, but always records its event position.
+   */
+  const owned = (statements: readonly string[]) => {
+    const groups: string[][] = []
+    const state = { open: undefined as string[] | undefined }
+    for (const statement of statements) {
+      const head = statement.trim().toLowerCase()
+      if (head.startsWith("begin")) state.open = []
+      else if (state.open && (head.startsWith("commit") || head.startsWith("rollback"))) {
+        groups.push(state.open)
+        state.open = undefined
+      } else state.open?.push(statement)
+    }
+    return groups.filter(
+      (group) =>
+        group[0]?.includes("_acf_interlink") === true && !group.some((item) => item.includes("event_sequence")),
+    )
+  }
+
+  /** The query plan of each distinct Interlink read: every step on its table must use an index. */
+  const plans = Effect.fn("LocationTest.plans")(function* (statements: readonly string[]) {
+    const { db } = yield* Database.Service
+    const reads = [...new Set(statements.filter((item) => /^\s*select/i.test(item) && item.includes('"_acf_interlink"')))]
+    return yield* Effect.forEach(reads, (read) =>
+      db.all<{ detail: string }>(sql.raw(`EXPLAIN QUERY PLAN ${read}`)).pipe(
+        Effect.orDie,
+        Effect.map((rows) => rows.map((item) => item.detail).filter((detail) => detail.includes("_acf_interlink"))),
+      ),
+    ).pipe(Effect.map((all) => all.flat()))
+  })
+
+  /** Each native event the reviewer named, against one session: both Stop paths, boot, undo, a cancel, an agent
+   * selection and the deletion. */
+  const nativeWork = (dir: string, config: typeof onConfig, subject: Party) =>
+    Effect.gen(function* () {
+      const jobs = yield* SubagentJob.Service
+      const sessions = yield* Session.Service
+      const service = yield* AcfInterlink.Service
+      yield* jobs.stop(subject.session.id)
+      yield* turn(dir, attached(config, false))
+      yield* jobs.stop(subject.session.id)
+      yield* service.afterRecovery(yield* service.boot)
+      const boundary = SessionMessage.ID.create()
+      yield* sessions.prompt({ sessionID: subject.session.id, id: boundary, text: "a person's prompt", resume: false })
+      yield* promote(subject.session.id)
+      yield* sessions.revert.stage({ sessionID: subject.session.id, messageID: boundary, files: false })
+      yield* sessions.revert.commit(subject.session.id)
+      const queued = SessionMessage.ID.create()
+      yield* sessions.prompt({
+        sessionID: subject.session.id,
+        id: queued,
+        text: "queued",
+        delivery: "queue",
+        resume: false,
+      })
+      yield* sessions.cancelInbox({ sessionID: subject.session.id, inboxID: queued })
+      yield* sessions.switchAgent({ sessionID: subject.session.id, agent: Agent.ID.make("plain") })
+      yield* sessions.remove(subject.session.id)
+      yield* Effect.sleep("100 millis")
+      yield* turn(dir, config)
+    })
+
+  enabled.live("native work on a session Interlink never touched costs indexed reads only, off or on", () =>
+    withDir((on) =>
+      withDir((dark) =>
+        Effect.gen(function* () {
+          const here = yield* location(on, onConfig)
+          const c = yield* party(here, "principal")
+          const d = yield* party(here, "principal")
+          yield* task(c, d, "makes the table")
+          const fresh = yield* party(here, "principal")
+          const x = yield* party(yield* location(dark, darkConfig), "principal")
+          yield* audit
+          for (const [dir, config, subject] of [
+            [dark, darkConfig, x],
+            [on, onConfig, fresh],
+          ] as const) {
+            const run = yield* traced(nativeWork(dir, config, subject))
+            expect(yield* written).toEqual([])
+            expect(owned(run.all)).toEqual([])
+            // Interlink statements are reads, or a native publish's inline projector update that matched no row.
+            expect(run.interlink.filter((item) => !/^\s*(select|update)/i.test(item))).toEqual([])
+            const steps = yield* plans(run.interlink)
+            expect(steps.length).toBeGreaterThan(0)
+            expect(steps.filter((detail) => !detail.includes("USING"))).toEqual([])
+          }
+          // Confusable control, the same instruments on a session that holds a task: its Stop, undo and deletion
+          // write rows and open Interlink's own transactions.
+          const run = yield* traced(nativeWork(on, onConfig, d))
+          expect((yield* written).length).toBeGreaterThan(0)
+          expect(owned(run.all).length).toBeGreaterThan(0)
+        }),
+      ),
+    ),
+  )
+
+  enabled.live("the undo reconcile takes no inbox gate for a session Interlink has no row for", () =>
+    withDir((on) =>
+      Effect.gen(function* () {
+        const here = yield* location(on, onConfig)
+        const c = yield* party(here, "principal")
+        const d = yield* party(here, "principal")
+        yield* task(c, d, "makes the table")
+        const fresh = yield* party(here, "principal")
+        const service = yield* AcfInterlink.Service
+        const hold = (sessionID: Session.ID) =>
+          Effect.gen(function* () {
+            const release = yield* Deferred.make<void>()
+            const entered = yield* Deferred.make<void>()
+            const fiber = yield* SessionInbox.serialized(
+              sessionID,
+              Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            ).pipe(Effect.forkChild)
+            yield* Deferred.await(entered)
+            return { release: Deferred.succeed(release, undefined).pipe(Effect.andThen(Fiber.join(fiber))) }
+          })
+        const free = yield* hold(fresh.session.id)
+        expect(Option.isSome(yield* service.reconcile(fresh.session.id).pipe(Effect.timeoutOption("1 second")))).toBe(
+          true,
+        )
+        yield* free.release
+        // Confusable control: the recipient of a task waits for its gate.
+        const busy = yield* hold(d.session.id)
+        expect(Option.isNone(yield* service.reconcile(d.session.id).pipe(Effect.timeoutOption("300 millis")))).toBe(
+          true,
+        )
+        yield* busy.release
       }),
     ),
   )

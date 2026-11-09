@@ -84,7 +84,7 @@ describe("inside a native promotion", () => {
         expect(yield* position(b.session.id)).toBe(seq)
         // The native event was not written in part: the input is still waiting and the transcript is unchanged.
         expect(
-          (yield* Session.Service.use((sessions) => sessions.inbox(b.session.id))).map((item) => item.id),
+          (yield* Session.Service.use((sessions) => sessions.inbox(b.session.id))).map((item) => String(item.id)),
         ).toContain(id)
         expect((yield* transcript(b.session.id)).length).toBe(before)
       }),
