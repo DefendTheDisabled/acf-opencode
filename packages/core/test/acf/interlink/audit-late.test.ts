@@ -571,32 +571,36 @@ test("L11 application scope can cancel afterRecovery joining its earlier service
 })
 
 for (const change of [false, true])
-  enabled.live(`L12 converted return after reset ask: ${change ? "recipient reloads off, completes (convention)" : "on control"}`, () =>
-    withDir((aDir) =>
-      withDir((bDir) =>
-        Effect.gen(function* () {
-          const config = { ...on, experimental: { interlink: { enabled: true, pair_limit: 1 } } }
-          const a = yield* party(yield* where(aDir, config), "principal")
-          const b = yield* party(yield* where(bDir, config), "principal")
-          const task = yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "task" })
-          const id = String(task.metadata?.id)
-          expect((yield* call(b, "interlink", { kind: "return", task: id, prompt: "first answer" })).status).toBe(
-            "completed",
-          )
-          const pending = yield* call(b, "interlink", { kind: "return", task: id, prompt: "converted answer" }).pipe(
-            Effect.forkChild,
-          )
-          const request = yield* asked(b.scoped, "interlink_reset")
-          if (change) yield* turnOff(aDir)
-          const service = yield* AcfInterlink.Service
-          expect(yield* service.on(a.session)).toBe(!change)
-          yield* reply(b.scoped, request.id, "once")
-          const result = yield* Fiber.join(pending)
-          // v0.10.18 (Sean, option 3): a send already waiting on its reset ask when the switch turns off may finish.
-          expect(result.status).toBe("completed")
-          const answer = (yield* rows).filter((row) => row.kind === "message" && row.payload?.text.includes("converted answer"))
-          expect(answer).toHaveLength(1)
-        }),
+  enabled.live(
+    `L12 converted return after reset ask: ${change ? "recipient reloads off, completes (convention)" : "on control"}`,
+    () =>
+      withDir((aDir) =>
+        withDir((bDir) =>
+          Effect.gen(function* () {
+            const config = { ...on, experimental: { interlink: { enabled: true, pair_limit: 1 } } }
+            const a = yield* party(yield* where(aDir, config), "principal")
+            const b = yield* party(yield* where(bDir, config), "principal")
+            const task = yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "task" })
+            const id = String(task.metadata?.id)
+            expect((yield* call(b, "interlink", { kind: "return", task: id, prompt: "first answer" })).status).toBe(
+              "completed",
+            )
+            const pending = yield* call(b, "interlink", { kind: "return", task: id, prompt: "converted answer" }).pipe(
+              Effect.forkChild,
+            )
+            const request = yield* asked(b.scoped, "interlink_reset")
+            if (change) yield* turnOff(aDir)
+            const service = yield* AcfInterlink.Service
+            expect(yield* service.on(a.session)).toBe(!change)
+            yield* reply(b.scoped, request.id, "once")
+            const result = yield* Fiber.join(pending)
+            // v0.10.18 (Sean, option 3): a send already waiting on its reset ask when the switch turns off may finish.
+            expect(result.status).toBe("completed")
+            const answer = (yield* rows).filter(
+              (row) => row.kind === "message" && row.payload?.text.includes("converted answer"),
+            )
+            expect(answer).toHaveLength(1)
+          }),
+        ),
       ),
-    ),
   )

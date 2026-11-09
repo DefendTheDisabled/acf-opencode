@@ -120,46 +120,48 @@ const sessionCount = Session.Service.use((sessions) => sessions.list({ limit: 10
 
 for (const route of ["message", "followup", "converted-return"] as const)
   for (const off of [false, true])
-    enabled.live(`I1 recipient reload during reset ask: ${route}, ${off ? "off, completes (convention)" : "on control"}`, () =>
-      withDir((aDir) =>
-        withDir((bDir) =>
-          Effect.gen(function* () {
-            const settings = setting(false, 1)
-            const a = yield* party(yield* location(aDir, settings), "principal")
-            const b = yield* party(yield* location(bDir, settings), "principal")
-            const seed = yield* call(a, "interlink", {
-              kind: route === "message" ? "message" : "task",
-              sessionID: b.session.id,
-              prompt: "I1 seed",
-            })
-            expect(seed.status).toBe("completed")
-            const task = metadata(seed).id
-            if (route === "converted-return")
-              expect((yield* call(b, "interlink", { kind: "return", task, prompt: "I1 original answer" })).status).toBe(
-                "completed",
-              )
-            const sender = route === "converted-return" ? b : a
-            const recipient = route === "converted-return" ? a : b
-            const directory = route === "converted-return" ? aDir : bDir
-            const before = yield* counted
-            const sending = yield* call(
-              sender,
-              "interlink",
-              route === "message"
-                ? { sessionID: recipient.session.id, prompt: "I1 candidate" }
-                : { kind: route === "followup" ? "message" : "return", task, prompt: "I1 candidate" },
-            ).pipe(Effect.forkChild)
-            const request = yield* asked(sender.scoped, "interlink_reset")
-            expect(yield* pendingAsks(recipient.scoped)).toEqual([])
-            yield* reload(recipient, directory, settings, !off)
-            yield* reply(sender.scoped, request.id, "once")
-            const result = yield* Fiber.join(sending)
-            expect(result.status).toBe("completed")
-            expect(yield* counted).toBe(before + 1)
-            expect((yield* inbox(recipient.session.id)).some((value) => value.includes("I1 candidate"))).toBe(true)
-          }),
+    enabled.live(
+      `I1 recipient reload during reset ask: ${route}, ${off ? "off, completes (convention)" : "on control"}`,
+      () =>
+        withDir((aDir) =>
+          withDir((bDir) =>
+            Effect.gen(function* () {
+              const settings = setting(false, 1)
+              const a = yield* party(yield* location(aDir, settings), "principal")
+              const b = yield* party(yield* location(bDir, settings), "principal")
+              const seed = yield* call(a, "interlink", {
+                kind: route === "message" ? "message" : "task",
+                sessionID: b.session.id,
+                prompt: "I1 seed",
+              })
+              expect(seed.status).toBe("completed")
+              const task = metadata(seed).id
+              if (route === "converted-return")
+                expect(
+                  (yield* call(b, "interlink", { kind: "return", task, prompt: "I1 original answer" })).status,
+                ).toBe("completed")
+              const sender = route === "converted-return" ? b : a
+              const recipient = route === "converted-return" ? a : b
+              const directory = route === "converted-return" ? aDir : bDir
+              const before = yield* counted
+              const sending = yield* call(
+                sender,
+                "interlink",
+                route === "message"
+                  ? { sessionID: recipient.session.id, prompt: "I1 candidate" }
+                  : { kind: route === "followup" ? "message" : "return", task, prompt: "I1 candidate" },
+              ).pipe(Effect.forkChild)
+              const request = yield* asked(sender.scoped, "interlink_reset")
+              expect(yield* pendingAsks(recipient.scoped)).toEqual([])
+              yield* reload(recipient, directory, settings, !off)
+              yield* reply(sender.scoped, request.id, "once")
+              const result = yield* Fiber.join(sending)
+              expect(result.status).toBe("completed")
+              expect(yield* counted).toBe(before + 1)
+              expect((yield* inbox(recipient.session.id)).some((value) => value.includes("I1 candidate"))).toBe(true)
+            }),
+          ),
         ),
-      ),
     )
 
 for (const side of ["sender", "recipient"] as const)
@@ -210,89 +212,93 @@ for (const side of ["sender", "recipient"] as const)
 // Same real cold-plugin activation path as permissions.test.ts N-1, not an inserted wait in Interlink.
 for (const kind of ["message", "task"] as const)
   for (const off of [false, true])
-    enabled.live(`I3 no ask, sender reload during foreign activation: ${kind}, ${off ? "off, completes (convention)" : "on control"}`, () =>
-      withDir((aDir) =>
-        withDir((bDir) =>
-          Effect.gen(function* () {
-            const release = yield* Deferred.make<void>()
-            const entered = yield* Deferred.make<void>()
-            const sdk = yield* SdkPlugins.Service
-            yield* sdk.register({
-              id: "audit.real-cold-activation",
-              effect: (host) =>
-                host.location.directory.includes(bDir.split(/[\\/]/).at(-1)!)
-                  ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
-                  : Effect.void,
-            })
-            const settings = setting()
-            const a = yield* party(yield* location(aDir, settings), "principal")
-            const sessions = yield* Session.Service
-            const b = yield* sessions.create({
-              location: yield* location(bDir, settings),
-              agent: Agent.ID.make("principal"),
-              model: ref("test/parent"),
-            })
-            yield* Effect.gen(function* () {
-              const service = yield* AcfInterlink.Service
-              expect(yield* service.live(b)).toBe(false)
-              expect(yield* Deferred.isDone(entered)).toBe(false)
-              const sending = yield* call(a, "interlink", {
-                kind,
-                sessionID: b.id,
-                prompt: "I3 after cold activation",
-              }).pipe(Effect.forkChild)
-              yield* Deferred.await(entered)
-              expect(yield* pendingAsks(a.scoped)).toEqual([])
-              expect(yield* counted).toBe(0)
-              expect(yield* inbox(b.id)).toEqual([])
-              yield* reload(a, aDir, settings, !off)
-              yield* Deferred.succeed(release, undefined)
-              const result = yield* Fiber.join(sending)
-              expect(yield* service.on(a.session)).toBe(!off)
-              expect(yield* service.on(b)).toBe(true)
-              expect(yield* pendingAsks(a.scoped)).toEqual([])
-              expect(result.status).toBe("completed")
-              expect(yield* counted).toBe(1)
-              expect((yield* inbox(b.id)).some((value) => value.includes("I3 after cold activation"))).toBe(true)
-              expect(execution.wakes.includes(b.id)).toBe(true)
-            }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
-          }),
+    enabled.live(
+      `I3 no ask, sender reload during foreign activation: ${kind}, ${off ? "off, completes (convention)" : "on control"}`,
+      () =>
+        withDir((aDir) =>
+          withDir((bDir) =>
+            Effect.gen(function* () {
+              const release = yield* Deferred.make<void>()
+              const entered = yield* Deferred.make<void>()
+              const sdk = yield* SdkPlugins.Service
+              yield* sdk.register({
+                id: "audit.real-cold-activation",
+                effect: (host) =>
+                  host.location.directory.includes(bDir.split(/[\\/]/).at(-1)!)
+                    ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+                    : Effect.void,
+              })
+              const settings = setting()
+              const a = yield* party(yield* location(aDir, settings), "principal")
+              const sessions = yield* Session.Service
+              const b = yield* sessions.create({
+                location: yield* location(bDir, settings),
+                agent: Agent.ID.make("principal"),
+                model: ref("test/parent"),
+              })
+              yield* Effect.gen(function* () {
+                const service = yield* AcfInterlink.Service
+                expect(yield* service.live(b)).toBe(false)
+                expect(yield* Deferred.isDone(entered)).toBe(false)
+                const sending = yield* call(a, "interlink", {
+                  kind,
+                  sessionID: b.id,
+                  prompt: "I3 after cold activation",
+                }).pipe(Effect.forkChild)
+                yield* Deferred.await(entered)
+                expect(yield* pendingAsks(a.scoped)).toEqual([])
+                expect(yield* counted).toBe(0)
+                expect(yield* inbox(b.id)).toEqual([])
+                yield* reload(a, aDir, settings, !off)
+                yield* Deferred.succeed(release, undefined)
+                const result = yield* Fiber.join(sending)
+                expect(yield* service.on(a.session)).toBe(!off)
+                expect(yield* service.on(b)).toBe(true)
+                expect(yield* pendingAsks(a.scoped)).toEqual([])
+                expect(result.status).toBe("completed")
+                expect(yield* counted).toBe(1)
+                expect((yield* inbox(b.id)).some((value) => value.includes("I3 after cold activation"))).toBe(true)
+                expect(execution.wakes.includes(b.id)).toBe(true)
+              }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+            }),
+          ),
         ),
-      ),
     )
 
 for (const off of [false, true])
-  enabled.live(`I4 native external-directory ask after entry: ${off ? "sender off, completes (convention)" : "on control"}`, () =>
-    withDir((aDir) =>
-      withDir((bDir) =>
-        Effect.gen(function* () {
-          const settings = setting(false, 100, "ask")
-          const a = yield* party(yield* location(aDir, settings), "principal")
-          yield* party(yield* location(bDir), "principal")
-          const before = yield* sessionCount
-          const sending = yield* call(a, "interlink", {
-            kind: "task",
-            target_project: bDir,
-            agent: "principal",
-            prompt: "I4 after external directory answer",
-          }).pipe(Effect.forkChild)
-          const request = yield* asked(a.scoped, "external_directory")
-          expect(request.resources.some((value) => value.includes(bDir.split(/[\\/]/).at(-1)!))).toBe(true)
-          expect(yield* counted).toBe(0)
-          expect(yield* sessionCount).toBe(before)
-          yield* reload(a, aDir, settings, !off)
-          yield* reply(a.scoped, request.id, "once")
-          const result = yield* Fiber.join(sending)
-          const service = yield* AcfInterlink.Service
-          expect(yield* service.on(a.session)).toBe(!off)
-          expect(yield* pendingAsks(a.scoped)).toEqual([])
-          expect(result.status).toBe("completed")
-          expect(yield* counted).toBe(1)
-          expect(yield* sessionCount).toBe(before + 1)
-          expect(execution.wakes.length).toBe(1)
-        }),
+  enabled.live(
+    `I4 native external-directory ask after entry: ${off ? "sender off, completes (convention)" : "on control"}`,
+    () =>
+      withDir((aDir) =>
+        withDir((bDir) =>
+          Effect.gen(function* () {
+            const settings = setting(false, 100, "ask")
+            const a = yield* party(yield* location(aDir, settings), "principal")
+            yield* party(yield* location(bDir), "principal")
+            const before = yield* sessionCount
+            const sending = yield* call(a, "interlink", {
+              kind: "task",
+              target_project: bDir,
+              agent: "principal",
+              prompt: "I4 after external directory answer",
+            }).pipe(Effect.forkChild)
+            const request = yield* asked(a.scoped, "external_directory")
+            expect(request.resources.some((value) => value.includes(bDir.split(/[\\/]/).at(-1)!))).toBe(true)
+            expect(yield* counted).toBe(0)
+            expect(yield* sessionCount).toBe(before)
+            yield* reload(a, aDir, settings, !off)
+            yield* reply(a.scoped, request.id, "once")
+            const result = yield* Fiber.join(sending)
+            const service = yield* AcfInterlink.Service
+            expect(yield* service.on(a.session)).toBe(!off)
+            expect(yield* pendingAsks(a.scoped)).toEqual([])
+            expect(result.status).toBe("completed")
+            expect(yield* counted).toBe(1)
+            expect(yield* sessionCount).toBe(before + 1)
+            expect(execution.wakes.length).toBe(1)
+          }),
+        ),
       ),
-    ),
   )
 
 for (const fault of ["none", "refused", "unavailable"] as const)

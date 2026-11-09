@@ -93,107 +93,108 @@ for (const kind of ["message", "start", "reset"] as const)
     enabled.live(
       `F1 native Config.reload during ${kind} ask: ${change ? "sender off, the waiting send completes (convention)" : "unchanged control"}`,
       () =>
-      withDir((aDir) =>
-        withDir((bDir) =>
-          Effect.gen(function* () {
-            const settings =
-              kind === "reset"
-                ? {
-                    ...asking,
-                    experimental: { interlink: { enabled: true, pair_limit: 1 } },
-                    agents: {
-                      ...asking.agents,
-                      principal: {
-                        ...asking.agents.principal,
-                        permissions: [
-                          { action: "interlink", resource: "*", effect: "allow" },
-                          { action: "external_directory", resource: "*", effect: "allow" },
-                        ],
+        withDir((aDir) =>
+          withDir((bDir) =>
+            Effect.gen(function* () {
+              const settings =
+                kind === "reset"
+                  ? {
+                      ...asking,
+                      experimental: { interlink: { enabled: true, pair_limit: 1 } },
+                      agents: {
+                        ...asking.agents,
+                        principal: {
+                          ...asking.agents.principal,
+                          permissions: [
+                            { action: "interlink", resource: "*", effect: "allow" },
+                            { action: "external_directory", resource: "*", effect: "allow" },
+                          ],
+                        },
                       },
-                    },
-                  }
-                : asking
-            const a = yield* party(yield* location(aDir, settings), "principal")
-            const b = yield* party(yield* location(bDir), "principal")
-            const permissions = yield* permissionOf(a.scoped)
-            if (kind === "reset")
-              expect((yield* call(a, "interlink", { sessionID: b.session.id, prompt: "pair seed" })).status).toBe(
-                "completed",
-              )
-            const input =
-              kind === "start"
-                ? { kind: "task", target_project: bDir, agent: "principal", prompt: "after native config reload" }
-                : { kind: "message", sessionID: b.session.id, prompt: "after native config reload" }
-            const sending = yield* call(a, "interlink", input).pipe(Effect.forkChild)
-            const request = yield* asked(a.scoped, kind === "reset" ? "interlink_reset" : "interlink")
-            expect(yield* pendingAsks(b.scoped)).toEqual([])
-            yield* write(aDir, {
-              ...settings,
-              experimental: { interlink: { ...settings.experimental.interlink, enabled: !change } },
-            })
-            yield* configReload(a.scoped)
-            const service = yield* AcfInterlink.Service
-            expect(yield* service.on(a.session)).toBe(!change)
-            expect(yield* service.on(b.session)).toBe(true)
-            expect(yield* permissionOf(a.scoped)).toBe(permissions)
-            expect((yield* pendingAsks(a.scoped)).some((item) => item.id === request.id)).toBe(true)
-            yield* reply(a.scoped, request.id, "once")
-            const result = yield* Fiber.join(sending)
-            const recipient = result.status === "completed" ? metadata(result).recipient : b.session.id
-            const inbox = yield* Session.Service.use((sessions) => sessions.inbox(Session.ID.make(recipient)))
-            expect(result.status).toBe("completed")
-            expect(texts(inbox).some((text) => text.includes("after native config reload"))).toBe(true)
-            if (kind === "reset") expect(inbox).toHaveLength(2)
-          }),
+                    }
+                  : asking
+              const a = yield* party(yield* location(aDir, settings), "principal")
+              const b = yield* party(yield* location(bDir), "principal")
+              const permissions = yield* permissionOf(a.scoped)
+              if (kind === "reset")
+                expect((yield* call(a, "interlink", { sessionID: b.session.id, prompt: "pair seed" })).status).toBe(
+                  "completed",
+                )
+              const input =
+                kind === "start"
+                  ? { kind: "task", target_project: bDir, agent: "principal", prompt: "after native config reload" }
+                  : { kind: "message", sessionID: b.session.id, prompt: "after native config reload" }
+              const sending = yield* call(a, "interlink", input).pipe(Effect.forkChild)
+              const request = yield* asked(a.scoped, kind === "reset" ? "interlink_reset" : "interlink")
+              expect(yield* pendingAsks(b.scoped)).toEqual([])
+              yield* write(aDir, {
+                ...settings,
+                experimental: { interlink: { ...settings.experimental.interlink, enabled: !change } },
+              })
+              yield* configReload(a.scoped)
+              const service = yield* AcfInterlink.Service
+              expect(yield* service.on(a.session)).toBe(!change)
+              expect(yield* service.on(b.session)).toBe(true)
+              expect(yield* permissionOf(a.scoped)).toBe(permissions)
+              expect((yield* pendingAsks(a.scoped)).some((item) => item.id === request.id)).toBe(true)
+              yield* reply(a.scoped, request.id, "once")
+              const result = yield* Fiber.join(sending)
+              const recipient = result.status === "completed" ? metadata(result).recipient : b.session.id
+              const inbox = yield* Session.Service.use((sessions) => sessions.inbox(Session.ID.make(recipient)))
+              expect(result.status).toBe("completed")
+              expect(texts(inbox).some((text) => text.includes("after native config reload"))).toBe(true)
+              if (kind === "reset") expect(inbox).toHaveLength(2)
+            }),
+          ),
         ),
-      ),
     )
 
 for (const change of [false, true])
   enabled.live(
     `F2 claimed Allow survives full Location reload: ${change ? "sender off, the send completes (convention)" : "on control"}`,
     () =>
-    withDir((aDir) =>
-      withDir((bDir) =>
-        Effect.gen(function* () {
-          const a = yield* party(yield* location(aDir, asking), "principal")
-          const b = yield* party(yield* location(bDir), "principal")
-          const sending = yield* call(a, "interlink", { sessionID: b.session.id, prompt: "claimed native reply" }).pipe(
-            Effect.forkChild,
-          )
-          const request = yield* asked(a.scoped, "interlink")
-          const entered = yield* Deferred.make<void>()
-          const release = yield* Deferred.make<void>()
-          const bus = yield* Bus.Service
-          const unsubscribe = yield* bus.listen((event) => {
-            if (event.type !== Permission.Event.Replied.type) return Effect.void
-            const data = event.data as Event.Data<typeof Permission.Event.Replied>
-            return data.requestID === request.id && data.reply === "once"
-              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.asVoid)
-              : Effect.void
-          })
-          yield* Effect.gen(function* () {
-            const deciding = yield* reply(a.scoped, request.id, "once").pipe(Effect.forkChild)
-            yield* Deferred.await(entered)
-            yield* write(aDir, { ...asking, experimental: { interlink: { enabled: !change } } })
-            const reloading = yield* layerReload(a.session.location).pipe(Effect.forkChild)
-            const closed = yield* Fiber.join(reloading).pipe(Effect.timeoutOption("1 second"))
-            if (Option.isNone(closed)) yield* Deferred.succeed(release, undefined)
-            yield* Fiber.join(reloading)
-            expect(Option.isSome(closed)).toBe(true)
-            const service = yield* AcfInterlink.Service
-            expect(yield* service.on(a.session)).toBe(!change)
-            expect(yield* service.on(b.session)).toBe(true)
-            yield* Deferred.succeed(release, undefined)
-            yield* Fiber.join(deciding)
-            const result = yield* Fiber.join(sending)
-            const inbox = yield* Session.Service.use((sessions) => sessions.inbox(b.session.id))
-            expect(result.status).toBe("completed")
-            expect(texts(inbox).some((text) => text.includes("claimed native reply"))).toBe(true)
-          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)), Effect.ensuring(unsubscribe))
-        }),
+      withDir((aDir) =>
+        withDir((bDir) =>
+          Effect.gen(function* () {
+            const a = yield* party(yield* location(aDir, asking), "principal")
+            const b = yield* party(yield* location(bDir), "principal")
+            const sending = yield* call(a, "interlink", {
+              sessionID: b.session.id,
+              prompt: "claimed native reply",
+            }).pipe(Effect.forkChild)
+            const request = yield* asked(a.scoped, "interlink")
+            const entered = yield* Deferred.make<void>()
+            const release = yield* Deferred.make<void>()
+            const bus = yield* Bus.Service
+            const unsubscribe = yield* bus.listen((event) => {
+              if (event.type !== Permission.Event.Replied.type) return Effect.void
+              const data = event.data as Event.Data<typeof Permission.Event.Replied>
+              return data.requestID === request.id && data.reply === "once"
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.asVoid)
+                : Effect.void
+            })
+            yield* Effect.gen(function* () {
+              const deciding = yield* reply(a.scoped, request.id, "once").pipe(Effect.forkChild)
+              yield* Deferred.await(entered)
+              yield* write(aDir, { ...asking, experimental: { interlink: { enabled: !change } } })
+              const reloading = yield* layerReload(a.session.location).pipe(Effect.forkChild)
+              const closed = yield* Fiber.join(reloading).pipe(Effect.timeoutOption("1 second"))
+              if (Option.isNone(closed)) yield* Deferred.succeed(release, undefined)
+              yield* Fiber.join(reloading)
+              expect(Option.isSome(closed)).toBe(true)
+              const service = yield* AcfInterlink.Service
+              expect(yield* service.on(a.session)).toBe(!change)
+              expect(yield* service.on(b.session)).toBe(true)
+              yield* Deferred.succeed(release, undefined)
+              yield* Fiber.join(deciding)
+              const result = yield* Fiber.join(sending)
+              const inbox = yield* Session.Service.use((sessions) => sessions.inbox(b.session.id))
+              expect(result.status).toBe("completed")
+              expect(texts(inbox).some((text) => text.includes("claimed native reply"))).toBe(true)
+            }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)), Effect.ensuring(unsubscribe))
+          }),
+        ),
       ),
-    ),
   )
 
 for (const initial of [false, true])
