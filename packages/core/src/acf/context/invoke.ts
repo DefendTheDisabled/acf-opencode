@@ -7,14 +7,14 @@ import type { Session } from "@opencode/schema/session"
 /** One failure/deadline policy for registration-time owns and row-bound owner hooks.
  * Settlement belongs only to the generation whose work completed, never its replacement.
  */
-export const call = <A>(input: {
+export const call = <A, Hook extends keyof typeof HOOK_BUDGETS>(input: {
   readonly sessionID: Session.ID
   readonly owner: string
-  readonly hook: keyof typeof HOOK_BUDGETS
+  readonly hook: Hook
   readonly enrolling?: boolean
   readonly current: () => boolean | Effect.Effect<boolean>
-  readonly failed: () => void
-  readonly succeeded: () => void
+  readonly failed: (hook: Hook) => void
+  readonly succeeded: (hook: Hook) => void
   readonly run: () => Effect.Effect<A>
 }): Effect.Effect<Option.Option<A>> =>
   Effect.gen(function* () {
@@ -24,13 +24,13 @@ export const call = <A>(input: {
       const value = input.current()
       return typeof value === "boolean" ? Effect.succeed(value) : value
     })
-    const timing = { elapsed: 0 }
+    const work = { elapsed: 0, failed: false }
     const result = yield* Effect.suspend(() => {
       const started = performance.now()
       return input.run().pipe(
         // Capture completion in the work fiber, not after its parent's queued continuation.
         Effect.map((value) => {
-          timing.elapsed = performance.now() - started
+          work.elapsed = performance.now() - started
           return value
         }),
       )
@@ -41,7 +41,8 @@ export const call = <A>(input: {
         return current.pipe(
           Effect.flatMap((valid) => {
             if (!valid) return Effect.succeed(Option.none())
-            input.failed()
+            work.failed = true
+            input.failed(input.hook)
             return Effect.logWarning("context-owner hook failed", {
               sessionID: input.sessionID,
               owner: input.owner,
@@ -54,7 +55,7 @@ export const call = <A>(input: {
     )
     if (!(yield* current)) return Option.none()
     if (Option.isSome(result)) {
-      const elapsed = timing.elapsed
+      const elapsed = work.elapsed
       if (elapsed > budget) {
         yield* Effect.logWarning("context-owner hook over budget", {
           sessionID: input.sessionID,
@@ -66,11 +67,12 @@ export const call = <A>(input: {
         // A late decline cannot hand over an enrolled session. Before enrollment, a definite answer closes the gap.
         if (input.hook === "owns" && !input.enrolling) return Option.none()
       }
-      input.succeeded()
+      input.succeeded(input.hook)
       return result
     }
-    // Async preRender/prepared/owns overruns leave status unchanged. Throws above still mark failing.
-    if (input.hook !== "preRender" && input.hook !== "prepared" && input.hook !== "owns") input.failed()
+    // Async preRender/prepared/owns overruns leave status unchanged. Throws above still count as failures.
+    if (!work.failed && input.hook !== "preRender" && input.hook !== "prepared" && input.hook !== "owns")
+      input.failed(input.hook)
     yield* Effect.logWarning("context-owner hook unavailable", {
       sessionID: input.sessionID,
       owner: input.owner,

@@ -216,13 +216,21 @@ it.effect("callback timeout discriminates before/after budget and a successful r
     expect(host.owners.status(state)).toBe("active")
     yield* TestClock.adjust("2 millis")
     yield* Fiber.join(fiber)
+    expect(host.owners.status(state)).toBe("active")
+    const second = yield* Effect.forkChild(
+      host.hooks.lifecycle({ type: "retired", sessionID: host.id, ids: ["stale"], reason: "content-changed" }),
+      { startImmediately: true },
+    )
+    yield* Effect.yieldNow
+    yield* TestClock.adjust("1001 millis")
+    yield* Fiber.join(second)
     expect(host.owners.status(state)).toBe("failing")
     slow.value = false
     yield* host.hooks.reconcile(state)
-    expect(calls).toEqual(["retired", "reconcile"])
+    expect(calls).toEqual(["retired", "retired", "reconcile"])
     expect(host.owners.status(state)).toBe("active")
     yield* host.hooks.reconcile(state)
-    expect(calls).toHaveLength(2)
+    expect(calls).toHaveLength(3)
   }),
 )
 

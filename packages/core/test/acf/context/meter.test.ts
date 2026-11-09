@@ -59,7 +59,8 @@ it.effect("fresh attach reads present owner status and omits a cached figure whi
     expect(Object.hasOwn(yield* ContextMeter.attach(instances, info), "acfContextFigure")).toBe(false)
     yield* ContextFixture.enroll(f)
     expect((yield* release.status(f.id)).enrolled).toBe(true)
-    f.owners.failed(f.id)
+    f.owners.failed(f.id, "project")
+    f.owners.failed(f.id, "project")
     expect((yield* ContextMeter.attach(instances, info)).acfContextFigure?.status).toBe("failing")
   }),
 )
@@ -121,9 +122,11 @@ it.effect("transfer import lifecycle uses the bounded wrapper and reconciles fai
       provide: () => (effect) => effect.pipe(Effect.provideService(ContextHooks.Service, hooks)) as never,
     }
     yield* ContextTransfer.notify(instances, (yield* f.raw.get(f.id))!, state!.revision)
+    expect(f.owners.status(state)).toBe("active")
+    yield* ContextTransfer.notify(instances, (yield* f.raw.get(f.id))!, state!.revision)
     expect(f.owners.status(state)).toBe("failing")
     yield* hooks.reconcile(state!)
-    expect(events).toEqual(["import", "reconcile"])
+    expect(events).toEqual(["import", "import", "reconcile"])
     expect(f.owners.status(state)).toBe("active")
     expect(yield* f.store.session(f.id)).toEqual(state)
   }),

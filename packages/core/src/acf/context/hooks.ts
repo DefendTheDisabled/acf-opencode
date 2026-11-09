@@ -44,8 +44,8 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
         owner: owner.input.owner,
         hook,
         current: () => owners.get(owner.input.owner) === owner,
-        failed: () => owners.failed(state.sessionID),
-        succeeded: () => owners.succeeded(state.sessionID),
+        failed: (hook) => owners.failed(state.sessionID, hook),
+        succeeded: (hook) => owners.succeeded(state.sessionID, hook),
         run: () => run(owner.input.hooks),
       })
       if (Option.isNone(result) && hook === "lifecycle" && owners.get(owner.input.owner) === owner)
@@ -70,7 +70,7 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
       }).pipe(
         Effect.catchCause((cause) => {
           if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause)
-          owners.failed(event.data.sessionID)
+          owners.failed(event.data.sessionID, "lifecycle")
           pending.add(event.data.sessionID)
           return Effect.logError("context lifecycle delivery failed", {
             eventID: event.id,
