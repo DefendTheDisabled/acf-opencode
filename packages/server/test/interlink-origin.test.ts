@@ -274,3 +274,77 @@ it.live("a command's invocation carries its origin with the command named, throu
     }
   }),
 )
+
+// CP-ocp-104 slice B2 (2.2): the user marker over HTTP. The admission notice rides in the waiting input (CP-ocp-060),
+// so the stored row shows it before the model is ever asked. The user name comes from the configuration's username,
+// written by the partial PATCH, and applies once the Location's configuration reloads.
+const labels = (item: Stored) =>
+  ((item.metadata?.admission_notices as Array<{ text: string }> | undefined) ?? []).map((notice) => notice.text)
+const at = /\d\d:\d\d/.source
+
+it.live("managed, Interlink and its marker on: labels by route; the user name follows a PATCH after the reload", () =>
+  Effect.gen(function* () {
+    const root = (yield* tmpdirScoped("opencode-interlink-marker-")).path
+    const fixture = (name: string) => path.join(import.meta.dir, "fixture", "origin-plugins", name)
+    const marker = { experimental: { interlink: { enabled: true, marker: true } } }
+    yield* setup(root, { project: { ...marker, plugins: [fixture("effect")] }, quiet: on })
+    const global = path.join(root, "global", "opencode.jsonc")
+    const result = yield* serve(root, "managed", async (client) => {
+      const project = path.join(root, "project")
+      const session = await client().session.create({ location: { directory: project } })
+      const quiet = await client().session.create({ location: { directory: path.join(root, "quiet") } })
+      const tui = client({ "x-acf-client": "tui" })
+      const send = (headers: Record<string, string>, text: string, sessionID = session.id) =>
+        client(headers).session.prompt({ sessionID, text, resume: false, delivery: "queue" })
+      await send({ "x-acf-client": "tui" }, "typed before any name")
+      await send({}, "from a program")
+      await send({ "x-acf-client": "interlink-cli", "x-acf-from": "partner%40x%3Ases_2" }, "from a script with a claim")
+      await send({ "x-acf-client": "interlink-cli" }, "script, no claim")
+      await send({ "x-acf-client": "tui" }, "typed where the marker is off", quiet.id)
+      await tui.session.command({ sessionID: session.id, name: "effect-forward", text: "via a command" })
+      // The partial PATCH: an empty one writes nothing; a blank name is refused; a name is written.
+      const configured = client({ "x-opencode-directory": encodeURIComponent(project) })
+      await configured.experimental.config.update({})
+      const afterEmpty = await fs.readFile(global, "utf8").catch(() => undefined)
+      const blank = await configured.experimental.config
+        .update({ username: "   " })
+        .then(() => "accepted")
+        .catch(() => "refused")
+      await configured.experimental.config.update({ username: "Sean" })
+      // Until the configuration reloads, input keeps the previous name; the first after it carries the new one.
+      const named: string[][] = []
+      for (let attempt = 0; attempt < 100; attempt++) {
+        await send({ "x-acf-client": "tui" }, `typed after the patch #${attempt}.`)
+        named.push(labels(find(root, `typed after the patch #${attempt}.`)))
+        if (named.at(-1)?.[0]?.startsWith("[From Sean ")) break
+        await Bun.sleep(50)
+      }
+      return { afterEmpty, blank, named, file: await fs.readFile(global, "utf8") }
+    })
+    expect(labels(find(root, "typed before any name"))).toEqual([
+      expect.stringMatching(new RegExp(`^\\[From user · terminal · ${at}\\]$`)),
+    ])
+    expect(labels(find(root, "from a program"))).toEqual([
+      expect.stringMatching(new RegExp(`^\\[From an unidentified local program · ${at}\\]$`)),
+    ])
+    expect(labels(find(root, "from a script with a claim"))).toEqual([
+      expect.stringMatching(
+        new RegExp(`^\\[Interlink message via script, claimed sender "partner@x:ses_2" · ${at}\\]$`),
+      ),
+    ])
+    expect(labels(find(root, "script, no claim"))).toEqual([
+      expect.stringMatching(new RegExp(`^\\[Interlink message via script, sender not given · ${at}\\]$`)),
+    ])
+    expect(labels(find(root, "typed where the marker is off"))).toEqual([])
+    expect(labels(find(root, "effect forwarded via a command"))).toEqual([
+      expect.stringMatching(new RegExp(`^\\[From user · terminal · ${at} · /effect-forward\\]$`)),
+    ])
+    // The input text itself is never changed.
+    expect(find(root, "typed before any name").text).toBe("typed before any name")
+    expect(result.afterEmpty).toBeUndefined()
+    expect(result.blank).toBe("refused")
+    expect(JSON.parse(result.file)).toEqual({ username: "Sean" })
+    expect(result.named.at(-1)?.[0]).toMatch(new RegExp(`^\\[From Sean · terminal · ${at}\\]$`))
+    expect(result.named.slice(0, -1).every((label) => label[0]?.startsWith("[From user "))).toBe(true)
+  }),
+)
