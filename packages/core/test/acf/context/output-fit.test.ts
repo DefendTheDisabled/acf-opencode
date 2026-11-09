@@ -58,7 +58,12 @@ const setup = Effect.fn(function* (override?: number | "remove", owner = true, t
   yield* bus.publish(SessionEvent.Synthetic, { sessionID: session.id, text: "target" })
   yield* bus.publish(SessionEvent.Synthetic, { sessionID: session.id, text: "author" })
   const f = { id: session.id, db, owners }
-  const projection = { figure: 925_240, overTrigger: false, unavailable: false }
+  const projection = {
+    figure: 925_240,
+    overTrigger: false,
+    unavailable: false,
+    outputBudget: undefined as "separate" | undefined,
+  }
   const projected: LLMRequest[] = []
   const notified: LLMRequest[] = []
   if (owner)
@@ -71,7 +76,11 @@ const setup = Effect.fn(function* (override?: number | "remove", owner = true, t
             Effect.gen(function* () {
               projected.push(input.request)
               if (projection.unavailable) return yield* Effect.die("synthetic unavailable projection")
-              return { figure: projection.figure, overTrigger: projection.overTrigger }
+              return {
+                figure: projection.figure,
+                overTrigger: projection.overTrigger,
+                ...(projection.outputBudget ? { outputBudget: projection.outputBudget } : {}),
+              }
             }),
           floor: (input) =>
             Effect.succeed({ commit: { base: input.revision, records: [], state: { version: 1, blob: "floor" } } }),
@@ -163,6 +172,19 @@ const ordinary = Effect.fn(function* (override?: number | "remove", owner = true
   f.estimated.value = f.text.value.length / 4
   f.measured.value = 850_000
   f.projection.figure = f.measured.value + f.estimated.value
+  return f
+})
+
+const independent = SessionRunnerModel.resolved(model.model, {
+  capabilities: model.capabilities,
+  cost: [],
+  limit: { context: 1_048_576, output: 65_536 },
+})
+const separate = Effect.fn(function* (override?: number | "remove", owner = true, target = independent) {
+  const f = yield* ordinary(override, owner, target)
+  f.measured.value = 900_000
+  f.projection.figure = target.limit.context - 18_576
+  f.projection.outputBudget = "separate"
   return f
 })
 
@@ -484,3 +506,120 @@ it.effect("Q-AU2 floor reload replaces the new default without carrying the old 
     expect(second.result.rerender).toBeUndefined()
   }),
 )
+
+it.effect("Q-AX separate output raises the default to the requested 65,536 before prepared and compilation", () =>
+  Effect.gen(function* () {
+    const f = yield* separate()
+    const actual = yield* f.prepare()
+    expect(f.projection.figure).toBe(1_030_000)
+    expect(f.projected[0]!.generation?.maxTokens).toBe(23_090)
+    expect(
+      SessionModelRequest.outputLimit(independent.limit, { measured: f.projection.figure, estimated: 0 }, 0.01),
+    ).toBe(8_090)
+    expect(actual.result.request.generation?.maxTokens).toBe(65_536)
+    expect(actual.compiled.body).toMatchObject({ max_completion_tokens: 65_536 })
+    expect(f.notified[0]).toBe(actual.result.request)
+    expect(actual.result.event.options.maxTokens).toBe(23_090)
+    expect(actual.result.request.messages).toBe(f.projected[0]!.messages)
+    expect(actual.result.rerender).toBeUndefined()
+  }),
+)
+
+for (const sample of [
+  { name: "hook-lowered", override: 20_000, expected: 20_000 },
+  { name: "hook-raised", override: 100_000, expected: 65_536 },
+  { name: "carried equal to fitted", fit: { maxTokens: 23_090 }, expected: 23_090 },
+  { name: "carried below requested", fit: { maxTokens: 10_000 }, expected: 10_000 },
+  { name: "carried above requested", fit: { maxTokens: 100_000 }, expected: 65_536 },
+  { name: "hook removal", override: "remove" as const, expected: undefined },
+  { name: "carried removal", fit: { maxTokens: undefined }, expected: undefined },
+])
+  it.effect(`Q-AX separate output preserves ${sample.name} protection`, () =>
+    Effect.gen(function* () {
+      const f = yield* separate(sample.override)
+      const actual = yield* f.prepare("primary", sample.fit)
+      expect(actual.result.request.generation?.maxTokens).toBe(sample.expected)
+      expect(f.notified[0]).toBe(actual.result.request)
+      if (sample.expected !== undefined)
+        expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.expected })
+      if (sample.expected === undefined)
+        expect(JSON.parse(JSON.stringify(actual.compiled.body))).not.toHaveProperty("max_completion_tokens")
+    }),
+  )
+
+for (const sample of [
+  { name: "zero", figure: 0 },
+  { name: "nonfinite", figure: Infinity },
+])
+  it.effect(`Q-AX separate with a ${sample.name} figure changes no request or compiler bytes`, () =>
+    Effect.gen(function* () {
+      const f = yield* separate()
+      f.projection.figure = sample.figure
+      const stock = yield* f.prepare("primary", undefined, false)
+      const actual = yield* f.prepare()
+      expect(actual.result.request.generation?.maxTokens).toBe(23_090)
+      expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(stock.result.request))
+      expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
+    }),
+  )
+
+it.effect("Q-AX an absent field keeps the exact Q-AU2 shared-window envelope and compiler bytes", () =>
+  Effect.gen(function* () {
+    const f = yield* separate()
+    f.projection.outputBudget = undefined
+    const actual = yield* f.prepare()
+    const expected = LLMRequest.update(f.projected[0]!, {
+      generation: new GenerationOptions({ ...f.projected[0]!.generation, maxTokens: 8_090 }),
+    })
+    expect(actual.result.request.generation?.maxTokens).toBe(8_090)
+    expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(expected))
+    expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify((yield* compileRequest(expected)).body))
+    expect(f.notified[0]).toBe(actual.result.request)
+  }),
+)
+
+for (const kind of ["compaction", "title", "generate"] as const)
+  it.effect(`Q-AX separate output leaves ${kind} request and compiler bytes unchanged`, () =>
+    Effect.gen(function* () {
+      const f = yield* separate()
+      const stock = yield* f.prepare(kind, undefined, false)
+      const actual = yield* f.prepare(kind)
+      expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(stock.result.request))
+      expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
+      expect(f.projected).toEqual([])
+      expect(f.notified).toEqual([])
+    }),
+  )
+
+it.effect("Q-AX no owner keeps the stock request and compiler bytes", () =>
+  Effect.gen(function* () {
+    const f = yield* separate(undefined, false)
+    const stock = yield* f.prepare("primary", undefined, false)
+    const actual = yield* f.prepare()
+    expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(stock.result.request))
+    expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
+    expect(f.projected).toEqual([])
+  }),
+)
+
+for (const sample of [
+  { name: "32K fallback", context: 50_000, output: 0, estimate: 16_000, requested: 32_000 },
+  { name: "256K maximum", context: 350_000, output: 500_000, estimate: 90_000, requested: 256_000 },
+])
+  it.effect(`Q-AX separate output obeys the requested ${sample.name}`, () =>
+    Effect.gen(function* () {
+      const target = SessionRunnerModel.resolved(model.model, {
+        capabilities: model.capabilities,
+        cost: [],
+        limit: { context: sample.context, output: sample.output },
+      })
+      const f = yield* separate(undefined, true, target)
+      f.text.value = "word ".repeat((sample.estimate * 4) / 5)
+      f.estimated.value = f.text.value.length / 4
+      f.measured.value = 0
+      const actual = yield* f.prepare()
+      expect(actual.result.request.generation?.maxTokens).toBe(sample.requested)
+      expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.requested })
+      expect(f.notified[0]).toBe(actual.result.request)
+    }),
+  )

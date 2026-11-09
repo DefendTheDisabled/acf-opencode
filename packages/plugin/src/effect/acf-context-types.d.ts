@@ -396,6 +396,8 @@ export interface ProjectInput extends PreRenderFacts {
 export interface Projection {
   readonly figure: number
   readonly overTrigger: boolean
+  /** Owner claim: output has a budget independent of the input window. */
+  readonly outputBudget?: "separate"
 }
 export type FloorBatch = Omit<CommitInput, "author">
 /** Shared mechanism: last-moment prepare recovery and provider-overflow late recovery. */

@@ -424,7 +424,8 @@ export const layer = Layer.effect(
                   input.context,
                   request,
                   sources,
-                  (measured) => outputLimit(model.limit, { measured, estimated: 0 }, WINDOW_HEADROOM),
+                  (measured, separate) =>
+                    outputLimit(model.limit, separate ? undefined : { measured, estimated: 0 }, WINDOW_HEADROOM),
                   fitted,
                   input.fit !== undefined,
                 )
