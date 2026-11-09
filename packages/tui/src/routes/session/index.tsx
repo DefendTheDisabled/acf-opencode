@@ -80,6 +80,7 @@ import { useStorage } from "../../context/storage"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { useSessionWindow } from "./dialog-session-tree"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
 import { filetype } from "../../util/filetype"
@@ -2280,6 +2281,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const completion = () => source() === "subagent" || source() === "shell"
   const childID = () => (source() === "subagent" ? stringValue(metadata()?.childID) : undefined)
   const state = () => stringValue(metadata()?.state)
+  const badge = () => (userOnly(props.message) ? <StatusBadge>User only · not sent to model</StatusBadge> : undefined)
   const actor = () => (source() === "shell" ? "Shell" : Locale.titlecase(stringValue(metadata()?.agent) ?? "Subagent"))
   const text = () => {
     if (props.message.type === "system") return props.message.description ?? "Instructions updated"
@@ -2327,6 +2329,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
               color={theme.text.muted}
               pending="Notice"
               complete={true}
+              status={badge()}
             >
               {text()}
             </InlineToolRow>
@@ -2338,6 +2341,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
               color={hover() && !always() ? theme.text.base : theme.text.muted}
               pending="Notice"
               complete={true}
+              status={badge()}
               onMouseOver={() => setHover(true)}
               onMouseOut={() => setHover(false)}
               onMouseUp={() => {
