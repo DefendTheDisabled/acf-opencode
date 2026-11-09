@@ -7,11 +7,38 @@ import { SessionEvent } from "../../session/event.js"
 import { InterlinkSql } from "./sql.js"
 import { Table, live, type DB } from "./contract.js"
 
-/** A projector failure is logged, never raised into the native transaction that published its event. */
+/** The SQLite result code a failure carries, found through its cause chain (bun:sqlite and node:sqlite set `code`). */
+export const sqliteCode = (error: unknown): string | undefined => {
+  const seen = new Set<unknown>()
+  const queue: unknown[] = [error]
+  while (queue.length > 0) {
+    const item = queue.shift()
+    if (typeof item !== "object" || item === null || seen.has(item)) continue
+    seen.add(item)
+    const record = item as { readonly code?: unknown; readonly cause?: unknown; readonly reason?: unknown }
+    if (typeof record.code === "string" && record.code.startsWith("SQLITE_")) return record.code
+    queue.push(record.cause, record.reason)
+  }
+  return undefined
+}
+
+/**
+ * Whether a failure left the publishing transaction intact, so logging it and going on is safe (ICM-core, ISC 304).
+ * Only SQLITE_ERROR (a missing or mismatched table or column, the failure a broken table gives) is isolated. SQLite may
+ * roll back the whole transaction on FULL, IOERR, BUSY, NOMEM or INTERRUPT, and a trigger's RAISE(ROLLBACK) reports a
+ * constraint code; going on then would write the rest of the native event outside any transaction, so every other
+ * failure, and one with no SQLite code, is raised as before.
+ */
+export const intact = (cause: Cause.Cause<unknown>) => {
+  const code = sqliteCode(Cause.squash(cause))
+  return code === "SQLITE_ERROR" || code?.startsWith("SQLITE_ERROR_") === true
+}
+
+/** A projector failure that left its transaction intact is logged, not raised into the native transaction. */
 const isolated = (effect: Effect.Effect<void>) =>
   effect.pipe(
     Effect.catchCause((cause) =>
-      Cause.hasInterruptsOnly(cause)
+      Cause.hasInterruptsOnly(cause) || !intact(cause)
         ? Effect.failCause(cause)
         : Effect.logWarning("Interlink projector failed; native work continues").pipe(
             Effect.annotateLogs({ cause: Cause.pretty(cause) }),
@@ -21,9 +48,10 @@ const isolated = (effect: Effect.Effect<void>) =>
 
 /**
  * The three inline projectors (§2.10). Each is one conditional `UPDATE` keyed by the event's ID, with no payload
- * decode, and none issues SQL before the table exists. A failure of one (a table it cannot read) is logged and the
- * native transaction goes on: failing it would abort the publishing transaction and stall that session's native work,
- * ICM's stored notices included (ISC 87). A failed SQLite statement leaves its transaction usable.
+ * decode, and none issues SQL before the table exists. A failure of one that leaves the transaction intact (a table
+ * it cannot read) is logged and the native transaction goes on: failing it would abort the publishing transaction and
+ * stall that session's native work, ICM's stored notices included (ISC 87). Such a failed statement leaves its
+ * transaction usable; the row it would have updated stays stale until the presence reconcile repairs what it can.
  */
 export const project = (db: DB, bus: Bus.Interface, state: { readonly ready: boolean }) =>
   Effect.gen(function* () {
