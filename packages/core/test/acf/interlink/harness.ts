@@ -3,7 +3,7 @@
 // registered through the host's SDK channel until its internal-list registration lands with the late seams (plan rule
 // 4); it receives exactly the services an internal plugin does. Only execution is faked, to observe wakes.
 import path from "path"
-import { Effect, Layer, Schema } from "effect"
+import { Deferred, Effect, Layer, Schema } from "effect"
 import { Money } from "@opencode/schema/money"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -29,6 +29,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Tool } from "@opencode/core/tool"
 import { tmpdir } from "../../fixture/tmpdir"
 import { tempGlobalLayer } from "../../fixture/global"
@@ -39,8 +40,16 @@ import { executeTool } from "../../lib/tool"
 export const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
 export const ref = (input: string) => Model.Ref.parse(input)
 
-/** Sessions the fake executor reports as running, and every wake it received, in order. */
-export const execution = { running: new Set<string>(), wakes: [] as string[] }
+/**
+ * Sessions the fake executor reports as running, every wake and interrupt it received, in order, and an optional latch
+ * an interrupt waits on (the Stop seam's held-interrupt cases).
+ */
+export const execution = {
+  running: new Set<string>(),
+  wakes: [] as string[],
+  interrupts: [] as { readonly sessionID: string; readonly resume: boolean }[],
+  hold: undefined as Deferred.Deferred<void> | undefined,
+}
 
 const executionNode = makeGlobalNode({
   service: SessionExecution.Service,
@@ -56,7 +65,12 @@ const executionNode = makeGlobalNode({
         Effect.sync(() => {
           execution.wakes.push(sessionID)
         }),
-      interrupt: () => Effect.succeed(false),
+      interrupt: (sessionID, options) =>
+        Effect.gen(function* () {
+          execution.interrupts.push({ sessionID, resume: options?.resume === true })
+          if (execution.hold !== undefined) yield* Deferred.await(execution.hold)
+          return false
+        }),
       awaitIdle: () => Effect.void,
     }),
   ),
@@ -104,6 +118,7 @@ const nodes = LayerNode.group([
   LocationServiceMap.node,
   SdkPlugins.node,
   Project.node,
+  SubagentJob.node,
   AcfInterlink.node,
 ])
 

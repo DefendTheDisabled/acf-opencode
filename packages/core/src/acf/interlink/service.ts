@@ -1,7 +1,8 @@
 export * as AcfInterlink from "./service.js"
 
 import { Cause, Context, Effect, Layer, Stream } from "effect"
-import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { makeGlobalNode, Node } from "@opencode/util/effect/app-node"
+import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
@@ -15,6 +16,7 @@ import { SessionEvent } from "../../session/event.js"
 import { SessionExecution } from "../../session/execution.js"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionStore } from "../../session/store.js"
+import { SubagentJob } from "../../session/subagent-job.js"
 import { InterlinkIdentity } from "./identity.js"
 import { InterlinkText } from "./text.js"
 import { defaults, Refused, type Settings, type Interface } from "./contract.js"
@@ -159,6 +161,22 @@ const make = (settings: Settings) =>
       )
 
     yield* bus.subscribe(watched).pipe(Stream.runForEach(handle), Effect.forkScoped({ startImmediately: true }))
+
+    // The Stop seam (2.8 item 1; 2.1 ordering point 1): admissions and wake decisions take SubagentJob's delivery lock
+    // and read its stop predicate, and a native Stop calls the capture. Registered only here, so a disabled service
+    // leaves every SubagentJob path native.
+    const subagents = yield* SubagentJob.Service
+    state.ordering = { withLock: subagents.withDeliveryLock, stopped: subagents.stopped }
+    yield* subagents.extend({
+      captureStop: (sessionID) =>
+        captureStop(sessionID).pipe(
+          Effect.map((closure) =>
+            closure === undefined
+              ? undefined
+              : { commit: closure.commit.pipe(Effect.map((decided) => closure.notify(decided))) },
+          ),
+        ),
+    })
     return Service.of({
       enabled: settings.enabled,
       settings,
@@ -257,10 +275,13 @@ const deps = [
   Job.node,
   Session.node,
   LocationServiceMap.node,
+  SubagentJob.node,
 ] as const
 
 /** The managed service path supplies the enabling settings (§2.1); every other entrypoint gets the disabled node. */
-export function configured(input?: Partial<Settings>) {
+export function configured(
+  input?: Partial<Settings>,
+): LayerNode.Provider<Service, never, typeof Node.tags.values.global> {
   const settings = { ...defaults, ...input }
   return makeGlobalNode({
     service: Service,
@@ -269,4 +290,4 @@ export function configured(input?: Partial<Settings>) {
   })
 }
 
-export const node = configured()
+export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.global> = configured()
