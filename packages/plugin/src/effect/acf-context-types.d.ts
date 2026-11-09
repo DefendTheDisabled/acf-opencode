@@ -488,6 +488,12 @@ export interface OwnerHooks {
    * owned or not, so preRender is the only signal that a preparation is owned. It carries no attempt identity;
    * the context event's assistantMessageID names the attempt. */
   readonly preRender: (facts: PreRenderFacts) => Effect.Effect<void>
+  /** The figure is the owner's measured claim about the size of the final request.
+   * For a primary request Core also fits the output limit to it: when `maxTokens` is still Core's default,
+   * Core replaces it with the limit this figure leaves (1% window headroom, never above the model's requested output);
+   * a hook's value is only lowered, and a removed limit stays removed.
+   * An under-count is the owner's responsibility: on a provider that rejects input plus output past the window
+   * it surfaces as a rejection and the late round, never as a silent overrun. */
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
   readonly floor: (input: FloorInput) => Effect.Effect<FloorResult>
   /** The prepared wait budget is 25 ms. A throw marks the owner failing; a timeout warns without changing status.
