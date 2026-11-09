@@ -106,6 +106,7 @@ export const refusal = {
   off: (sessionID: string) =>
     `Interlink is turned off in the project of ${sessionID}, so it cannot receive Interlink tasks or messages.`,
   projectOff: (project: string) => `Interlink is turned off in project ${project}, so no session can be started there.`,
+  senderOff: "Interlink is turned off in this session's project, so nothing was sent.",
   recipientGone: (sessionID: string) => `${sessionID} no longer exists.`,
   withdrawn: (id: string, sessionID: string) =>
     `${id} to ${sessionID} was withdrawn before it was read (cancelled, stopped or withdrawn by the user); it is not delivered.`,

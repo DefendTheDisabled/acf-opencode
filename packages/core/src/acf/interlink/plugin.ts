@@ -3,11 +3,12 @@ export * as AcfInterlinkPlugin from "./plugin.js"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Tool as ToolSchema } from "@opencode/schema/tool"
-import { Effect, Schema } from "effect"
+import { Effect, Schema, Scope } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
+import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { FileAccess } from "../../file-access.js"
 import { Location } from "../../location.js"
 import { Model } from "../../model.js"
@@ -22,9 +23,9 @@ import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
 
-// CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. They hold no state; a Location reloads them on its own. When the
-// service is disabled (any entrypoint but the managed venue, or a home without `experimental.interlink.enabled`) this
-// plugin registers nothing at all.
+// CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. When the service is disabled (any entrypoint but the managed
+// venue) this plugin registers nothing at all. In the managed venue its tools and permission defaults exist exactly
+// while the Location's `experimental.interlink.enabled` is on, following native configuration reloads (LC-M01).
 
 export const Input = Schema.Struct({
   kind: Schema.optionalKey(Schema.Literals(["message", "task", "return"])).annotate({
@@ -66,17 +67,39 @@ export const Plugin = {
   effect: Effect.fn("AcfInterlink.Plugin")(function* (ctx: Context) {
     const service = yield* AcfInterlink.Service
     if (!service.enabled) return
-    // 2.1: on only where this Location's configuration turns it on; a change applies when the Location reloads.
     const config = yield* Config.Service
-    if (!InterlinkConfig.read(yield* config.entries()).on) return
     const agents = yield* Agent.Service
     const permission = yield* Permission.Service
     const files = yield* FileAccess.Service
+    const scope = yield* Scope.Scope
 
-    yield* ctx.permission.defaults([
-      { action: InterlinkText.action, resource: "*", effect: "deny" },
-      { action: InterlinkText.resetAction, resource: "*", effect: "ask" },
-    ])
+    /**
+     * 2.1 (LC-M01): on only where this Location's configuration turns it on, following each native configuration
+     * reload as upstream's Schedule switch does (`tool/plugin/schedule.ts`): internal plugins are not re-run on a
+     * reload, so the observer reloads the tools, and the tools and the permission defaults exist exactly while the
+     * switch is on. A call captured before a reload rechecks the switch when it runs (`senderOn`).
+     */
+    const defaults = () =>
+      ctx.permission
+        .defaults([
+          { action: InterlinkText.action, resource: "*", effect: "deny" },
+          { action: InterlinkText.resetAction, resource: "*", effect: "ask" },
+        ])
+        .pipe(Scope.provide(scope))
+    const state = { on: false, registration: undefined as Effect.Success<ReturnType<typeof defaults>> | undefined }
+    const follow = Effect.gen(function* () {
+      const on = InterlinkConfig.read(yield* config.entries()).on
+      if (on === state.on) return
+      state.on = on
+      if (on) state.registration = yield* defaults()
+      const off = on ? undefined : state.registration
+      if (off !== undefined) state.registration = undefined
+      if (off !== undefined) yield* off.dispose
+      yield* ctx.tool.reload()
+    })
+    const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, follow)
+    state.on = InterlinkConfig.read(loaded.entries).on
+    if (state.on) state.registration = yield* defaults()
 
     /**
      * 2.13: the limits for a send from this Location: the sending agent's own `interlink_per_turn`, else this
@@ -196,13 +219,27 @@ export const Plugin = {
       })
 
     /**
-     * The one rule after a known ask, a permission ask or a pair-limit reset ask (§2.11, §2.13; MF-06, LS-M01). A
-     * counted send that waited goes on only if Interlink is still on in the recipient's Location (§2.1) and, for a
-     * task, the recipient can still return it. Every counted route applies it to its own fresh read, taken after the
-     * wait and before anything is admitted or created; no gate is held while it reads. The sender's own switch needs
-     * no check here: both asks wait in the sender's Location, and the reload that would turn it off declines them.
+     * The sender's own switch, read fresh in its Location (LC-M01). The tools follow a reload, but a call can outlive
+     * it: a callback captured before the reload, or a reply claimed before a teardown. Every counted send checks it
+     * when it runs, and again after any ask (`afterAsk`); outside the delivery and inbox gates.
+     */
+    const senderOn = Effect.fnUntraced(function* (context: Tool.Context) {
+      const caller = yield* service.session(context.sessionID)
+      if (caller === undefined) return yield* fail(InterlinkText.refusal.unknown(context.sessionID))
+      if (!(yield* service.on(caller).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+        return yield* fail(InterlinkText.refusal.senderOff)
+    })
+
+    /**
+     * The one rule after a known ask, a permission ask or a pair-limit reset ask (§2.11, §2.13; MF-06, LS-M01, LC-M01).
+     * A counted send that waited goes on only if Interlink is still on in the sender's Location and in the recipient's
+     * (§2.1) and, for a task, the recipient can still return it. Every counted route applies it to its own fresh read,
+     * taken after the wait and before anything is admitted or created; no gate is held while it reads. The sender's
+     * switch is read again too: a native configuration reload changes it without disposing the Location's permission
+     * service, so its pending ask survives, and even a full teardown leaves an already-claimed reply to its owner.
      */
     const afterAsk = Effect.fnUntraced(function* (
+      context: Tool.Context,
       fresh: {
         readonly on: boolean
         readonly off: string
@@ -212,6 +249,7 @@ export const Plugin = {
       },
       kind: "task" | "message",
     ) {
+      yield* senderOn(context)
       // §2.7: a holder that can no longer see the tool closes the tasks it holds, as at the first check.
       if (fresh.reachable === false && fresh.holder !== undefined) yield* service.replyTool(fresh.holder, false)
       if (!fresh.on) return yield* fail(fresh.off)
@@ -224,6 +262,7 @@ export const Plugin = {
      * `afterAsk`), and the selection, which may have moved meanwhile.
      */
     const recheck = Effect.fnUntraced(function* (
+      context: Tool.Context,
       checked: Effect.Success<ReturnType<typeof target>>,
       kind: "task" | "message",
     ) {
@@ -232,6 +271,7 @@ export const Plugin = {
       const again = yield* service.identify(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       const reachable = yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       yield* afterAsk(
+        context,
         { on: again.on, off: InterlinkText.refusal.off(current.id), reachable, holder: current.id, label: current.id },
         kind,
       )
@@ -245,11 +285,11 @@ export const Plugin = {
     })
 
     /** For a send authorized by its task, which has no rule check: after a reset ask, the same rule (`afterAsk`). */
-    const recheckParty = Effect.fnUntraced(function* (partyID: SessionSchema.ID) {
+    const recheckParty = Effect.fnUntraced(function* (context: Tool.Context, partyID: SessionSchema.ID) {
       const current = yield* service.session(partyID)
       if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(partyID))
       const on = yield* service.on(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-      yield* afterAsk({ on, off: InterlinkText.refusal.off(partyID), label: partyID }, "message")
+      yield* afterAsk(context, { on, off: InterlinkText.refusal.off(partyID), label: partyID }, "message")
     })
 
     const result = (input: {
@@ -379,6 +419,7 @@ export const Plugin = {
         if (now.agent === undefined || now.agent.hidden)
           return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
         yield* afterAsk(
+          context,
           { on: now.on, off: InterlinkText.refusal.projectOff(projectName), reachable: now.reachable, label },
           "task",
         )
@@ -463,6 +504,8 @@ export const Plugin = {
       if (kind !== "task" && named.length > 0) return yield* fail(InterlinkText.refusal.taskOnly(named))
       if (input.sessionID !== undefined && named.length > 0)
         return yield* fail(InterlinkText.refusal.creationFields(named))
+      // LC-M01: every counted send checks the sender's own switch when it runs (a closing return is not counted).
+      if (kind !== "return") yield* senderOn(context)
 
       if (kind === "return") {
         if (input.task === undefined) return yield* fail(InterlinkText.refusal.returnTask)
@@ -484,6 +527,8 @@ export const Plugin = {
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         if (closing !== undefined)
           return accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
+        // A closing return is not a counted send and goes through whatever either switch says; a converted one is.
+        yield* senderOn(context)
         // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return); its row is written only
         // after the counted gates pass (Fresh R3).
         const caller = yield* service.session(task.sender_session!)
@@ -500,7 +545,7 @@ export const Plugin = {
             resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
             (resetAsked) =>
               Effect.gen(function* () {
-                if (resetAsked) yield* recheckParty(task.sender_session!)
+                if (resetAsked) yield* recheckParty(context, task.sender_session!)
                 return yield* service.deliver({
                   kind: "message",
                   sender,
@@ -545,7 +590,7 @@ export const Plugin = {
             resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
             (resetAsked) =>
               Effect.gen(function* () {
-                if (resetAsked) yield* recheckParty(other)
+                if (resetAsked) yield* recheckParty(context, other)
                 return yield* service.deliver({
                   kind: "message",
                   sender,
@@ -583,7 +628,8 @@ export const Plugin = {
           resetAsk(context, checked.resources),
           (resetAsked) =>
             Effect.gen(function* () {
-              const identityNow = authorizeAsked || resetAsked ? yield* recheck(checked, kind) : checked.identity
+              const identityNow =
+                authorizeAsked || resetAsked ? yield* recheck(context, checked, kind) : checked.identity
               const receipt = yield* service.deliver({
                 kind,
                 sender,
@@ -618,6 +664,7 @@ export const Plugin = {
     })
 
     yield* ctx.tool.transform((editor) => {
+      if (!state.on) return
       editor.add({
         name: InterlinkText.name,
         options: { permission: InterlinkText.action, codemode: false },
@@ -641,6 +688,8 @@ export const Plugin = {
     // model_permissions).
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
+        // Off, the hook does nothing at all, whatever tools the request carries (LC-M01; T-17's byte equality).
+        if (!state.on) return
         const tool = event.tools[InterlinkText.name]
         if (!tool) return
         const selected = yield* agents.resolve(event.agent)

@@ -466,10 +466,12 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     )
     if (ordinals.has(plugin.id)) initialized.push(plugin.id)
   }
+  // An off Location still initializes Interlink's plugin, which observes its switch as upstream's Schedule plugin does
+  // (CP-ocp-103 LC-M01); only the build without the plugin lacks it. Request bytes are compared below.
   const roster = (gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")).filter(
-    (slot) => interlink === "on" || slot[0] !== "acf.interlink",
+    (slot) => interlink !== "absent" || slot[0] !== "acf.interlink",
   )
-  const without = interlink === "on" ? 0 : 1
+  const without = interlink === "absent" ? 1 : 0
   expect(initialized).toHaveLength((gate === "open" ? 20 : 19) - without)
   expect(initialized).toEqual([...new Set(roster.map((slot) => slot[0]))])
   expect(registered).toHaveLength((gate === "open" ? 22 : 20) - without)

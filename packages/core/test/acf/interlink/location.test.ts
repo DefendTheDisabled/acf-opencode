@@ -8,8 +8,12 @@ import { Deferred, Effect, Fiber, Option } from "effect"
 import { Database as Native } from "bun:sqlite"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { Info } from "@opencode/schema/config"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
+import { ConfigIntegration } from "@opencode/core/config/integration"
+import { Integration } from "@opencode/core/integration"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
@@ -23,11 +27,13 @@ import {
   call,
   configuration,
   enabled,
+  eventually,
   execution,
   location,
   metadata,
   party,
   reply,
+  step,
   text,
   withDir,
   type Party,
@@ -183,9 +189,102 @@ const asking = {
 }
 
 /**
- * LS-M01's sender side needs no Interlink check: both asks a send can wait on live in the sender's own Location, and
- * the reload that turns its switch off declines them natively. These pin that, so a later change to native reloads
- * that kept an ask alive across them would fail here rather than send from a Location that is off.
+ * The native in-place reload: `Config.integration` runs the same private reload a file change does, without disposing
+ * the Location (the fix confirmation's F1-F3, F6). The changed switch is read from the real project file.
+ */
+const configReload = (scoped: Party["scoped"]) =>
+  Config.Service.use((config) => {
+    if (!config.integration) return Effect.die("native integration reload is absent")
+    const id = Integration.ID.make("location-test-reload")
+    return config.integration(
+      id,
+      new ConfigIntegration.Document({
+        type: "document",
+        integrationID: id,
+        connection: { type: "env", name: "LOCATION_TEST_NO_CREDENTIALS" },
+        info: new Info({}),
+      }),
+    )
+  }).pipe(Effect.provide(scoped))
+
+describe("the switch follows an in-place reload (2.1, LC-M01)", () => {
+  for (const initial of [false, true])
+    enabled.live(`${initial ? "on to off" : "off to on"}: the permission defaults follow, as the tools do`, () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const settings = (on: boolean) => ({ ...configuration, experimental: { interlink: { enabled: on } } })
+          const a = yield* party(yield* location(dir, settings(initial)), "principal")
+          const defaults = Agent.Service.use((agents) => agents.get(Agent.ID.make("plain"))).pipe(
+            Effect.provide(a.scoped),
+            Effect.map(
+              (agent) =>
+                (agent?.permissions ?? []).filter(
+                  (rule) =>
+                    (rule.action === "interlink" && rule.effect === "deny") ||
+                    (rule.action === "interlink_reset" && rule.effect === "ask"),
+                ).length,
+            ),
+          )
+          expect(yield* defaults).toBe(initial ? 2 : 0)
+          expect(yield* tools(a)).toContain(initial ? "interlink" : "read")
+          yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(settings(!initial))))
+          yield* configReload(a.scoped)
+          yield* eventually(defaults.pipe(Effect.map((count) => count === (initial ? 0 : 2))))
+          expect(yield* defaults).toBe(initial ? 0 : 2)
+          yield* eventually(tools(a).pipe(Effect.map((names) => names.includes("interlink") === !initial)))
+          expect((yield* tools(a)).includes("session_status")).toBe(!initial)
+        }),
+      ),
+    )
+
+  // A request keeps the tool snapshot it started with across a reload (`tool.ts`, Schedule's own comment), so a send
+  // from that snapshot after the switch went off reaches Interlink's code with no ask, and is refused there.
+  for (const change of [false, true])
+    enabled.live(
+      `a send from a request's snapshot taken before the reload: ${change ? "refused, nothing sent" : "on control, sent"}`,
+      () =>
+        withDir((aDir) =>
+          withDir((bDir) =>
+            Effect.gen(function* () {
+              const a = yield* party(yield* location(aDir), "principal")
+              const b = yield* party(yield* location(bDir), "principal")
+              const snapshot = yield* a.registry.snapshot()
+              const settings = { ...configuration, experimental: { interlink: { enabled: !change } } }
+              yield* Effect.promise(() => Bun.write(path.join(aDir, "opencode.json"), JSON.stringify(settings)))
+              yield* configReload(a.scoped)
+              if (change) yield* eventually(tools(a).pipe(Effect.map((names) => !names.includes("interlink"))))
+              const result = yield* snapshot
+                .execute({
+                  sessionID: a.session.id,
+                  agent: Agent.ID.make(a.agent),
+                  messageID: yield* step(a.session.id, a.agent),
+                  call: {
+                    type: "tool-call",
+                    id: "call_snapshot",
+                    name: "interlink",
+                    input: { sessionID: b.session.id, prompt: "from the old snapshot" },
+                  },
+                })
+                .pipe(
+                  Effect.map((value) => ({ status: "completed" as const, output: value.output })),
+                  Effect.catchTag("Tool.Error", (error) =>
+                    Effect.succeed({ status: "error" as const, output: error.message }),
+                  ),
+                )
+              expect(result.status).toBe(change ? "error" : "completed")
+              if (change) expect(String(result.output)).toContain("turned off in this session's project")
+              expect((yield* waiting(b.session.id)).length).toBe(change ? 0 : 1)
+            }),
+          ),
+        ),
+    )
+})
+
+/**
+ * One native case of the sender's side: a full teardown of the sender's Location declines an unclaimed waiting ask.
+ * v0.10.15 took this as the whole sender side and built no sender check; the fix confirmation refuted that (LC-M01).
+ * An in-place configuration reload keeps the ask alive, and a teardown leaves a claimed reply to its owner, so the
+ * sender's switch is now read when a counted send runs and after every ask (`audit-fix-confirm.test.ts` F1, F2, F6).
  */
 describe("the sender's switch turned off while its send waits (2.11, LS-M01)", () => {
   for (const kind of ["message", "start"] as const)

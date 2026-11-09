@@ -77,9 +77,8 @@ const executionNode = makeGlobalNode({
 })
 
 /**
- * Registers the real plugin through the host's SDK channel, with the services an internal plugin receives: the global
- * AcfInterlink service and the activating Location's own Agent and Permission services (`PluginInternal.list` picks
- * them from the Location the same way). Internal-list registration is a late seam (plan rule 4).
+ * The graph. Interlink's plugin comes from the internal list as a builtin, as in production; `SdkPlugins` stays for
+ * tests that contribute their own plugins.
  */
 const nodes = LayerNode.group([
   Database.node,
