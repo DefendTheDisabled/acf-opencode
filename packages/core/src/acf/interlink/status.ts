@@ -36,7 +36,8 @@ const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, call
   const read = yield* service.identify(session).pipe(Effect.option)
   const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
   if (identity.profile.state === "known" && !(yield* caller.visible(session, identity.profile))) return undefined
-  return { identity, cold: false }
+  // 2.1: a loaded Location with Interlink off; its sessions are not recipients.
+  return { identity, cold: false, off: read._tag === "Some" && !read.value.on }
 })
 
 export interface Input {
@@ -144,10 +145,11 @@ const one = Effect.fnUntraced(function* (
       ? { identity: yield* service.stored(session) }
       : yield* reach(service, caller, session)
   if (seen === undefined) return [`${id}: not visible`]
+  const off = "off" in seen && seen.off ? " · Interlink is off in its project" : ""
   const state = running.has(session.id) ? "running" : session.outcome === "interrupted" ? "stopped" : "idle"
   const view = yield* service.view(session.id, { limit: OPEN_LIMIT })
   return [
-    `${InterlinkIdentity.label(seen.identity)} · ${state} · last activity ${ago(now, updated(session))}${session.parentID === undefined ? "" : ` · subagent of ${session.parentID}`}`,
+    `${InterlinkIdentity.label(seen.identity)} · ${state} · last activity ${ago(now, updated(session))}${off}${session.parentID === undefined ? "" : ` · subagent of ${session.parentID}`}`,
     ...tasks(
       "Open tasks it holds",
       view.held,
@@ -177,7 +179,7 @@ const active = Effect.fnUntraced(function* (
   /** The session's line, or undefined when the caller may not contact it. */
   const describe = Effect.fnUntraced(function* (session: Session, state: string) {
     const seen = yield* reach(service, caller, session)
-    if (seen === undefined) return undefined
+    if (seen === undefined || seen.off) return undefined
     const identity = seen.identity
     // An unknown profile is shown with its reason. A loaded project whose plugin or configuration scan is incomplete
     // (CP-102's inventory guard) reads catalog-unavailable: told apart from a cold one, which is never loaded here.

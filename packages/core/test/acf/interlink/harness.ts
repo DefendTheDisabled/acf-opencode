@@ -173,10 +173,20 @@ export const withDir = <A, E, R>(body: (dir: string) => Effect.Effect<A, E, R>) 
     (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
   ).pipe(Effect.flatMap((dir) => body(dir.path)))
 
-/** A loaded Location with `configuration` and its plugins activated. */
+/**
+ * Interlink on in a Location's configuration (2.1), unless the test's configuration sets `experimental.interlink`
+ * itself.
+ */
+export const switched = (config: unknown) => {
+  const value = config as { readonly experimental?: Record<string, unknown> }
+  if (value.experimental?.interlink !== undefined) return config
+  return { ...value, experimental: { ...value.experimental, interlink: { enabled: true } } }
+}
+
+/** A loaded Location with `configuration` (Interlink on, unless it says otherwise) and its plugins activated. */
 export const location = Effect.fn("InterlinkTest.location")(function* (dir: string, config: unknown = configuration) {
   yield* install()
-  yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config)))
+  yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(switched(config))))
   return Location.Ref.make({ directory: AbsolutePath.make(dir) })
 })
 

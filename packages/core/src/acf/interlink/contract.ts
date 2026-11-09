@@ -125,11 +125,15 @@ export interface Identified {
   readonly identity: AcfAgentIdentity.Info
   /** The recorded agent no longer resolves in the target's project. */
   readonly missing: boolean
+  /** Whether Interlink is on in the target's Location (2.1): a session where it is off is not a recipient. */
+  readonly on: boolean
 }
 
 /** A new session's target, read in its project's Location after activation (P-3, §2.4 step 3). */
 export interface Catalog {
   readonly agent: Agent.Info | undefined
+  /** Whether Interlink is on in that project's Location (2.1): no session is started where it is off. */
+  readonly on: boolean
   /**
    * CP-102's P-3 read of that agent: `unavailable` (catalog-unavailable) when the target generation is not verified
    * complete. For a profiled agent whose requested profile exists, the active preflight's model is `selection`;
@@ -226,6 +230,8 @@ export interface Interface {
    * exact whole-tool check. False when the agent no longer resolves.
    */
   readonly reachable: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
+  /** 2.1: whether Interlink is on in the session's own Location, loading it if it is cold. */
+  readonly on: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
   /** Whether the target's Location is already loaded, without loading it. */
   readonly live: (session: SessionSchema.Info) => Effect.Effect<boolean>
   /**
@@ -289,6 +295,8 @@ export interface Interface {
       readonly sender: SessionID
       readonly recipient?: SessionID
       readonly perTurn?: number
+      /** The sender Location's pair_limit, when it sets one; otherwise the service's (2.13). */
+      readonly pairLimit?: number
       /** The first line of the send's text, kept in the pair's recent exchanges for the reset ask. */
       readonly first: string
     },

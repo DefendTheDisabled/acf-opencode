@@ -95,6 +95,7 @@ const make = (settings: Settings) =>
     const readIdentity = readPart.readIdentity
     const identify = readPart.identify
     const reachable = readPart.reachable
+    const on = readPart.on
     const projectOf = readPart.projectOf
     const sender = readPart.sender
     const native = readPart.native
@@ -128,6 +129,8 @@ const make = (settings: Settings) =>
     /** Steps taken after a native event commits; each failure is logged and isolated, never stalling the stream. */
     const handle = (event: Bus.SubscribePayload<typeof watched>) =>
       Effect.gen(function* () {
+        // Inert until the table exists, the first send anywhere: no read and no per-event work (2.1).
+        if (!state.ready) return
         if (event.type === SessionEvent.InboxEnqueued.type) {
           // A user-channel input resets that session's pair counts (§2.13); a retried admission publishes nothing.
           const item = event.data.item
@@ -148,8 +151,8 @@ const make = (settings: Settings) =>
           return
         }
         if (event.type === SessionEvent.AgentSelected.type) return yield* replyTool(event.data.sessionID)
-        // Agent definitions changed in some Location: check holders whose Location is loaded.
-        if (state.ready) yield* loadedHolders
+        // Agent definitions or plugins changed in some Location: check holders whose Location is loaded.
+        yield* loadedHolders
       }).pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -196,6 +199,7 @@ const make = (settings: Settings) =>
       projects: () => projectService.list(),
       identify,
       reachable,
+      on,
       catalog,
       preflight,
       start,
@@ -240,6 +244,7 @@ const disabled = Effect.gen(function* () {
     projects: () => none([]),
     identify: () => refuse,
     reachable: () => refuse,
+    on: () => none(false),
     catalog: () => refuse,
     preflight: () => none(undefined),
     start: () => refuse,

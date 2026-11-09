@@ -1,8 +1,9 @@
 export * as InterlinkReads from "./reads.js"
 
 import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm"
-import { DateTime, Effect, RcMap } from "effect"
+import { DateTime, Effect, Option, RcMap } from "effect"
 import { Agent } from "../../agent.js"
+import { Config } from "../../config.js"
 import { Database } from "../../database/database.js"
 import { Job } from "../../job.js"
 import { LocationServiceMap } from "../../location-service-map.js"
@@ -19,6 +20,7 @@ import { SessionMessageTable, SessionPartTable } from "../../session/sql.js"
 import { SessionStore } from "../../session/store.js"
 import { Tool } from "../../tool.js"
 import { ProfileIdentity } from "../profiles/identity.js"
+import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import { InterlinkText } from "./text.js"
 import {
@@ -74,14 +76,24 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         }),
       )
 
-    /** The session's own Location, loaded and with its plugins activated, and its agent there (if it still resolves). */
+    /** In a Location's context: whether its configuration turns Interlink on there (2.1, InterlinkConfig). */
+    const onHere = Effect.serviceOption(Config.Service).pipe(
+      Effect.flatMap((config) => (Option.isSome(config) ? config.value.entries() : Effect.succeed([]))),
+      Effect.map((entries) => InterlinkConfig.read(entries).on),
+    )
+
+    /**
+     * The session's own Location, loaded and with its plugins activated, its agent there (if it still resolves) and
+     * whether Interlink is on there (2.1). A Location without configuration services reads as off.
+     */
     const located = <A, E, R>(
       session: SessionSchema.Info,
-      body: (agent: Agent.Info | undefined) => Effect.Effect<A, E, R>,
+      body: (agent: Agent.Info | undefined, on: boolean) => Effect.Effect<A, E, R>,
     ) =>
       Effect.gen(function* () {
         yield* Plugin.awaitActivation
-        return yield* body((yield* (yield* Agent.Service).select(session.agent)).info)
+        const on = yield* onHere
+        return yield* body((yield* (yield* Agent.Service).select(session.agent)).info, on)
       }).pipe(
         instances.provide(session),
         Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
@@ -90,11 +102,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       )
 
     const identify: Interface["identify"] = Effect.fn("AcfInterlink.identify")(function* (session) {
-      return yield* located(session, (agent) =>
+      return yield* located(session, (agent, on) =>
         agent === undefined
-          ? Effect.succeed({ identity: InterlinkIdentity.stored(session), missing: true })
+          ? Effect.succeed({ identity: InterlinkIdentity.stored(session), missing: true, on })
           : // P-2 in the target's own settled Location (CP-102 `read`).
-            Effect.map(readIdentity(session), (identity) => ({ identity, missing: false })),
+            Effect.map(readIdentity(session), (identity) => ({ identity, missing: false, on })),
       )
     })
 
@@ -109,6 +121,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               return snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
             }),
       )
+    })
+
+    /** 2.1: whether Interlink is on in the session's own Location (loaded if it is not). */
+    const on: Interface["on"] = Effect.fn("AcfInterlink.on")(function* (session) {
+      return yield* located(session, (_agent, on) => Effect.succeed(on))
     })
 
     const projectOf = (projectID: string) =>
@@ -322,7 +339,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         const agent = yield* (yield* Agent.Service).get(agentID)
         const models = yield* (yield* Model.Service).available()
         const available = new Set(models.map((model) => `${model.providerID}/${model.id}`))
-        if (agent === undefined) return { agent, reachable: false, available }
+        const on = yield* onHere
+        if (agent === undefined) return { agent, on, reachable: false, available }
         const snapshot = yield* (yield* Tool.Service).snapshot(agent.permissions)
         const reachable = snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
         // CP-102 P-3 in this (current, activated) Location: passive first, then the profile preflight when it applies.
@@ -332,7 +350,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         )
         const profiles = read.state === "ready" ? read.profiles : []
         if (profiles.length === 0 || (profile !== undefined && !profiles.some((item) => item.alias === profile)))
-          return { agent, read, reachable, available }
+          return { agent, on, read, reachable, available }
         const preflight = yield* ProfileIdentity.catalog(agentID, {
           activate: true,
           ...(profile === undefined ? {} : { profile }),
@@ -340,7 +358,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           Effect.map((value) => ({ selection: value.state === "ready" ? value.selection : undefined })),
           Effect.catch((error) => Effect.succeed({ problem: preflightProblem(error) })),
         )
-        return { agent, read, reachable, available, ...preflight }
+        return { agent, on, read, reachable, available, ...preflight }
       }).pipe(
         Effect.provide(locations.get(LocationServiceMap.canonical(where))),
         Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
@@ -502,6 +520,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       loaded,
       readIdentity,
       located,
+      on,
       identify,
       reachable,
       projectOf,

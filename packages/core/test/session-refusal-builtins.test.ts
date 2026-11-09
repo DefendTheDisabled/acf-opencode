@@ -139,7 +139,8 @@ type Policy = "allow" | "refuse"
 const configured = (attached: boolean) => [
   new Document({
     type: "document",
-    info: new ConfigInfo({ experimental: { subagent_attached_return: attached } }),
+    // CP-ocp-103: native Interlink is on in this Location, so its builtin registers.
+    info: new ConfigInfo({ experimental: { subagent_attached_return: attached, interlink: { enabled: true } } }),
   }),
 ]
 const privateGlobal = Layer.effect(
@@ -277,7 +278,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     }),
     Layer.mock(Provider.Service, { get: () => Effect.undefined }),
     // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service.
-    Layer.mock(AcfInterlink.Service, { enabled: true }),
+    Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
         Effect.sync(() => {

@@ -7,6 +7,7 @@ import { Effect, Schema } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { Agent } from "../../agent.js"
+import { Config } from "../../config.js"
 import { FileAccess } from "../../file-access.js"
 import { Location } from "../../location.js"
 import { Model } from "../../model.js"
@@ -14,6 +15,7 @@ import { AbsolutePath } from "../../schema.js"
 import { Permission } from "../../permission.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
+import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { InterlinkLimits } from "./limits.js"
 import { AcfInterlink } from "./service.js"
@@ -64,6 +66,9 @@ export const Plugin = {
   effect: Effect.fn("AcfInterlink.Plugin")(function* (ctx: Context) {
     const service = yield* AcfInterlink.Service
     if (!service.enabled) return
+    // 2.1: on only where this Location's configuration turns it on; a change applies when the Location reloads.
+    const config = yield* Config.Service
+    if (!InterlinkConfig.read(yield* config.entries()).on) return
     const agents = yield* Agent.Service
     const permission = yield* Permission.Service
     const files = yield* FileAccess.Service
@@ -73,9 +78,20 @@ export const Plugin = {
       { action: InterlinkText.resetAction, resource: "*", effect: "ask" },
     ])
 
-    /** 2.13: the sending agent's own per-turn limit, when it sets `interlink_per_turn`. */
-    const perTurn = (context: Tool.Context) =>
-      agents.get(Agent.ID.make(context.agent)).pipe(Effect.map((agent) => agent?.interlinkPerTurn))
+    /**
+     * 2.13: the limits for a send from this Location: the sending agent's own `interlink_per_turn`, else this
+     * Location's `per_turn`, and its `pair_limit`; the service's defaults apply to what neither sets.
+     */
+    const limitsOf = (context: Tool.Context) =>
+      Effect.gen(function* () {
+        const local = InterlinkConfig.read(yield* config.entries())
+        const agent = yield* agents.get(Agent.ID.make(context.agent))
+        const perTurn = agent?.interlinkPerTurn ?? local.perTurn
+        return {
+          ...(perTurn === undefined ? {} : { perTurn }),
+          ...(local.pairLimit === undefined ? {} : { pairLimit: local.pairLimit }),
+        }
+      })
 
     const source = (context: Tool.Context): Permission.Source => ({
       type: "tool",
@@ -118,6 +134,8 @@ export const Plugin = {
       // §2.7: a send to a holder that can no longer see the tool closes the tasks it holds.
       const reachable = yield* service.reachable(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       if (!reachable) yield* service.replyTool(recipient.id, false)
+      // 2.1: a session whose Location has Interlink off is not a recipient.
+      if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
       if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
       if (profile.state === "unknown")
@@ -282,6 +300,8 @@ export const Plugin = {
       const read = yield* service
         .catalog(where, agentID, input.model_profile)
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      // 2.1: no session is started in a project where Interlink is off.
+      if (!read.on) return yield* fail(InterlinkText.refusal.projectOff(match.project.name ?? match.project.id))
       if (read.agent === undefined) return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
       if (read.agent.hidden) return yield* fail(InterlinkText.refusal.hiddenAgent(input.agent))
       // CP-102 P-3: an unverified target generation cannot show whether the agent is profiled; refuse as unknown.
@@ -335,7 +355,7 @@ export const Plugin = {
       // A new pair: only the per-turn limit applies; the task counts as the pair's first exchange (§2.13).
       const receipt = yield* service
         .counted(
-          { sender: context.sessionID, first: InterlinkText.firstLine(input.prompt), perTurn: yield* perTurn(context) },
+          { sender: context.sessionID, first: InterlinkText.firstLine(input.prompt), ...(yield* limitsOf(context)) },
           () => Effect.void,
           () =>
             service.start({
@@ -422,12 +442,14 @@ export const Plugin = {
         // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return); its row is written only
         // after the counted gates pass (Fresh R3).
         const caller = yield* service.session(task.sender_session!)
+        if (caller !== undefined && !(yield* service.on(caller).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+          return yield* fail(InterlinkText.refusal.off(caller.id))
         const receipt = yield* service
           .counted(
             {
               sender: context.sessionID,
               recipient: task.sender_session!,
-              perTurn: yield* perTurn(context),
+              ...(yield* limitsOf(context)),
               first: InterlinkText.firstLine(input.prompt),
             },
             resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
@@ -461,6 +483,8 @@ export const Plugin = {
         const party = yield* service.session(other)
         if (party === undefined) return yield* fail(InterlinkText.refusal.recipientGone(other))
         if (party.parentID !== undefined) return yield* fail(InterlinkText.refusal.subagentRecipient(other))
+        if (!(yield* service.on(party).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+          return yield* fail(InterlinkText.refusal.off(other))
         // Authorized by the task, but still a counted message (§2.13).
         const receipt = yield* service
           .counted(
@@ -468,7 +492,7 @@ export const Plugin = {
               sender: context.sessionID,
               recipient: other,
               first: InterlinkText.firstLine(input.prompt),
-              perTurn: yield* perTurn(context),
+              ...(yield* limitsOf(context)),
             },
             resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
             () =>
@@ -503,7 +527,7 @@ export const Plugin = {
             sender: context.sessionID,
             recipient: checked.recipient.id,
             first: InterlinkText.firstLine(input.prompt!),
-            perTurn: yield* perTurn(context),
+            ...(yield* limitsOf(context)),
           },
           resetAsk(context, checked.resources),
           (resetAsked) =>

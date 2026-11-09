@@ -29,7 +29,7 @@ export type ContentFilterFallback = typeof ContentFilterFallback.Type
 export const Interlink = Schema.Struct({
   enabled: Schema.Boolean.pipe(optional).annotate({
     description:
-      "Turn on native Interlink, for the managed service only: sessions with the interlink permission can task and message other top-level sessions. Only true enables it; the block alone or its other keys do not. Read when the service starts. Defaults to false.",
+      "Turn on native Interlink for sessions under this configuration (the managed service only): sessions with the interlink permission can task and message other top-level sessions where it is also on. Only true enables it; the block alone or its other keys do not. A change applies when the project's configuration reloads. Defaults to false.",
   }),
   pair_limit: PositiveInt.pipe(optional).annotate({
     description:
@@ -38,10 +38,6 @@ export const Interlink = Schema.Struct({
   per_turn: PositiveInt.pipe(optional).annotate({
     description:
       "Tasks and messages one session may send in one turn; later sends in that turn are refused. A per-agent interlink_per_turn overrides it. Default 64.",
-  }),
-  boot_stage_ms: NonNegativeInt.pipe(optional).annotate({
-    description:
-      "Milliseconds the service's start waits for Interlink's own recovery before resuming sessions; the rest continues after. 0 does not wait. Default 2000.",
   }),
 }).annotate({ identifier: "ConfigExperimental.Interlink" })
 export type Interlink = typeof Interlink.Type
@@ -96,7 +92,7 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   }),
   interlink: Interlink.pipe(optional).annotate({
     description:
-      "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn, boot_stage_ms }. Off unless enabled is true.",
+      "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn }. Off unless enabled is true.",
   }),
   subagent_attached_return: Schema.Boolean.pipe(optional).annotate({
     description:

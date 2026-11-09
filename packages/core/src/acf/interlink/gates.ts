@@ -77,6 +77,7 @@ export const make = (base: InterlinkBase.Part, readPart: InterlinkReads.Part) =>
       Effect.gen(function* () {
         const current = yield* turnOf(input.sender)
         const perTurn = input.perTurn ?? settings.perTurn
+        const pairLimit = input.pairLimit ?? settings.pairLimit
         if (current.count >= perTurn) return yield* new Refused({ message: InterlinkText.refusal.perTurn(perTurn) })
         const turn = String(current.idle ?? -1)
         const at = yield* now
@@ -87,7 +88,8 @@ export const make = (base: InterlinkBase.Part, readPart: InterlinkReads.Part) =>
           const sent = receiptOf(value)
           if (
             !sent.repeated &&
-            limits.enter({ sender: input.sender, recipient: sent.recipient, turn, at }).type === "pass"
+            limits.enter({ sender: input.sender, recipient: sent.recipient, turn, at, limit: pairLimit }).type ===
+              "pass"
           )
             limits.record(input.sender, sent.recipient, {
               id: sent.id,
@@ -98,7 +100,7 @@ export const make = (base: InterlinkBase.Part, readPart: InterlinkReads.Part) =>
             })
           return value
         }
-        const gate = limits.enter({ sender: input.sender, recipient, turn, at })
+        const gate = limits.enter({ sender: input.sender, recipient, turn, at, limit: pairLimit })
         if (gate.type === "rejected")
           return yield* new Refused({ message: InterlinkText.refusal.resetRejected(recipient) })
         if (gate.type === "asking")
@@ -109,7 +111,7 @@ export const make = (base: InterlinkBase.Part, readPart: InterlinkReads.Part) =>
           yield* ask({
             pair: [input.sender, recipient],
             count: gate.count,
-            limit: limits.limit,
+            limit: pairLimit,
             since: gate.since,
             sender: input.sender,
             recent: gate.recent,

@@ -3,6 +3,8 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
+import { InterlinkConfig } from "@opencode/core/acf/interlink/config"
+import { Document, Info } from "@opencode/schema/config"
 import { Agent } from "@opencode/core/agent"
 import {
   call,
@@ -29,11 +31,11 @@ const experimental = (input: unknown) => {
 }
 
 describe("experimental.interlink", () => {
-  test("keeps its four keys and ignores others, such as CP-104's later marker", () => {
+  test("keeps its three keys and ignores others, such as CP-104's later marker", () => {
     const result = experimental({
       interlink: { enabled: true, pair_limit: 3, per_turn: 5, boot_stage_ms: 0, marker: false },
     })
-    expect(result.experimental).toEqual({ interlink: { enabled: true, pair_limit: 3, per_turn: 5, boot_stage_ms: 0 } })
+    expect(result.experimental).toEqual({ interlink: { enabled: true, pair_limit: 3, per_turn: 5 } })
     expect(result.diagnostics).toEqual([])
   })
 
@@ -95,4 +97,20 @@ describe("interlink_per_turn", () => {
       }),
     ),
   )
+})
+
+describe("InterlinkConfig.read (per Location, per key)", () => {
+  const doc = (interlink: unknown) =>
+    new Document({ type: "document", info: new Info({ experimental: { interlink } as never }) })
+  test("off unless a document sets enabled: true; a later document's key wins, other keys are kept", () => {
+    expect(InterlinkConfig.read([])).toEqual({ on: false })
+    expect(InterlinkConfig.read([doc({ pair_limit: 3 })])).toEqual({ on: false, pairLimit: 3 })
+    // The home's document turns it on; a project's later document overrides only what it sets.
+    expect(InterlinkConfig.read([doc({ enabled: true, per_turn: 9 }), doc({ pair_limit: 4 })])).toEqual({
+      on: true,
+      perTurn: 9,
+      pairLimit: 4,
+    })
+    expect(InterlinkConfig.read([doc({ enabled: true }), doc({ enabled: false })])).toEqual({ on: false })
+  })
 })

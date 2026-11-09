@@ -70,13 +70,15 @@ export function make(limit: number) {
       readonly recipient: SessionID
       readonly turn: string
       readonly at: number
+      /** The sender Location's pair limit, when it sets one (2.13); otherwise the service's. */
+      readonly limit?: number
     }): Gate {
       const id = key(input.sender, input.recipient)
       if (latches.get(latch(id, input.sender)) === input.turn) return { type: "rejected" }
       const pair = pairs.get(id) ?? { count: 0, since: input.at, recent: [], asking: false, generation: run() }
       pairs.set(id, pair)
       if (pair.asking) return { type: "asking" }
-      if (pair.count >= limit) {
+      if (pair.count >= (input.limit ?? limit)) {
         pair.asking = true
         return { type: "ask", count: pair.count, since: pair.since, recent: [...pair.recent] }
       }

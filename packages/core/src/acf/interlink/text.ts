@@ -103,6 +103,9 @@ export const refusal = {
   unknownTask: (task: string) => `No Interlink task ${task} exists.`,
   cancelAlone: "Cancel is used alone: give only cancel, and optionally prompt as a reason.",
   callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
+  off: (sessionID: string) =>
+    `Interlink is turned off in the project of ${sessionID}, so it cannot receive Interlink tasks or messages.`,
+  projectOff: (project: string) => `Interlink is turned off in project ${project}, so no session can be started there.`,
   recipientGone: (sessionID: string) => `${sessionID} no longer exists.`,
   withdrawn: (id: string, sessionID: string) =>
     `${id} to ${sessionID} was withdrawn before it was read (cancelled, stopped or withdrawn by the user); it is not delivered.`,

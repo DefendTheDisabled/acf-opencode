@@ -1,0 +1,29 @@
+export * as InterlinkConfig from "./config.js"
+
+import type { Entry } from "@opencode/schema/config"
+
+// CP-ocp-103 2.1, 2.13: `experimental.interlink` as one Location's configuration sets it. Upstream reads a global
+// service's switch per session Location (Schedule's `experimental.schedules`, schedule.ts:215-225), and so does this:
+// the home's global document is a layer of every Location's configuration, and a project's own document may override
+// it for its sessions. A change applies when that Location's configuration reloads.
+
+export interface Local {
+  /** Whether Interlink is on for sessions in this Location. */
+  readonly on: boolean
+  readonly pairLimit?: number
+  readonly perTurn?: number
+}
+
+/** Per-key layering, as `AttachedReturn.enabledIn` reads its switch: a later document's key wins. */
+export function read(entries: ReadonlyArray<Entry>): Local {
+  const local: { on: boolean; pairLimit?: number; perTurn?: number } = { on: false }
+  for (const entry of entries) {
+    if (entry.type !== "document") continue
+    const block = entry.info.experimental?.interlink
+    if (block === undefined) continue
+    if (block.enabled !== undefined) local.on = block.enabled
+    if (block.pair_limit !== undefined) local.pairLimit = block.pair_limit
+    if (block.per_turn !== undefined) local.perTurn = block.per_turn
+  }
+  return local
+}
