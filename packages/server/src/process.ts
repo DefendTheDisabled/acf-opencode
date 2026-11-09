@@ -258,11 +258,11 @@ const installRestartContinuity = Effect.fnUntraced(function* (
   // CP-ocp-103: `after` runs once recovery has ended, however it ended, but not when the service is shutting down.
   // It runs as ordinary work in this fiber, not as an exit finalizer (which would be uninterruptible), so a shutdown
   // that closes this scope can still interrupt it once it has begun, including a wait on work owned by another scope
-  // (LS-M02).
+  // (LS-M02). The fiber still ends with recovery's own exit, as it did before Interlink (the audit's F5).
   yield* Effect.forkScoped(
     restart.resumeSuspendedSessions.pipe(
       Effect.exit,
-      Effect.flatMap((exit) => (Exit.hasInterrupts(exit) ? Effect.void : after)),
+      Effect.flatMap((exit) => (Exit.hasInterrupts(exit) ? exit : Effect.andThen(after, exit))),
     ),
   )
 })
