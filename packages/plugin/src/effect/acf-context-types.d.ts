@@ -396,6 +396,13 @@ export interface ProjectInput extends PreRenderFacts {
 export interface Projection {
   readonly figure: number
   readonly overTrigger: boolean
+  /** Owner claim that this route's output budget does not share the input window.
+   * With a finite, positive figure, Core fits the primary request's output limit to the requested output
+   * (the catalog output limit, else 32,000, at most 256,000), without subtracting input.
+   * Hook values and a carried fit are only lowered; an undefined limit stays undefined.
+   * If this claim is wrong, the provider rejects the request and the late round recovers.
+   * Without this field, nothing changes. */
+  readonly outputBudget?: "separate"
 }
 export type FloorBatch = Omit<CommitInput, "author">
 /** Shared mechanism: last-moment prepare recovery and provider-overflow late recovery. */
@@ -504,7 +511,9 @@ export interface OwnerHooks {
   /** The figure is the owner's measured claim about the size of the final request.
    * For a primary request Core also fits the output limit to it: when `maxTokens` is still Core's default,
    * Core replaces it with the limit this figure leaves (1% window headroom, never above the model's requested output);
-   * a hook's value is only lowered, and a removed limit stays removed.
+   * with a finite, positive figure and outputBudget: "separate", it instead fits to the requested output without
+   * subtracting input (see Projection.outputBudget). A hook's value and a carried fit are only lowered,
+   * and a removed limit stays removed.
    * An under-count is the owner's responsibility: on a provider that rejects input plus output past the window
    * it surfaces as a rejection and the late round, never as a silent overrun.
    * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
