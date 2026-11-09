@@ -1050,7 +1050,11 @@ export function run(
                   ? Option.getOrUndefined(Schema.decodeUnknownOption(V1Fidelity.Report)(V1Fidelity.json(stored.value)))
                   : undefined
                 if (stored && !previous)
-                  return yield* Effect.die(new Error(`Invalid saved V1 conversion report: ${nextID.id}`))
+                  return yield* Effect.logWarning("V1 re-import refused; saved conversion report left untouched", {
+                    sessionID: nextID.id,
+                    reason: "context-session-reimport-refused",
+                    key: V1Fidelity.reportKey(nextID.id),
+                  })
                 const counts = yield* tx.get<{ messages: number; parts: number }>(sql`
                   SELECT (SELECT COUNT(*) FROM message WHERE session_id = ${nextID.id}) AS messages,
                     (SELECT COUNT(*) FROM part WHERE session_id = ${nextID.id}) AS parts

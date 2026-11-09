@@ -196,12 +196,12 @@ describe("CP106 context-session re-import preflight", () => {
           })
         }
         if (kind === "invalid") {
-          expect(result._tag).toBe("Failure")
+          expect(result._tag).toBe("Success")
           expect(yield* db.get(sql`SELECT value FROM kv WHERE key = ${V1Fidelity.reportKey("ses_target")}`)).toEqual({
             value: '{"version":2,"retained":"unknown report"}',
           })
           expect(yield* db.get(sql`SELECT value FROM kv WHERE key = 'migration.v1-v2'`)).toEqual({
-            value: '{"phase":"sessions"}',
+            value: '{"phase":"completed"}',
           })
         }
       }),
