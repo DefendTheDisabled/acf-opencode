@@ -56,6 +56,13 @@ export interface Relation extends Schema.Schema.Type<typeof Relation> {}
 /** The longest cooperative sender claim kept on the `interlink-cli` channel. */
 export const CLAIM_LIMIT = 256
 
+/**
+ * HTTP headers a client may send to name its route (CP-ocp-104 §2.1): `client` is `tui` from the terminal's own
+ * client or `interlink-cli` from the script; `from` is the script's percent-encoded sender claim. Cooperative: they
+ * name a route, not a person, and the server records them only where Interlink is on.
+ */
+export const headers = { client: "x-acf-client", from: "x-acf-from" } as const
+
 export const Info = Schema.Struct({
   kind: Kind,
   channel: Channel,
