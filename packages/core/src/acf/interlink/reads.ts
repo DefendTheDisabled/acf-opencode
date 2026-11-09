@@ -6,6 +6,7 @@ import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Database } from "../../database/database.js"
 import { Job } from "../../job.js"
+import type { Location } from "../../location.js"
 import { LocationServiceMap } from "../../location-service-map.js"
 import { Model } from "../../model.js"
 import { AbsolutePath } from "../../schema.js"
@@ -123,9 +124,24 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       )
     })
 
-    /** 2.1: whether Interlink is on in the session's own Location (loaded if it is not). */
+    /**
+     * 2.1 (LC-M03): whether a Location's configuration turns Interlink on, read without waiting on its plugins. It is
+     * the configuration's in-memory entries (`config.ts:602-604`) in that Location's services, which the map returns
+     * at once for a loaded Location; one that is not loaded is built first, so the read is still taken after it. Being
+     * wait-free is what makes it the commit-point read (`send.ts`): no wait lies between it and the row.
+     */
+    const switchOf = Effect.fn("AcfInterlink.switchOf")(function* (where: Location.Ref, label: string) {
+      return yield* onHere.pipe(
+        Effect.provide(locations.get(LocationServiceMap.canonical(where))),
+        Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
+          Effect.fail(new Refused({ message: InterlinkText.refusal.unavailable(label) })),
+        ),
+      )
+    })
+
+    /** 2.1: whether Interlink is on in the session's own Location (loaded if it is not; its plugins are not awaited). */
     const on: Interface["on"] = Effect.fn("AcfInterlink.on")(function* (session) {
-      return yield* located(session, (_agent, on) => Effect.succeed(on))
+      return yield* switchOf(session.location, session.id)
     })
 
     const projectOf = (projectID: string) =>
@@ -520,6 +536,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       loaded,
       readIdentity,
       located,
+      switchOf,
       on,
       identify,
       reachable,

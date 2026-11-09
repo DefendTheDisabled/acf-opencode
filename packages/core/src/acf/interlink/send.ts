@@ -3,6 +3,7 @@ export * as InterlinkSend from "./send.js"
 import { and, eq, or, sql } from "drizzle-orm"
 import { Cause, Deferred, Effect } from "effect"
 import { Agent } from "../../agent.js"
+import type { Location } from "../../location.js"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionSchema } from "../../session/schema.js"
@@ -10,13 +11,15 @@ import { InterlinkSql } from "./sql.js"
 import { InterlinkText } from "./text.js"
 import { Table, Refused, OPEN, type ID, type SessionID, type Row, type Interface, type Notified } from "./contract.js"
 import type { InterlinkBase } from "./base.js"
+import type { InterlinkReads } from "./reads.js"
 import type { InterlinkRows } from "./rows.js"
 
 // Sending and closing: tasks and messages, returns, cancels (and finishing an unfinished one), and a new
 // session's first task. One of the AcfInterlink service's parts (CP-ocp-103); service.ts composes them.
 
-export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
+export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, readPart: InterlinkReads.Part) =>
   Effect.gen(function* () {
+    const switchOf = readPart.switchOf
     const db = base.db
     const store = base.store
     const execution = base.execution
@@ -44,11 +47,37 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     const notice = rowPart.notice
     const tellOnce = rowPart.tellOnce
     const admitAll = rowPart.admitAll
+
+    /**
+     * 2.1 (LC-M03): the one switch rule for a counted send, read at its commit point. Both projects' settings are read
+     * immediately before the send's row is written, outside the delivery lock and the inbox gate (ISC 87/95), so no
+     * wait before it (an ask, a project loading, its plugins activating, a directory question) can let a send through
+     * that its settings no longer allow. Between this read and the write lies only the lock and gate acquisition,
+     * which nothing holds across a hook, tool or preparation. Every other switch check is advisory.
+     */
+    const committed = Effect.fnUntraced(function* (
+      senderID: SessionID,
+      target: { readonly session: SessionID } | { readonly location: Location.Ref },
+    ) {
+      const sender = yield* store.get(senderID)
+      if (sender === undefined) return yield* new Refused({ message: InterlinkText.refusal.unknown(senderID) })
+      const recipient = "session" in target ? yield* store.get(target.session) : undefined
+      if ("session" in target && recipient === undefined)
+        return yield* new Refused({ message: InterlinkText.refusal.recipientGone(target.session) })
+      if (!(yield* switchOf(sender.location, sender.id)))
+        return yield* new Refused({ message: InterlinkText.refusal.senderOff })
+      if (recipient !== undefined && !(yield* switchOf(recipient.location, recipient.id)))
+        return yield* new Refused({ message: InterlinkText.refusal.off(recipient.id) })
+      if ("location" in target && !(yield* switchOf(target.location, target.location.directory)))
+        return yield* new Refused({ message: InterlinkText.refusal.projectOff(target.location.directory) })
+    })
+
     const deliver: Interface["deliver"] = Effect.fn("AcfInterlink.deliver")(function* (input) {
       yield* ensure
       const delivery = input.delivery ?? (input.kind === "task" ? "queue" : "steer")
       const at = yield* now
       const id = SessionMessage.ID.create()
+      yield* committed(input.sender.sessionID, { session: input.recipient })
       const written = yield* Effect.uninterruptible(
         state.ordering.withLock(
           Effect.gen(function* () {
@@ -469,7 +498,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         delivery: "queue",
         at,
       })
-      // The row first, with its payload: a crash after this leaves a pending new-session task boot can settle.
+      // 2.1: the commit-point switch read, for the sender and the target project; then the row, with its payload: a
+      // crash after this leaves a pending new-session task boot can settle.
+      yield* committed(input.sender.sessionID, { location: input.location })
       yield* insert({
         id,
         schema_version: InterlinkSql.SCHEMA_VERSION,

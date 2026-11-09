@@ -11,6 +11,7 @@ import { InterlinkLimits } from "@opencode/core/acf/interlink/limits"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { Agent } from "@opencode/core/agent"
 import { Database } from "@opencode/core/database/database"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -713,6 +714,11 @@ describe("independent CP-103 audit", () => {
                 identity: yield* service.sender(context(a.session.id, messageID, "retained")),
               }
               const receipt = yield* service.deliver({ kind: "task", sender, recipient: b.id, prompt: "retained" })
+              // The send reads b's switch at its commit point, which builds b's Location (2.1, LC-M03); make it cold
+              // again, as a holder whose Location has since been released, before the confinement checks.
+              yield* LocationServiceMap.Service.use((locations) =>
+                locations.invalidate(LocationServiceMap.canonical(b.location)),
+              )
               expect(yield* service.live(b)).toBe(false)
               yield* service.afterRecovery({ complete: true, wakes: new Set() })
               expect(yield* service.live(b)).toBe(false)
