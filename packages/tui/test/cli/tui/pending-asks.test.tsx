@@ -137,11 +137,14 @@ test("off: no asks list, and no other session's questions are read", async () =>
 
 // ISC 106 condition 1 / §4 row 1 (B4 off): what the asks list adds is reads of other sessions' questions, and only
 // with it on. Connect, then a reconnect, recording every request: off (the key absent, or false) and on make the same
-// requests except those about a session outside this view's family, and off makes none of those.
+// kinds of request, and the same reads of questions one by one, except those about a session outside this view's
+// family, which off never makes. Kinds, not counts, for the rest: native background reads (the terminal plugin's
+// list, the plugin list, the goal) coalesce differently with load, at base as here, and the list touches none.
 const family = new Set(["ses_view", "ses_mine"])
+const question = (pathname: string) => /^\/api\/session\/([^/]+)\/(permission|form)$/.exec(pathname)
 /** A read of the questions (permission or form requests) of a session outside the view's family. */
 const outside = (pathname: string) => {
-  const match = /^\/api\/session\/([^/]+)\/(permission|form)$/.exec(pathname)
+  const match = question(pathname)
   return match !== null && !family.has(match[1]!)
 }
 async function recorded(asks: boolean | undefined) {
@@ -160,7 +163,10 @@ async function recorded(asks: boolean | undefined) {
   for (let pass = 0; pass < 200 && streams() < 2; pass++) await Bun.sleep(25)
   expect(streams()).toBe(2)
   await Bun.sleep(500)
-  return state.requests.toSorted()
+  return {
+    kinds: [...new Set(state.requests)].toSorted(),
+    questions: state.requests.filter((pathname) => question(pathname) !== null).toSorted(),
+  }
 }
 
 test("off: connect and reconnect make the same requests as on, less the reads of other sessions' questions", async () => {
@@ -168,10 +174,13 @@ test("off: connect and reconnect make the same requests as on, less the reads of
   const off = await recorded(false)
   const on = await recorded(true)
   expect(off).toEqual(absent)
-  expect(off.filter(outside)).toEqual([])
-  expect(on.filter((pathname) => !outside(pathname))).toEqual(off)
+  expect(off.questions.filter(outside)).toEqual([])
+  expect(on.kinds.filter((pathname) => !outside(pathname))).toEqual(off.kinds)
+  expect(on.questions.filter((pathname) => !outside(pathname))).toEqual(off.questions)
   // The positive control: with the list on, the other session's questions are read, at connect and again after.
-  expect(on.filter((pathname) => pathname === "/api/session/ses_peer/permission").length).toBeGreaterThanOrEqual(2)
+  expect(
+    on.questions.filter((pathname) => pathname === "/api/session/ses_peer/permission").length,
+  ).toBeGreaterThanOrEqual(2)
 })
 test("off: a child's question shown before its tool call has synced names only what the request carries", async () => {
   // Native, with Interlink and the asks list off: the root view prompts its child's question while the child's call
