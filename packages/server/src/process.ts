@@ -3,6 +3,7 @@ export * as ServerProcess from "./process"
 import { NodeHttpServer } from "@effect/platform-node"
 import { Bus } from "@opencode/core/bus"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { Schedule } from "@opencode/core/schedule"
 import { InstallationEvent } from "@opencode/schema/installation-event"
 import { hasPtyConnectTicketURL } from "@opencode/protocol/groups/pty"
@@ -103,11 +104,18 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
           password,
         },
         urls,
+        // ACF (CP-ocp-103 2.1): native Interlink runs only on the managed path, where each Location's own
+        // `experimental.interlink.enabled` then turns it on for its sessions. Everywhere else it is the disabled node.
+        lifecycle ? [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true }))] : [],
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
     if (lifecycle) {
-      yield* installRestartContinuity(Context.get(context, SessionRestart.Service)).pipe(
+      // CP-ocp-103 2.14: Interlink's own recovery, waited for at most its bound and failing open, before native
+      // recovery; its after-recovery step follows recovery in the same fork. Inert until its table exists.
+      const interlink = Context.get(context, AcfInterlink.Service)
+      const stage = yield* interlink.boot
+      yield* installRestartContinuity(Context.get(context, SessionRestart.Service), interlink.afterRecovery(stage)).pipe(
         Effect.provideService(Scope.Scope, applicationScope),
       )
     }
@@ -242,6 +250,12 @@ function unavailable(status: Status.State) {
  * never released. Claims are written when execution starts (see SessionExecution), so recovery covers
  * graceful restarts and unclean deaths alike — no shutdown hook participates.
  */
-const installRestartContinuity = Effect.fnUntraced(function* (restart: SessionRestart.Interface) {
-  yield* Effect.forkScoped(restart.resumeSuspendedSessions)
+const installRestartContinuity = Effect.fnUntraced(function* (
+  restart: SessionRestart.Interface,
+  after: Effect.Effect<void> = Effect.void,
+) {
+  // CP-ocp-103: `after` runs once recovery has ended, however it ended, but not when the service is shutting down.
+  yield* Effect.forkScoped(
+    restart.resumeSuspendedSessions.pipe(Effect.onExit((exit) => (Exit.hasInterrupts(exit) ? Effect.void : after))),
+  )
 })
