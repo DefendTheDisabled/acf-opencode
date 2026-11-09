@@ -748,7 +748,8 @@ export const settleStaleTools = Effect.fn("SessionRunner.settleStaleTools")(func
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
 ) {
-  for (const message of yield* store.staleTools(sessionID)) {
+  const scan = yield* store.prepareStaleTools(sessionID)
+  for (const message of scan.messages) {
     if (message.type !== "assistant") continue
     for (const tool of message.content) {
       if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
@@ -769,6 +770,7 @@ export const settleStaleTools = Effect.fn("SessionRunner.settleStaleTools")(func
       })
     }
   }
+  yield* scan.complete
 })
 
 /**

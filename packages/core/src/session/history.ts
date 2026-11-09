@@ -293,22 +293,9 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
 })
 
-/** Assistant candidates for unfinished-tool settlement in the same window as `load(..., "latest")`. */
-export const staleTools = Effect.fn("SessionHistory.staleTools")(function* (
-  db: DatabaseService,
-  sessionID: SessionSchema.ID,
-) {
-  const compaction = yield* latestCompaction(db, sessionID, "latest")
-  const rows = yield* db
-    .select()
-    .from(SessionMessageTable)
-    .where(
-      and(
-        eq(SessionMessageTable.session_id, sessionID),
-        eq(SessionMessageTable.type, "assistant"),
-        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
-        // Parts replace inline content. JSON1 can reject deep inputs that the normal decoder accepts.
-        sql`case when exists (
+// Parts replace inline content. JSON1 can reject deep inputs that the normal decoder accepts.
+// Shared verbatim by the full reader and the S14 delta (CP-ocp-097 §17.34).
+export const staleToolPredicate = sql`case when exists (
           select 1 from ${SessionPartTable} where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
         ) then exists (
           select 1 from ${SessionPartTable}
@@ -321,7 +308,25 @@ export const staleTools = Effect.fn("SessionHistory.staleTools")(function* (
           select 1 from json_each(${SessionMessageTable.data}, '$.content') as part
           where json_extract(part.value, '$.type') = 'tool'
             and json_extract(part.value, '$.state.status') in ('streaming', 'running')
-        ) else 1 end end`,
+        ) else 1 end end`
+
+/** Assistant candidates for unfinished-tool settlement in the same window as `load(..., "latest")`. */
+export const staleTools = Effect.fn("SessionHistory.staleTools")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  /** A prepared reader reuses its observed window; null is an observed absence, not a fresh lookup. */
+  boundary?: { readonly seq: number } | null,
+) {
+  const compaction = boundary === undefined ? yield* latestCompaction(db, sessionID, "latest") : boundary
+  const rows = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "assistant"),
+        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+        staleToolPredicate,
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
