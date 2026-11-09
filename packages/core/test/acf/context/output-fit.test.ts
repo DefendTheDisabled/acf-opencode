@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { LLMRequest, Message, ToolCallPart, ToolResultPart } from "@opencode/ai/effect"
+import { GenerationOptions, LLMRequest, Message, SystemPart, ToolCallPart, ToolResultPart } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { compileRequest } from "@opencode/ai/testing"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
@@ -149,9 +149,9 @@ const setup = Effect.fn(function* (override?: number | "remove", owner = true) {
       fit,
       notices: { requestOnly: "allow", source: "user" },
     })
-    return { result, compiled: yield* compileRequest(result.request) }
+    return { result, compiled: yield* compileRequest(result.request), context }
   })
-  return { ...f, projection, projected, notified, estimated, prepare, figures }
+  return { ...f, projection, projected, notified, estimated, prepare, figures, preparation }
 })
 
 it.effect("Q-AU dense projection refits before prepared and the real provider compiler", () =>
@@ -182,6 +182,60 @@ it.effect("Q-AU no owner keeps stock request and provider bytes", () =>
     expect(actual.result.request.generation?.maxTokens).toBe(256_000)
     expect(f.projected).toEqual([])
     expect(f.notified).toEqual([])
+  }),
+)
+
+it.effect("Q-AU refit preserves the populated validated envelope without rebuilding its arrays", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.projection.figure = 0
+    const base = yield* f.prepare()
+    const original = LLMRequest.update(base.result.request, {
+      id: "qau-envelope",
+      system: [SystemPart.make("preserved system")],
+      generation: new GenerationOptions({
+        maxTokens: 256_000,
+        temperature: 0.25,
+        topP: 0.75,
+        topK: 5,
+        frequencyPenalty: 0.1,
+        presencePenalty: 0.2,
+        seed: 42,
+        stop: ["END", "STOP"],
+      }),
+      metadata: { qau: { preserved: true } },
+      includeRaw: true,
+    })
+    f.projection.figure = 925_240
+    f.projected.length = 0
+    f.notified.length = 0
+    const observed = yield* f.preparation.observe(
+      base.context!,
+      original,
+      base.result.sources ?? new Map(),
+      (measured) => SessionModelRequest.outputLimit(model.limit, { measured, estimated: 0 }, 0.01),
+    )
+    const fitted = observed.request ?? original
+    expect(fitted.generation?.maxTokens).toBe(64_760)
+    expect(fitted).toBeInstanceOf(LLMRequest)
+    expect(fitted.generation).toBeInstanceOf(GenerationOptions)
+    expect(fitted).not.toBe(original)
+    expect(fitted.generation).not.toBe(original.generation)
+    expect(fitted.system).toBe(original.system)
+    expect(fitted.messages).toBe(original.messages)
+    expect(fitted.tools).toBe(original.tools)
+    expect(fitted.generation?.stop).toBe(original.generation?.stop)
+    expect(fitted.metadata).toBe(original.metadata)
+    expect(
+      JSON.stringify({
+        ...LLMRequest.input(fitted),
+        generation: { ...fitted.generation, maxTokens: original.generation?.maxTokens },
+      }),
+    ).toBe(JSON.stringify(LLMRequest.input(original)))
+    expect(original.generation?.maxTokens).toBe(256_000)
+    expect(JSON.stringify(fitted.messages).includes(dense)).toBe(true)
+    expect(f.notified[0] === fitted).toBe(true)
+    expect((yield* compileRequest(fitted)).body).toMatchObject({ max_completion_tokens: 64_760 })
   }),
 )
 

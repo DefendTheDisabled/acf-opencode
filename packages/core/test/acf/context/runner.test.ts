@@ -1452,7 +1452,7 @@ it.effect("a state-only context-hook commit does not relabel the revision of the
 )
 
 for (const override of [false, true])
-  it.effect(`floor recomputes only the default output fit; first-pass hook override=${override}`, () =>
+  it.effect(`floor recomputes the default hook fit before the owner refit; first-pass hook override=${override}`, () =>
     Effect.gen(function* () {
       const f = yield* setup("x".repeat(32000))
       f.run.model = { ...f.run.model, limit: { context: 10000, output: 8000 } }
@@ -1481,7 +1481,9 @@ for (const override of [false, true])
       yield* f.register()
       yield* f.prompt()
       expect(f.projects[0]!.request.generation?.maxTokens).toBe(override ? 1777 : 1024)
-      expect(f.prepared[0]!.request.generation?.maxTokens).toBe(override ? 1777 : 8000)
+      expect(f.projects[1]!.request.generation?.maxTokens).toBe(override ? 1777 : 8000)
+      // Q-AU then fits the owner's 20K projection to this fixture's 10K window, retaining the 1,024 minimum.
+      expect(f.prepared[0]!.request.generation?.maxTokens).toBe(1024)
     }),
   )
 
