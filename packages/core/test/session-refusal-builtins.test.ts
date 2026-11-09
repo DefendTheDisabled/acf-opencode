@@ -1,6 +1,6 @@
 // CP-ocp-075 T-17: actual builtin callbacks, checked before final barrier cleanup.
 // M0 760f + 9bbb census: 19 plugins / 21 callbacks; Claude's native gate closes to 18 / 19. CP-ocp-103 adds
-// acf.interlink (enabled): 20 / 22, gated 19 / 20.
+// acf.interlink (in the roster whether its Location switch is on or off): 20 / 22, gated 19 / 20.
 // acf.speed is post-external. session-refusal-census.test.ts independently pins source sites and list order.
 // Claude Agent's separate native-contract test is NOT refusing source-row/declaration parity (known limit).
 // Every upstream rebase must re-census PluginInternal.list, provider groups and tool plugins against this roster.
@@ -139,7 +139,8 @@ type Policy = "allow" | "refuse"
 const configured = (attached: boolean, interlink = true) => [
   new Document({
     type: "document",
-    // CP-ocp-103: native Interlink is on in this Location, so its builtin registers (off: it registers nothing).
+    // CP-ocp-103: native Interlink's Location switch. Off, its builtin still initializes (it observes the switch, as
+    // upstream's Schedule plugin does) but adds no tools, no permission defaults and nothing to a request.
     info: new ConfigInfo({ experimental: { subagent_attached_return: attached, interlink: { enabled: interlink } } }),
   }),
 ]
