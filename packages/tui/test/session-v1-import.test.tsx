@@ -94,12 +94,13 @@ describe("imported v1 history in the full TUI", () => {
     expect(expanded.replace(/\s+/g, " ")).toContain("User only · not sent to model")
   })
 
-  test.each(["medium", "low"] as const)("an imported receipt does not finish active work (%s)", (verbosity) => {
+  test.each(["medium", "low"] as const)("a post-import receipt does not finish active work (%s)", (verbosity) => {
+    // Q-AV settles historical assistants with later source rows. Keep this assistant genuinely at the source tail,
+    // then append a separately imported receipt to exercise Q-AT's live note boundary, not historical settlement.
     const imported = V1History.transform(
       [
         V1History.user("msg_prompt", 1_000),
         V1History.assistant("msg_active", 2_000, { time: { created: 2_000 }, finish: undefined }),
-        V1History.user("msg_receipt", 4_000),
       ],
       [
         V1History.part("prompt", "msg_prompt", { type: "text", text: "Typed prompt" }),
@@ -108,10 +109,13 @@ describe("imported v1 history in the full TUI", () => {
           text: "Work in progress",
           time: { start: 2_000 },
         }),
-        V1History.part("receipt", "msg_receipt", { type: "text", ignored: true, text: "Receipt\nReport" }),
       ],
     )
-    const messages = wire(imported.messages) as SessionMessageInfo[]
+    const receipt = V1History.transform(
+      [V1History.user("msg_receipt", 4_000)],
+      [V1History.part("receipt", "msg_receipt", { type: "text", ignored: true, text: "Receipt\nReport" })],
+    )
+    const messages = wire([...imported.messages, ...receipt.messages]) as SessionMessageInfo[]
     expect(userOnly(messages[2])).toBe(true)
     const groups = (rows: SessionMessageInfo[]) =>
       reduceSessionRows(rows, new Set(), false, verbosity).filter((row) => row.type === "group")
