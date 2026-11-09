@@ -10,7 +10,9 @@ import type { AcfInterlink } from "../../../src/acf/interlink/service"
 import { Database } from "../../../src/database/database"
 import { Session } from "../../../src/session"
 import { SessionInboxTable } from "../../../src/session/sql"
-import { configuration, enabled, location, withDir } from "./harness"
+import { SessionInbox } from "../../../src/session/inbox"
+import { Bus } from "../../../src/bus"
+import { call, configuration, enabled, location, metadata, party, withDir } from "./harness"
 
 const user: AcfOrigin.Info = { kind: "user", channel: "tui", at: 5, via: "greet" }
 
@@ -117,6 +119,57 @@ describe("command carrier", () => {
         const child = yield* inputs("child work for the child")
         expect(child.map((item) => item.metadata)).toEqual([{ acf: { origin: user } }])
         expect((yield* inputs("child work for a plain child")).map((item) => item.metadata)).toEqual([undefined])
+      }),
+    ),
+  )
+})
+
+// CP-ocp-104 §2.3 and §6 (ISC 327-329, condition 3), slice B3: what the terminal's Interlink rows read. Every input
+// another session sends carries an agent origin with the harness-recorded sender and its relation; a harness notice
+// carries a system origin; none carries Q-AT's `acf.userOnly`, so no Interlink row is ever badged "User only".
+describe("what Interlink rows read", () => {
+  enabled.live("inputs carry the sender and relation; notices a system origin; none is user-only", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        const { db } = yield* Database.Service
+        const bus = yield* Bus.Service
+        const first = metadata(
+          yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "do it" }),
+        ).id
+        expect(yield* SessionInbox.promote(db, bus, b.session.id, "input")).toBe(1)
+        // Read, then cancelled: b is told by a harness notice.
+        yield* call(a, "interlink", { cancel: first })
+        yield* call(a, "interlink", { sessionID: b.session.id, prompt: "a note", description: "Status" })
+        const second = metadata(
+          yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "next" }),
+        ).id
+        yield* call(b, "interlink", { kind: "return", task: second, prompt: "done" })
+        const items = [...(yield* sessions.inbox(b.session.id)), ...(yield* sessions.inbox(a.session.id))]
+        // Every Interlink input and notice is a synthetic or user item: text plus metadata.
+        const payloads = items.map(
+          (item) => item.payload as { readonly text: string; readonly metadata?: Record<string, unknown> },
+        )
+        const kinds = payloads.map((payload) => AcfOrigin.read(payload.metadata)?.relation?.kind).toSorted()
+        expect(kinds).toEqual(["message", "notice", "return", "task"])
+        for (const payload of payloads) {
+          const metadata = payload.metadata as { acf?: Record<string, unknown> } | undefined
+          expect(metadata?.acf).toBeDefined()
+          expect(metadata?.acf && "userOnly" in metadata.acf).toBe(false)
+          const origin = AcfOrigin.read(metadata)!
+          if (origin.relation?.kind === "notice") {
+            expect(origin.kind).toBe("system")
+            expect(origin.sender).toBeUndefined()
+            continue
+          }
+          expect(origin.kind).toBe("agent")
+          expect(origin.channel).toBe(AcfOrigin.channels.interlink)
+          expect<unknown>(origin.sender?.identity.agentID).toBe("principal")
+          expect(payload.text.split("\n")[0]).toStartWith(`[Interlink ${origin.relation?.kind} · from `)
+        }
       }),
     ),
   )

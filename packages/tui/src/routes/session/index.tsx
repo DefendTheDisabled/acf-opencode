@@ -147,6 +147,8 @@ import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
 import { isCarriedCopy, isSentPrompt } from "../../acf/handover"
 import { HandoverCarried } from "../../acf/handover-view"
+import { interlinkInput } from "../../util/interlink"
+import { InterlinkRow } from "./interlink-row"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -2154,8 +2156,14 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
 }
 
 function SessionMessageView(props: { message: SessionMessageInfo }) {
+  // ACF CP-ocp-104 §2.3: another session's Interlink task, return or message, including the first task of a session
+  // Interlink created (a user-type input), renders from its stored origin; harness notices keep the notice row.
+  const interlink = createMemo(() => interlinkInput(props.message))
   return (
     <Switch>
+      <Match when={interlink()}>
+        {(input) => <InterlinkRow input={input()} text={"text" in props.message ? String(props.message.text) : ""} />}
+      </Match>
       <Match when={props.message.type === "user"}>
         <UserMessage message={props.message as SessionMessageUser} />
       </Match>
