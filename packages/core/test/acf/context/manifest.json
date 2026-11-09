@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.73 Q-AT F-1 follow-up, direct child ofe492e68c65a6c7c172de87648ef4734d172d8f16 without rebasing: relocate nine colliding QAT rows and enforce seq/ID uniqueness at the exported shared-pool boundary. All170 pre-QAT case bytes and62 original rows stay unchanged; accepted user-only/runtime/SDK behavior is untouched. API major1/features[] and21 export paths unchanged; actual SDK constant remains CONTEXT_API_VERSION",
+  "contract": "CP-ocp-097 v0.79 atcc983eb31e743a93c7bd11bb0798c2957f590286, §§17.36/17.38: document the project figure's measured-claim/default-output-fit/owner-risk contract in both hook forms. Direct child ofb121056a9de137dda8e8b9e971dda0018366d8a4 without rebasing. Comments and manifest metadata/hashes only; no type, runtime, fake or fixture change. CONTEXT_API_VERSION remains1/features[] and all21 export paths and185/927/75/17/44 counts stay unchanged",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -27,6 +27,7 @@
   "applicability_build": "A one-file plugin tsconfig.context.json declaration project is referenced by Core source and package-build configs; the Core build script builds it before tsc -p. Core's existing rootDir/output layout is unchanged. shared-runtime.types.ts outside this export checks Core-path type equality plus wrong-value controls. These three build configs, build.ts and the compile-only guard are not portable-runtime inputs.",
   "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq non-user-only row other than an assistant without time.completed. The floor dispatcher derives the same eligible saved tail from raw bodies, not a raw max seq. U/A/N binds U for preparation/operator/floor; a later load binds completed A even though N is newer. The private floor binding remains pinned if A completes during computation. Existing position/settledness checks and raw newest/CAS watermarks remain; interval transparency does not waive unrelated validation.",
   "fixture_pool": "fixtureRows() decodes and losslessly re-encodes the whole exported pool, then requires globally unique seqs AND message IDs before returning any rows. Every range/ID subset inherits that property. Optional encoded input exercises the same boundary; controls reconstruct all nine e492 collisions and separately refuse duplicate IDs with otherwise unique seqs. The old per-case-only seq guard was insufficient and is replaced, not stacked. Nine QAT rows use free seqs; QAT intervals/fork IDs/revert boundaries and the omitted-gap tail are adjusted without changing the fifteen cases' meaning. All170 pre-QAT JSON case bytes and original62 stored-row bytes are preserved.",
+  "project_figure": "Documentation-only Q-AU/Q-AU2 pin: the owner claims the measured size of the final request. On primary requests Core replaces its still-default maxTokens with the figure-based output fit (1% window headroom, never above requested output); hook-supplied limits are only lowered and removed limits remain removed. An owner under-count on a sum-rejecting provider surfaces as rejection and late recovery, never silent overrun. The fake merely invokes project and forwards the supplied request to prepared; it does not model output-limit fitting. No type or fixture extension is needed; real Core implementation/qualification remains separate.",
   "user_only_notes": {
     "predicate": "One import-free SDK userOnly(message) function, re-exported by Promise and directly used by C0. Exact synthetic type, plain Object.prototype/null-prototype acf, own literal boolean true. Absent/false/string/numeric/unrelated/scalar/null/array/non-plain marks are confusable controls. SQL documentation keeps type='synthetic' and coalesce(json_type(data,'$.metadata.acf.userOnly') = 'true',0); bare NOT is not NULL-safe. No runtime SQL or timing is proved here.",
     "readback": "ViewRow.userOnly?:true is the only lean metadata addition; ordinary keys omit it. Raw rows/bodies keep notes and raw clock includes their seq. Generic drive.append inserts them without a context revision or cache-hold invalidation. The intended ctx.session.note direct-store/no-input/no-wake/no-caller-metadata/blank-title-error contract and sanitizer retaining exactly acf.userOnly:true are comments, not new session APIs or fake S14 implementations.",
@@ -105,7 +106,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "35b1c77f681c764f360129313e48edde8b57bc372f3c7a1813ec75888e534d14"
+      "sha256": "eb447dc3c6f24094eaddb81fb9ed1cde0e936f7de6c7f0d9aa3ac1a321d670bd"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -113,7 +114,7 @@
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "1f48f18bbd265ce26d6b67ec5fd5f3c6e8c8d13075cec68abfea2115d87ee676"
+      "sha256": "f1dd2e19258bcfab94b0e9d27daeb43cef0d5b5cb9254b257080e57c7217f7f6"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
