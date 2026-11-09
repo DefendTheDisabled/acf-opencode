@@ -4,7 +4,8 @@
 // refusal when the sender's switch turns off during the send (LC-M04). Sean chose option 3 on 2026-11-09: the switch
 // governs availability, as OpenCode's own configuration switches do, and a send already under way when it changes
 // may finish. So those cases now assert that convention (the send completes), and are named so; their on controls,
-// J2 and J4 are unchanged. Deliberate changes: the diagnostic logs are removed; J3 no longer asserts zero rows at the
+// J2 and J4 are unchanged. J5's send from a tool snapshot taken before the reload is not under way: as Schedule
+// rechecks its flag on each call, it reads the sender's switch at entry and is refused (v0.10.19). Deliberate changes: the diagnostic logs are removed; J3 no longer asserts zero rows at the
 // held read, because without a commit-point switch read the target is rebuilt while the start's row is written
 // first (2.4), and the row's existence is not what that schedule now decides.
 import { beforeEach, expect } from "bun:test"
@@ -18,6 +19,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
 import { ConfigIntegration } from "@opencode/core/config/integration"
@@ -178,7 +180,11 @@ for (const route of ["followup", "converted-return"] as const)
             Effect.gen(function* () {
               const a = yield* party(yield* location(aDir, setting), "principal")
               const b = yield* party(yield* location(bDir, setting), "principal")
-              const seed = yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "J1 accepted seed" })
+              const seed = yield* call(a, "interlink", {
+                kind: "task",
+                sessionID: b.session.id,
+                prompt: "J1 accepted seed",
+              })
               expect(seed.status).toBe("completed")
               const task = metadata(seed).id
               if (route === "converted-return")
@@ -416,9 +422,10 @@ for (const stage of ["ordering", "inbox"] as const)
               ).pipe(Effect.forkChild)
               yield* Effect.gen(function* () {
                 yield* Deferred.await(held)
-                const sending = yield* call(a, "interlink", { sessionID: b.session.id, prompt: "J4 committed work" }).pipe(
-                  Effect.forkChild,
-                )
+                const sending = yield* call(a, "interlink", {
+                  sessionID: b.session.id,
+                  prompt: "J4 committed work",
+                }).pipe(Effect.forkChild)
                 yield* Deferred.await(queued)
                 if (stage === "inbox") yield* wait(counted.pipe(Effect.map((value) => value === 1)))
                 expect(yield* counted).toBe(stage === "ordering" ? 0 : 1)
@@ -445,7 +452,7 @@ for (const stage of ["ordering", "inbox"] as const)
 
 for (const off of [false, true])
   checked.live(
-    `J5 first closing return, captured cancel and a send from the old snapshot: ${off ? "caller off, all complete (convention)" : "on control"}`,
+    `J5 first closing return, captured cancel and a send from the old snapshot: ${off ? "caller off, the closing return and the cancel complete, the send is refused at entry" : "on control"}`,
     () =>
       withDir((aDir) =>
         withDir((bDir) =>
@@ -486,9 +493,11 @@ for (const off of [false, true])
                 },
               })
               .pipe(Effect.exit)
-            // v0.10.18: a send from a tool snapshot taken before the reload is already under way, so it completes.
-            expect(Exit.isSuccess(fresh)).toBe(true)
-            expect(yield* counted).toBe(3)
+            // v0.10.19: a send from a tool snapshot taken before the reload reads the sender's switch at entry, as
+            // Schedule rechecks its flag on each call (`tool/plugin/schedule.ts:57-64`), so it is refused while off.
+            expect(Exit.isSuccess(fresh)).toBe(!off)
+            if (off && Exit.isFailure(fresh)) expect(String(fresh.cause)).toContain(InterlinkText.refusal.senderOff)
+            expect(yield* counted).toBe(off ? 2 : 3)
             // The tools themselves follow the reload: the session's next request has none while the switch is off.
             expect((yield* names(a)).includes("interlink")).toBe(!off)
           }),

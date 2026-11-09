@@ -77,9 +77,10 @@ export const Plugin = {
      * 2.1 (LC-M01): on only where this Location's configuration turns it on, following each native configuration
      * reload as upstream's Schedule switch does (`tool/plugin/schedule.ts`): internal plugins are not re-run on a
      * reload, so the observer reloads the tools, and the tools and the permission defaults exist exactly while the
-     * switch is on. As with OpenCode's own configuration switches, that is the whole promise (Sean, 2026-11-09): a
-     * send already under way at the reload (waiting on an ask or a project, or from a tool snapshot taken before it)
-     * may finish.
+     * switch is on. As with OpenCode's own configuration switches, that is the whole promise (Sean, 2026-11-09): each
+     * call reads the switches once at entry, before any Interlink or reset ask, as Schedule rechecks its flag on each
+     * call (`senderOn`, and the first reads of the other party); a send already past them, waiting on an ask or on a
+     * project, may finish.
      */
     const defaults = () =>
       ctx.permission
@@ -220,6 +221,17 @@ export const Plugin = {
           },
         },
       })
+
+    /**
+     * 2.1: the sender's own switch, read once when a counted send's callback runs, before any Interlink or reset ask,
+     * as Schedule rechecks its flag on each call (`tool/plugin/schedule.ts:57-64`: a request keeps the tools it started
+     * with after a reload). So a callback from a tool snapshot taken before the reload is refused here; a send that has
+     * passed this read and then waits on an ask or on a project may finish.
+     */
+    const senderOn = Effect.fnUntraced(function* (caller: SessionSchema.Info) {
+      if (!(yield* service.on(caller).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+        return yield* fail(InterlinkText.refusal.senderOff)
+    })
 
     /**
      * The authorization rule after a permission ask (§2.11; MF-06, LS-M01): a task goes on only if its recipient can
@@ -478,6 +490,9 @@ export const Plugin = {
       if (kind !== "task" && named.length > 0) return yield* fail(InterlinkText.refusal.taskOnly(named))
       if (input.sessionID !== undefined && named.length > 0)
         return yield* fail(InterlinkText.refusal.creationFields(named))
+      // 2.1: every counted send reads the sender's switch at entry (a closing return is not counted; a converted one
+      // reads it where it becomes counted, below).
+      if (kind !== "return") yield* senderOn(caller)
 
       if (kind === "return") {
         if (input.task === undefined) return yield* fail(InterlinkText.refusal.returnTask)
@@ -501,10 +516,15 @@ export const Plugin = {
           return accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
         // A closing return is not a counted send and goes through whatever either switch says; a converted one is.
         // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return); its row is written only
-        // after the counted gates pass (Fresh R3). 2.1: a caller whose Location has Interlink off is not a recipient.
-        const caller = yield* service.session(task.sender_session!)
-        if (caller !== undefined && !(yield* service.on(caller).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
-          return yield* fail(InterlinkText.refusal.off(caller.id))
+        // after the counted gates pass (Fresh R3). 2.1: its sender's switch is read here, where it becomes counted, and
+        // a caller whose Location has Interlink off is not a recipient; both before any ask.
+        yield* senderOn(caller)
+        const taskCaller = yield* service.session(task.sender_session!)
+        if (
+          taskCaller !== undefined &&
+          !(yield* service.on(taskCaller).pipe(Effect.catchTag("AcfInterlink.Refused", refused)))
+        )
+          return yield* fail(InterlinkText.refusal.off(taskCaller.id))
         const receipt = yield* service
           .counted(
             {
@@ -513,7 +533,7 @@ export const Plugin = {
               ...(yield* limitsOf(context)),
               first: InterlinkText.firstLine(input.prompt),
             },
-            resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
+            resetAsk(context, [InterlinkIdentity.resource(taskCaller?.agent ?? "")]),
             () =>
               service.deliver({
                 kind: "message",

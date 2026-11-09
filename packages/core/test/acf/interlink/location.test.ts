@@ -8,6 +8,7 @@ import { Deferred, Effect, Fiber, Option } from "effect"
 import { Database as Native } from "bun:sqlite"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Info } from "@opencode/schema/config"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -238,12 +239,12 @@ describe("the switch follows an in-place reload (2.1, LC-M01)", () => {
     )
 
   // A request keeps the tool snapshot it started with across a reload (`tool.ts`, Schedule's own comment), so a send
-  // from that snapshot after the switch went off reaches Interlink's code with no ask. v0.10.18 (Sean, 2026-11-09,
-  // option 3): like Schedule's, the switch governs availability, so that send, already under way, completes. The tools
-  // themselves are gone for the session's next request.
+  // from that snapshot after the switch went off reaches Interlink's code with no ask. v0.10.19: as Schedule rechecks
+  // its flag on each call (`tool/plugin/schedule.ts:57-64`), the call reads the sender's switch at entry and is refused.
+  // The tools themselves are gone for the session's next request.
   for (const change of [false, true])
     enabled.live(
-      `a send from a request's snapshot taken before the reload: ${change ? "completes (convention)" : "on control, sent"}`,
+      `a send from a request's snapshot taken before the reload: ${change ? "refused at entry" : "on control, sent"}`,
       () =>
         withDir((aDir) =>
           withDir((bDir) =>
@@ -273,9 +274,90 @@ describe("the switch follows an in-place reload (2.1, LC-M01)", () => {
                     Effect.succeed({ status: "error" as const, output: error.message }),
                   ),
                 )
-              expect(result.status).toBe("completed")
-              expect((yield* waiting(b.session.id)).length).toBe(1)
+              expect(result.status).toBe(change ? "error" : "completed")
+              if (change) expect(result.output).toContain(InterlinkText.refusal.senderOff)
+              expect((yield* waiting(b.session.id)).length).toBe(change ? 0 : 1)
               if (change) expect(yield* tools(a)).not.toContain("interlink")
+            }),
+          ),
+        ),
+    )
+
+  // v0.10.19: a return becomes a counted send where it converts to a message (its task has closed), so its sender's
+  // switch is read there, before any ask; a closing return is not counted and is not read.
+  enabled.live("a closing return from a snapshot taken before the reload still closes its task (not counted)", () =>
+    withDir((aDir) =>
+      withDir((bDir) =>
+        Effect.gen(function* () {
+          const a = yield* party(yield* location(aDir), "principal")
+          const b = yield* party(yield* location(bDir), "principal")
+          const task = metadata(
+            yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "a task to answer" }),
+          ).id
+          const snapshot = yield* b.registry.snapshot()
+          const settings = { ...configuration, experimental: { interlink: { enabled: false } } }
+          yield* Effect.promise(() => Bun.write(path.join(bDir, "opencode.json"), JSON.stringify(settings)))
+          yield* configReload(b.scoped)
+          yield* eventually(tools(b).pipe(Effect.map((names) => !names.includes("interlink"))))
+          const result = yield* snapshot.execute({
+            sessionID: b.session.id,
+            agent: Agent.ID.make(b.agent),
+            messageID: yield* step(b.session.id, b.agent),
+            call: {
+              type: "tool-call",
+              id: "call_closing",
+              name: "interlink",
+              input: { kind: "return", task, prompt: "the answer after all" },
+            },
+          })
+          expect(result.output).toContain(`It closed task ${task}.`)
+          const service = yield* AcfInterlink.Service
+          expect((yield* service.row(task as AcfInterlink.ID))?.state).toBe("returned")
+          expect((yield* waiting(a.session.id)).length).toBe(1)
+        }),
+      ),
+    ),
+  )
+
+  for (const change of [false, true])
+    enabled.live(
+      `a converted return from a snapshot taken before the reload: ${change ? "refused at entry" : "on control, sent"}`,
+      () =>
+        withDir((aDir) =>
+          withDir((bDir) =>
+            Effect.gen(function* () {
+              const a = yield* party(yield* location(aDir), "principal")
+              const b = yield* party(yield* location(bDir), "principal")
+              const task = metadata(
+                yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "a task to close" }),
+              ).id
+              yield* call(a, "interlink", { cancel: task })
+              const snapshot = yield* b.registry.snapshot()
+              const settings = { ...configuration, experimental: { interlink: { enabled: !change } } }
+              yield* Effect.promise(() => Bun.write(path.join(bDir, "opencode.json"), JSON.stringify(settings)))
+              yield* configReload(b.scoped)
+              if (change) yield* eventually(tools(b).pipe(Effect.map((names) => !names.includes("interlink"))))
+              const result = yield* snapshot
+                .execute({
+                  sessionID: b.session.id,
+                  agent: Agent.ID.make(b.agent),
+                  messageID: yield* step(b.session.id, b.agent),
+                  call: {
+                    type: "tool-call",
+                    id: "call_converted",
+                    name: "interlink",
+                    input: { kind: "return", task, prompt: "a late answer" },
+                  },
+                })
+                .pipe(
+                  Effect.map((value) => ({ status: "completed" as const, output: value.output })),
+                  Effect.catchTag("Tool.Error", (error) =>
+                    Effect.succeed({ status: "error" as const, output: error.message }),
+                  ),
+                )
+              expect(result.status).toBe(change ? "error" : "completed")
+              if (change) expect(result.output).toContain(InterlinkText.refusal.senderOff)
+              expect((yield* waiting(a.session.id)).length).toBe(change ? 0 : 1)
             }),
           ),
         ),
@@ -285,8 +367,9 @@ describe("the switch follows an in-place reload (2.1, LC-M01)", () => {
 /**
  * One native case of the sender's side: a full teardown of the sender's Location declines an unclaimed waiting ask.
  * v0.10.15 took this as the whole sender side and built no sender check; the fix confirmation refuted that (LC-M01).
- * An in-place configuration reload keeps the ask alive, and a teardown leaves a claimed reply to its owner, so the
- * sender's switch is now read when a counted send runs and after every ask (`audit-fix-confirm.test.ts` F1, F2, F6).
+ * An in-place configuration reload keeps the ask alive, and a teardown leaves a claimed reply to its owner. Since
+ * v0.10.19 the sender's switch is read once when a counted send runs, at entry, as Schedule rechecks its flag on each
+ * call; a send past that read may finish (`audit-fix-confirm.test.ts` F1, F2, F6).
  */
 describe("the sender's switch turned off while its send waits (2.11, LS-M01)", () => {
   for (const kind of ["message", "start"] as const)
