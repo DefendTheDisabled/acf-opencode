@@ -1,7 +1,7 @@
 // Native Interlink (CP-ocp-103) through the real host: the real AppNodeBuilder graph with the AcfInterlink global node,
-// every Location's real plugin host, permission service, tool registry and session/inbox machinery. The plugin is
-// registered through the host's SDK channel until its internal-list registration lands with the late seams (plan rule
-// 4); it receives exactly the services an internal plugin does. Only execution is faked, to observe wakes.
+// every Location's real plugin host, permission service, tool registry and session/inbox machinery. The plugin is the
+// builtin one from the internal list (late seams), registered as production registers it; the SDK channel remains only
+// for tests that add their own plugins. Only execution is faked, to observe wakes.
 import path from "path"
 import { Deferred, Effect, Layer, Schema } from "effect"
 import { Money } from "@opencode/schema/money"
@@ -10,7 +10,6 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
-import { AcfInterlinkPlugin } from "@opencode/core/acf/interlink/plugin"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -82,32 +81,6 @@ const executionNode = makeGlobalNode({
  * AcfInterlink service and the activating Location's own Agent and Permission services (`PluginInternal.list` picks
  * them from the Location the same way). Internal-list registration is a late seam (plan rule 4).
  */
-const installed = new WeakSet<object>()
-export const install = Effect.fn("InterlinkTest.install")(function* () {
-  const sdk = yield* SdkPlugins.Service
-  if (installed.has(sdk)) return
-  installed.add(sdk)
-  const service = yield* AcfInterlink.Service
-  const locations = yield* LocationServiceMap.Service
-  const plugin = AcfInterlinkPlugin.Plugin
-  yield* sdk.register({
-    id: plugin.id,
-    effect: (host) =>
-      plugin.effect(host).pipe(
-        Effect.provide(
-          locations.get(
-            Location.Ref.make({
-              directory: host.location.directory,
-              ...(host.location.workspaceID === undefined ? {} : { workspaceID: host.location.workspaceID }),
-            }),
-          ),
-        ),
-        Effect.provideService(AcfInterlink.Service, service),
-        Effect.orDie,
-      ),
-  })
-})
-
 const nodes = LayerNode.group([
   Database.node,
   Bus.node,
@@ -185,7 +158,6 @@ export const switched = (config: unknown) => {
 
 /** A loaded Location with `configuration` (Interlink on, unless it says otherwise) and its plugins activated. */
 export const location = Effect.fn("InterlinkTest.location")(function* (dir: string, config: unknown = configuration) {
-  yield* install()
   yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(switched(config))))
   return Location.Ref.make({ directory: AbsolutePath.make(dir) })
 })

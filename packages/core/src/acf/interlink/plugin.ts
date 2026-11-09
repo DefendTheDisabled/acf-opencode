@@ -148,24 +148,29 @@ export const Plugin = {
      * The send's assertion over all its resources, which may ask (§2.11). Returns whether it could have asked: an
      * evaluated allow is what `assert` would find too, so it is not asserted again and nothing is rechecked.
      */
-    const authorize = Effect.fnUntraced(function* (
+    const authorizeOver = Effect.fnUntraced(function* (
       context: Tool.Context,
-      checked: Effect.Success<ReturnType<typeof target>>,
-      kind: "task" | "message",
+      resources: readonly string[],
+      metadata: { readonly kind: "task" | "message"; readonly target: string },
     ) {
       const input = {
         sessionID: context.sessionID,
         agent: context.agent,
         action: InterlinkText.action,
-        resources: checked.resources,
+        resources: [...resources],
         source: source(context),
-        metadata: { kind, target: InterlinkIdentity.label(checked.identity) },
+        metadata: { ...metadata },
       }
       if (yield* permission.allows(input).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(false))))
         return false
       yield* ctx.permission.assert(input)
       return true
     })
+    const authorize = (
+      context: Tool.Context,
+      checked: Effect.Success<ReturnType<typeof target>>,
+      kind: "task" | "message",
+    ) => authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) })
 
     /**
      * §2.13 the pair-limit reset ask: native Allow once or Reject, with no `save`. Its default is ask; a configured
@@ -191,8 +196,32 @@ export const Plugin = {
       })
 
     /**
-     * After any ask, a fresh read of the session and its loaded Location: the selection may have moved meanwhile, and
-     * for a task the recipient may have lost the tool it would return with (D-21; MF-06), as at the first check.
+     * The one rule after a known ask, a permission ask or a pair-limit reset ask (§2.11, §2.13; MF-06, LS-M01). A
+     * counted send that waited goes on only if Interlink is still on in the recipient's Location (§2.1) and, for a
+     * task, the recipient can still return it. Every counted route applies it to its own fresh read, taken after the
+     * wait and before anything is admitted or created; no gate is held while it reads. The sender's own switch needs
+     * no check here: both asks wait in the sender's Location, and the reload that would turn it off declines them.
+     */
+    const afterAsk = Effect.fnUntraced(function* (
+      fresh: {
+        readonly on: boolean
+        readonly off: string
+        readonly reachable?: boolean
+        readonly holder?: SessionSchema.ID
+        readonly label: string
+      },
+      kind: "task" | "message",
+    ) {
+      // §2.7: a holder that can no longer see the tool closes the tasks it holds, as at the first check.
+      if (fresh.reachable === false && fresh.holder !== undefined) yield* service.replyTool(fresh.holder, false)
+      if (!fresh.on) return yield* fail(fresh.off)
+      if (kind === "task" && fresh.reachable === false)
+        return yield* fail(InterlinkText.refusal.noReturnTool(fresh.label))
+    })
+
+    /**
+     * After any ask, a fresh read of the session and its loaded Location: the switch, the return tool (one rule,
+     * `afterAsk`), and the selection, which may have moved meanwhile.
      */
     const recheck = Effect.fnUntraced(function* (
       checked: Effect.Success<ReturnType<typeof target>>,
@@ -201,20 +230,26 @@ export const Plugin = {
       const current = yield* service.session(checked.recipient.id)
       if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(checked.recipient.id))
       const again = yield* service.identify(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const reachable = yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      yield* afterAsk(
+        { on: again.on, off: InterlinkText.refusal.off(current.id), reachable, holder: current.id, label: current.id },
+        kind,
+      )
       const resources =
         again.identity.profile.state === "unknown"
           ? undefined
           : InterlinkIdentity.resources(again.identity.agentID ?? "", again.identity.profile)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
         return yield* fail(InterlinkText.refusal.changed)
-      if (
-        kind === "task" &&
-        !(yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused)))
-      ) {
-        yield* service.replyTool(current.id, false)
-        return yield* fail(InterlinkText.refusal.noReturnTool(current.id))
-      }
       return again.identity
+    })
+
+    /** For a send authorized by its task, which has no rule check: after a reset ask, the same rule (`afterAsk`). */
+    const recheckParty = Effect.fnUntraced(function* (partyID: SessionSchema.ID) {
+      const current = yield* service.session(partyID)
+      if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(partyID))
+      const on = yield* service.on(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      yield* afterAsk({ on, off: InterlinkText.refusal.off(partyID), label: partyID }, "message")
     })
 
     const result = (input: {
@@ -325,31 +360,41 @@ export const Plugin = {
         chosen === undefined ? { state: "none" } : { state: "known", alias: chosen.alias }
       const agent = read.agent.id
       const resources = InterlinkIdentity.resources(agent, profile)
-      // The caller's `interlink` rule, which may ask.
-      yield* ctx.permission.assert({
-        sessionID: context.sessionID,
-        agent: context.agent,
-        action: InterlinkText.action,
-        resources,
-        source: source(context),
-        metadata: {
-          kind: "task",
-          target: `${read.agent.id} in ${match.project.name ?? match.project.id} (new session)`,
-        },
+      const label = `agent ${read.agent.id}`
+      const projectName = match.project.name ?? match.project.id
+      // A task needs a recipient that can return it; refused before the caller is asked anything.
+      if (!read.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(label))
+      // The caller's `interlink` rule, which may ask. After an ask the target project is read again and the one rule
+      // applies (LS-M01): nothing is created on the strength of the read taken before the wait.
+      const asked = yield* authorizeOver(context, resources, {
+        kind: "task",
+        target: `${read.agent.id} in ${projectName} (new session)`,
       })
-      if (!read.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(`agent ${read.agent.id}`))
+      const now = asked
+        ? yield* service
+            .catalog(where, agentID, input.model_profile)
+            .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        : read
+      if (asked) {
+        if (now.agent === undefined || now.agent.hidden)
+          return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
+        yield* afterAsk(
+          { on: now.on, off: InterlinkText.refusal.projectOff(projectName), reachable: now.reachable, label },
+          "task",
+        )
+      }
       // A profiled agent starts on the preflighted profile model (P-3 active); an unprofiled one on the raw model
       // given, checked against what its project serves, or on its native default when none is given.
-      if (chosen !== undefined && read.selection === undefined)
-        return yield* fail(read.problem ?? InterlinkText.refusal.unavailableModel(chosen.alias))
+      if (chosen !== undefined && now.selection === undefined)
+        return yield* fail(now.problem ?? InterlinkText.refusal.unavailableModel(chosen.alias))
       const model =
-        read.selection ??
+        now.selection ??
         (input.model === undefined
           ? undefined
           : yield* Effect.try({ try: () => Model.Ref.parse(input.model!), catch: () => undefined }).pipe(
               Effect.catch(() => fail(InterlinkText.refusal.unavailableModel(input.model!))),
             ))
-      if (model !== undefined && !read.available.has(`${model.providerID}/${model.id}`))
+      if (model !== undefined && !now.available.has(`${model.providerID}/${model.id}`))
         return yield* fail(InterlinkText.refusal.unavailableModel(`${model.providerID}/${model.id}`))
       // 4–5. Create the root session and admit the first task.
       // A new pair: only the per-turn limit applies; the task counts as the pair's first exchange (§2.13).
@@ -453,15 +498,18 @@ export const Plugin = {
               first: InterlinkText.firstLine(input.prompt),
             },
             resetAsk(context, [InterlinkIdentity.resource(caller?.agent ?? "")]),
-            () =>
-              service.deliver({
-                kind: "message",
-                sender,
-                recipient: task.sender_session!,
-                task: task.id,
-                prompt,
-                description: input.description,
-                delivery: input.delivery,
+            (resetAsked) =>
+              Effect.gen(function* () {
+                if (resetAsked) yield* recheckParty(task.sender_session!)
+                return yield* service.deliver({
+                  kind: "message",
+                  sender,
+                  recipient: task.sender_session!,
+                  task: task.id,
+                  prompt,
+                  description: input.description,
+                  delivery: input.delivery,
+                })
               }),
             (value) => value,
           )
@@ -495,16 +543,19 @@ export const Plugin = {
               ...(yield* limitsOf(context)),
             },
             resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
-            () =>
-              service.deliver({
-                kind: "message",
-                sender,
-                recipient: other,
-                task: task.id,
-                prompt,
-                description: input.description,
-                delivery: input.delivery,
-                followup: isCaller && task.state === "open",
+            (resetAsked) =>
+              Effect.gen(function* () {
+                if (resetAsked) yield* recheckParty(other)
+                return yield* service.deliver({
+                  kind: "message",
+                  sender,
+                  recipient: other,
+                  task: task.id,
+                  prompt,
+                  description: input.description,
+                  delivery: input.delivery,
+                  followup: isCaller && task.state === "open",
+                })
               }),
             (value) => value,
           )

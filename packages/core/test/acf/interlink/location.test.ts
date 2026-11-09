@@ -167,6 +167,57 @@ describe("per-Location switch", () => {
   )
 })
 
+/** A sender whose `interlink` rule asks, so a send waits on the user (LS-M01). */
+const asking = {
+  ...configuration,
+  agents: {
+    ...configuration.agents,
+    principal: {
+      ...configuration.agents.principal,
+      permissions: [
+        { action: "interlink", resource: "*", effect: "ask" },
+        { action: "external_directory", resource: "*", effect: "allow" },
+      ],
+    },
+  },
+}
+
+/**
+ * LS-M01's sender side needs no Interlink check: both asks a send can wait on live in the sender's own Location, and
+ * the reload that turns its switch off declines them natively. These pin that, so a later change to native reloads
+ * that kept an ask alive across them would fail here rather than send from a Location that is off.
+ */
+describe("the sender's switch turned off while its send waits (2.11, LS-M01)", () => {
+  for (const kind of ["message", "start"] as const)
+    enabled.live(`${kind}: the reload declines the waiting ask; nothing is written, sent or created`, () =>
+      withDir((aDir) =>
+        withDir((bDir) =>
+          Effect.gen(function* () {
+            const a = yield* party(yield* location(aDir, asking), "principal")
+            const b = yield* party(yield* location(bDir), "principal")
+            const before = yield* sessionCount()
+            const input =
+              kind === "start"
+                ? { kind: "task", target_project: bDir, agent: "principal", prompt: "after the ask" }
+                : { kind, sessionID: b.session.id, prompt: "after the ask" }
+            const pending = yield* call(a, "interlink", input).pipe(Effect.forkChild)
+            yield* asked(a.scoped, "interlink")
+            yield* turn(aDir, { ...asking, experimental: { interlink: { enabled: false } } })
+            const service = yield* AcfInterlink.Service
+            expect(yield* service.on(a.session)).toBe(false)
+            expect(yield* service.on(b.session)).toBe(true)
+            const settled = yield* Fiber.await(pending).pipe(Effect.timeoutOption("5 seconds"))
+            expect(Option.isSome(settled)).toBe(true)
+            expect(Option.isSome(settled) && settled.value._tag === "Failure").toBe(true)
+            expect(yield* rows()).toEqual([])
+            expect(yield* waiting(b.session.id)).toEqual([])
+            expect(yield* sessionCount()).toBe(before)
+          }),
+        ),
+      ),
+    )
+})
+
 describe("a Location turned off mid-task (2.1, 2.4a)", () => {
   enabled.live("the holder's open tasks close as unanswerable and the caller is told; later sends are refused", () =>
     withDir((on) =>
@@ -285,7 +336,10 @@ describe("a Location with the switch off, once the table exists (2.1, ISC 308)",
       const { db } = yield* Database.Service
       return yield* SessionInbox.promote(db, yield* Bus.Service, sessionID, "input")
     })
-  const darkConfig = { ...configuration, experimental: { interlink: { enabled: false }, subagent_attached_return: true } }
+  const darkConfig = {
+    ...configuration,
+    experimental: { interlink: { enabled: false }, subagent_attached_return: true },
+  }
   const onConfig = { ...configuration, experimental: { interlink: { enabled: true }, subagent_attached_return: true } }
   const attached = (config: typeof onConfig, value: boolean) => ({
     ...config,
@@ -336,7 +390,9 @@ describe("a Location with the switch off, once the table exists (2.1, ISC 308)",
   /** The query plan of each distinct Interlink read: every step on its table must use an index. */
   const plans = Effect.fn("LocationTest.plans")(function* (statements: readonly string[]) {
     const { db } = yield* Database.Service
-    const reads = [...new Set(statements.filter((item) => /^\s*select/i.test(item) && item.includes('"_acf_interlink"')))]
+    const reads = [
+      ...new Set(statements.filter((item) => /^\s*select/i.test(item) && item.includes('"_acf_interlink"'))),
+    ]
     return yield* Effect.forEach(reads, (read) =>
       db.all<{ detail: string }>(sql.raw(`EXPLAIN QUERY PLAN ${read}`)).pipe(
         Effect.orDie,
