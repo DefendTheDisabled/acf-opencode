@@ -115,9 +115,10 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       // recovery; its after-recovery step follows recovery in the same fork. Inert until its table exists.
       const interlink = Context.get(context, AcfInterlink.Service)
       const stage = yield* interlink.boot
-      yield* installRestartContinuity(Context.get(context, SessionRestart.Service), interlink.afterRecovery(stage)).pipe(
-        Effect.provideService(Scope.Scope, applicationScope),
-      )
+      yield* installRestartContinuity(
+        Context.get(context, SessionRestart.Service),
+        interlink.afterRecovery(stage),
+      ).pipe(Effect.provideService(Scope.Scope, applicationScope))
     }
     // Schedules fire from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
     yield* Effect.forkIn(Context.get(context, Schedule.Service).run, applicationScope)
@@ -255,7 +256,13 @@ const installRestartContinuity = Effect.fnUntraced(function* (
   after: Effect.Effect<void> = Effect.void,
 ) {
   // CP-ocp-103: `after` runs once recovery has ended, however it ended, but not when the service is shutting down.
+  // It runs as ordinary work in this fiber, not as an exit finalizer (which would be uninterruptible), so a shutdown
+  // that closes this scope can still interrupt it once it has begun, including a wait on work owned by another scope
+  // (LS-M02).
   yield* Effect.forkScoped(
-    restart.resumeSuspendedSessions.pipe(Effect.onExit((exit) => (Exit.hasInterrupts(exit) ? Effect.void : after))),
+    restart.resumeSuspendedSessions.pipe(
+      Effect.exit,
+      Effect.flatMap((exit) => (Exit.hasInterrupts(exit) ? Effect.void : after)),
+    ),
   )
 })
