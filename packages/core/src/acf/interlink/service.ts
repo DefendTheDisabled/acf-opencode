@@ -81,7 +81,7 @@ const make = (settings: Settings) =>
     const base = yield* InterlinkBase.make(settings)
     const rowPart = yield* InterlinkRows.make(base)
     const readPart = yield* InterlinkReads.make(base, rowPart)
-    const sendPart = yield* InterlinkSend.make(base, rowPart, readPart)
+    const sendPart = yield* InterlinkSend.make(base, rowPart)
     const gatePart = yield* InterlinkGates.make(base, readPart)
     const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
     const bus = base.bus

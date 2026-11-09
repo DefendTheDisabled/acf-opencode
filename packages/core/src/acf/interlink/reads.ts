@@ -125,10 +125,10 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     })
 
     /**
-     * 2.1 (LC-M03): whether a Location's configuration turns Interlink on, read without waiting on its plugins. It is
-     * the configuration's in-memory entries (`config.ts:602-604`) in that Location's services, which the map returns
-     * at once for a loaded Location; one that is not loaded is built first, so the read is still taken after it. Being
-     * wait-free is what makes it the commit-point read (`send.ts`): no wait lies between it and the row.
+     * 2.1: whether a Location's configuration turns Interlink on, read without waiting on its plugins: the
+     * configuration's in-memory entries (`config.ts:602-604`) in that Location's services. A Location that is not
+     * loaded is built first. It is advisory, as OpenCode's own configuration switches are (Sean, 2026-11-09): a send
+     * already under way when the switch changes may finish.
      */
     const switchOf = Effect.fn("AcfInterlink.switchOf")(function* (where: Location.Ref, label: string) {
       return yield* onHere.pipe(
@@ -536,7 +536,6 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       loaded,
       readIdentity,
       located,
-      switchOf,
       on,
       identify,
       reachable,

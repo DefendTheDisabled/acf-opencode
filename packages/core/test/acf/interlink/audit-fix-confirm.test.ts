@@ -79,10 +79,20 @@ const configReload = (scoped: Effect.Success<ReturnType<typeof party>>["scoped"]
   }).pipe(Effect.provide(scoped))
 const permissionOf = (scoped: Effect.Success<ReturnType<typeof party>>["scoped"]) =>
   Permission.Service.pipe(Effect.provide(scoped))
+const texts = (items: ReadonlyArray<{ type: string; payload?: unknown }>) =>
+  items.flatMap((item) =>
+    item.type === "user" || item.type === "synthetic" ? [(item.payload as { text: string }).text] : [],
+  )
+// v0.10.18 (Sean, 2026-11-09, option 3): the switch governs whether Interlink is available, as OpenCode's own
+// configuration switches do. A send already under way when a reload turns it off may finish, so the "off" cases below
+// assert that convention (the send completes and is delivered), not a refusal. The native facts they rest on (the
+// reload changes the switch without disposing the permission service; a claimed reply outlives a teardown) still hold.
 
 for (const kind of ["message", "start", "reset"] as const)
   for (const change of [false, true])
-    enabled.live(`F1 native Config.reload during ${kind} ask: ${change ? "sender off" : "unchanged control"}`, () =>
+    enabled.live(
+      `F1 native Config.reload during ${kind} ask: ${change ? "sender off, the waiting send completes (convention)" : "unchanged control"}`,
+      () =>
       withDir((aDir) =>
         withDir((bDir) =>
           Effect.gen(function* () {
@@ -131,22 +141,18 @@ for (const kind of ["message", "start", "reset"] as const)
             const result = yield* Fiber.join(sending)
             const recipient = result.status === "completed" ? metadata(result).recipient : b.session.id
             const inbox = yield* Session.Service.use((sessions) => sessions.inbox(Session.ID.make(recipient)))
-            expect(result.status).toBe(change ? "error" : "completed")
-            if (change && kind !== "reset") expect(inbox).toEqual([])
-            if (change && kind === "reset")
-              expect(
-                inbox
-                  .map((item) => (item.type === "synthetic" ? item.payload.text : ""))
-                  .some((text) => text.includes("after native config reload")),
-              ).toBe(false)
-            if (change && kind === "reset") expect(inbox).toHaveLength(1)
+            expect(result.status).toBe("completed")
+            expect(texts(inbox).some((text) => text.includes("after native config reload"))).toBe(true)
+            if (kind === "reset") expect(inbox).toHaveLength(2)
           }),
         ),
       ),
     )
 
 for (const change of [false, true])
-  enabled.live(`F2 claimed Allow survives full Location reload: ${change ? "sender off" : "on control"}`, () =>
+  enabled.live(
+    `F2 claimed Allow survives full Location reload: ${change ? "sender off, the send completes (convention)" : "on control"}`,
+    () =>
     withDir((aDir) =>
       withDir((bDir) =>
         Effect.gen(function* () {
@@ -182,8 +188,8 @@ for (const change of [false, true])
             yield* Fiber.join(deciding)
             const result = yield* Fiber.join(sending)
             const inbox = yield* Session.Service.use((sessions) => sessions.inbox(b.session.id))
-            expect(result.status).toBe(change ? "error" : "completed")
-            if (change) expect(inbox).toEqual([])
+            expect(result.status).toBe("completed")
+            expect(texts(inbox).some((text) => text.includes("claimed native reply"))).toBe(true)
           }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)), Effect.ensuring(unsubscribe))
         }),
       ),

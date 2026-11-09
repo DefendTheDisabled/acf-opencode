@@ -77,8 +77,9 @@ export const Plugin = {
      * 2.1 (LC-M01): on only where this Location's configuration turns it on, following each native configuration
      * reload as upstream's Schedule switch does (`tool/plugin/schedule.ts`): internal plugins are not re-run on a
      * reload, so the observer reloads the tools, and the tools and the permission defaults exist exactly while the
-     * switch is on. A call that outlives a reload (a callback captured before it, or one waiting) is refused at its
-     * commit point if either switch is off then (`send.ts` `committed`, LC-M03).
+     * switch is on. As with OpenCode's own configuration switches, that is the whole promise (Sean, 2026-11-09): a
+     * send already under way at the reload (waiting on an ask or a project, or from a tool snapshot taken before it)
+     * may finish.
      */
     const defaults = () =>
       ctx.permission
@@ -158,8 +159,8 @@ export const Plugin = {
       // §2.7: a send to a holder that can no longer see the tool closes the tasks it holds.
       const reachable = yield* service.reachable(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       if (!reachable) yield* service.replyTool(recipient.id, false)
-      // 2.1, advisory: a session whose Location has Interlink off is not a recipient, so the caller is not asked about
-      // a send that would be refused. The send's commit-point read decides (`send.ts` `committed`).
+      // 2.1: a session whose Location has Interlink off is not a recipient, read before any ask. A send already past
+      // this read when the switch changes may finish (Sean, 2026-11-09).
       if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
       if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
@@ -222,8 +223,8 @@ export const Plugin = {
 
     /**
      * The authorization rule after a permission ask (§2.11; MF-06, LS-M01): a task goes on only if its recipient can
-     * still return it, judged on a read taken after the wait. Whether Interlink is still on is not checked here: the
-     * send's commit-point read decides that for every counted send, however long it waited (2.1, LC-M03).
+     * still return it, judged on a read taken after the wait. Whether Interlink is still on is not checked again: a
+     * send under way when the switch changes may finish, as with OpenCode's own configuration switches (2.1).
      */
     const afterAsk = Effect.fnUntraced(function* (
       fresh: { readonly reachable: boolean; readonly holder?: SessionSchema.ID; readonly label: string },
@@ -340,8 +341,7 @@ export const Plugin = {
       const read = yield* service
         .catalog(where, agentID, input.model_profile)
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-      // 2.1, advisory: no session is started in a project where Interlink is off, so the caller is not asked about it.
-      // The start's commit-point read decides (`send.ts` `committed`).
+      // 2.1: no session is started in a project where Interlink is off, read before any ask (as for a recipient).
       if (!read.on) return yield* fail(InterlinkText.refusal.projectOff(match.project.name ?? match.project.id))
       if (read.agent === undefined) return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
       if (read.agent.hidden) return yield* fail(InterlinkText.refusal.hiddenAgent(input.agent))
@@ -499,11 +499,12 @@ export const Plugin = {
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         if (closing !== undefined)
           return accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
-        // A closing return is not a counted send and goes through whatever either switch says; a converted one is, and
-        // its commit-point read applies both switches (2.1).
+        // A closing return is not a counted send and goes through whatever either switch says; a converted one is.
         // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return); its row is written only
-        // after the counted gates pass (Fresh R3).
+        // after the counted gates pass (Fresh R3). 2.1: a caller whose Location has Interlink off is not a recipient.
         const caller = yield* service.session(task.sender_session!)
+        if (caller !== undefined && !(yield* service.on(caller).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+          return yield* fail(InterlinkText.refusal.off(caller.id))
         const receipt = yield* service
           .counted(
             {
@@ -543,7 +544,10 @@ export const Plugin = {
         const party = yield* service.session(other)
         if (party === undefined) return yield* fail(InterlinkText.refusal.recipientGone(other))
         if (party.parentID !== undefined) return yield* fail(InterlinkText.refusal.subagentRecipient(other))
-        // Authorized by the task, but still a counted message (§2.13), so its commit-point read applies (2.1).
+        // 2.1: a party whose Location has Interlink off is not a recipient, read before any ask.
+        if (!(yield* service.on(party).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+          return yield* fail(InterlinkText.refusal.off(other))
+        // Authorized by the task, but still a counted message (§2.13).
         const receipt = yield* service
           .counted(
             {

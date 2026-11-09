@@ -238,10 +238,12 @@ describe("the switch follows an in-place reload (2.1, LC-M01)", () => {
     )
 
   // A request keeps the tool snapshot it started with across a reload (`tool.ts`, Schedule's own comment), so a send
-  // from that snapshot after the switch went off reaches Interlink's code with no ask, and is refused there.
+  // from that snapshot after the switch went off reaches Interlink's code with no ask. v0.10.18 (Sean, 2026-11-09,
+  // option 3): like Schedule's, the switch governs availability, so that send, already under way, completes. The tools
+  // themselves are gone for the session's next request.
   for (const change of [false, true])
     enabled.live(
-      `a send from a request's snapshot taken before the reload: ${change ? "refused, nothing sent" : "on control, sent"}`,
+      `a send from a request's snapshot taken before the reload: ${change ? "completes (convention)" : "on control, sent"}`,
       () =>
         withDir((aDir) =>
           withDir((bDir) =>
@@ -271,9 +273,9 @@ describe("the switch follows an in-place reload (2.1, LC-M01)", () => {
                     Effect.succeed({ status: "error" as const, output: error.message }),
                   ),
                 )
-              expect(result.status).toBe(change ? "error" : "completed")
-              if (change) expect(String(result.output)).toContain("turned off in this session's project")
-              expect((yield* waiting(b.session.id)).length).toBe(change ? 0 : 1)
+              expect(result.status).toBe("completed")
+              expect((yield* waiting(b.session.id)).length).toBe(1)
+              if (change) expect(yield* tools(a)).not.toContain("interlink")
             }),
           ),
         ),
@@ -353,6 +355,11 @@ describe("a Location turned off mid-task (2.1, 2.4a)", () => {
           // A further message citing the task is a new send, and the caller is no longer a recipient.
           const after = yield* call(b, "interlink", { task: id, prompt: "one more thing" })
           expect(text(after)).toContain("Interlink is turned off in the project of")
+          // So is a second return, which would become a counted message to that caller (2.3 Return).
+          const again = yield* call(b, "interlink", { kind: "return", task: id, prompt: "a second answer" })
+          expect(again.status).toBe("error")
+          expect(text(again)).toContain("Interlink is turned off in the project of")
+          expect((yield* waiting(a.session.id)).some((item) => item.includes("a second answer"))).toBe(false)
         }),
       ),
     ),

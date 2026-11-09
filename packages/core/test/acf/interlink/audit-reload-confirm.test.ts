@@ -1,9 +1,11 @@
 // Ported from the late-seam audit's second fix confirmation, Appendix I (Associate-GPT, opencode-pr af031ca3; source
 // SHA-256 1290da516c1671418b1b63775f94bcba574fc945d0808924169cf099f05b7498), CP-ocp-103 2.1 (LC-M03). Real native
 // reloads, permission services and plugin activation; only the harness execution fake and I5's explicit catalog-port
-// fault. Deliberate changes: the diagnostic logs are removed, and I3/I4 also assert the wakes, so an off case proves
-// no row, no input and no wake. At 37657f3fb0, I3 message-off, I3 task-off and I4 sender-off fail; the commit-point
-// switch read (send.ts `committed`) makes them refuse.
+// fault. Deliberate changes: the diagnostic logs are removed, and I3/I4 also assert the wakes. At 37657f3fb0, I3
+// message-off, I3 task-off and I4 sender-off failed (LC-M03). v0.10.18: Sean chose option 3 on 2026-11-09, so the switch
+// governs availability as OpenCode's own configuration switches do, and a send already under way when it changes may
+// finish. The off cases of I1, I3 and I4 therefore assert that convention (the send completes; its row, input and wake
+// exist), not a refusal; I2's and I5's assertions are unchanged.
 import { beforeEach, expect } from "bun:test"
 import path from "node:path"
 import { Deferred, Effect, Fiber } from "effect"
@@ -118,7 +120,7 @@ const sessionCount = Session.Service.use((sessions) => sessions.list({ limit: 10
 
 for (const route of ["message", "followup", "converted-return"] as const)
   for (const off of [false, true])
-    enabled.live(`I1 recipient reload during reset ask: ${route}, ${off ? "off" : "on control"}`, () =>
+    enabled.live(`I1 recipient reload during reset ask: ${route}, ${off ? "off, completes (convention)" : "on control"}`, () =>
       withDir((aDir) =>
         withDir((bDir) =>
           Effect.gen(function* () {
@@ -152,9 +154,9 @@ for (const route of ["message", "followup", "converted-return"] as const)
             yield* reload(recipient, directory, settings, !off)
             yield* reply(sender.scoped, request.id, "once")
             const result = yield* Fiber.join(sending)
-            expect(result.status).toBe(off ? "error" : "completed")
-            expect(yield* counted).toBe(before + (off ? 0 : 1))
-            expect((yield* inbox(recipient.session.id)).some((value) => value.includes("I1 candidate"))).toBe(!off)
+            expect(result.status).toBe("completed")
+            expect(yield* counted).toBe(before + 1)
+            expect((yield* inbox(recipient.session.id)).some((value) => value.includes("I1 candidate"))).toBe(true)
           }),
         ),
       ),
@@ -208,7 +210,7 @@ for (const side of ["sender", "recipient"] as const)
 // Same real cold-plugin activation path as permissions.test.ts N-1, not an inserted wait in Interlink.
 for (const kind of ["message", "task"] as const)
   for (const off of [false, true])
-    enabled.live(`I3 no ask, sender reload during foreign activation: ${kind}, ${off ? "off" : "on control"}`, () =>
+    enabled.live(`I3 no ask, sender reload during foreign activation: ${kind}, ${off ? "off, completes (convention)" : "on control"}`, () =>
       withDir((aDir) =>
         withDir((bDir) =>
           Effect.gen(function* () {
@@ -249,11 +251,10 @@ for (const kind of ["message", "task"] as const)
               expect(yield* service.on(a.session)).toBe(!off)
               expect(yield* service.on(b)).toBe(true)
               expect(yield* pendingAsks(a.scoped)).toEqual([])
-              expect(result.status).toBe(off ? "error" : "completed")
-              if (off) expect(text(result)).toContain("turned off in this session's project")
-              expect(yield* counted).toBe(off ? 0 : 1)
-              expect((yield* inbox(b.id)).some((value) => value.includes("I3 after cold activation"))).toBe(!off)
-              expect(execution.wakes.includes(b.id)).toBe(!off)
+              expect(result.status).toBe("completed")
+              expect(yield* counted).toBe(1)
+              expect((yield* inbox(b.id)).some((value) => value.includes("I3 after cold activation"))).toBe(true)
+              expect(execution.wakes.includes(b.id)).toBe(true)
             }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
           }),
         ),
@@ -261,7 +262,7 @@ for (const kind of ["message", "task"] as const)
     )
 
 for (const off of [false, true])
-  enabled.live(`I4 native external-directory ask after entry: ${off ? "sender off" : "on control"}`, () =>
+  enabled.live(`I4 native external-directory ask after entry: ${off ? "sender off, completes (convention)" : "on control"}`, () =>
     withDir((aDir) =>
       withDir((bDir) =>
         Effect.gen(function* () {
@@ -285,11 +286,10 @@ for (const off of [false, true])
           const service = yield* AcfInterlink.Service
           expect(yield* service.on(a.session)).toBe(!off)
           expect(yield* pendingAsks(a.scoped)).toEqual([])
-          expect(result.status).toBe(off ? "error" : "completed")
-          if (off) expect(text(result)).toContain("turned off in this session's project")
-          expect(yield* counted).toBe(off ? 0 : 1)
-          expect(yield* sessionCount).toBe(before + (off ? 0 : 1))
-          expect(execution.wakes.length).toBe(off ? 0 : 1)
+          expect(result.status).toBe("completed")
+          expect(yield* counted).toBe(1)
+          expect(yield* sessionCount).toBe(before + 1)
+          expect(execution.wakes.length).toBe(1)
         }),
       ),
     ),

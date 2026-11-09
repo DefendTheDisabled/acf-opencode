@@ -64,7 +64,7 @@ const rows = Effect.gen(function* () {
 for (const kind of ["message", "task", "start"] as const)
   for (const change of [false, true])
     enabled.live(
-      `L1 ${kind}: ${change ? "recipient reloads off while permission waits" : "unchanged on control"}`,
+      `L1 ${kind}: ${change ? (kind === "message" ? "recipient reloads off while permission waits: completes (convention)" : "recipient reloads off while permission waits: cannot return, refused") : "unchanged on control"}`,
       () =>
         withDir((aDir) =>
           withDir((bDir) =>
@@ -84,10 +84,14 @@ for (const kind of ["message", "task", "start"] as const)
               yield* reply(a.scoped, request.id, "once")
               const result = yield* Fiber.join(pending)
               const effects = yield* rows
-              expect(result.status).toBe(change ? "error" : "completed")
-              if (change) expect(effects).toEqual([])
-              if (change && kind !== "start")
-                expect(yield* Session.Service.use((sessions) => sessions.inbox(b.session.id))).toEqual([])
+              // v0.10.18 (Sean, option 3): a message already waiting on its ask when the switch turns off may finish. A task
+              // or a start is still refused: after the ask its recipient can no longer return it (MF-06, LC-M02), since a
+              // Location with the switch off has no Interlink tool.
+              const refused = change && kind !== "message"
+              expect(result.status).toBe(refused ? "error" : "completed")
+              if (refused) expect(effects).toEqual([])
+              if (change && kind === "message")
+                expect((yield* Session.Service.use((sessions) => sessions.inbox(b.session.id))).length).toBe(1)
             }),
           ),
         ),
@@ -449,7 +453,7 @@ for (const mode of ["absent", "off", "on", "matched"] as const)
 for (const followup of [false, true])
   for (const change of [false, true])
     enabled.live(
-      `L9 ${change ? "recipient reloads off" : "on control"} during reset ask (${followup ? "task-authorized followup" : "ordinary message"})`,
+      `L9 ${change ? "recipient reloads off, completes (convention)," : "on control"} during reset ask (${followup ? "task-authorized followup" : "ordinary message"})`,
       () =>
         withDir((aDir) =>
           withDir((bDir) =>
@@ -478,8 +482,9 @@ for (const followup of [false, true])
               yield* reply(a.scoped, request.id, "once")
               const result = yield* Fiber.join(pending)
               const sent = (yield* rows).filter((row) => row.kind === "message" && row.payload?.text.includes("second"))
-              expect(result.status).toBe(change ? "error" : "completed")
-              expect(sent).toHaveLength(change ? 0 : 1)
+              // v0.10.18 (Sean, option 3): a send already waiting on its reset ask when the switch turns off may finish.
+              expect(result.status).toBe("completed")
+              expect(sent).toHaveLength(1)
             }),
           ),
         ),
@@ -566,7 +571,7 @@ test("L11 application scope can cancel afterRecovery joining its earlier service
 })
 
 for (const change of [false, true])
-  enabled.live(`L12 converted return after reset ask: ${change ? "recipient reloads off" : "on control"}`, () =>
+  enabled.live(`L12 converted return after reset ask: ${change ? "recipient reloads off, completes (convention)" : "on control"}`, () =>
     withDir((aDir) =>
       withDir((bDir) =>
         Effect.gen(function* () {
@@ -587,7 +592,10 @@ for (const change of [false, true])
           expect(yield* service.on(a.session)).toBe(!change)
           yield* reply(b.scoped, request.id, "once")
           const result = yield* Fiber.join(pending)
-          expect(result.status).toBe(change ? "error" : "completed")
+          // v0.10.18 (Sean, option 3): a send already waiting on its reset ask when the switch turns off may finish.
+          expect(result.status).toBe("completed")
+          const answer = (yield* rows).filter((row) => row.kind === "message" && row.payload?.text.includes("converted answer"))
+          expect(answer).toHaveLength(1)
         }),
       ),
     ),
