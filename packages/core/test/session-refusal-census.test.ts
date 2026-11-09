@@ -107,7 +107,7 @@ test("T-17a registration scanner distinguishes real calls, kind loops and confus
   expect(count(`${positive}; ctx.session.hook("context", cb)`)).not.toBe(count(positive))
   expect(count(`${positive}; ctx.session.hook("compaction", cb)`)).toBe(count(positive))
 })
-test("T-17a actual source census and native lists pin 19 plugins/21 callbacks including post speed", async () => {
+test("T-17a actual source census and native lists pin 20 plugins/22 callbacks including post speed", async () => {
   const root = path.resolve(import.meta.dir, "../src")
   const discovered: Array<readonly [string, number]> = []
   for (const directory of [root, path.resolve(root, "../../plugin-browser/src")]) {
@@ -121,7 +121,7 @@ test("T-17a actual source census and native lists pin 19 plugins/21 callbacks in
   expect(discovered, "T-17 registration drift: update the census, actual activation and refuse/allow controls together").toEqual([...sites])
   expect(discovered.reduce((sum, item) => sum + item[1], 0)).toBe(18)
   const internal = await Bun.file(path.join(root, "plugin/internal.ts")).text()
-  const pre = ["PlanPlugin.Plugin", "GoalPlugin.Plugin", "...ProviderPlugins", "PatchTool.Plugin", "...OptimizePlugin.Plugins", "VerbosityPlugin.Plugin", "IdentityPlugin.Plugin", "OpenCodeTools.Plugin", "ShellTool.Plugin", "SubagentTool.Plugin", "AcfDelegation.Plugin", "WebSearchTool.Plugin", "WarmingPlugin.Plugin"]
+  const pre = ["PlanPlugin.Plugin", "GoalPlugin.Plugin", "...ProviderPlugins", "PatchTool.Plugin", "...OptimizePlugin.Plugins", "VerbosityPlugin.Plugin", "IdentityPlugin.Plugin", "OpenCodeTools.Plugin", "ShellTool.Plugin", "SubagentTool.Plugin", "AcfDelegation.Plugin", "AcfInterlinkPlugin.Plugin", "WebSearchTool.Plugin", "WarmingPlugin.Plugin"]
   expect(entries(internal, "pre").filter((entry) => pre.includes(entry))).toEqual(pre)
   const post = entries(internal, "post")
   expect(post.filter((entry) => pre.includes(entry))).toEqual([])

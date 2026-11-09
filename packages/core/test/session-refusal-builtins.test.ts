@@ -1,5 +1,6 @@
 // CP-ocp-075 T-17: actual builtin callbacks, checked before final barrier cleanup.
-// M0 760f + 9bbb census: 19 plugins / 21 callbacks; Claude's native gate closes to 18 / 19.
+// M0 760f + 9bbb census: 19 plugins / 21 callbacks; Claude's native gate closes to 18 / 19. CP-ocp-103 adds
+// acf.interlink (enabled): 20 / 22, gated 19 / 20.
 // acf.speed is post-external. session-refusal-census.test.ts independently pins source sites and list order.
 // Claude Agent's separate native-contract test is NOT refusing source-row/declaration parity (known limit).
 // Every upstream rebase must re-census PluginInternal.list, provider groups and tool plugins against this roster.
@@ -46,6 +47,8 @@ import { OpenAIPlugin } from "@opencode/core/plugin/provider/openai"
 import { VerbosityPlugin } from "@opencode/core/plugin/verbosity"
 import { WarmingPlugin } from "@opencode/core/plugin/warming"
 import { AcfDelegation } from "@opencode/core/acf/delegation/plugin"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { AcfInterlinkPlugin } from "@opencode/core/acf/interlink/plugin"
 import { AcfSpeed } from "@opencode/core/acf/speed/plugin"
 import { DelegationText } from "@opencode/core/acf/delegation/text"
 import { Session } from "@opencode/core/session"
@@ -89,6 +92,7 @@ const ROSTER = [
   ["opencode.tool.subagent", 1, null],
   ["acf.delegation", 1, null],
   ["acf.delegation", 2, null],
+  ["acf.interlink", 1, null],
   ["opencode.tool.websearch", 1, null],
   ["opencode.warming", 1, null],
   ["acf.speed", 1, "openai"],
@@ -116,6 +120,7 @@ const plugins = [
   ShellTool.Plugin,
   SubagentTool.Plugin,
   AcfDelegation.Plugin,
+  AcfInterlinkPlugin.Plugin,
   WebSearchTool.Plugin,
   WarmingPlugin.Plugin,
   AcfSpeed.Plugin,
@@ -271,6 +276,8 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
         }),
     }),
     Layer.mock(Provider.Service, { get: () => Effect.undefined }),
+    // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service.
+    Layer.mock(AcfInterlink.Service, { enabled: true }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
         Effect.sync(() => {
@@ -314,6 +321,8 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
         register: () => Effect.succeed({ ...registration, events: { emit: () => Effect.void } }),
       }),
       command: { ...base.command, transform: () => Effect.succeed(registration) },
+      // CP-ocp-103: native Interlink registers its two permission defaults at activation.
+      permission: { ...base.permission, defaults: () => Effect.succeed(registration) },
       aisdk: { ...base.aisdk, hook: () => Effect.succeed(registration) },
       storage: {
         get: (key) => Effect.sync(() => plugin.id === GoalPlugin.Plugin.id && key === `session:${sessionID}` ? state.goal : undefined),
@@ -455,9 +464,9 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     if (ordinals.has(plugin.id)) initialized.push(plugin.id)
   }
   const roster = gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")
-  expect(initialized).toHaveLength(gate === "open" ? 19 : 18)
+  expect(initialized).toHaveLength(gate === "open" ? 20 : 19)
   expect(initialized).toEqual([...new Set(roster.map((slot) => slot[0]))])
-  expect(registered).toHaveLength(gate === "open" ? 21 : 19)
+  expect(registered).toHaveLength(gate === "open" ? 22 : 20)
   expect(registered).toEqual([...roster])
   expect(methods).toEqual(["chatgpt-browser", "chatgpt-headless", ...(gate === "open" ? ["claude-login"] : [])])
   const notice = (key: string, text: string) =>
@@ -492,7 +501,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     ],
     tail: policy === "refuse" ? [] : [Message.make({ role: "user", content: snapshot, requestOnly: true })],
     tools: Object.fromEntries(
-      ["edit", "write", "patch", "shell", "subagent", "websearch", "read", "grep", "glob"].map((name) => [
+      ["edit", "write", "patch", "shell", "subagent", "websearch", "read", "grep", "glob", "interlink"].map((name) => [
         name,
         { description: `T17 ${name}`, input: { type: "object" as const } },
       ]),
@@ -729,6 +738,9 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
           expect(event.tools.subagent?.description).not.toContain("- hidden-worker:")
           expect(event.tools.subagent?.description).not.toContain("- blocked-worker:")
           expect(event.tools.websearch).toBeDefined()
+          // CP-ocp-103: the catalog hook rewrites only its own tool's description, never messages.
+          expect(event.tools.interlink?.description).toContain("- worker (profiles: safe): T17 worker")
+          expect(event.tools.interlink?.description).not.toContain("- hidden-worker")
           if (policy === "refuse") {
             expect(event.messages).toBe(original)
             expect(f.seen.every((entry) => entry.messages === original)).toBe(true)

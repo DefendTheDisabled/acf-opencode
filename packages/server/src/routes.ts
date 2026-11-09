@@ -19,6 +19,7 @@ import { Session } from "@opencode/core/session"
 import { Instance } from "@opencode/core/instance/service"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { ShellSelect } from "@opencode/core/shell/select"
 import { Job } from "@opencode/core/job"
@@ -70,6 +71,8 @@ const applicationServiceNodes = [
   Instance.node,
   SessionTransfer.node,
   SubagentJob.node,
+  // ACF (CP-ocp-103): disabled here; only the managed path of process.ts enables it.
+  AcfInterlink.node,
   InstructionEntry.node,
   SdkPlugins.node,
   PluginUpdate.node,
