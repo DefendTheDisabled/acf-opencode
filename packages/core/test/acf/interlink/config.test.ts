@@ -31,12 +31,13 @@ const experimental = (input: unknown) => {
 }
 
 describe("experimental.interlink", () => {
-  test("keeps its three keys and ignores others, such as CP-104's later marker", () => {
+  test("keeps its four keys (CP-104 B2 adds marker) and ignores others", () => {
     const result = experimental({
       interlink: { enabled: true, pair_limit: 3, per_turn: 5, boot_stage_ms: 0, marker: false },
     })
-    expect(result.experimental).toEqual({ interlink: { enabled: true, pair_limit: 3, per_turn: 5 } })
+    expect(result.experimental).toEqual({ interlink: { enabled: true, pair_limit: 3, per_turn: 5, marker: false } })
     expect(result.diagnostics).toEqual([])
+    expect(experimental({ interlink: { marker: "yes" } }).experimental).toBeUndefined()
   })
 
   test("a block without enabled stays a block without enabled; nothing defaults it on", () => {
@@ -103,14 +104,24 @@ describe("InterlinkConfig.read (per Location, per key)", () => {
   const doc = (interlink: unknown) =>
     new Document({ type: "document", info: new Info({ experimental: { interlink } as never }) })
   test("off unless a document sets enabled: true; a later document's key wins, other keys are kept", () => {
-    expect(InterlinkConfig.read([])).toEqual({ on: false })
-    expect(InterlinkConfig.read([doc({ pair_limit: 3 })])).toEqual({ on: false, pairLimit: 3 })
+    expect(InterlinkConfig.read([])).toEqual({ on: false, marker: false })
+    expect(InterlinkConfig.read([doc({ pair_limit: 3 })])).toEqual({ on: false, pairLimit: 3, marker: false })
     // The home's document turns it on; a project's later document overrides only what it sets.
     expect(InterlinkConfig.read([doc({ enabled: true, per_turn: 9 }), doc({ pair_limit: 4 })])).toEqual({
       on: true,
       perTurn: 9,
       pairLimit: 4,
+      marker: false,
     })
-    expect(InterlinkConfig.read([doc({ enabled: true }), doc({ enabled: false })])).toEqual({ on: false })
+    expect(InterlinkConfig.read([doc({ enabled: true }), doc({ enabled: false })])).toEqual({
+      on: false,
+      marker: false,
+    })
+    // CP-ocp-104 2.2: the marker is its own key, layered the same way; on its own it turns nothing on (m-16).
+    expect(InterlinkConfig.read([doc({ marker: true })])).toEqual({ on: false, marker: true })
+    expect(InterlinkConfig.read([doc({ enabled: true, marker: true }), doc({ marker: false })])).toEqual({
+      on: true,
+      marker: false,
+    })
   })
 })

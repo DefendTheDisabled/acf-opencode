@@ -6,6 +6,7 @@ import { Tool as ToolSchema } from "@opencode/schema/tool"
 import { Effect, Schema, Scope } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
@@ -19,6 +20,7 @@ import type { Tool } from "../../tool.js"
 import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { InterlinkLimits } from "./limits.js"
+import { InterlinkMarker } from "./marker.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
@@ -103,6 +105,31 @@ export const Plugin = {
     const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, follow)
     state.on = InterlinkConfig.read(loaded.entries).on
     if (state.on) state.registration = yield* defaults()
+
+    /**
+     * CP-ocp-104 2.2: the user marker. One stored admission notice before an input the server stamped (2.1), where
+     * this Location has Interlink and its marker on; read at admission, so it follows the same reloads. Input with no
+     * origin (a plugin's, an imported row's) and Interlink's own and system input get none.
+     */
+    yield* ctx.session.hook("prompt", (event) =>
+      Effect.gen(function* () {
+        const origin = AcfOrigin.read(event.metadata)
+        if (origin === undefined) return
+        const entries = yield* config.entries()
+        const local = InterlinkConfig.read(entries)
+        if (!local.on || !local.marker) return
+        const text = InterlinkMarker.label(origin, InterlinkMarker.userName(Config.latest(entries, "username")))
+        if (text === undefined) return
+        event.notices.push({
+          text,
+          stored_notice: {
+            producer: InterlinkMarker.PRODUCER,
+            key: InterlinkMarker.key(event.messageID),
+            kind: "event",
+          },
+        })
+      }),
+    )
 
     /**
      * 2.13: the limits for a send from this Location: the sending agent's own `interlink_per_turn`, else this
