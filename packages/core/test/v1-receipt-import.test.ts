@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { sql } from "drizzle-orm"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import path from "node:path"
 import { ContextLabelMap } from "../src/acf/context/label-map"
 import { ContextView } from "../src/acf/context/view"
@@ -9,6 +10,7 @@ import { V1Migration } from "../src/database/v1-migration"
 import { Session } from "../src/session"
 import { SessionContentFilter } from "../src/session/content-filter"
 import { SessionMessage } from "../src/session/message"
+import { SessionMessageTable, SessionMessageUserOnly } from "../src/session/sql"
 import { toLLMMessagesWithSources } from "../src/session/runner/to-llm-message"
 import { V1Database } from "./fixture/v1-database"
 import { V1History } from "./fixture/v1-history"
@@ -47,6 +49,7 @@ describe("CP106 ignored-only receipts", () => {
       time: { created: 2 },
     })
     expect(Buffer.from(String(result.messages[1].data.text))).toEqual(Buffer.from(report))
+    expect(result.decoded.map(userOnly)).toEqual([false, true, false])
     expect(result.report.counts["ignored-text-not-projected"]).toBeUndefined()
     expect(result.report.counts["user-part-metadata-not-projected"]).toBeUndefined()
     expect(result.report.attention).toBe(0)
@@ -121,6 +124,7 @@ describe("CP106 Q-AT-dependent receipt consumers", () => {
     const lowered = toLLMMessagesWithSources(receipt().decoded, V1History.primary)
     expect(lowered.sources.map(String)).toEqual(["msg_before", "msg_after"])
     expect(JSON.stringify(lowered.messages)).not.toContain("ICM management receipt")
+    expect(JSON.stringify(lowered.messages)).not.toContain("Original report:")
     expect(JSON.stringify(lowered.messages)).toContain("Typed before")
     expect(JSON.stringify(lowered.messages)).toContain("Typed after")
   })
@@ -147,6 +151,16 @@ describe("CP106 Q-AT-dependent receipt consumers", () => {
       Effect.gen(function* () {
         yield* V1Migration.run()
         const db = (yield* Database.Service).db
+        const marks = yield* db
+          .select({ id: SessionMessageTable.id, note: SessionMessageUserOnly })
+          .from(SessionMessageTable)
+          .orderBy(SessionMessageTable.seq)
+          .all()
+        expect(marks.map((row) => [String(row.id), row.note])).toEqual([
+          ["msg_before", 0],
+          ["msg_receipt", 1],
+          ["msg_after", 0],
+        ])
         yield* ContextLabelMap.write(db, session.id, [
           { messageID: SessionMessage.ID.make("msg_before"), ordinal: 7 },
           { messageID: SessionMessage.ID.make("msg_receipt"), ordinal: 8 },
