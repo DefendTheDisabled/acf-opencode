@@ -1079,9 +1079,9 @@ export async function runControls() {
   const slowOwner = scripted({ preRender: [{ kind: "throw" }, { kind: "timeout" }], lifecycle: [{ kind: "timeout" }] })
   await slow.domain.register(slowOwner.registration)
   await slow.drive.preRender(facts())
-  equal(slow.drive.status().status, "failing", "throw degrades status")
+  equal(slow.drive.status().status, "active", "one preRender throw is transient")
   await slow.drive.preRender(facts())
-  equal(slow.drive.status().status, "failing", "preRender timeout leaves an already-failing status unchanged")
+  equal(slow.drive.status().status, "active", "preRender timeout leaves the one-failure count/status unchanged")
   await slow.drive.lifecycle({
     type: "revert",
     sessionID: SESSION,
@@ -1097,7 +1097,7 @@ export async function runControls() {
     true,
     "lifecycle reconciles at preRender",
   )
-  equal(slow.drive.status().status, "active", "success restores active")
+  equal(slow.drive.status().status, "active", "these transient failures never reached the standing threshold")
   match(
     slowOwner.calls.at(-1),
     { hook: "preRender", input: { capacity: { auto: false } } },
@@ -1118,7 +1118,13 @@ export async function runControls() {
     equal(shared.HOOK_BUDGETS.prepared, 25, "the real prepared wait budget is 25 ms")
     const observation = createFake(rows, { sessionID: SESSION })
     const owner = scripted({
-      prepared: [{ kind: "timeout" }, { kind: "throw" }, { kind: "timeout" }, { kind: "return", value: undefined }],
+      prepared: [
+        { kind: "timeout" },
+        { kind: "throw" },
+        { kind: "throw" },
+        { kind: "timeout" },
+        { kind: "return", value: undefined },
+      ],
     })
     await observation.domain.register(owner.registration)
     await observation.drive.enroll(facts())
@@ -1132,12 +1138,13 @@ export async function runControls() {
     }
     for (const [attempt, expected] of [
       { status: "active", warnings: 1 },
+      { status: "active", warnings: 1 },
       { status: "failing", warnings: 1 },
       { status: "failing", warnings: 2 },
       { status: "active", warnings: 2 },
     ].entries()) {
       await observation.drive.prepared({ ...input, attempt })
-      equal(observation.drive.status().status, expected.status, "prepared timeout preserves status; throw fails")
+      equal(observation.drive.status().status, expected.status, "prepared timeout is neutral; two throws stand failed")
       equal(observation.drive.warnings().length, expected.warnings, "only the two prepared timeouts warn")
     }
     equal(
@@ -1150,26 +1157,31 @@ export async function runControls() {
     )
     equal(
       owner.calls.map((entry) => entry.hook),
-      ["prepared", "prepared", "prepared", "prepared"],
+      ["prepared", "prepared", "prepared", "prepared", "prepared"],
       "prepared fixtures ran",
     )
-    passed.push("prepared25ms timeouts warn without changing active/failing status; throws fail and success recovers")
+    passed.push("prepared25ms timeouts are neutral; two throws stand failed and prepared success resets the count")
   }
   for (const hook of ["project", "floor", "lifecycle"] as const) {
     const protection = createFake(rows, { sessionID: SESSION, budgets: { [hook]: 2 } })
-    const unavailable = scripted({ [hook]: [{ kind: "timeout" }] })
+    const unavailable = scripted({ [hook]: [{ kind: "timeout" }, { kind: "timeout" }] })
     await protection.domain.register(unavailable.registration)
     await protection.drive.enroll(facts())
-    if (hook === "project") await protection.drive.project(project)
-    if (hook === "floor")
-      await protection.drive.floor({ mode: "prepare", sessionID: SESSION, revision: 0, projected: 0, tailSeq: 25 })
-    if (hook === "lifecycle") await protection.drive.lifecycle({ type: "reconcile", sessionID: SESSION })
+    for (const status of ["active", "failing"]) {
+      if (hook === "project") await protection.drive.project(project)
+      if (hook === "floor")
+        await protection.drive.floor({ mode: "prepare", sessionID: SESSION, revision: 0, projected: 0, tailSeq: 24 })
+      if (hook === "lifecycle") await protection.drive.lifecycle({ type: "reconcile", sessionID: SESSION })
+      equal(protection.drive.status().status, status, `${hook}: only the second timeout stands failed`)
+    }
     equal(
-      protection.drive.status().status,
-      "failing",
-      `${hook} timeout still fails; owns/preRender/prepared are warn-only`,
+      protection.drive.warnings(),
+      [
+        { hook, budget: 2 },
+        { hook, budget: 2 },
+      ],
+      "both hook timeouts warn",
     )
-    equal(protection.drive.warnings(), [{ hook, budget: 2 }], "other hook timeouts also warn")
   }
   await slow.drive.project(project)
   equal(
@@ -1222,6 +1234,290 @@ export async function runControls() {
   equal(projected.sources.get(carrier), { row: "ctx_hidden-anchor" }, "carrier source is its own ID, with no item")
   equal(projected.sources === sourced.sources, true, "source map identity survives project driver")
   passed.push("carrier self-source in project; reading seq and since are assistant-row based")
+
+  {
+    // These scripted fake fixtures use existing drivers; they add no session API, stored row or fixture DSL.
+    const inputs = { count: 0 }
+    const invoke = async (host: ReturnType<typeof createFake>, hook: keyof promise.OwnerHooks | "owns") => {
+      if (hook === "owns") {
+        await host.drive.enroll({
+          ...facts(),
+          model: { id: `other-${++inputs.count}`, providerID: "test" } as PreRenderFacts["model"],
+        })
+        return
+      }
+      if (hook === "preRender") return host.drive.preRender(facts())
+      if (hook === "project") return host.drive.project(project)
+      if (hook === "floor")
+        return host.drive.floor({
+          mode: "prepare",
+          sessionID: SESSION,
+          revision: host.drive.snapshot().revision,
+          projected: 0,
+          tailSeq: 24,
+        })
+      if (hook === "prepared") return host.drive.prepared({ ...prepared, revision: host.drive.snapshot().revision })
+      return host.drive.lifecycle({ type: "import", sessionID: SESSION, revision: host.drive.snapshot().revision })
+    }
+    const cases: readonly {
+      readonly name: string
+      readonly owner: Parameters<typeof scripted>[0]
+      readonly steps: readonly (readonly [keyof promise.OwnerHooks | "owns", "active" | "failing"])[]
+      readonly reconcile?: true
+    }[] = [
+      {
+        name: "Q-AW single project timeout stays active",
+        owner: { project: [{ kind: "timeout" }] },
+        steps: [["project", "active"]],
+      },
+      {
+        name: "Q-AW two consecutive project timeouts stand failed",
+        owner: { project: [{ kind: "timeout" }, { kind: "timeout" }] },
+        steps: [
+          ["project", "active"],
+          ["project", "failing"],
+        ],
+      },
+      {
+        name: "Q-AW prepared and owns successes cannot clear project's count or standing failure",
+        owner: { project: [{ kind: "timeout" }, { kind: "timeout" }] },
+        steps: [
+          ["project", "active"],
+          ["preRender", "active"],
+          ["prepared", "active"],
+          ["owns", "active"],
+          ["project", "failing"],
+          ["preRender", "failing"],
+          ["prepared", "failing"],
+          ["owns", "failing"],
+        ],
+      },
+      {
+        name: "Q-AW project success resets both a transient count and a standing failure",
+        owner: {
+          project: [
+            { kind: "timeout" },
+            { kind: "return", value: { figure: 0, overTrigger: false } },
+            { kind: "timeout" },
+            { kind: "timeout" },
+            { kind: "return", value: { figure: 0, overTrigger: false } },
+            { kind: "timeout" },
+          ],
+        },
+        steps: [
+          ["project", "active"],
+          ["project", "active"],
+          ["project", "active"],
+          ["project", "failing"],
+          ["project", "active"],
+          ["project", "active"],
+        ],
+      },
+      {
+        name: "Q-AW persistent floor timeouts survive project successes",
+        owner: { floor: [{ kind: "timeout" }, { kind: "timeout" }] },
+        steps: [
+          ["floor", "active"],
+          ["project", "active"],
+          ["floor", "failing"],
+          ["project", "failing"],
+        ],
+      },
+      {
+        name: "Q-AW preRender throw then preRender success never shows failing",
+        owner: { preRender: [{ kind: "throw" }, { kind: "return", value: undefined }, { kind: "throw" }] },
+        steps: [
+          ["preRender", "active"],
+          ["preRender", "active"],
+          ["preRender", "active"],
+        ],
+      },
+      {
+        name: "Q-AW reconcile is lifecycle success and clears lifecycle's standing failure",
+        owner: {
+          lifecycle: [{ kind: "throw" }, { kind: "throw" }, { kind: "return", value: undefined }, { kind: "throw" }],
+          project: [
+            { kind: "return", value: { figure: 0, overTrigger: false } },
+            { kind: "timeout" },
+            { kind: "timeout" },
+          ],
+        },
+        steps: [
+          ["lifecycle", "active"],
+          ["lifecycle", "failing"],
+          ["project", "failing"],
+          ["project", "failing"],
+          ["project", "failing"],
+          ["preRender", "failing"],
+          ["project", "active"],
+          ["lifecycle", "active"],
+        ],
+        reconcile: true,
+      },
+    ]
+    for (const fixture of cases) {
+      const host = createFake(rows, { sessionID: SESSION, budgets: { project: 2, floor: 2, lifecycle: 2 } })
+      const owner = scripted(fixture.owner)
+      const observed = { owns: 0 }
+      await host.domain.register({
+        ...owner.registration,
+        owns: (session, agent, model, input) => {
+          observed.owns++
+          return owner.registration.owns(session, agent, model, input)
+        },
+      })
+      await host.drive.enroll(facts())
+      const before = await host.domain.view(SESSION, { presented: false, bodies: true })
+      for (const [hook, status] of fixture.steps) {
+        await invoke(host, hook)
+        equal(host.drive.status().status, status, `${fixture.name}: ${hook}`)
+        equal(host.drive.status().mode, "managed", `${fixture.name}: failure never hands over`)
+      }
+      if (fixture.reconcile)
+        equal(
+          owner.calls
+            .filter((entry) => entry.hook === "lifecycle")
+            .map((entry) => (entry.input as promise.LifecycleEvent).type),
+          ["import", "import", "reconcile", "import"],
+          "the recovery really used a reconcile delivery",
+        )
+      equal(
+        observed.owns,
+        1 + fixture.steps.filter((step) => step[0] === "owns").length,
+        `${fixture.name}: explicit fresh owns inputs really query; preRender uses the cached answer`,
+      )
+      equal(
+        await host.domain.view(SESSION, { presented: false, bodies: true }),
+        before,
+        `${fixture.name}: status has no durable effect`,
+      )
+      passed.push(fixture.name)
+    }
+    for (const hook of ["preRender", "project", "floor", "prepared", "lifecycle"] as const) {
+      // Functional guard against extending owns' expiry/discard rule to the five hooks; not native elapsed/warning proof.
+      const clock = { value: 0 }
+      const state = { calls: 0 }
+      const host = createFake(rows, { sessionID: SESSION, now: () => clock.value })
+      const owner = scripted()
+      const run = () => {
+        if (++state.calls <= 2) throw new Error(`scripted ${hook}`)
+        clock.value += shared.HOOK_BUDGETS[hook] + 1
+      }
+      await host.domain.register({
+        ...owner.registration,
+        hooks: {
+          ...owner.registration.hooks,
+          [hook]: () => {
+            run()
+            return hook === "project" ? { figure: 0, overTrigger: false } : hook === "floor" ? {} : undefined
+          },
+        },
+      })
+      await host.drive.enroll(facts())
+      for (const status of ["active", "failing", "active"]) {
+        await invoke(host, hook)
+        equal(
+          host.drive.status().status,
+          status,
+          `${hook}: two throws fail, a returned success after clock advance resets`,
+        )
+      }
+      equal(state.calls, 3, `${hook}: all three returns/throws were actually invoked`)
+      equal(clock.value, shared.HOOK_BUDGETS[hook] + 1, `${hook}: the return actually advances past the mock budget`)
+    }
+    for (const hook of ["preRender", "prepared"] as const) {
+      const host = createFake(rows, { sessionID: SESSION, budgets: { [hook]: 2 } })
+      await host.domain.register(
+        scripted({
+          [hook]: [
+            { kind: "throw" },
+            { kind: "timeout" },
+            { kind: "throw" },
+            { kind: "timeout" },
+            { kind: "return", value: undefined },
+          ],
+        }).registration,
+      )
+      await host.drive.enroll(facts())
+      for (const status of ["active", "active", "failing", "failing", "active"]) {
+        await invoke(host, hook)
+        equal(host.drive.status().status, status, `${hook}: warn-only timeouts neither increment nor reset its count`)
+      }
+    }
+    {
+      const finishes: ((value: promise.Projection) => void)[] = []
+      const observed = { calls: 0 }
+      const host = createFake(rows, { sessionID: SESSION, budgets: { project: 2 } })
+      const owner = scripted()
+      await host.domain.register({
+        ...owner.registration,
+        hooks: {
+          ...owner.registration.hooks,
+          project: () => {
+            if (++observed.calls > 2) return { figure: 0, overTrigger: false }
+            return new Promise<promise.Projection>((resolve) => finishes.push(resolve))
+          },
+        },
+      })
+      await host.drive.enroll(facts())
+      await invoke(host, "project")
+      equal(host.drive.status().status, "active", "first asynchronous project timeout is transient")
+      finishes[0]({ figure: 0, overTrigger: false })
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      await invoke(host, "project")
+      equal(host.drive.status().status, "failing", "a late value after the first timeout did not reset its count")
+      finishes[1]({ figure: 0, overTrigger: false })
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      equal(host.drive.status().status, "failing", "late success cannot clear the already-counted second timeout")
+      await invoke(host, "project")
+      equal(host.drive.status().status, "active", "only a new completed project call resets the count")
+      equal(observed.calls, 3, "both timed-out calls and the actual recovery ran")
+    }
+    passed.push(
+      "Q-AW throws and returned successes keep their policy; warn-only timeouts and late async values are neutral",
+    )
+
+    const host = createFake(rows, { sessionID: SESSION, budgets: { project: 2 } })
+    const owner = scripted({ project: [{ kind: "timeout" }, { kind: "timeout" }] })
+    const previous = await host.domain.register(owner.registration)
+    await host.drive.enroll(facts())
+    const before = host.drive.snapshot()
+    await invoke(host, "project")
+    await invoke(host, "project")
+    equal(host.drive.status().status, "failing", "registration lifetime control has a standing failure")
+    equal(host.drive.snapshot(), before, "no failure count is serialized in the snapshot")
+    const neighbor = createFake(rows, { sessionID: "ses_status_neighbor" as typeof SESSION })
+    await neighbor.domain.register(scripted().registration)
+    await neighbor.drive.enroll(facts(0, "ses_status_neighbor" as typeof SESSION))
+    equal(neighbor.drive.status().status, "active", "one session's failed hook cannot contaminate another")
+    await host.domain.register(scripted({ project: [{ kind: "timeout" }, { kind: "timeout" }] }).registration)
+    equal(host.drive.status().status, "active", "successful replacement clears counts, like the old failure-set clear")
+    await invoke(host, "project")
+    equal(host.drive.status().status, "active", "replacement starts a fresh count")
+    await invoke(host, "project")
+    await previous.dispose()
+    equal(host.drive.status().status, "failing", "a stale disposer cannot clear the current registration's counts")
+    const legacy = createFake(rows, { sessionID: SESSION })
+    const observed = { owns: 0 }
+    const normal = scripted()
+    await legacy.domain.register({
+      ...normal.registration,
+      owns: (_session, _agent, model) => {
+        observed.owns++
+        if (model.id === "failure") throw new Error("scripted owns failure")
+        return true
+      },
+    })
+    await legacy.drive.enroll(facts())
+    await legacy.drive.enroll({ ...facts(), model: { id: "failure", providerID: "test" } as PreRenderFacts["model"] })
+    equal(legacy.drive.status().status, "failing", "owns still fails immediately, outside the two-strike counts")
+    await legacy.drive.preRender(facts())
+    equal(observed.owns, 2, "the recovery used cached owns, not a successful new owns resolution")
+    equal(legacy.drive.status().status, "active", "a successful OwnerHooks call still clears the legacy owns failure")
+    passed.push(
+      "Q-AW counts are session/runtime/registration-scoped; owns retains immediate failure and next-success recovery",
+    )
+  }
 
   const delayed = createFake(rows, { sessionID: SESSION, budgets: { preRender: 2 } })
   const gate = { resolve: () => {} }
@@ -1491,7 +1787,7 @@ export async function runControls() {
       { ok: false, rejected: [{ code: "floor-window" }] },
       "window lasts through the prepared callback",
     )
-    equal(host.drive.status().status, "failing", "the failed prepared hook ran")
+    equal(host.drive.status().status, "active", "the observed prepared failure is transient; its write proves it ran")
     equal((await write(host, batch("after-prepared"))).ok, true, "failed prepared still ends the window")
     passed.push(
       "floor window covers computation, suspended publication and re-render, exempts only internal batches, and is session-scoped",
@@ -1754,7 +2050,11 @@ export async function runControls() {
     if (action.reconcile) {
       // As in native XR-1, a failed lifecycle delivery, not the import, makes reconciliation pending.
       await imported.drive.retire(["xr1"])
-      equal(imported.drive.status().status, "failing", "the lifecycle failure makes reconcile pending")
+      equal(
+        imported.drive.status().status,
+        "active",
+        "one lifecycle failure schedules reconcile without standing failed",
+      )
     }
     const ready = await imported.domain.view(SESSION, { presented: false })
     await imported.drive.preRender(facts())

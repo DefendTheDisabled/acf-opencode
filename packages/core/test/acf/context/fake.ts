@@ -106,6 +106,9 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   const generation = { value: 0 }
   const incompatible = new Set<string>()
   const decisions = new Map<string, boolean>()
+  // One fake is one session. Like the host's old failure set, counts belong to the runtime registration,
+  // never the durable snapshot. Owns retains the existing base status/gate policy outside these five hooks.
+  const failures = new Map<Exclude<keyof typeof HOOK_BUDGETS, "owns">, number>()
   const next = () => ++state.clock
   const now = options.now ?? (() => performance.now())
   const parent = options.parentID
@@ -129,7 +132,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     const budget = options.budgets?.[name] ?? HOOK_BUDGETS[name]
     const started = name === "owns" ? now() : 0
     const failure = () => {
-      runtime.status = "failing"
+      if (name === "owns") runtime.status = "failing"
+      if (name !== "owns") failures.set(name, Math.min(2, (failures.get(name) ?? 0) + 1))
       if (name === "lifecycle") runtime.reconcile = true
       return undefined
     }
@@ -156,6 +160,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       return undefined
     }
     if (result.kind === "failed") return failure()
+    if (name !== "owns") failures.delete(name)
     runtime.status = "active"
     return result.value
   }
@@ -212,6 +217,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       registry.set(input.owner, registration)
       incompatible.delete(input.owner)
       decisions.clear()
+      failures.clear()
       runtime.gate = false
       if (state.owner === undefined || input.owner === state.owner) runtime.status = "active"
       return {
@@ -219,6 +225,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           const removed = registry.get(input.owner) === registration
           if (removed) registry.delete(input.owner)
           if (removed) decisions.clear()
+          if (removed) failures.clear()
           if (removed) runtime.gate = false
           if (removed && input.owner === state.owner) runtime.status = "absent"
         },
@@ -695,7 +702,9 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           ? incompatible.has(state.owner)
             ? "incompatible"
             : "absent"
-          : runtime.status
+          : [...failures.values()].some((count) => count >= 2)
+            ? "failing"
+            : runtime.status
       return {
         enrolled: state.owner !== undefined,
         ...(state.owner === undefined ? {} : { owner: state.owner }),
