@@ -7,13 +7,19 @@
 import { expect } from "bun:test"
 import { Deferred, Effect, Fiber, Option } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
-import { HOOK_BUDGETS, type LifecycleEvent, type OwnerHooks } from "@opencode/plugin/effect/acf-context"
+import {
+  HOOK_BUDGETS,
+  type LifecycleEvent,
+  type OwnerHooks,
+  type Projection,
+} from "@opencode/plugin/effect/acf-context"
 import { Agent } from "@opencode/schema/agent"
 import { Session } from "@opencode/schema/session"
 import { ContextHooks } from "@opencode/core/acf/context/hooks"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextFixture } from "./fixture"
 import { testEffect } from "../../lib/effect"
+import { drain } from "../../lib/clock"
 
 const it = testEffect(ContextFixture.layer)
 type Hook = keyof OwnerHooks
@@ -108,6 +114,40 @@ for (const hook of ["project", "floor", "lifecycle"] as const)
       expect(status(f)).toBe("active")
     }),
   )
+
+it.effect("Q-AW late project results cannot reset a transient count or clear a standing failure", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const arrivals = { value: 0 }
+    for (const attempt of [1, 2]) {
+      const started = yield* Deferred.make<void>()
+      const completion = { resolve: (_value: Projection) => {} }
+      const pending = new Promise<Projection>((resolve) => {
+        completion.resolve = resolve
+      })
+      const arrived = pending.then(() => void arrivals.value++)
+      const fiber = yield* f.hooks
+        .call(f.state, "project", () =>
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.promise(() => pending))),
+        )
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(started)
+      yield* Effect.yieldNow
+      yield* TestClock.adjust(HOOK_BUDGETS.project + 1)
+      expect(Option.isNone(yield* Fiber.join(fiber))).toBe(true)
+      // A late first answer must not erase count one: the second timeout must reach the threshold.
+      if (attempt === 2) expect(status(f)).toBe("failing")
+      completion.resolve({ figure: 0, overTrigger: false })
+      yield* Effect.promise(() => arrived)
+      yield* drain
+      expect(arrivals.value).toBe(attempt)
+      // A late second answer must not clear the standing failure either.
+      if (attempt === 2) expect(status(f)).toBe("failing")
+    }
+    expect(Option.isSome(yield* succeeds(f, "project"))).toBe(true)
+    expect(status(f)).toBe("active")
+  }),
+)
 
 for (const hook of ["preRender", "prepared"] as const)
   it.effect(`Q-AW a ${hook} timeout is neutral: it never fails the owner and neither counts nor resets`, () =>
