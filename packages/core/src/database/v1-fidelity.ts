@@ -132,17 +132,25 @@ export function message(report: Accounting, id: string, raw: unknown, value: typ
     report.add("error-details-not-projected", id)
 }
 
-export function part(report: Accounting, id: string, raw: unknown, value: typeof SessionV1.Part.Type, user: boolean) {
+export function part(
+  report: Accounting,
+  id: string,
+  raw: unknown,
+  value: typeof SessionV1.Part.Type,
+  user: boolean,
+  receipt = false,
+) {
   if (!object(raw)) return
   const fields = PARTS[value.type].fields
   for (const key of Object.keys(raw))
     if (!Object.hasOwn(fields, key)) report.add("unknown-part-field", value.messageID, id)
   if (value.type === "retry") report.add("retry-part-not-projected", value.messageID, id)
-  if (value.type === "text" && value.ignored) report.add("ignored-text-not-projected", value.messageID, id)
+  if (value.type === "text" && value.ignored && !receipt) report.add("ignored-text-not-projected", value.messageID, id)
   if (value.type === "text" && value.time) report.add("text-timing-not-projected", value.messageID, id)
   if (
     value.type === "text" &&
     user &&
+    !receipt &&
     value.metadata &&
     Object.keys(value.metadata).some(
       (key) =>

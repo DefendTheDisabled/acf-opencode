@@ -294,8 +294,7 @@ export function transformSession(input: TransformInput): TransformResult {
             )
           : undefined
       if (decoded) {
-        V1Fidelity.part(accounting, row.id, value, decoded, roles.get(row.message_id) === "user")
-        return { row, value: decoded }
+        return { row, value: decoded, raw: value }
       }
       warnings.push({
         reason: "invalid-part",
@@ -309,6 +308,11 @@ export function transformSession(input: TransformInput): TransformResult {
     .filter((item): item is NonNullable<typeof item> => item !== undefined)
     .sort((a, b) => a.row.id.localeCompare(b.row.id))
   const byMessage = Map.groupBy(parts, (item) => item.row.message_id)
+  for (const group of byMessage.values()) {
+    const user = roles.get(group[0]!.row.message_id) === "user"
+    const receipt = user && group.every((part) => part.value.type === "text" && part.value.ignored === true)
+    for (const part of group) V1Fidelity.part(accounting, part.row.id, part.raw, part.value, user, receipt)
+  }
   for (const warning of warnings) accounting.add(warning.reason, warning.messageID, warning.partID)
   const recovery =
     messages.some(
@@ -536,15 +540,35 @@ export function transformSession(input: TransformInput): TransformResult {
             }),
           ]
         }
-        if (owned.length > 0 && owned.every((part) => part.type === "text" && part.ignored === true)) {
-          // Preserve marker/recovery identity without turning ignored internal text into a human prompt.
+        if (
+          owned.length > 0 &&
+          owned.every((part): part is SessionV1.TextPart => part.type === "text" && part.ignored === true)
+        ) {
+          // Q-AT excludes this literal mark from model input/numbering; the original report stays user-visible.
+          const text = owned.map((part) => part.text).join("\n\n")
+          const saved: Record<string, unknown> = {
+            ...owned.reduce<Record<string, unknown>>((all, part) => ({ ...all, ...part.metadata }), {}),
+            ...metadata,
+          }
+          const acf = saved.acf
           accounting.add("ignored-only-user-converted", item.row.id)
           return [
             row(item.row, {
               id: item.row.id,
               type: "synthetic",
-              text: "",
-              ...(Object.keys(metadata).length ? { metadata } : {}),
+              text,
+              description:
+                text
+                  .split(/\r\n|\r|\n/)
+                  .find((line) => line.trim())
+                  ?.trim() || "ICM receipt",
+              metadata: {
+                ...saved,
+                acf: {
+                  ...(typeof acf === "object" && acf !== null && !Array.isArray(acf) ? acf : {}),
+                  userOnly: true,
+                },
+              },
               time: { created: item.row.time_created },
             }),
           ]

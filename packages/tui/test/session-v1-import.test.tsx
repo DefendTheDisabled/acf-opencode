@@ -52,12 +52,13 @@ function open(id: string, rows: unknown[], revert?: unknown) {
 }
 
 describe("imported v1 history in the full TUI", () => {
-  test("ignored-only source rows add no Timeline/Mini human turn or prompt-history entry", async () => {
+  test("ignored-only receipts are collapsed user-only rows, expandable without adding a human turn", async () => {
+    const report = "ICM receipt\nOriginal report body\n  Indented report detail"
     const imported = V1History.transform(
       [V1History.user("msg_typed", 1), V1History.user("msg_ignored", 2)],
       [
         V1History.part("typed", "msg_typed", { type: "text", text: "A typed prompt before an internal carrier" }),
-        V1History.part("ignored", "msg_ignored", { type: "text", text: "Ignored internal content", ignored: true }),
+        V1History.part("ignored", "msg_ignored", { type: "text", text: report, ignored: true }),
       ],
     )
     // Model the typed HTTP boundary: V1History already schema-decodes every actual importer row.
@@ -77,7 +78,17 @@ describe("imported v1 history in the full TUI", () => {
     await using setup = await open(`ses_ignored_${crypto.randomUUID()}`, messages)
     await setup.ready
     const frame = await setup.waitForFrame((value) => value.includes("A typed prompt before an internal carrier"))
-    expect(frame).not.toContain("Ignored internal content")
+    expect(frame).toContain("+ ICM receipt")
+    expect(frame).not.toContain("Original report body")
+    const lines = frame.split("\n")
+    const at = lines.findIndex((line) => line.includes("+ ICM receipt"))
+    expect(at).toBeGreaterThanOrEqual(0)
+    await setup.mockMouse.click(lines[at].indexOf("+ ICM receipt") + 1, at)
+    const expanded = await setup.waitForFrame((value) => value.includes("Original report body"))
+    expect(expanded).toContain("Indented report detail")
+    // Q-AT's real renderer, not importer-owned display logic, supplies this explicit disclosure.
+    expect(expanded).toContain("User only")
+    expect(expanded).toContain("not sent to model")
   })
 
   test("closure and command are quiet notices; the interruption is the native footer, not an error", async () => {
