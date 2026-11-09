@@ -25,6 +25,7 @@ import { V1Fidelity } from "./v1-fidelity.js"
 import { V1Permission } from "./v1-permission.js"
 import { V1Attachment } from "./v1-attachment.js"
 import { SessionContentFilter } from "../session/content-filter.js"
+import { SessionV1Origin } from "../session/v1-origin.js"
 import { DelegationProfile } from "../acf/delegation/profile.js"
 import { PluginStorageKey } from "../plugin/storage-key.js"
 
@@ -596,18 +597,28 @@ export function transformSession(input: TransformInput): TransformResult {
       }
       if (item.value.role !== "assistant") return []
       const assistant = item.value
+      const interrupted =
+        assistant.time.completed === undefined && assistant.error === undefined && item !== messages.at(-1)
+      const completed = assistant.time.completed === undefined && !interrupted ? undefined : item.row.time_updated
+      if (interrupted) accounting.add("assistant-interrupted-settled", item.row.id)
       const content = owned.flatMap((part): Array<Record<string, unknown>> => {
         if (part.type === "text")
           return [{ type: "text", text: part.text, ...(part.metadata ? { native: part.metadata } : {}) }]
-        if (part.type === "reasoning")
+        if (part.type === "reasoning") {
+          const end = part.time.end ?? (part.text === "" ? completed : undefined)
+          if (part.time.end === undefined && part.text !== "")
+            accounting.add("nonempty-open-reasoning-retained", item.row.id, part.id)
+          if (part.time.end === undefined && end !== undefined)
+            accounting.add("empty-reasoning-closed-at-import", item.row.id, part.id)
           return [
             {
               type: "reasoning",
               text: part.text,
               ...(part.metadata ? { native: part.metadata } : {}),
-              time: { created: part.time.start, ...(part.time.end === undefined ? {} : { completed: part.time.end }) },
+              time: { created: part.time.start, ...(end === undefined ? {} : { completed: end }) },
             },
           ]
+        }
         if (part.type !== "tool") return []
         return [migrateTool(part, item.row.time_created)]
       })
@@ -625,9 +636,7 @@ export function transformSession(input: TransformInput): TransformResult {
       const snapshotFiles = V1Fidelity.paths(savedFiles, input.worktree)
       if (!snapshotFiles.resolved) accounting.add("unresolved-snapshot-paths", item.row.id)
       const finish = normalizeFinish(assistant.finish)
-      const interrupted =
-        assistant.time.completed === undefined && assistant.error === undefined && item !== messages.at(-1)
-      if (interrupted) accounting.add("assistant-interrupted-settled", item.row.id)
+      accounting.add("imported-snapshot-unavailable", item.row.id)
       return [
         row(item.row, {
           id: item.row.id,
@@ -639,7 +648,8 @@ export function transformSession(input: TransformInput): TransformResult {
             variant: assistant.variant ?? "default",
           },
           content,
-          // DD-2 keeps every imported interval unstamped; old failure/recovery evidence remains diagnostic.
+          // Modern file restoration is unavailable; the old tuples/failures remain diagnostic, never authority.
+          snapshotCoverage: { status: "unavailable" },
           ...(assistant.snapshotCoverage || assistant.error?.name === "MessageAbortedError"
             ? {
                 metadata: {
@@ -670,7 +680,7 @@ export function transformSession(input: TransformInput): TransformResult {
           ...(assistant.error ? { error: migrateError(assistant.error) } : {}),
           time: {
             created: item.row.time_created,
-            ...(assistant.time.completed === undefined && !interrupted ? {} : { completed: item.row.time_updated }),
+            ...(completed === undefined ? {} : { completed }),
           },
         }),
       ]
@@ -723,7 +733,10 @@ export function transformSession(input: TransformInput): TransformResult {
   if (revert !== null && !migrated.some((item) => item.id === revert.messageID))
     accounting.add("revert-boundary-not-projected")
   return {
-    messages: migrated,
+    messages: migrated.map((message) => ({
+      ...message,
+      data: { ...message.data, metadata: SessionV1Origin.mark(message.data.metadata) },
+    })),
     session: {
       agent: input.session.agent ?? (latestUser?.value.role === "user" ? Agent.ID.make(latestUser.value.agent) : null),
       model:

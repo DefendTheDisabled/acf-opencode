@@ -186,7 +186,7 @@ describe("CP080 v1 snapshot store compatibility", () => {
         const undo = yield* sessions.revert
           .stage({ sessionID: session.id, messageID: SessionMessage.ID.make("msg_prompt") })
           .pipe(Effect.flip)
-        expect(undo).toMatchObject({ _tag: "Snapshot.Error", refusal: { reason: "incomplete_coverage" } })
+        expect(undo).toMatchObject({ _tag: "Snapshot.Error", refusal: { reason: "imported_history_files" } })
         yield* sessions.revert.clear(session.id)
         expect((yield* sessions.get(session.id)).revert).toBeUndefined()
         const db = (yield* Database.Service).db

@@ -267,7 +267,13 @@ describe("CP080 field conversion", () => {
       error: { type: "aborted", message: "Step interrupted" },
       metadata: { v1_abort: "The operation was aborted." },
     })
-    expect(result.messages.map((row) => ({ id: row.id, type: row.type, ...row.data }))).toEqual(importedHistory)
+    expect(result.messages.map((row) => ({ id: row.id, type: row.type, ...row.data }))).toEqual(
+      importedHistory.map((message) => ({
+        ...message,
+        ...(message.type === "assistant" ? { snapshotCoverage: { status: "unavailable" } } : {}),
+        metadata: { ...message.metadata, acf: { importedV1: true } },
+      })),
+    )
     expect(closureSentence).toBe(result.closure)
   })
   test("deepest source worktree and whole-list containment, with Windows rules on every OS", () => {

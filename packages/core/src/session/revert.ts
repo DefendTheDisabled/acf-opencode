@@ -16,10 +16,12 @@ import { SessionInbox } from "./inbox.js"
 import { SessionMessageTable } from "./sql.js"
 import { SessionStore } from "./store.js"
 import { ContextHandoverUnit } from "../acf/context/handover-unit.js"
+import { SessionV1Origin } from "./v1-origin.js"
 
 interface BoundaryInput {
   readonly sessionID: SessionSchema.ID
   readonly messageID: SessionMessage.ID
+  readonly files?: boolean
 }
 
 export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
@@ -33,7 +35,11 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
 
   return yield* Effect.gen(function* () {
     const snapshot = yield* Snapshot.Service
-    const next = yield* plan(database.db, { sessionID: input.session.id, messageID: input.messageID })
+    const next = yield* plan(database.db, {
+      sessionID: input.session.id,
+      messageID: input.messageID,
+      files: input.files,
+    })
     const old = input.session.revert
     if (old) yield* saved(old)
     const paths = input.files === false ? [] : Array.from(next.files.keys())
@@ -112,14 +118,27 @@ export const commitUnlocked = Effect.fn("SessionRevert.commitUnlocked")(function
   const database = yield* Database.Service
   const next = yield* plan(
     database.db,
-    { sessionID: session.id, messageID: session.revert.messageID },
+    {
+      sessionID: session.id,
+      messageID: session.revert.messageID,
+      files: session.revert.messagesOnly ? false : undefined,
+    },
     "unresolved_marker",
   ).pipe(Effect.catchTag("Session.MessageNotFoundError", () => refused("unresolved_marker")))
   yield* bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: session.id, to: next.messageID })
 })
 
 export const refused = (reason: Snapshot.Refusal["reason"]) =>
-  Effect.fail(new Snapshot.Error({ operation: "restore", message: reason, refusal: { reason } }))
+  Effect.fail(
+    new Snapshot.Error({
+      operation: "restore",
+      message:
+        reason === "imported_history_files"
+          ? "Imported v1 history cannot restore files. Choose messages-only revert (files: false); files will not be restored."
+          : reason,
+      refusal: { reason },
+    }),
+  )
 
 const saved = (revert: SessionSchema.Revert, reason: Snapshot.Refusal["reason"] = "saved_authority_unavailable") =>
   revert.restoreFiles === undefined || (revert.restoreFiles.length > 0 && !revert.snapshot)
@@ -133,6 +152,25 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
 ) {
   const boundary = yield* ContextHandoverUnit.normalize(db, input.sessionID, input.messageID)
   if (!boundary) return yield* new MessageNotFoundError(input)
+  const imported = yield* db
+    .select({ id: SessionMessageTable.id })
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, input.sessionID),
+        gte(SessionMessageTable.seq, boundary.seq),
+        SessionV1Origin.predicate,
+        sql`json_type(${SessionMessageTable.data}, '$.metadata.acf.copyOf') IS NOT 'text'`,
+      ),
+    )
+    .limit(1)
+    .get()
+    .pipe(Effect.orDie)
+  if (imported) {
+    if (input.files !== false) return yield* refused(reason === "unresolved_marker" ? reason : "imported_history_files")
+    // Explicit history-only choice: never inspect or restore legacy diagnostic snapshot tuples.
+    return { files: new Map<RelativePath, Snapshot.ID>(), messagesOnly: true, messageID: boundary.id }
+  }
   const rows = yield* db
     .select()
     .from(SessionMessageTable)
@@ -188,7 +226,9 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       preceding.some(
         (message) =>
           message.type === "assistant" &&
-          (message.snapshotCoverage?.status !== "unavailable" || message.time.completed === undefined),
+          (message.snapshotCoverage?.status !== "unavailable" ||
+            message.time.completed === undefined ||
+            SessionV1Origin.marked(message)),
       )
     )
       return yield* refused(reason)
