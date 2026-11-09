@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.73 at440c1cef5ebf482a55bd2efd5c74a8270c43a7da, Q-AT user-only synthetic notes: shared exact predicate, lean mark, note-free counts/presentation, transparent intervals, target/anchor refusals, eligible author/floor tails and raw lifecycle retention. Direct child of91c3041c4332a19d2fe5d6df076090744615cb86 without rebasing. API major1/features[] and21 export paths unchanged; actual SDK constant remains CONTEXT_API_VERSION",
+  "contract": "CP-ocp-097 v0.73 Q-AT F-1 follow-up, direct child ofe492e68c65a6c7c172de87648ef4734d172d8f16 without rebasing: relocate nine colliding QAT rows and enforce seq/ID uniqueness at the exported shared-pool boundary. All170 pre-QAT case bytes and62 original rows stay unchanged; accepted user-only/runtime/SDK behavior is untouched. API major1/features[] and21 export paths unchanged; actual SDK constant remains CONTEXT_API_VERSION",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -26,6 +26,7 @@
   "applicability_runtime": "contains, lineage, applies and Lineage/LineageEntry live in plugin/src/effect/acf-context.ts with no runtime imports. The Promise SDK and existing Core module paths re-export the same function objects; metadata() remains Core-only. applies takes structural unit?/anchorSeq? facts, not RecordEntry. That SDK relocation itself added or removed no export paths.",
   "applicability_build": "A one-file plugin tsconfig.context.json declaration project is referenced by Core source and package-build configs; the Core build script builds it before tsc -p. Core's existing rootDir/output layout is unchanged. shared-runtime.types.ts outside this export checks Core-path type equality plus wrong-value controls. These three build configs, build.ts and the compile-only guard are not portable-runtime inputs.",
   "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq non-user-only row other than an assistant without time.completed. The floor dispatcher derives the same eligible saved tail from raw bodies, not a raw max seq. U/A/N binds U for preparation/operator/floor; a later load binds completed A even though N is newer. The private floor binding remains pinned if A completes during computation. Existing position/settledness checks and raw newest/CAS watermarks remain; interval transparency does not waive unrelated validation.",
+  "fixture_pool": "fixtureRows() decodes and losslessly re-encodes the whole exported pool, then requires globally unique seqs AND message IDs before returning any rows. Every range/ID subset inherits that property. Optional encoded input exercises the same boundary; controls reconstruct all nine e492 collisions and separately refuse duplicate IDs with otherwise unique seqs. The old per-case-only seq guard was insufficient and is replaced, not stacked. Nine QAT rows use free seqs; QAT intervals/fork IDs/revert boundaries and the omitted-gap tail are adjusted without changing the fifteen cases' meaning. All170 pre-QAT JSON case bytes and original62 stored-row bytes are preserved.",
   "user_only_notes": {
     "predicate": "One import-free SDK userOnly(message) function, re-exported by Promise and directly used by C0. Exact synthetic type, plain Object.prototype/null-prototype acf, own literal boolean true. Absent/false/string/numeric/unrelated/scalar/null/array/non-plain marks are confusable controls. SQL documentation keeps type='synthetic' and coalesce(json_type(data,'$.metadata.acf.userOnly') = 'true',0); bare NOT is not NULL-safe. No runtime SQL or timing is proved here.",
     "readback": "ViewRow.userOnly?:true is the only lean metadata addition; ordinary keys omit it. Raw rows/bodies keep notes and raw clock includes their seq. Generic drive.append inserts them without a context revision or cache-hold invalidation. The intended ctx.session.note direct-store/no-input/no-wake/no-caller-metadata/blank-title-error contract and sanitizer retaining exactly acf.userOnly:true are comments, not new session APIs or fake S14 implementations.",
@@ -156,11 +157,11 @@
     },
     {
       "path": "packages/core/test/acf/context/suite.ts",
-      "sha256": "c8e9a32f4782f10298b09b815d43e45e1bcfd143f1c231380a3db44f8e350f05"
+      "sha256": "8892e7ae3a25d068654ee0353a52b7dc6e4a50d47330894cb6c51e9522109454"
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "6aa31b8feda3f7bbd04be634db505d2491e2712d4a341145affef3c93954744d"
+      "sha256": "305323538bb6ce6f4aacdd41c23a7ce9de3b72bef33440a25e5e6bad725b6d4d"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -176,7 +177,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "6dfdc330db49a62f5c567070613d8a9c664678fd91f91e71ccb4f4a8eb82a74e"
+      "sha256": "3f84aa6af7b0f140c7556409dbd28bd9938f903fba4c6a0ea1d693c89e6eebb6"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

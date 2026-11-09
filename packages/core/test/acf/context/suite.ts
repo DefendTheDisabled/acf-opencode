@@ -87,11 +87,27 @@ export function decodeRow(input: unknown): SessionMessage.Info {
   equal(Schema.encodeSync(SessionMessage.Info)(decoded), input, "stored row roundtrip")
   return decoded
 }
-export const fixtureRows = (): StoredRow[] =>
-  [...fixtures.rows, ...audit.rows, ...consumer.rows, ...reaudit.rows].map((row) => ({
+/** One session-shaped shared pool: every range or ID selection inherits unique seqs and IDs.
+ * Optional encoded input exercises this same decode/identity boundary in regression controls. */
+export const fixtureRows = (
+  input: readonly { readonly seq: number; readonly message: unknown }[] = [
+    ...fixtures.rows,
+    ...audit.rows,
+    ...consumer.rows,
+    ...reaudit.rows,
+  ],
+): StoredRow[] => {
+  const rows = input.map((row) => ({
     seq: row.seq,
     message: decodeRow(row.message),
   }))
+  equal(
+    { seqs: new Set(rows.map((row) => row.seq)).size, ids: new Set(rows.map((row) => row.message.id)).size },
+    { seqs: rows.length, ids: rows.length },
+    "fixture pool requires unique seqs and IDs",
+  )
+  return rows
+}
 
 /** Minimal waiting-inbox metadata for revert drivers, not an encoded stored message row.
  * enqueuedSeq orders enqueue events and is unique per session. */
@@ -236,7 +252,6 @@ export async function runContracts(
   for (const fixture of cases) {
     if (slice && fixture.slice !== slice) continue
     const selected = rows.filter((row) => fixture.rows.includes("*") || fixture.rows.includes(row.message.id))
-    equal(new Set(selected.map((row) => row.seq)).size, selected.length, `${fixture.name}: fixture seqs must be unique`)
     const state = {
       host: await adapter.create(selected, fixture.enroll !== false),
       watermark: undefined as number | undefined,

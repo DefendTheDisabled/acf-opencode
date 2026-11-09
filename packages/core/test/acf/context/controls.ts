@@ -1961,14 +1961,46 @@ export async function runControls() {
   }
   {
     equal(promise.userOnly === shared.userOnly, true, "both SDK forms export the one classifier object")
-    const duplicate = await runContracts(fakeAdapter(), undefined, [
-      { name: "qat-duplicate-seq", rows: ["msg_notice", "msg_note_prefix"], steps: [] },
-    ]).then(
-      () => false,
-      (error: unknown) =>
-        error instanceof Error && error.message.startsWith("qat-duplicate-seq: fixture seqs must be unique"),
+    const all = fixtureRows()
+    equal(
+      [new Set(all.map((row) => row.seq)).size, new Set(all.map((row) => row.message.id)).size],
+      [all.length, all.length],
+      "the exported pool itself is session-shaped, before any case selection",
     )
-    equal(duplicate, true, "the actual dispatcher refuses a confusable fixture population with duplicate durable seqs")
+    const encoded = all.map((row) => ({ seq: row.seq, message: Schema.encodeSync(MessageSchema.Info)(row.message) }))
+    const previous = new Map<string, number>([
+      ["msg_note_prefix", 5],
+      ["msg_note_plain", 6],
+      ["msg_note_numeric", 7],
+      ["msg_note_string", 8],
+      ["msg_note_marked_user", 9],
+      ["msg_note_gap", 15],
+      ["msg_note_between", 36],
+      ["msg_note_step", 130],
+      ["msg_note_tail", 132],
+    ])
+    const duplicate = encoded.map((row) => {
+      const seq = previous.get(row.message.id)
+      return seq === undefined ? row : { seq, message: { ...row.message, time: { ...row.message.time, created: seq } } }
+    })
+    equal(new Set(duplicate.map((row) => row.seq)).size, all.length - 9, "reconstruct all nine e492 pool collisions")
+    const refuses = (input: NonNullable<Parameters<typeof fixtureRows>[0]>) =>
+      Promise.resolve()
+        .then(() => fixtureRows(input))
+        .then(
+          () => false,
+          (error: unknown) => {
+            if (error instanceof Error && error.message.startsWith("fixture pool requires unique seqs and IDs"))
+              return true
+            throw error
+          },
+        )
+    equal(await refuses(duplicate), true, "the exported factory refuses e492's duplicate-producing pool")
+    equal(
+      await refuses([...encoded, { ...encoded[0], seq: Math.max(...encoded.map((row) => row.seq)) + 1 }]),
+      true,
+      "unique seqs do not excuse a duplicate stored message ID",
+    )
     for (const [acf, expected] of [
       [undefined, false],
       [null, false],
@@ -2000,7 +2032,7 @@ export async function runControls() {
         false,
         "the synthetic type condition is mandatory",
       )
-    passed.push("Q-AT exact synthetic/plain-object/literal-boolean predicate and SDK object identity")
+    passed.push("Q-AT exact predicate/SDK identity and F-1 globally unique shared fixture pool")
   }
   {
     const all = fixtureRows()
@@ -2151,7 +2183,8 @@ export async function runControls() {
       },
     })
     await invalid.drive.enroll(facts())
-    for (const tailSeq of [130, 132]) {
+    for (const tail of ["msg_note_step", "msg_note_tail"]) {
+      const tailSeq = all.find((row) => row.message.id === tail)!.seq
       const before = invalid.drive.snapshot()
       const result = await invalid.drive.floor({
         mode: "prepare",
@@ -2191,11 +2224,11 @@ export async function runControls() {
     )
     const reverting = createFake(
       fixtureRows().filter((row) =>
-        ["msg_user", "msg_text", "msg_note_prefix", "msg_note_gap", "msg_tail"].includes(row.message.id),
+        ["msg_user", "msg_text", "msg_note_prefix", "msg_note_gap", "msg_between"].includes(row.message.id),
       ),
       { sessionID: SESSION },
     )
-    await reverting.drive.revert(15)
+    await reverting.drive.revert(reverting.drive.snapshot().rows.find((row) => row.message.id === "msg_note_gap")!.seq)
     equal(
       reverting.drive.snapshot().rows.map((row) => row.message.id),
       [id("msg_user"), id("msg_text"), id("msg_note_prefix")],
