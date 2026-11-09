@@ -47,6 +47,8 @@ export interface Interface {
     request: LLMRequest,
     sources: Sources,
     refit?: (figure: number) => number,
+    initial?: number,
+    carried?: boolean,
   ) => Effect.Effect<Observation>
   readonly late: (input: Attempt, rejected: unknown) => Effect.Effect<FloorOutcome | undefined>
 }
@@ -114,7 +116,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
         )
         return reading
       }),
-    observe: (input, request, sources, refit) =>
+    observe: (input, request, sources, refit, initial, carried) =>
       Effect.gen(function* () {
         const state = input.presentation.state
         const facts = { ...input.facts, revision: input.presentation.revision }
@@ -168,9 +170,13 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
             : undefined
         if (floor && floor.accepted !== "none") return { rerender: floor }
         const current = request.generation
+        // A later fix of ignored agent.request.body must bind caps via model.limit.output or a wire override,
+        // so they remain binding over this refit (CP-097 §17.38).
         const limit =
           refit && figure > 0 && current?.maxTokens !== undefined
-            ? Math.min(current.maxTokens, refit(figure))
+            ? !carried && current.maxTokens === initial
+              ? refit(figure)
+              : Math.min(current.maxTokens, refit(figure))
             : current?.maxTokens
         // These values are already validated; schema constructors would rebuild their request/stop arrays.
         const fitted =

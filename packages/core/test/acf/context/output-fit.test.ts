@@ -1,6 +1,7 @@
 import { expect } from "bun:test"
 import { GenerationOptions, LLMRequest, Message, SystemPart, ToolCallPart, ToolResultPart } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
+import { Venice } from "@opencode/ai/providers/venice"
 import { compileRequest } from "@opencode/ai/testing"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextFigure } from "@opencode/core/acf/context/figure"
@@ -44,7 +45,7 @@ const messages = () => [
   Message.user("Continue"),
 ]
 
-const setup = Effect.fn(function* (override?: number | "remove", owner = true) {
+const setup = Effect.fn(function* (override?: number | "remove", owner = true, target = model) {
   const sessions = yield* Session.Service
   const location = yield* Location.Service
   const db = (yield* Database.Service).db
@@ -85,7 +86,7 @@ const setup = Effect.fn(function* (override?: number | "remove", owner = true) {
     sessionID: f.id,
     parentID: session.parentID,
     agent: ContextFixture.agent,
-    model: model.ref,
+    model: target.ref,
   })
   const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
   const commits = yield* ContextCommit.make(() => Effect.void).pipe(
@@ -110,6 +111,8 @@ const setup = Effect.fn(function* (override?: number | "remove", owner = true) {
     Effect.provideService(SessionModelTransport.Service, transport),
   )
   const estimated = { value: dense.length / 4 }
+  const measured = { value: 0 }
+  const text = { value: undefined as string | undefined }
   const prepare = Effect.fn(function* (
     kind: "primary" | "compaction" | "title" | "generate" = "primary",
     fit?: SessionModelRequest.Input["fit"],
@@ -121,14 +124,14 @@ const setup = Effect.fn(function* (override?: number | "remove", owner = true) {
         ? {
             facts: {
               ...facts(loaded.presentation.revision, f.id),
-              model: model.ref,
+              model: target.ref,
               capacity: {
-                context: 1_000_000,
-                input: 1_000_000,
-                output: 256_000,
+                context: target.limit.context,
+                input: target.limit.context,
+                output: target.limit.output,
                 auto: false,
                 buffer: 0,
-                ceiling: 984_000,
+                ceiling: Math.floor(target.limit.context * 0.984),
               },
             },
             presentation: loaded.presentation,
@@ -141,17 +144,26 @@ const setup = Effect.fn(function* (override?: number | "remove", owner = true) {
     const result = yield* requests[kind]({
       session,
       agent: ContextFixture.agent,
-      model,
+      model: target,
       system: [],
-      messages: messages(),
-      inputTokens: { measured: 0, estimated: estimated.value },
+      messages: text.value === undefined ? messages() : [Message.user(text.value)],
+      inputTokens: { measured: measured.value, estimated: estimated.value },
       context,
       fit,
       notices: { requestOnly: "allow", source: "user" },
     })
     return { result, compiled: yield* compileRequest(result.request), context }
   })
-  return { ...f, projection, projected, notified, estimated, prepare, figures, preparation }
+  return { ...f, projection, projected, notified, estimated, measured, text, prepare, figures, preparation }
+})
+
+const ordinary = Effect.fn(function* (override?: number | "remove", owner = true, target = model) {
+  const f = yield* setup(override, owner, target)
+  f.text.value = "word ".repeat(80_000)
+  f.estimated.value = f.text.value.length / 4
+  f.measured.value = 850_000
+  f.projection.figure = f.measured.value + f.estimated.value
+  return f
 })
 
 it.effect("Q-AU dense projection refits before prepared and the real provider compiler", () =>
@@ -246,14 +258,12 @@ for (const sample of [
   { name: "infinity", figure: Infinity },
   { name: "negative infinity", figure: -Infinity },
   { name: "negative", figure: -1 },
-  { name: "higher refit", figure: 100, estimate: 800_000 },
 ])
   it.effect(`Q-AU ${sample.name} preserves request and provider bytes`, () =>
     Effect.gen(function* () {
       const f = yield* setup()
       f.projection.figure = sample.figure
       f.projection.unavailable = sample.unavailable ?? false
-      f.estimated.value = sample.estimate ?? f.estimated.value
       if (sample.unavailable) yield* f.figures.set(f.id, { figure: 925_240, limit: 1_000_000, status: "active" })
       const stock = yield* f.prepare("primary", undefined, false)
       const actual = yield* f.prepare()
@@ -261,12 +271,6 @@ for (const sample of [
       expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(stock.result.request))
       expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
       expect(f.notified[0]).toBe(actual.result.request)
-      if (sample.estimate) {
-        expect(actual.result.request.generation?.maxTokens).toBe(70_000)
-        expect(SessionModelRequest.outputLimit(model.limit, { measured: sample.figure, estimated: 0 }, 0.01)).toBe(
-          256_000,
-        )
-      }
     }),
   )
 
@@ -321,3 +325,162 @@ for (const override of [undefined, 20_000, "remove"] as const)
       expect(second.result.rerender).toBeUndefined()
     }),
   )
+
+it.effect("Q-AU2 restores the porter's ordinary-text reply room before prepared and compilation", () =>
+  Effect.gen(function* () {
+    const f = yield* ordinary()
+    const actual = yield* f.prepare()
+    expect(f.estimated.value).toBe(100_000)
+    expect(f.projection.figure).toBe(950_000)
+    expect(f.projected).toHaveLength(1)
+    expect(f.projected[0]!.messages[0]!.content[0]).toMatchObject({ type: "text", text: f.text.value })
+    expect(f.projected[0]!.generation?.maxTokens).toBe(25_000)
+    const limit = SessionModelRequest.outputLimit(model.limit, { measured: f.projection.figure, estimated: 0 }, 0.01)
+    expect(limit).toBe(40_000)
+    expect(limit - 25_000).toBe(0.15 * f.estimated.value)
+    expect(actual.result.request.generation?.maxTokens).toBe(limit)
+    expect(actual.compiled.body).toMatchObject({ max_completion_tokens: limit })
+    expect(f.notified).toEqual([actual.result.request])
+    expect(f.notified[0]).toBe(actual.result.request)
+    expect(actual.result.request.messages).toBe(f.projected[0]!.messages)
+    expect(actual.result.request.system).toBe(f.projected[0]!.system)
+    expect(actual.result.request).toBeInstanceOf(LLMRequest)
+    expect(actual.result.request.generation).toBeInstanceOf(GenerationOptions)
+    expect(actual.result.event.options.maxTokens).toBe(25_000)
+    expect(actual.result.rerender).toBeUndefined()
+  }),
+)
+
+it.effect("Q-AU2 raises the unchanged default to a higher owner fit", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    f.estimated.value = 800_000
+    f.projection.figure = 100
+    const actual = yield* f.prepare()
+    expect(f.projected[0]!.generation?.maxTokens).toBe(70_000)
+    expect(actual.result.request.generation?.maxTokens).toBe(256_000)
+    expect(actual.compiled.body).toMatchObject({ max_completion_tokens: 256_000 })
+    expect(f.notified[0]).toBe(actual.result.request)
+  }),
+)
+
+for (const sample of [
+  { name: "hook-lowered", override: 20_000, expected: 20_000 },
+  { name: "hook-lowered further", override: 20_000, figure: 975_000, expected: 15_000 },
+  { name: "hook-raised", override: 50_000, expected: 40_000 },
+  { name: "carried exactly equal to fitted", fit: { maxTokens: 25_000 }, expected: 25_000 },
+  { name: "carried above owner fit", fit: { maxTokens: 50_000 }, expected: 40_000 },
+  { name: "hook-removed", override: "remove" as const, expected: undefined },
+  { name: "carried removal", fit: { maxTokens: undefined }, expected: undefined },
+  { name: "accepted exactly-equal hook", override: 25_000, expected: 40_000 },
+])
+  it.effect(`Q-AU2 preserves ${sample.name} semantics`, () =>
+    Effect.gen(function* () {
+      const f = yield* ordinary(sample.override)
+      f.projection.figure = sample.figure ?? f.projection.figure
+      const actual = yield* f.prepare("primary", sample.fit)
+      const current =
+        sample.override !== undefined
+          ? sample.override === "remove"
+            ? undefined
+            : sample.override
+          : sample.fit !== undefined
+            ? sample.fit.maxTokens
+            : 25_000
+      expect(f.projected[0]!.generation?.maxTokens).toBe(current)
+      expect(actual.result.event.options.maxTokens).toBe(current)
+      expect(actual.result.request.generation?.maxTokens).toBe(sample.expected)
+      expect(f.notified[0]).toBe(actual.result.request)
+      if (sample.expected !== undefined)
+        expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.expected })
+      if (sample.expected === undefined)
+        expect(JSON.parse(JSON.stringify(actual.compiled.body))).not.toHaveProperty("max_completion_tokens")
+    }),
+  )
+
+for (const sample of [
+  { name: "no owner", owner: false },
+  { name: "zero", figure: 0 },
+  { name: "no answer despite cached figure", unavailable: true },
+  { name: "compaction", kind: "compaction" as const },
+])
+  it.effect(`Q-AU2 ordinary-text ${sample.name} keeps stock request and compiler bytes`, () =>
+    Effect.gen(function* () {
+      const f = yield* ordinary(undefined, sample.owner ?? true)
+      f.projection.figure = sample.figure ?? f.projection.figure
+      f.projection.unavailable = sample.unavailable ?? false
+      if (sample.unavailable) yield* f.figures.set(f.id, { figure: 950_000, limit: 1_000_000, status: "active" })
+      const stock = yield* f.prepare(sample.kind ?? "primary", undefined, false)
+      const actual = yield* f.prepare(sample.kind ?? "primary")
+      expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(stock.result.request))
+      expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
+    }),
+  )
+
+for (const sample of [
+  { name: "32K fallback", context: 50_000, output: 0, estimate: 16_000, fitted: 31_100, requested: 32_000 },
+  { name: "256K maximum", context: 350_000, output: 500_000, estimate: 90_000, fitted: 243_000, requested: 256_000 },
+])
+  it.effect(`Q-AU2 default replacement obeys the ${sample.name}`, () =>
+    Effect.gen(function* () {
+      const target = SessionRunnerModel.resolved(model.model, {
+        capabilities: model.capabilities,
+        cost: [],
+        limit: { context: sample.context, output: sample.output },
+      })
+      const f = yield* ordinary(undefined, true, target)
+      f.text.value = "word ".repeat((sample.estimate * 4) / 5)
+      f.estimated.value = f.text.value.length / 4
+      f.measured.value = 0
+      f.projection.figure = sample.estimate
+      const actual = yield* f.prepare()
+      expect(f.projected[0]!.generation?.maxTokens).toBe(sample.fitted)
+      expect(Math.floor(sample.context * 0.99) - sample.estimate).toBeGreaterThan(sample.requested)
+      expect(actual.result.request.generation?.maxTokens).toBe(sample.requested)
+      expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.requested })
+      expect(f.notified[0]).toBe(actual.result.request)
+    }),
+  )
+
+it.effect("Q-AU2 keeps an effective Venice wire cap when generation rises past it", () =>
+  Effect.gen(function* () {
+    const target = SessionRunnerModel.resolved(
+      Venice.model("synthetic", { apiKey: "synthetic", maxCompletionTokens: 12_000 }),
+      { capabilities: model.capabilities, cost: [], limit: { context: 100_000, output: 32_000 } },
+    )
+    const f = yield* ordinary(undefined, true, target)
+    f.text.value = "word ".repeat(12_800)
+    f.estimated.value = f.text.value.length / 4
+    f.measured.value = 70_000
+    f.projection.figure = 86_000
+    const actual = yield* f.prepare()
+    expect(f.projected[0]!.generation?.maxTokens).toBe(10_600)
+    expect(actual.result.request.generation?.maxTokens).toBe(13_000)
+    expect(actual.compiled.body).toMatchObject({ max_completion_tokens: 12_000 })
+    expect(f.notified[0]).toBe(actual.result.request)
+  }),
+)
+
+it.effect("Q-AU2 floor reload replaces the new default without carrying the old owner fit", () =>
+  Effect.gen(function* () {
+    const f = yield* ordinary()
+    f.projection.overTrigger = true
+    const first = yield* f.prepare()
+    expect(first.result.rerender?.floor.accepted).toBe("commit")
+    expect(first.result.rerender?.fit).toBeUndefined()
+    expect(first.result.request.generation?.maxTokens).toBe(25_000)
+    expect(f.notified).toEqual([])
+    f.text.value = "word ".repeat(72_000)
+    f.estimated.value = f.text.value.length / 4
+    f.projection.figure = 940_000
+    f.projection.overTrigger = false
+    const second = yield* f.prepare("primary", first.result.rerender?.fit)
+    expect(f.projected).toHaveLength(2)
+    expect(f.projected[1]!.generation?.maxTokens).toBe(36_500)
+    expect(second.result.request.generation?.maxTokens).toBe(50_000)
+    expect(second.compiled.body).toMatchObject({ max_completion_tokens: 50_000 })
+    expect(f.notified).toEqual([second.result.request])
+    expect(f.notified[0]).toBe(second.result.request)
+    expect(second.result.rerender).toBeUndefined()
+  }),
+)

@@ -420,8 +420,13 @@ export const layer = Layer.effect(
       const observation =
         kind === "primary" && input.context
           ? yield* Option.isSome(contextPreparation)
-              ? contextPreparation.value.observe(input.context, request, sources, (measured) =>
-                  outputLimit(model.limit, { measured, estimated: 0 }, WINDOW_HEADROOM),
+              ? contextPreparation.value.observe(
+                  input.context,
+                  request,
+                  sources,
+                  (measured) => outputLimit(model.limit, { measured, estimated: 0 }, WINDOW_HEADROOM),
+                  fitted,
+                  input.fit !== undefined,
                 )
               : Effect.die("Managed request requires ContextPrepare.Service")
           : undefined
