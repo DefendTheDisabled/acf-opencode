@@ -1115,6 +1115,26 @@ export async function runControls() {
     sources: new Map(),
   }
   {
+    // The fake forwards Projection; it has no maxTokens fitting model or Projection decoder.
+    const separate: promise.Projection = { figure: 1024, overTrigger: false, outputBudget: "separate" }
+    const ordinary: promise.Projection = { figure: 1024, overTrigger: false }
+    const projection = createFake(rows, { sessionID: SESSION })
+    const owner = scripted({
+      project: [
+        { kind: "return", value: separate },
+        { kind: "return", value: ordinary },
+      ],
+    })
+    await projection.domain.register(owner.registration)
+    await projection.drive.enroll(facts())
+    for (const expected of [separate, ordinary]) {
+      const returned = await projection.drive.project(project)
+      equal(returned, expected, "Q-AX project answer passes through with an optional separate output budget")
+      equal(JSON.parse(JSON.stringify(returned)), expected, "Q-AX answer survives a JSON round trip")
+    }
+    passed.push("Q-AX separate output budget passes through project and JSON; the absent-field answer is unchanged")
+  }
+  {
     equal(shared.HOOK_BUDGETS.prepared, 25, "the real prepared wait budget is 25 ms")
     const observation = createFake(rows, { sessionID: SESSION })
     const owner = scripted({

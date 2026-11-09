@@ -89,7 +89,9 @@ export interface OwnerHooks {
   /** The figure is the owner's measured claim about the size of the final request.
    * For a primary request Core also fits the output limit to it: when `maxTokens` is still Core's default,
    * Core replaces it with the limit this figure leaves (1% window headroom, never above the model's requested output);
-   * a hook's value is only lowered, and a removed limit stays removed.
+   * with a finite, positive figure and outputBudget: "separate", it instead fits to the requested output without
+   * subtracting input (see Projection.outputBudget). A hook's value and a carried fit are only lowered,
+   * and a removed limit stays removed.
    * An under-count is the owner's responsibility: on a provider that rejects input plus output past the window
    * it surfaces as a rejection and the late round, never as a silent overrun.
    * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
