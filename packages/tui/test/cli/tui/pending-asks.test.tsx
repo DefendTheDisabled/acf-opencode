@@ -135,6 +135,44 @@ test("off: no asks list, and no other session's questions are read", async () =>
   expect(state.requests).not.toContain("/api/session/ses_peer/permission")
 })
 
+// ISC 106 condition 1 / §4 row 1 (B4 off): what the asks list adds is reads of other sessions' questions, and only
+// with it on. Connect, then a reconnect, recording every request: off (the key absent, or false) and on make the same
+// requests except those about a session outside this view's family, and off makes none of those.
+const family = new Set(["ses_view", "ses_mine"])
+/** A read of the questions (permission or form requests) of a session outside the view's family. */
+const outside = (pathname: string) => {
+  const match = /^\/api\/session\/([^/]+)\/(permission|form)$/.exec(pathname)
+  return match !== null && !family.has(match[1]!)
+}
+async function recorded(asks: boolean | undefined) {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, ...(asks === undefined ? {} : { session: { pending_asks: asks } }) },
+    args: { sessionID: "ses_view" },
+    fetch: server(state),
+  })
+  await app.waitForFrame((value) => value.includes("mine.txt"), { maxPasses: 200 })
+  await Bun.sleep(300)
+  const streams = () => state.requests.filter((pathname) => pathname === "/api/event").length
+  expect(streams()).toBe(1)
+  app.events.disconnect()
+  for (let pass = 0; pass < 200 && streams() < 2; pass++) await Bun.sleep(25)
+  expect(streams()).toBe(2)
+  await Bun.sleep(500)
+  return state.requests.toSorted()
+}
+
+test("off: connect and reconnect make the same requests as on, less the reads of other sessions' questions", async () => {
+  const absent = await recorded(undefined)
+  const off = await recorded(false)
+  const on = await recorded(true)
+  expect(off).toEqual(absent)
+  expect(off.filter(outside)).toEqual([])
+  expect(on.filter((pathname) => !outside(pathname))).toEqual(off)
+  // The positive control: with the list on, the other session's questions are read, at connect and again after.
+  expect(on.filter((pathname) => pathname === "/api/session/ses_peer/permission").length).toBeGreaterThanOrEqual(2)
+})
 test("off: a child's question shown before its tool call has synced names only what the request carries", async () => {
   // Native, with Interlink and the asks list off: the root view prompts its child's question while the child's call
   // is not yet in this client (its messages are empty here). Upstream rendered an invented "General Subagent".

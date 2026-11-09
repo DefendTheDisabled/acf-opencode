@@ -70,6 +70,7 @@ import { useConnected } from "./component/use-connected"
 import { DialogMcp } from "./component/dialog-mcp"
 import { DialogUsage } from "./component/usage"
 import { DialogStatus } from "./component/dialog-status"
+import { DialogUserName } from "./component/dialog-user-name"
 import { DialogConfig } from "./component/dialog-config"
 import { DialogDebug } from "./component/dialog-debug"
 import { DialogPair } from "./component/dialog-pair"
@@ -1098,6 +1099,15 @@ function App() {
         slash: { name: "status" },
         run: () => {
           dialog.replace(() => <DialogStatus />)
+        },
+        category: "System",
+      },
+      // ACF CP-ocp-104 2.2 (Sean, feedback 1): the name the Interlink marker gives this terminal's input.
+      {
+        name: "opencode.user_name",
+        title: "Set user name",
+        run: () => {
+          dialog.replace(() => <DialogUserName />)
         },
         category: "System",
       },
