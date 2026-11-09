@@ -13,7 +13,7 @@ import { tmpdir } from "./fixture/tmpdir"
 
 const source = (id: string): V1Database.Source => ({
   session: V1History.session({ id: SessionSchema.ID.make(id), metadata: { preserved: id } }),
-  messages: [V1History.user(`msg_${id}_u`, 1), V1History.assistant(`msg_${id}_a`, 2)],
+  messages: [V1History.user(`msg_${id}_u`, 1, { extra: "fixture omission" }), V1History.assistant(`msg_${id}_a`, 2)],
   parts: [
     V1History.part(`part_${id}_u`, `msg_${id}_u`, { type: "text", text: `original ${id}` }),
     V1History.part(`part_${id}_a`, `msg_${id}_a`, { type: "text", text: `answer ${id}` }),
@@ -59,8 +59,8 @@ describe("CP106 context-session re-import preflight", () => {
             sql`UPDATE event_sequence SET seq = 90, owner_id = 'preserved' WHERE aggregate_id = 'ses_target'`,
           )
           yield* db.run(sql`INSERT INTO _acf_context_session
-          (session_id, owner, owner_source, schema_version, api_version, revision, state_version, state, template, enrolled_seq)
-          VALUES ('ses_target', ${owner}, 'fixture', 1, 1, 90, 2, '{"saved":true}', '{"emit":false}', 42)`)
+          (session_id, owner, owner_source, handover_id, schema_version, api_version, revision, state_version, state, template, enrolled_seq)
+          VALUES ('ses_target', ${owner}, 'fixture', 'msg_ses_target_u', 1, 1, 90, 2, '{"saved":true}', '{"emit":false}', 42)`)
           yield* db.run(sql`INSERT INTO _acf_context_commit
           (session_id, revision, author_kind, author_message_id, author_seq, delta, delta_stale, normalized)
           VALUES ('ses_target', 90, 'import', 'msg_ses_target_a', 41, '{"value":"preserve"}', 0, '[]')`)
@@ -74,17 +74,19 @@ describe("CP106 context-session re-import preflight", () => {
             sql`UPDATE part SET data = json_set(data, '$.text', 'updated source') WHERE session_id IN ('ses_target', 'ses_other')`,
           )
           const before = yield* protectedRows(db, "ses_target")
+          const prior = yield* report(db, "ses_target")
+          expect(prior.counts["unknown-message-field"]).toBe(1)
           yield* reset(db)
           yield* V1Migration.run()
           expect(yield* protectedRows(db, "ses_target")).toEqual(before)
           expect(yield* report(db, "ses_target")).toEqual({
             version: 1,
             source: { messages: 2, parts: 2 },
-            output: 0,
-            counts: { "context-session-reimport-refused": 1 },
-            examples: [{ reason: "context-session-reimport-refused" }],
-            total: 1,
-            attention: 1,
+            output: prior.output,
+            counts: { ...prior.counts, "context-session-reimport-refused": 1 },
+            examples: [...prior.examples, { reason: "context-session-reimport-refused" }],
+            total: prior.total + 1,
+            attention: prior.attention + 1,
             truncated: false,
           })
           expect(
@@ -159,6 +161,49 @@ describe("CP106 context-session re-import preflight", () => {
         ).toEqual({ text: "allowed target" })
         expect((yield* report(db, "ses_target")).counts["context-session-reimport-refused"]).toBeUndefined()
         expect((yield* report(db, "ses_foreign")).counts["context-session-reimport-refused"]).toBe(1)
+      }),
+    )
+  })
+
+  test.each(["missing", "invalid"])("handles a %s prior diagnostic without rewriting context", async (kind) => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "legacy.sqlite")
+    await V1Database.build(file, tmp.path, [source("ses_target")])
+    await V1Database.run(
+      file,
+      tmp.path,
+      Effect.gen(function* () {
+        const db = (yield* Database.Service).db
+        yield* V1Migration.run()
+        yield* db.run(sql`INSERT INTO _acf_context_session (session_id, owner, schema_version, api_version, revision, enrolled_seq)
+          VALUES ('ses_target', 'icm', 1, 1, 90, 42)`)
+        if (kind === "missing") yield* db.run(sql`DELETE FROM kv WHERE key = ${V1Fidelity.reportKey("ses_target")}`)
+        if (kind === "invalid")
+          yield* db.run(
+            sql`UPDATE kv SET value = '{"version":2,"retained":"unknown report"}' WHERE key = ${V1Fidelity.reportKey("ses_target")}`,
+          )
+        const before = yield* protectedRows(db, "ses_target")
+        yield* reset(db)
+        const result = yield* V1Migration.run().pipe(Effect.exit)
+        expect(yield* protectedRows(db, "ses_target")).toEqual(before)
+        if (kind === "missing") {
+          expect(result._tag).toBe("Success")
+          expect(yield* report(db, "ses_target")).toMatchObject({
+            source: { messages: 2, parts: 2 },
+            output: 0,
+            counts: { "context-session-reimport-refused": 1 },
+            attention: 1,
+          })
+        }
+        if (kind === "invalid") {
+          expect(result._tag).toBe("Failure")
+          expect(yield* db.get(sql`SELECT value FROM kv WHERE key = ${V1Fidelity.reportKey("ses_target")}`)).toEqual({
+            value: '{"version":2,"retained":"unknown report"}',
+          })
+          expect(yield* db.get(sql`SELECT value FROM kv WHERE key = 'migration.v1-v2'`)).toEqual({
+            value: '{"phase":"sessions"}',
+          })
+        }
       }),
     )
   })

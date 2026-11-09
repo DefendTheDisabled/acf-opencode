@@ -28,16 +28,23 @@ export function validateReverts(rows: ReadonlyArray<{ readonly id: string; reado
 
 export const reportKey = (id: string) => `migration.v1-v2.report:${id}`
 
-export interface Report {
-  readonly version: 1
-  readonly source: { readonly messages: number; readonly parts: number }
-  readonly output: number
-  readonly counts: Readonly<Record<string, number>>
-  readonly examples: ReadonlyArray<{ readonly reason: string; readonly messageID?: string; readonly partID?: string }>
-  readonly total: number
-  readonly attention: number
-  readonly truncated: boolean
-}
+export const Report = Schema.Struct({
+  version: Schema.Literal(1),
+  source: Schema.Struct({ messages: Schema.Number, parts: Schema.Number }),
+  output: Schema.Number,
+  counts: Schema.Record(Schema.String, Schema.Number),
+  examples: Schema.Array(
+    Schema.Struct({
+      reason: Schema.String,
+      messageID: Schema.optional(Schema.String),
+      partID: Schema.optional(Schema.String),
+    }),
+  ),
+  total: Schema.Number,
+  attention: Schema.Number,
+  truncated: Schema.Boolean,
+})
+export type Report = typeof Report.Type
 export function accounting(messages: number, parts: number, previous?: Report) {
   const counts: Record<string, number> = { ...previous?.counts }
   const examples: Array<{ reason: string; messageID?: string; partID?: string }> = [...(previous?.examples ?? [])]

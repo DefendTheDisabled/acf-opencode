@@ -1043,13 +1043,25 @@ export function run(
                   sql`SELECT session_id FROM _acf_context_session WHERE session_id = ${nextID.id}`,
                 ))
               ) {
+                const stored = yield* tx.get<{ value: string }>(
+                  sql`SELECT value FROM kv WHERE key = ${V1Fidelity.reportKey(nextID.id)}`,
+                )
+                const previous = stored
+                  ? Option.getOrUndefined(Schema.decodeUnknownOption(V1Fidelity.Report)(V1Fidelity.json(stored.value)))
+                  : undefined
+                if (stored && !previous)
+                  return yield* Effect.die(new Error(`Invalid saved V1 conversion report: ${nextID.id}`))
                 const counts = yield* tx.get<{ messages: number; parts: number }>(sql`
                   SELECT (SELECT COUNT(*) FROM message WHERE session_id = ${nextID.id}) AS messages,
                     (SELECT COUNT(*) FROM part WHERE session_id = ${nextID.id}) AS parts
                 `)
-                const accounting = V1Fidelity.accounting(counts!.messages, counts!.parts)
+                const accounting = V1Fidelity.accounting(
+                  previous?.source.messages ?? counts!.messages,
+                  previous?.source.parts ?? counts!.parts,
+                  previous,
+                )
                 accounting.add("context-session-reimport-refused")
-                const report = accounting.finish(0)
+                const report = accounting.finish(previous?.output ?? 0)
                 const value = sql`${JSON.stringify(report)}`
                 yield* tx
                   .insert(KVTable)
