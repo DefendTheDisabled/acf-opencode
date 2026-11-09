@@ -294,8 +294,7 @@ export function transformSession(input: TransformInput): TransformResult {
             )
           : undefined
       if (decoded) {
-        V1Fidelity.part(accounting, row.id, value, decoded, roles.get(row.message_id) === "user")
-        return { row, value: decoded }
+        return { row, value: decoded, raw: value }
       }
       warnings.push({
         reason: "invalid-part",
@@ -309,6 +308,11 @@ export function transformSession(input: TransformInput): TransformResult {
     .filter((item): item is NonNullable<typeof item> => item !== undefined)
     .sort((a, b) => a.row.id.localeCompare(b.row.id))
   const byMessage = Map.groupBy(parts, (item) => item.row.message_id)
+  for (const group of byMessage.values()) {
+    const user = roles.get(group[0]!.row.message_id) === "user"
+    const receipt = user && group.every((part) => part.value.type === "text" && part.value.ignored === true)
+    for (const part of group) V1Fidelity.part(accounting, part.row.id, part.raw, part.value, user, receipt)
+  }
   for (const warning of warnings) accounting.add(warning.reason, warning.messageID, warning.partID)
   const recovery =
     messages.some(
@@ -536,15 +540,35 @@ export function transformSession(input: TransformInput): TransformResult {
             }),
           ]
         }
-        if (owned.length > 0 && owned.every((part) => part.type === "text" && part.ignored === true)) {
-          // Preserve marker/recovery identity without turning ignored internal text into a human prompt.
+        if (
+          owned.length > 0 &&
+          owned.every((part): part is SessionV1.TextPart => part.type === "text" && part.ignored === true)
+        ) {
+          // Q-AT excludes this literal mark from model input/numbering; the original report stays user-visible.
+          const text = owned.map((part) => part.text).join("\n\n")
+          const saved: Record<string, unknown> = {
+            ...owned.reduce<Record<string, unknown>>((all, part) => ({ ...all, ...part.metadata }), {}),
+            ...metadata,
+          }
+          const acf = saved.acf
           accounting.add("ignored-only-user-converted", item.row.id)
           return [
             row(item.row, {
               id: item.row.id,
               type: "synthetic",
-              text: "",
-              ...(Object.keys(metadata).length ? { metadata } : {}),
+              text,
+              description:
+                text
+                  .split(/\r\n|\r|\n/)
+                  .find((line) => line.trim())
+                  ?.trim() || "ICM receipt",
+              metadata: {
+                ...saved,
+                acf: {
+                  ...(typeof acf === "object" && acf !== null && !Array.isArray(acf) ? acf : {}),
+                  userOnly: true,
+                },
+              },
               time: { created: item.row.time_created },
             }),
           ]
@@ -958,6 +982,10 @@ export function run(
       const profileColumn = (yield* db.all<{ name: string }>(sql`SELECT name FROM pragma_table_info('session')`)).some(
         (column) => column.name === "task_model_profile",
       )
+      // Context tables are optional; never initialize them or query per session when absent.
+      const contextTable = yield* db.get<{ name: string }>(
+        sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_acf_context_session'`,
+      )
       const directories = new Map<string, { project: Project.Resolved; path: string } | undefined>()
       let lookupTimedOut = false
       while (true) {
@@ -1032,6 +1060,44 @@ export function run(
                   set: { value: { phase: "sessions", cursor: nextID.id }, time_updated: Date.now() },
                 })
                 .run()
+              // Rewriting messages would cascade away context records but leave revision/state/readings behind.
+              if (
+                contextTable &&
+                (yield* tx.get<{ session_id: string }>(
+                  sql`SELECT session_id FROM _acf_context_session WHERE session_id = ${nextID.id}`,
+                ))
+              ) {
+                const stored = yield* tx.get<{ value: string }>(
+                  sql`SELECT value FROM kv WHERE key = ${V1Fidelity.reportKey(nextID.id)}`,
+                )
+                const previous = stored
+                  ? Option.getOrUndefined(Schema.decodeUnknownOption(V1Fidelity.Report)(V1Fidelity.json(stored.value)))
+                  : undefined
+                if (stored && !previous)
+                  return yield* Effect.logWarning("V1 re-import refused; saved conversion report left untouched", {
+                    sessionID: nextID.id,
+                    reason: "context-session-reimport-refused",
+                    key: V1Fidelity.reportKey(nextID.id),
+                  })
+                const counts = yield* tx.get<{ messages: number; parts: number }>(sql`
+                  SELECT (SELECT COUNT(*) FROM message WHERE session_id = ${nextID.id}) AS messages,
+                    (SELECT COUNT(*) FROM part WHERE session_id = ${nextID.id}) AS parts
+                `)
+                const accounting = V1Fidelity.accounting(
+                  previous?.source.messages ?? counts!.messages,
+                  previous?.source.parts ?? counts!.parts,
+                  previous,
+                )
+                accounting.add("context-session-reimport-refused")
+                const report = accounting.finish(previous?.output ?? 0)
+                const value = sql`${JSON.stringify(report)}`
+                yield* tx
+                  .insert(KVTable)
+                  .values({ key: V1Fidelity.reportKey(nextID.id), value })
+                  .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: Date.now() } })
+                  .run()
+                return report
+              }
               if (projectID !== nextID.project_id)
                 yield* Effect.logWarning("Reassigned V1 session with missing project", {
                   sessionID: nextID.id,

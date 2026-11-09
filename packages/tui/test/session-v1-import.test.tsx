@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import { Identifier } from "@opencode/schema/identifier"
+import { SessionTurn } from "@opencode/util/session-turn"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import { V1History } from "../../core/test/fixture/v1-history"
 import type { SessionMessageInfo } from "@opencode/client/promise"
 import { Timeline } from "../../session-ui/src/timeline/projection"
 import { createSession, sessionHistory } from "../src/mini/session.shared"
+import { reduceSessionRows } from "../src/routes/session/rows"
 import { createAppFixture } from "./fixture/app"
 import { directory, json } from "./fixture/tui-client"
 
@@ -52,12 +55,13 @@ function open(id: string, rows: unknown[], revert?: unknown) {
 }
 
 describe("imported v1 history in the full TUI", () => {
-  test("ignored-only source rows add no Timeline/Mini human turn or prompt-history entry", async () => {
+  test("ignored-only receipts are collapsed user-only rows, expandable without adding a human turn", async () => {
+    const report = "Imported management receipt\nOriginal report body\n  Indented report detail"
     const imported = V1History.transform(
       [V1History.user("msg_typed", 1), V1History.user("msg_ignored", 2)],
       [
         V1History.part("typed", "msg_typed", { type: "text", text: "A typed prompt before an internal carrier" }),
-        V1History.part("ignored", "msg_ignored", { type: "text", text: "Ignored internal content", ignored: true }),
+        V1History.part("ignored", "msg_ignored", { type: "text", text: report, ignored: true }),
       ],
     )
     // Model the typed HTTP boundary: V1History already schema-decodes every actual importer row.
@@ -77,7 +81,65 @@ describe("imported v1 history in the full TUI", () => {
     await using setup = await open(`ses_ignored_${crypto.randomUUID()}`, messages)
     await setup.ready
     const frame = await setup.waitForFrame((value) => value.includes("A typed prompt before an internal carrier"))
-    expect(frame).not.toContain("Ignored internal content")
+    expect(frame).toContain("+ Imported management receipt")
+    expect(frame).not.toContain("Original report body")
+    const lines = frame.split("\n")
+    const at = lines.findIndex((line) => line.includes("+ Imported management receipt"))
+    expect(at).toBeGreaterThanOrEqual(0)
+    await setup.mockMouse.click(lines[at].indexOf("+ Imported management receipt") + 1, at)
+    const expanded = await setup.waitForFrame((value) => value.includes("Original report body"))
+    expect(expanded).toContain("Indented report detail")
+    // Q-AT's real renderer, not importer-owned display logic, supplies this explicit disclosure.
+    expect(frame.replace(/\s+/g, " ")).toContain("User only · not sent to model")
+    expect(expanded.replace(/\s+/g, " ")).toContain("User only · not sent to model")
+  })
+
+  test.each(["medium", "low"] as const)("an imported receipt does not finish active work (%s)", (verbosity) => {
+    const imported = V1History.transform(
+      [
+        V1History.user("msg_prompt", 1_000),
+        V1History.assistant("msg_active", 2_000, { time: { created: 2_000 }, finish: undefined }),
+        V1History.user("msg_receipt", 4_000),
+      ],
+      [
+        V1History.part("prompt", "msg_prompt", { type: "text", text: "Typed prompt" }),
+        V1History.part("thinking", "msg_active", {
+          type: "reasoning",
+          text: "Work in progress",
+          time: { start: 2_000 },
+        }),
+        V1History.part("receipt", "msg_receipt", { type: "text", ignored: true, text: "Receipt\nReport" }),
+      ],
+    )
+    const messages = wire(imported.messages) as SessionMessageInfo[]
+    expect(userOnly(messages[2])).toBe(true)
+    const groups = (rows: SessionMessageInfo[]) =>
+      reduceSessionRows(rows, new Set(), false, verbosity).filter((row) => row.type === "group")
+    expect(groups(messages).map((row) => row.completed)).toEqual([false])
+    expect(groups(messages.slice(0, 2)).map((row) => row.completed)).toEqual([false])
+    // The same row without its mark is an ordinary synthetic input and DOES finish the group.
+    const ordinary = [...messages.slice(0, 2), { ...messages[2], metadata: {} }]
+    expect(userOnly(ordinary[2])).toBe(false)
+    expect(groups(ordinary).map((row) => row.completed)).toEqual([true])
+  })
+
+  test("an imported receipt does not restart the legacy display turn", () => {
+    const imported = V1History.transform(
+      [
+        V1History.user("msg_prompt", 1_000),
+        V1History.assistant("msg_first", 2_000),
+        V1History.user("msg_receipt", 4_000),
+        V1History.assistant("msg_final", 7_000),
+      ],
+      [
+        V1History.part("prompt", "msg_prompt", { type: "text", text: "Typed prompt" }),
+        V1History.part("receipt", "msg_receipt", { type: "text", ignored: true, text: "Receipt\nReport" }),
+      ],
+    )
+    const messages = wire(imported.messages) as SessionMessageInfo[]
+    expect(SessionTurn.duration(messages, messages[3])).toBe(6_001)
+    const ordinary = messages.map((message) => (message.id === "msg_receipt" ? { ...message, metadata: {} } : message))
+    expect(SessionTurn.duration(ordinary, ordinary[3])).toBe(3_001)
   })
 
   test("closure and command are quiet notices; the interruption is the native footer, not an error", async () => {

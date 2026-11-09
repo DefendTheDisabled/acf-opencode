@@ -996,7 +996,12 @@ describe("V1Migration.transformSession", () => {
       ],
     )
     expect(result.messages.map((row) => row.type)).toEqual(["synthetic", "assistant"])
-    expect(result.messages[0].data).toEqual({ text: "", time: { created: 1 } })
+    expect(result.messages[0].data).toEqual({
+      text: "ignored",
+      description: "ignored",
+      metadata: { acf: { userOnly: true } },
+      time: { created: 1 },
+    })
     expect(result.messages[1].data).toMatchObject({ content: [], snapshot: { start: "standalone" } })
     expect(result.watermark).toBe(1)
   })
