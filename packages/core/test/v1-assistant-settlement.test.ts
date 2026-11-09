@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { DateTime, Effect, Schema } from "effect"
+import { sql } from "drizzle-orm"
 import path from "node:path"
 import { Model } from "@opencode/schema/model"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import { settled, validate } from "../src/acf/context/validate"
+import { Database } from "../src/database/database"
 import { V1Migration } from "../src/database/v1-migration"
 import { Session } from "../src/session"
 import { SessionMessage } from "../src/session/message"
@@ -113,6 +116,19 @@ describe("CP106 Q-AV historical assistant settlement", () => {
     expect(record(previous).rejected).toEqual([{ code: "not-settled", record: "historical" }])
   })
 
+  test("a later ignored-only receipt also settles the newest non-note assistant under the specified rule", () => {
+    const source = fixture(false)
+    const result = V1History.transform(
+      [...source.messages, V1History.user("msg_receipt", 4_000)],
+      [...source.parts, V1History.part("receipt", "msg_receipt", { type: "text", text: "ICM receipt", ignored: true })],
+    )
+    expect(userOnly(result.decoded.at(-1)!)).toBe(true)
+    expect(time(interrupted(result.decoded))).toEqual({ created: 2_000, completed: 3_456 })
+    expect(settled(interrupted(result.decoded))).toBe(true)
+    expect(record(result.decoded).rejected).toEqual([])
+    expect(result.report.counts["assistant-interrupted-settled"]).toBe(1)
+  })
+
   test.each([
     V1History.primary,
     V1History.fallback,
@@ -172,7 +188,7 @@ describe("CP106 Q-AV historical assistant settlement", () => {
     expect(result.report.counts["assistant-interrupted-settled"]).toBeUndefined()
   })
 
-  test("real database import and reopen expose a settled target accepted by Core", async () => {
+  test("real database import, reopen and fork preserve the settled target; withdrawal excludes it from a fork", async () => {
     await using tmp = await tmpdir()
     const file = path.join(tmp.path, "legacy.sqlite")
     await V1Database.build(file, tmp.path, [{ session: V1History.session(), ...fixture() }])
@@ -192,6 +208,20 @@ describe("CP106 Q-AV historical assistant settlement", () => {
         expect(time(interrupted(messages))).toEqual({ created: 2_000, completed: 3_456 })
         expect(settled(interrupted(messages))).toBe(true)
         expect(record(messages).rejected).toEqual([])
+        const fork = yield* sessions.fork({ sessionID: V1History.session().id })
+        const copied = yield* sessions.messages({ sessionID: fork.id, order: "asc" })
+        const assistant = copied.filter((message) => message.type === "assistant")
+        expect(assistant).toHaveLength(1)
+        expect(time(assistant[0]!)).toEqual({ created: 2_000, completed: 3_456 })
+        expect(assistant[0]!.content).toEqual(interrupted(messages).content)
+        // Counterfactual old-import data in this disposable database; no production projector is changed.
+        const db = (yield* Database.Service).db
+        yield* db.run(
+          sql`UPDATE session_message SET data = json_remove(data, '$.time.completed') WHERE id = 'msg_interrupted'`,
+        )
+        const previous = yield* sessions.fork({ sessionID: V1History.session().id })
+        const omitted = yield* sessions.messages({ sessionID: previous.id, order: "asc" })
+        expect(omitted.filter((message) => message.type === "assistant")).toEqual([])
       }),
     )
   })
