@@ -406,7 +406,12 @@ export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
 
-export type ConfigExperimentalInterlink = { enabled?: boolean; pair_limit?: number; per_turn?: number }
+export type ConfigExperimentalInterlink = {
+  enabled?: boolean
+  pair_limit?: number
+  per_turn?: number
+  marker?: boolean
+}
 
 export type ConfigExperimentalContentFilterFallback = {
   models: { [x: string]: string }
@@ -5294,7 +5299,10 @@ export type ConfigGetOutput = Array<ConfigEntry>
 
 export type ConfigShellsOutput = Array<ConfigShellOption>
 
-export type ExperimentalConfigUpdateInput = { readonly shell: string | null }
+export type ExperimentalConfigUpdateInput = {
+  readonly shell?: string | null | undefined
+  readonly username?: string | null | undefined
+}
 
 export type ExperimentalConfigUpdateOutput = void
 

@@ -39,6 +39,10 @@ export const Interlink = Schema.Struct({
     description:
       "Tasks and messages one session may send in one turn; later sends in that turn are refused. A per-agent interlink_per_turn overrides it. Default 64.",
   }),
+  marker: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Where Interlink is on, label input that reached a session over HTTP before the model reads it: the terminal's input with the configured username, a script's with its claimed sender, any other program's as unidentified. The input itself is unchanged. Defaults to false.",
+  }),
 }).annotate({ identifier: "ConfigExperimental.Interlink" })
 export type Interlink = typeof Interlink.Type
 
@@ -92,7 +96,7 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   }),
   interlink: Interlink.pipe(optional).annotate({
     description:
-      "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn }. Off unless enabled is true.",
+      "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn, marker }. Off unless enabled is true.",
   }),
   subagent_attached_return: Schema.Boolean.pipe(optional).annotate({
     description:

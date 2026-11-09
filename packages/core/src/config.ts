@@ -575,6 +575,10 @@ export const layer = (options?: Options) =>
 
       const update = Effect.fn("Config.update")(
         function* (patch: Patch) {
+          // ACF CP-ocp-104 2.2: only the keys the patch carries change; `null` removes one. An empty patch writes
+          // nothing and requests no reload.
+          const keys = (["shell", "username"] as const).filter((key) => patch[key] !== undefined)
+          if (keys.length === 0) return
           const directory = initial.global ?? AbsolutePath.make(globalService.config)
           const candidates = ConfigDiscovery.names.map((name) => path.join(directory, name))
           const filepath =
@@ -582,11 +586,15 @@ export const layer = (options?: Options) =>
           const text = (yield* fs.readFileStringSafe(filepath)) ?? "{}\n"
           const updated = yield* Effect.try({
             try: () =>
-              applyEdits(
+              keys.reduce(
+                (current, key) =>
+                  applyEdits(
+                    current,
+                    modify(current, [key], patch[key] ?? undefined, {
+                      formattingOptions: { tabSize: 2, insertSpaces: true },
+                    }),
+                  ),
                 text,
-                modify(text, ["shell"], patch.shell ?? undefined, {
-                  formattingOptions: { tabSize: 2, insertSpaces: true },
-                }),
               ),
             catch: (cause) => new FSUtil.FileSystemError({ method: "config.update", cause }),
           })

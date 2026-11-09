@@ -120,8 +120,13 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   experimental: ConfigExperimental.Info.pipe(optional),
 }) {}
 
+/**
+ * A partial update of the highest-precedence global configuration document (ACF CP-ocp-104 2.2). A key left out is
+ * unchanged; `null` removes it. An empty patch writes nothing.
+ */
 export const Patch = Schema.Struct({
-  shell: Schema.NullOr(Schema.String),
+  shell: Schema.NullOr(Schema.String).pipe(optional),
+  username: Schema.NullOr(Schema.Trim.pipe(Schema.check(Schema.isNonEmpty()))).pipe(optional),
 }).annotate({ identifier: "Config.Patch" })
 export interface Patch extends Schema.Schema.Type<typeof Patch> {}
 
