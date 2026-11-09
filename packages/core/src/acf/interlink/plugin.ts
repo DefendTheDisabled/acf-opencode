@@ -388,18 +388,19 @@ export const Plugin = {
         return yield* fail(InterlinkText.refusal.rawModel(input.agent, aliases))
       if (profiles.length === 0 && input.model_profile !== undefined)
         return yield* fail(InterlinkText.refusal.unprofiled(input.agent))
-      const chosen =
-        profiles.length === 0
+      const choose = (list: typeof profiles) =>
+        list.length === 0
           ? undefined
           : input.model_profile === undefined
-            ? profiles[0]
-            : profiles.find((profile) => profile.alias === input.model_profile)
+            ? list[0]
+            : list.find((profile) => profile.alias === input.model_profile)
+      const profileOf = (picked: ReturnType<typeof choose>): AcfAgentIdentity.Profile =>
+        picked === undefined ? { state: "none" } : { state: "known", alias: picked.alias }
+      const chosen = choose(profiles)
       if (profiles.length > 0 && chosen === undefined)
         return yield* fail(InterlinkText.refusal.noProfile(input.agent, input.model_profile ?? "", aliases))
-      const profile: AcfAgentIdentity.Profile =
-        chosen === undefined ? { state: "none" } : { state: "known", alias: chosen.alias }
       const agent = read.agent.id
-      const resources = InterlinkIdentity.resources(agent, profile)
+      const resources = InterlinkIdentity.resources(agent, profileOf(chosen))
       const label = `agent ${read.agent.id}`
       const projectName = match.project.name ?? match.project.id
       // A task needs a recipient that can return it; refused before the caller is asked anything.
@@ -423,6 +424,17 @@ export const Plugin = {
           { on: now.on, off: InterlinkText.refusal.projectOff(projectName), reachable: now.reachable, label },
           "task",
         )
+        // LC-M02: the agent and profile are chosen again from the fresh read. A resource set other than the one the ask
+        // authorized is refused without a second ask, as an existing session's recheck refuses one; a new model behind
+        // the same alias goes on, on the fresh selection.
+        const fresh = now.read?.state === "ready" ? now.read.profiles : undefined
+        const again = fresh === undefined ? undefined : choose(fresh)
+        if (
+          fresh === undefined ||
+          (fresh.length > 0 && again === undefined) ||
+          InterlinkIdentity.resources(agent, profileOf(again)).join("\n") !== resources.join("\n")
+        )
+          return yield* fail(InterlinkText.refusal.changed)
       }
       // A profiled agent starts on the preflighted profile model (P-3 active); an unprofiled one on the raw model
       // given, checked against what its project serves, or on its native default when none is given.
