@@ -120,7 +120,12 @@ describe("CP092 ignored-only source users", () => {
       ["msg_typed", "user"],
       ["msg_ignored", "synthetic"],
     ])
-    expect(result.messages[1].data).toEqual({ text: "", time: { created: 2 } })
+    expect(result.messages[1].data).toEqual({
+      text: "Ignored source content",
+      description: "Ignored source content",
+      metadata: { acf: { userOnly: true } },
+      time: { created: 2 },
+    })
     const lowered = toLLMMessagesWithSources(result.decoded, V1History.primary)
     expect(lowered.sources).not.toContain("msg_ignored")
     expect(result.report.counts["ignored-only-user-converted"]).toBe(1)
@@ -157,7 +162,11 @@ describe("CP092 ignored-only source users", () => {
       SessionContentFilter.episode({ rows: list, child: true, selected: V1History.primary, apiID: "primary" })
     expect(fold(rows).phase).toBe("none")
     expect(fold(rows.filter((row) => row.id !== "msg_selection")).phase).toBe("child")
-    expect(result.messages.at(-1)).toMatchObject({ id: "msg_selection", type: "synthetic", data: { text: "" } })
+    expect(result.messages.at(-1)).toMatchObject({
+      id: "msg_selection",
+      type: "synthetic",
+      data: { text: "Internal selection", metadata: { acf: { userOnly: true } } },
+    })
   })
 
   test("empty synthetic control rows stay in storage but whitespace and nonempty synthetic text still lower", () => {

@@ -43,6 +43,29 @@ const decide = (rows: CF.Row[], options: { child?: boolean; now?: number; plan?:
     now: options.now ?? 0,
   })
 
+test("Q-AT imported ignored-only switch metadata remains authoritative under the user-only mark", () => {
+  const legacy: CF.Legacy = {
+    version: 1,
+    model: M,
+    ordinary: false,
+    returnable: false,
+    selection: false,
+    taskSelection: false,
+    action: "switch",
+  }
+  const marked = row({ type: "synthetic", metadata: { acf: { userOnly: true }, [CF.LEGACY_KEY]: legacy } })
+  const plain = { ...marked, metadata: { [CF.LEGACY_KEY]: legacy } }
+  expect(fold([marked])).toMatchObject({ switches: 1, phase: "first", serving: true })
+  expect(fold([marked])).toMatchObject(fold([plain]))
+  expect(legacy.returnable).toBe(false)
+  const receipt = row({ type: "synthetic", metadata: { acf: { userOnly: true } } })
+  expect(fold([receipt])).toMatchObject({ switches: 0, phase: "none" })
+  expect(fold([marked, receipt])).toMatchObject({ switches: 1, phase: "first", serving: true })
+  expect(fold([marked, row({ type: "synthetic", metadata: { source: "subagent" } })])).toMatchObject({
+    phase: "returned",
+  })
+})
+
 describe("content-filter configuration", () => {
   test("pairs, retry-only entries and defaults", () => {
     const setting = { models: { "anthropic/opus-5-5": "anthropic/opus-5" }, retry_only: ["anthropic/sonnet-5-5"] }

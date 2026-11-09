@@ -18,6 +18,7 @@ import { ContextInvoke } from "./invoke.js"
 
 export interface EnrollmentInput {
   readonly sessionID: Session.ID
+  readonly parentID: Session.ID | undefined
   readonly agent: Agent.ID
   readonly model: Model.Ref
 }
@@ -68,7 +69,11 @@ export interface Interface {
   readonly allowed: (state: ContextStore.SessionState) => boolean
   /** An external enrollment changes policy inputs even when the session, agent and model stay the same. */
   readonly refresh: (state: EnrollmentResult, sessionID: Session.ID) => void
-  readonly decide: (input: EnrollmentInput, expected?: string) => Effect.Effect<Decision | undefined>
+  readonly decide: (
+    input: EnrollmentInput,
+    expected?: string,
+    enrolling?: boolean,
+  ) => Effect.Effect<Decision | undefined>
   readonly failed: (sessionID: Session.ID) => void
   readonly succeeded: (sessionID: Session.ID) => void
   /** At M1b's pre-render load point, before choosing raw versus presented history. */
@@ -106,10 +111,17 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     failures.clear()
     reasons.clear()
   }
-  const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected) {
+  const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected, enrolling = false) {
     const owner = slot.owner
     if (!owner || (expected !== undefined && expected !== owner.input.owner)) return
     const enrollment = enrollments.get(input.sessionID)
+    const valid = () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment
+    const current = Effect.gen(function* () {
+      if (!valid()) return false
+      // Publication may have committed an import but still be notifying observers before its eager refresh.
+      if (enrolling && expected === undefined) refresh(yield* store.session(input.sessionID), input.sessionID)
+      return valid()
+    })
     const key = JSON.stringify([input.agent, input.model.providerID, input.model.id, input.model.variant])
     const cached = answers.get(input.sessionID)?.get(key)
     const answer =
@@ -118,7 +130,8 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
             sessionID: input.sessionID,
             owner: owner.input.owner,
             hook: "owns",
-            current: () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment,
+            enrolling,
+            current: () => current,
             failed: () => {
               failures.add(input.sessionID)
               reasons.set(input.sessionID, `${owner.input.owner} owns failed; it will be retried on the next load`)
@@ -126,7 +139,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
             succeeded: () => void failures.delete(input.sessionID),
             run: () =>
               owner.input
-                .owns(input.sessionID, input.agent, input.model)
+                .owns(input.sessionID, input.agent, input.model, { parentID: input.parentID })
                 .pipe(
                   Effect.flatMap((answer) =>
                     typeof answer === "boolean"
@@ -136,7 +149,8 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
                 ),
           })
         : Option.some(cached)
-    if (slot.owner !== owner || enrollments.get(input.sessionID) !== enrollment) return
+    if (cached !== undefined && !(yield* current)) return
+    if (!valid()) return
     if (Option.isSome(answer)) {
       const session = answers.get(input.sessionID) ?? new Map<string, boolean>()
       session.set(key, answer.value)
@@ -231,7 +245,9 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
       if (!slot.owner) return
       const state = yield* store.session(input.sessionID)
       refresh(state, input.sessionID)
-      const decision = yield* decide(input, state?.owner)
+      const decision = yield* decide(input, state?.owner, !state?.owner || state.handoverID !== undefined)
+      // An import can enroll while owns is pending. Do not return its obsolete no-owner snapshot as native.
+      if (enrollments.get(input.sessionID) !== state?.enrolledSeq) return yield* store.session(input.sessionID)
       if (!decision || Option.isNone(decision.answer) || !decision.answer.value || !decision.current()) return state
       const owner = decision.owner
       if (!state?.owner || state.handoverID !== undefined || owner.source !== state.ownerSource) {

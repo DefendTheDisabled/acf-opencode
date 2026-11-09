@@ -7,6 +7,7 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { SessionHistory } from "@opencode/core/session/history"
+import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { SessionMessageTable } from "@opencode/core/session/sql"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionStore } from "@opencode/core/session/store"
@@ -93,6 +94,51 @@ const setup = Effect.fn(function* () {
     .run()
   return { ...f, transfer: yield* SessionTransfer.Service, sessions: yield* Session.Service, first, tail }
 })
+
+for (const sanitize of [false, true])
+  it.effect(
+    `Q-AT actual transfer round trip preserves note classification and ordinary synthetic input (sanitize=${sanitize})`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* ContextFixture.seed()
+        const sessions = yield* Session.Service
+        const transfer = yield* SessionTransfer.Service
+        const event = yield* f.bus.publish(SessionEvent.Synthetic, {
+          sessionID: f.id,
+          description: "QAT transfer title",
+          text: "QAT transfer body sentinel",
+          metadata: { acf: { userOnly: true, private: "not safe metadata" }, extra: "not safe either" },
+        })
+        const id = SessionMessage.ID.fromEvent(event.id)
+        const source = yield* transfer.export({ sessionID: f.id, sanitize })
+        const note = source.messages.find((message) => message.id === id)
+        expect(note?.metadata?.acf).toEqual(
+          sanitize ? { userOnly: true } : { userOnly: true, private: "not safe metadata" },
+        )
+        if (sanitize) {
+          expect(note?.metadata).not.toHaveProperty("extra")
+          expect(note).not.toHaveProperty("text", "QAT transfer body sentinel")
+          expect(note).not.toHaveProperty("description", "QAT transfer title")
+        }
+        const original = yield* sessions.get(f.id)
+        const codec = Schema.fromJsonString(SessionTransfer.Data)
+        const data = Schema.decodeUnknownSync(codec)(Schema.encodeSync(codec)(source))
+        yield* sessions.remove(f.id)
+        yield* transfer.import({ data, location: original.location })
+        const raw = yield* f.raw.messages({ sessionID: f.id, order: "asc" })
+        const restored = raw.find((message) => message.id === id)
+        expect(restored?.metadata?.acf).toEqual(note?.metadata?.acf)
+        const view = yield* ContextView.view(f.db, f.id, { presented: false })
+        expect(view.rows.find((row) => row.id === id)).toMatchObject({ userOnly: true })
+        expect(view.rows.find((row) => row.id === id)?.ordinal).toBeUndefined()
+        if (restored?.type !== "synthetic") throw new Error("Expected restored note")
+        const control = raw.find((message) => message.id === SessionMessage.ID.fromEvent(f.first.id))
+        if (control?.type !== "synthetic") throw new Error("Expected ordinary synthetic control")
+        const sent = JSON.stringify(toLLMMessages(raw, f.input.model))
+        expect(sent).not.toContain(restored.text)
+        expect(sent).toContain(control.text)
+      }),
+  )
 
 it.effect("M2 assembly roundtrips M3 records and nonmonotonic map, then forks with correct C-6 label bounds", () =>
   Effect.gen(function* () {

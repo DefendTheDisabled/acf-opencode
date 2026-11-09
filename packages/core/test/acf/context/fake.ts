@@ -1,4 +1,9 @@
-import { CONTEXT_API_FEATURES, CONTEXT_API_VERSION, HOOK_BUDGETS } from "../../../../plugin/src/promise/acf-context.js"
+import {
+  CONTEXT_API_FEATURES,
+  CONTEXT_API_VERSION,
+  HOOK_BUDGETS,
+  userOnly,
+} from "../../../../plugin/src/promise/acf-context.js"
 import type {
   CommitResult,
   CommitView,
@@ -62,6 +67,8 @@ export interface Snapshot {
 }
 export interface FakeOptions {
   readonly sessionID: Session.ID
+  /** Immutable host session metadata, separate from context state and the fork-origin fact. */
+  readonly parentID?: Session.ID
   readonly caller?: string
   readonly snapshot?: Snapshot
   /** Test instrumentation only; real budgets remain HOOK_BUDGETS. */
@@ -101,6 +108,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   const decisions = new Map<string, boolean>()
   const next = () => ++state.clock
   const now = options.now ?? (() => performance.now())
+  const parent = options.parentID
   const active = () => (state.owner ? registry.get(state.owner)?.input : undefined)
   const checkSession = (session: Session.ID) => {
     if (session !== options.sessionID) throw new Error("unknown fake session")
@@ -113,8 +121,9 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   }
   const call = async <T>(
     name: keyof typeof HOOK_BUDGETS,
-    fn: () => Promise<T>,
+    fn: () => T | Promise<T>,
     valid: () => boolean = () => true,
+    late = false,
   ): Promise<T | undefined> => {
     const timer = { id: undefined as ReturnType<typeof setTimeout> | undefined }
     const budget = options.budgets?.[name] ?? HOOK_BUDGETS[name]
@@ -141,6 +150,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     const expired = name === "owns" && result.kind === "returned" && now() - started > budget
     if (result.kind === "timeout" || expired) {
       runtime.warnings.push({ hook: name, budget })
+    }
+    if (result.kind === "timeout" || (expired && !late)) {
       if (name !== "owns" && name !== "preRender" && name !== "prepared") return failure()
       return undefined
     }
@@ -155,7 +166,11 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const range = settings.population ?? { lo: selected.boundary, hi: Number.MAX_SAFE_INTEGER }
       const floor = state.rows.find((row) => row.message.id === state.handoverID)?.seq ?? 0
       return state.rows.filter(
-        (row) => row.seq >= Math.max(floor, range.lo) && row.seq <= range.hi && !selected.skipped.includes(row.seq),
+        (row) =>
+          !userOnly(row.message) &&
+          row.seq >= Math.max(floor, range.lo) &&
+          row.seq <= range.hi &&
+          !selected.skipped.includes(row.seq),
       )
     }
     if (settings.population) return present(state.rows, state.entries, { ...settings, template: state.template })
@@ -230,6 +245,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
             id,
             type: row.message.type,
             keepOnly: protecteds.has(id as SessionMessage.ID),
+            ...(userOnly(row.message) ? { userOnly: true as const } : {}),
             ...(ordinal === undefined ? {} : { ordinal }),
           }
         }),
@@ -274,8 +290,16 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       if (state.handoverID !== undefined) return { ok: false, rejected: [{ code: "handed-over" }] }
       const binding = floor?.bound ?? runtime.bound
       const bound = binding
-        ? state.rows.find((row) => row.message.id === binding)
-        : state.rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)
+        ? state.rows.find(
+            (row) =>
+              row.message.id === binding &&
+              !userOnly(row.message) &&
+              (row.message.type !== "assistant" || row.message.time.completed !== undefined),
+          )
+        : state.rows.findLast(
+            (row) =>
+              !userOnly(row.message) && (row.message.type !== "assistant" || row.message.time.completed !== undefined),
+          )
       const result = validate(input, {
         rows: state.rows,
         entries: state.entries,
@@ -369,19 +393,22 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       for (const registration of registry.values()) {
         const owner = registration.input
         if (state.owner !== undefined && state.owner !== owner.owner) continue
+        const enrollment = state.enrolledSeq
+        const late = state.owner === undefined || state.handoverID !== undefined
         const key = JSON.stringify([registration.generation, facts.sessionID, facts.agent, facts.model])
         const owns = decisions.has(key)
           ? decisions.get(key)
           : await call(
               "owns",
               async () => {
-                const value = await owner.owns(facts.sessionID, facts.agent, facts.model)
+                const value = await owner.owns(facts.sessionID, facts.agent, facts.model, { parentID: parent })
                 if (typeof value !== "boolean") throw new Error("owns must return a boolean")
                 return value
               },
-              () => registry.get(owner.owner) === registration,
+              () => registry.get(owner.owner) === registration && state.enrolledSeq === enrollment,
+              late,
             )
-        if (registry.get(owner.owner) !== registration) return drive.enroll(facts)
+        if (registry.get(owner.owner) !== registration || state.enrolledSeq !== enrollment) return drive.enroll(facts)
         runtime.gate = state.owner === undefined && owns === undefined
         if (owns === undefined) return false
         decisions.set(key, owns)
@@ -612,6 +639,26 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       state.rows = state.rows.map((row) =>
         row.message.id === id && row.message.type === "assistant"
           ? { ...row, message: { ...row.message, time: { ...row.message.time, completed: undefined } } }
+          : row,
+      )
+    },
+    /** Stored-state projection of a terminal assistant update, not full event/usage replay. */
+    complete(id: SessionMessage.ID) {
+      const row = state.rows.find((row) => row.message.id === id)
+      if (
+        row?.message.type !== "assistant" ||
+        row.message.content.some((part) => part.type === "tool" && !["completed", "error"].includes(part.state.status))
+      )
+        throw new Error("Completing requires an assistant with no unfinished tools")
+      state.rows = state.rows.map((row) =>
+        row.message.id === id && row.message.type === "assistant"
+          ? {
+              ...row,
+              message: {
+                ...row.message,
+                time: { ...row.message.time, completed: state.rows.at(-1)!.message.time.created },
+              },
+            }
           : row,
       )
     },

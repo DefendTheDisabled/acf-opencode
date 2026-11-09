@@ -11769,7 +11769,12 @@ for (const probe of ["control", "read", "write"] as const)
           return yield* context.load(selection)
         }
         const serving = yield* context.serving(selection.session)
-        yield* ownership.resolve({ sessionID, agent: selection.agent.id, model: serving.served.ref })
+        yield* ownership.resolve({
+          sessionID,
+          parentID: selection.session.parentID,
+          agent: selection.agent.id,
+          model: serving.served.ref,
+        })
         return yield* context.load(selection)
       }).pipe(Effect.timeoutOption("2 seconds"))
       if (writer) yield* Fiber.join(writer)

@@ -12,8 +12,9 @@ import type {
   ViewOptions,
   ViewRow,
 } from "@opencode/plugin/effect/acf-context"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import type { Database } from "../../database/database.js"
-import { SessionMessageTable } from "../../session/sql.js"
+import { SessionMessageTable, SessionMessageUserOnly } from "../../session/sql.js"
 import { keepOnly } from "./validate.js"
 import { ContextStore } from "./store.js"
 import { ContextLoad } from "./load.js"
@@ -26,15 +27,17 @@ export interface Key {
   readonly seq: number
   readonly type: ViewRow["type"]
   readonly goal?: string
+  readonly userOnly?: true
 }
 
-/** No conversation bodies: only row keys and the two fields that define goal keep-only rows. */
+/** Only keys, the note bit and the fields defining goal keep-only rows; no decoded conversation bodies. */
 export const keys = Effect.fn("ContextView.keys")(function* (db: Database.Interface["db"], sessionID: Session.ID) {
   const rows = yield* db
     .select({
       id: SessionMessageTable.id,
       type: SessionMessageTable.type,
       seq: SessionMessageTable.seq,
+      userOnly: SessionMessageUserOnly,
       source: sql<unknown>`CASE WHEN ${SessionMessageTable.type} IN ('user','synthetic') THEN json_extract(${SessionMessageTable.data}, '$.metadata.source') END`,
       goal: sql<
         string | null
@@ -45,19 +48,24 @@ export const keys = Effect.fn("ContextView.keys")(function* (db: Database.Interf
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  return rows.map((row) => ({
-    id: row.id,
-    type: row.type,
-    seq: row.seq,
-    ...(row.source === "goal" ? { goal: String(JSON.parse(row.goal ?? "null") ?? "") } : {}),
-  }))
+  return rows.map(
+    (row): Key => ({
+      id: row.id,
+      type: row.type,
+      seq: row.seq,
+      ...(row.userOnly === 1 ? { userOnly: true } : {}),
+      ...(row.userOnly !== 1 && row.source === "goal" ? { goal: String(JSON.parse(row.goal ?? "null") ?? "") } : {}),
+    }),
+  )
 })
 
 /** Metadata form of C0's keep-only rule; the fixture gate compares it to keepOnly over actual decoded rows. */
 export function describe(rows: readonly Key[], ordinals: ReadonlyMap<string, number | undefined>): ViewRow[] {
   const protecteds = keepOnly(
     [],
-    rows.flatMap((row) => (row.goal === undefined ? [] : [{ id: row.id, seq: row.seq, goalID: row.goal }])),
+    rows.flatMap((row) =>
+      row.userOnly || row.goal === undefined ? [] : [{ id: row.id, seq: row.seq, goalID: row.goal }],
+    ),
   )
   return rows.map((row) => ({
     id: row.id,
@@ -66,7 +74,8 @@ export function describe(rows: readonly Key[], ordinals: ReadonlyMap<string, num
     keepOnly:
       ["system", "agent-switched", "model-switched", "location-switched", "compaction"].includes(row.type) ||
       protecteds.has(row.id),
-    ...(ordinals.get(row.id) === undefined ? {} : { ordinal: ordinals.get(row.id)! }),
+    ...(row.userOnly ? { userOnly: true as const } : {}),
+    ...(row.userOnly || ordinals.get(row.id) === undefined ? {} : { ordinal: ordinals.get(row.id)! }),
   }))
 }
 
@@ -117,15 +126,17 @@ export const view = Effect.fn("ContextView.view")(function* (
           records.filter((row) => row.kind === "carrier").map((row) => [`ctx_${row.id}`, row.anchorSeq!]),
         )
         const rows = shown
-          ? shown.entries.map(
-              (entry): ViewRow =>
-                stored.get(entry.message.id) ?? {
-                  id: entry.message.id,
-                  type: entry.message.type,
-                  seq: carriers.get(entry.message.id) ?? entry.seq,
-                  keepOnly: false,
-                },
-            )
+          ? shown.entries
+              .filter((entry) => !userOnly(entry.message))
+              .map(
+                (entry): ViewRow =>
+                  stored.get(entry.message.id) ?? {
+                    id: entry.message.id,
+                    type: entry.message.type,
+                    seq: carriers.get(entry.message.id) ?? entry.seq,
+                    keepOnly: false,
+                  },
+              )
           : described
         const population =
           options.boundary === undefined
@@ -161,7 +172,7 @@ export const bodies = Effect.fn("ContextView.bodies")(function* (
   if (options.presented) {
     const shown = yield* SessionHistory.loadPresented(db, sessionID, options.boundary)
     const selected = ids === undefined ? undefined : new Set<string>(ids)
-    return selected ? shown.filter((message) => selected.has(message.id)) : shown
+    return shown.filter((message) => !userOnly(message) && (selected === undefined || selected.has(message.id)))
   }
   return yield* db
     .transaction(() =>

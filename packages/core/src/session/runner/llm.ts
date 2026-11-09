@@ -152,7 +152,12 @@ const layer = Layer.effect(
                         yield* plugins.awaitActivation
                         const selected = yield* context.select(sessionID)
                         const model = yield* context.resolveServing(selected.session)
-                        return yield* ownership.resolve({ sessionID, agent: selected.agent.id, model: model.ref })
+                        return yield* ownership.resolve({
+                          sessionID,
+                          parentID: selected.session.parentID,
+                          agent: selected.agent.id,
+                          model: model.ref,
+                        })
                       }),
                     ).pipe(Effect.exit)
                     yield* bus.publishAll([
@@ -324,6 +329,7 @@ const layer = Layer.effect(
       const serving = prepared ?? (yield* context.serving(selection.session))
       yield* ownership.resolve({
         sessionID: selection.session.id,
+        parentID: selection.session.parentID,
         agent: selection.agent.id,
         model: serving.served.ref,
         resumed,
@@ -742,7 +748,8 @@ export const settleStaleTools = Effect.fn("SessionRunner.settleStaleTools")(func
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
 ) {
-  for (const message of yield* store.staleTools(sessionID)) {
+  const scan = yield* store.prepareStaleTools(sessionID)
+  for (const message of scan.messages) {
     if (message.type !== "assistant") continue
     for (const tool of message.content) {
       if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
@@ -763,6 +770,7 @@ export const settleStaleTools = Effect.fn("SessionRunner.settleStaleTools")(func
       })
     }
   }
+  yield* scan.complete
 })
 
 /**

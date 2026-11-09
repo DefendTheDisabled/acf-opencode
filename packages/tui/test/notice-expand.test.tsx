@@ -17,7 +17,7 @@ const body = [
   "Last line of the notice text.",
 ]
 
-async function start(width: number, settings: Record<string, any>) {
+async function start(width: number, settings: Record<string, any>, extra: readonly Record<string, unknown>[] = []) {
   const state = await tmpdir()
   const setup = await createTestRenderer({ width, height: 30, kittyKeyboard: true })
   await setup.renderer.setupTerminal()
@@ -42,6 +42,7 @@ async function start(width: number, settings: Record<string, any>) {
       time: { created: 1 },
     },
     { id: "notice-1", type: "synthetic", text: "Plain notice", description: "Plain notice", time: { created: 2 } },
+    ...extra,
     { id: "user-1", type: "user", text: "After the notices", time: { created: 3 } },
   ]
   const calls = createFetch((url) => {
@@ -176,6 +177,71 @@ test("session.notices show opens every notice, and its key toggles the setting",
     app.setup.mockInput.pressKey("F8")
     await app.setup.waitForFrame((frame) => frame.includes("Last line of the notice text."))
     expect(settings.session.notices).toBe("show")
+  } finally {
+    await app.stop()
+  }
+})
+
+const receipt = {
+  id: "note",
+  type: "synthetic",
+  description: "Management receipt",
+  text: "Management report\nSecond line\nLast receipt line.",
+  metadata: { acf: { userOnly: true } },
+  time: { created: 2.5 },
+}
+const disclosure = "User only · not sent to model"
+const readable = (frame: string) => frame.replace(/\s+/g, " ")
+
+test.each([100, 44, 30])("Q-AT explicit note marker survives collapse, expansion and width %s", async (width) => {
+  const app = await start(width, { animations: false, tabs: { mode: "off" } }, [receipt])
+  try {
+    await app.setup.waitForFrame((frame) => frame.includes("After the notices"))
+    await app.setup.waitForVisualIdle()
+    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(app.setup.captureCharFrame()).not.toContain("Last receipt line.")
+    await app.click("Management receipt")
+    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(app.setup.captureCharFrame()).toContain("Last receipt line.")
+    await app.click("Management receipt", 6)
+    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(app.setup.captureCharFrame()).not.toContain("Last receipt line.")
+    expect(app.lines().filter((line) => line.includes("User only"))).toHaveLength(1)
+    expect(app.lines().find((line) => line.includes("Plain notice"))).not.toContain("User only")
+  } finally {
+    await app.stop()
+  }
+})
+
+test("Q-AT notices show preference opens a note without losing its marker", async () => {
+  const settings = {
+    animations: false,
+    tabs: { mode: "off" },
+    session: { notices: "show" },
+    keybinds: { "session.toggle.notices": "f8" },
+  }
+  const app = await start(100, settings, [receipt])
+  try {
+    await app.setup.waitForFrame((frame) => frame.includes("Last receipt line."))
+    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    app.setup.mockInput.pressKey("F8")
+    await app.setup.waitForFrame((frame) => frame.includes("+ Management receipt"))
+    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(app.setup.captureCharFrame()).not.toContain("Last receipt line.")
+  } finally {
+    await app.stop()
+  }
+})
+
+test("Q-AT a single-line note still states its audience without changing ordinary notices", async () => {
+  const app = await start(100, { animations: false, tabs: { mode: "off" } }, [
+    { ...receipt, text: receipt.description },
+  ])
+  try {
+    await app.setup.waitForFrame((frame) => frame.includes("After the notices"))
+    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(app.setup.captureCharFrame()).not.toContain("+ Management receipt")
+    expect(app.lines().find((line) => line.includes("Plain notice"))).not.toContain("User only")
   } finally {
     await app.stop()
   }

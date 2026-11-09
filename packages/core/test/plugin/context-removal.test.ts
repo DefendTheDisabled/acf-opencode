@@ -129,7 +129,12 @@ const prepare = Effect.fn(function* (source: string | undefined) {
     plugins,
     store,
     resolve: () =>
-      resolution.resolve({ sessionID: session.id, agent: ContextFixture.agent, model: ContextFixture.model }),
+      resolution.resolve({
+        sessionID: session.id,
+        parentID: session.parentID,
+        agent: ContextFixture.agent,
+        model: ContextFixture.model,
+      }),
     rows: () => sessions.messages({ sessionID: session.id, order: "asc" }),
   }
 })

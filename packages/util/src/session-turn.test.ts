@@ -6,6 +6,7 @@ type Message = {
   type: string
   time: { created: number; streamed?: number; completed?: number }
   tokens?: { output: number; reasoning: number }
+  metadata?: unknown
 }
 
 test("measures turn duration from the user prompt across assistant steps", () => {
@@ -97,6 +98,49 @@ test("measures a marker-era turn from its first prompt across steers", () => {
   expect(SessionTurn.tokensPerSecond(messages, final)).toBe(15)
   expect(SessionTurn.duration(messages, final, { index: 6, legacy: true })).toBe(2_500)
   expect(SessionTurn.tokensPerSecond(messages, final, { index: 6, legacy: true })).toBe(20)
+})
+
+test("Q-AT a note never resets legacy footer duration or splits its throughput", () => {
+  const first = step("first", { created: 2_000, streamed: 4_000, completed: 4_500 }, 10)
+  const final = step("final", { created: 8_000, streamed: 9_000, completed: 10_000 }, 30)
+  const note: Message = {
+    type: "synthetic",
+    id: "note",
+    metadata: { acf: { userOnly: true } },
+    time: { created: 5_000 },
+  }
+  const messages = [input("prompt", 1_000), first, note, final]
+  expect(SessionTurn.duration(messages, final)).toBe(9_000)
+  expect(SessionTurn.duration(messages, final, { index: 3, legacy: true })).toBe(9_000)
+  expect(SessionTurn.tokensPerSecond(messages, final)).toBe(40 / 3)
+})
+
+test("Q-AT a note before the real prompt does not start a marker-era display turn", () => {
+  const note: Message = {
+    type: "synthetic",
+    id: "note",
+    metadata: { acf: { userOnly: true } },
+    time: { created: 2_000 },
+  }
+  const final = step("final", { created: 8_000, streamed: 9_000, completed: 10_000 }, 30)
+  const messages = [{ type: "idle", id: "idle", time: { created: 0 } }, note, input("prompt", 4_000), final]
+  expect(SessionTurn.duration(messages, final)).toBe(6_000)
+  expect(SessionTurn.duration(messages, final, { index: 3, legacy: false })).toBe(6_000)
+})
+
+test("Q-AT ordinary synthetic and non-synthetic literal-mark inputs still start turns", () => {
+  const final = step("final", { created: 8_000, completed: 10_000 })
+  for (const mark of [undefined, false, "true", 1]) {
+    const notice: Message = {
+      type: "synthetic",
+      id: "ordinary",
+      metadata: { acf: { userOnly: mark } },
+      time: { created: 5_000 },
+    }
+    expect(SessionTurn.duration([input("prompt", 1_000), notice, final], final)).toBe(5_000)
+  }
+  const prompt: Message = { ...input("real", 6_000), metadata: { acf: { userOnly: true } } }
+  expect(SessionTurn.duration([input("old", 1_000), prompt, final], final)).toBe(4_000)
 })
 
 function input(id: string, created: number): Message {

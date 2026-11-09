@@ -11,6 +11,7 @@ import type {
   StoredRow,
 } from "../../../../plugin/src/effect/acf-context-types.js"
 import { contains } from "./intervals.js"
+import { userOnly } from "../../../../plugin/src/effect/acf-context.js"
 
 export interface RecordEntry {
   readonly record: ContextRecord
@@ -29,16 +30,18 @@ export interface RecordEntry {
 export interface ValidationInput {
   /**
    * Shared mechanism / host integrity: decoded targets (every row covered by each omit, including keeps), raw anchors,
-   * and explicit tool-call/import authors. Unrelated session bodies need not be decoded.
+   * and explicit tool-call/import authors. Direct targets/anchors include their metadata for note classification.
+   * Unrelated session bodies need not be decoded.
    * Core supplies the session-wide newest seq, Core-bound author and goal metadata separately.
    */
   readonly rows: readonly StoredRow[]
   readonly entries: readonly RecordEntry[]
   readonly owner: string
   readonly newest: number
-  /** Host integrity: Core binds the newest row other than an assistant without time.completed (projector.ts:208). */
+  /** Host integrity: Core binds the newest non-note row other than an assistant without time.completed. */
   readonly bound?: StoredRow
-  /** Host integrity: session-wide kickoff/newest per goalID, not merely the decoded target subset. */
+  /** Host integrity: session-wide kickoff/newest per goalID, excluding notes before extrema selection,
+   * not merely the decoded target subset. */
   readonly goals: readonly GoalRow[]
   readonly commits: number
 }
@@ -146,7 +149,9 @@ export const settled = (row: SessionMessage.Info) =>
 /** Full-list convenience for the fake; Core can project these three fields from index reads. */
 export const goals = (rows: readonly StoredRow[]): GoalRow[] =>
   rows.flatMap((row) =>
-    (row.message.type === "synthetic" || row.message.type === "user") && row.message.metadata?.source === "goal"
+    !userOnly(row.message) &&
+    (row.message.type === "synthetic" || row.message.type === "user") &&
+    row.message.metadata?.source === "goal"
       ? [{ id: row.message.id, seq: row.seq, goalID: String(row.message.metadata.goalID ?? "") }]
       : [],
   )
@@ -157,7 +162,9 @@ export function keepOnly(
   provided: readonly GoalRow[] = goals(rows),
 ): ReadonlySet<SessionMessage.ID> {
   const groups = new Map<string, readonly [GoalRow, GoalRow]>()
+  const notes = new Set(rows.filter((row) => userOnly(row.message)).map((row) => row.message.id))
   for (const row of provided) {
+    if (notes.has(row.id)) continue
     const current = groups.get(row.goalID)
     groups.set(
       row.goalID,
@@ -386,6 +393,13 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     if (item.kind === "carrier" && !targets.length) add("anchor-absent", item.id)
     if (item.kind === "carrier" && !item.text.trim()) add("empty-carrier", item.id)
     if ((item.kind === "replace" || item.kind === "dropItem") && !targets.length) add("unknown-target", item.id)
+    // Notes are transparent to interval coverage, not keep-only rows. Shape decoding still comes first;
+    // after resolution this refusal precedes (and does not suppress) position/tool/field refusals below.
+    if (
+      (item.kind === "carrier" || item.kind === "replace" || item.kind === "dropItem") &&
+      targets.some((row) => userOnly(row.message))
+    )
+      add("keep-only-target", item.id)
     if (item.kind === "omit") {
       if (
         !item.intervals.length ||

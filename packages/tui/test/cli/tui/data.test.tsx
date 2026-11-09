@@ -19,7 +19,7 @@ import { ThemeProvider } from "../../../src/context/theme"
 import { Composer } from "../../../src/routes/session/composer"
 import { DialogProvider } from "../../../src/ui/dialog"
 import { ToastProvider } from "../../../src/ui/toast"
-import { createSessionRows, type SessionRow } from "../../../src/routes/session/rows"
+import { createSessionRows, reduceSessionRows, type SessionRow } from "../../../src/routes/session/rows"
 import { groupRefs } from "../../../src/routes/session/grouping/session"
 import { unwrap } from "solid-js/store"
 import { createApi, createEventStream, createFetch, directory, json, worktree } from "../../fixture/tui-client"
@@ -965,6 +965,222 @@ test("completes exploration and keeps live rows when a queued prompt is promoted
     expect(rows.find((row) => row.type === "part")).toBe(text)
   } finally {
     app.renderer.destroy()
+  }
+})
+
+async function noteRows() {
+  const events = createEventStream()
+  const sessionID = "session-qat-notes"
+  const calls = createFetch((url) => {
+    if (url.pathname === `/api/session/${sessionID}/message`) return json({ data: [], cursor: {} })
+  }, events)
+  const state = { synced: false }
+  let rows!: ReturnType<typeof createSessionRows>
+  let client!: ReturnType<typeof useClient>
+  let data!: ReturnType<typeof useData>
+  function Probe() {
+    client = useClient()
+    data = useData()
+    rows = createSessionRows(
+      () => sessionID,
+      () => (state.synced = true),
+    )
+    return <box />
+  }
+  const app = await testRender(() => (
+    <TestTuiContexts>
+      <ClientProvider api={createApi(calls.fetch)}>
+        <ProjectProvider>
+          <DataProvider>
+            <Probe />
+          </DataProvider>
+        </ProjectProvider>
+      </ClientProvider>
+    </TestTuiContexts>
+  ))
+  await wait(() => client.connection.status() === "connected" && state.synced)
+  const emit = (event: OpenCodeEvent) => emitEvent(events, event)
+  emit({
+    id: "evt_qat_start",
+    type: "session.step.started",
+    created: 1,
+    durable: durable(sessionID, 1),
+    data: {
+      sessionID,
+      assistantMessageID: "msg_qat_assistant",
+      started: 1,
+      agent: "build",
+      model: { providerID: "provider", id: "model" },
+    },
+  })
+  await wait(() => data.session.message.get(sessionID, "msg_qat_assistant") !== undefined)
+  return {
+    app,
+    data,
+    rows,
+    sessionID,
+    emit,
+    groups: () => rows.filter((row) => row.type === "group").map((row) => row.completed),
+    saved: () => structuredClone(unwrap(data.session.message.list(sessionID))),
+    read: (id: string, seq: number) => {
+      emit({
+        id: `evt_qat_input_${id}`,
+        type: "session.tool.input.started",
+        created: seq,
+        durable: durable(sessionID, seq),
+        data: { sessionID, assistantMessageID: "msg_qat_assistant", id, name: "read" },
+      })
+      emit({
+        id: `evt_qat_called_${id}`,
+        type: "session.tool.called",
+        created: seq,
+        durable: durable(sessionID, seq + 1),
+        data: { sessionID, assistantMessageID: "msg_qat_assistant", id, input: {}, executed: false },
+      })
+    },
+    settle: (id: string, seq: number) =>
+      emit({
+        id: `evt_qat_failed_${id}`,
+        type: "session.tool.failed",
+        created: seq,
+        durable: durable(sessionID, seq, 2),
+        data: {
+          sessionID,
+          assistantMessageID: "msg_qat_assistant",
+          id,
+          error: { type: "unknown", message: "Fixture result" },
+          executed: false,
+        },
+      }),
+  }
+}
+
+test.each(["stop", "tool-calls", "failed"] as const)(
+  "Q-AT live mid-step notes preserve active splits until the real %s end",
+  async (finish) => {
+    const run = await noteRows()
+    try {
+      run.read("read-1", 2)
+      await wait(() => run.groups().length === 1)
+      const status = run.data.session.status(run.sessionID)
+      for (const number of [1, 2]) {
+        run.emit({
+          id: `evt_qat_note_${number}`,
+          type: "session.synthetic",
+          created: 3 + number,
+          durable: durable(run.sessionID, 3 + number),
+          data: {
+            sessionID: run.sessionID,
+            description: "Management receipt",
+            text: "User report",
+            metadata: { acf: { userOnly: true } },
+          },
+        })
+      }
+      await wait(
+        () =>
+          run.rows.filter(
+            (row) => row.type === "message" && row.messageID.startsWith("msg_qat_note_") && row.key !== undefined,
+          ).length === 2,
+      )
+      const arrival = run.groups()
+      const notes = run.rows.filter((row) => row.type === "message" && row.messageID.startsWith("msg_qat_note_"))
+      const pending = run.data.session.input.list(run.sessionID)
+      const current = run.data.session.status(run.sessionID)
+      run.read("read-2", 6)
+      await wait(() => run.groups().length === 2)
+      const continued = run.groups()
+      const saved = run.saved()
+      const cold = reduceSessionRows(saved)
+        .filter((row) => row.type === "group")
+        .map((row) => row.completed)
+      run.settle("read-1", 8)
+      run.settle("read-2", 9)
+      const tokens = { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }
+      if (finish === "failed")
+        run.emit({
+          id: "evt_qat_end",
+          type: "session.step.failed",
+          created: 100,
+          durable: durable(run.sessionID, 10),
+          data: {
+            sessionID: run.sessionID,
+            assistantMessageID: "msg_qat_assistant",
+            error: { type: "unknown", message: "Fixture end" },
+            cost: 0,
+            tokens,
+          },
+        })
+      else
+        run.emit({
+          id: "evt_qat_end",
+          type: "session.step.ended",
+          created: 100,
+          durable: durable(run.sessionID, 10),
+          data: { sessionID: run.sessionID, assistantMessageID: "msg_qat_assistant", finish, cost: 0, tokens },
+        })
+      await wait(() => {
+        const current = run.data.session.message.get(run.sessionID, "msg_qat_assistant")
+        return current?.type === "assistant" && current.time.completed === 100
+      })
+      await wait(() => run.groups()[0] === true)
+      expect({ arrival, continued, cold }).toEqual({ arrival: [false], continued: [false, false], cold: [false] })
+      expect(notes).toEqual([
+        expect.objectContaining({ type: "message", messageID: "msg_qat_note_1", userOnly: true }),
+        expect.objectContaining({ type: "message", messageID: "msg_qat_note_2", userOnly: true }),
+      ])
+      expect(pending).toEqual([])
+      expect(current).toBe(status)
+      expect(run.groups()).toEqual(finish === "tool-calls" ? [true, false] : [true, true])
+      const rebuilt = reduceSessionRows(run.saved())
+      expect(rebuilt.filter((row) => row.type === "group").every((row) => row.completed)).toBe(true)
+      expect(rebuilt.filter((row) => row.type === "message")).toEqual([
+        { type: "message", messageID: "msg_qat_note_1", userOnly: true },
+        { type: "message", messageID: "msg_qat_note_2", userOnly: true },
+      ])
+    } finally {
+      run.app.renderer.destroy()
+    }
+  },
+)
+
+test("Q-AT a no-note live step keeps ordinary notice and terminal behavior", async () => {
+  const run = await noteRows()
+  try {
+    run.read("read-1", 2)
+    await wait(() => run.groups().length === 1)
+    run.emit({
+      id: "evt_qat_plain",
+      type: "session.synthetic",
+      created: 4,
+      durable: durable(run.sessionID, 4),
+      data: {
+        sessionID: run.sessionID,
+        description: "Ordinary notice",
+        text: "Model-visible text",
+        metadata: { acf: { userOnly: "true" } },
+      },
+    })
+    await wait(() => run.groups()[0] === true)
+    expect(run.rows.find((row) => row.type === "message")).not.toHaveProperty("userOnly")
+    run.settle("read-1", 5)
+    run.emit({
+      id: "evt_qat_end",
+      type: "session.step.ended",
+      created: 100,
+      durable: durable(run.sessionID, 6),
+      data: {
+        sessionID: run.sessionID,
+        assistantMessageID: "msg_qat_assistant",
+        finish: "stop",
+        cost: 0,
+        tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
+    })
+    await wait(() => run.rows.some((row) => row.type === "assistant-footer"))
+    expect(run.groups()).toEqual([true])
+  } finally {
+    run.app.renderer.destroy()
   }
 })
 

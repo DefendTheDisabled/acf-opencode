@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Effect, FileSystem } from "effect"
-import { EmbeddedTerminalRenderable, InputRenderable, TextareaRenderable } from "@opentui/core"
+import { EmbeddedTerminalRenderable, InputRenderable, TextareaRenderable, type Renderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Global } from "@opencode/util/global"
 import type { Config } from "../../../src/config"
@@ -703,12 +703,87 @@ test.each([76, 60])(
   "in a narrow footer (%s columns) the counts keep their room; the hint and location give way",
   async (width) => {
     const { app } = await open(ids.root, { width })
-    const frame = await app.waitForFrame((frame) => frame.includes("1 terminal"))
+    // Terminal data can arrive before the family's asynchronous shell read. Wait for the row being asserted.
+    const frame = await app.waitForFrame((frame) => frame.includes("1 session · 2 shells · 1 terminal"))
     const line = frame.split("\n").find((row) => row.includes("1 terminal")) ?? ""
     expect(line).toContain("1 session · 2 shells · 1 terminal")
     expect(line).not.toContain("commands")
   },
 )
+
+const audience = "User only · not sent to model"
+const readable = (frame: string) => frame.replace(/\s+/g, " ")
+const textarea = (node: Renderable): boolean => node instanceof TextareaRenderable || node.getChildren().some(textarea)
+const post = (app: App, sessionID: string) =>
+  app.events.emit({
+    id: `evt_qat_window_${sessionID}`,
+    type: "session.synthetic",
+    created: 100,
+    location: { directory: home },
+    durable: { aggregateID: sessionID, seq: 100, version: 1 },
+    data: {
+      sessionID,
+      description: "Management receipt",
+      text: "Management report\nQAT report end",
+      metadata: { acf: { userOnly: true } },
+    },
+  })
+
+test.each([100, 44, 30])("Q-AT note at %s columns preserves CP-101 footer counts and position", async (width) => {
+  const { app } = await open(ids.root, { width: 100 })
+  // Load both independent count sources before narrowing; at 30 columns the old row can itself be clipped.
+  await app.waitForFrame((frame) => frame.includes("1 session · 2 shells · 1 terminal"))
+  app.resize(width, 40)
+  await app.renderOnce()
+  const before = await app.waitForFrame((frame) => footerRow(frame).includes("2 shells"))
+  const footer = footerRow(before)
+  const index = before.split("\n").indexOf(footer)
+  const column = footer.indexOf("1 session")
+  expect(column).toBeGreaterThanOrEqual(0)
+  expect(textarea(app.renderer.root)).toBe(true)
+  post(app, ids.root)
+  const collapsed = await app.waitForFrame((frame) => readable(frame).includes(audience))
+  expect(collapsed).not.toContain("QAT report end")
+  await clickText(app, "Management receipt")
+  const expanded = await app.waitForFrame((frame) => frame.includes("QAT report end"))
+  for (const frame of [collapsed, expanded]) {
+    expect(readable(frame)).toContain(audience)
+    const current = footerRow(frame)
+    // The independent location label may finish loading; counts keep their cells and text.
+    expect(current.indexOf("1 session")).toBe(column)
+    expect(current.slice(column)).toBe(footer.slice(column))
+    expect(frame.split("\n").indexOf(current)).toBe(index)
+  }
+})
+
+test.each([100, 44, 30])("Q-AT note at %s columns leaves the subagent bottom reserved", async (width) => {
+  const { app } = await open(ids.review, { width })
+  const before = await app.waitForFrame((frame) => frame.includes("Review"))
+  expect(textarea(app.renderer.root)).toBe(false)
+  expect(
+    before
+      .split("\n")
+      .slice(-2)
+      .every((line) => line.trim() === ""),
+  ).toBe(true)
+  post(app, ids.review)
+  const collapsed = await app.waitForFrame((frame) => readable(frame).includes(audience))
+  expect(textarea(app.renderer.root)).toBe(false)
+  await clickText(app, "Management receipt")
+  const expanded = await app.waitForFrame((frame) => frame.includes("QAT report end"))
+  expect(textarea(app.renderer.root)).toBe(false)
+  for (const frame of [collapsed, expanded]) {
+    expect(readable(frame)).toContain(audience)
+    expect(
+      frame
+        .split("\n")
+        .slice(-2)
+        .every((line) => line.trim() === ""),
+    ).toBe(true)
+    expect(frame).not.toContain("Sessions   Shell")
+    expect(footerRow(frame)).toBe("")
+  }
+})
 
 test("a footer count that goes to zero mid-click opens nothing", async () => {
   const { app } = await open(ids.root)

@@ -11,6 +11,8 @@ import type {
   LabelTemplate,
   CommitResult,
   FloorBatch,
+  OwnsFacts,
+  RegisterInput,
 } from "@opencode/plugin/effect/acf-context"
 import type { Instance } from "@opencode/core/instance/service"
 import { Bus } from "@opencode/core/bus"
@@ -137,7 +139,7 @@ const setup = Effect.fn(function* (originalText = "long original content") {
   const register = (
     custom: Partial<OwnerHooks> = {},
     labels: LabelTemplate | null = null,
-    owns = () => Effect.succeed(true),
+    owns: RegisterInput["owns"] = () => Effect.succeed(true),
   ) =>
     owners.register("icm", {
       owner: "icm",
@@ -399,6 +401,7 @@ it.effect("Q-AN a prepared timeout followed by a late preRender stores no inacti
     yield* f.register()
     const state = (yield* f.owners.enroll({
       sessionID: f.session.id,
+      parentID: f.session.parentID,
       agent: Agent.defaultID,
       model: f.run.model.ref,
     }))!
@@ -640,6 +643,89 @@ it.effect("a never-enrolled current decline still runs native manual compaction"
     expect(rows.filter((row) => row.type === "compaction")).toMatchObject([{ status: "completed" }])
   }),
 )
+
+// Q-AS (CP-ocp-097 17.29): owns receives the stored session's parent as its fourth argument at both runner
+// resolution sites: the prompt load and the manual /compact control. A configured agent is exempt only as a
+// subagent, so each top-level control shares the subagent's agent and must not be declined by its name. The
+// recording owner never requires the facts: a Core that passes none records undefined, and the exact-facts
+// assertion fails first, not the fixture.
+const nativeSummary = sseEvents(
+  {
+    type: "message_start",
+    message: {
+      id: "summary",
+      type: "message",
+      role: "assistant",
+      model: "claude-test",
+      content: [],
+      usage: { input_tokens: 123, output_tokens: 1 },
+    },
+  },
+  {
+    type: "content_block_start",
+    index: 0,
+    content_block: { type: "text", text: "## Objective\n- native summary" },
+  },
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+  { type: "message_stop" },
+)
+
+for (const path of ["prompt", "compact"] as const)
+  for (const subagent of [false, true])
+    it.effect(
+      `Q-AS ${path === "prompt" ? "prompt load" : "manual /compact"} resolves a same-agent ${subagent ? "subagent as native" : "top-level session as managed"} from its stored parent`,
+      () =>
+        Effect.gen(function* () {
+          const f = yield* setup()
+          const runner = yield* SessionRunner.Service
+          const asked: Array<{ session: string; agent: string; facts: OwnsFacts | undefined }> = []
+          const target = subagent
+            ? yield* f.sessions.create({ parentID: f.session.id, title: "subagent", agent: Agent.defaultID })
+            : f.session
+          // The subagent gets the parent's history shape, so both targets compact the same way.
+          if (subagent)
+            yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: target.id, text: "long original content" })
+          const send = f.sessions
+            .prompt({ sessionID: target.id, text: "continue", resume: false })
+            .pipe(Effect.andThen(runner.drain({ sessionID: target.id, force: false })))
+          // The manual site must be the owner's first question: a prior prompt under the same registration would be
+          // answered from the per-session cache and hide it. So that history is built before any owner registers.
+          if (path === "compact") yield* send
+          yield* f.register({}, null, (session, agent, _model, facts) =>
+            Effect.sync(() => {
+              asked.push({ session, agent, facts })
+              return !(agent === Agent.defaultID && facts?.parentID !== undefined)
+            }),
+          )
+          const requests = f.run.requests.length
+          if (path === "prompt") yield* send
+          if (path === "compact") {
+            f.run.reply = nativeSummary
+            yield* f.sessions.compact({ sessionID: target.id })
+            yield* runner.drain({ sessionID: target.id, force: false })
+          }
+          // Facts first: a Core that passes none must fail here, not on a later behavior.
+          expect(asked).toStrictEqual([
+            { session: target.id, agent: Agent.defaultID, facts: { parentID: subagent ? f.session.id : undefined } },
+          ])
+          const state = yield* f.store.session(target.id)
+          expect(f.owners.mode(state, target.id)).toBe(subagent ? "native" : "managed")
+          expect(state?.owner).toBe(subagent ? undefined : "icm")
+          // Only a managed manual /compact is refused before the offline fake provider.
+          expect(f.run.requests).toHaveLength(requests + (path === "compact" && !subagent ? 0 : 1))
+          if (path === "prompt") expect(f.before).toHaveLength(subagent ? 0 : 1)
+          if (path === "compact") {
+            const compactions = (yield* f.sessions.messages({ sessionID: target.id, order: "asc" })).filter(
+              (row) => row.type === "compaction",
+            )
+            expect(compactions).toHaveLength(1)
+            expect(compactions[0]).toMatchObject(
+              subagent ? { status: "completed" } : { status: "failed", error: { type: "context-managed" } },
+            )
+          }
+        }),
+    )
 
 it.effect("XR-1 import discards a cached no; a fresh accepting owns reconciles and pre-renders the next prompt", () =>
   Effect.gen(function* () {
@@ -952,7 +1038,12 @@ it.effect("Q-AL a floor window belongs to its session, not the owner or the proc
     const location = yield* Location.Service
     const other = yield* f.sessions.create({ title: "other window control", location })
     const anchor = yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: other.id, text: "other original" })
-    yield* f.owners.enroll({ sessionID: other.id, agent: Agent.defaultID, model: f.run.model.ref })
+    yield* f.owners.enroll({
+      sessionID: other.id,
+      parentID: other.parentID,
+      agent: Agent.defaultID,
+      model: f.run.model.ref,
+    })
     const results: CommitResult[] = []
     f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
     f.overrides.floor = (facts) => Effect.succeed({ commit: shorten(f, facts) })
@@ -1178,7 +1269,12 @@ it.effect("Q-AL a real ownership handover writes through an accepted floor windo
         : Effect.gen(function* () {
             yield* f.register({}, null, () => Effect.succeed(false)).pipe(Effect.provide(scope), Effect.orDie)
             resolved.push(
-              yield* ownership.resolve({ sessionID: f.session.id, agent: Agent.defaultID, model: f.run.model.ref }),
+              yield* ownership.resolve({
+                sessionID: f.session.id,
+                parentID: f.session.parentID,
+                agent: Agent.defaultID,
+                model: f.run.model.ref,
+              }),
             )
           })
     yield* f.register()
@@ -1195,9 +1291,14 @@ it.effect("Q-AL a real ownership handover writes through an accepted floor windo
     expect(JSON.stringify(f.run.requests)).toContain("short measured content")
     // The native early return still executes the runner's cleanup. Return to the same owner then permits a commit.
     yield* f.register()
-    expect(yield* ownership.resolve({ sessionID: f.session.id, agent: Agent.defaultID, model: f.run.model.ref })).toBe(
-      "managed",
-    )
+    expect(
+      yield* ownership.resolve({
+        sessionID: f.session.id,
+        parentID: f.session.parentID,
+        agent: Agent.defaultID,
+        model: f.run.model.ref,
+      }),
+    ).toBe("managed")
     const current = (yield* f.store.session(f.session.id))!
     expect(
       (yield* f.commits.commit("icm", f.session.id, {
@@ -1351,7 +1452,7 @@ it.effect("a state-only context-hook commit does not relabel the revision of the
 )
 
 for (const override of [false, true])
-  it.effect(`floor recomputes only the default output fit; first-pass hook override=${override}`, () =>
+  it.effect(`floor recomputes the default hook fit before the owner refit; first-pass hook override=${override}`, () =>
     Effect.gen(function* () {
       const f = yield* setup("x".repeat(32000))
       f.run.model = { ...f.run.model, limit: { context: 10000, output: 8000 } }
@@ -1380,7 +1481,9 @@ for (const override of [false, true])
       yield* f.register()
       yield* f.prompt()
       expect(f.projects[0]!.request.generation?.maxTokens).toBe(override ? 1777 : 1024)
-      expect(f.prepared[0]!.request.generation?.maxTokens).toBe(override ? 1777 : 8000)
+      expect(f.projects[1]!.request.generation?.maxTokens).toBe(override ? 1777 : 8000)
+      // Q-AU then fits the owner's 20K projection to this fixture's 10K window, retaining the 1,024 minimum.
+      expect(f.prepared[0]!.request.generation?.maxTokens).toBe(1024)
     }),
   )
 

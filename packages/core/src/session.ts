@@ -1,7 +1,8 @@
 export * as Session from "./session.js"
 export * from "./session/schema.js"
 
-import { Cause, DateTime, Effect, Layer, Context, Option, Stream } from "effect"
+import { Cause, DateTime, Effect, Layer, Context, Option, Schema, Stream } from "effect"
+import { SessionInput } from "@opencode/plugin/session-input"
 import { LLMClient } from "@opencode/ai/effect"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
 import { and, asc, desc, eq } from "drizzle-orm"
@@ -151,6 +152,9 @@ export interface Interface {
   ) => Effect.Effect<SessionMessage.Info[], NotFoundError | MessageDecodeError>
   readonly changes: SessionStore.Interface["changes"]
   readonly changesRevision: SessionStore.Interface["changesRevision"]
+  readonly note: (
+    input: typeof SessionInput.Note.Type,
+  ) => Effect.Effect<typeof SessionInput.NoteResult.Type, NotFoundError | Schema.SchemaError>
   readonly message: (input: {
     sessionID: SessionSchema.ID
     messageID: SessionMessage.ID
@@ -480,6 +484,17 @@ const layer = Layer.effect(
       changesRevision: Effect.fn("Session.changesRevision")(function* (input) {
         yield* result.get(input.sessionID)
         return yield* store.changesRevision(input)
+      }),
+      note: Effect.fn("Session.note")(function* (input) {
+        const data = yield* Schema.decodeUnknownEffect(SessionInput.Note)(input)
+        yield* result.get(data.sessionID)
+        const event = yield* bus.publish(SessionEvent.Synthetic, {
+          sessionID: data.sessionID,
+          description: data.title,
+          text: data.body,
+          metadata: { acf: { userOnly: true } },
+        })
+        return { id: SessionMessage.ID.fromEvent(event.id) }
       }),
       messages: Effect.fn("Session.messages")(function* (input) {
         yield* result.get(input.sessionID)

@@ -26,7 +26,8 @@ const id = (value: string) => value as SessionMessage.ID
 const createFake: typeof create = (rows, options) => create(rows, { now: () => 0, ...options })
 export async function runControls() {
   const passed: string[] = []
-  const rows = fixtureRows().filter((row) => row.seq <= 25)
+  // Keep the historical no-note control population unchanged; Q-AT has dedicated populations below.
+  const rows = fixtureRows().filter((row) => row.seq <= 25 && !row.message.id.startsWith("msg_note_"))
   equal(shared.HOOK_BUDGETS.owns, 50, "the real owns wait budget is 50 ms")
   equal(promise.HOOK_BUDGETS === shared.HOOK_BUDGETS, true, "both SDK forms export the same budget object")
   equal(
@@ -1570,61 +1571,106 @@ export async function runControls() {
     passed.push(
       "no-acceptance/failure paths release the window; an allowed state-only write can still stale both floor batches",
     )
-    for (const enrolled of [false, true])
+    for (const answer of [false, true])
+      for (const failing of [false, true]) {
+        const clock = { value: 0, calls: 0 }
+        const timed = createFake(selected, { sessionID: SESSION, now: () => clock.value })
+        await timed.domain.register(owner.registration)
+        await timed.drive.enroll(facts())
+        await timed.domain.register({
+          ...owner.registration,
+          owns: () => {
+            clock.calls++
+            if (failing && clock.calls === 1) return Promise.reject(new Error("earlier owns failure"))
+            if (clock.calls === (failing ? 2 : 1)) {
+              clock.value += shared.HOOK_BUDGETS.owns + 1
+              return answer
+            }
+            return true
+          },
+          hooks: {
+            ...owner.registration.hooks,
+            project: async () => {
+              clock.value += shared.HOOK_BUDGETS.project + 1
+              return { figure: 123, overTrigger: false }
+            },
+          },
+        })
+        if (failing) equal(await timed.drive.enroll(facts()), false, "seed a current-generation failing status")
+        const before = timed.drive.snapshot()
+        const status = timed.drive.status().status
+        equal(await timed.drive.enroll(facts()), false, "synchronously late owns in an enrolled session is no answer")
+        equal(
+          timed.drive.snapshot(),
+          before,
+          "late false/true neither enrolls nor hands over nor mutates durable state",
+        )
+        match(
+          timed.drive.status(),
+          { enrolled: true, mode: "managed", status },
+          "overrun preserves the exact earlier status",
+        )
+        equal(timed.drive.warnings(), [{ hook: "owns", budget: 50 }], "mock-clock overrun warns at the real budget")
+        equal(
+          await timed.drive.enroll(facts()),
+          false,
+          "the same registration's next in-budget true retains enrollment",
+        )
+        equal(clock.calls, failing ? 3 : 2, "the late answer was not cached")
+        const projected = await timed.drive.project({
+          ...facts(),
+          assistantMessageID: id("msg_next"),
+          attempt: 1,
+          request,
+          sources: new Map(),
+        })
+        equal(
+          projected,
+          { figure: 123, overTrigger: false },
+          "other hooks retain their existing returned-answer policy",
+        )
+      }
+    for (const handed of [false, true])
       for (const answer of [false, true])
         for (const failing of [false, true]) {
           const clock = { value: 0, calls: 0 }
-          const timed = createFake(selected, { sessionID: SESSION, now: () => clock.value })
-          await timed.domain.register(owner.registration)
-          if (enrolled) await timed.drive.enroll(facts())
-          await timed.domain.register({
+          const subject = createFake(selected, { sessionID: SESSION, now: () => clock.value })
+          await subject.domain.register(owner.registration)
+          if (handed) {
+            await subject.drive.enroll(facts())
+            await subject.drive.handover()
+          }
+          await subject.domain.register({
             ...owner.registration,
             owns: () => {
               clock.calls++
-              if (failing && clock.calls === 1) return Promise.reject(new Error("earlier owns failure"))
-              if (clock.calls === (failing ? 2 : 1)) {
-                clock.value += shared.HOOK_BUDGETS.owns + 1
-                return Promise.resolve(answer)
-              }
-              return Promise.resolve(true)
-            },
-            hooks: {
-              ...owner.registration.hooks,
-              project: async () => {
-                clock.value += shared.HOOK_BUDGETS.project + 1
-                return { figure: 123, overTrigger: false }
-              },
+              if (failing && clock.calls === 1) throw new Error("earlier owns failure")
+              if (clock.calls === (failing ? 2 : 1)) clock.value += shared.HOOK_BUDGETS.owns + 1
+              return clock.calls === (failing ? 2 : 1) ? answer : !answer
             },
           })
-          if (failing) equal(await timed.drive.enroll(facts()), false, "seed a current-generation failing status")
-          const before = timed.drive.snapshot()
-          const status = timed.drive.status().status
-          equal(await timed.drive.enroll(facts()), false, "synchronously late owns is no answer")
-          equal(
-            timed.drive.snapshot(),
-            before,
-            "late false/true neither enrolls nor hands over nor mutates durable state",
-          )
+          if (failing) equal(await subject.drive.enroll(facts()), false, "seed the enrollment path's failing status")
+          const before = subject.drive.snapshot()
+          equal(await subject.drive.enroll(facts()), answer, "a late synchronous enrollment answer is used")
           match(
-            timed.drive.status(),
-            { enrolled, mode: "managed", status },
-            "overrun preserves the exact earlier status",
+            subject.drive.status(),
+            { enrolled: handed || answer, mode: answer ? "managed" : "native", status: "active" },
+            "an enrollment-path answer has ordinary boolean success semantics",
           )
-          equal(timed.drive.warnings(), [{ hook: "owns", budget: 50 }], "mock-clock overrun warns at the real budget")
-          equal(await timed.drive.enroll(facts()), !enrolled, "the same registration's next in-budget true can enroll")
-          equal(clock.calls, failing ? 3 : 2, "the late answer was not cached")
-          const projected = await timed.drive.project({
-            ...facts(),
-            assistantMessageID: id("msg_next"),
-            attempt: 1,
-            request,
-            sources: new Map(),
-          })
-          equal(
-            projected,
-            { figure: 123, overTrigger: false },
-            "other hooks retain their existing returned-answer policy",
-          )
+          if (answer) {
+            equal(subject.drive.snapshot().handoverID, undefined, "late true returns a handed-over session")
+            equal(
+              subject.drive.snapshot().enrolledSeq! > (before.enrolledSeq ?? 0),
+              true,
+              "late true establishes the new enrollment",
+            )
+          }
+          if (!answer) equal(subject.drive.snapshot(), before, "late false leaves the native session unchanged")
+          const accepted = subject.drive.snapshot()
+          await subject.drive.preRender(facts())
+          equal(clock.calls, failing ? 2 : 1, "the late enrollment answer is cached, including a decline")
+          equal(subject.drive.snapshot(), accepted, "the cached answer does not enroll or hand over again")
+          equal(subject.drive.warnings(), [{ hook: "owns", budget: 50 }], "a used late answer still warns once")
         }
     for (const elapsed of [0, shared.HOOK_BUDGETS.owns])
       for (const enrolled of [false, true]) {
@@ -1651,7 +1697,7 @@ export async function runControls() {
         equal(fast.drive.warnings(), [], "the confusable answer has no overrun warning")
       }
     passed.push(
-      "mock-clock synchronous owns overruns discard false/true without caching or changing status; in-budget false declines and other hooks keep answers",
+      "late synchronous owns enrolls/declines and caches on the enrollment path, but is discarded while enrolled; exact-budget and other-hook controls remain",
     )
   }
   // Keep one registration: replacement would clear the negative cache and hide XR-1.
@@ -1804,5 +1850,427 @@ export async function runControls() {
   passed.push(
     "XR-1 import enrollment discards input caches; true admits hooks, false hands over, and only failed lifecycle delivery reconciles",
   )
+  {
+    const owner = scripted()
+    for (const handed of [false, true]) {
+      const response = { resolve: (_value: boolean) => {} }
+      const pending = new Promise<boolean>((resolve) => (response.resolve = resolve))
+      const calls = { owns: 0 }
+      const subject = createFake(rows, { sessionID: SESSION })
+      await subject.domain.register(owner.registration)
+      if (handed) {
+        await subject.drive.enroll(facts())
+        await subject.drive.handover()
+      }
+      await subject.domain.register({
+        ...owner.registration,
+        owns: () => (++calls.owns === 1 ? pending : true),
+      })
+      const before = subject.drive.snapshot()
+      const expected = { enrolled: handed, mode: handed ? "native" : "managed", status: "active" }
+      equal(await subject.drive.enroll(facts()), false, "a pending async owns has no answer at its real budget")
+      match(subject.drive.status(), expected, "a fresh timeout gates; an existing handover stays native until true")
+      equal(subject.drive.snapshot(), before, "the timeout does not enroll or mutate durable state")
+      equal(subject.drive.warnings(), [{ hook: "owns", budget: 50 }], "the pending async deadline warns")
+      response.resolve(false)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      equal(subject.drive.snapshot(), before, "settling after the deadline cannot retroactively enroll or decline")
+      match(subject.drive.status(), expected, "late async settlement does not change the gate or mode")
+      equal(await subject.drive.enroll(facts()), true, "the same registration is asked again at the next load")
+      equal(calls.owns, 2, "a timed-out async answer is not cached")
+      match(subject.drive.status(), { enrolled: true, mode: "managed" }, "a later true enrolls or returns the session")
+    }
+    const signal = { resolve: (_value: boolean) => {}, started: () => {} }
+    const answer = new Promise<boolean>((resolve) => (signal.resolve = resolve))
+    const started = new Promise<void>((resolve) => (signal.started = resolve))
+    const clock = { value: 0, calls: 0 }
+    const importing = createFake(rows, { sessionID: SESSION, now: () => clock.value })
+    await importing.domain.register({
+      ...owner.registration,
+      owns: () => {
+        if (++clock.calls > 1) return true
+        signal.started()
+        return answer
+      },
+    })
+    const loading = importing.drive.enroll(facts())
+    await started
+    match(
+      await importing.domain.commit(SESSION, {
+        base: 0,
+        author: { kind: "import", anchor: id("msg_tail") },
+        records: [{ kind: "carrier", id: "qar-import", anchor: id("msg_user"), text: "imported" }],
+        groups: [{ author: { legacy: "own-row" }, records: ["qar-import"] }],
+      }),
+      { ok: true },
+      "an import can enroll while the old owns call is pending",
+    )
+    const imported = importing.drive.snapshot()
+    clock.value += shared.HOOK_BUDGETS.owns + 1
+    signal.resolve(false)
+    await loading
+    equal(importing.drive.snapshot(), imported, "a stale late decline cannot hand over the new import enrollment")
+    equal(clock.calls, 2, "the fake resolves the changed enrollment again in this load")
+    equal(importing.drive.warnings(), [], "stale enrollment work is discarded before status or warning settlement")
+    passed.push(
+      "pending async owns stays gated and retries; late enrollment answers require the current registration and enrollment",
+    )
+  }
+  {
+    const owner = scripted()
+    for (const subagent of [false, true]) {
+      const observed: promise.OwnsFacts[] = []
+      const session = subagent ? ("ses_qar_child" as typeof SESSION) : SESSION
+      const subject = createFake(rows, { sessionID: session, ...(subagent ? { parentID: SESSION } : {}) })
+      await subject.domain.register({
+        ...owner.registration,
+        owns: (_session, _agent, _model, input) => {
+          equal(Object.hasOwn(input, "parentID"), true, "owns receives the required parentID fact even when undefined")
+          observed.push(input)
+          return input.parentID === undefined
+        },
+      })
+      equal(
+        await subject.drive.enroll(facts(0, session)),
+        !subagent,
+        "an owner can distinguish top-level and subagent sessions",
+      )
+      equal(observed, [{ parentID: subagent ? SESSION : undefined }], "owns receives immutable host parent facts")
+      await subject.drive.enroll(facts(0, session))
+      equal(observed.length, 1, "the repeated session/agent/model input reuses its cached parent-based answer")
+      match(
+        subject.drive.status(),
+        { mode: subagent ? "native" : "managed" },
+        "parent-based acceptance controls the mode",
+      )
+    }
+    const session = "ses_qar_legacy" as typeof SESSION
+    const legacy = createFake(rows, { sessionID: session, parentID: SESSION })
+    const owns: promise.RegisterInput["owns"] = (session, agent, model) => {
+      equal(
+        [session, agent, model],
+        ["ses_qar_legacy", facts().agent, facts().model],
+        "a three-parameter owner keeps its inputs",
+      )
+      return true
+    }
+    await legacy.domain.register({ ...owner.registration, owns })
+    equal(owns.length, 3, "the legacy owner declares only three parameters")
+    equal(await legacy.drive.enroll(facts(0, session)), true, "a three-parameter synchronous owner still works")
+    passed.push("OwnsFacts parentID permits cached subagent policy; three-parameter owners still work")
+  }
+  {
+    equal(promise.userOnly === shared.userOnly, true, "both SDK forms export the one classifier object")
+    const all = fixtureRows()
+    equal(
+      [new Set(all.map((row) => row.seq)).size, new Set(all.map((row) => row.message.id)).size],
+      [all.length, all.length],
+      "the exported pool itself is session-shaped, before any case selection",
+    )
+    const encoded = all.map((row) => ({ seq: row.seq, message: Schema.encodeSync(MessageSchema.Info)(row.message) }))
+    const previous = new Map<string, number>([
+      ["msg_note_prefix", 5],
+      ["msg_note_plain", 6],
+      ["msg_note_numeric", 7],
+      ["msg_note_string", 8],
+      ["msg_note_marked_user", 9],
+      ["msg_note_gap", 15],
+      ["msg_note_between", 36],
+      ["msg_note_step", 130],
+      ["msg_note_tail", 132],
+    ])
+    const duplicate = encoded.map((row) => {
+      const seq = previous.get(row.message.id)
+      return seq === undefined ? row : { seq, message: { ...row.message, time: { ...row.message.time, created: seq } } }
+    })
+    equal(new Set(duplicate.map((row) => row.seq)).size, all.length - 9, "reconstruct all nine e492 pool collisions")
+    const refuses = (input: NonNullable<Parameters<typeof fixtureRows>[0]>) =>
+      Promise.resolve()
+        .then(() => fixtureRows(input))
+        .then(
+          () => false,
+          (error: unknown) => {
+            if (error instanceof Error && error.message.startsWith("fixture pool requires unique seqs and IDs"))
+              return true
+            throw error
+          },
+        )
+    equal(await refuses(duplicate), true, "the exported factory refuses e492's duplicate-producing pool")
+    equal(
+      await refuses([...encoded, { ...encoded[0], seq: Math.max(...encoded.map((row) => row.seq)) + 1 }]),
+      true,
+      "unique seqs do not excuse a duplicate stored message ID",
+    )
+    for (const [acf, expected] of [
+      [undefined, false],
+      [null, false],
+      [false, false],
+      [1, false],
+      ["true", false],
+      [[], false],
+      [{}, false],
+      [{ userOnly: false }, false],
+      [{ userOnly: "true" }, false],
+      [{ userOnly: 1 }, false],
+      [{ other: true }, false],
+      [{ userOnly: true }, true],
+      [{ other: "kept", userOnly: true }, true],
+      [Object.assign(Object.create(null), { userOnly: true }), true],
+      [Object.assign([], { userOnly: true }), false],
+      [Object.assign(new Date(0), { userOnly: true }), false],
+      [Object.create({ userOnly: true }), false],
+    ] as const)
+      equal(
+        shared.userOnly({ type: "synthetic", metadata: { acf } }),
+        expected,
+        "only a plain-object literal boolean mark classifies",
+      )
+    equal(shared.userOnly({ type: "synthetic" }), false, "absent metadata is ordinary")
+    for (const type of ["user", "assistant", "compaction", "system"])
+      equal(
+        shared.userOnly({ type, metadata: { acf: { userOnly: true } } }),
+        false,
+        "the synthetic type condition is mandatory",
+      )
+    passed.push("Q-AT exact predicate/SDK identity and F-1 globally unique shared fixture pool")
+  }
+  {
+    const all = fixtureRows()
+    const row = (name: string) => all.find((row) => row.message.id === name)!
+    const selected = [
+      row("msg_user"),
+      row("msg_text"),
+      row("msg_note_import_before"),
+      row("msg_unit_after"),
+      row("msg_appended"),
+      row("msg_note_import_after"),
+      row("msg_note_following"),
+    ]
+    const native = fromCounts(selected, 0, [])
+    equal(
+      selected.map((row) => native.get(row.message.id)),
+      [0, 1, undefined, 2, 3, undefined, 4],
+      "notes never increment shown-key/native counts",
+    )
+    const imported = [
+      { messageID: id("msg_user"), ordinal: 10 },
+      { messageID: id("msg_note_import_before"), ordinal: 90 },
+      { messageID: id("msg_unit_after"), ordinal: 20 },
+    ]
+    const resolved = ordinals(selected, imported)
+    equal(
+      selected.map((row) => resolved.get(row.message.id)),
+      [10, undefined, undefined, 20, 91, undefined, 92],
+      "numberedThrough and continuation share note-free counts; frozen maximum stays intact",
+    )
+    const lastNoteMap = [
+      { messageID: id("msg_user"), ordinal: 10 },
+      { messageID: id("msg_note_import_after"), ordinal: 90 },
+    ]
+    const lastNote = ordinals(selected, lastNoteMap)
+    equal(
+      [
+        lastNote.get(id("msg_appended")),
+        lastNote.get(id("msg_note_import_after")),
+        lastNote.get(id("msg_note_following")),
+      ],
+      [undefined, undefined, 91],
+      "suppressing a mapped note never rebuilds its frozen maximum or seq cut",
+    )
+    const partial = fromCounts([row("msg_appended"), row("msg_note_following")], 3, [0, 0])
+    equal([...partial.values()], [3, 4], "partial-body prefix/gap counts must already subtract notes")
+    equal(
+      [...fromCounts([row("msg_note_import_before"), row("msg_note_following")], 3, [2, 0]).values()],
+      [undefined, 5],
+      "a note adds no count but must not swallow a preceding ordinary-row gap",
+    )
+    equal(
+      plan([row("msg_note_import_before")], new Map([[id("msg_note_import_before"), 90]]), template),
+      [],
+      "even an explicit imported ordinal cannot create a note label or label-only plan",
+    )
+    equal(present([row("msg_note_import_before")], []), [], "a note alone has no presentation slot")
+    passed.push(
+      "Q-AT eligible prefix/gap/import-cut counts preserve every frozen number while suppressing note assignments",
+    )
+  }
+  {
+    const all = fixtureRows()
+    const initial = all.filter((row) => ["msg_user", "msg_text"].includes(row.message.id))
+    const note = all.find((row) => row.message.id === "msg_note_prefix")!
+    const counter = { invalidations: 0 }
+    const subject = createFake(initial, {
+      sessionID: SESSION,
+      invalidate: async () => {
+        counter.invalidations++
+      },
+    })
+    await subject.domain.register(scripted().registration)
+    await subject.drive.enroll(facts())
+    const before = subject.drive.snapshot()
+    subject.drive.append(note)
+    const raw = await subject.domain.view(SESSION, { presented: false })
+    equal(raw.revision, before.revision, "appending a note is not a context commit")
+    equal(subject.drive.snapshot().clock, note.seq, "the raw durable clock still includes the note")
+    equal(counter.invalidations, 0, "a note insertion does not invalidate the model cache hold")
+    const key = raw.rows.find((row) => row.id === note.message.id)!
+    equal(
+      Object.keys(key).sort(),
+      ["id", "keepOnly", "seq", "type", "userOnly"],
+      "lean keys expose only the true classification bit, never note metadata/body/ordinal",
+    )
+    equal(
+      raw.rows.filter((row) => row.id !== note.message.id).some((row) => Object.hasOwn(row, "userOnly")),
+      false,
+      "ordinary lean keys omit the bit entirely",
+    )
+    equal(
+      await subject.domain.bodies(SESSION, [note.message.id], { presented: false }),
+      [note.message],
+      "raw bodies retain the full receipt",
+    )
+    const completed = createFake(
+      all.filter((row) => ["msg_user", "msg_note_step", "msg_note_tail"].includes(row.message.id)),
+      { sessionID: SESSION },
+    )
+    const owner = scripted()
+    await completed.domain.register({
+      ...owner.registration,
+      hooks: {
+        ...owner.registration.hooks,
+        floor: () => {
+          completed.drive.complete(id("msg_note_step"))
+          return {
+            commit: {
+              base: completed.drive.snapshot().revision,
+              records: [{ kind: "carrier", id: "saved-tail", anchor: id("msg_user"), text: "saved" }],
+            },
+          }
+        },
+      },
+    })
+    await completed.drive.enroll(facts())
+    match(
+      await completed.drive.floor({
+        mode: "prepare",
+        sessionID: SESSION,
+        revision: completed.drive.snapshot().revision,
+        projected: 0,
+        tailSeq: 1,
+      }),
+      { accepted: 1 },
+      "a completion during floor computation cannot replace the saved eligible tail",
+    )
+    equal(
+      (await completed.domain.view(SESSION, { presented: false })).commits.at(-1)?.authorSeq,
+      1,
+      "the floor pins U even after A completes",
+    )
+    const invalid = createFake(
+      all.filter((row) => ["msg_user", "msg_note_step", "msg_note_tail"].includes(row.message.id)),
+      { sessionID: SESSION },
+    )
+    await invalid.domain.register({
+      ...owner.registration,
+      hooks: {
+        ...owner.registration.hooks,
+        floor: () => ({
+          commit: {
+            base: invalid.drive.snapshot().revision,
+            records: [{ kind: "carrier", id: "bad-tail", anchor: id("msg_user"), text: "must refuse" }],
+          },
+        }),
+      },
+    })
+    await invalid.drive.enroll(facts())
+    for (const tail of ["msg_note_step", "msg_note_tail"]) {
+      const tailSeq = all.find((row) => row.message.id === tail)!.seq
+      const before = invalid.drive.snapshot()
+      const result = await invalid.drive.floor({
+        mode: "prepare",
+        sessionID: SESSION,
+        revision: before.revision,
+        projected: 0,
+        tailSeq,
+      })
+      match(
+        result,
+        {
+          accepted: 0,
+          results: [
+            { ok: false, rejected: [{ code: "unknown-author" }, { code: "unknown-author", record: "bad-tail" }] },
+          ],
+        },
+        "an explicitly ineligible saved tail is refused, never normalized into another author",
+      )
+      equal(invalid.drive.snapshot(), before, "an unfinished assistant or note cannot author a floor commit")
+    }
+    passed.push(
+      "Q-AT note insertion advances only raw state; lean keys are bit-only and the floor preserves its saved author",
+    )
+  }
+  {
+    const selected = fixtureRows().filter((row) => ["msg_user", "msg_text", "msg_note_prefix"].includes(row.message.id))
+    const result = materialize(selected, { owner: "icm", seq: 200, eventID: "evt_qat_direct", model: facts().model })
+    equal(
+      result.copies.map((row) => marking(row.message)?.copyOf),
+      [id("msg_user"), id("msg_text")],
+      "the pure handover copy boundary excludes notes even without a presenting loader",
+    )
+    equal(
+      selected.some((row) => shared.userOnly(row.message)),
+      true,
+      "copy exclusion leaves original raw note input intact",
+    )
+    const reverting = createFake(
+      fixtureRows().filter((row) =>
+        ["msg_user", "msg_text", "msg_note_prefix", "msg_note_gap", "msg_between"].includes(row.message.id),
+      ),
+      { sessionID: SESSION },
+    )
+    await reverting.drive.revert(reverting.drive.snapshot().rows.find((row) => row.message.id === "msg_note_gap")!.seq)
+    equal(
+      reverting.drive.snapshot().rows.map((row) => row.message.id),
+      [id("msg_user"), id("msg_text"), id("msg_note_prefix")],
+      "the inclusive revert deletes later notes but retains earlier receipts",
+    )
+    equal(
+      reverting.drive.snapshot().rows.filter((row) => shared.userOnly(row.message)).length,
+      1,
+      "the surviving earlier note retains its mark",
+    )
+    const all = fixtureRows()
+    const kickoff = all.find((row) => row.message.id === "msg_goal_first")!
+    const newest = all.find((row) => row.message.id === "msg_goal_new")!
+    const original = all.find((row) => row.message.id === "msg_note_import_before")!
+    const note = {
+      ...original,
+      message: {
+        ...original.message,
+        metadata: { ...original.message.metadata, source: "goal", goalID: kickoff.message.metadata?.goalID },
+      },
+    }
+    const target = [kickoff, newest, note]
+    const expected = [kickoff.message.id, newest.message.id].sort()
+    equal(
+      goals(target)
+        .map((row) => row.id)
+        .sort(),
+      expected,
+      "notes are excluded before goal extrema selection",
+    )
+    equal([...keepOnly(target)].sort(), expected, "a marked synthetic does not acquire a keep-only goal role")
+    equal(
+      [
+        ...keepOnly(target, [
+          ...goals(target),
+          { id: note.message.id, seq: note.seq, goalID: String(kickoff.message.metadata?.goalID) },
+        ]),
+      ].sort(),
+      expected,
+      "known decoded notes cannot enter an otherwise correct provided goal projection",
+    )
+    passed.push("Q-AT pure handover materialization excludes receipts while raw lifecycle storage retains them")
+  }
   return passed
 }

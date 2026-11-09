@@ -31,6 +31,7 @@ import { ContextStore } from "@opencode/core/acf/context/store"
 import { Session } from "@opencode/core/session"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContext } from "@opencode/core/session/context"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -72,6 +73,7 @@ const layer = Layer.unwrap(
           }),
         ),
       ),
+      SessionExecution.node.replace(SessionExecution.noopLayer),
       Snapshot.node.replace(Snapshot.noopLayer),
       ToolOutput.node.replace(outputs),
       SessionRunnerModel.node.replace(
@@ -202,7 +204,7 @@ const setup = Effect.fn(function* (source: PluginSchema.Source = ICM) {
     sessions
       .prompt({ sessionID: session.id, text: "continue", resume: false })
       .pipe(Effect.andThen(runner.drain({ sessionID: session.id, force: false })))
-  const input = { sessionID: session.id, agent: Agent.defaultID, model: run.model.ref }
+  const input = { sessionID: session.id, parentID: session.parentID, agent: Agent.defaultID, model: run.model.ref }
   const handover: ContextOwnership.Handover = (sessionID, value) =>
     ContextHandover.handover(sessionID, value).pipe(
       Effect.provideService(Database.Service, database),

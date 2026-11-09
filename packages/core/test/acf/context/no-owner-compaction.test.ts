@@ -592,6 +592,38 @@ const stock = { ...summaries, ...natives }
 /** With a broken plugin: every summary trigger plus one native path, which share the compaction gate. */
 const broken = { ...summaries, "native-trigger-manual": natives["native-trigger-manual"] }
 
+for (const [name, selected, answer] of [
+  ["trigger", trigger, completed("qat")],
+  ["endpoint", endpoint, replacement("qat")],
+] as const)
+  plain.effect(`Q-AT actual native ${name} request excludes the note and retains ordinary synthetic input`, () =>
+    Effect.gen(function* () {
+      const session = yield* seed(conversation(selected, 1_500))
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const wire = yield* Wire
+      const compaction = yield* SessionCompaction.Service
+      yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: "QAT native ordinary control" })
+      yield* bus.publish(SessionEvent.Synthetic, {
+        sessionID,
+        text: "QAT native note sentinel",
+        description: "QAT native title sentinel",
+        metadata: { acf: { userOnly: true } },
+      })
+      const messages = yield* store.context(sessionID)
+      const inputID = messageID(100)
+      wire.replies.push(answer)
+      yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID })
+      expect(
+        yield* compaction.compact({ reason: "manual", context: loaded(selected, session, messages), inputID }),
+      ).toEqual({ status: "completed" })
+      expect(wire.calls).toHaveLength(1)
+      expect(wire.calls[0]!.body.includes("QAT native ordinary control")).toBe(true)
+      expect(wire.calls[0]!.body.includes("QAT native note sentinel")).toBe(false)
+      expect(wire.calls[0]!.body.includes("QAT native title sentinel")).toBe(false)
+    }),
+  )
+
 for (const [name, run] of Object.entries(stock))
   plain.effect(`lean/${name}`, () =>
     Effect.gen(function* () {

@@ -6,6 +6,12 @@ import { SessionMessagesQuery } from "@opencode/protocol/groups/message"
 import { Schema } from "effect"
 
 export const Ref = Schema.Struct({ sessionID: Session.ID })
+export const Note = Schema.Struct({
+  ...Ref.fields,
+  title: Schema.String.check(Schema.isPattern(/\S/)),
+  body: Schema.String,
+})
+export const NoteResult = Schema.Struct({ id: SessionMessage.ID })
 export const Messages = Schema.Struct({
   ...Ref.fields,
   limit: Schema.Number.pipe(Schema.optional),

@@ -1,6 +1,7 @@
 export * as SessionTransfer from "./transfer.js"
 
 import { SessionTransfer } from "@opencode/schema/session-transfer"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import { Tool } from "@opencode/schema/tool"
 import { Skill } from "@opencode/schema/skill"
 import { eq } from "drizzle-orm"
@@ -302,7 +303,7 @@ function sanitizeMessage(message: SessionMessage.Info): SessionMessage.Info {
   if (message.type === "synthetic")
     return {
       ...message,
-      metadata: meta,
+      metadata: userOnly(message) ? { ...meta, acf: { userOnly: true } } : meta,
       text: redact("synthetic", message.id, message.text),
       description:
         message.description === undefined

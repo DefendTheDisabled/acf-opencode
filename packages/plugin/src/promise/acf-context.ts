@@ -8,6 +8,7 @@ export {
   CONTEXT_API_FEATURES,
   HOOK_BUDGETS,
   contains,
+  userOnly,
   lineage,
   applies,
   type Lineage,
@@ -60,6 +61,7 @@ export type {
   FloorOutcome,
   PreparedInput,
   LifecycleEvent,
+  OwnsFacts,
   ContextApiIncompatible,
   ContextOwnerMismatch,
   ContextOwnerConflict,
@@ -74,14 +76,20 @@ export interface OwnerHooks {
    * A gate-managed but unenrolled session gets none. The context hook fires for every session's primary request,
    * owned or not, so preRender is the only signal that a preparation is owned. It carries no attempt identity;
    * the context event's assistantMessageID names the attempt. */
-  readonly preRender: (facts: Contract.PreRenderFacts) => Promise<void>
-  readonly project: (input: Contract.ProjectInput) => Promise<Contract.Projection>
-  readonly floor: (input: Contract.FloorInput) => Promise<Contract.FloorResult>
+  readonly preRender: (facts: Contract.PreRenderFacts) => void | Promise<void>
+  /** The figure is the owner's measured claim about the size of the final request.
+   * For a primary request Core also fits the output limit to it: when `maxTokens` is still Core's default,
+   * Core replaces it with the limit this figure leaves (1% window headroom, never above the model's requested output);
+   * a hook's value is only lowered, and a removed limit stays removed.
+   * An under-count is the owner's responsibility: on a provider that rejects input plus output past the window
+   * it surfaces as a rejection and the late round, never as a silent overrun. */
+  readonly project: (input: Contract.ProjectInput) => Contract.Projection | Promise<Contract.Projection>
+  readonly floor: (input: Contract.FloorInput) => Contract.FloorResult | Promise<Contract.FloorResult>
   /** The prepared wait budget is 25 ms. A throw marks the owner failing; a timeout warns without changing status.
    * Core waits up to the budget before transport. The request is final and nothing prepared returns can change it,
    * so lateness costs only the wait. */
-  readonly prepared: (input: Contract.PreparedInput) => Promise<void>
-  readonly lifecycle: (event: Contract.LifecycleEvent) => Promise<void>
+  readonly prepared: (input: Contract.PreparedInput) => void | Promise<void>
+  readonly lifecycle: (event: Contract.LifecycleEvent) => void | Promise<void>
 }
 export interface Registration {
   readonly dispose: () => Promise<void>
@@ -90,12 +98,20 @@ export interface RegisterInput extends Pick<Contract.RegisterInput, "owner" | "a
   /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
    * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
    * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
-   * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
-   * with no enrollment or handover. Other hooks keep their existing overrun policy.
-   * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
+   * In the enrollment path (no context row, no owner, or handed over), a late answer is used and cached with a warning
+   * while its registration and enrollment are current. In an enrolled session, a late answer is no answer:
+   * warning only, unchanged status, uncached; the session stays under its owner and a late decline never hands it over.
+   * On a throw or a still-pending async answer at the budget, a session with no context row or owner stays managed
+   * for the gate but is not enrolled for that load, and Core asks again next load. A handed-over session stays
+   * native until a current true. Other hooks keep their existing overrun policy.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement
-   * or when an import enrolls the session. */
-  readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Promise<boolean>
+   * or when an import enrolls the session. parentID is immutable, so it does not change the answer cache key. */
+  readonly owns: (
+    session: Session.ID,
+    agent: Agent.ID,
+    model: Model.Ref,
+    facts: Contract.OwnsFacts,
+  ) => boolean | Promise<boolean>
   readonly hooks: OwnerHooks
 }
 /** Plugin ctx.context is this domain; ctx.session.context remains the distinct raw conversation reader. */
