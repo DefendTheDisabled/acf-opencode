@@ -798,7 +798,10 @@ function App() {
         name: "permission.saved",
         title: "Saved approvals",
         category: "System",
-        run: () => dialog.replace(() => <DialogSavedApprovals />),
+        run: () =>
+          dialog.replace(() => (
+            <DialogSavedApprovals sessionID={route.data.type === "session" ? route.data.sessionID : undefined} />
+          )),
       },
       {
         name: "session.new",

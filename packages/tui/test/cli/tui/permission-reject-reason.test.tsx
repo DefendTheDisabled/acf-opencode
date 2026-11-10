@@ -24,10 +24,13 @@ import { TestTuiContexts } from "../../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 
 const box = "Tell OpenCode what to do differently"
-const choices = "Allow once Always allow Reject"
+const choices = "Allow once Allow until restart Always allow Reject"
 const reason = "Use the staging bucket instead"
 
-const configured = (experimental: Record<string, unknown>): ConfigEntry => ({ type: "document", info: { experimental } })
+const configured = (experimental: Record<string, unknown>): ConfigEntry => ({
+  type: "document",
+  info: { experimental },
+})
 
 const request: PermissionRequest = {
   id: "per_reject",
@@ -116,8 +119,9 @@ function flat(frame: string) {
   return frame.replace(/\s+/g, " ")
 }
 
-// Highlights Reject (the third choice of a request that offers Always) and picks it.
+// Highlights Reject (the fourth choice of a request that offers reusable approval) and picks it.
 function chooseReject(app: Awaited<ReturnType<typeof mountPrompt>>["app"]) {
+  app.mockInput.pressArrow("right")
   app.mockInput.pressArrow("right")
   app.mockInput.pressArrow("right")
   app.mockInput.pressEnter()

@@ -201,6 +201,10 @@ import type {
   PermissionGetOutput,
   PermissionReplyInput,
   PermissionReplyOutput,
+  ExperimentalPermissionTemporaryListInput,
+  ExperimentalPermissionTemporaryListOutput,
+  ExperimentalPermissionTemporaryRemoveInput,
+  ExperimentalPermissionTemporaryRemoveOutput,
   FileListInput,
   FileListOutput,
   FileFindInput,
@@ -1382,6 +1386,33 @@ const adaptGroupPermission = (raw: RawClient["server.permission"]) => ({
   reply: EndpointPermissionReply(raw),
 })
 
+const EndpointExperimentalPermissionTemporaryList =
+  (raw: RawClient["server.permission"]) => (input: ExperimentalPermissionTemporaryListInput) =>
+    preserveEffect<ExperimentalPermissionTemporaryListOutput>()(
+      raw["experimental.session.permission.temporary.list"]({ params: { sessionID: input["sessionID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalPermissionTemporaryRemove =
+  (raw: RawClient["server.permission"]) => (input: ExperimentalPermissionTemporaryRemoveInput) =>
+    preserveEffect<ExperimentalPermissionTemporaryRemoveOutput>()(
+      raw["experimental.session.permission.temporary.remove"]({
+        params: { sessionID: input["sessionID"], id: input["id"] },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const adaptGroupExperimentalPermission = (raw: RawClient["server.permission"]) => ({
+  temporary: {
+    list: EndpointExperimentalPermissionTemporaryList(raw),
+    remove: EndpointExperimentalPermissionTemporaryRemove(raw),
+  },
+})
+
 const EndpointFileList = (raw: RawClient["server.fs"]) => (input?: FileListInput) =>
   preserveEffect<FileListOutput>()(
     raw["fs.list"]({ query: { location: input?.["location"], path: input?.["path"] } }).pipe(
@@ -1986,6 +2017,7 @@ const adaptClient = (raw: RawClient) => {
       voice: adaptGroupExperimentalVoice(raw["server.voice"]),
       integration: adaptGroupExperimentalIntegration(raw["server.integration"]),
       mcp: adaptGroupExperimentalMcp(raw["server.mcp"]),
+      permission: adaptGroupExperimentalPermission(raw["server.permission"]),
       file: adaptGroupExperimentalFile(raw["server.fs"]),
       migration: adaptGroupExperimentalMigration(raw["server.migration"]),
       usage: adaptGroupExperimentalUsage(raw["server.usage"]),
@@ -2083,6 +2115,16 @@ const adaptClient = (raw: RawClient) => {
       client: {
         /** @deprecated Use `client.experimental.mcp.client.token`. Removed in the next minor. */
         token: client.experimental.mcp.client.token,
+      },
+    },
+    permission: {
+      ...client.permission,
+      /** @deprecated Use `client.experimental.permission.temporary`. Removed in the next minor. */
+      temporary: {
+        /** @deprecated Use `client.experimental.permission.temporary.list`. Removed in the next minor. */
+        list: client.experimental.permission.temporary.list,
+        /** @deprecated Use `client.experimental.permission.temporary.remove`. Removed in the next minor. */
+        remove: client.experimental.permission.temporary.remove,
       },
     },
     file: {

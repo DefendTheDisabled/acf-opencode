@@ -1,7 +1,7 @@
 export * as Permission from "./permission.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Deferred, Effect, Layer, Schema } from "effect"
+import { Clock, Context, Deferred, Effect, Layer, Schema } from "effect"
 import { Permission } from "@opencode/schema/permission"
 import { Bus } from "./bus.js"
 import { Location } from "./location.js"
@@ -37,7 +37,7 @@ export interface AssertInput extends Omit<Request, "id" | "message"> {
 
 export interface ReplyInput {
   readonly requestID: ID
-  readonly reply: Reply
+  readonly reply: Permission.Decision
   readonly message?: string
 }
 
@@ -90,6 +90,14 @@ export class BlockedError extends Schema.TaggedError<BlockedError>()("Permission
 export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Permission.NotFoundError", {
   requestID: ID,
 }) {}
+
+export class InvalidDecisionError extends Schema.TaggedError<InvalidDecisionError>()(
+  "Permission.InvalidDecisionError",
+  {
+    requestID: ID,
+    message: Schema.String,
+  },
+) {}
 
 export type Error = BlockedError | CorrectedError
 
@@ -162,7 +170,16 @@ export interface Interface {
   readonly assertNotDenied: (input: AssertInput) => Effect.Effect<void, BlockedError | SessionErrors.NotFoundError>
   /** True only when the rules already allow the request; never asks the user. */
   readonly allows: (input: AssertInput) => Effect.Effect<boolean, SessionErrors.NotFoundError>
-  readonly reply: (input: ReplyInput) => Effect.Effect<void, NotFoundError>
+  readonly reply: (input: ReplyInput) => Effect.Effect<void, NotFoundError | InvalidDecisionError>
+  readonly temporary: {
+    readonly list: (
+      sessionID: SessionSchema.ID,
+    ) => Effect.Effect<ReadonlyArray<Permission.Temporary>, SessionErrors.NotFoundError>
+    readonly remove: (input: {
+      sessionID: SessionSchema.ID
+      id: ID
+    }) => Effect.Effect<boolean, SessionErrors.NotFoundError>
+  }
   readonly get: (id: ID) => Effect.Effect<Request | undefined>
   readonly forSession: (sessionID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<Request>>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
@@ -174,7 +191,7 @@ type WaitError = DeclinedError | CorrectedError | NoReplyError | ResponseError
 
 /** Core-only ownership at the actual assertion wait; this is not a plugin SDK or HTTP waiter API. */
 export type Settlement =
-  | { readonly type: "reply"; readonly reply: Reply }
+  | { readonly type: "reply"; readonly reply: Permission.Decision }
   | { readonly type: "allowed" | "expired" | "withdrawn" | "closed" | "failed" }
 
 export interface Wait {
@@ -223,7 +240,26 @@ const layer = Layer.effect(
     const saved = yield* PermissionSaved.Service
     const hooks = yield* PluginHooks.Service
     const pending = new Map<ID, Pending>()
+    const grants = new Map<ID, Permission.Temporary>()
     let closed = false
+
+    const root = (sessionID: SessionSchema.ID): Effect.Effect<SessionSchema.ID, SessionErrors.NotFoundError> =>
+      Effect.gen(function* () {
+        const session = yield* sessions.get(sessionID)
+        if (!session) return yield* new SessionErrors.NotFoundError({ sessionID })
+        return session.parentID ? yield* root(session.parentID) : session.id
+      })
+
+    const temporary = {
+      list: Effect.fn("Permission.temporary.list")(function* (sessionID: SessionSchema.ID) {
+        const family = yield* root(sessionID)
+        return Array.from(grants.values()).filter((grant) => grant.rootID === family)
+      }),
+      remove: Effect.fn("Permission.temporary.remove")(function* (input: { sessionID: SessionSchema.ID; id: ID }) {
+        const family = yield* root(input.sessionID)
+        return grants.get(input.id)?.rootID === family && grants.delete(input.id)
+      }),
+    }
 
     function claim(item: Pending) {
       if (pending.get(item.request.id) !== item || item.claimed) return false
@@ -243,6 +279,7 @@ const layer = Layer.effect(
 
     const close = Effect.gen(function* () {
       closed = true
+      grants.clear()
       // Claim all close-owned entries before publication yields. Previously claimed replies still own their outcome.
       const items = Array.from(pending.values()).filter(claim)
       yield* Effect.forEach(items, (item) =>
@@ -307,7 +344,7 @@ const layer = Layer.effect(
         yield* bus.publish(Permission.Event.Replied, {
           sessionID: item.request.sessionID,
           requestID: item.request.id,
-          reply: input.reply,
+          reply: input.reply === "session" ? "once" : input.reply,
         })
         if (input.reply === "always" && item.request.save?.length)
           yield* saved.add({
@@ -326,12 +363,12 @@ const layer = Layer.effect(
         )
       }).pipe(Effect.onError(() => finish(item, { type: "failed" }, new ResponseError())))
 
-    const allow = (item: Pending) =>
+    const allow = (item: Pending, reply: Reply = "always") =>
       bus
         .publish(Permission.Event.Replied, {
           sessionID: item.request.sessionID,
           requestID: item.request.id,
-          reply: "always",
+          reply,
         })
         .pipe(
           Effect.andThen(finish(item, { type: "allowed" })),
@@ -364,7 +401,22 @@ const layer = Layer.effect(
       const rule = scoped(input)
       if (input.resources.some((resource) => rule(resource, rules).effect === "deny"))
         return { effect: "deny" as const, rules }
-      const all = [...rules, ...(yield* savedRules())]
+      const transient = grants.size
+        ? yield* temporary
+            .list(input.sessionID)
+            .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed([])))
+        : []
+      const all = [
+        ...rules,
+        ...(yield* savedRules()),
+        ...transient.map(
+          (grant): Permission.Rule => ({
+            action: grant.action,
+            resource: grant.resource,
+            effect: "allow",
+          }),
+        ),
+      ]
       const effects = input.resources.map((resource) => rule(resource, all).effect)
       const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
       const event = yield* hooks.trigger("permission", "evaluate", {
@@ -508,7 +560,46 @@ const layer = Layer.effect(
       Effect.uninterruptible(
         Effect.gen(function* () {
           const existing = pending.get(input.requestID)
-          if (!existing || !claim(existing)) return yield* new NotFoundError({ requestID: input.requestID })
+          if (!existing || existing.claimed) return yield* new NotFoundError({ requestID: input.requestID })
+          if (input.reply === "session" && !existing.request.save?.length)
+            return yield* new InvalidDecisionError({
+              requestID: input.requestID,
+              message: "This request has no reusable approval scope.",
+            })
+          const family =
+            input.reply === "session"
+              ? yield* root(existing.request.sessionID).pipe(
+                  Effect.catchTag(
+                    "Session.NotFoundError",
+                    () =>
+                      new InvalidDecisionError({
+                        requestID: input.requestID,
+                        message: "The conversation scope is unavailable.",
+                      }),
+                  ),
+                )
+              : undefined
+          if (!claim(existing)) return yield* new NotFoundError({ requestID: input.requestID })
+          if (family) {
+            const created = yield* Clock.currentTimeMillis
+            for (const resource of existing.request.save ?? []) {
+              if (
+                Array.from(grants.values()).some(
+                  (grant) =>
+                    grant.rootID === family && grant.action === existing.request.action && grant.resource === resource,
+                )
+              )
+                continue
+              const id = ID.create()
+              grants.set(id, {
+                id,
+                rootID: family,
+                action: existing.request.action,
+                resource,
+                time: { created },
+              })
+            }
+          }
           yield* respond(existing, input)
 
           if (input.reply === "reject") {
@@ -521,15 +612,22 @@ const layer = Layer.effect(
             return
           }
 
-          if (input.reply !== "always" || !existing.request.save?.length) return
+          if ((input.reply !== "always" && input.reply !== "session") || !existing.request.save?.length) return
 
           for (const item of pending.values()) {
+            if (
+              family &&
+              (yield* root(item.request.sessionID).pipe(
+                Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
+              )) !== family
+            )
+              continue
             const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
             if (result?.effect !== "allow") continue
             if (!claim(item)) continue
-            yield* allow(item)
+            yield* allow(item, input.reply === "session" ? "once" : "always")
           }
         }),
       ),
@@ -547,7 +645,7 @@ const layer = Layer.effect(
       return Array.from(pending.values(), (item) => item.request).filter((request) => request.sessionID === sessionID)
     })
 
-    return Service.of({ ask, assert, assertNotDenied, allows, reply, get, forSession, list, close })
+    return Service.of({ ask, assert, assertNotDenied, allows, reply, get, forSession, list, close, temporary })
   }),
 )
 

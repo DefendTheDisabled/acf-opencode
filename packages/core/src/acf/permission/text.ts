@@ -15,6 +15,8 @@ export const rejected = "The user rejected permission to use this specific tool 
 export const once =
   "Allowed once. Run the original operation again now; this approval covers the next matching permission request in this session only."
 export const always = "Allowed for this project until removed. Run the original operation again."
+export const session =
+  "Allowed for this conversation and its subagents in this project location until OpenCode's server restarts, this project's settings reload, the idle project is unloaded (about an hour by default), or this approval is removed. Run the original operation again."
 export const allowed = (request: Permission.Request) =>
   `${request.action} (${request.resources.join(", ")}) is now allowed. Run the original operation again.`
 

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
-import { approval, flat, saved } from "./fixture/saved-approvals"
+import { approval, flat, saved, temporary } from "./fixture/saved-approvals"
 import { directory, json } from "./fixture/tui-client"
 
 // The real TUI application and native renderer, with the generated client talking to a loopback synthetic API.
@@ -24,6 +24,7 @@ test.each([120, 80])("native confirm frame and palette Saved approvals at %i x 4
   }
   const replies: unknown[] = []
   const projects: (string | null)[] = []
+  const deletions: string[] = []
   await using app = await createAppFixture({
     width,
     height: 40,
@@ -55,10 +56,24 @@ test.each([120, 80])("native confirm frame and palette Saved approvals at %i x 4
         projects.push(url.searchParams.get("projectID"))
         return json({ data: saved })
       }
+      if (url.pathname.endsWith("/permission/temporary")) return json({ data: temporary })
+      if (request.method === "DELETE") {
+        deletions.push(url.pathname)
+        return json({ data: true })
+      }
     },
   })
   await app.ready
   await app.waitForFrame((frame) => frame.includes("Permission required"))
+  app.mockInput.pressArrow("right")
+  await app.waitForFrame((frame) => flat(frame).includes("about an hour by default"))
+  const choices = app.captureCharFrame()
+  expect(flat(choices)).toContain("Allow once Allow until restart Always allow Reject")
+  expect(flat(choices)).toContain("OpenCode's server restarts")
+  expect(flat(choices)).toContain("idle project is unloaded (about an hour by default)")
+  for (const scope of approval.save!) expect(flat(choices)).toContain(scope)
+  if (process.env.OPENCODE_CP107_FRAMES)
+    await Bun.write(path.join(process.env.OPENCODE_CP107_FRAMES, `four-choice-${width}x40.txt`), choices)
   app.mockInput.pressArrow("right")
   app.mockInput.pressEnter()
   await app.waitForFrame((frame) => frame.includes("until you remove it."))
@@ -76,17 +91,32 @@ test.each([120, 80])("native confirm frame and palette Saved approvals at %i x 4
   await app.mockInput.typeText("Saved approvals")
   await app.waitForFrame((frame) => frame.includes("Saved approvals"))
   app.mockInput.pressEnter()
-  await app.waitForFrame((frame) => frame.includes("Saved:") && frame.includes(`Resource: ${saved[0].resource}`))
+  await app.waitForFrame(
+    (frame) =>
+      frame.includes("Until restart, this conversation") &&
+      frame.includes("Saved for this project") &&
+      frame.includes(`Resource: ${temporary[0].resource}`),
+  )
   expect(projects).toEqual(["proj_viewed"])
   const list = app.captureCharFrame()
   expect(flat(list)).toContain("Saved approvals")
   expect(flat(list)).toContain(saved[0].resource)
   expect(flat(list)).toContain("ctrl+d")
+  // The backdrop can add text between footer rows at120 columns; every lifetime clause remains visible.
+  for (const clause of ["server restarts", "settings reload", "project is unloaded", "about an hour by default"])
+    expect(flat(list)).toContain(clause)
   if (process.env.OPENCODE_CP107_FRAMES)
     await Bun.write(path.join(process.env.OPENCODE_CP107_FRAMES, `saved-approvals-${width}x40.txt`), list)
+  app.mockInput.pressKey("d", { ctrl: true })
+  await app.waitForFrame((frame) => frame.includes("Press ctrl+d again"))
+  const removal = app.captureCharFrame()
+  expect(flat(removal)).toContain(`Resource: ${temporary[0].resource}`)
+  expect(deletions).toEqual([])
+  if (process.env.OPENCODE_CP107_FRAMES)
+    await Bun.write(path.join(process.env.OPENCODE_CP107_FRAMES, `remove-confirm-${width}x40.txt`), removal)
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => !frame.includes("Saved approvals"))
-  expect(flat(app.captureCharFrame())).toContain("Allow once Always allow Reject")
+  expect(flat(app.captureCharFrame())).toContain("Allow once Allow until restart Always allow Reject")
   expect(app.captureCharFrame()).not.toContain("Reject permission")
   expect(replies).toEqual([])
 })

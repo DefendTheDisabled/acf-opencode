@@ -230,8 +230,16 @@ export function permissionAlwaysLines(input: { action: string; save?: ReadonlyAr
   return ["This will always allow the following patterns for this project.", ...save.map((item) => `- ${item}`)]
 }
 
-export function permissionOptionLabel(option: "once" | "always" | "reject" | "confirm" | "cancel") {
+export const permissionTemporaryScope =
+  "This conversation and its subagents here, until OpenCode's server restarts, this project's settings reload, or the idle project is unloaded (about an hour by default)."
+
+export function permissionTemporaryLines(input: { action: string; save?: ReadonlyArray<string> }): string[] {
+  return [permissionTemporaryScope, `Action: ${input.action}`, ...(input.save ?? []).map((pattern) => `- ${pattern}`)]
+}
+
+export function permissionOptionLabel(option: "once" | "session" | "always" | "reject" | "confirm" | "cancel") {
   if (option === "once") return "Allow once"
+  if (option === "session") return "Allow until restart"
   if (option === "always") return "Always allow"
   if (option === "reject") return "Reject"
   if (option === "confirm") return "Confirm"

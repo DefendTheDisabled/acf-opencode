@@ -3,7 +3,7 @@ import { createEffect, createMemo, For, Match, Show, Switch } from "solid-js"
 import { Portal, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import type { TextareaRenderable } from "@opentui/core"
 import { useTheme, useThemes } from "../../context/theme"
-import type { PermissionReply, PermissionRequest } from "@opencode/client"
+import type { PermissionReplyInput, PermissionRequest } from "@opencode/client"
 import { SplitBorder } from "../../ui/border"
 import { useData } from "../../context/data"
 import { filetype } from "../../util/filetype"
@@ -13,6 +13,7 @@ import {
   permissionOptionLabel,
   permissionPetition,
   permissionPresentation,
+  permissionTemporaryLines,
 } from "../../util/permission"
 import type { MetadataDisplay } from "../../util/permission-metadata"
 import { getScrollAcceleration } from "../../util/scroll"
@@ -243,7 +244,7 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
 
   const theme = useTheme()
 
-  function reply(value: PermissionReply, message?: string) {
+  function reply(value: PermissionReplyInput["decision"], message?: string) {
     void data.session.permission
       .reply({ sessionID: props.request.sessionID, requestID: props.request.id, decision: value, message })
       .catch((error: unknown) => toast.error(error))
@@ -378,26 +379,40 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
               instance={props.request.id}
               header={header()}
               body={(option) => (
-                <Show when={option === "always"} fallback={requestBody()}>
-                  <box paddingLeft={1} gap={1}>
-                    <For each={permissionAlwaysLines(props.request)}>
-                      {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
-                    </For>
-                  </box>
+                <Show when={option === "always" || option === "session"} fallback={requestBody()}>
+                  <PetitionBody>
+                    <box paddingLeft={1}>
+                      <For
+                        each={
+                          option === "session"
+                            ? permissionTemporaryLines(props.request)
+                            : permissionAlwaysLines(props.request)
+                        }
+                      >
+                        {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
+                      </For>
+                    </box>
+                  </PetitionBody>
                 </Show>
               )}
               options={
                 props.request.save?.length
                   ? {
                       once: permissionOptionLabel("once"),
+                      session: permissionOptionLabel("session"),
                       always: permissionOptionLabel("always"),
                       reject: permissionOptionLabel("reject"),
                     }
                   : { once: permissionOptionLabel("once"), reject: permissionOptionLabel("reject") }
               }
               escapeKey="reject"
+              stackBelow={props.request.save?.length ? 110 : 80}
               fullscreen
               onSelect={(option) => {
+                if (option === "session") {
+                  reply("session")
+                  return
+                }
                 if (option === "always") {
                   if (props.request.save?.length) setStore("stage", "always")
                   return
@@ -578,6 +593,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   options: T
   escapeKey?: keyof T
   escapeCancels?: boolean
+  stackBelow?: number
   fullscreen?: boolean
   onSelect: (option: keyof T) => void
 }) {
@@ -588,7 +604,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
     selected: keys[0],
     expanded: false,
   })
-  const narrow = createMemo(() => dimensions().width < 80)
+  const narrow = createMemo(() => dimensions().width < (props.stackBelow ?? 80))
   const shortcuts = Keymap.useShortcuts()
   const id = () => props.id ?? "session.permission"
   const group = () => props.group ?? "Permission"
@@ -714,7 +730,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         flexDirection={narrow() ? "column" : "row"}
         flexShrink={0}
         gap={1}
-        paddingTop={1}
+        paddingTop={keys.length > 3 && narrow() ? 0 : 1}
         paddingLeft={2}
         paddingRight={3}
         paddingBottom={1}
@@ -730,7 +746,9 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
             label: props.choicesLabel ?? "Permission choices",
           }))}
           flexDirection="row"
-          gap={1}
+          flexWrap="wrap"
+          maxWidth="100%"
+          columnGap={1}
           flexShrink={0}
         >
           <For each={keys}>

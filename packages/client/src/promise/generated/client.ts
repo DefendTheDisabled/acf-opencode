@@ -195,6 +195,10 @@ import type {
   PermissionGetOutput,
   PermissionReplyInput,
   PermissionReplyOutput,
+  ExperimentalPermissionTemporaryListInput,
+  ExperimentalPermissionTemporaryListOutput,
+  ExperimentalPermissionTemporaryRemoveInput,
+  ExperimentalPermissionTemporaryRemoveOutput,
   FileReadInput,
   FileReadOutput,
   FileListInput,
@@ -1342,6 +1346,32 @@ export function make(options: ClientOptions) {
               },
               requestOptions,
             ),
+        },
+      },
+      permission: {
+        temporary: {
+          list: (input: ExperimentalPermissionTemporaryListInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalPermissionTemporaryListOutput }>(
+              {
+                method: "GET",
+                path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/permission/temporary`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          remove: (input: ExperimentalPermissionTemporaryRemoveInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalPermissionTemporaryRemoveOutput }>(
+              {
+                method: "DELETE",
+                path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/permission/temporary/${encodeURIComponent(input.id)}`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
         },
       },
       file: {
@@ -2772,6 +2802,16 @@ export function make(options: ClientOptions) {
       client: {
         /** @deprecated Use `client.experimental.mcp.client.token`. Removed in the next minor. */
         token: client.experimental.mcp.client.token,
+      },
+    },
+    permission: {
+      ...client.permission,
+      /** @deprecated Use `client.experimental.permission.temporary`. Removed in the next minor. */
+      temporary: {
+        /** @deprecated Use `client.experimental.permission.temporary.list`. Removed in the next minor. */
+        list: client.experimental.permission.temporary.list,
+        /** @deprecated Use `client.experimental.permission.temporary.remove`. Removed in the next minor. */
+        remove: client.experimental.permission.temporary.remove,
       },
     },
     file: {

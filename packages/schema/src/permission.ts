@@ -42,6 +42,18 @@ export interface Request extends Schema.Schema.Type<typeof Request> {}
 export const Reply = Schema.Literals(["once", "always", "reject"]).annotate({ identifier: "Permission.Reply" })
 export type Reply = typeof Reply.Type
 
+export const Decision = Schema.Union([Reply, Schema.Literal("session")]).annotate({ identifier: "Permission.Decision" })
+export type Decision = typeof Decision.Type
+
+export const Temporary = Schema.Struct({
+  id: ID,
+  rootID: SessionID,
+  action: Schema.String,
+  resource: Schema.String,
+  time: Schema.Struct({ created: Schema.Number }),
+}).annotate({ identifier: "Permission.Temporary" })
+export interface Temporary extends Schema.Schema.Type<typeof Temporary> {}
+
 const Asked = ephemeral({ type: "permission.asked", schema: Request.fields })
 const Replied = ephemeral({
   type: "permission.replied",

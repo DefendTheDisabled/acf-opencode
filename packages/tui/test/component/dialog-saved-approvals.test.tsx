@@ -1,9 +1,69 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
-import { flat, mountApprovals, saved } from "../fixture/saved-approvals"
+import { approval, flat, mountApprovals, saved, temporary } from "../fixture/saved-approvals"
 import { tmpdir } from "../fixture/fixture"
 import { json } from "../fixture/tui-client"
 import { Locale } from "../../src/util/locale"
+
+test.each([80, 120])(
+  "both sections are shown and temporary removal uses its session endpoint at %i columns",
+  async (width) => {
+    await using root = await tmpdir()
+    const prompt = await mountApprovals(root.path, { width, sessionID: approval.sessionID })
+    try {
+      await prompt.app.waitForFrame(
+        (frame) => frame.includes("Until restart, this conversation") && frame.includes("Saved for this project"),
+      )
+      expect(flat(prompt.app.captureCharFrame())).toContain("idle project is unloaded (about an hour by default)")
+      const listing = prompt.requests.find((request) => request.url.pathname.endsWith("/permission/temporary"))!
+      expect(listing.url.pathname).toBe(`/api/experimental/session/${approval.sessionID}/permission/temporary`)
+      prompt.app.mockInput.pressKey("d", { ctrl: true })
+      await prompt.app.waitForFrame((frame) => frame.includes("Press ctrl+d again"))
+      expect(prompt.deletes()).toEqual([])
+      expect(prompt.app.captureCharFrame()).toContain(`Resource: ${temporary[0].resource}`)
+      prompt.app.mockInput.pressKey("d", { ctrl: true })
+      await prompt.app.waitForFrame((frame) => frame.includes(`Resource: ${temporary[1].resource}`))
+      expect(prompt.deletes().map((request) => request.url.pathname)).toEqual([
+        `/api/experimental/session/${approval.sessionID}/permission/temporary/${temporary[0].id}`,
+      ])
+      expect(prompt.app.captureCharFrame()).toContain(saved[0].resource)
+    } finally {
+      prompt.app.renderer.destroy()
+    }
+  },
+)
+
+test("a no-longer-present temporary row reports the mismatch and refreshes, not a false revocation", async () => {
+  await using root = await tmpdir()
+  const state = { moved: false }
+  const prompt = await mountApprovals(root.path, {
+    sessionID: approval.sessionID,
+    fetch: (url, request) => {
+      if (request.method === "DELETE" && url.pathname.includes("/permission/temporary/")) {
+        state.moved = true
+        return json({ data: false })
+      }
+      if (state.moved && url.pathname.endsWith("/permission/temporary")) return json({ data: [] })
+    },
+  })
+  try {
+    await prompt.app.waitForFrame((frame) => frame.includes(temporary[0].resource))
+    prompt.app.mockInput.pressKey("d", { ctrl: true })
+    await prompt.app.waitForFrame((frame) => frame.includes("Press ctrl+d again"))
+    prompt.app.mockInput.pressKey("d", { ctrl: true })
+    await prompt.app.waitForFrame((frame) => flat(frame).includes("Approval was not present in this location"))
+    await prompt.app.waitForFrame((frame) => !frame.includes(temporary[0].resource))
+    expect(prompt.deletes()).toHaveLength(1)
+    expect(
+      prompt.requests.filter(
+        (request) => request.method === "GET" && request.url.pathname.endsWith("/permission/temporary"),
+      ),
+    ).toHaveLength(2)
+    expect(prompt.app.captureCharFrame()).toContain(saved[0].resource)
+  } finally {
+    prompt.app.renderer.destroy()
+  }
+})
 
 test.each([false, true])(
   "lists the viewed project's approvals and removes only the selected saved ID (new designs: %s)",
@@ -13,6 +73,7 @@ test.each([false, true])(
     try {
       await prompt.app.waitForFrame((frame) => frame.includes(saved[0].resource))
       const list = prompt.requests.find((request) => request.url.pathname === "/api/permission/saved")!
+      expect(prompt.requests.some((request) => request.url.pathname.endsWith("/permission/temporary"))).toBe(false)
       expect(list.url.searchParams.get("projectID")).toBe("proj_viewed")
       expect(flat(prompt.app.captureCharFrame())).toContain(Locale.datetime(saved[0].time.created))
       prompt.app.mockInput.pressArrow("down")
@@ -151,7 +212,9 @@ test.each([80, 120])("the selected full scope is not shortened at %i columns", a
   const resource = `C:/named[folder]/${"very-long-exact-path/".repeat(6)}END_OF_SAVED_SCOPE?.txt`
   const prompt = await mountApprovals(root.path, { width, rows: [{ ...saved[0], resource }] })
   try {
-    await prompt.app.waitForFrame((frame) => frame.replace(/[│┃\u2580-\u259f\s]/g, "").includes("END_OF_SAVED_SCOPE?.txt"))
+    await prompt.app.waitForFrame((frame) =>
+      frame.replace(/[│┃\u2580-\u259f\s]/g, "").includes("END_OF_SAVED_SCOPE?.txt"),
+    )
     expect(prompt.app.captureCharFrame().replace(/[│┃\u2580-\u259f\s]/g, "")).toContain(resource)
   } finally {
     prompt.app.renderer.destroy()

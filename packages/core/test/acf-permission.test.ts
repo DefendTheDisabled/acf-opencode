@@ -49,6 +49,19 @@ function once(state: ReturnType<typeof AcfPermissionState.make>, original = requ
 }
 
 describe("ACF permission bounded state", () => {
+  test("temporary petition approval never leaves a Once voucher after its grant is removed", () => {
+    const state = AcfPermissionState.make()
+    const original = request({ save: ["a"] })
+    const pending = petition(state, original)
+    state.settle(pending.entry, pending.event, { type: "reply", reply: "session" })
+    expect(pending.entry.decision).toBe("session")
+    expect(state.consume(original, [])).toBe(false)
+    expect(AcfPermissionText.session).toContain("settings reload")
+    const control = AcfPermissionState.make()
+    once(control, original)
+    expect(control.consume(original, [])).toBe(true)
+    expect(control.consume(original, [])).toBe(false)
+  })
   test("claims only same-session expired records and keeps rejection final", () => {
     const state = AcfPermissionState.make()
     const original = request()

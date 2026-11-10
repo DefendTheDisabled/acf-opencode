@@ -10,8 +10,14 @@ import { dialogWidth, useDialog } from "../ui/dialog"
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { errorMessage } from "../util/error"
 import { Locale } from "../util/locale"
+import { permissionTemporaryScope } from "../util/permission"
 
-export function DialogSavedApprovals() {
+type Approval = Pick<PermissionSavedInfo, "id" | "action" | "resource"> & {
+  time: { created: number }
+  sessionID?: string
+}
+
+export function DialogSavedApprovals(props: { sessionID?: string }) {
   const client = useClient()
   const data = useData()
   const location = useLocation()
@@ -24,16 +30,20 @@ export function DialogSavedApprovals() {
   const [failure, setFailure] = createSignal<string>()
   let preview: ScrollBoxRenderable | undefined
   onMount(() => dialog.setSize("large"))
-  const [result, { mutate }] = createResource(
-    () => location.ref ?? data.location.default(),
-    async (ref) => {
+  const [result, { mutate, refetch }] = createResource(
+    () => ({ ref: location.ref ?? data.location.default(), sessionID: props.sessionID }),
+    async (input) => {
+      const ref = input.ref
+      const sessionID = input.sessionID
       try {
         if (!data.location.info(ref)) await data.location.syncInfo(ref)
         const project = data.location.info(ref)?.project
         if (!project) throw new Error("Project unavailable")
-        return { rows: await client.api.permission.saved.list({ projectID: project.id }), error: undefined }
+        const saved = await client.api.permission.saved.list({ projectID: project.id })
+        const temporary = sessionID ? await client.api.experimental.permission.temporary.list({ sessionID }) : []
+        return { rows: [...temporary.map((row) => ({ ...row, sessionID })), ...saved] as Approval[], error: undefined }
       } catch (error) {
-        return { rows: [] as PermissionSavedInfo[], error }
+        return { rows: [] as Approval[], error }
       }
     },
   )
@@ -45,6 +55,7 @@ export function DialogSavedApprovals() {
       ref={setList}
       options={(result()?.rows ?? []).map((row) => ({
         value: row.id,
+        category: row.sessionID ? "Until restart, this conversation" : "Saved for this project",
         title: removing() === row.id ? "Press ctrl+d again to remove this approval" : `${row.action}: ${row.resource}`,
         details: [`Saved: ${Locale.datetime(row.time.created)}`],
         searchText: `${row.action} ${row.resource}`,
@@ -65,7 +76,9 @@ export function DialogSavedApprovals() {
       onFilter={() => setRemoving(undefined)}
       footer={
         <box gap={1} width={Math.max(1, Math.min(dialogWidth(dialog.size), dimensions().width - 2) - 24)}>
-          <text fg={theme.text.muted}>This project, until you remove it.</text>
+          <text fg={theme.text.muted}>
+            {current()?.sessionID ? permissionTemporaryScope : "This project, until you remove it."}
+          </text>
           <Show when={failure()}>{(message) => <text fg={theme.text.feedback.error.base}>{message()}</text>}</Show>
           <Show when={current()}>
             {(row) => (
@@ -95,16 +108,26 @@ export function DialogSavedApprovals() {
           bind: "ctrl+d",
           title: "remove",
           side: "right",
-          disabled: () => busy(),
+          disabled: () => busy() || result.loading,
           onTrigger: (option) => {
             setFailure(undefined)
             if (removing() !== option.value) {
               setRemoving(option.value)
               return
             }
+            const row = current()
+            if (!row) return
             setBusy(true)
-            void client.api.permission.saved
-              .remove({ id: option.value })
+            const operation = row.sessionID
+              ? client.api.experimental.permission.temporary
+                  .remove({ sessionID: row.sessionID, id: row.id })
+                  .then((removed) => {
+                    if (removed) return
+                    void refetch()
+                    throw new Error("Approval was not present in this location; the list was refreshed.")
+                  })
+              : client.api.permission.saved.remove({ id: row.id })
+            void operation
               .then(() =>
                 mutate((value) => value && { ...value, rows: value.rows.filter((row) => row.id !== option.value) }),
               )

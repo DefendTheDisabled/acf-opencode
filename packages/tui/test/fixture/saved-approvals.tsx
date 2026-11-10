@@ -1,8 +1,8 @@
 /** @jsxImportSource @opentui/solid */
-import type { PermissionRequest, PermissionSavedInfo } from "@opencode/client"
+import type { PermissionRequest, PermissionSavedInfo, PermissionTemporary } from "@opencode/client"
 import { InputRenderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
-import { createSignal, onMount, Show } from "solid-js"
+import { createEffect, createSignal, onMount, Show } from "solid-js"
 import { DialogSavedApprovals } from "../../src/component/dialog-saved-approvals"
 import { ConfigProvider } from "../../src/config"
 import { ClientProvider } from "../../src/context/client"
@@ -34,14 +34,31 @@ export const saved: PermissionSavedInfo[] = [
     projectID: "proj_viewed",
     action: "external_directory",
     resource: "C:/named[folder]/*",
-    time: { created: 1_799_999_000_000, updated: 1_799_999_000_000 },
+    time: { created: Date.parse("2026-11-10T03:00:00Z"), updated: Date.parse("2026-11-10T03:00:00Z") },
   },
   {
     id: "psv_second",
     projectID: "proj_viewed",
     action: "mcp__database_query",
     resource: "query:maintenance:ses_example",
-    time: { created: 1_799_999_100_000, updated: 1_799_999_100_000 },
+    time: { created: Date.parse("2026-11-10T03:05:00Z"), updated: Date.parse("2026-11-10T03:05:00Z") },
+  },
+]
+
+export const temporary: PermissionTemporary[] = [
+  {
+    id: "per_temporary_first",
+    rootID: approval.sessionID,
+    action: "external_directory",
+    resource: "C:/admin/job/*",
+    time: { created: saved[0].time.created },
+  },
+  {
+    id: "per_temporary_second",
+    rootID: approval.sessionID,
+    action: "shell",
+    resource: "systeminfo *",
+    time: { created: saved[1].time.created },
   },
 ]
 
@@ -49,7 +66,9 @@ export async function mountApprovals(
   root: string,
   options: {
     request?: PermissionRequest
+    sessionID?: string
     rows?: PermissionSavedInfo[]
+    temporary?: PermissionTemporary[]
     viewed?: string
     fetch?: FetchHandler
     width?: number
@@ -59,7 +78,10 @@ export async function mountApprovals(
   const ready = Promise.withResolvers<void>()
   const requests: { url: URL; method: string; body?: unknown }[] = []
   const [request, setRequest] = createSignal(options.request)
-  const state = { rows: structuredClone(options.rows ?? saved) }
+  const state = {
+    rows: structuredClone(options.rows ?? saved),
+    temporary: structuredClone(options.temporary ?? temporary),
+  }
   const transport = createFetch(async (url, input) => {
     requests.push({
       url,
@@ -85,6 +107,13 @@ export async function mountApprovals(
         },
       })
     if (url.pathname === "/api/permission/saved") return json({ data: state.rows })
+    if (url.pathname.endsWith("/permission/temporary")) return json({ data: state.temporary })
+    if (input.method === "DELETE" && url.pathname.includes("/permission/temporary/")) {
+      const id = decodeURIComponent(url.pathname.split("/").at(-1)!)
+      const present = state.temporary.some((row) => row.id === id)
+      state.temporary = state.temporary.filter((row) => row.id !== id)
+      return json({ data: present })
+    }
     if (input.method === "DELETE" && url.pathname.startsWith("/api/permission/saved/")) {
       state.rows = state.rows.filter((row) => row.id !== decodeURIComponent(url.pathname.split("/").at(-1)!))
       return new Response(null, { status: 204 })
@@ -96,12 +125,17 @@ export async function mountApprovals(
     const data = useData()
     const dialog = useDialog()
     const location = useLocation()
+    const located = Promise.withResolvers<void>()
+    createEffect(() => {
+      if (data.location.info({ directory: root })) located.resolve()
+    })
     onMount(() => {
       void (async () => {
         await data.session.sync(approval.sessionID)
         await data.location.config.sync({ directory: root })
+        await located.promise
         if (options.viewed) location.set({ directory: options.viewed })
-        if (!options.request) dialog.replace(() => <DialogSavedApprovals />)
+        if (!options.request) dialog.replace(() => <DialogSavedApprovals sessionID={options.sessionID} />)
         ready.resolve()
       })().catch(ready.reject)
     })

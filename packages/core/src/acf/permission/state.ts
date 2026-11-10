@@ -3,7 +3,7 @@ export * as AcfPermissionState from "./state.js"
 import { Permission } from "../../permission.js"
 import type { SessionSchema } from "../../session/schema.js"
 
-export type Decision = "once" | "always" | "allowed"
+export type Decision = "once" | "session" | "always" | "allowed"
 
 export interface Entry {
   readonly request: Permission.Request
@@ -141,7 +141,12 @@ export const make = () => {
         trim()
         return
       }
-      entry.decision = outcome.reply === "always" && event.request.save?.length ? "always" : "once"
+      entry.decision =
+        outcome.reply === "session"
+          ? "session"
+          : outcome.reply === "always" && event.request.save?.length
+            ? "always"
+            : "once"
       if (entry.decision === "once") grant(entry)
       remove(entry)
     },
