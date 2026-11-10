@@ -22,6 +22,7 @@ interface BoundaryInput {
   readonly sessionID: SessionSchema.ID
   readonly messageID: SessionMessage.ID
   readonly files?: boolean
+  readonly revert?: SessionSchema.Revert
 }
 
 export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
@@ -39,6 +40,7 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
       sessionID: input.session.id,
       messageID: input.messageID,
       files: input.files,
+      revert: input.session.revert,
     })
     const old = input.session.revert
     if (old) yield* saved(old)
@@ -85,7 +87,19 @@ export const clear = Effect.fn("SessionRevert.clear")(function* (session: Sessio
   yield* Effect.gen(function* () {
     const snapshot = yield* Snapshot.Service
     if (!session.revert) return
-    yield* saved(session.revert)
+    const authority = yield* saved(session.revert).pipe(Effect.exit)
+    if (authority._tag === "Failure") {
+      const database = yield* Database.Service
+      const imported = yield* database.db
+        .get(
+          sql`
+        SELECT 1 FROM session_message WHERE id = ${session.revert.messageID}
+        AND session_id = ${session.id} AND ${SessionV1Origin.predicate}
+      `,
+        )
+        .pipe(Effect.orDie)
+      return yield* imported ? refused("staged_resume") : Effect.failCause(authority.cause)
+    }
     const original = session.revert.snapshot
     if (original && session.revert.restoreFiles?.length)
       yield* snapshot.restore({
@@ -177,6 +191,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
     .get()
     .pipe(Effect.orDie)
   if (imported) {
+    if (input.revert) yield* saved(input.revert, "staged_resume")
     if (input.files !== false) return yield* refused(reason === "unresolved_marker" ? reason : "imported_history_files")
     // Explicit history-only choice: never inspect or restore legacy diagnostic snapshot tuples.
     return { files: new Map<RelativePath, Snapshot.ID>(), messagesOnly: true, messageID: boundary.id }

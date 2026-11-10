@@ -99,11 +99,18 @@ test.each([
   ["command", "accept"],
   ["command", "cancel"],
   ["command", "native"],
+  ["message", "pending"],
+  ["command", "pending"],
 ] as const)("imported-history %s undo requires confirmation (%s)", async (ingress, choice) => {
   const id = `ses_imported_undo_${crypto.randomUUID()}`
-  const session = info(id)
+  const pending = choice === "pending"
+  const accepted = choice === "accept" || pending
+  const session = {
+    ...info(id),
+    ...(pending ? { revert: { messageID: "msg_later", restoreFiles: [], files: [] } } : {}),
+  }
   const calls: unknown[] = []
-  const label = "Undo messages only; files will not be restored"
+  const label = pending ? "earlier pending undo" : "Undo messages only; files will not be restored"
   await using setup = await createAppFixture({
     width: 100,
     height: 35,
@@ -117,7 +124,10 @@ test.each([
       if (url.pathname === `/api/experimental/session/${id}/wait`) return new Response(null, { status: 204 })
       if (url.pathname === `/api/session/${id}/message`)
         return json({
-          data: [{ id: "msg_boundary", type: "user", text: "Earlier input", time: { created: 1 } }],
+          data: [
+            ...(pending ? [{ id: "msg_later", type: "user", text: "Later input", time: { created: 2 } }] : []),
+            { id: "msg_boundary", type: "user", text: "Earlier input", time: { created: 1 } },
+          ],
           cursor: {},
         })
       if (url.pathname !== `/api/session/${id}/revert/stage`) return
@@ -162,17 +172,18 @@ test.each([
     return
   }
   await setup.waitForFrame((frame) => frame.includes(label))
+  if (!pending) expect(setup.captureCharFrame()).not.toContain("earlier pending undo")
   expect(calls).toEqual([{ messageID: "msg_boundary" }])
   expect(editor?.plainText).toBe("Keep this draft")
-  if (choice === "accept") setup.mockInput.pressEnter()
+  if (accepted) setup.mockInput.pressEnter()
   if (choice === "cancel") setup.mockInput.pressEscape()
   await setup.waitForFrame((frame) => !frame.includes(label))
-  if (choice === "accept") await setup.waitForFrame(() => editor?.plainText === "Keep this draft\n\nEarlier input")
+  if (accepted) await setup.waitForFrame(() => editor?.plainText === "Keep this draft\n\nEarlier input")
   await setup.waitForVisualIdle({ quietFrames: 1 })
-  expect(editor?.plainText).toBe(choice === "accept" ? "Keep this draft\n\nEarlier input" : "Keep this draft")
+  expect(editor?.plainText).toBe(accepted ? "Keep this draft\n\nEarlier input" : "Keep this draft")
   expect(calls).toEqual([
     { messageID: "msg_boundary" },
-    ...(choice === "accept" ? [{ messageID: "msg_boundary", files: false }] : []),
+    ...(accepted ? [{ messageID: "msg_boundary", files: false }] : []),
   ])
 })
 

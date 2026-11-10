@@ -694,11 +694,25 @@ test.describe("revert", () => {
     expect(settles).toEqual(["/interrupt", "/wait", "/revert/stage"])
   })
 
-  for (const choice of ["accept", "cancel", "dismiss"] as const)
+  for (const choice of ["accept", "cancel", "dismiss", "pending"] as const)
     test(`imported-history rewind requires explicit messages-only confirmation (${choice})`, async ({ page }) => {
       const staged: { sessionID: string; messageID: string; files?: boolean }[] = []
+      const pending = choice === "pending"
+      const accepted = choice === "accept" || pending
+      const messageID = pending ? "msg_first" : "msg_second"
       const { session, editor } = await openSession(page, {
         ...workspace,
+        ...(pending
+          ? {
+              sessions: [
+                {
+                  id: "ses_imported_pending",
+                  title: "Imported pending",
+                  revert: { messageID: "msg_second", restoreFiles: [], files: [] },
+                },
+              ],
+            }
+          : {}),
         onRevertStage: (input) => staged.push(input),
         revertStageAnswer: (input) =>
           input.files === false
@@ -715,16 +729,21 @@ test.describe("revert", () => {
       })
       await editor.pressSequentially("Unsent draft")
       await expect(editor).toHaveText("Unsent draft")
-      const message = page.locator('[data-message-id="msg_second"]')
+      const message = page.locator(`[data-message-id="${messageID}"][data-timeline-row="UserMessage"]`)
       await message.hover()
       await message.getByRole("button", { name: "Rewind to here" }).click()
       const dialog = page.getByRole("dialog")
       await expect(
-        dialog.getByRole("heading", { name: "Undo messages only; files will not be restored" }),
+        dialog.getByRole("heading", {
+          name: pending
+            ? "Undo messages only; files will not be restored by this undo. Your earlier pending undo is cancelled first, which brings back the file changes it had undone."
+            : "Undo messages only; files will not be restored",
+          exact: true,
+        }),
       ).toBeVisible()
       await expect(editor).toHaveText("Unsent draft")
-      expect(staged).toEqual([{ sessionID: session.id, messageID: "msg_second" }])
-      if (choice === "accept") {
+      expect(staged).toEqual([{ sessionID: session.id, messageID }])
+      if (accepted) {
         const response = page.waitForResponse(
           (response) =>
             response.request().method() === "POST" &&
@@ -736,10 +755,10 @@ test.describe("revert", () => {
       if (choice === "cancel") await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
       if (choice === "dismiss") await page.keyboard.press("Escape")
       await expect(dialog).toHaveCount(0)
-      await expect(editor).toHaveText(choice === "accept" ? "Second prompt" : "Unsent draft")
+      await expect(editor).toHaveText(accepted ? (pending ? "First prompt" : "Second prompt") : "Unsent draft")
       expect(staged).toEqual([
-        { sessionID: session.id, messageID: "msg_second" },
-        ...(choice === "accept" ? [{ sessionID: session.id, messageID: "msg_second", files: false }] : []),
+        { sessionID: session.id, messageID },
+        ...(accepted ? [{ sessionID: session.id, messageID, files: false }] : []),
       ])
     })
 

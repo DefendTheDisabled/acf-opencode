@@ -50,12 +50,15 @@ export function createSessionRevert(input: {
           fail(error)
           return false
         }
+        const label = data.session.get(sessionID)?.revert
+          ? "session.rewind.messagesOnly.pending"
+          : "session.rewind.messagesOnly.confirm"
         const confirmed = await new Promise<boolean>((resolve) =>
           dialog.show(
             () => (
               <Dialog fit>
                 <DialogHeader>
-                  <DialogTitle>{language.t("session.rewind.messagesOnly.confirm")}</DialogTitle>
+                  <DialogTitle>{language.t(label)}</DialogTitle>
                 </DialogHeader>
                 <DialogFooter>
                   <Button variant="ghost" autofocus onClick={() => dialog.close()}>

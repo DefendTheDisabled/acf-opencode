@@ -189,6 +189,54 @@ describe("CP106 v0.8 import provenance and revert", () => {
       }),
     ))
 
+  test("a native unavailable tail directly after imported history retains the prefix barrier", () =>
+    imported(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const tail = yield* append(id, true)
+        expect(
+          yield* sessions.revert.stage({ sessionID: id, messageID: tail.prompt, files: false }).pipe(Effect.flip),
+        ).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
+      }),
+    ))
+
+  test("an invalid imported pending marker gives new-prompt guidance for stage and Redo", () =>
+    imported(
+      () =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          expect(
+            yield* sessions.revert
+              .stage({ sessionID: id, messageID: SessionMessage.ID.make("msg_prompt") })
+              .pipe(Effect.flip),
+          ).toMatchObject({ refusal: { reason: "staged_resume" } })
+          expect((yield* sessions.get(id)).revert?.messageID).toBe(target)
+          expect(yield* sessions.revert.clear(id).pipe(Effect.flip)).toMatchObject({
+            message: "staged_resume",
+            refusal: { reason: "staged_resume" },
+          })
+          expect((yield* sessions.get(id)).revert?.messageID).toBe(target)
+        }),
+      { messageID: target, snapshot: before },
+    ))
+
+  test("a confusable native invalid marker keeps its original Redo error after the failure-path lookup", () =>
+    imported(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const native = yield* append(id)
+        const db = (yield* Database.Service).db
+        yield* db.run(
+          sql`UPDATE session_v2 SET revert = ${JSON.stringify({ messageID: native.prompt, snapshot: before })} WHERE id = ${id}`,
+        )
+        expect(yield* sessions.revert.clear(id).pipe(Effect.flip)).toMatchObject({
+          message: "saved_authority_unavailable",
+          refusal: { reason: "saved_authority_unavailable" },
+        })
+        expect((yield* sessions.get(id)).revert?.messageID).toBe(native.prompt)
+      }),
+    ))
+
   test("a new message confirms imported pending undo without requiring its old file authority", async () => {
     for (const restoreFiles of [undefined, [RelativePath.make("kept.txt")]])
       await imported(
