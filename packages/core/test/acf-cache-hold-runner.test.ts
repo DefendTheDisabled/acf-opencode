@@ -38,6 +38,7 @@ const state = Effect.gen(function* () {
     retry: false,
     refusal: false,
     compact: false,
+    refusing: false,
     fail: false,
     cold: false,
     tool: false,
@@ -106,7 +107,14 @@ const layer = Layer.unwrap(
       ),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
-          resolve: (session) => Effect.succeed(session.model?.id === "fallback" ? fallback : selected),
+          resolve: (session) =>
+            Effect.succeed(
+              session.model?.id === "fallback"
+                ? fallback
+                : run.refusing
+                  ? { ...selected, notices: { default: "refuse" } }
+                  : selected,
+            ),
         }),
       ),
       Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed(available) })),
@@ -146,9 +154,10 @@ const layer = Layer.unwrap(
   }),
 )
 const it = testEffect(layer)
-const ready = Effect.fnUntraced(function* (warmup = true) {
+const ready = Effect.fnUntraced(function* (warmup = true, refusing = false) {
   const current = yield* setup
   const run = yield* Run
+  run.refusing = refusing
   const holds = yield* CacheHold.Service
   run.inspect = holds.outstanding
   const agents = yield* Agent.Service
@@ -210,14 +219,14 @@ const ready = Effect.fnUntraced(function* (warmup = true) {
 })
 
 describe("enabled native runner cache-hold wiring", () => {
-  for (const mode of ["fresh", "initial", "retry", "fallback", "compacted", "context-floor"] as const)
+  for (const mode of ["fresh", "initial", "retry", "fallback", "compacted", "context-floor", "refuse-context"] as const)
     it.effect(`runner ${mode} owns the held attempt and its cleanup`, () =>
       Effect.gen(function* () {
-        const current = yield* ready(mode !== "fresh")
+        const current = yield* ready(mode !== "fresh", mode === "refuse-context")
         const run = current.run
         const acquired = run.acquisitions.filter((id) => id === current.root.id).length
         const observed = { preRender: 0, project: 0, floor: 0, prepared: 0 }
-        if (mode === "context-floor") {
+        if (mode === "context-floor" || mode === "refuse-context") {
           const original = yield* (yield* Bus.Service).publish(SessionEvent.Synthetic, {
             sessionID: current.root.id,
             text: "original context-floor target",
@@ -285,7 +294,7 @@ describe("enabled native runner cache-hold wiring", () => {
         const capture = current.holds.get(current.root.id)
         expect(capture?.expected).toBe(120)
         expect(current.holds.outstanding(current.root.id)).toBe(0)
-        if (mode === "context-floor") {
+        if (mode === "context-floor" || mode === "refuse-context") {
           expect(observed).toEqual({ preRender: 2, project: 2, floor: 1, prepared: 1 })
           expect(run.acquisitions.filter((id) => id === current.root.id).length - acquired).toBe(2)
           expect(capture?.request.body._tag).toBe("Uint8Array")
@@ -316,6 +325,8 @@ describe("enabled native runner cache-hold wiring", () => {
         }
         yield* Deferred.succeed(run.held, undefined)
         yield* TestClock.adjust(0)
+        if (mode === "context-floor" || mode === "refuse-context")
+          expect(observed).toEqual({ preRender: 2, project: 2, floor: 1, prepared: 1 })
         if (mode === "fresh") {
           expect(JSON.stringify(yield* TestConsole.logLines)).toContain('"event":"armed"')
           expect(JSON.stringify(yield* TestConsole.logLines)).toContain('"event":"read"')
