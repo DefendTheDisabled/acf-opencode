@@ -3263,6 +3263,7 @@ export type SnapshotRefusalError = {
     | "nested_repository_boundary"
     | "gitlink_pointer"
     | "incomplete_coverage"
+    | "imported_history_files"
     | "baseline_unavailable"
     | "saved_authority_unavailable"
     | "unresolved_marker"

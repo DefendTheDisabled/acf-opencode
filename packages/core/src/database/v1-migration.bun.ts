@@ -25,6 +25,7 @@ import { V1Fidelity } from "./v1-fidelity.js"
 import { V1Permission } from "./v1-permission.js"
 import { V1Attachment } from "./v1-attachment.js"
 import { SessionContentFilter } from "../session/content-filter.js"
+import { SessionV1Origin } from "../session/v1-origin.js"
 import { DelegationProfile } from "../acf/delegation/profile.js"
 import { PluginStorageKey } from "../plugin/storage-key.js"
 
@@ -596,20 +597,30 @@ export function transformSession(input: TransformInput): TransformResult {
       }
       if (item.value.role !== "assistant") return []
       const assistant = item.value
+      const interrupted =
+        assistant.time.completed === undefined && assistant.error === undefined && item !== messages.at(-1)
+      const completed = assistant.time.completed === undefined && !interrupted ? undefined : item.row.time_updated
+      if (interrupted) accounting.add("assistant-interrupted-settled", item.row.id)
       const content = owned.flatMap((part): Array<Record<string, unknown>> => {
-        if (part.type === "text")
-          return [{ type: "text", text: part.text, ...(part.metadata ? { native: part.metadata } : {}) }]
-        if (part.type === "reasoning")
+        if (part.type !== "text" && part.type !== "reasoning" && part.type !== "tool") return []
+        const state = native(part.metadata, accounting, item.row.id, part.id)
+        if (part.type === "text") return [{ type: "text", text: part.text, ...(state ? { native: state } : {}) }]
+        if (part.type === "reasoning") {
+          const end = part.time.end ?? (part.text === "" ? completed : undefined)
+          if (part.time.end === undefined && part.text !== "")
+            accounting.add("nonempty-open-reasoning-retained", item.row.id, part.id)
+          if (part.time.end === undefined && end !== undefined)
+            accounting.add("empty-reasoning-closed-at-import", item.row.id, part.id)
           return [
             {
               type: "reasoning",
               text: part.text,
-              ...(part.metadata ? { native: part.metadata } : {}),
-              time: { created: part.time.start, ...(part.time.end === undefined ? {} : { completed: part.time.end }) },
+              ...(state ? { native: state } : {}),
+              time: { created: part.time.start, ...(end === undefined ? {} : { completed: end }) },
             },
           ]
-        if (part.type !== "tool") return []
-        return [migrateTool(part, item.row.time_created)]
+        }
+        return [migrateTool(part, item.row.time_created, state)]
       })
       const steps = owned.filter((part) => part.type === "step-start" || part.type === "step-finish")
       const first = steps[0]
@@ -625,9 +636,7 @@ export function transformSession(input: TransformInput): TransformResult {
       const snapshotFiles = V1Fidelity.paths(savedFiles, input.worktree)
       if (!snapshotFiles.resolved) accounting.add("unresolved-snapshot-paths", item.row.id)
       const finish = normalizeFinish(assistant.finish)
-      const interrupted =
-        assistant.time.completed === undefined && assistant.error === undefined && item !== messages.at(-1)
-      if (interrupted) accounting.add("assistant-interrupted-settled", item.row.id)
+      accounting.add("imported-snapshot-unavailable", item.row.id)
       return [
         row(item.row, {
           id: item.row.id,
@@ -639,7 +648,8 @@ export function transformSession(input: TransformInput): TransformResult {
             variant: assistant.variant ?? "default",
           },
           content,
-          // DD-2 keeps every imported interval unstamped; old failure/recovery evidence remains diagnostic.
+          // Modern file restoration is unavailable; the old tuples/failures remain diagnostic, never authority.
+          snapshotCoverage: { status: "unavailable" },
           ...(assistant.snapshotCoverage || assistant.error?.name === "MessageAbortedError"
             ? {
                 metadata: {
@@ -670,7 +680,7 @@ export function transformSession(input: TransformInput): TransformResult {
           ...(assistant.error ? { error: migrateError(assistant.error) } : {}),
           time: {
             created: item.row.time_created,
-            ...(assistant.time.completed === undefined && !interrupted ? {} : { completed: item.row.time_updated }),
+            ...(completed === undefined ? {} : { completed }),
           },
         }),
       ]
@@ -723,7 +733,10 @@ export function transformSession(input: TransformInput): TransformResult {
   if (revert !== null && !migrated.some((item) => item.id === revert.messageID))
     accounting.add("revert-boundary-not-projected")
   return {
-    messages: migrated,
+    messages: migrated.map((message) => ({
+      ...message,
+      data: { ...message.data, metadata: SessionV1Origin.mark(message.data.metadata) },
+    })),
     session: {
       agent: input.session.agent ?? (latestUser?.value.role === "user" ? Agent.ID.make(latestUser.value.agent) : null),
       model:
@@ -1585,12 +1598,33 @@ function legacyToolNotice(messages: ReadonlyArray<TransformResult["messages"][nu
   return ["The available tools have changed.", ...parts].join("\n\n")
 }
 
-function migrateTool(part: typeof SessionV1.ToolPart.Type, fallback: number) {
+// V1 stored SDK namespace maps; v2 stores the producing provider's leaf. Do not guess from provider aliases.
+function native(
+  metadata: Record<string, unknown> | undefined,
+  report: V1Fidelity.Accounting,
+  messageID: string,
+  partID: string,
+) {
+  if (metadata === undefined) return undefined
+  const namespaces = Object.values(metadata).filter(
+    (value): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value),
+  )
+  if (namespaces.length === 1) return Object.keys(namespaces[0]!).length ? namespaces[0] : undefined
+  if (namespaces.length === 0) return undefined
+  report.add("provider-metadata-namespace-ambiguous", messageID, partID)
+  return metadata
+}
+
+function migrateTool(
+  part: typeof SessionV1.ToolPart.Type,
+  fallback: number,
+  native: Record<string, unknown> | undefined,
+) {
   const base = {
     type: "tool" as const,
     id: part.callID,
     name: part.tool,
-    ...(part.metadata ? { native: part.metadata } : {}),
+    ...(native ? { native } : {}),
   }
   if (part.state.status === "completed")
     return {

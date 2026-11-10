@@ -26,6 +26,8 @@ export const dict = {
   "session.location.worktreesFailed": "Failed to load worktrees",
   "session.rewind.toast.title": "Rewound",
   "session.rewind.toast.undo": "Undo",
+  "session.rewind.messagesOnly.confirm": "Undo messages only; files will not be restored",
+  "session.rewind.messagesOnly.pending": "Undo messages only; files will not be restored by this undo. Your earlier pending undo is cancelled first, which brings back the file changes it had undone.",
   "session.location.moving": "Moving session…",
   "session.location.moveFailed": "Failed to move session",
   "server.action.authenticate": "Authenticate",

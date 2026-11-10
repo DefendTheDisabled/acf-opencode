@@ -399,6 +399,7 @@ export const make = Effect.fn("Session.make")(function* () {
         if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
         yield* SessionRevert.clear(session).pipe(
           Effect.provideService(Instance.Service, instances),
+          Effect.provideService(Database.Service, database),
           Effect.provideService(Bus.Service, bus),
         )
         return yield* execution.wake(sessionID)

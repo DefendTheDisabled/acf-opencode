@@ -146,15 +146,36 @@ describe("Session.diff", () => {
               })
               .pipe(Effect.orDie)
           }
-          expect(converted.messages[1].data).not.toHaveProperty("snapshotCoverage")
+          expect(converted.messages[1].data).toHaveProperty("snapshotCoverage", { status: "unavailable" })
           const result = SessionDiff.turn(database.db, locations, { session: created, active: false, context: 0 })
           if (input.complete) expect((yield* result).map(summarize)).toEqual([["tracked.txt", "modified", 1, 1]])
           if (!input.complete)
             expect(yield* result.pipe(Effect.flip)).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
-          expect(
-            yield* sessions.revert.stage({ sessionID: created.id, messageID: parent, files: false }).pipe(Effect.flip),
-          ).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
+          for (const files of [undefined, true])
+            expect(
+              yield* sessions.revert.stage({ sessionID: created.id, messageID: parent, files }).pipe(Effect.flip),
+            ).toMatchObject({ refusal: { reason: "imported_history_files" } })
           expect((yield* sessions.get(created.id)).revert).toBeUndefined()
+          expect(yield* sessions.revert.stage({ sessionID: created.id, messageID: id, files: false })).toMatchObject({
+            messageID: id,
+            messagesOnly: true,
+            restoreFiles: [],
+            files: [],
+          })
+          // The old messages-only marker passes preflight before the earlier imported target offers its option.
+          expect(
+            yield* sessions.revert.stage({ sessionID: created.id, messageID: parent }).pipe(Effect.flip),
+          ).toMatchObject({
+            refusal: { reason: "imported_history_files" },
+          })
+          expect(
+            yield* sessions.revert.stage({ sessionID: created.id, messageID: parent, files: false }),
+          ).toMatchObject({
+            messageID: parent,
+            messagesOnly: true,
+            restoreFiles: [],
+            files: [],
+          })
         }
       }).pipe(Effect.provide(locations.get(seed.location)))
     }),

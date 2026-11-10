@@ -72,7 +72,9 @@ export function failedRestore(operation: "stage" | "clear" | "commit" | "resume"
                 ? "Cannot continue from this undo point: Snapshot coverage is incomplete or cannot be verified in the reverted history. No messages were removed. Redo if its saved authority is available, or start a new session from current files; this session remains."
                 : refusal.reason === "staged_resume"
                   ? "Resolve the staged undo with a new prompt or redo before resuming agent work. No files or messages were changed."
-                  : `${action} refused: ${refusalText[refusal.reason]?.(path ?? "a selected path")} No files were changed.`
+                  : refusal.reason === "imported_history_files"
+                    ? "Undo refused: imported v1 history cannot restore files. Choose messages-only revert (files: false); files will not be restored. No files or messages were changed."
+                    : `${action} refused: ${refusalText[refusal.reason]?.(path ?? "a selected path")} No files were changed.`
     return Effect.logInfo(`refused ${operation} session revert`, { reason: refusal.reason, path }).pipe(
       Effect.annotateLogs({ sessionID }),
       Effect.andThen(

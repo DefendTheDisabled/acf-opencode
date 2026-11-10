@@ -123,7 +123,7 @@ describe("CP092 ignored-only source users", () => {
     expect(result.messages[1].data).toEqual({
       text: "Ignored source content",
       description: "Ignored source content",
-      metadata: { acf: { userOnly: true } },
+      metadata: { acf: { userOnly: true, importedV1: true } },
       time: { created: 2 },
     })
     const lowered = toLLMMessagesWithSources(result.decoded, V1History.primary)

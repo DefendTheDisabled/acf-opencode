@@ -36,10 +36,12 @@ export interface StoredRow {
   readonly seq: number
   readonly message: SessionMessage.Info
 }
-/** Reserved metadata.acf for handover provenance and user-only synthetic rows.
+/** Reserved metadata.acf for import/handover provenance and user-only synthetic rows.
  * Handover marks survive return and ordinary transfer. copyOf is provenance (possibly in the parent),
  * not a same-session foreign key; fork keeps its value. */
 export interface ContextRowMetadata {
+  /** Literal v1-import origin, preserved by fork and sanitized transfer; never grants file-restore authority. */
+  readonly importedV1?: true
   readonly handover?: { readonly owner: string }
   readonly copyOf?: SessionMessage.ID | `ctx_${string}`
   /** A synthetic with this literal mark is user-only, never a presentation slot or ordinal; other row types are not.
@@ -47,7 +49,7 @@ export interface ContextRowMetadata {
    * wake/resume, title generation or staged-revert commit. Core constructs the mark; no caller metadata is accepted.
    * A blank title is a schema error. The durable insert moves changesRevision, not the context revision, and does
    * not invalidate the cache hold or demand another preparation. There is no dedupe/exactly-once promise.
-   * Raw fork/transfer preserve the mark and body. Sanitized export retains exactly acf.userOnly:true beside
+   * Raw fork/transfer preserve the mark and body. Sanitized export retains acf.userOnly:true and any importedV1:true beside
    * redaction; all other metadata, title and body remain redacted. The redacted description stays non-blank
    * for human display. Notes require note-aware Core on replay. */
   readonly userOnly?: true
