@@ -688,6 +688,11 @@ test.each([
       await prompt.app.waitForFrame((frame) => frame.includes("patterns for this project."))
     }
     prompt.app.mockInput.pressEnter()
+    if (decision === "always") {
+      await prompt.app.waitForFrame((frame) => frame.includes("until you remove it."))
+      expect(prompt.replies).toEqual([])
+      prompt.app.mockInput.pressEnter()
+    }
     await prompt.app.waitFor(() => prompt.replies.length === 1)
     expect(prompt.replies).toEqual([{ decision }])
   } finally {

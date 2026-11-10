@@ -24,7 +24,7 @@ import { SimulationSemantics } from "../../simulation/semantics"
 import { PatchDiff } from "../../component/patch-diff"
 import { useToast } from "../../ui/toast"
 
-type PermissionStage = "permission" | "reject"
+type PermissionStage = "permission" | "always" | "reject"
 
 // The viewport a body scrolls in when it is taller than the prompt. `flat` leaves the content unscrolled, for a body
 // that sits inside a petition's own viewport (PetitionBody) rather than in a second one nested in it.
@@ -186,6 +186,15 @@ function PetitionBody(props: { children: JSX.Element }) {
 }
 
 export function PermissionPrompt(props: { request: PermissionRequest; directory?: string }) {
+  // Confirmation and rejection state belong to this request, never its replacement after expiry.
+  return (
+    <Show when={props.request.id} keyed>
+      {(_) => <RequestPrompt request={props.request} directory={props.directory} />}
+    </Show>
+  )
+}
+
+function RequestPrompt(props: { request: PermissionRequest; directory?: string }) {
   const data = useData()
   const toast = useToast()
   const [store, setStore] = createStore({
@@ -242,6 +251,31 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
   return (
     <Switch>
+      <Match when={store.stage === "always"}>
+        <SessionQuestion
+          title="Always allow"
+          instance={props.request.id}
+          body={
+            <PetitionBody>
+              <box>
+                <text fg={theme.text.base}>Action: {props.request.action}</text>
+                <text fg={theme.text.muted}>This project, until you remove it.</text>
+                <For each={permissionAlwaysLines(props.request)}>
+                  {(line) => <text fg={theme.text.base}>{line}</text>}
+                </For>
+              </box>
+            </PetitionBody>
+          }
+          options={{ confirm: "Confirm", cancel: "Cancel" }}
+          escapeKey="cancel"
+          fullscreen
+          escapeCancels
+          onSelect={(option) => {
+            setStore("stage", "permission")
+            if (option === "confirm" && props.request.save?.length) reply("always")
+          }}
+        />
+      </Match>
       <Match when={store.stage === "reject"}>
         <RejectPrompt
           action={props.request.action}
@@ -365,7 +399,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               fullscreen
               onSelect={(option) => {
                 if (option === "always") {
-                  reply("always")
+                  if (props.request.save?.length) setStore("stage", "always")
                   return
                 }
                 if (option === "reject") {
@@ -543,6 +577,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   body: JSX.Element | ((option: keyof T) => JSX.Element)
   options: T
   escapeKey?: keyof T
+  escapeCancels?: boolean
   fullscreen?: boolean
   onSelect: (option: keyof T) => void
 }) {
@@ -558,7 +593,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   const id = () => props.id ?? "session.permission"
   const group = () => props.group ?? "Permission"
   const dismiss = () => {
-    if (store.expanded) {
+    if (store.expanded && !props.escapeCancels) {
       setStore("expanded", false)
       return
     }
@@ -572,7 +607,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         ? [
             {
               id: "app.exit",
-              title: "Reject permission",
+              title: props.escapeKey === "cancel" ? "Cancel confirmation" : "Reject permission",
               group: group(),
               bind: false as const,
               run: dismiss,
@@ -618,7 +653,16 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         group: group(),
         run: () => props.onSelect(store.selected),
       },
-      ...(props.escapeKey ? [{ bind: "escape", title: "Reject permission", group: group(), run: dismiss }] : []),
+      ...(props.escapeKey
+        ? [
+            {
+              bind: "escape",
+              title: props.escapeKey === "cancel" ? "Cancel confirmation" : "Reject permission",
+              group: group(),
+              run: dismiss,
+            },
+          ]
+        : []),
     ],
     bindings: [...(props.escapeKey ? ["app.exit"] : []), ...(props.fullscreen ? ["permission.prompt.fullscreen"] : [])],
   }))
