@@ -5,6 +5,7 @@ import { Auth } from "@opencode/ai/route"
 import { compileRequest } from "../../ai/src/route/client"
 import { AnthropicMessages } from "../../ai/src/protocols/anthropic-messages"
 import { OpenAIResponses } from "@opencode/ai/protocols/openai-responses"
+import { Gemini } from "../../ai/src/protocols/gemini"
 import { Model } from "@opencode/schema/model"
 import { SessionMessage } from "../src/session/message"
 import { SessionV1Origin } from "../src/session/v1-origin"
@@ -91,6 +92,75 @@ const prior = (messages: readonly SessionMessage.Info[]) =>
   )
 
 describe("CP106 v0.8 imported reasoning", () => {
+  test.each([
+    [undefined, undefined, 0],
+    [{}, undefined, 0],
+    [{ anthropic: {} }, undefined, 0],
+    [{ providerExecuted: true }, undefined, 0],
+    [{ anthropic: { signature: "proof" }, providerExecuted: true }, { signature: "proof" }, 0],
+    [
+      { anthropic: { signature: "a" }, openai: { itemId: "b" } },
+      { anthropic: { signature: "a" }, openai: { itemId: "b" } },
+      1,
+    ],
+  ] as const)("provider namespace normalization preserves discrimination (%j)", (metadata, expected, attention) => {
+    const result = V1History.transform(
+      [V1History.assistant("msg_metadata", 1)],
+      [
+        V1History.part("metadata", "msg_metadata", {
+          type: "reasoning",
+          text: "Kept",
+          time: { start: 1, end: 2 },
+          metadata,
+        }),
+      ],
+    )
+    const message = result.decoded[0]
+    if (message?.type !== "assistant") throw new Error("Missing assistant")
+    expect(message.content[0]?.native).toEqual(expected)
+    expect(result.report.counts["provider-metadata-namespace-ambiguous"] ?? 0).toBe(attention)
+    expect(result.report.attention).toBe(attention)
+  })
+
+  test("Google native serialization retains imported text and reasoning thought signatures", async () => {
+    const ref = Schema.decodeUnknownSync(Model.Ref)({ providerID: "google", id: "gemini-3.8-flash" })
+    const result = V1History.transform(
+      [V1History.assistant("msg_google", 1, { providerID: ref.providerID, modelID: ref.id })],
+      [
+        V1History.part("a", "msg_google", {
+          type: "reasoning",
+          text: "Thought",
+          time: { start: 1, end: 2 },
+          metadata: { google: { thoughtSignature: "thought-proof" } },
+        }),
+        V1History.part("b", "msg_google", {
+          type: "text",
+          text: "Answer",
+          metadata: { google: { thoughtSignature: "text-proof" } },
+        }),
+      ],
+    )
+    const prepared = await Effect.runPromise(
+      compileRequest(
+        ai.request({
+          model: Gemini.route
+            .with({ endpoint: { baseURL: "https://fixture.invalid/" }, auth: Auth.bearer("synthetic-fixture") })
+            .model({ id: ref.id }),
+          messages: toLLMMessagesWithSources(result.decoded, ref, "google").messages,
+        }),
+      ),
+    )
+    expect(prepared.body.contents).toEqual([
+      {
+        role: "model",
+        parts: [
+          { text: "Thought", thought: true, thoughtSignature: "thought-proof" },
+          { text: "Answer", thoughtSignature: "text-proof" },
+        ],
+      },
+    ])
+  })
+
   test("synthetic 31-session sample shape restores 43408 characters and stamps all 32971 assistants", () => {
     const count = {
       assistants: 0,

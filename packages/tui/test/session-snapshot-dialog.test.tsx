@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { readFile, stat } from "node:fs/promises"
 import path from "node:path"
+import { InputRenderable } from "@opentui/core"
 import { saveDraft, takeDraft } from "../src/component/prompt/draft-stash"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
@@ -26,6 +27,7 @@ test.each([false, true])(
     const requested = Promise.withResolvers<void>()
     const response = Promise.withResolvers<Response>()
     const staged = { messageID: "msg_boundary", restoreFiles: [], files: [] }
+    const calls: string[] = []
     await using setup = await createAppFixture({
       width: 100,
       height: 30,
@@ -41,6 +43,7 @@ test.each([false, true])(
             cursor: {},
           })
         if (url.pathname === `/api/session/${id}/revert/stage`) {
+          calls.push(url.pathname)
           requested.resolve()
           return response.promise
         }
@@ -82,11 +85,96 @@ test.each([false, true])(
       if (success) await setup.waitForFrame(() => editor?.plainText === restored)
       if (!success) await setup.waitForFrame((frame) => frame.includes("Undo refused"))
       expect(editor?.plainText).toBe(success ? restored : "Keep this draft")
+      expect(calls).toHaveLength(1)
+      expect(setup.captureCharFrame()).not.toContain("Undo messages only; files will not be restored")
     } finally {
       response.resolve(json({ data: staged }))
     }
   },
 )
+
+test.each([
+  ["message", "accept"],
+  ["message", "cancel"],
+  ["command", "accept"],
+  ["command", "cancel"],
+  ["command", "native"],
+] as const)("imported-history %s undo requires confirmation (%s)", async (ingress, choice) => {
+  const id = `ses_imported_undo_${crypto.randomUUID()}`
+  const session = info(id)
+  const calls: unknown[] = []
+  const label = "Undo messages only; files will not be restored"
+  await using setup = await createAppFixture({
+    width: 100,
+    height: 35,
+    config: { animations: false, tabs: { enabled: false } },
+    args: { sessionID: id },
+    fetch: async (url, request) => {
+      if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+      if (url.pathname === `/api/session/${id}`) return json({ data: session })
+      if (url.pathname === `/api/session/${id}/inbox`) return json({ data: [] })
+      if (url.pathname === `/api/session/${id}/interrupt`) return json({ interrupted: false })
+      if (url.pathname === `/api/experimental/session/${id}/wait`) return new Response(null, { status: 204 })
+      if (url.pathname === `/api/session/${id}/message`)
+        return json({
+          data: [{ id: "msg_boundary", type: "user", text: "Earlier input", time: { created: 1 } }],
+          cursor: {},
+        })
+      if (url.pathname !== `/api/session/${id}/revert/stage`) return
+      calls.push(await request.json())
+      if (calls.length === 1 && choice !== "native")
+        return json(
+          {
+            _tag: "SnapshotRefusalError",
+            reason: "imported_history_files",
+            sessionID: id,
+            message: "Choose files:false",
+          },
+          { status: 409 },
+        )
+      return json({ data: { messageID: "msg_boundary", messagesOnly: true, restoreFiles: [], files: [] } })
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("Earlier input"))
+  await setup.mockInput.typeText("Keep this draft")
+  await setup.waitForFrame(() => setup.renderer.currentFocusedEditor?.plainText === "Keep this draft")
+  const editor = setup.renderer.currentFocusedEditor
+  if (ingress === "message") {
+    for (const text of ["Earlier input", "Revert"]) {
+      const frame = await setup.waitForFrame((value) => value.includes(text))
+      const lines = frame.split("\n")
+      const row = lines.findIndex((line) => line.includes(text))
+      await setup.mockMouse.click(lines[row]!.indexOf(text) + 2, row)
+    }
+  }
+  if (ingress === "command") {
+    setup.mockInput.pressKey("p", { ctrl: true })
+    await setup.waitForFrame(() => setup.renderer.currentFocusedRenderable instanceof InputRenderable)
+    await setup.mockInput.typeText("Undo previous message")
+    await setup.waitForFrame((frame) => frame.includes("Undo previous message"))
+    setup.mockInput.pressEnter()
+  }
+  if (choice === "native") {
+    await setup.waitForFrame(() => editor?.plainText === "Keep this draft\n\nEarlier input")
+    expect(calls).toEqual([{ messageID: "msg_boundary" }])
+    expect(setup.captureCharFrame()).not.toContain(label)
+    return
+  }
+  await setup.waitForFrame((frame) => frame.includes(label))
+  expect(calls).toEqual([{ messageID: "msg_boundary" }])
+  expect(editor?.plainText).toBe("Keep this draft")
+  if (choice === "accept") setup.mockInput.pressEnter()
+  if (choice === "cancel") setup.mockInput.pressEscape()
+  await setup.waitForFrame((frame) => !frame.includes(label))
+  if (choice === "accept") await setup.waitForFrame(() => editor?.plainText === "Keep this draft\n\nEarlier input")
+  await setup.waitForVisualIdle({ quietFrames: 1 })
+  expect(editor?.plainText).toBe(choice === "accept" ? "Keep this draft\n\nEarlier input" : "Keep this draft")
+  expect(calls).toEqual([
+    { messageID: "msg_boundary" },
+    ...(choice === "accept" ? [{ messageID: "msg_boundary", files: false }] : []),
+  ])
+})
 
 // UI-10: the composer a revert writes is its own session's, never the one on screen. Leaving A while its revert is
 // staged unmounts A's composer and stashes its draft; the prompt then joins that draft, only once staging succeeds.

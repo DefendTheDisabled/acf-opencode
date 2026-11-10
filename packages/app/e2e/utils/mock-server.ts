@@ -26,6 +26,7 @@ type Resolvable<T> = T | (() => T)
 
 // A hook's replacement response.
 export type MockAnswer = { status: number; body: unknown }
+type MockRevertStage = { sessionID: string; messageID: string; files?: boolean }
 
 // The legacy `/provider` catalog: `all` lists providers with `id`, `name` and `models` keyed by model ID.
 export type MockProviderCatalog = {
@@ -96,7 +97,8 @@ export interface MockServerConfig {
   onMessages?: (input: { sessionID: string; before?: string; phase: "start" | "end" }) => void
   message?: (sessionID: string, messageID: string) => SessionMessageInfo | undefined
   onMessage?: (input: { sessionID: string; messageID: string }) => void
-  onRevertStage?: (input: { sessionID: string; messageID: string }) => void
+  onRevertStage?: (input: MockRevertStage) => void
+  revertStageAnswer?: (input: MockRevertStage) => MockAnswer | undefined
   onSession?: (sessionID: string) => void
   events?: () => OpenCodeEvent[]
   eventRetry?: number
@@ -710,6 +712,21 @@ function mockHandlers(
           return HttpServerResponse.jsonUnsafe(answer.body, { status: answer.status })
         }),
       )
+      .handleRaw("sessionRevertStage", (ctx) =>
+        Effect.gen(function* () {
+          const request = decodeRevertStage(yield* Effect.orDie(ctx.request.json))
+          if (Option.isNone(request)) return yield* new MockBadRequest({ message: "Invalid revert request" })
+          const input = { sessionID: ctx.params.sessionID, ...request.value }
+          config.onRevertStage?.(input)
+          const answer = config.revertStageAnswer?.(input)
+          return HttpServerResponse.jsonUnsafe(
+            answer?.body ?? {
+              data: { messageID: input.messageID, ...(input.files === false ? { messagesOnly: true } : {}) },
+            },
+            { status: answer?.status ?? 200 },
+          )
+        }),
+      )
       .handleRaw("sessionCreate", (ctx) =>
         Effect.gen(function* () {
           const input = yield* Effect.orDie(ctx.request.json)
@@ -1304,16 +1321,6 @@ function mockHandlers(
         sessionInterrupt: () => Effect.succeed({ interrupted: false }),
         // The mock runs no agent loop, so every session is already idle.
         sessionWait: () => noContent,
-        sessionRevertStage: (ctx) => {
-          const request = decodeRevertStage(ctx.payload)
-
-          if (Option.isNone(request)) return Effect.fail(new MockBadRequest({ message: "Invalid revert request" }))
-          const messageID = request.value.messageID
-
-          return Effect.sync(() => config.onRevertStage?.({ sessionID: ctx.params.sessionID, messageID })).pipe(
-            Effect.as({ data: { messageID } }),
-          )
-        },
         sessionRevertClear: () => noContent,
         sessionRevertCommit: () => noContent,
         messageGet: (ctx) =>
@@ -1514,7 +1521,9 @@ const decodeSessionCreate = Schema.decodeUnknownOption(
 
 const decodeSessionRename = Schema.decodeUnknownOption(Schema.Struct({ title: Schema.String }))
 
-const decodeRevertStage = Schema.decodeUnknownOption(Schema.Struct({ messageID: Schema.String }))
+const decodeRevertStage = Schema.decodeUnknownOption(
+  Schema.Struct({ messageID: Schema.String, files: Schema.optional(Schema.Boolean) }),
+)
 
 const decodePermissionReply = Schema.decodeUnknownOption(Schema.Struct({ decision: Permission.Reply }))
 

@@ -689,9 +689,59 @@ test.describe("revert", () => {
 
     await expect(page.getByRole("textbox", { name: "Prompt" })).toHaveText("Second prompt")
     expect(staged).toEqual([{ sessionID: session.id, messageID: "msg_second" }])
+    await expect(page.getByRole("dialog")).toHaveCount(0)
     // Interrupt acknowledges before the run settles, and the server refuses to stage while it is active.
     expect(settles).toEqual(["/interrupt", "/wait", "/revert/stage"])
   })
+
+  for (const choice of ["accept", "cancel", "dismiss"] as const)
+    test(`imported-history rewind requires explicit messages-only confirmation (${choice})`, async ({ page }) => {
+      const staged: { sessionID: string; messageID: string; files?: boolean }[] = []
+      const { session, editor } = await openSession(page, {
+        ...workspace,
+        onRevertStage: (input) => staged.push(input),
+        revertStageAnswer: (input) =>
+          input.files === false
+            ? undefined
+            : {
+                status: 409,
+                body: {
+                  _tag: "SnapshotRefusalError",
+                  reason: "imported_history_files",
+                  sessionID: input.sessionID,
+                  message: "Choose files:false",
+                },
+              },
+      })
+      await editor.pressSequentially("Unsent draft")
+      await expect(editor).toHaveText("Unsent draft")
+      const message = page.locator('[data-message-id="msg_second"]')
+      await message.hover()
+      await message.getByRole("button", { name: "Rewind to here" }).click()
+      const dialog = page.getByRole("dialog")
+      await expect(
+        dialog.getByRole("heading", { name: "Undo messages only; files will not be restored" }),
+      ).toBeVisible()
+      await expect(editor).toHaveText("Unsent draft")
+      expect(staged).toEqual([{ sessionID: session.id, messageID: "msg_second" }])
+      if (choice === "accept") {
+        const response = page.waitForResponse(
+          (response) =>
+            response.request().method() === "POST" &&
+            new URL(response.url()).pathname === `/api/session/${session.id}/revert/stage`,
+        )
+        await dialog.getByRole("button", { name: "Undo", exact: true }).click()
+        expect((await response).ok()).toBe(true)
+      }
+      if (choice === "cancel") await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+      if (choice === "dismiss") await page.keyboard.press("Escape")
+      await expect(dialog).toHaveCount(0)
+      await expect(editor).toHaveText(choice === "accept" ? "Second prompt" : "Unsent draft")
+      expect(staged).toEqual([
+        { sessionID: session.id, messageID: "msg_second" },
+        ...(choice === "accept" ? [{ sessionID: session.id, messageID: "msg_second", files: false }] : []),
+      ])
+    })
 
   test("Undo on the Rewound toast clears the revert and puts the draft back before the staged event arrives", async ({
     page,

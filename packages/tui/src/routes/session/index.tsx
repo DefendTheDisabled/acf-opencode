@@ -91,6 +91,7 @@ import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
 import { usePromptRestore } from "../../prompt/restore"
+import { useRevert } from "./revert"
 import { appendToSessionPrompt } from "../../component/prompt/draft-stash"
 import type { ProjectedPrompt } from "../../prompt/codec"
 import { deduplicateVisibleImages } from "../../prompt/attachment"
@@ -277,6 +278,7 @@ export function Session(props: {
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   const toast = useToast()
   const restorePrompt = usePromptRestore()
+  const revert = useRevert()
   const client = useClient()
   const autoApproved = new Set<string>()
   createEffect(() => {
@@ -1203,7 +1205,7 @@ export function Session(props: {
               const restored = await restorePrompt(message)
               await client.api.session.interrupt({ sessionID })
               await client.api.experimental.session.wait({ sessionID })
-              await client.api.session.revert.stage({ sessionID, messageID: message.id })
+              if (!(await revert({ sessionID, messageID: message.id }))) return
               appendToSessionPrompt(sessionID, restored, renderer.widthMethod)
             })()
         void undo.catch((error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))

@@ -602,8 +602,9 @@ export function transformSession(input: TransformInput): TransformResult {
       const completed = assistant.time.completed === undefined && !interrupted ? undefined : item.row.time_updated
       if (interrupted) accounting.add("assistant-interrupted-settled", item.row.id)
       const content = owned.flatMap((part): Array<Record<string, unknown>> => {
-        if (part.type === "text")
-          return [{ type: "text", text: part.text, ...(part.metadata ? { native: part.metadata } : {}) }]
+        if (part.type !== "text" && part.type !== "reasoning" && part.type !== "tool") return []
+        const state = native(part.metadata, accounting, item.row.id, part.id)
+        if (part.type === "text") return [{ type: "text", text: part.text, ...(state ? { native: state } : {}) }]
         if (part.type === "reasoning") {
           const end = part.time.end ?? (part.text === "" ? completed : undefined)
           if (part.time.end === undefined && part.text !== "")
@@ -614,13 +615,12 @@ export function transformSession(input: TransformInput): TransformResult {
             {
               type: "reasoning",
               text: part.text,
-              ...(part.metadata ? { native: part.metadata } : {}),
+              ...(state ? { native: state } : {}),
               time: { created: part.time.start, ...(end === undefined ? {} : { completed: end }) },
             },
           ]
         }
-        if (part.type !== "tool") return []
-        return [migrateTool(part, item.row.time_created)]
+        return [migrateTool(part, item.row.time_created, state)]
       })
       const steps = owned.filter((part) => part.type === "step-start" || part.type === "step-finish")
       const first = steps[0]
@@ -1598,12 +1598,33 @@ function legacyToolNotice(messages: ReadonlyArray<TransformResult["messages"][nu
   return ["The available tools have changed.", ...parts].join("\n\n")
 }
 
-function migrateTool(part: typeof SessionV1.ToolPart.Type, fallback: number) {
+// V1 stored SDK namespace maps; v2 stores the producing provider's leaf. Do not guess from provider aliases.
+function native(
+  metadata: Record<string, unknown> | undefined,
+  report: V1Fidelity.Accounting,
+  messageID: string,
+  partID: string,
+) {
+  if (metadata === undefined) return undefined
+  const namespaces = Object.values(metadata).filter(
+    (value): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value),
+  )
+  if (namespaces.length === 1) return Object.keys(namespaces[0]!).length ? namespaces[0] : undefined
+  if (namespaces.length === 0) return undefined
+  report.add("provider-metadata-namespace-ambiguous", messageID, partID)
+  return metadata
+}
+
+function migrateTool(
+  part: typeof SessionV1.ToolPart.Type,
+  fallback: number,
+  native: Record<string, unknown> | undefined,
+) {
   const base = {
     type: "tool" as const,
     id: part.callID,
     name: part.tool,
-    ...(part.metadata ? { native: part.metadata } : {}),
+    ...(native ? { native } : {}),
   }
   if (part.state.status === "completed")
     return {

@@ -9,7 +9,9 @@ import { Snapshot } from "../src/snapshot"
 import { Location } from "../src/location"
 import { Project } from "../src/project"
 import { Session } from "../src/session"
+import { SessionEvent } from "../src/session/event"
 import { SessionMessage } from "../src/session/message"
+import { Bus } from "../src/bus"
 import { Database } from "../src/database/database"
 import { V1Migration } from "../src/database/v1-migration"
 import { AbsolutePath, RelativePath } from "../src/schema"
@@ -129,7 +131,7 @@ describe("CP080 v1 snapshot store compatibility", () => {
     }
   }, 30_000)
 
-  test("linked-worktree imported exact Redo changes only sandbox bytes; known pending commit and imported Undo refuse", async () => {
+  test("imported exact Redo stays sandbox-only; a new prompt confirms imported undo without restoring files", async () => {
     await using tmp = await tmpdir()
     const repo = await repository(tmp.path)
     const data = path.join(tmp.path, "data")
@@ -175,26 +177,33 @@ describe("CP080 v1 snapshot store compatibility", () => {
       Effect.gen(function* () {
         yield* V1Migration.run()
         const sessions = yield* Session.Service
+        const bus = yield* Bus.Service
         const imported = yield* sessions.get(session.id)
         expect(imported.projectID).toBe(Project.ID.make(repo.projectID))
         expect(imported.location.directory).toBe(AbsolutePath.make(repo.linked))
         expect(imported.revert?.restoreFiles).toEqual([RelativePath.make("a.txt")])
-        const blocked = yield* sessions
-          .prompt({ sessionID: session.id, text: "Do not enqueue", resume: false })
-          .pipe(Effect.flip)
-        expect(blocked).toMatchObject({ _tag: "Snapshot.Error", refusal: { reason: "unresolved_marker" } })
         const undo = yield* sessions.revert
           .stage({ sessionID: session.id, messageID: SessionMessage.ID.make("msg_prompt") })
           .pipe(Effect.flip)
         expect(undo).toMatchObject({ _tag: "Snapshot.Error", refusal: { reason: "imported_history_files" } })
         yield* sessions.revert.clear(session.id)
         expect((yield* sessions.get(session.id)).revert).toBeUndefined()
+        expect(yield* Effect.promise(() => Bun.file(path.join(repo.linked, "a.txt")).text())).toBe("AFTER")
+        yield* Effect.promise(() => Bun.write(path.join(repo.linked, "a.txt"), "CURRENT AFTER REDO"))
+        yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+          sessionID: session.id,
+          revert: imported.revert!,
+        })
+        const admitted = yield* sessions.prompt({ sessionID: session.id, text: "Confirm pending undo", resume: false })
+        expect(admitted.payload.text).toBe("Confirm pending undo")
+        expect((yield* sessions.get(session.id)).revert).toBeUndefined()
+        expect(yield* sessions.messages({ sessionID: session.id })).toEqual([])
         const db = (yield* Database.Service).db
         expect(yield* db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
       }),
       true,
     )
-    expect(await Bun.file(path.join(repo.linked, "a.txt")).text()).toBe("AFTER")
+    expect(await Bun.file(path.join(repo.linked, "a.txt")).text()).toBe("CURRENT AFTER REDO")
     expect(await Bun.file(path.join(repo.main, "a.txt")).text()).toBe(main)
   }, 30_000)
 })

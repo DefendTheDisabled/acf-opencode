@@ -16,7 +16,7 @@ import { SessionSchema } from "../src/session/schema"
 import { SessionTransfer } from "../src/session/transfer"
 import { SessionV1Origin } from "../src/session/v1-origin"
 import { Snapshot } from "../src/snapshot"
-import { AbsolutePath } from "../src/schema"
+import { AbsolutePath, RelativePath } from "../src/schema"
 import { V1Database } from "./fixture/v1-database"
 import { V1History } from "./fixture/v1-history"
 import { tmpdir } from "./fixture/tmpdir"
@@ -27,13 +27,16 @@ const before = Snapshot.ID.make("a".repeat(40))
 const after = Snapshot.ID.make("b".repeat(40))
 type Services = Database.Service | Session.Service | SessionTransfer.Service | Bus.Service
 
-async function imported(body: (directory: string) => Effect.Effect<void, unknown, Services>) {
+async function imported(
+  body: (directory: string) => Effect.Effect<void, unknown, Services>,
+  revert?: V1Migration.TransformInput["session"]["revert"],
+) {
   await using tmp = await tmpdir()
   const file = path.join(tmp.path, "legacy.sqlite")
   await Bun.write(path.join(tmp.path, "kept.txt"), "Never restored from legacy tuples")
   await V1Database.build(file, tmp.path, [
     {
-      session: V1History.session(),
+      session: V1History.session(revert === undefined ? {} : { revert }),
       messages: [
         V1History.user("msg_prompt", 1),
         V1History.assistant("msg_first", 2),
@@ -183,6 +186,52 @@ describe("CP106 v0.8 import provenance and revert", () => {
             .stage({ sessionID: id, messageID: unavailable.prompt, files: false })
             .pipe(Effect.flip),
         ).toMatchObject({ refusal: { reason: "incomplete_coverage" } })
+      }),
+    ))
+
+  test("a new message confirms imported pending undo without requiring its old file authority", async () => {
+    for (const restoreFiles of [undefined, [RelativePath.make("kept.txt")]])
+      await imported(
+        () =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const db = (yield* Database.Service).db
+            expect((yield* sessions.get(id)).revert?.messageID).toBe(target)
+            const admitted = yield* sessions.prompt({ sessionID: id, text: "Confirm pending undo", resume: false })
+            expect((yield* sessions.get(id)).revert).toBeUndefined()
+            expect((yield* sessions.messages({ sessionID: id, order: "asc" })).map((row) => row.id)).toEqual([
+              SessionMessage.ID.make("msg_prompt"),
+              SessionMessage.ID.make("msg_first"),
+            ])
+            expect(yield* db.get(sql`SELECT id FROM session_inbox WHERE id = ${admitted.id}`)).toEqual({
+              id: admitted.id,
+            })
+            expect(yield* db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+          }),
+        { messageID: target, snapshot: before, ...(restoreFiles === undefined ? {} : { restoreFiles }) },
+      )
+  })
+
+  test("native pending undo still commits normally or refuses missing saved authority", () =>
+    imported((directory) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const bus = yield* Bus.Service
+        const native = yield* sessions.create({ location: { directory: AbsolutePath.make(directory) } })
+        const step = yield* append(native.id)
+        yield* sessions.revert.stage({ sessionID: native.id, messageID: step.prompt })
+        yield* sessions.prompt({ sessionID: native.id, text: "Native commit", resume: false })
+        expect((yield* sessions.get(native.id)).revert).toBeUndefined()
+        expect(yield* sessions.messages({ sessionID: native.id })).toEqual([])
+        const later = yield* append(native.id)
+        yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+          sessionID: native.id,
+          revert: { messageID: later.prompt },
+        })
+        expect(
+          yield* sessions.prompt({ sessionID: native.id, text: "Must not commit", resume: false }).pipe(Effect.flip),
+        ).toMatchObject({ refusal: { reason: "unresolved_marker" } })
+        expect((yield* sessions.get(native.id)).revert?.messageID).toBe(later.prompt)
       }),
     ))
 

@@ -114,14 +114,24 @@ export const commitUnlocked = Effect.fn("SessionRevert.commitUnlocked")(function
   session: SessionSchema.Info,
 ) {
   if (!session.revert) return
-  yield* saved(session.revert, "unresolved_marker")
   const database = yield* Database.Service
+  const imported = yield* database.db
+    .get(
+      sql`
+      SELECT 1 FROM ${SessionMessageTable}
+      WHERE ${SessionMessageTable.session_id} = ${session.id}
+        AND ${SessionMessageTable.id} = ${session.revert.messageID} AND ${SessionV1Origin.predicate}
+    `,
+    )
+    .pipe(Effect.orDie)
+  // A new prompt confirms the imported pending undo; its old file authority is not needed or used.
+  if (!imported) yield* saved(session.revert, "unresolved_marker")
   const next = yield* plan(
     database.db,
     {
       sessionID: session.id,
       messageID: session.revert.messageID,
-      files: session.revert.messagesOnly ? false : undefined,
+      files: imported || session.revert.messagesOnly ? false : undefined,
     },
     "unresolved_marker",
   ).pipe(Effect.catchTag("Session.MessageNotFoundError", () => refused("unresolved_marker")))

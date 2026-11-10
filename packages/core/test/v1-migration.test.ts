@@ -528,11 +528,11 @@ describe("V1Migration.transformSession", () => {
     const result = transform(
       [parent, message],
       [
-        part("prt_1", message.id, { type: "text", text: "", metadata: { separator: true } }),
+        part("prt_1", message.id, { type: "text", text: "", metadata: { provider: { separator: true } } }),
         part("prt_2", message.id, {
           type: "reasoning",
           text: "think",
-          metadata: { provider: 1 },
+          metadata: { provider: { provider: 1 } },
           time: { start: 21, end: 22 },
         }),
         part("prt_3", message.id, { type: "step-start", snapshot: "snap_start" }),
@@ -609,7 +609,7 @@ describe("V1Migration.transformSession", () => {
               },
             ],
           },
-          { provider: true },
+          { provider: { provider: true } },
         ),
         tool("prt_4", "compacted", {
           status: "completed",
