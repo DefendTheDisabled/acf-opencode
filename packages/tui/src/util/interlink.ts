@@ -54,6 +54,14 @@ export function interlinkHeading(input: InterlinkInput) {
   return `Interlink: ${input.kind} ${interlinkSender(input.sender.identity)}`
 }
 
+/**
+ * The opened row's note when the sender's issuing model is not known: the heading omits an unknown model, as the shared
+ * formatter does, and the details say so rather than show the sender's later selection (CP-102's identity contract 5).
+ */
+export function interlinkModelNote(identity: AcfAgentIdentity.Info) {
+  return identity.served.state === "unknown" ? "model unknown" : undefined
+}
+
 /** The task line under an opened row: what the input is to its task. */
 export function interlinkTask(input: InterlinkInput) {
   if (input.task === undefined) return undefined
@@ -74,10 +82,12 @@ export function interlinkBody(text: string) {
 
 /**
  * Whether Interlink is on in a Location's configuration, folded as the server folds `experimental.interlink.enabled`
- * (`InterlinkConfig.read` in Core): documents in order, the last one that sets the key wins, unset is off.
+ * (`InterlinkConfig.read` in Core): documents in order, the last one that sets the key wins, unset is off. Undefined
+ * while the configuration has not loaded (or its read failed): not known, which is neither on nor off (B3-01).
  */
-export function interlinkOn(entries: ReadonlyArray<ConfigEntry> | undefined) {
-  return (entries ?? []).reduce(
+export function interlinkOn(entries: ReadonlyArray<ConfigEntry> | undefined): boolean | undefined {
+  if (entries === undefined) return undefined
+  return entries.reduce<boolean>(
     (on, entry) =>
       entry.type === "document" && entry.info.experimental?.interlink?.enabled !== undefined
         ? entry.info.experimental.interlink.enabled

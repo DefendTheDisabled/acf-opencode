@@ -80,10 +80,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       // ACF CP-ocp-104 §2.3 (audit M-3): Interlink may start a top-level session with an agent the picker does not
       // list (a subagent-mode one). Where Interlink is on in the viewed session's Location, that session keeps its
       // saved agent instead of the first listed one, so the first Enter does not switch it. A launch or picker choice,
-      // a child session, a hidden agent and every Location with Interlink off resolve as upstream does.
+      // a child session, a hidden agent and every Location with Interlink off resolve as upstream does. While that
+      // Location's configuration is not yet known (loading, or its read failed), the saved agent is kept too: guessing
+      // "off" would let Enter send upstream's fallback and silently retarget the session (B3-01).
       const kept = (session: SessionInfo | undefined, chosen: string | undefined) => {
         if (chosen !== undefined || session?.agent === undefined || session.parentID !== undefined) return undefined
-        if (!interlinkOn(data.location.config.list(location.ref))) return undefined
+        if (interlinkOn(data.location.config.list(location.ref)) === false) return undefined
         return visibleAgents().find((agent) => agent.id === session.agent)
       }
       const colors = createMemo(() => {

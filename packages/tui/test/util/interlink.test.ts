@@ -4,7 +4,14 @@ import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { Entry } from "@opencode/schema/config"
 import { InterlinkConfig } from "@opencode/core/acf/interlink/config"
 import { InterlinkIdentity } from "@opencode/core/acf/interlink/identity"
-import { interlinkBody, interlinkHeading, interlinkInput, interlinkOn, interlinkSender } from "../../src/util/interlink"
+import {
+  interlinkBody,
+  interlinkHeading,
+  interlinkInput,
+  interlinkModelNote,
+  interlinkOn,
+  interlinkSender,
+} from "../../src/util/interlink"
 
 // ACF CP-ocp-104 §2.3 (B3): what the terminal reads from an Interlink input's stored origin.
 
@@ -88,6 +95,34 @@ describe("interlinkInput", () => {
     // A user-only note (Q-AT) is not an Interlink row.
     expect(interlinkInput({ type: "synthetic", metadata: { acf: { userOnly: true } } })).toBe(undefined)
   })
+
+  // B3-03 (B3 audit): with a complete, valid sender and relation held fixed, only the origin's kind, or only its
+  // channel, decides. Each guard is protected on its own: removing either alone fails one of the two tests below.
+  const only = (kind: string, channel: string) => ({
+    acf: {
+      origin: {
+        kind,
+        channel,
+        at: 123,
+        sender: { sessionID: "ses_sender", identity },
+        relation: { kind: "task", task: "msg_task" },
+      },
+    },
+  })
+  test("a complete sender and relation under any kind but agent is not a row", () => {
+    for (const type of ["user", "synthetic"]) {
+      expect(interlinkInput({ type, metadata: only("agent", "interlink") })?.kind).toBe("task")
+      for (const kind of ["user", "system", "unknown"])
+        expect(interlinkInput({ type, metadata: only(kind, "interlink") })).toBeUndefined()
+    }
+  })
+  test("a complete sender and relation on any channel but interlink is not a row", () => {
+    for (const type of ["user", "synthetic"]) {
+      expect(interlinkInput({ type, metadata: only("agent", "interlink") })?.kind).toBe("task")
+      for (const channel of ["tui", "api", "interlink-cli", "plugin:demo", "future-route"])
+        expect(interlinkInput({ type, metadata: only("agent", channel) })).toBeUndefined()
+    }
+  })
 })
 
 describe("interlinkSender", () => {
@@ -100,6 +135,14 @@ describe("interlinkSender", () => {
       { ...identity, projectLabel: undefined } as AcfAgentIdentity.Info,
     ]
     for (const item of cases) expect(interlinkSender(item)).toBe(InterlinkIdentity.label(item))
+    // B3-02: an unknown issuing model is omitted from the name and noted in the details, never the later selection.
+    expect(interlinkSender({ ...identity, served: { state: "unknown" } } as AcfAgentIdentity.Info)).toBe(
+      "principal-opus@opencode-pr:ses_sender",
+    )
+    expect(interlinkModelNote({ ...identity, served: { state: "unknown" } } as AcfAgentIdentity.Info)).toBe(
+      "model unknown",
+    )
+    expect(interlinkModelNote(identity)).toBeUndefined()
     // The agent's ID and the model its issuing call served; never the display name or a later selection.
     expect(interlinkSender(identity)).toBe("principal-opus:opus-5-5@opencode-pr:ses_sender")
     expect(
@@ -142,5 +185,8 @@ test("interlinkOn folds the switch as the server does", () => {
   ]
   for (const list of lists) expect(interlinkOn(list)).toBe(InterlinkConfig.read(list as unknown as Entry[]).on)
   expect(lists.map(interlinkOn)).toEqual([false, true, false, true, true, true, false])
-  expect(interlinkOn(undefined)).toBe(false)
+  // B3-01: a Location whose configuration has not loaded is not known, which is neither on nor off; a loaded empty
+  // configuration is off.
+  expect(interlinkOn(undefined)).toBeUndefined()
+  expect(interlinkOn([])).toBe(false)
 })

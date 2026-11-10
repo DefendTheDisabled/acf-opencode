@@ -8,6 +8,7 @@ import { useTheme } from "../../context/theme"
 import {
   interlinkBody,
   interlinkHeading,
+  interlinkModelNote,
   interlinkSender,
   interlinkTask,
   type InterlinkInput,
@@ -37,7 +38,9 @@ export function InterlinkRow(props: { input: InterlinkInput; text: string }) {
     return Locale.truncateWidth(`+ ${heading()}`, Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - scrollbar))
   }
   const facts = () =>
-    [interlinkTask(props.input), Locale.datetime(props.input.at)].filter((item) => item !== undefined).join(" · ")
+    [interlinkTask(props.input), interlinkModelNote(props.input.sender.identity), Locale.datetime(props.input.at)]
+      .filter((item) => item !== undefined)
+      .join(" · ")
   const body = () => interlinkBody(props.text).trimEnd()
   const selecting = () => !!renderer.getSelection()?.getSelectedText()
   // Its own row, so no status: the user-only badge belongs to Q-AT's notes, and Interlink never writes it (§6).

@@ -87,7 +87,7 @@ const rows = [
   },
 ]
 
-async function start(settings: Record<string, any>) {
+async function start(settings: Record<string, any>, shown: readonly Record<string, unknown>[] = rows) {
   const state = await tmpdir()
   const setup = await createTestRenderer({ width: 120, height: 50, kittyKeyboard: true })
   await setup.renderer.setupTerminal()
@@ -108,7 +108,7 @@ async function start(settings: Record<string, any>) {
   const transcripts: Record<string, readonly Record<string, unknown>[]> = {
     ses_view: [
       { id: "user-0", type: "user", text: "Before the rows", time: { created: 0 } },
-      ...rows,
+      ...shown,
       { id: "user-1", type: "user", text: "After the rows", time: { created: 7 } },
     ],
     ses_sender: [{ id: "peer-0", type: "user", text: "Sender's own words", time: { created: 0 } }],
@@ -227,6 +227,57 @@ test("session.notices show opens every Interlink row, and a click does not close
     await app.click(`Interlink: task ${sender}`)
     expect(app.frame()).toContain("First task body line.")
     expect(app.lines().filter((line) => line.includes("User only"))).toHaveLength(1)
+  } finally {
+    await app.stop()
+  }
+})
+
+// B3-02 (B3 audit): a sender whose issuing model is not known. The heading omits the model, as the shared formatter
+// does; the opened row says "model unknown" and never shows the sender's later selection or its display name. A
+// known sender's row beside it is the control.
+test("an opened row says model unknown when the issuing model is not known, and never the later selection", async () => {
+  const unknown = {
+    ...identity,
+    agentLabel: "Not the ID",
+    selectedModel: { providerID: "anthropic", id: "later-selection" },
+    served: { state: "unknown" },
+  }
+  const quiet = "principal-opus@opencode-pr:ses_sender"
+  const transcript = [
+    {
+      id: "il-unknown",
+      type: "synthetic",
+      description: "Interlink input",
+      text: "[stored harness label]\nUnknown serving-model body.",
+      metadata: {
+        acf: {
+          origin: {
+            kind: "agent",
+            channel: "interlink",
+            at,
+            sender: { sessionID: "ses_sender", identity: unknown },
+            relation: { kind: "message" },
+          },
+        },
+      },
+      time: { created: 1 },
+    },
+    rows[2],
+  ]
+  const app = await start({ animations: false, tabs: { mode: "off" }, session: { notices: "show" } }, transcript)
+  try {
+    await app.setup.waitForFrame((frame) => frame.includes("After the rows"))
+    await app.setup.waitForVisualIdle()
+    const frame = app.frame()
+    expect(frame).toContain(`Interlink: message ${quiet}`)
+    expect(frame).toContain(`From ${quiet}`)
+    expect(frame).toContain("Unknown serving-model body.")
+    expect(frame).not.toContain("later-selection")
+    expect(frame).not.toContain("Not the ID")
+    // Once, on the unknown sender's row; the known sender's row beside it has none.
+    expect(app.lines().filter((line) => line.includes("model unknown"))).toHaveLength(1)
+    expect(frame).toContain("Plain message body.")
+    expect(frame).toContain(`From ${sender}`)
   } finally {
     await app.stop()
   }
