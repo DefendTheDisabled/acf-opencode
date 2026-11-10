@@ -33,6 +33,8 @@ const BACKGROUND_INSTRUCTION =
   "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
 const ATTACHED_INSTRUCTION =
   "This command is attached: in a subagent invocation, ending your response before its result arrives is a yield and does not return to your caller."
+const UNATTACHED_INSTRUCTION =
+  "This command is not attached: ending your response before its result arrives returns to your caller without it. Start a command with attach when your caller needs its result."
 const OS =
   process.platform === "darwin"
     ? "macOS"
@@ -89,20 +91,23 @@ const Output = Schema.Struct({
 
 type Output = typeof Output.Type
 
-const resultMessages = (output: Output, attached = false) => {
+const resultMessages = (output: Output, note?: string) => {
   const notice =
     output.status === "running"
-      ? attached
-        ? `${BACKGROUND_INSTRUCTION} ${ATTACHED_INSTRUCTION}`
+      ? note
+        ? `${BACKGROUND_INSTRUCTION} ${note}`
         : BACKGROUND_INSTRUCTION
       : ShellResult.notice(output)
   return [...(output.output ? [output.output] : []), ...(notice ? [notice] : [])]
 }
 
-const toolResult = (output: Output, notificationID?: SessionMessage.ID) => {
+const toolResult = (output: Output, notificationID?: SessionMessage.ID, note?: string) => {
   return {
     output,
-    content: resultMessages(output, notificationID !== undefined).map((text) => ({ type: "text" as const, text })),
+    content: resultMessages(output, notificationID !== undefined ? ATTACHED_INSTRUCTION : note).map((text) => ({
+      type: "text" as const,
+      text,
+    })),
     metadata: {
       status: output.status,
       ...ShellResult.metadata(output),
@@ -418,9 +423,16 @@ export const Plugin = {
                 if (input.background === true) {
                   const receipt = yield* jobs.background(job.id)
                   if (!attached) yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                  // Only a subagent invocation (the hold's own test) that declined an offered attach gets the note.
+                  const subagent = attached || Option.isNone(subagents) ? undefined : yield* jobs.get(context.sessionID)
+                  const unattached =
+                    subagent?.type === "subagent" &&
+                    subagent.status === "running" &&
+                    AttachedReturn.enabledIn(yield* config.entries())
                   return toolResult(
                     backgroundResult(info.id, info.file),
                     attached ? receipt?.notificationID : undefined,
+                    unattached ? UNATTACHED_INSTRUCTION : undefined,
                   )
                 }
                 const result = yield* jobs
