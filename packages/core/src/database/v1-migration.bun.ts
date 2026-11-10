@@ -1185,8 +1185,11 @@ export function run(
                 attachments,
               })
               const accounting = V1Fidelity.accounting(sourceMessages.length, sourceParts.length, transformed.report)
-              Array.from({ length: permission.source }).forEach(() =>
+              Array.from({ length: permission.source - permission.narrowed.length }).forEach(() =>
                 accounting.add("session-permission-rule-translated"),
+              )
+              permission.narrowed.forEach((item) =>
+                accounting.add(`session-permission-${item.reason}-${item.operation}`),
               )
               Array.from({ length: permission.expanded }).forEach(() =>
                 accounting.add("session-permission-alias-expanded"),

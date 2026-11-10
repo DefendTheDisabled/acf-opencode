@@ -1,7 +1,7 @@
 export * as V1Permission from "./v1-permission.js"
 
-// Translates one stored V1 `session.permission` value into native `session_v2.permission` rules that the
-// native evaluator decides exactly as V1 decided the counterpart request (CP-ocp-092). V1 and native rules
+// Translates supported V1 `session.permission` rules faithfully (CP-ocp-092), narrowing unsupported rules
+// without granting more access (CP-106). V1 and native rules
 // are the same three fields renamed (permission/pattern/action -> action/resource/effect) and compose the
 // same way (agent rules, then session rules, last match wins, default ask), so rules are copied in order.
 // Where native renamed or split an action, an alias follows its original at the same position: bash ->
@@ -11,8 +11,9 @@ export * as V1Permission from "./v1-permission.js"
 // for the same action and resource string; that a native tool builds the string V1's tool built is shown
 // only where noted below. Path resources changed vocabulary (V1 file tools: relative to the git worktree,
 // external_directory: the resolved real path on Windows; native: relative to the session directory or
-// lexically absolute), so path patterns other than "*" are refused, as are other forms whose native meaning
-// is not established. A refusal carries a content-free reason and rule index and is never NULL.
+// lexically absolute). CP-106 narrows unsupported rules in place: drop Allows and inert native-reserved
+// names; replace other unsupported rules with Deny "*", adding protected renamed aliases to action globs.
+// This can be stricter, never looser. Malformed values/rules still refuse the batch, never degrade to NULL.
 
 import { Option, Schema } from "effect"
 import { Permission } from "@opencode/schema/permission"
@@ -28,11 +29,10 @@ export const Reason = Schema.Literals([
   "malformed-ruleset",
   // An element does not decode as a V1 rule.
   "malformed-rule",
-  // The action contains `*` or `?`: a glob can newly match a renamed native action, and rules cannot
-  // exclude a name, so only literal actions are translated.
+  // The action contains `*` or `?`: protect old and newly matched actions with Deny, or drop an Allow.
   "action-glob",
   // Deferred, not impossible: V1 `read` matched worktree-relative paths and MCP resources spelled
-  // `mcp:<server>:<uri>`; native reads use session-relative or absolute paths and separate MCP actions.
+  // `mcp:<server>:<uri>`; narrow using all native read actions and resource "*".
   "read-pattern",
   // V1 edit, write and apply_patch asked `edit` with paths relative to the git worktree root; native file
   // tools ask with paths relative to the session directory, or absolute outside it. Only "*" is faithful.
@@ -46,8 +46,7 @@ export const Reason = Schema.Literals([
   "external-directory-allow",
   // V1 matched the skill name; native matches the skill id.
   "skill-pattern",
-  // A literal naming a renamed or gated native action. Inert in V1, it would newly control the native
-  // counterpart of a V1 capability.
+  // A literal naming a renamed or gated native action. Drop this V1-inert rule.
   "native-reserved",
 ]).annotate({ identifier: "V1Permission.Reason" })
 export type Reason = typeof Reason.Type
@@ -59,6 +58,8 @@ export const Refusal = Schema.Struct({
   index: Schema.optional(Schema.Number),
 }).annotate({ identifier: "V1Permission.Refusal" })
 
+const Narrowed = Schema.Struct({ reason: Reason, operation: Schema.Literals(["dropped", "widened"]) })
+
 export interface Translated extends Schema.Schema.Type<typeof Translated> {}
 export const Translated = Schema.Struct({
   type: Schema.Literal("translated"),
@@ -66,7 +67,7 @@ export const Translated = Schema.Struct({
   permissions: Schema.NullOr(Permission.Ruleset),
   /** V1 rules read. */
   source: Schema.Number,
-  /** Native rules written: source plus expanded. */
+  /** Native rules written: source minus dropped plus expanded. */
   emitted: Schema.Number,
   /** Alias rules added after their V1 rule. */
   expanded: Schema.Number,
@@ -76,6 +77,8 @@ export const Translated = Schema.Struct({
   /** Unrecognized keys on decoded rules, counted but never named or projected. V1's evaluator read only
    * permission, pattern and action. */
   omitted: Schema.Number,
+  /** Content-free per-source-rule narrowing, not an equality claim. */
+  narrowed: Schema.Array(Narrowed),
 }).annotate({ identifier: "V1Permission.Translated" })
 
 export interface Refused extends Schema.Schema.Type<typeof Refused> {}
@@ -135,7 +138,16 @@ export function translate(raw: unknown): Result {
   const value = parse(raw)
   if (value.type === "refused") return value
   if (value.rules === null)
-    return { type: "translated", permissions: null, source: 0, emitted: 0, expanded: 0, unverified: 0, omitted: 0 }
+    return {
+      type: "translated",
+      permissions: null,
+      source: 0,
+      emitted: 0,
+      expanded: 0,
+      unverified: 0,
+      omitted: 0,
+      narrowed: [],
+    }
   const groups = value.rules.map((item, index) => group(item, index))
   const refusals = groups.flatMap((item) => (item.type === "refused" ? [item.refusal] : []))
   if (refusals.length) return { type: "refused", source: value.rules.length, refusals }
@@ -146,9 +158,10 @@ export function translate(raw: unknown): Result {
     permissions,
     source: value.rules.length,
     emitted: permissions.length,
-    expanded: permissions.length - value.rules.length,
+    expanded: accepted.reduce((total, item) => total + Math.max(0, item.rules.length - 1), 0),
     unverified: accepted.filter((item) => item.unverified).length,
     omitted: accepted.reduce((total, item) => total + item.omitted, 0),
+    narrowed: accepted.flatMap((item) => (item.narrowed ? [item.narrowed] : [])),
   }
 }
 
@@ -170,6 +183,7 @@ type Group =
       readonly rules: ReadonlyArray<Permission.Rule>
       readonly unverified: boolean
       readonly omitted: number
+      readonly narrowed?: typeof Narrowed.Type
     }
   | { readonly type: "refused"; readonly refusal: Refusal }
 
@@ -179,28 +193,38 @@ function group(item: unknown, index: number): Group {
   if (Option.isNone(decoded)) return refuse("malformed-rule")
   const rule = decoded.value
   const action = rule.permission
-  if (/[*?]/.test(action)) return refuse("action-glob")
-  if (RESERVED.some((name) => same(name, action))) return refuse("native-reserved")
-  if (rule.pattern !== "*") {
-    if (same("read", action)) return refuse("read-pattern")
-    if (same("edit", action)) return refuse("edit-pattern")
-    if (same("external_directory", action)) return refuse("external-directory-pattern")
-    if (same("skill", action)) return refuse("skill-pattern")
+  const aliases = [
+    ...(same("bash", action) ? ["shell"] : []),
+    ...(same("task", action) ? ["subagent"] : []),
+    ...(same("read", action) ? MCP_ACTIONS : []),
+  ]
+  const omitted =
+    typeof item === "object" && item !== null ? Object.keys(item).filter((key) => !FIELDS.includes(key)).length : 0
+  const narrow = (reason: Reason): Group => {
+    const dropped = rule.action === "allow" || reason === "native-reserved"
+    return {
+      type: "rules",
+      rules: dropped ? [] : [action, ...aliases].map((name) => ({ action: name, resource: "*", effect: "deny" })),
+      unverified: false,
+      omitted,
+      narrowed: { reason, operation: dropped ? "dropped" : "widened" },
+    }
   }
-  if (rule.action === "allow" && same("external_directory", action)) return refuse("external-directory-allow")
+  if (/[*?]/.test(action)) return narrow("action-glob")
+  if (RESERVED.some((name) => same(name, action))) return narrow("native-reserved")
+  if (rule.pattern !== "*") {
+    if (same("read", action)) return narrow("read-pattern")
+    if (same("edit", action)) return narrow("edit-pattern")
+    if (same("external_directory", action)) return narrow("external-directory-pattern")
+    if (same("skill", action)) return narrow("skill-pattern")
+  }
+  if (rule.action === "allow" && same("external_directory", action)) return narrow("external-directory-allow")
   const native = (name: string): Permission.Rule => ({ action: name, resource: rule.pattern, effect: rule.action })
-  const aliases = same("bash", action)
-    ? ["shell"]
-    : same("task", action)
-      ? ["subagent"]
-      : same("read", action)
-        ? [...MCP_ACTIONS]
-        : []
   return {
     type: "rules",
     rules: [native(action), ...aliases.map(native)],
     unverified: aliases.length === 0 && ![...STABLE, ...INERT].some((name) => same(name, action)),
-    omitted: typeof item === "object" && item !== null ? Object.keys(item).filter((key) => !FIELDS.includes(key)).length : 0,
+    omitted,
   }
 }
 
