@@ -101,16 +101,28 @@ test.each([
   ["command", "native"],
   ["message", "pending"],
   ["command", "pending"],
+  ["message", "pending-empty"],
+  ["command", "pending-empty"],
 ] as const)("imported-history %s undo requires confirmation (%s)", async (ingress, choice) => {
   const id = `ses_imported_undo_${crypto.randomUUID()}`
-  const pending = choice === "pending"
+  const pending = choice === "pending" || choice === "pending-empty"
+  const restores = choice === "pending"
   const accepted = choice === "accept" || pending
   const session = {
     ...info(id),
-    ...(pending ? { revert: { messageID: "msg_later", restoreFiles: [], files: [] } } : {}),
+    ...(pending
+      ? {
+          revert: {
+            messageID: "msg_later",
+            snapshot: "a".repeat(40),
+            restoreFiles: restores ? ["fixture.txt"] : [],
+            files: [],
+          },
+        }
+      : {}),
   }
   const calls: unknown[] = []
-  const label = pending ? "earlier pending undo" : "Undo messages only; files will not be restored"
+  const label = restores ? "earlier pending undo" : "Undo messages only; files will not be restored"
   await using setup = await createAppFixture({
     width: 100,
     height: 35,
@@ -172,7 +184,7 @@ test.each([
     return
   }
   await setup.waitForFrame((frame) => frame.includes(label))
-  if (!pending) expect(setup.captureCharFrame()).not.toContain("earlier pending undo")
+  if (!restores) expect(setup.captureCharFrame()).not.toContain("earlier pending undo")
   expect(calls).toEqual([{ messageID: "msg_boundary" }])
   expect(editor?.plainText).toBe("Keep this draft")
   if (accepted) setup.mockInput.pressEnter()

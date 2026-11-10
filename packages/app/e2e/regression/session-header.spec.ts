@@ -694,10 +694,11 @@ test.describe("revert", () => {
     expect(settles).toEqual(["/interrupt", "/wait", "/revert/stage"])
   })
 
-  for (const choice of ["accept", "cancel", "dismiss", "pending"] as const)
+  for (const choice of ["accept", "cancel", "dismiss", "pending", "pending-empty"] as const)
     test(`imported-history rewind requires explicit messages-only confirmation (${choice})`, async ({ page }) => {
       const staged: { sessionID: string; messageID: string; files?: boolean }[] = []
-      const pending = choice === "pending"
+      const pending = choice === "pending" || choice === "pending-empty"
+      const restores = choice === "pending"
       const accepted = choice === "accept" || pending
       const messageID = pending ? "msg_first" : "msg_second"
       const { session, editor } = await openSession(page, {
@@ -708,7 +709,12 @@ test.describe("revert", () => {
                 {
                   id: "ses_imported_pending",
                   title: "Imported pending",
-                  revert: { messageID: "msg_second", restoreFiles: [], files: [] },
+                  revert: {
+                    messageID: "msg_second",
+                    snapshot: "a".repeat(40),
+                    restoreFiles: restores ? ["fixture.txt"] : [],
+                    files: [],
+                  },
                 },
               ],
             }
@@ -735,7 +741,7 @@ test.describe("revert", () => {
       const dialog = page.getByRole("dialog")
       await expect(
         dialog.getByRole("heading", {
-          name: pending
+          name: restores
             ? "Undo messages only; files will not be restored by this undo. Your earlier pending undo is cancelled first, which brings back the file changes it had undone."
             : "Undo messages only; files will not be restored",
           exact: true,

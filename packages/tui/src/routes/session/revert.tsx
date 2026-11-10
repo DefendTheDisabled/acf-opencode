@@ -14,7 +14,7 @@ export function useRevert() {
       .then(() => true)
       .catch(async (error) => {
         if (!isSnapshotRefusalError(error) || error.reason !== "imported_history_files") throw error
-        const label = data.session.get(input.sessionID)?.revert
+        const label = data.session.get(input.sessionID)?.revert?.restoreFiles?.length
           ? "Undo messages only; files will not be restored by this undo. Your earlier pending undo is cancelled first, which brings back the file changes it had undone."
           : "Undo messages only; files will not be restored"
         const confirmed = await new Promise<boolean>((resolve) =>

@@ -50,7 +50,7 @@ export function createSessionRevert(input: {
           fail(error)
           return false
         }
-        const label = data.session.get(sessionID)?.revert
+        const label = data.session.get(sessionID)?.revert?.restoreFiles?.length
           ? "session.rewind.messagesOnly.pending"
           : "session.rewind.messagesOnly.confirm"
         const confirmed = await new Promise<boolean>((resolve) =>
