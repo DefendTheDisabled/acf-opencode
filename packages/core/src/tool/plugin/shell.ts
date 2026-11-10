@@ -69,7 +69,7 @@ export const Input = Schema.Struct({
   }),
   attach: Schema.optionalKey(Schema.Boolean).annotate({
     description:
-      "With background: keep this command attached until its result arrives. In a subagent invocation, ending your response before then is a yield and does not return to your caller; a top-level session is not held. Use for a result you need before you finish, such as a wait, and only for a command that ends on its own or has a timeout.",
+      "With background: keep this command attached until its result arrives. In a subagent invocation, ending your response before then is a yield and does not return to your caller; a top-level session is not held. For a command that ends on its own, attach when your caller needs its result or exit, or you need it before you finish; without attach, your response can return to your caller before the result arrives. Do not attach a server or watcher: it would hold a subagent until stopped.",
   }),
 })
 
