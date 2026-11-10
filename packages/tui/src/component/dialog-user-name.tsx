@@ -1,7 +1,8 @@
 // ACF CP-ocp-104 2.2: "Set user name". Writes upstream's own `username` into the global configuration through the
-// partial config update. Where the Interlink marker is on, it is the name that labels this terminal's input to the
-// model; the server applies it once the configuration reloads, so the dialog says so rather than claiming it took
-// effect at once.
+// partial config update: the default. Native configuration precedence is kept, so a project that sets its own
+// `username` still wins in that project, and the dialog says so (B12-01). Where the Interlink marker is on, the
+// effective name labels this terminal's input to the model; the server applies a change once the configuration
+// reloads, so the dialog says that too rather than claiming it took effect at once.
 import { createSignal } from "solid-js"
 import { useClient } from "../context/client"
 import { useTheme } from "../context/theme"
@@ -11,7 +12,7 @@ import { useToast } from "../ui/toast"
 import { errorMessage } from "../util/error"
 
 export const USER_NAME_NOTE =
-  "Interlink labels what you type in this terminal with this name. It applies once the configuration reloads, normally in under a second; input sent before then carries the previous name."
+  "Sets your global default name. Where the Interlink marker is on, it labels what you type in this terminal, unless a project's own configuration sets a username, which then takes precedence there. It applies once the configuration reloads, normally in under a second; input sent before then carries the previous name."
 
 export function DialogUserName() {
   const client = useClient()
@@ -40,7 +41,7 @@ export function DialogUserName() {
             dialog.clear()
             toast.show({
               variant: "success",
-              message: `User name set to ${name}. It applies once the configuration reloads.`,
+              message: `Default user name set to ${name}. A project's own username still takes precedence; it applies once the configuration reloads.`,
             })
           })
           .catch((cause: unknown) => {

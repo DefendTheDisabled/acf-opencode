@@ -348,3 +348,38 @@ it.live("managed, Interlink and its marker on: labels by route; the user name fo
     expect(result.named.slice(0, -1).every((label) => label[0]?.startsWith("[From user "))).toBe(true)
   }),
 )
+
+// B12-01: "Set user name" writes the global default. Native configuration precedence is kept, so a project that sets
+// its own username still labels with it after the global change has reloaded (the dialog says so). The test above is
+// the control: with no project username, the same PATCH changes the label.
+it.live("a project's own username still labels after the global default changes", () =>
+  Effect.gen(function* () {
+    const root = (yield* tmpdirScoped("opencode-interlink-name-")).path
+    const project = path.join(root, "project")
+    yield* setup(root, {
+      project: { username: "Project Name", experimental: { interlink: { enabled: true, marker: true } } },
+    })
+    yield* serve(root, "managed", async (client) => {
+      const here = client({ "x-acf-client": "tui", "x-opencode-directory": encodeURIComponent(project) })
+      const session = await here.session.create({ location: { directory: project } })
+      await here.experimental.config.update({ username: "Sean" })
+      // Wait until the project's own configuration shows the reloaded global document.
+      const deadline = Date.now() + 10_000
+      for (;;) {
+        const entries = await here.config.get()
+        if (entries.some((entry) => entry.type === "document" && entry.info.username === "Sean")) break
+        if (Date.now() > deadline) throw new Error("the global reload was not observed")
+        await Bun.sleep(20)
+      }
+      await here.session.prompt({
+        sessionID: session.id,
+        text: "after the observed reload",
+        resume: false,
+        delivery: "queue",
+      })
+    })
+    expect(labels(find(root, "after the observed reload"))).toEqual([
+      expect.stringMatching(new RegExp(`^\\[From Project Name · terminal · ${at}\\]$`)),
+    ])
+  }),
+)
