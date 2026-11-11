@@ -57,7 +57,8 @@ describe("refuse-policy delegation cache holds (CP-ocp-082 M1)", () => {
         const input = {
           session: current.root,
           agent: Agent.ID.make("build"),
-          model: { ...model(), notices: { default: requestOnly } },
+          // CP-ocp-108: a plugin default can only tighten, so the allow arm is the user's opt-in.
+          model: { ...model(), notices: requestOnly === "allow" ? { requestOnly } : { default: requestOnly } },
           system: [SystemPart.make("stable agent"), SystemPart.make("stable instructions")],
           messages: [
             Message.make({

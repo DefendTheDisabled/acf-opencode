@@ -70,7 +70,8 @@ export interface SessionRequest {
   options: SessionRequestOptions
 }
 
-/** ACF CP-ocp-075: policy for the request's serving model, not the session's original selection. */
+/** ACF CP-ocp-075: policy for the request's serving model, not the session's original selection. CP-ocp-108: "refuse"
+ * unless the user's setting says "allow"; a plugin recommendation can only make it stricter. Always explicit. */
 export interface NoticePolicy {
   readonly requestOnly: "allow" | "refuse"
   readonly source: "user" | "plugin" | "default"

@@ -80,7 +80,8 @@ const modelFor = (provider: string, policy: "allow" | "refuse") => {
       capabilities: { tools: true, input: ["text"], output: ["text"] },
       cost: [],
       limit: { context: 200_000, output: 32_000 },
-      notices: { default: policy },
+      // CP-ocp-108: a plugin default can only tighten, so the allow case is the user's opt-in.
+      notices: policy === "allow" ? { requestOnly: policy } : { default: policy },
     },
   )
   // Catalog aliases can differ from the route's physical provider; hooks filter the catalog identity.
