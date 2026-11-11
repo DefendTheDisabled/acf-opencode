@@ -26,7 +26,7 @@ import { tmpdirScoped } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 import { Bus } from "@opencode/core/bus"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
-import { storedNoticeKey } from "@opencode/plugin/effect/session"
+import { SessionNotice } from "@opencode/core/session/notice"
 
 const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Working on it", "work") })
 // The serving model's user notice setting. Unset means the ACF default, "refuse" (CP-ocp-108).
@@ -365,13 +365,9 @@ describe("goal plugin", () => {
       const stored = sessions.messages({ sessionID: session.id, order: "asc" }).pipe(
         Effect.map((messages) =>
           messages.flatMap((message) => {
-            const marker = message.type === "synthetic" ? message.metadata?.[storedNoticeKey] : undefined
-            return typeof marker === "object" &&
-              marker !== null &&
-              "producer" in marker &&
-              marker.producer === "opencode.goal"
-              ? [{ marker, text: message.type === "synthetic" ? message.text : "" }]
-              : []
+            if (message.type !== "synthetic") return []
+            const marker = SessionNotice.marker(message.metadata)
+            return marker?.producer === "opencode.goal" ? [{ marker, text: message.text }] : []
           }),
         ),
       )
@@ -412,7 +408,7 @@ describe("goal plugin", () => {
       expect(reminders((yield* turn("Once more"))[0])).toBe(1)
       const both = yield* stored
       expect(both).toHaveLength(2)
-      expect(new Set(both.map((item) => (item.marker as { key: string }).key)).size).toBe(2)
+      expect(new Set(both.map((item) => item.marker.key)).size).toBe(2)
     }),
   )
 
