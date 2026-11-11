@@ -132,18 +132,17 @@ const run = (sample: (typeof samples)[number], mutant: boolean, tails = true) =>
       })
       // Base resolved() does not retain the new option; add the candidate resolved-model field explicitly.
       const notices: { requestOnly: "allow"; default: "refuse" } = { requestOnly: "allow", default: "refuse" }
-      const model = sample.user ? { ...resolved, notices } : resolved
-      if (!emitting)
-        expect(SessionNotice.policy(model)).toEqual({ requestOnly: "allow", source: sample.user ? "user" : "default" })
+      // CP-ocp-108: no setting now means refuse, so the recorded "default-allow" sample keeps its name and bytes but opts
+      // in explicitly. The notices field never reaches the request, so its golden is unchanged.
+      const model = sample.user ? { ...resolved, notices } : { ...resolved, notices: { requestOnly: "allow" as const } }
+      if (!emitting) expect(SessionNotice.policy(model)).toEqual({ requestOnly: "allow", source: "user" })
       yield* hooks.register(
         "session",
         "context",
         (event) =>
           Effect.sync(() => {
             calls.context++
-            expect(event.notices).toEqual(
-              emitting ? undefined : { requestOnly: "allow", source: sample.user ? "user" : "default" },
-            )
+            expect(event.notices).toEqual(emitting ? undefined : { requestOnly: "allow", source: "user" })
             expect(typeof event.declare).toBe(emitting ? "undefined" : "function")
             event.declare?.([])
             event.messages[0] = new Message({
