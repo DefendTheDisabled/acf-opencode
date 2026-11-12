@@ -43,7 +43,7 @@ it.live("answers the subscription state without a sign-in and validates the refr
     for (const query of ["", "?refresh=true", "?refresh=false"]) {
       const result = yield* get(`/api/experimental/usage/subscription/openai${query}`)
       expect(result.status).toBe(200)
-      expect(result.body.data).toEqual({ state: "not_signed_in", windows: [], sampledAt: expect.any(Number) })
+      expect(result.body.data).toEqual({ state: "not_signed_in", windows: [], sampledAt: 0 })
     }
     expect((yield* get("/api/experimental/usage/subscription/anthropic?refresh=true")).body.data).toMatchObject({
       state: "unsupported",
@@ -55,7 +55,7 @@ it.live("answers the subscription state without a sign-in and validates the refr
     const answer = yield* Effect.promise(() =>
       api.experimental.usage.subscription({ providerID: "openai", refresh: true, location: { directory: dir } }),
     )
-    expect(answer.data).toEqual({ state: "not_signed_in", windows: [], sampledAt: expect.any(Number) })
+    expect(answer.data).toEqual({ state: "not_signed_in", windows: [], sampledAt: 0 })
   }),
 )
 

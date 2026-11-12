@@ -122,23 +122,24 @@ describe("CP-ocp-109 OpenAI usage", () => {
       yield* signIn(oauth("chatgpt-browser"))
 
       // Nothing held yet: a cache-only read says so rather than asking.
+      yield* TestClock.adjust("1 second")
       expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
       expect(fake.seen).toHaveLength(0)
 
       const [first, second] = yield* Effect.all([read(fake.url, true), read(fake.url, true)], { concurrency: 2 })
       expect(fake.seen).toHaveLength(1)
-      expect(first.state).toBe("ok")
+      expect(first).toMatchObject({ state: "ok", sampledAt: 1_000 })
       expect(second).toEqual(first)
 
       yield* TestClock.adjust("30 seconds")
-      expect((yield* read(fake.url)).sampledAt).toBe(0)
-      expect((yield* read(fake.url, true)).sampledAt).toBe(0)
+      expect(yield* read(fake.url)).toEqual(first)
+      expect(yield* read(fake.url, true)).toEqual(first)
       expect(fake.seen).toHaveLength(1)
 
       yield* TestClock.adjust("31 seconds")
-      expect((yield* read(fake.url)).sampledAt).toBe(0)
+      expect(yield* read(fake.url)).toEqual(first)
       expect(fake.seen).toHaveLength(1)
-      expect((yield* read(fake.url, true)).sampledAt).toBe(61_000)
+      expect((yield* read(fake.url, true)).sampledAt).toBe(62_000)
       expect(fake.seen).toHaveLength(2)
     }),
   )
@@ -159,10 +160,10 @@ describe("CP-ocp-109 OpenAI usage", () => {
       expect(fake.seen).toHaveLength(2)
 
       yield* signIn(oauth("chatgpt-headless", undefined, "tok-other"))
-      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 61_000 })
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
       expect(fake.seen).toHaveLength(2)
       // The new sign-in's own first ask fails: nothing of the old sign-in comes back.
-      expect(yield* read(fake.url, true)).toEqual({ state: "unavailable", windows: [], sampledAt: 61_000 })
+      expect(yield* read(fake.url, true)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
       expect(fake.seen).toHaveLength(3)
       expect(fake.seen[2].authorization).toBe("Bearer tok-other")
     }),
@@ -172,14 +173,51 @@ describe("CP-ocp-109 OpenAI usage", () => {
     Effect.gen(function* () {
       const fake = yield* serve(() => Response.json(reply()))
       const first = yield* signIn(oauth("chatgpt-headless"))
-      expect((yield* read(fake.url, true)).state).toBe("ok")
+      const credentials = yield* Credential.Service
+      yield* TestClock.adjust("1 second")
+      expect(yield* read(fake.url, true)).toMatchObject({ state: "ok", sampledAt: 1_000 })
 
       // A cache-only read with another sign-in active forgets the first sign-in's figures, even without asking.
       yield* signIn(oauth("chatgpt-headless", undefined, "tok-other"))
-      expect((yield* read(fake.url)).windows).toEqual([])
-      const credentials = yield* Credential.Service
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
       yield* credentials.activate(first.id)
       expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+      expect(fake.seen).toHaveLength(1)
+
+      // So does a read finding an unsupported sign-in.
+      expect((yield* read(fake.url, true)).state).toBe("ok")
+      yield* signIn(oauth("chatgpt-token-sharing"))
+      expect((yield* read(fake.url)).state).toBe("unsupported")
+      yield* credentials.activate(first.id)
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+      expect(fake.seen).toHaveLength(2)
+    }),
+  )
+
+  it.live("answers a cache-only read at once while an ask is in flight; a refresh then shares the ask", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>()
+      const release = Promise.withResolvers<void>()
+      const fake = yield* serve(async () => {
+        Effect.runSync(Deferred.succeed(reached, undefined))
+        await release.promise
+        return Response.json(reply())
+      })
+      yield* signIn(oauth("chatgpt-headless"))
+
+      const asking = yield* read(fake.url, true).pipe(Effect.forkChild)
+      yield* Deferred.await(reached)
+      // The Usage view's poll must not wait behind the ask.
+      expect(yield* read(fake.url).pipe(Effect.timeout("1 second"))).toEqual({
+        state: "unavailable",
+        windows: [],
+        sampledAt: 0,
+      })
+      const joining = yield* read(fake.url, true).pipe(Effect.forkChild)
+      release.resolve()
+      const first = yield* Fiber.join(asking)
+      expect(first.state).toBe("ok")
+      expect(yield* Fiber.join(joining)).toEqual(first)
       expect(fake.seen).toHaveLength(1)
     }),
   )
@@ -279,6 +317,27 @@ describe("CP-ocp-109 OpenAI usage", () => {
         expect(yield* read(fake.url)).toEqual(usage)
         expect(fake.seen).toHaveLength(1)
       }
+    }),
+  )
+
+  it.effect("bounds the wait for plugins by the same deadline", () =>
+    Effect.gen(function* () {
+      const fake = yield* serve(() => Response.json(reply()))
+      yield* signIn(oauth("chatgpt-headless"))
+      const started = yield* Deferred.make<void>()
+      const integration = yield* Integration.Service
+
+      const fiber = yield* OpenAIUsage.read({
+        integration,
+        app: App.make(),
+        refresh: true,
+        url: fake.url,
+        ready: Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+      }).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      yield* TestClock.adjust(OpenAIUsage.deadline)
+      expect(yield* Fiber.join(fiber)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+      expect(fake.seen).toHaveLength(0)
     }),
   )
 

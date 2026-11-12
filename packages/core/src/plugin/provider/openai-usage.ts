@@ -8,8 +8,11 @@ import { browserMethodID, headlessMethodID } from "./openai.js"
 
 /** The address the Codex CLI's `/status` reads (openai/codex `backend-client/src/client/rate_limit_resets.rs`). */
 export const url = "https://chatgpt.com/backend-api/wham/usage"
-/** One deadline for the whole ask: credential resolution, including any refresh it waits on, request and body. */
-export const deadline = 10_000
+/**
+ * One deadline for the whole ask: waiting for plugins, credential resolution including any refresh it waits on,
+ * request and body. It sits under the Usage view's 10 s reader timeout, so a slow ask still answers.
+ */
+export const deadline = 8_000
 const floor = 60_000
 const codex = new Set<string>([browserMethodID, headlessMethodID])
 const lengths = new Map<number, UsageLimits.SubscriptionWindow["key"]>([
@@ -50,50 +53,57 @@ type Usage = UsageLimits.Subscription
 type Figures = Omit<Usage, "state">
 
 // One process-wide slot for the current sign-in: when Core last asked, whether that ask failed, and the sign-in's
-// last good figures. A read with another sign-in forgets it, so figures never cross sign-ins.
+// last good figures. A read finding another sign-in, or none, forgets it, so figures never cross sign-ins.
 let memory: { key: string; asked: number; failed: boolean; figures?: Figures } | undefined
 const lock = Semaphore.makeUnsafe(1)
 
 /**
- * Without `refresh` this answers from memory only and never asks OpenAI. With it, Core asks unless it asked for this
- * sign-in less than a minute ago; a failed ask counts as asked.
+ * Every answer carries the figures Core holds for the current sign-in, or none; `state` is how its last ask went
+ * (`unavailable` before the first). Without `refresh` this answers at once from memory and never asks OpenAI, even
+ * while an ask is in flight. With it, Core asks unless it asked for this sign-in less than a minute ago (a failed ask
+ * counts); a refresh arriving during an ask waits for that ask and shares its result. `ready` runs inside the
+ * deadline before the credential is resolved.
  */
-export const read = (input: { integration: Integration.Interface; app: App.Info; refresh?: boolean; url?: string }) =>
+export const read = <R = never>(input: {
+  integration: Integration.Interface
+  app: App.Info
+  refresh?: boolean
+  url?: string
+  ready?: Effect.Effect<void, never, R>
+}) =>
   Effect.gen(function* () {
-    const now = yield* Clock.currentTimeMillis
     const connection = yield* input.integration.connection.active(Integration.ID.make("openai"))
-    if (connection?.type !== "credential" || connection.method !== "oauth") return empty("not_signed_in", now)
-    if (!codex.has(connection.methodID ?? "")) return empty("unsupported", now)
-    const key = connection.id
+    const signedIn = connection?.type === "credential" && connection.method === "oauth" ? connection : undefined
+    const key = signedIn && codex.has(signedIn.methodID ?? "") ? signedIn.id : undefined
     if (memory?.key !== key) memory = undefined
-    const remembered = (at: number) =>
-      memory?.key === key && (!input.refresh || at - memory.asked < floor) ? answer(memory) : undefined
-    const hit = remembered(now)
-    if (hit) return hit
-    if (!input.refresh) return empty("unavailable", now)
+    if (!signedIn) return empty("not_signed_in")
+    if (!key) return empty("unsupported")
+    const held = () => (memory?.key === key ? memory : undefined)
+    const fresh = (at: number) => {
+      const slot = held()
+      return slot && at - slot.asked < floor
+    }
+    if (!input.refresh || fresh(yield* Clock.currentTimeMillis)) return answer(held())
     return yield* lock.withPermit(
       Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis
-        const again = remembered(at)
-        if (again) return again
-        const figures = yield* input.integration.connection.resolve(connection).pipe(
-          Effect.flatMap((credential) =>
-            credential?.type === "oauth" && codex.has(credential.methodID)
-              ? request({
-                  access: credential.access,
-                  accountID:
-                    typeof credential.metadata?.accountID === "string" ? credential.metadata.accountID : undefined,
-                  userAgent: App.useragent(input.app),
-                  url: input.url,
-                })
-              : Effect.succeed(undefined),
-          ),
+        if (fresh(at)) return answer(held())
+        const figures = yield* Effect.gen(function* () {
+          if (input.ready) yield* input.ready
+          const credential = yield* input.integration.connection.resolve(signedIn)
+          if (credential?.type !== "oauth" || !codex.has(credential.methodID)) return undefined
+          return yield* request({
+            access: credential.access,
+            accountID: typeof credential.metadata?.accountID === "string" ? credential.metadata.accountID : undefined,
+            userAgent: App.useragent(input.app),
+            url: input.url,
+          })
+        }).pipe(
           Effect.timeoutOrElse({ duration: deadline, orElse: () => Effect.succeed(undefined) }),
           Effect.orElseSucceed(() => undefined),
           Effect.catchDefect(() => Effect.succeed(undefined)),
         )
-        const previous = memory?.key === key ? memory.figures : undefined
-        memory = { key, asked: at, failed: !figures, figures: figures ?? previous }
+        memory = { key, asked: at, failed: !figures, figures: figures ?? held()?.figures }
         return answer(memory)
       }),
     )
@@ -145,13 +155,15 @@ function parse(body: unknown, now: number): Figures | undefined {
   return { ...(plan ? { plan } : {}), windows, sampledAt: now }
 }
 
-function answer(slot: { asked: number; failed: boolean; figures?: Figures }): Usage {
-  if (!slot.failed && slot.figures) return { state: "ok", ...slot.figures }
-  return { state: "unavailable", ...(slot.figures ?? { windows: [], sampledAt: slot.asked }) }
+/** What Core holds, and whether its last ask succeeded. */
+function answer(slot?: { failed: boolean; figures?: Figures }): Usage {
+  if (!slot?.figures) return empty("unavailable")
+  return { state: slot.failed ? "unavailable" : "ok", ...slot.figures }
 }
 
-export function empty(state: Usage["state"], sampledAt: number): Usage {
-  return { state, windows: [], sampledAt }
+/** An answer holding no figures. */
+export function empty(state: Usage["state"]): Usage {
+  return { state, windows: [], sampledAt: 0 }
 }
 
 export * as OpenAIUsage from "./openai-usage.js"

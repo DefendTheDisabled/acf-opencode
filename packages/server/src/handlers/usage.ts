@@ -3,7 +3,7 @@ import { Integration } from "@opencode/core/integration"
 import { OpenAIUsage } from "@opencode/core/plugin/provider/openai-usage"
 import { UsageLimits } from "@opencode/core/usage-limits"
 import { ServiceUnavailableError } from "@opencode/protocol/errors"
-import { Clock, Effect } from "effect"
+import { Effect } from "effect"
 import { HttpApiBuilder } from "effect/http-api"
 import { Api } from "../api"
 import { awaitPlugins, response } from "../location"
@@ -28,15 +28,14 @@ export const UsageHandler = HttpApiBuilder.group(Api, "server.usage", (handlers)
       .handle(
         "usage.subscription",
         Effect.fn("server.usage.subscription")(function* (ctx) {
-          // ACF (CP-ocp-109): the OpenAI plugin registers the sign-in methods that refresh an expiring token. If it
-          // isn't active yet, the read goes ahead and an ask that needs a refresh comes back unavailable.
-          yield* awaitPlugins.pipe(Effect.ignore)
+          if (ctx.params.providerID !== "openai")
+            return yield* response(Effect.succeed(OpenAIUsage.empty("unsupported")))
           const integration = yield* Integration.Service
           const app = yield* App.Metadata
+          // ACF (CP-ocp-109): the OpenAI plugin registers the methods that refresh an expiring token, so an ask first
+          // waits for plugins, inside its deadline. A cache-only read waits for nothing.
           return yield* response(
-            ctx.params.providerID === "openai"
-              ? OpenAIUsage.read({ integration, app, refresh: ctx.query.refresh })
-              : Clock.currentTimeMillis.pipe(Effect.map((now) => OpenAIUsage.empty("unsupported", now))),
+            OpenAIUsage.read({ integration, app, refresh: ctx.query.refresh, ready: awaitPlugins.pipe(Effect.ignore) }),
           )
         }),
       )
