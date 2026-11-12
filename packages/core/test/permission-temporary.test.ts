@@ -6,6 +6,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Location } from "@opencode/core/location"
 import { Permission } from "@opencode/core/permission"
 import { PermissionSaved } from "@opencode/core/permission/saved"
+import { PermissionTemporary } from "@opencode/core/permission/temporary"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
@@ -271,7 +272,7 @@ describe("temporary conversation approvals", () => {
     }),
   )
 
-  it.effect("a fresh service graph after restart or settings reload has no temporary grant", () =>
+  it.effect("a fresh service root has no grant; closing a Location alone does not erase its rows", () =>
     Effect.gen(function* () {
       yield* seed()
       const service = yield* grant()
@@ -283,29 +284,29 @@ describe("temporary conversation approvals", () => {
         expect(yield* fresh.allows(input(root))).toBe(false)
       }).pipe(Effect.provide(Layer.fresh(layer)))
       yield* service.close
-      expect(yield* service.temporary.list(root)).toEqual([])
+      expect(yield* service.allows(input(root))).toBe(false)
+      expect(yield* service.temporary.list(root)).toHaveLength(1)
     }),
   )
 
-  it.effect("moving a child to another Location does not transfer its family's grant", () =>
+  it.effect("overlapping approvals deduplicate exact rows and final removal prunes the root bucket", () =>
     Effect.gen(function* () {
       yield* seed()
       const service = yield* grant()
-      const moved = AbsolutePath.make(path.join(directory, "moved"))
-      yield* Effect.gen(function* () {
-        yield* seed()
-        const database = yield* Database.Service
-        yield* database.db
-          .update(SessionTable)
-          .set({ directory: moved })
-          .where(eq(SessionTable.id, child))
-          .run()
-          .pipe(Effect.orDie)
-        const fresh = yield* Permission.Service
-        expect(yield* fresh.temporary.list(child)).toEqual([])
-        expect(yield* fresh.allows(input(child))).toBe(false)
-      }).pipe(Effect.provide(Layer.fresh(graph(moved))))
-      expect(yield* service.allows(input(root))).toBe(true)
+      const temporary = yield* PermissionTemporary.Service
+      const bucket = temporary.at({ directory })
+      expect(bucket.has()).toBe(true)
+      const original = (yield* service.temporary.list(root))[0]!
+      const value = input(child, { resources: ["C:/second/*"], save: [resource, "C:/second/*", resource] })
+      expect((yield* service.ask(value)).effect).toBe("ask")
+      yield* service.reply({ requestID: value.id!, reply: "session" })
+      const rows = yield* service.temporary.list(root)
+      expect(rows).toHaveLength(2)
+      expect(rows[0]).toEqual(original)
+      for (const row of rows) expect(yield* service.temporary.remove({ sessionID: child, id: row.id })).toBe(true)
+      expect(yield* service.temporary.list(root)).toEqual([])
+      expect(bucket.has()).toBe(false)
+      expect(yield* service.allows(input(child))).toBe(false)
     }),
   )
 

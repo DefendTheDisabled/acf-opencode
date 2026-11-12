@@ -231,7 +231,7 @@ export function permissionAlwaysLines(input: { action: string; save?: ReadonlyAr
 }
 
 export const permissionTemporaryScope =
-  "This conversation and its subagents here, until OpenCode's server restarts, this project's settings reload, or the idle project is unloaded (about an hour by default)."
+  "This conversation and its subagents here, until OpenCode's server restarts or you remove this approval."
 
 export function permissionTemporaryLines(input: { action: string; save?: ReadonlyArray<string> }): string[] {
   return [permissionTemporaryScope, `Action: ${input.action}`, ...(input.save ?? []).map((pattern) => `- ${pattern}`)]

@@ -14,7 +14,8 @@ test.each([80, 120])(
       await prompt.app.waitForFrame(
         (frame) => frame.includes("Until restart, this conversation") && frame.includes("Saved for this project"),
       )
-      expect(flat(prompt.app.captureCharFrame())).toContain("idle project is unloaded (about an hour by default)")
+      expect(flat(prompt.app.captureCharFrame())).toContain("server restarts or you remove this approval.")
+      expect(flat(prompt.app.captureCharFrame())).not.toContain("settings reload")
       const listing = prompt.requests.find((request) => request.url.pathname.endsWith("/permission/temporary"))!
       expect(listing.url.pathname).toBe(`/api/experimental/session/${approval.sessionID}/permission/temporary`)
       prompt.app.mockInput.pressKey("d", { ctrl: true })

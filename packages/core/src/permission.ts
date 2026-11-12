@@ -11,6 +11,7 @@ import { SessionSchema } from "./session/schema.js"
 import { SessionStore } from "./session/store.js"
 import { Wildcard } from "./util/wildcard.js"
 import { PermissionSaved } from "./permission/saved.js"
+import { PermissionTemporary } from "./permission/temporary.js"
 import { PluginHooks } from "./plugin/hooks.js"
 
 const PermissionEffect = Permission.Effect
@@ -238,9 +239,10 @@ const layer = Layer.effect(
     const agents = yield* Agent.Service
     const sessions = yield* SessionStore.Service
     const saved = yield* PermissionSaved.Service
+    const approvals = yield* PermissionTemporary.Service
     const hooks = yield* PluginHooks.Service
     const pending = new Map<ID, Pending>()
-    const grants = new Map<ID, Permission.Temporary>()
+    const grants = approvals.at(location)
     let closed = false
 
     const root = (sessionID: SessionSchema.ID): Effect.Effect<SessionSchema.ID, SessionErrors.NotFoundError> =>
@@ -253,11 +255,11 @@ const layer = Layer.effect(
     const temporary = {
       list: Effect.fn("Permission.temporary.list")(function* (sessionID: SessionSchema.ID) {
         const family = yield* root(sessionID)
-        return Array.from(grants.values()).filter((grant) => grant.rootID === family)
+        return grants.list(family)
       }),
       remove: Effect.fn("Permission.temporary.remove")(function* (input: { sessionID: SessionSchema.ID; id: ID }) {
         const family = yield* root(input.sessionID)
-        return grants.get(input.id)?.rootID === family && grants.delete(input.id)
+        return grants.remove(family, input.id)
       }),
     }
 
@@ -279,7 +281,6 @@ const layer = Layer.effect(
 
     const close = Effect.gen(function* () {
       closed = true
-      grants.clear()
       // Claim all close-owned entries before publication yields. Previously claimed replies still own their outcome.
       const items = Array.from(pending.values()).filter(claim)
       yield* Effect.forEach(items, (item) =>
@@ -401,7 +402,7 @@ const layer = Layer.effect(
       const rule = scoped(input)
       if (input.resources.some((resource) => rule(resource, rules).effect === "deny"))
         return { effect: "deny" as const, rules }
-      const transient = grants.size
+      const transient = grants.has()
         ? yield* temporary
             .list(input.sessionID)
             .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed([])))
@@ -581,24 +582,7 @@ const layer = Layer.effect(
               : undefined
           if (!claim(existing)) return yield* new NotFoundError({ requestID: input.requestID })
           if (family) {
-            const created = yield* Clock.currentTimeMillis
-            for (const resource of existing.request.save ?? []) {
-              if (
-                Array.from(grants.values()).some(
-                  (grant) =>
-                    grant.rootID === family && grant.action === existing.request.action && grant.resource === resource,
-                )
-              )
-                continue
-              const id = ID.create()
-              grants.set(id, {
-                id,
-                rootID: family,
-                action: existing.request.action,
-                resource,
-                time: { created },
-              })
-            }
+            grants.add(family, existing.request.action, existing.request.save ?? [], yield* Clock.currentTimeMillis)
           }
           yield* respond(existing, input)
 
@@ -652,5 +636,13 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, Location.node, Agent.node, SessionStore.node, PermissionSaved.node, PluginHooks.node],
+  deps: [
+    Bus.node,
+    Location.node,
+    Agent.node,
+    SessionStore.node,
+    PermissionSaved.node,
+    PermissionTemporary.node,
+    PluginHooks.node,
+  ],
 })

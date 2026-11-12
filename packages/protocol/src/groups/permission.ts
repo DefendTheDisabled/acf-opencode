@@ -155,7 +155,7 @@ export const makePermissionGroup = <
             identifier: "experimental.session.permission.temporary.list",
             summary: "List temporary conversation approvals",
             description:
-              "Experimental: List this location's in-memory approvals for the session's root conversation and its subagents. Server restart, project settings reload or project unloading clears them; an idle project unloads after about an hour by default.",
+              "Experimental: may change without compatibility guarantees. List this location's in-memory approvals for the session's root conversation and its subagents. Approvals last until OpenCode's server restarts or they are removed.",
           }),
         ),
     )

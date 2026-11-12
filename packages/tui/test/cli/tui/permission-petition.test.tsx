@@ -711,7 +711,7 @@ test.each([
       // At 44 columns the full lifetime and exact scope need the existing expanded view.
       prompt.app.mockInput.pressKey("f", { ctrl: true })
       await prompt.app.waitForFrame((frame) => frame.includes("minimize"))
-      await prompt.app.waitForFrame((frame) => flat(prompt).includes("about an hour by default"))
+      await prompt.app.waitForFrame((frame) => flat(prompt).includes("or you remove this approval"))
       expect(flat(prompt)).toContain("- git push *")
       expect(flat(prompt)).not.toContain(label)
     }
