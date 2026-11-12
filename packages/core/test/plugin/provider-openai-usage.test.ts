@@ -1,0 +1,398 @@
+// CP-ocp-109: ChatGPT usage figures through Core's own sign-in, against a fake usage address on loopback.
+import { describe, expect } from "bun:test"
+import { App } from "@opencode/core/app"
+import { Credential } from "@opencode/core/credential"
+import { Integration } from "@opencode/core/integration"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHost } from "@opencode/core/plugin/host"
+import { PluginPromise } from "@opencode/core/plugin/promise"
+import { OpenAIUsage } from "@opencode/core/plugin/provider/openai-usage"
+import { Cause, Deferred, Effect, Exit, Fiber, Logger, Tracer } from "effect"
+import { TestClock } from "effect/testing"
+import { testEffect } from "../lib/effect"
+import { PluginTestLayer } from "./fixture"
+
+const it = testEffect(PluginTestLayer)
+
+const secret = {
+  token: "tok-SECRET-1a2b",
+  refresh: "rt-SECRET-3c4d",
+  account: "acct-SECRET-5e6f",
+  user: "user-SECRET-7a8b",
+  email: "person.secret@example.com",
+}
+const leaks = Object.values(secret)
+
+const reply = (overrides: Record<string, unknown> = {}) => ({
+  plan_type: "plus",
+  account_id: secret.account,
+  user_id: secret.user,
+  email: secret.email,
+  rate_limit: {
+    allowed: true,
+    limit_reached: false,
+    // Weekly first on purpose: windows are mapped by length, not by position.
+    primary_window: {
+      used_percent: 30,
+      limit_window_seconds: 604_800,
+      reset_after_seconds: 9,
+      reset_at: 1_800_000_000,
+    },
+    secondary_window: {
+      used_percent: 12,
+      limit_window_seconds: 18_000,
+      reset_after_seconds: 9,
+      reset_at: 1_700_000_000,
+    },
+  },
+  ...overrides,
+})
+
+const serve = (handler: (request: Request) => Response | Promise<Response>) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const seen: { authorization: string | null; account: string | null; agent: string | null }[] = []
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: (request) => {
+          seen.push({
+            authorization: request.headers.get("authorization"),
+            account: request.headers.get("chatgpt-account-id"),
+            agent: request.headers.get("user-agent"),
+          })
+          return handler(request)
+        },
+      })
+      return { seen, url: new URL("/backend-api/wham/usage", server.url).toString(), server }
+    }),
+    (item) => Effect.sync(() => item.server.stop(true)),
+  )
+
+const oauth = (methodID: string, expires = 9_000_000_000_000, access = secret.token) =>
+  Credential.OAuth.make({
+    type: "oauth",
+    methodID: Integration.MethodID.make(methodID),
+    access,
+    refresh: secret.refresh,
+    expires,
+    metadata: { accountID: secret.account },
+  })
+
+const signIn = Effect.fn(function* (value: Credential.Value) {
+  const credentials = yield* Credential.Service
+  return yield* credentials.create({ integrationID: Integration.ID.make("openai"), value })
+})
+
+const read = Effect.fn(function* (url: string, refresh?: boolean) {
+  const integration = yield* Integration.Service
+  return yield* OpenAIUsage.read({ integration, app: App.make({ version: "9.9.9" }), refresh, url })
+})
+
+describe("CP-ocp-109 OpenAI usage", () => {
+  it.effect("reads the plan and both windows by length through the active Codex sign-in", () =>
+    Effect.gen(function* () {
+      const fake = yield* serve(() => Response.json(reply()))
+      yield* signIn(oauth("chatgpt-headless"))
+      yield* TestClock.adjust("5 seconds")
+
+      const usage = yield* read(fake.url)
+
+      expect(usage).toEqual({
+        state: "ok",
+        plan: "Plus",
+        windows: [
+          { key: "5h", usedPercent: 12, resetAt: 1_700_000_000_000 },
+          { key: "7d", usedPercent: 30, resetAt: 1_800_000_000_000 },
+        ],
+        sampledAt: 5_000,
+      })
+      expect(fake.seen).toEqual([
+        {
+          authorization: `Bearer ${secret.token}`,
+          account: secret.account,
+          agent: App.useragent(App.make({ version: "9.9.9" })),
+        },
+      ])
+    }),
+  )
+
+  it.effect("answers from memory, asks again on refresh at most once a minute, and shares one ask", () =>
+    Effect.gen(function* () {
+      const fake = yield* serve(() => Response.json(reply()))
+      yield* signIn(oauth("chatgpt-browser"))
+
+      const [first, second] = yield* Effect.all([read(fake.url), read(fake.url, true)], { concurrency: 2 })
+      expect(fake.seen).toHaveLength(1)
+      expect(second).toEqual(first)
+
+      yield* TestClock.adjust("30 seconds")
+      expect((yield* read(fake.url)).sampledAt).toBe(0)
+      expect((yield* read(fake.url, true)).sampledAt).toBe(0)
+      expect(fake.seen).toHaveLength(1)
+
+      yield* TestClock.adjust("31 seconds")
+      expect((yield* read(fake.url)).sampledAt).toBe(0)
+      expect(fake.seen).toHaveLength(1)
+      expect((yield* read(fake.url, true)).sampledAt).toBe(61_000)
+      expect(fake.seen).toHaveLength(2)
+    }),
+  )
+
+  it.effect("keeps the current sign-in's figures on failure and never shows another sign-in's", () =>
+    Effect.gen(function* () {
+      let fail = false
+      const fake = yield* serve(() => (fail ? new Response("nope", { status: 500 }) : Response.json(reply())))
+      yield* signIn(oauth("chatgpt-headless"))
+      const good = yield* read(fake.url)
+
+      fail = true
+      yield* TestClock.adjust("61 seconds")
+      expect(yield* read(fake.url, true)).toEqual({ ...good, state: "unavailable" })
+      // The floor counts the failed ask too.
+      expect(yield* read(fake.url, true)).toEqual({ ...good, state: "unavailable" })
+      expect(fake.seen).toHaveLength(2)
+
+      yield* signIn(oauth("chatgpt-headless", undefined, "tok-other"))
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 61_000 })
+      expect(fake.seen).toHaveLength(3)
+    }),
+  )
+
+  it.effect("accepts only a usage reply and maps only known window lengths", () =>
+    Effect.gen(function* () {
+      const bodies: unknown[] = [
+        reply({ rate_limit: null }),
+        reply({
+          plan_type: "Plus Pro!",
+          rate_limit: {
+            primary_window: { used_percent: 1, limit_window_seconds: 3_600, reset_at: 1 },
+            secondary_window: null,
+          },
+        }),
+        reply({ plan_type: "self_serve_business" }),
+        {},
+        { plan_type: "plus", rate_limit: { primary_window: { used_percent: "x" } } },
+        "not json",
+      ]
+      let index = 0
+      const fake = yield* serve(() => {
+        const body = bodies[index++]
+        return typeof body === "string" ? new Response(body) : Response.json(body)
+      })
+      yield* signIn(oauth("chatgpt-headless"))
+
+      const results = []
+      for (const _ of bodies) {
+        results.push(yield* read(fake.url, true))
+        yield* TestClock.adjust("61 seconds")
+      }
+      expect(results.map((item) => [item.state, item.plan, item.windows.length])).toEqual([
+        ["ok", "Plus", 0],
+        ["ok", undefined, 0],
+        ["ok", "Self Serve Business", 2],
+        ["unavailable", "Self Serve Business", 2],
+        ["unavailable", "Self Serve Business", 2],
+        ["unavailable", "Self Serve Business", 2],
+      ])
+    }),
+  )
+
+  it.effect("refuses redirects, so a second address receives nothing", () =>
+    Effect.gen(function* () {
+      const elsewhere = yield* serve(() => Response.json(reply()))
+      const fake = yield* serve(() => Response.redirect(elsewhere.url, 302))
+      yield* signIn(oauth("chatgpt-headless"))
+
+      expect((yield* read(fake.url)).state).toBe("unavailable")
+      expect(fake.seen).toHaveLength(1)
+      expect(elsewhere.seen).toHaveLength(0)
+    }),
+  )
+
+  it.effect("settles a stalled reply or body at the deadline and ignores what arrives later", () =>
+    Effect.gen(function* () {
+      for (const stall of ["reply", "body"] as const) {
+        const reached = yield* Deferred.make<void>()
+        const release = Promise.withResolvers<void>()
+        const fake = yield* serve(async () => {
+          Effect.runSync(Deferred.succeed(reached, undefined))
+          if (stall === "reply") {
+            await release.promise
+            return Response.json(reply())
+          }
+          const stream = new ReadableStream({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"plan_type":"plus"'))
+              await release.promise
+              // The reader was aborted at the deadline; finishing the body may find the stream already cancelled.
+              await Promise.resolve()
+                .then(() => {
+                  controller.enqueue(new TextEncoder().encode("}"))
+                  controller.close()
+                })
+                .catch(() => undefined)
+            },
+          })
+          return new Response(stream, { headers: { "content-type": "application/json" } })
+        })
+        yield* signIn(oauth("chatgpt-headless"))
+
+        const fiber = yield* read(fake.url, true).pipe(Effect.forkChild)
+        yield* Deferred.await(reached)
+        yield* TestClock.adjust(OpenAIUsage.deadline)
+        const usage = yield* Fiber.join(fiber)
+        expect(usage.state).toBe("unavailable")
+
+        release.resolve()
+        yield* Effect.promise(() => Bun.sleep(50))
+        expect(yield* read(fake.url)).toEqual(usage)
+        expect(fake.seen).toHaveLength(1)
+      }
+    }),
+  )
+
+  it.effect("refreshes an expiring Codex token only through Core's resolver", () =>
+    Effect.gen(function* () {
+      const fake = yield* serve(() => Response.json(reply()))
+      const plugin = yield* Plugin.Service
+      const host = yield* PluginHost.make(plugin)
+      const refreshed: string[] = []
+      yield* host.integration.transform((editor) => {
+        for (const id of ["chatgpt-headless", "chatgpt-token-sharing"])
+          editor.method.update({
+            integrationID: "openai",
+            method: { id, type: "oauth", label: id },
+            authorize: () => Effect.die(new Error("unused")),
+            refresh: (value) =>
+              Effect.sync(() => {
+                refreshed.push(id)
+                return Credential.OAuth.make({ ...value, access: "tok-renewed", expires: 9_000_000_000_000 })
+              }),
+          })
+      })
+
+      const sharing = yield* signIn(oauth("chatgpt-token-sharing", 60_000))
+      expect((yield* read(fake.url)).state).toBe("unsupported")
+      expect(refreshed).toEqual([])
+
+      const codex = yield* signIn(oauth("chatgpt-headless", 60_000))
+      expect((yield* read(fake.url)).state).toBe("ok")
+      expect(refreshed).toEqual(["chatgpt-headless"])
+      expect(fake.seen.map((item) => item.authorization)).toEqual(["Bearer tok-renewed"])
+      const credentials = yield* Credential.Service
+      expect((yield* credentials.get(codex.id))?.value).toMatchObject({ access: "tok-renewed" })
+      expect((yield* credentials.get(sharing.id))?.value).toMatchObject({ access: secret.token })
+    }),
+  )
+
+  it.effect("reports no sign-in or an unsupported one without asking, through the plugin host", () =>
+    Effect.gen(function* () {
+      const plugin = yield* Plugin.Service
+      const host = yield* PluginHost.make(plugin)
+      const usage = host.provider.usage
+      if (!usage) throw new Error("the host must provide provider.usage")
+
+      expect(yield* usage({ providerID: "openai" })).toEqual({ state: "not_signed_in", windows: [], sampledAt: 0 })
+      yield* signIn(Credential.Key.make({ type: "key", key: "sk-test" }))
+      expect((yield* usage({ providerID: "openai", refresh: true })).state).toBe("not_signed_in")
+      yield* signIn(oauth("chatgpt-token-sharing"))
+      expect((yield* usage({ providerID: "openai", refresh: true })).state).toBe("unsupported")
+      expect((yield* usage({ providerID: "anthropic" })).state).toBe("unsupported")
+    }),
+  )
+
+  it.live("gives Promise plugins the usage read only when the host has one", () =>
+    Effect.gen(function* () {
+      const plugin = yield* Plugin.Service
+      const host = yield* PluginHost.make(plugin)
+      const seen: unknown[] = []
+      const probe = (id: string) =>
+        PluginPromise.fromPromise({
+          id,
+          async setup(context) {
+            const usage = context.provider.usage
+            seen.push([
+              id,
+              Object.hasOwn(context.provider, "usage"),
+              usage ? (await usage({ providerID: "openai" })).state : null,
+            ])
+          },
+        })
+      yield* probe("present").effect(host)
+      // A Core without CP-ocp-109 has no member; the adapter must not invent one that rejects.
+      yield* probe("absent").effect({ ...host, provider: { ...host.provider, usage: undefined } })
+      expect(seen).toEqual([
+        ["present", true, "not_signed_in"],
+        ["absent", false, null],
+      ])
+    }),
+  )
+
+  it.effect("puts no token, account id or email in any answer, log, span or credential write", () =>
+    Effect.gen(function* () {
+      const logs: string[] = []
+      const spans: Tracer.NativeSpan[] = []
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options)
+          spans.push(span)
+          return span
+        },
+      })
+      const answers: unknown[] = []
+      let mode = 0
+      const fake = yield* serve(async () => {
+        const current = mode++
+        if (current === 0) return Response.json(reply())
+        if (current === 1) return new Response(JSON.stringify(reply()), { status: 401 })
+        if (current === 2) return new Response(`{"plan_type": "${secret.email}"`)
+        return Response.redirect(`http://127.0.0.1:1/${secret.account}`, 302)
+      })
+      const credentials = yield* Credential.Service
+      const created = yield* signIn(oauth("chatgpt-headless"))
+      const before = yield* credentials.get(created.id)
+
+      yield* Effect.gen(function* () {
+        for (const _ of [0, 1, 2, 3]) {
+          answers.push(yield* read(fake.url, true))
+          yield* TestClock.adjust("61 seconds")
+        }
+      }).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make((options) => logs.push(`${String(options.message)} ${Cause.pretty(options.cause)}`)),
+          ]),
+        ),
+        Effect.provideService(Tracer.Tracer, tracer),
+      )
+
+      const traced = spans.map((span) =>
+        JSON.stringify(
+          {
+            name: span.name,
+            attributes: [...span.attributes],
+            events: span.events,
+            // What a tracer reports: names, attributes, events and failure causes. A span's success value stays
+            // in memory; Core's existing credential spans (Credential.list, connection.resolve) hold the credential
+            // there for every model request too, and this change adds no span of its own.
+            failure:
+              span.status._tag === "Ended" && Exit.isFailure(span.status.exit)
+                ? Cause.pretty(span.status.exit.cause)
+                : "",
+          },
+          (_, value) => (typeof value === "bigint" ? String(value) : value),
+        ),
+      )
+      const everything = JSON.stringify(answers) + logs.join("\n") + traced.join("\n")
+      for (const value of leaks) expect(everything).not.toContain(value)
+      expect(answers.map((item) => (item as { state: string }).state)).toEqual([
+        "ok",
+        "unavailable",
+        "unavailable",
+        "unavailable",
+      ])
+      expect(yield* credentials.get(created.id)).toEqual(before)
+    }),
+  )
+})
