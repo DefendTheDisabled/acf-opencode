@@ -59,6 +59,7 @@ test("exposes every standard HTTP API group", () => {
     "voice",
     "integration",
     "mcp",
+    "permission",
     "file",
     "persistentPty",
     "media",
@@ -81,6 +82,8 @@ test("exposes every standard HTTP API group", () => {
   expect(Object.keys(client.experimental.voice)).toEqual(["models", "session"])
   expect(Object.keys(client.experimental.usage)).toEqual(["limits"])
   expect(Object.keys(client.experimental.mcp)).toEqual(["add", "remove", "connect", "disconnect", "client"])
+  expect(Object.keys(client.experimental.permission)).toEqual(["temporary"])
+  expect(Object.keys(client.experimental.permission.temporary)).toEqual(["list", "remove"])
   expect(Object.keys(client.experimental.integration.wellknown)).toEqual(["add"])
   expect(Object.keys(client.experimental.file)).toEqual(["write", "watch", "unwatch"])
   expect(Object.keys(client.experimental.media)).toEqual(["get"])
@@ -156,6 +159,8 @@ test("nests a method under client.experimental exactly when its route is experim
     "mcp.disconnect",
     "mcp.remove",
     "migration.v1.status",
+    "permission.temporary.list",
+    "permission.temporary.remove",
     "session.contextStatus",
     "session.export",
     "session.import",
