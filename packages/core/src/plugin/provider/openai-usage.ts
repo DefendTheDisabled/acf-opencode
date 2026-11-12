@@ -62,7 +62,8 @@ const lock = Semaphore.makeUnsafe(1)
  * (`unavailable` before the first). Without `refresh` this answers at once from memory and never asks OpenAI, even
  * while an ask is in flight. With it, Core asks unless it asked for this sign-in less than a minute ago (a failed ask
  * counts); a refresh arriving during an ask waits for that ask and shares its result. `ready` runs inside the
- * deadline before the credential is resolved.
+ * deadline before the credential is resolved. An ask whose sign-in is no longer the active one when it ends keeps
+ * and shows nothing. Never fails: anything unexpected is `unavailable`.
  */
 export const read = <R = never>(input: {
   integration: Integration.Interface
@@ -103,11 +104,14 @@ export const read = <R = never>(input: {
           Effect.orElseSucceed(() => undefined),
           Effect.catchDefect(() => Effect.succeed(undefined)),
         )
+        // The sign-in changed during the ask: neither keep nor show what it brought.
+        const current = yield* input.integration.connection.active(Integration.ID.make("openai"))
+        if (current?.type !== "credential" || current.id !== key) return empty("unavailable")
         memory = { key, asked: at, failed: !figures, figures: figures ?? held()?.figures }
         return answer(memory)
       }),
     )
-  })
+  }).pipe(Effect.catchDefect(() => Effect.succeed(empty("unavailable"))))
 
 /** One GET with the given token, no redirects; `undefined` for any failure. Callers bound it with `deadline`. */
 export const request = (input: { access: string; accountID?: string; userAgent: string; url?: string }) =>

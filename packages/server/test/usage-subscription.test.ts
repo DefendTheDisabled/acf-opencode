@@ -59,7 +59,7 @@ it.live("answers the subscription state without a sign-in and validates the refr
   }),
 )
 
-it.live("a server without the route answers a bare 404, which the client reports as a ClientError", () =>
+it.live("a server without the route answers a bare 404, which the client reports as a detail-less ClientError", () =>
   Effect.gen(function* () {
     const { dir, handler } = yield* server
     // A Core without CP-ocp-109 has no such route: it answers exactly as this server answers any unknown path.
@@ -77,16 +77,28 @@ it.live("a server without the route answers a bare 404, which the client reports
       body: yield* Effect.promise(() => response.text()),
     }).toEqual({ status: 404, type: null, body: "" })
 
-    const error = yield* Effect.promise(() =>
-      client(old)
-        .experimental.usage.subscription({ providerID: "openai", location: { directory: dir } })
-        .then(
-          () => undefined,
-          (cause: unknown) => cause,
-        ),
-    )
+    const failure = (fetch: (request: Request) => Promise<Response>) =>
+      Effect.promise(() =>
+        client(fetch)
+          .experimental.usage.subscription({ providerID: "openai", location: { directory: dir } })
+          .then(
+            () => undefined,
+            (cause: unknown) => cause,
+          ),
+      )
     // The 404 is a declared status (an unknown location also answers 404, with a JSON body), so the client reads
-    // the body and finds none: a ClientError, unlike a seam's answer, which is always a 200 with a state.
-    expect(error).toMatchObject({ name: "ClientError", reason: "UnsupportedContentType" })
+    // the body and finds no content type at all: a ClientError whose message carries no detail.
+    expect(yield* failure(old)).toMatchObject({
+      name: "ClientError",
+      reason: "UnsupportedContentType",
+      message: "UnsupportedContentType",
+    })
+    // Something else answering for a present seam, such as a proxy's HTML page, names its content type.
+    const proxy = async () => new Response("<!doctype html>", { headers: { "content-type": "text/html" } })
+    expect(yield* failure(proxy)).toMatchObject({
+      name: "ClientError",
+      reason: "UnsupportedContentType",
+      message: "UnsupportedContentType: text/html",
+    })
   }),
 )

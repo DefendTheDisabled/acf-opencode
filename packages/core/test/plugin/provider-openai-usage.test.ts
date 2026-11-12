@@ -222,6 +222,45 @@ describe("CP-ocp-109 OpenAI usage", () => {
     }),
   )
 
+  it.live("drops an ask's figures when the sign-in changed before it ended, and does not bring them back", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>()
+      const release = Promise.withResolvers<void>()
+      const fake = yield* serve(async () => {
+        Effect.runSync(Deferred.succeed(reached, undefined))
+        await release.promise
+        return Response.json(reply())
+      })
+      const first = yield* signIn(oauth("chatgpt-headless"))
+      const credentials = yield* Credential.Service
+
+      const asking = yield* read(fake.url, true).pipe(Effect.forkChild)
+      yield* Deferred.await(reached)
+      yield* signIn(oauth("chatgpt-headless", undefined, "tok-other"))
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+      release.resolve()
+      expect(yield* Fiber.join(asking)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+
+      yield* credentials.activate(first.id)
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+      expect(fake.seen).toHaveLength(1)
+    }),
+  )
+
+  it.effect("answers unavailable rather than failing when the credential store fails", () =>
+    Effect.gen(function* () {
+      const broken = {
+        connection: { active: () => Effect.die(new Error("credential store unreadable")) },
+      } as unknown as Integration.Interface
+      for (const refresh of [false, true])
+        expect(yield* OpenAIUsage.read({ integration: broken, app: App.make(), refresh })).toEqual({
+          state: "unavailable",
+          windows: [],
+          sampledAt: 0,
+        })
+    }),
+  )
+
   it.effect("accepts only a usage reply and maps only known window lengths", () =>
     Effect.gen(function* () {
       const bodies: unknown[] = [
