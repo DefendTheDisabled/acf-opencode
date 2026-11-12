@@ -170,6 +170,9 @@ describe("CP-ocp-109 OpenAI usage", () => {
             secondary_window: null,
           },
         }),
+        // Pro plans have a weekly window only (the real oc-home read, 2026-11-12, plan "promax").
+        reply({ plan_type: "promax", rate_limit: { primary_window: reply().rate_limit.primary_window } }),
+        reply({ plan_type: "constructor" }),
         reply({ plan_type: "self_serve_business" }),
         {},
         { plan_type: "plus", rate_limit: { primary_window: { used_percent: "x" } } },
@@ -190,6 +193,8 @@ describe("CP-ocp-109 OpenAI usage", () => {
       expect(results.map((item) => [item.state, item.plan, item.windows.length])).toEqual([
         ["ok", "Plus", 0],
         ["ok", undefined, 0],
+        ["ok", "Pro 500", 1],
+        ["ok", "Constructor", 2],
         ["ok", "Self Serve Business", 2],
         ["unavailable", "Self Serve Business", 2],
         ["unavailable", "Self Serve Business", 2],

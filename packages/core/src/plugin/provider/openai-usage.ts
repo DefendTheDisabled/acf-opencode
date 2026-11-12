@@ -17,6 +17,21 @@ const lengths = new Map<number, ProviderUsageWindow["key"]>([
   [604_800, "7d"],
 ])
 
+// The Codex client's own status labels where title-casing the plan id would read wrong
+// (openai/codex c0cc9fc820, codex-rs/tui/src/subscription.rs). Other ids are title-cased.
+const labels = new Map([
+  ["prolite", "Pro 100"],
+  ["pro", "Pro 200"],
+  ["promax", "Pro 500"],
+  ["team", "Business"],
+  ["self_serve_business_usage_based", "Business"],
+  ["self_serve_business_prolite", "Business Premium"],
+  ["business", "Enterprise"],
+  ["ent26", "Enterprise"],
+  ["enterprise_cbp_usage_based", "Enterprise"],
+  ["enterprise_cbp_automation", "Enterprise (Automation)"],
+])
+
 const Window = Schema.NullOr(
   Schema.Struct({ used_percent: Schema.Number, limit_window_seconds: Schema.Number, reset_at: Schema.Number }),
 )
@@ -112,13 +127,14 @@ function parse(body: unknown, now: number): Figures | undefined {
       return item && key ? [{ key, usedPercent: item.used_percent, resetAt: item.reset_at * 1000 }] : []
     })
     .toSorted((a, b) => a.key.localeCompare(b.key))
-  const plan = /^[a-z][a-z0-9_]{0,31}$/.test(reply.plan_type)
-    ? reply.plan_type
+  const plan = !/^[a-z][a-z0-9_]{0,31}$/.test(reply.plan_type)
+    ? undefined
+    : (labels.get(reply.plan_type) ??
+      reply.plan_type
         .split("_")
         .filter(Boolean)
         .map((word) => word[0].toUpperCase() + word.slice(1))
-        .join(" ")
-    : undefined
+        .join(" "))
   return { ...(plan ? { plan } : {}), windows, sampledAt: now }
 }
 
