@@ -930,6 +930,8 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const f = yield* setup()
+      // CP-ocp-108: the final request's plugin tail is the request-only (allow) path, which a model opts in to.
+      f.run.model = { ...f.run.model, notices: { requestOnly: "allow" } }
       f.overrides.project = () => Effect.succeed({ figure: 1000 - f.projects.length, overTrigger: true })
       f.overrides.floor = (facts) =>
         Effect.succeed({

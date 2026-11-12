@@ -26,8 +26,11 @@ import { tmpdirScoped } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 import { Bus } from "@opencode/core/bus"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
+import { SessionNotice } from "@opencode/core/session/notice"
 
 const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Working on it", "work") })
+// The serving model's user notice setting. Unset means the ACF default, "refuse" (CP-ocp-108).
+const setting: { requestOnly?: "allow" | "refuse" } = {}
 const it = testEffect(
   Layer.merge(
     llmLayer,
@@ -39,8 +42,8 @@ const it = testEffect(
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
           resolve: () =>
-            Effect.succeed(
-              SessionRunnerModel.resolved(
+            Effect.sync(() => ({
+              ...SessionRunnerModel.resolved(
                 LanguageModel.make({ id: "goal", provider: "test", route: OpenAIChat.route }),
                 {
                   capabilities: { tools: true, input: ["text"], output: ["text"] },
@@ -48,7 +51,8 @@ const it = testEffect(
                   limit: { context: 200_000, output: 32_000 },
                 },
               ),
-            ),
+              notices: setting.requestOnly === undefined ? undefined : { requestOnly: setting.requestOnly },
+            })),
         }),
       ),
     ]),
@@ -293,7 +297,54 @@ describe("goal plugin", () => {
     }),
   )
 
-  it.live("reminds the model of the goal after a compaction until a continuation restates it", () =>
+  it.live(
+    "with request-only opted in, reminds the model of the goal after a compaction until a continuation restates it",
+    () =>
+      Effect.gen(function* () {
+        yield* optIn
+        const session = yield* project()
+        const sessions = yield* Session.Service
+        const llm = yield* TestLLM.Test
+        const summarize = (request: LLMRequest) => JSON.stringify(request.messages.at(-1)).includes("summar")
+        yield* serve((request) =>
+          summarize(request)
+            ? TestLLM.text("## Objective\n- Make CI green", "summary")
+            : TestLLM.text("On it.", "work"),
+        )
+        yield* sessions.prompt({ sessionID: session.id, text: "Look at the failing CI job" })
+        yield* sessions.wait(session.id)
+        yield* setGoal(session.id, {
+          id: "goal-compacted",
+          objective: "Make CI green",
+          status: "active",
+          rounds: 2,
+          maxRounds: 50,
+          boot: "an-earlier-process",
+          updatedAt: 0,
+        })
+
+        yield* sessions.compact({ sessionID: session.id })
+        yield* sessions.wait(session.id)
+
+        const before = (yield* llm.requests()).length
+        yield* sessions.prompt({ sessionID: session.id, text: "Carry on" })
+        yield* sessions.wait(session.id)
+        const next = (yield* llm.requests()).slice(before).find((request) => !summarize(request) && !isReview(request))
+        expect(JSON.stringify(next?.messages)).toContain("A goal is active for this session. Keep working toward it.")
+        // The reminder goes before the user's prompt and is not saved to the Session.
+        expect(JSON.stringify(next?.messages.at(-1))).toContain("Carry on")
+        expect(
+          (yield* sessions.messages({ sessionID: session.id, order: "asc" })).some(
+            (message) => message.type === "synthetic" && message.text.includes("Keep working toward it."),
+          ),
+        ).toBe(false)
+      }),
+  )
+
+  // CP-ocp-108: with no setting the model refuses request-only content, so the reminder is stored as a notice. It is
+  // absent from the request being prepared, starts no request of its own, and is read once from the next request on.
+  // A second compaction hides it again, and a later preparation stores a new copy under its own key.
+  it.live("by default stores the goal reminder after a compaction and reads it from the next request", () =>
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
@@ -302,9 +353,25 @@ describe("goal plugin", () => {
       yield* serve((request) =>
         summarize(request) ? TestLLM.text("## Objective\n- Make CI green", "summary") : TestLLM.text("On it.", "work"),
       )
-      yield* sessions.prompt({ sessionID: session.id, text: "Look at the failing CI job" })
-      yield* sessions.wait(session.id)
-      yield* setGoal(session.id, {
+      const reminders = (request: LLMRequest | undefined) =>
+        JSON.stringify(request?.messages ?? []).split("Keep working toward it.").length - 1
+      // Each prompt's own model requests, excluding compaction summaries and goal reviews.
+      const turn = Effect.fnUntraced(function* (text: string) {
+        const before = (yield* llm.requests()).length
+        yield* sessions.prompt({ sessionID: session.id, text })
+        yield* sessions.wait(session.id)
+        return (yield* llm.requests()).slice(before).filter((request) => !summarize(request) && !isReview(request))
+      })
+      const stored = sessions.messages({ sessionID: session.id, order: "asc" }).pipe(
+        Effect.map((messages) =>
+          messages.flatMap((message) => {
+            if (message.type !== "synthetic") return []
+            const marker = SessionNotice.marker(message.metadata)
+            return marker?.producer === "opencode.goal" ? [{ marker, text: message.text }] : []
+          }),
+        ),
+      )
+      const active: Goal.State = {
         id: "goal-compacted",
         objective: "Make CI green",
         status: "active",
@@ -312,23 +379,36 @@ describe("goal plugin", () => {
         maxRounds: 50,
         boot: "an-earlier-process",
         updatedAt: 0,
-      })
-
+      }
+      yield* turn("Look at the failing CI job")
+      yield* setGoal(session.id, active)
       yield* sessions.compact({ sessionID: session.id })
       yield* sessions.wait(session.id)
 
-      const before = (yield* llm.requests()).length
-      yield* sessions.prompt({ sessionID: session.id, text: "Carry on" })
+      const carry = yield* turn("Carry on")
+      expect(carry).toHaveLength(1)
+      expect(reminders(carry[0])).toBe(0)
+      const next = yield* turn("Next")
+      expect(next).toHaveLength(1)
+      expect(reminders(next[0])).toBe(1)
+      const first = yield* stored
+      expect(first).toHaveLength(1)
+      expect(first[0]?.marker).toMatchObject({
+        producer: "opencode.goal",
+        key: expect.stringMatching(/^reminder:goal-compacted:/),
+        kind: "event",
+      })
+      expect(first[0]?.text).toContain("<untrusted_objective>\nMake CI green\n</untrusted_objective>")
+
+      // The reviewer paused the goal; re-arm it, then compact again in the same round.
+      yield* setGoal(session.id, { ...active, updatedAt: 1 })
+      yield* sessions.compact({ sessionID: session.id })
       yield* sessions.wait(session.id)
-      const next = (yield* llm.requests()).slice(before).find((request) => !summarize(request) && !isReview(request))
-      expect(JSON.stringify(next?.messages)).toContain("A goal is active for this session. Keep working toward it.")
-      // The reminder goes before the user's prompt and is not saved to the Session.
-      expect(JSON.stringify(next?.messages.at(-1))).toContain("Carry on")
-      expect(
-        (yield* sessions.messages({ sessionID: session.id, order: "asc" })).some(
-          (message) => message.type === "synthetic" && message.text.includes("Keep working toward it."),
-        ),
-      ).toBe(false)
+      expect(reminders((yield* turn("Again"))[0])).toBe(0)
+      expect(reminders((yield* turn("Once more"))[0])).toBe(1)
+      const both = yield* stored
+      expect(both).toHaveLength(2)
+      expect(new Set(both.map((item) => item.marker.key)).size).toBe(2)
     }),
   )
 
@@ -546,6 +626,17 @@ function overflow() {
     new AIError({ reason: new InvalidRequestError({ message: "Too long", classification: "context-overflow" }) }),
   )
 }
+
+// CP-ocp-108: tests of the request-only path opt the serving model in, as a user does; the setting resets afterwards.
+const optIn = Effect.acquireRelease(
+  Effect.sync(() => {
+    setting.requestOnly = "allow"
+  }),
+  () =>
+    Effect.sync(() => {
+      setting.requestOnly = undefined
+    }),
+)
 
 function isReview(request: LLMRequest) {
   return JSON.stringify(request.messages.at(-1)).includes(REVIEW_MARKER)
