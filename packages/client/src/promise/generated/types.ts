@@ -396,6 +396,8 @@ export type WebSearchResult = { url: string; title?: string; content?: string; t
 
 export type UsageLimitsMeter = { percent: number; limited: boolean; resetsAt: number }
 
+export type UsageLimitsSubscriptionWindow = { key: "5h" | "7d"; usedPercent: number; resetAt: number }
+
 export type McpProtocol = "legacy" | "auto" | "2026-07-28"
 
 export type ConfigCompactionPercent = string
@@ -1118,6 +1120,13 @@ export type VcsInfo = { provider?: string; branch: VcsBranch }
 export type WebSearchProvider = { id: WebSearchID; name: string }
 
 export type UsageLimitsGo = { rolling: UsageLimitsMeter; weekly: UsageLimitsMeter; monthly: UsageLimitsMeter }
+
+export type UsageLimitsSubscription = {
+  state: "ok" | "not_signed_in" | "unsupported" | "unavailable"
+  plan?: string
+  windows: Array<UsageLimitsSubscriptionWindow>
+  sampledAt: number
+}
 
 export type ConfigModelCapabilities = {
   tools?: boolean
@@ -5300,6 +5309,14 @@ export type ExperimentalUsageLimitsInput = {
 
 export type ExperimentalUsageLimitsOutput = { location: LocationPublicRef; data: UsageLimitsInfo | null }
 
+export type ExperimentalUsageSubscriptionInput = {
+  readonly providerID: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly refresh?: boolean | undefined
+}
+
+export type ExperimentalUsageSubscriptionOutput = { location: LocationPublicRef; data: UsageLimitsSubscription }
+
 export type ConfigGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
 export type ConfigGetOutput = Array<ConfigEntry>
@@ -5471,6 +5488,12 @@ export type UsageLimitsInput = ExperimentalUsageLimitsInput
 
 /** @deprecated Use `ExperimentalUsageLimitsOutput`. Removed in the next minor. */
 export type UsageLimitsOutput = ExperimentalUsageLimitsOutput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionInput`. Removed in the next minor. */
+export type UsageSubscriptionInput = ExperimentalUsageSubscriptionInput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionOutput`. Removed in the next minor. */
+export type UsageSubscriptionOutput = ExperimentalUsageSubscriptionOutput
 
 /** @deprecated Use `ExperimentalConfigUpdateInput`. Removed in the next minor. */
 export type ConfigUpdateInput = ExperimentalConfigUpdateInput

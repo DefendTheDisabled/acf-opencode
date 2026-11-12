@@ -80,7 +80,7 @@ test("exposes every standard HTTP API group", () => {
     "log",
   ])
   expect(Object.keys(client.experimental.voice)).toEqual(["models", "session"])
-  expect(Object.keys(client.experimental.usage)).toEqual(["limits"])
+  expect(Object.keys(client.experimental.usage)).toEqual(["limits", "subscription"])
   expect(Object.keys(client.experimental.mcp)).toEqual(["add", "remove", "connect", "disconnect", "client"])
   expect(Object.keys(client.experimental.permission)).toEqual(["temporary"])
   expect(Object.keys(client.experimental.permission.temporary)).toEqual(["list", "remove"])
@@ -172,6 +172,7 @@ test("nests a method under client.experimental exactly when its route is experim
     "session.stats",
     "session.wait",
     "usage.limits",
+    "usage.subscription",
     "voice.models",
     "voice.session",
   ])

@@ -319,6 +319,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalUsageSubscriptionInput,
+  ExperimentalUsageSubscriptionOutput,
   ConfigGetInput,
   ConfigGetOutput,
   ConfigShellsOutput,
@@ -1977,8 +1979,18 @@ const EndpointExperimentalUsageLimits = (raw: RawClient["server.usage"]) => (inp
     raw["usage.limits"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
   )
 
+const EndpointExperimentalUsageSubscription =
+  (raw: RawClient["server.usage"]) => (input: ExperimentalUsageSubscriptionInput) =>
+    preserveEffect<ExperimentalUsageSubscriptionOutput>()(
+      raw["usage.subscription"]({
+        params: { providerID: input["providerID"] },
+        query: { location: input["location"], refresh: input["refresh"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const adaptGroupExperimentalUsage = (raw: RawClient["server.usage"]) => ({
   limits: EndpointExperimentalUsageLimits(raw),
+  subscription: EndpointExperimentalUsageSubscription(raw),
 })
 
 const EndpointConfigGet = (raw: RawClient["server.config"]) => (input?: ConfigGetInput) =>
@@ -2146,6 +2158,8 @@ const adaptClient = (raw: RawClient) => {
     usage: {
       /** @deprecated Use `client.experimental.usage.limits`. Removed in the next minor. */
       limits: client.experimental.usage.limits,
+      /** @deprecated Use `client.experimental.usage.subscription`. Removed in the next minor. */
+      subscription: client.experimental.usage.subscription,
     },
     config: {
       ...client.config,

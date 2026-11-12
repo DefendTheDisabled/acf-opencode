@@ -16817,6 +16817,123 @@
         "summary": "Get usage limits"
       }
     },
+    "/api/experimental/usage/subscription/{providerID}": {
+      "get": {
+        "tags": ["usage"],
+        "operationId": "experimental.usage.subscription",
+        "parameters": [
+          {
+            "name": "providerID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Provider.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "location",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "directory": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false,
+            "style": "deepObject",
+            "explode": true
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": ["true", "false"]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "$ref": "#/components/schemas/Location.PublicRef"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/UsageLimits.Subscription"
+                    }
+                  },
+                  "required": ["location", "data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Return the usage figures of the provider subscription the location is signed in with, never the sign-in. Only openai's ChatGPT sign-in is read. Without refresh=true Core answers from memory and never asks the provider; with it, Core asks at most once a minute.",
+        "summary": "Get subscription usage"
+      }
+    },
     "/api/config": {
       "get": {
         "tags": ["config"],
@@ -26870,6 +26987,48 @@
           }
         },
         "required": ["percent", "limited", "resetsAt"],
+        "additionalProperties": false
+      },
+      "UsageLimits.Subscription": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": ["ok", "not_signed_in", "unsupported", "unavailable"]
+          },
+          "plan": {
+            "type": "string"
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageLimits.SubscriptionWindow"
+            }
+          },
+          "sampledAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          }
+        },
+        "required": ["state", "windows", "sampledAt"],
+        "additionalProperties": false
+      },
+      "UsageLimits.SubscriptionWindow": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": ["5h", "7d"]
+          },
+          "usedPercent": {
+            "type": "number"
+          },
+          "resetAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          }
+        },
+        "required": ["key", "usedPercent", "resetAt"],
         "additionalProperties": false
       },
       "V2EventEncoded": {
