@@ -90,11 +90,11 @@ export const SubscriptionWindow = Schema.Struct({
 /** The usage figures of the provider subscription a location is signed in with. */
 export interface Subscription extends Schema.Schema.Type<typeof Subscription> {}
 export const Subscription = Schema.Struct({
-  /** `unavailable` also answers a cache-only read with nothing held, and keeps the sign-in's last figures if any. */
+  /** For a supported sign-in, how Core's last ask went: `unavailable` if it failed or none was made yet. */
   state: Schema.Literals(["ok", "not_signed_in", "unsupported", "unavailable"]),
   /** The plan's name, such as "Plus". */
   plan: Schema.String.pipe(optional),
   windows: Schema.Array(SubscriptionWindow),
-  /** When Core asked the provider for these figures; when it holds none, when it last asked or else now. */
+  /** When Core asked the provider for the figures it holds; 0 when it holds none. */
   sampledAt: Instant,
 }).annotate({ identifier: "UsageLimits.Subscription" })
