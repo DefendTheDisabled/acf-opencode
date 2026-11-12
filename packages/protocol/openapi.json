@@ -9862,6 +9862,167 @@
         "summary": "Get permission request"
       }
     },
+    "/api/experimental/session/{sessionID}/permission/temporary": {
+      "get": {
+        "tags": ["permission"],
+        "operationId": "experimental.session.permission.temporary.list",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Permission.Temporary"
+                      }
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError | LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. List this location's in-memory approvals for the session's root conversation and its subagents. Approvals last until OpenCode's server restarts or they are removed.",
+        "summary": "List temporary conversation approvals"
+      }
+    },
+    "/api/experimental/session/{sessionID}/permission/temporary/{id}": {
+      "delete": {
+        "tags": ["permission"],
+        "operationId": "experimental.session.permission.temporary.remove",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Permission.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError | LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: Remove a matching approval in the session's current location and root conversation. Returns false when no matching row is present; it does not search other locations.",
+        "summary": "Remove temporary conversation approval"
+      }
+    },
     "/api/session/{sessionID}/permission/{requestID}/reply": {
       "post": {
         "tags": ["permission"],
@@ -9939,7 +10100,7 @@
                 "type": "object",
                 "properties": {
                   "decision": {
-                    "$ref": "#/components/schemas/Permission.Reply"
+                    "$ref": "#/components/schemas/Permission.Decision"
                   },
                   "message": {
                     "anyOf": [
@@ -22500,6 +22661,17 @@
         "required": ["token"],
         "additionalProperties": false
       },
+      "Permission.Decision": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Permission.Reply"
+          },
+          {
+            "type": "string",
+            "enum": ["session"]
+          }
+        ]
+      },
       "Permission.Effect": {
         "type": "string",
         "enum": ["allow", "deny", "ask"]
@@ -22591,6 +22763,43 @@
             "additionalProperties": false
           }
         ]
+      },
+      "Permission.Temporary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Permission.ID"
+          },
+          "rootID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "action": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "created": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity", "-Infinity", "NaN"]
+                  }
+                ]
+              }
+            },
+            "required": ["created"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "rootID", "action", "resource", "time"],
+        "additionalProperties": false
       },
       "PermissionNotFoundErrorEncoded": {
         "type": "object",

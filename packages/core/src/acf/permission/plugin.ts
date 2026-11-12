@@ -134,9 +134,11 @@ export const Plugin = define({
                   const text =
                     entry.decision === "once"
                       ? AcfPermissionText.once
-                      : entry.decision === "always"
-                        ? AcfPermissionText.always
-                        : AcfPermissionText.allowed(entry.request)
+                      : entry.decision === "session"
+                        ? AcfPermissionText.session
+                        : entry.decision === "always"
+                          ? AcfPermissionText.always
+                          : AcfPermissionText.allowed(entry.request)
                   return {
                     output: text,
                     content: text,

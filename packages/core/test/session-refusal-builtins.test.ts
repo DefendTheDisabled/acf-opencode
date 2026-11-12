@@ -33,7 +33,6 @@ import { Formatter } from "@opencode/core/formatter"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
-import { Permission } from "@opencode/core/permission"
 import { Provider } from "@opencode/core/provider"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { IdentityPlugin } from "@opencode/core/plugin/identity"
@@ -66,6 +65,7 @@ import { DateTime, Duration, Effect, FileSystem, Layer, Stream, Types } from "ef
 import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
+import { permissionLayer } from "./lib/permission"
 import { nativeContext } from "./fixture/context-gate"
 import { agentHost, host, modelHost } from "./plugin/host"
 
@@ -162,7 +162,7 @@ const it = testEffect(
     Layer.mock(Formatter.Service, {}),
     Layer.mock(FSUtil.Service, { ...FileSystem.makeNoop({}), globMatch: () => unexpected() }),
     Layer.mock(Job.Service, { version: () => 0, liveVersion: () => 0 }),
-    Layer.mock(Permission.Service, {}),
+    permissionLayer(),
     Layer.mock(Session.Service, {
       revert: { stage: () => unexpected(), clear: () => unexpected(), commit: () => unexpected() },
     }),

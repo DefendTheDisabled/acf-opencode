@@ -959,6 +959,14 @@ export type Project = {
   sandboxes: Array<string>
 }
 
+export type PermissionTemporary = {
+  id: PermissionID
+  rootID: SessionID
+  action: string
+  resource: string
+  time: { created: number }
+}
+
 export type PermissionRequest = {
   id: PermissionID
   sessionID: SessionID
@@ -4705,11 +4713,19 @@ export type PermissionGetOutput = { data: PermissionRequest }["data"]
 export type PermissionReplyInput = {
   readonly sessionID: string
   readonly requestID: string
-  readonly decision: "once" | "always" | "reject"
+  readonly decision: ("once" | "always" | "reject") | "session"
   readonly message?: string | undefined
 }
 
 export type PermissionReplyOutput = void
+
+export type ExperimentalPermissionTemporaryListInput = { readonly sessionID: string }
+
+export type ExperimentalPermissionTemporaryListOutput = { data: Array<PermissionTemporary> }["data"]
+
+export type ExperimentalPermissionTemporaryRemoveInput = { readonly sessionID: string; readonly id: string }
+
+export type ExperimentalPermissionTemporaryRemoveOutput = { data: boolean }["data"]
 
 export type FileReadInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
@@ -5416,6 +5432,18 @@ export type McpClientTokenInput = ExperimentalMcpClientTokenInput
 
 /** @deprecated Use `ExperimentalMcpClientTokenOutput`. Removed in the next minor. */
 export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
+export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryListOutput`. Removed in the next minor. */
+export type PermissionTemporaryListOutput = ExperimentalPermissionTemporaryListOutput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryRemoveInput`. Removed in the next minor. */
+export type PermissionTemporaryRemoveInput = ExperimentalPermissionTemporaryRemoveInput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryRemoveOutput`. Removed in the next minor. */
+export type PermissionTemporaryRemoveOutput = ExperimentalPermissionTemporaryRemoveOutput
 
 /** @deprecated Use `ExperimentalFileWriteInput`. Removed in the next minor. */
 export type FileWriteInput = ExperimentalFileWriteInput
