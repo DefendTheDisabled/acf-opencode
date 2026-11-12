@@ -258,8 +258,6 @@ export function fromPromise(plugin: Plugin) {
           }))
 
         const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromiseWith(runtime)(effect)
-        // ACF (CP-ocp-109): only a host that has the usage read gets the member, so plugins can tell it is absent.
-        const usage = host.provider.usage
 
         const promiseExecutor =
           (execute: Tool.Info["execute"]): Info["execute"] =>
@@ -397,7 +395,6 @@ export function fromPromise(plugin: Plugin) {
             get: adaptApiMethod(ProviderEndpoints["provider.get"], host.provider.get),
             transform: transform(host.provider),
             reload: () => run(host.provider.reload()),
-            ...(usage ? { usage: (input) => run(usage(input)) } : {}),
           },
           integration: {
             list: adaptApiMethod(IntegrationEndpoints["integration.list"], host.integration.list),

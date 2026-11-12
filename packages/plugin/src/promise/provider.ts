@@ -3,10 +3,7 @@ import type { Model } from "@opencode/schema/model"
 import type { Provider } from "@opencode/schema/provider"
 import type { ConnectionInfo } from "@opencode/client"
 import type { Types } from "effect"
-import type { ProviderUsage, ProviderUsageInput } from "../effect/provider.js"
 import type { Transform } from "./registration.js"
-
-export type { ProviderUsage, ProviderUsageInput, ProviderUsageWindow } from "../effect/provider.js"
 
 /** Provider metadata and immutable source definitions, including inactive providers. */
 export interface ProviderRecord {
@@ -33,6 +30,4 @@ export interface ProviderEditor {
 export interface ProviderDomain extends ProviderApi {
   readonly transform: Transform<ProviderEditor>
   readonly reload: () => Promise<void>
-  /** ACF (CP-ocp-109). Absent on a Core without it: check before calling. Only `openai` is supported. */
-  readonly usage?: (input: ProviderUsageInput) => Promise<ProviderUsage>
 }

@@ -9,7 +9,7 @@ import { App } from "../app.js"
 import { CacheHold } from "../acf/cache-hold/service.js"
 import { ContextBinding } from "../acf/context/binding.js"
 import { CacheHoldInvalidation } from "../acf/cache-hold/invalidation.js"
-import { Clock, Effect, Schema, Scope, Stream } from "effect"
+import { Effect, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Artifact } from "../artifact.js"
 import { AISDK } from "../aisdk.js"
@@ -41,7 +41,6 @@ import { Generate } from "../generate.js"
 import { Permission } from "../permission.js"
 import { PluginHooks } from "./hooks.js"
 import { PluginStorageKey } from "./storage-key.js"
-import { OpenAIUsage } from "./provider/openai-usage.js"
 import type { Interface } from "../plugin.js"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 
@@ -269,11 +268,6 @@ export const make = Effect.fn("PluginHost.make")(function* (
             ),
           ),
       reload: providers.reload,
-      // ACF (CP-ocp-109): ChatGPT usage figures, never the credential or account identity.
-      usage: (input) =>
-        input.providerID === Provider.ID.openai
-          ? OpenAIUsage.read({ integration, app, refresh: input.refresh })
-          : Clock.currentTimeMillis.pipe(Effect.map((now) => OpenAIUsage.empty("unsupported", now))),
       transform: (callback) =>
         providers.transform((editor) => {
           callback({

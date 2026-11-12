@@ -3170,8 +3170,22 @@ export type ExperimentalUsageLimitsOperation<E = never> = (
   input?: ExperimentalUsageLimitsInput,
 ) => Effect.Effect<ExperimentalUsageLimitsOutput, E>
 
+export type ExperimentalUsageSubscriptionInput = {
+  readonly providerID: Provider.ID
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly refresh?: boolean | undefined
+}
+export type ExperimentalUsageSubscriptionOutput = {
+  readonly location: Location.PublicRef
+  readonly data: UsageLimits.Subscription
+}
+export type ExperimentalUsageSubscriptionOperation<E = never> = (
+  input: ExperimentalUsageSubscriptionInput,
+) => Effect.Effect<ExperimentalUsageSubscriptionOutput, E>
+
 export interface ExperimentalUsageApi<E = never> {
   readonly limits: ExperimentalUsageLimitsOperation<E>
+  readonly subscription: ExperimentalUsageSubscriptionOperation<E>
 }
 
 export type ConfigGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
@@ -3422,6 +3436,15 @@ export type UsageLimitsOutput = ExperimentalUsageLimitsOutput
 /** @deprecated Use `ExperimentalUsageLimitsOperation`. Removed in the next minor. */
 export type UsageLimitsOperation<E = never> = ExperimentalUsageLimitsOperation<E>
 
+/** @deprecated Use `ExperimentalUsageSubscriptionInput`. Removed in the next minor. */
+export type UsageSubscriptionInput = ExperimentalUsageSubscriptionInput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionOutput`. Removed in the next minor. */
+export type UsageSubscriptionOutput = ExperimentalUsageSubscriptionOutput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionOperation`. Removed in the next minor. */
+export type UsageSubscriptionOperation<E = never> = ExperimentalUsageSubscriptionOperation<E>
+
 /** @deprecated Use `ExperimentalConfigUpdateInput`. Removed in the next minor. */
 export type ConfigUpdateInput = ExperimentalConfigUpdateInput
 
@@ -3517,5 +3540,8 @@ export interface AppApi<E = never> {
   readonly usage: {
     /** @deprecated Use `client.experimental.usage.limits`. Removed in the next minor. */
     readonly limits: ExperimentalUsageLimitsOperation<E>
+
+    /** @deprecated Use `client.experimental.usage.subscription`. Removed in the next minor. */
+    readonly subscription: ExperimentalUsageSubscriptionOperation<E>
   }
 }

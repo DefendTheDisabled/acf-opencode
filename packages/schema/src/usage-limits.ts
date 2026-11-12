@@ -74,3 +74,27 @@ export const Info = Schema.Struct({
   go: Go.pipe(optional),
   budgets: Schema.Array(Budget),
 }).annotate({ identifier: "UsageLimits.Info" })
+
+// ACF (CP-ocp-109): the usage figures of a provider subscription Core is signed in with, without the sign-in.
+
+/** One window of a provider subscription's allowance. */
+export interface SubscriptionWindow extends Schema.Schema.Type<typeof SubscriptionWindow> {}
+export const SubscriptionWindow = Schema.Struct({
+  /** The window's length: five hours or seven days. */
+  key: Schema.Literals(["5h", "7d"]),
+  /** How much of the window's allowance is used, as the provider reports it. */
+  usedPercent: Schema.Finite,
+  resetAt: Instant,
+}).annotate({ identifier: "UsageLimits.SubscriptionWindow" })
+
+/** The usage figures of the provider subscription a location is signed in with. */
+export interface Subscription extends Schema.Schema.Type<typeof Subscription> {}
+export const Subscription = Schema.Struct({
+  /** `unavailable` also answers a cache-only read with nothing held, and keeps the sign-in's last figures if any. */
+  state: Schema.Literals(["ok", "not_signed_in", "unsupported", "unavailable"]),
+  /** The plan's name, such as "Plus". */
+  plan: Schema.String.pipe(optional),
+  windows: Schema.Array(SubscriptionWindow),
+  /** When Core asked the provider for these figures; when it holds none, when it last asked or else now. */
+  sampledAt: Instant,
+}).annotate({ identifier: "UsageLimits.Subscription" })

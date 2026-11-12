@@ -27,34 +27,7 @@ export interface ProviderEditor {
   }
 }
 
-export interface ProviderUsageWindow {
-  readonly key: "5h" | "7d"
-  readonly usedPercent: number
-  /** Epoch milliseconds. */
-  readonly resetAt: number
-}
-
-/**
- * ACF (CP-ocp-109): subscription usage figures for a provider sign-in Core holds. Never carries the credential or
- * account identity; `plan` is a plan name such as "Plus". `unavailable` carries the same sign-in's last good figures,
- * if any. `sampledAt` (epoch milliseconds) is when the figures were read, not when they were requested.
- */
-export interface ProviderUsage {
-  readonly state: "ok" | "not_signed_in" | "unsupported" | "unavailable"
-  readonly plan?: string
-  readonly windows: readonly ProviderUsageWindow[]
-  readonly sampledAt: number
-}
-
-export interface ProviderUsageInput {
-  readonly providerID: string
-  /** Ask the provider again, at most once per minute per sign-in; otherwise answer from memory. */
-  readonly refresh?: boolean
-}
-
 export interface ProviderDomain extends ProviderApi<unknown> {
   readonly transform: Transform<ProviderEditor>
   readonly reload: () => Effect.Effect<void>
-  /** ACF (CP-ocp-109). Absent on a Core without it: check before calling. Only `openai` is supported. */
-  readonly usage?: (input: ProviderUsageInput) => Effect.Effect<ProviderUsage>
 }

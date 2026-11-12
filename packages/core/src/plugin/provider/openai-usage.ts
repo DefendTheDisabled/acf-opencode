@@ -1,6 +1,6 @@
-// ACF (CP-ocp-109): ChatGPT usage figures for plugins, read with Core's own ChatGPT sign-in. The token, the
-// ChatGPT account id and any email never leave this module; nothing is stored but one in-memory slot.
-import type { ProviderUsage, ProviderUsageWindow } from "@opencode/plugin/effect/provider"
+// ACF (CP-ocp-109): ChatGPT usage figures, read with Core's own ChatGPT sign-in. The token, the ChatGPT account id
+// and any email never leave this module; nothing is stored but one in-memory slot.
+import type { UsageLimits } from "@opencode/schema/usage-limits"
 import { Clock, Effect, Option, Schema, Semaphore } from "effect"
 import { App } from "../../app.js"
 import { Integration } from "../../integration.js"
@@ -12,7 +12,7 @@ export const url = "https://chatgpt.com/backend-api/wham/usage"
 export const deadline = 10_000
 const floor = 60_000
 const codex = new Set<string>([browserMethodID, headlessMethodID])
-const lengths = new Map<number, ProviderUsageWindow["key"]>([
+const lengths = new Map<number, UsageLimits.SubscriptionWindow["key"]>([
   [18_000, "5h"],
   [604_800, "7d"],
 ])
@@ -46,13 +46,18 @@ const Reply = Schema.Struct({
 })
 const decode = Schema.decodeUnknownOption(Reply)
 
-type Figures = Omit<ProviderUsage, "state">
+type Usage = UsageLimits.Subscription
+type Figures = Omit<Usage, "state">
 
 // One process-wide slot for the current sign-in: when Core last asked, whether that ask failed, and the sign-in's
-// last good figures. Another sign-in replaces it, so figures never cross sign-ins.
+// last good figures. A read with another sign-in forgets it, so figures never cross sign-ins.
 let memory: { key: string; asked: number; failed: boolean; figures?: Figures } | undefined
 const lock = Semaphore.makeUnsafe(1)
 
+/**
+ * Without `refresh` this answers from memory only and never asks OpenAI. With it, Core asks unless it asked for this
+ * sign-in less than a minute ago; a failed ask counts as asked.
+ */
 export const read = (input: { integration: Integration.Interface; app: App.Info; refresh?: boolean; url?: string }) =>
   Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis
@@ -60,10 +65,12 @@ export const read = (input: { integration: Integration.Interface; app: App.Info;
     if (connection?.type !== "credential" || connection.method !== "oauth") return empty("not_signed_in", now)
     if (!codex.has(connection.methodID ?? "")) return empty("unsupported", now)
     const key = connection.id
+    if (memory?.key !== key) memory = undefined
     const remembered = (at: number) =>
       memory?.key === key && (!input.refresh || at - memory.asked < floor) ? answer(memory) : undefined
     const hit = remembered(now)
     if (hit) return hit
+    if (!input.refresh) return empty("unavailable", now)
     return yield* lock.withPermit(
       Effect.gen(function* () {
         const at = yield* Clock.currentTimeMillis
@@ -138,12 +145,12 @@ function parse(body: unknown, now: number): Figures | undefined {
   return { ...(plan ? { plan } : {}), windows, sampledAt: now }
 }
 
-function answer(slot: { asked: number; failed: boolean; figures?: Figures }): ProviderUsage {
+function answer(slot: { asked: number; failed: boolean; figures?: Figures }): Usage {
   if (!slot.failed && slot.figures) return { state: "ok", ...slot.figures }
   return { state: "unavailable", ...(slot.figures ?? { windows: [], sampledAt: slot.asked }) }
 }
 
-export function empty(state: ProviderUsage["state"], sampledAt: number): ProviderUsage {
+export function empty(state: Usage["state"], sampledAt: number): Usage {
   return { state, windows: [], sampledAt }
 }
 

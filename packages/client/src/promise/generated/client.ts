@@ -317,6 +317,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalUsageSubscriptionInput,
+  ExperimentalUsageSubscriptionOutput,
   ConfigGetInput,
   ConfigGetOutput,
   ConfigShellsOutput,
@@ -1729,6 +1731,18 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        subscription: (input: ExperimentalUsageSubscriptionInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalUsageSubscriptionOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/usage/subscription/${encodeURIComponent(input.providerID)}`,
+              query: { location: input["location"], refresh: input["refresh"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
       },
       config: {
         update: (input: ExperimentalConfigUpdateInput, requestOptions?: RequestOptions) =>
@@ -2795,6 +2809,8 @@ export function make(options: ClientOptions) {
     usage: {
       /** @deprecated Use `client.experimental.usage.limits`. Removed in the next minor. */
       limits: client.experimental.usage.limits,
+      /** @deprecated Use `client.experimental.usage.subscription`. Removed in the next minor. */
+      subscription: client.experimental.usage.subscription,
     },
     config: {
       ...client.config,

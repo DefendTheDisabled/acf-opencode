@@ -5,7 +5,6 @@ import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
-import { PluginPromise } from "@opencode/core/plugin/promise"
 import { OpenAIUsage } from "@opencode/core/plugin/provider/openai-usage"
 import { Cause, Deferred, Effect, Exit, Fiber, Logger, Tracer } from "effect"
 import { TestClock } from "effect/testing"
@@ -96,7 +95,7 @@ describe("CP-ocp-109 OpenAI usage", () => {
       yield* signIn(oauth("chatgpt-headless"))
       yield* TestClock.adjust("5 seconds")
 
-      const usage = yield* read(fake.url)
+      const usage = yield* read(fake.url, true)
 
       expect(usage).toEqual({
         state: "ok",
@@ -117,13 +116,18 @@ describe("CP-ocp-109 OpenAI usage", () => {
     }),
   )
 
-  it.effect("answers from memory, asks again on refresh at most once a minute, and shares one ask", () =>
+  it.effect("never asks without refresh, asks on refresh at most once a minute, and shares one ask", () =>
     Effect.gen(function* () {
       const fake = yield* serve(() => Response.json(reply()))
       yield* signIn(oauth("chatgpt-browser"))
 
-      const [first, second] = yield* Effect.all([read(fake.url), read(fake.url, true)], { concurrency: 2 })
+      // Nothing held yet: a cache-only read says so rather than asking.
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+      expect(fake.seen).toHaveLength(0)
+
+      const [first, second] = yield* Effect.all([read(fake.url, true), read(fake.url, true)], { concurrency: 2 })
       expect(fake.seen).toHaveLength(1)
+      expect(first.state).toBe("ok")
       expect(second).toEqual(first)
 
       yield* TestClock.adjust("30 seconds")
@@ -139,23 +143,44 @@ describe("CP-ocp-109 OpenAI usage", () => {
     }),
   )
 
-  it.effect("keeps the current sign-in's figures on failure and never shows another sign-in's", () =>
+  it.effect("keeps the current sign-in's figures on failure and forgets them when the sign-in changes", () =>
     Effect.gen(function* () {
       let fail = false
       const fake = yield* serve(() => (fail ? new Response("nope", { status: 500 }) : Response.json(reply())))
       yield* signIn(oauth("chatgpt-headless"))
-      const good = yield* read(fake.url)
+      const good = yield* read(fake.url, true)
 
       fail = true
       yield* TestClock.adjust("61 seconds")
       expect(yield* read(fake.url, true)).toEqual({ ...good, state: "unavailable" })
       // The floor counts the failed ask too.
       expect(yield* read(fake.url, true)).toEqual({ ...good, state: "unavailable" })
+      expect(yield* read(fake.url)).toEqual({ ...good, state: "unavailable" })
       expect(fake.seen).toHaveLength(2)
 
       yield* signIn(oauth("chatgpt-headless", undefined, "tok-other"))
       expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 61_000 })
+      expect(fake.seen).toHaveLength(2)
+      // The new sign-in's own first ask fails: nothing of the old sign-in comes back.
+      expect(yield* read(fake.url, true)).toEqual({ state: "unavailable", windows: [], sampledAt: 61_000 })
       expect(fake.seen).toHaveLength(3)
+      expect(fake.seen[2].authorization).toBe("Bearer tok-other")
+    }),
+  )
+
+  it.effect("does not bring back a sign-in's figures after another sign-in was read", () =>
+    Effect.gen(function* () {
+      const fake = yield* serve(() => Response.json(reply()))
+      const first = yield* signIn(oauth("chatgpt-headless"))
+      expect((yield* read(fake.url, true)).state).toBe("ok")
+
+      // A cache-only read with another sign-in active forgets the first sign-in's figures, even without asking.
+      yield* signIn(oauth("chatgpt-headless", undefined, "tok-other"))
+      expect((yield* read(fake.url)).windows).toEqual([])
+      const credentials = yield* Credential.Service
+      yield* credentials.activate(first.id)
+      expect(yield* read(fake.url)).toEqual({ state: "unavailable", windows: [], sampledAt: 0 })
+      expect(fake.seen).toHaveLength(1)
     }),
   )
 
@@ -209,7 +234,7 @@ describe("CP-ocp-109 OpenAI usage", () => {
       const fake = yield* serve(() => Response.redirect(elsewhere.url, 302))
       yield* signIn(oauth("chatgpt-headless"))
 
-      expect((yield* read(fake.url)).state).toBe("unavailable")
+      expect((yield* read(fake.url, true)).state).toBe("unavailable")
       expect(fake.seen).toHaveLength(1)
       expect(elsewhere.seen).toHaveLength(0)
     }),
@@ -278,11 +303,14 @@ describe("CP-ocp-109 OpenAI usage", () => {
       })
 
       const sharing = yield* signIn(oauth("chatgpt-token-sharing", 60_000))
-      expect((yield* read(fake.url)).state).toBe("unsupported")
+      expect((yield* read(fake.url, true)).state).toBe("unsupported")
       expect(refreshed).toEqual([])
 
       const codex = yield* signIn(oauth("chatgpt-headless", 60_000))
-      expect((yield* read(fake.url)).state).toBe("ok")
+      // A cache-only read neither asks nor refreshes.
+      expect((yield* read(fake.url)).state).toBe("unavailable")
+      expect(refreshed).toEqual([])
+      expect((yield* read(fake.url, true)).state).toBe("ok")
       expect(refreshed).toEqual(["chatgpt-headless"])
       expect(fake.seen.map((item) => item.authorization)).toEqual(["Bearer tok-renewed"])
       const credentials = yield* Credential.Service
@@ -291,46 +319,18 @@ describe("CP-ocp-109 OpenAI usage", () => {
     }),
   )
 
-  it.effect("reports no sign-in or an unsupported one without asking, through the plugin host", () =>
+  it.effect("reports no sign-in, an API key or an unsupported sign-in method without asking", () =>
     Effect.gen(function* () {
-      const plugin = yield* Plugin.Service
-      const host = yield* PluginHost.make(plugin)
-      const usage = host.provider.usage
-      if (!usage) throw new Error("the host must provide provider.usage")
+      const fake = yield* serve(() => Response.json(reply()))
 
-      expect(yield* usage({ providerID: "openai" })).toEqual({ state: "not_signed_in", windows: [], sampledAt: 0 })
+      expect(yield* read(fake.url, true)).toEqual({ state: "not_signed_in", windows: [], sampledAt: 0 })
       yield* signIn(Credential.Key.make({ type: "key", key: "sk-test" }))
-      expect((yield* usage({ providerID: "openai", refresh: true })).state).toBe("not_signed_in")
+      expect((yield* read(fake.url, true)).state).toBe("not_signed_in")
+      // Token sharing signs in to api.openai.com, which has no ChatGPT usage figures.
       yield* signIn(oauth("chatgpt-token-sharing"))
-      expect((yield* usage({ providerID: "openai", refresh: true })).state).toBe("unsupported")
-      expect((yield* usage({ providerID: "anthropic" })).state).toBe("unsupported")
-    }),
-  )
-
-  it.live("gives Promise plugins the usage read only when the host has one", () =>
-    Effect.gen(function* () {
-      const plugin = yield* Plugin.Service
-      const host = yield* PluginHost.make(plugin)
-      const seen: unknown[] = []
-      const probe = (id: string) =>
-        PluginPromise.fromPromise({
-          id,
-          async setup(context) {
-            const usage = context.provider.usage
-            seen.push([
-              id,
-              Object.hasOwn(context.provider, "usage"),
-              usage ? (await usage({ providerID: "openai" })).state : null,
-            ])
-          },
-        })
-      yield* probe("present").effect(host)
-      // A Core without CP-ocp-109 has no member; the adapter must not invent one that rejects.
-      yield* probe("absent").effect({ ...host, provider: { ...host.provider, usage: undefined } })
-      expect(seen).toEqual([
-        ["present", true, "not_signed_in"],
-        ["absent", false, null],
-      ])
+      expect((yield* read(fake.url, true)).state).toBe("unsupported")
+      expect((yield* read(fake.url)).state).toBe("unsupported")
+      expect(fake.seen).toHaveLength(0)
     }),
   )
 
