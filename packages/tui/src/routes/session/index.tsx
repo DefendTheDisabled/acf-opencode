@@ -1583,8 +1583,8 @@ export function Session(props: {
     ],
   }))
 
-  // ACF CP-ocp-070: a subagent has no prompt, so its interrupt lives here. Deliberate keys and clicks
-  // stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
+  // ACF CP-ocp-070: a subagent has no prompt, so its interrupt lives here. Deliberate keys and explicit command
+  // dispatches stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
   // The route is keyed by session, so a first press never carries over to another session.
   const [stopArmedAt, setStopArmedAt] = createSignal(0)
   const stopSubagent = (_input: string | undefined, event?: KeyEvent) => {
@@ -1681,7 +1681,7 @@ export function Session(props: {
         >
           <Show when={session()}>
             <Show when={session()?.parentID}>
-              <SubagentHeader sessionID={route.sessionID} width={contentWidth()} armed={stopArmedAt() > 0} />
+              <SubagentHeader sessionID={route.sessionID} width={contentWidth()} />
             </Show>
             <box flexGrow={1} minHeight={0} position="relative">
               <scrollbox

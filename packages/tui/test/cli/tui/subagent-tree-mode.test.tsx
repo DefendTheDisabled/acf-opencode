@@ -713,17 +713,16 @@ test("tree mode: the root keeps its prompt; Down opens the tree only from an emp
   await app.renderOnce()
   expect(app.captureCharFrame()).not.toContain("Sessions   Shell")
 })
-test("tree mode: the header's ID, keys and path are click targets; the tree never stops the root", async () => {
+test("tree mode: the header's ID and path are click targets; Ctrl+X S and Up navigate; the tree never stops the root", async () => {
   const { app, copy, interrupted } = await open(ids.find, tree, {
     [ids.root]: { type: "running" },
     [ids.draft]: { type: "running" },
   })
-  const first = await app.waitForFrame((frame) => header(frame).includes("Find call sites") && frame.includes("Parent"))
-  const lines = first.split("\n")
-  const keys = lines.findIndex((line) => line.includes("Parent"))
+  await app.waitForFrame((frame) => header(frame).includes("Find call sites"))
 
-  // Tree opens the session tree. On the root row Ctrl+D does nothing; on a running subagent it stops it.
-  await app.mockMouse.click(lines[keys]!.indexOf("Tree") + 1, keys)
+  // Ctrl+X S opens the session tree. On the root row Ctrl+D does nothing; on a running subagent it stops it.
+  app.mockInput.pressKey("x", { ctrl: true })
+  app.mockInput.pressKey("s")
   await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("General: Plan rollout"))
   // Rows: Root work, Draft, Review, Find (on screen), Plan. Ctrl+D on the running root, then on idle Review, stops
   // nothing; on running Draft it stops Draft.
@@ -740,8 +739,8 @@ test("tree mode: the header's ID, keys and path are click targets; the tree neve
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
 
-  // Parent goes up one level.
-  await app.mockMouse.click(lines[keys]!.indexOf("Parent") + 1, keys)
+  // Up goes to the parent, one level.
+  app.mockInput.pressArrow("up")
   const parent = await app.waitForFrame(
     (frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"),
   )
@@ -911,7 +910,50 @@ const acf: Config.Info = {
   },
 }
 
-const keyLine = (frame: string) => frame.split("\n").find((line) => line.includes("Parent")) ?? ""
+// Line 2 of a subagent's header is the agent, its position, usage and cost, with nothing to click. Moving is by key and
+// the Session Tree; the path above it is the only click target besides the short ID. Line 1 is found by that short ID,
+// which the path keeps at every width (a narrow one elides the path to its last segment, without separators).
+const second = (frame: string) => {
+  const lines = frame.split("\n")
+  const path = lines.findIndex((line) => /ses_…[A-G]{8}/.test(line))
+  return path < 0 ? "" : (lines[path + 1] ?? "")
+}
+
+for (const running of [false, true]) {
+  test(`a subagent's header line 2 shows no navigation or interrupt hints (${running ? "running" : "idle"})`, async () => {
+    const { app } = await open(ids.find, acf, running ? { [ids.find]: { type: "running" } } : {})
+    await app.waitForFrame((frame) => header(frame).includes("Find call sites") && second(frame).includes("General"))
+    await app.waitForVisualIdle({ quietFrames: 3 })
+    const line = second(app.captureCharFrame())
+    // The agent and its position, then nothing: no usage or cost yet, and no hint or button.
+    expect(line).toContain("General  (1 of 1)")
+    expect(line.slice(line.indexOf("(1 of 1)") + "(1 of 1)".length).trim()).toBe("")
+  })
+}
+
+test("a subagent's header line 2 keeps the cost while it fits and drops it first when it does not", async () => {
+  const costly = family.map((item) => (item.id === ids.find ? { ...item, agent: "associate-fresh", cost: 0.18 } : item))
+  for (const width of [120, 40]) {
+    const { app } = await open(ids.find, acf, {}, {}, { width, records: costly })
+    await app.waitForFrame((frame) => second(frame).includes("Associate-Fresh  (1 of 1)"))
+    await app.waitForVisualIdle({ quietFrames: 3 })
+    expect(second(app.captureCharFrame()).includes("· $0.18")).toBe(width === 120)
+  }
+})
+
+test("Right and Left move between sibling subagents and Up goes to the parent, with no header buttons", async () => {
+  const { app } = await open(ids.plan, acf)
+  // The position appears once the siblings are loaded; a key before that has no sibling to go to.
+  await app.waitForFrame((frame) => second(frame).includes("(2 of 3)"))
+  app.mockInput.pressArrow("right")
+  await app.waitForFrame((frame) => header(frame).includes("Draft test plan") && second(frame).includes("(3 of 3)"))
+  app.mockInput.pressArrow("left")
+  await app.waitForFrame((frame) => header(frame).includes("Plan rollout"))
+  app.mockInput.pressArrow("left")
+  await app.waitForFrame((frame) => header(frame).includes("Review caching plan"))
+  app.mockInput.pressArrow("up")
+  await app.waitForFrame((frame) => header(frame) === "" && frame.includes("ctrl+p commands"))
+})
 
 test("ACF keys: Ctrl+X K once stops only the subagent on screen; Esc and Ctrl+C go up; the root stops on its own", async () => {
   const { app, interrupted } = await open(ids.find, acf, {
@@ -922,13 +964,10 @@ test("ACF keys: Ctrl+X K once stops only the subagent on screen; Esc and Ctrl+C 
     app.mockInput.pressKey("x", { ctrl: true })
     app.mockInput.pressKey("k")
   }
-  await app.waitForFrame((frame) => header(frame).includes("Find call sites") && keyLine(frame).includes("Interrupt"))
-  expect(keyLine(app.captureCharFrame())).toContain("Interrupt ctrl+x k")
+  await app.waitForFrame((frame) => header(frame).includes("Find call sites"))
   leaderK()
   await app.waitFor(() => interrupted.length === 1)
   expect(interrupted).toEqual([ids.find])
-  await app.renderOnce()
-  expect(keyLine(app.captureCharFrame())).not.toContain("again")
 
   // Esc and Ctrl+C navigate without any additional stop, and Ctrl+C does not quit inside a subagent.
   app.mockInput.pressEscape()
@@ -964,59 +1003,25 @@ test("ACF keys: Ctrl+X K once stops only the subagent on screen; Esc and Ctrl+C 
   expect(interrupted).toEqual([ids.find, ids.root])
 })
 
-test("tree mode, upstream keys: Esc stays navigation in a subagent; Interrupt names no key and works by click", async () => {
+test("tree mode, upstream keys: Esc stays navigation in a subagent and stops nothing; at the root Esc twice interrupts", async () => {
   const { app, interrupted } = await open(ids.find, tree, {
     [ids.root]: { type: "running" },
     [ids.find]: { type: "running" },
   })
-  const first = await app.waitForFrame(
-    (frame) => header(frame).includes("Find call sites") && keyLine(frame).includes("Interrupt"),
-  )
-  expect(keyLine(first)).not.toContain("Interrupt esc")
-  const row = first.split("\n").findIndex((line) => line.includes("Parent"))
-  const x = first.split("\n")[row]!.indexOf("Interrupt") + 1
-  await app.mockMouse.click(x, row)
-  // The stop request is asynchronous; let it reach the fake server.
-  await Bun.sleep(300)
-  await app.waitFor(() => interrupted.length === 1)
-  expect(interrupted).toEqual([ids.find])
-  expect(keyLine(app.captureCharFrame())).not.toContain("again")
+  await app.waitForFrame((frame) => header(frame).includes("Find call sites"))
 
-  // The clicks left no selection (which the next Esc would clear instead). Esc goes to Review, then to the root,
-  // stopping nothing; at the root, Esc twice is still upstream's interrupt.
-  expect(app.renderer.hasSelection).toBeFalse()
+  // Esc goes to Review, then to the root, stopping nothing; at the root, Esc twice is still upstream's interrupt.
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"))
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => header(frame) === "" && frame.includes("esc interrupt"))
-  expect(interrupted).toEqual([ids.find])
+  expect(interrupted).toEqual([])
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => frame.includes("esc again to interrupt"))
-  expect(interrupted).toEqual([ids.find])
-  app.mockInput.pressEscape()
-  await app.waitFor(() => interrupted.length === 2)
-  expect(interrupted).toEqual([ids.find, ids.root])
-})
-
-test("ACF keys: the Interrupt button appearing during a click on Parent does not change what the click does", async () => {
-  // Find starts running mid-click; the new button must not replace Parent's click target.
-  const { app, interrupted } = await open(ids.find, acf)
-  const first = await app.waitForFrame((frame) => header(frame).includes("Find call sites") && frame.includes("Parent"))
-  expect(keyLine(first)).not.toContain("Interrupt")
-  const row = first.split("\n").findIndex((line) => line.includes("Parent"))
-  const x = first.split("\n")[row]!.indexOf("Parent") + 1
-  await app.mockMouse.pressDown(x, row)
-  app.events.emit({
-    id: "evt_find_running",
-    created: 0,
-    type: "session.execution.started",
-    durable: { aggregateID: ids.find, seq: 1, version: 1 },
-    data: { sessionID: ids.find },
-  })
-  await app.waitForFrame((frame) => keyLine(frame).includes("Interrupt ctrl+x k"))
-  await app.mockMouse.release(x, row)
-  await app.waitForFrame((frame) => header(frame).includes("Review caching plan") && !frame.includes("Find call sites"))
   expect(interrupted).toEqual([])
+  app.mockInput.pressEscape()
+  await app.waitFor(() => interrupted.length === 1)
+  expect(interrupted).toEqual([ids.root])
 })
 
 for (const key of ["<leader>k", "ctrl+i"]) {
