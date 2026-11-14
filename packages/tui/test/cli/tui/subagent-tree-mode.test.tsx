@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { MouseButton, type Renderable, ScrollBoxRenderable, TextRenderable } from "@opentui/core"
+import { InputRenderable, MouseButton, type Renderable, ScrollBoxRenderable, TextRenderable } from "@opentui/core"
 import type { Config } from "../../../src/config"
 import { createAppFixture } from "../../fixture/app"
 import { json } from "../../fixture/tui-client"
@@ -1022,6 +1022,21 @@ test("tree mode, upstream keys: Esc stays navigation in a subagent and stops not
   app.mockInput.pressEscape()
   await app.waitFor(() => interrupted.length === 1)
   expect(interrupted).toEqual([ids.root])
+})
+
+test("upstream keys: the command palette lists Interrupt session inside a subagent, and running it stops that subagent", async () => {
+  // Esc is the only interrupt key here and goes to the parent in a subagent, so the palette is the way to stop it.
+  const { app, interrupted } = await open(ids.find, tree, { [ids.find]: { type: "running" } })
+  await app.waitForFrame((frame) => header(frame).includes("Find call sites"))
+  app.mockInput.pressKey("p", { ctrl: true })
+  // The filter takes focus on a timer; keys typed earlier are dropped.
+  await app.waitFor(() => app.renderer.currentFocusedRenderable instanceof InputRenderable)
+  await app.mockInput.typeText("interrupt")
+  // The list shows the title capitalised, the typed filter is lower case: this is the entry, not the echo.
+  await app.waitForFrame((frame) => frame.includes("Interrupt session"))
+  app.mockInput.pressEnter()
+  await app.waitFor(() => interrupted.length === 1)
+  expect(interrupted).toEqual([ids.find])
 })
 
 for (const key of ["<leader>k", "ctrl+i"]) {

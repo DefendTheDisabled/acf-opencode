@@ -1607,6 +1607,23 @@ export function Session(props: {
     priority: 1,
     commands: [{ id: "session.interrupt", title: "Interrupt session", group: "Session", run: stopSubagent }],
   }))
+  // That layer is off while a dialog is open, which the command palette is, so the palette cannot list it. With
+  // upstream's default keys the interrupt is Esc, which goes to the parent here: this entry stops the subagent on screen.
+  Keymap.createLayer(() => ({
+    mode: "global",
+    commands: [
+      {
+        id: "session.interrupt",
+        title: "Interrupt session",
+        description: "Stop the subagent on screen",
+        group: "Session",
+        palette: true,
+        bind: false,
+        enabled: !!session()?.parentID,
+        run: stopSubagent,
+      },
+    ],
+  }))
 
   createEffect(
     on(
