@@ -54,7 +54,7 @@ import {
   executeCalls,
   executeCallSummary,
   finiteNumber,
-  primitiveInputSummary,
+  toolCallSummary,
   toolDisplayContent,
   toolDisplayMetadata,
   type ExecuteCall,
@@ -2288,6 +2288,12 @@ function SessionSwitchMessageV2(props: { message: SessionMessageInfo }) {
   )
 }
 
+/** Columns of text on a one-line row: the row's padding and icon come off the content width, and so does a visible
+ * scrollbar (it takes the viewport's right padding, its own left padding and its track). */
+function rowTextWidth(ctx: ReturnType<typeof use>) {
+  return Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - (ctx.config.session?.scrollbar ? 3 : 0))
+}
+
 function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const ctx = use()
   const theme = useTheme()
@@ -2317,9 +2323,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     if (always()) return text()
     if (open()) return `- ${text()}`
     const line = `+ ${text().replace(/\s+/g, " ").trim()}`
-    // Row padding and icon; a visible scrollbar takes the viewport's right padding, its own left padding and its track.
-    const scrollbar = ctx.config.session?.scrollbar ? 3 : 0
-    return Locale.truncateWidth(line, Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - scrollbar))
+    return Locale.truncateWidth(line, rowTextWidth(ctx))
   }
   const status = () => {
     if (state() === "completed") return "finished"
@@ -2996,6 +3000,7 @@ type ToolProps = {
   part: SessionMessageAssistantTool
 }
 function GenericTool(props: ToolProps) {
+  const ctx = use()
   const theme = useTheme()
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => Object.entries(props.input))
@@ -3013,7 +3018,7 @@ function GenericTool(props: ToolProps) {
         part={props.part}
         onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
       >
-        {genericToolSummary(props.tool, props.input)}
+        {genericToolSummary(props.tool, props.input, rowTextWidth(ctx))}
       </InlineTool>
       <Show when={expanded()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
@@ -3047,9 +3052,8 @@ function GenericTool(props: ToolProps) {
   )
 }
 
-export function genericToolSummary(tool: string, input: Record<string, unknown>) {
-  const args = primitiveInputSummary(input).replace(/\s+/g, " ")
-  return `${tool}${args ? ` ${args}` : ""}`
+export function genericToolSummary(tool: string, input: Record<string, unknown>, width?: number) {
+  return toolCallSummary(tool, input, width)
 }
 
 function useToolPermission(part: () => SessionMessageAssistantTool | undefined) {
@@ -3776,6 +3780,7 @@ export function formatCompletedSubagentDetail(toolcalls: number, duration: strin
 export { executeCallSummary }
 
 function ExecuteCallView(props: { call: Accessor<ExecuteCall> }) {
+  const ctx = use()
   const theme = useTheme()
   const renderer = useRenderer()
   const [expanded, setExpanded] = createSignal(false)
@@ -3804,7 +3809,7 @@ function ExecuteCallView(props: { call: Accessor<ExecuteCall> }) {
           <text fg={color()}>{props.call().status === "error" ? "✗" : "›"}</text>
         </box>
         <text flexGrow={1} wrapMode="none" truncate fg={color()}>
-          {expanded() ? props.call().tool : executeCallSummary(props.call())}
+          {expanded() ? props.call().tool : executeCallSummary(props.call(), rowTextWidth(ctx))}
         </text>
       </box>
       <Show when={expanded()}>
