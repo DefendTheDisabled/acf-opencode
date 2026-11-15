@@ -180,11 +180,14 @@ export const Plugin = {
       resources: readonly string[],
       metadata: { readonly kind: "task" | "message"; readonly target: string },
     ) {
+      // `save` is the resources, as for native asks with reusable patterns: "Always allow" saves them for the sender's
+      // project and "Allow until restart" for its conversation (2.11). The reset ask carries none (2.13).
       const input = {
         sessionID: context.sessionID,
         agent: context.agent,
         action: InterlinkText.action,
         resources: [...resources],
+        save: [...resources],
         source: source(context),
         metadata: { ...metadata },
       }
