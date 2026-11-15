@@ -11,7 +11,7 @@ export type SavedAgentEntry = {
 export type SavedAgentResult<A> =
   | { readonly state: "native" }
   | { readonly state: "ready"; readonly id: string; readonly agent: A }
-  | { readonly state: "blocked"; readonly id: string; readonly reason: "catalog-unavailable" | "agent-not-found" }
+  | { readonly state: "blocked"; readonly id: string; readonly reason: "agent-not-found" }
 
 /** The host emits the true-only field consistently on every member of one catalog generation. */
 export function roleProfiles(catalog: readonly SavedAgentEntry[] | undefined) {
@@ -26,10 +26,9 @@ export function resolveSavedAgent<A extends SavedAgentEntry>(input: {
   readonly interlink?: boolean
 }): SavedAgentResult<A> {
   const id = input.session?.agent
-  if (!id) return { state: "native" }
-  // No authoritative empty catalog is manufactured from an unsettled read. Existing saved-session sends must
-  // return to their composer, not queue a future choice. A ready catalog without the signal remains native below.
-  if (input.catalog === undefined) return { state: "blocked", id, reason: "catalog-unavailable" }
+  // An unsettled catalog proves neither the feature nor a missing agent. Keep the native path; its caller owns
+  // submission readiness. In particular Mini already sends the exact saved ID without resolving a catalog entry.
+  if (!id || input.catalog === undefined) return { state: "native" }
   if (roleProfiles(input.catalog)) {
     const selected = input.choice ?? id
     const agent = input.catalog.find((agent) => (agent.id ?? agent.name) === selected)
@@ -46,7 +45,5 @@ export function resolveSavedAgent<A extends SavedAgentEntry>(input: {
 }
 
 export function savedAgentMessage(result: Extract<SavedAgentResult<unknown>, { state: "blocked" }>) {
-  return result.reason === "agent-not-found"
-    ? `Agent not found: ${result.id}`
-    : `Agent catalog loading or unavailable: ${result.id}. Try submitting again when it is ready.`
+  return `Agent not found: ${result.id}`
 }

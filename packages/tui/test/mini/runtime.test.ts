@@ -56,7 +56,7 @@ describe("run interactive runtime", () => {
     { variant: undefined, choice: true, saved: undefined, explicit: undefined, expected: "high" },
     { variant: undefined, choice: true, saved: "default", explicit: undefined, expected: undefined },
     { variant: undefined, choice: true, saved: "high", explicit: "low", expected: "low" },
-  ])("profile-on Mini preserves native refs and choice precedence %j before queue admission", async (input) => {
+  ])("known-on Mini preserves native refs and choice precedence %j before queue admission", async (input) => {
     const variant = input.variant
     const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
     const events: FooterEvent[] = []
@@ -66,13 +66,20 @@ describe("run interactive runtime", () => {
     let lifecycle!: LifecycleInput
     const runtimeHost = host()
     runtimeHost.preferences.resolveVariant = async (model) => (model?.modelID === "first" ? input.saved : undefined)
-    stubCatalogLists(sdk, {
+    const models = [
+      catalogModel({ id: "first", providerID: "test", variants: ["low", "high"] }),
+      catalogModel({ id: "second", providerID: "test", variants: ["low", "high"] }),
+      catalogModel({ id: "unsupported", providerID: "test", variants: ["low"] }),
+    ]
+    const lists = stubCatalogLists(sdk, {
       providers: [catalogProvider("test", "Provider")],
-      models: [
-        catalogModel({ id: "first", providerID: "test", variants: ["low", "high"] }),
-        catalogModel({ id: "second", providerID: "test", variants: ["low", "high"] }),
-        catalogModel({ id: "unsupported", providerID: "test", variants: ["low"] }),
-      ],
+      models,
+    })
+    // This is the known-on control. Unknown/off startup preference behavior has a separate native-resume
+    // transport test; it must not acquire C2 policy merely because this later response will contain a flag.
+    lists.model.mockImplementation(async () => {
+      await catalogReady.promise
+      return { location: { directory: "/tmp" }, data: models } as never
     })
     spyOn(sdk.agent, "list").mockResolvedValue({
       location: { directory: "/tmp" },

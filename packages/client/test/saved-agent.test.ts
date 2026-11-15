@@ -31,9 +31,7 @@ test("catalog signal preserves every saved ID and launch defaults are not sessio
     reason: "agent-not-found",
   })
   expect(resolveSavedAgent({ catalog: undefined, session: { agent: "old" } })).toEqual({
-    state: "blocked",
-    id: "old",
-    reason: "catalog-unavailable",
+    state: "native",
   })
 })
 
@@ -41,6 +39,11 @@ test("without the signal preserve CP104 on/unknown config, hidden/child/launch a
   const native = catalog.map(({ roleProfiles, ...agent }) => agent)
   const visible = [{ ...native[1], hidden: false }]
   expect(roleProfiles(native)).toBe(false)
+  expect(roleProfiles(undefined)).toBe(false)
+  expect(resolveSavedAgent({ catalog: undefined, session: { agent: "old" }, choice: "build" })).toEqual({
+    state: "native",
+  })
+  expect(resolveSavedAgent({ catalog: undefined, session: undefined })).toEqual({ state: "native" })
   expect(resolveSavedAgent({ catalog: native, session: { agent: "old" } })).toEqual({ state: "native" })
   expect(resolveSavedAgent({ catalog: visible, session: { agent: "old" } }).state).toBe("ready")
   expect(resolveSavedAgent({ catalog: visible, session: { agent: "old" }, interlink: false }).state).toBe("native")

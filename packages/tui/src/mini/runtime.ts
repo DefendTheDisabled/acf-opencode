@@ -231,9 +231,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   }
   const selectionProblem = () => {
     if (state.selectionError) return state.selectionError
-    // Before a target is known, and for a new root without a derived signal, retain native launch/defaulting.
-    // The existing target result tells us whether this is a saved session; no new profile intent/flag is stored.
-    if (!session.resume && !roleProfiles(state.agents)) return
+    // Only a known saved root needs C5 resolution. Unknown catalogs stay native: state.agent already carries the
+    // exact target ID through admission, queued input and Compact, without any catalog-based replacement.
+    if (!session.resume) return
     const saved = resolveSavedAgent({ catalog: state.agents, session: { agent: state.agent }, interlink: false })
     if (saved.state === "blocked") return savedAgentMessage(saved)
   }
@@ -537,8 +537,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         state.shown = !resumed.first
         state.history = [...resumed.history]
         state.model = next.model ?? resumed.model
-        // Keep the actual restored ref until the existing catalog tells applyModelInfo which policy applies.
-        // That native off branch still supplies preferences; profile-on must not fill a durable missing effort.
+        // Begin with the restored ref. applyModelInfo uses native preference/effort resolution while the catalog
+        // is unknown/off, and preserves durable effort once the catalog actually supplies the profile signal.
         state.activeVariant =
           ctx.variant === undefined
             ? (next.variant ?? resumed.variant)
@@ -649,9 +649,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       references: catalog.references,
       commands: catalog.commands,
     })
-    // Model metadata may win this existing startup race. Do not irreversibly fit its saved ref before the
-    // agent response supplies policy; once both reads have arrived, reuse the metadata already in memory.
-    if (first && state.providers.length > 0)
+    // A newly known profile generation can update its configured-ID display/defaults using loaded metadata.
+    // Unknown/off generations already used native model resolution; replaying it adds a spurious model event.
+    if (first && roleProfiles(catalog.agents) && state.providers.length > 0)
       applyModelInfo({ providers: state.providers }, state.activeVariant, attempt, true)
   }
 
@@ -718,7 +718,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         footer.event({ type: "stream.patch", patch: { status: error.message } })
       }
     }
-    if (state.agents !== undefined && !profiles)
+    if (!profiles)
       state.activeVariant = boot
         ? resolveVariant(ctx.variant, current, saved, state.variants)
         : current && !state.variants.includes(current)

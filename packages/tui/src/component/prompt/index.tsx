@@ -1596,8 +1596,8 @@ export function Prompt(props: PromptProps) {
       if (resolution.state === "blocked") {
         const saved = props.sessionID ? data.session.get(props.sessionID)?.model : undefined
         return {
-          agentLabel: `${resolution.id} (${resolution.reason === "agent-not-found" ? "not found" : "loading/unavailable"})`,
-          identity: `${resolution.id} · ${resolution.reason === "agent-not-found" ? "not found" : "loading/unavailable"}`,
+          agentLabel: `${resolution.id} (not found)`,
+          identity: `${resolution.id} · not found`,
           agentColor: local.agent.color(resolution.id),
           modelLabel: saved?.id ?? "Model unavailable",
           providerLabel: saved?.providerID ?? "",

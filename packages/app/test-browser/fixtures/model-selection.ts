@@ -5,6 +5,7 @@ import { createStore } from "solid-js/store"
 import type { Agent } from "@/runtime/server/types"
 import type { AgentInfo } from "@opencode/client/promise"
 import type { ModelKey } from "@/providers/models/selection"
+import type { ActiveComposerAdapter, ComposerControls, ComposerSession } from "@/composer/adapter"
 import { ServerScope } from "@/runtime/server/scope"
 
 // Bun does not compile Solid JSX. Compile the real context provider with the
@@ -88,7 +89,8 @@ const { Persist } = await import("@/runtime/persistence/storage")
 
 const { createMemoryComposerState } = await import("@/composer/state")
 
-const { createComposerModelSelection } = await import("@/composer/selection")
+const { createComposerControls, createComposerModelSelection } = await import("@/composer/selection")
+const { createComposerSubmit } = await import("@/composer/submit")
 
 const cleanups: Array<() => void> = []
 
@@ -110,7 +112,7 @@ function fixture(
     configLoaded: true,
     connection: "connected",
     route: { id: "ses_a" as string | undefined },
-    agents: input.agents ?? [agent("build"), agent("plan")],
+    agents: (input.agents ?? [agent("build"), agent("plan")]) as Array<Agent | AgentInfo> | undefined,
     config: input.config,
     sessions: Object.fromEntries([["ses_a", input.session]]),
     providers: [{ id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" }],
@@ -187,10 +189,11 @@ function fixture(
       events.get(type)?.forEach((handler) => handler({ data: { sessionID } }))
     },
     configLoads,
-    mount(draft = false) {
+    mount(draft = false, controls = false) {
       active = result
       let local!: ReturnType<typeof useLocal>
       let composer: ReturnType<typeof createComposerModelSelection> | undefined
+      let ctl: ReturnType<typeof createComposerControls> | undefined
 
       const dispose = createRoot((dispose) => {
         createComponent(ModelsProvider, {
@@ -201,6 +204,7 @@ function fixture(
                 local = useLocal()
 
                 if (draft) composer = createComposerModelSelection({ agent: local.agent.current })
+                if (controls) ctl = createComposerControls()
 
                 return null
               },
@@ -213,7 +217,7 @@ function fixture(
 
       cleanups.push(dispose)
 
-      return { local, composer, dispose }
+      return { local, composer, controls: ctl, dispose }
     },
   }
 
@@ -230,6 +234,170 @@ function selection(local: ReturnType<typeof useLocal>) {
     variant: local.model.variant.current(),
   }
 }
+
+function submission(f: ReturnType<typeof fixture>, controls: () => ComposerControls, text: string) {
+  const id = f.state.route.id
+  if (!id) throw new Error("This control requires a recorded saved session, not a new-session route")
+  const state = createMemoryComposerState({ prompt: text }).capture()
+  const calls: string[] = []
+  const notices: string[] = []
+  const sent = Promise.withResolvers<void>()
+  const session: ComposerSession = {
+    id,
+    directory: f.directory,
+    current: () => f.data.session.get(id),
+    admitted: () => false,
+    handoff: { set() {}, clear() {} },
+    api: {
+      switchAgent: async (value) => {
+        expect(value.agent).not.toBe("")
+        calls.push(`agent:${value.agent}`)
+      },
+      switchModel: async (value) => void calls.push(`model:${value.model.id}/${value.model.variant ?? "default"}`),
+      command: async () => {
+        calls.push("command")
+        sent.resolve()
+      },
+      shell: async () => void calls.push("shell"),
+      revert: { commit: async () => {} },
+    },
+    data: {
+      location: { command: { list: () => [{ name: "review" }] } },
+      session: {
+        setStatus() {},
+        prompt: async (value) => {
+          calls.push("admit")
+          await value.prepare?.()
+          calls.push(`prompt:${value.metadata?.agent}`)
+          sent.resolve()
+          return {
+            id: value.id ?? "msg_admitted",
+            sessionID: value.sessionID,
+            type: "user",
+            time: { created: 0 },
+            payload: { text: value.text },
+            delivery: value.delivery ?? "steer",
+          }
+        },
+      },
+    },
+  }
+  const adapter: ActiveComposerAdapter = {
+    kind: "active-session",
+    state,
+    controls,
+    ready: () => true,
+    working: () => false,
+    session: () => session,
+    interrupt: async () => void calls.push("interrupt"),
+    submitted() {},
+    setEditor() {},
+  }
+  const submit = createRoot((dispose) => {
+    cleanups.push(dispose)
+    return createComposerSubmit({
+      adapter,
+      mode: () => "normal",
+      commands: () => [{ name: "review" }],
+      editor: () => undefined,
+      queueScroll() {},
+      addToHistory() {},
+      removeFromHistory() {},
+      resetHistory() {},
+      setMode() {},
+      closePopover() {},
+      notify: {
+        missingSelection: () => void notices.push("missing"),
+        unqueueable: () => void notices.push("unqueueable"),
+        failed: (_kind, error) => void notices.push(String(error)),
+      },
+      comments: { capture: () => [], clear() {}, restore() {} },
+      clientCommand: (value) => (value.startsWith("/btw ") ? () => void calls.push("client-command") : undefined),
+    })
+  })
+  return { state, calls, notices, submit, sent: sent.promise }
+}
+
+for (const profiles of [false, true]) {
+  test.each(["ordinary draft", "/review saved draft"])(
+    `unknown catalog uses the native send hold, then profiles=${profiles}: %s`,
+    async (text) => {
+      const saved = durable("a", "high", "old")
+      const f = fixture({ session: saved })
+      const id = `ses_${crypto.randomUUID()}`
+      f.set("sessions", id, saved)
+      f.set("route", "id", id)
+      f.set("agents", undefined)
+      const mounted = f.mount(false, true)
+      if (!mounted.controls) throw new Error("Missing native composer controls")
+      expect(mounted.local.agent.resolution()).toEqual({ state: "native" })
+      expect(mounted.controls().agents.current).toBe("")
+      expect(mounted.controls().model.loading).toBe(true)
+      const value = submission(f, mounted.controls, text)
+      const pending = value.submit.submit(new Event("submit"))
+      expect(value.submit.held()).toBe(true)
+      expect(value.calls).toEqual([])
+      expect(value.notices).toEqual([])
+      expect(
+        value.state
+          .current()
+          .map((part) => ("content" in part ? part.content : ""))
+          .join(""),
+      ).toBe(text)
+      f.set("agents", [
+        { ...agent("build"), ...(profiles ? { roleProfiles: true } : {}) },
+        { ...agent("old"), mode: "subagent", hidden: true, ...(profiles ? { roleProfiles: true } : {}) },
+      ])
+      await pending
+      await value.sent
+      expect(value.submit.held()).toBe(false)
+      expect(value.notices).toEqual([])
+      expect(value.calls.filter((call) => call.startsWith("agent:"))).toEqual(profiles ? [] : ["agent:build"])
+      expect(value.calls.filter((call) => call === "command" || call.startsWith("prompt:"))).toEqual([
+        text.startsWith("/") ? "command" : `prompt:${profiles ? "old" : "build"}`,
+      ])
+      if (profiles) expect(value.calls.some((call) => call.startsWith("model:"))).toBe(false)
+    },
+  )
+}
+
+test.each(["blank", "client-command", "quote"] as const)(
+  "unknown catalog keeps native %s behavior without an empty-agent selection or a later replay",
+  async (kind) => {
+    const saved = durable("a", "high", "old")
+    const f = fixture({ session: saved })
+    const id = `ses_${crypto.randomUUID()}`
+    f.set("sessions", id, saved)
+    f.set("route", "id", id)
+    f.set("agents", undefined)
+    const mounted = f.mount(false, true)
+    if (!mounted.controls) throw new Error("Missing native composer controls")
+    const text = kind === "blank" ? "" : kind === "client-command" ? "/btw side question" : "keep this draft"
+    const value = submission(f, mounted.controls, text)
+    if (kind === "quote") {
+      value.state.context.add({ type: "quote", text: "Selected text", commentID: "quote", comment: "typed comment" })
+      const quote = value.state.context.items()[0]
+      expect(await value.submit.submitQuote(quote.key, "typed comment")).toBe(false)
+      expect(value.state.context.items()).toContainEqual(quote)
+      expect(
+        value.state
+          .current()
+          .map((part) => ("content" in part ? part.content : ""))
+          .join(""),
+      ).toBe(text)
+    } else await value.submit.submit(new Event("submit"))
+    expect(value.submit.held()).toBe(false)
+    expect(value.calls).toEqual(kind === "client-command" ? ["client-command"] : [])
+    // The quote's existing native missing-selection notice leaves its editor/context intact; it is not a new C5 toast.
+    expect(value.notices).toEqual(kind === "quote" ? ["missing"] : [])
+    f.set("agents", [
+      { ...agent("build"), roleProfiles: true },
+      { ...agent("old"), hidden: true, roleProfiles: true },
+    ])
+    await Promise.resolve()
+    expect(value.calls).toEqual(kind === "client-command" ? ["client-command"] : [])
+  },
+)
 
 test("restores durable agents even when the agent selector is hidden", () => {
   const f = fixture({ session: durable("b", "high", "plan") })

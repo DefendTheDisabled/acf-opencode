@@ -184,7 +184,7 @@ describe("Composer submission", () => {
       const notices: string[] = []
       const current = controls()
       current.agents.current = "retired"
-      current.agents.resolution = { state: "blocked", id: "retired", reason: "catalog-unavailable" }
+      current.agents.resolution = { state: "blocked", id: "retired", reason: "agent-not-found" }
       const adapter = active(state, session({ calls, command: async () => void calls.push("command") }), () => current)
       const submit = submitInput(
         adapter,
@@ -203,7 +203,7 @@ describe("Composer submission", () => {
           .map((part) => ("content" in part ? part.content : ""))
           .join(""),
       ).toBe(text)
-      expect(notices[0]).toContain("catalog loading or unavailable: retired")
+      expect(notices[0]).toContain("Agent not found: retired")
       current.agents.resolution = { state: "native" }
       await Promise.resolve()
       expect(calls).toEqual([])

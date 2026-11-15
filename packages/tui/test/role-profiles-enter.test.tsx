@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, jest, test } from "bun:test"
 import { TextareaRenderable } from "@opentui/core"
 import { directory, json } from "./fixture/tui-client"
 import { createAppFixture } from "./fixture/app"
@@ -141,22 +141,62 @@ test.each(["ordinary Enter", "", "/review selected input", "/compact"])(
   },
 )
 
-test("an unsettled agent catalog refuses once; resolving it never replays the draft", async () => {
-  const state = await fixture({ profiles: true, held: true })
-  try {
-    await state.setup.mockInput.typeText("keep this draft")
-    state.setup.mockInput.pressEnter()
-    await state.setup.waitForFrame((frame) => frame.includes("Agent catalog loading or unavailable"))
-    expect(state.changes).toEqual([])
-    state.release()
-    await state.setup.waitForFrame((frame) => frame.includes("old:first"))
-    expect(state.changes).toEqual([])
-    expect((state.setup.renderer.currentFocusedRenderable as TextareaRenderable).plainText).toBe("keep this draft")
-  } finally {
-    state.release()
-    await state.setup[Symbol.asyncDispose]()
-  }
-})
+for (const profiles of [false, true]) {
+  test.each(["keep this draft", "", "/review saved draft"])(
+    `unknown catalog keeps native Enter/no-op and draft before later profiles=${profiles}: %j`,
+    async (text) => {
+      const state = await fixture({ profiles, held: true })
+      try {
+        if (text) await state.setup.mockInput.typeText(text)
+        if (text.startsWith("/")) state.setup.mockInput.pressEscape()
+        // Native Textarea Enter double-defers the IME submit. Complete those zero-delay callbacks BEFORE
+        // releasing the catalog, rather than letting a late callback look like an automatic held-send replay.
+        jest.useFakeTimers()
+        try {
+          ;(state.setup.renderer.currentFocusedRenderable as TextareaRenderable).submit()
+          jest.advanceTimersByTime(0)
+          await Promise.resolve()
+          jest.advanceTimersByTime(0)
+          await Promise.resolve()
+        } finally {
+          jest.useRealTimers()
+        }
+        await state.setup.renderOnce()
+        expect(state.changes).toEqual([])
+        expect(state.setup.captureCharFrame()).not.toContain("Agent catalog loading")
+        expect(state.setup.captureCharFrame()).not.toContain("Agent not found")
+        expect(state.setup.captureCharFrame()).not.toContain("old · not found")
+        expect(state.setup.captureCharFrame()).not.toContain("loading/unavailable")
+        state.release()
+        await state.setup.waitForFrame((frame) => frame.includes(profiles ? "old:first" : "Build"))
+        expect(state.changes).toEqual([])
+        expect((state.setup.renderer.currentFocusedRenderable as TextareaRenderable).plainText).toBe(text)
+      } finally {
+        state.release()
+        await state.setup[Symbol.asyncDispose]()
+      }
+    },
+  )
+
+  test(`unknown catalog keeps native Compact without an agent switch, later profiles=${profiles}`, async () => {
+    const state = await fixture({ profiles, held: true })
+    try {
+      await state.setup.mockInput.typeText("/compact")
+      await state.setup.waitForFrame((frame) => frame.includes("Compact session"))
+      state.setup.mockInput.pressEnter()
+      await state.sent
+      expect(state.changes.filter((change) => change.type === "compact")).toHaveLength(1)
+      expect(state.changes.filter((change) => change.type === "agent" || change.type === "prompt")).toEqual([])
+      expect(state.setup.captureCharFrame()).not.toContain("Agent catalog loading")
+      state.release()
+      await state.setup.waitForFrame((frame) => frame.includes(profiles ? "old:first" : "Build"))
+      expect(state.changes.filter((change) => change.type === "compact")).toHaveLength(1)
+    } finally {
+      state.release()
+      await state.setup[Symbol.asyncDispose]()
+    }
+  })
+}
 
 test.each([40, 100])("missing identity remains visible before submission at %i columns", async (width) => {
   const state = await fixture({ profiles: true, missing: true, width })

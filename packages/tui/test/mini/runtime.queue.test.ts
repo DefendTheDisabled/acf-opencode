@@ -12,10 +12,10 @@ function runPromptQueue(input: Omit<QueueInput, "admit" | "settle"> & Partial<Pi
 }
 
 describe("run runtime queue", () => {
-  test("selection refusal does not queue initial or entered input and catalog recovery never replays it", async () => {
+  test("a known missing saved identity refuses input without a later automatic replay", async () => {
     const ui = createFooterApiFixture()
     const calls: string[] = []
-    let problem: string | undefined = "Agent catalog loading or unavailable: old"
+    let problem: string | undefined = "Agent not found: old"
     const task = runPromptQueue({
       footer: ui.api,
       initialInput: "initial draft",
@@ -32,7 +32,7 @@ describe("run runtime queue", () => {
     await task
     expect(ui.events).toContainEqual({
       type: "stream.patch",
-      patch: { status: "Agent catalog loading or unavailable: old" },
+      patch: { status: "Agent not found: old" },
     })
   })
   test("ignores empty prompts", async () => {
