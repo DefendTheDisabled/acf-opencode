@@ -17,6 +17,8 @@ import { normalizeAgentList } from "@/runtime/server/global-sync/utils"
 import { useServerSDK } from "@/runtime/server/client"
 import { ScopedKey, type ServerScope } from "@/runtime/server/scope"
 import { useConfiguredModel } from "./configured"
+import { resolveSavedAgent, roleProfiles } from "@opencode/client/saved-agent"
+import { preferredModel, ProfileSelectionError } from "@opencode/client/profile-selection"
 
 const ModelKeySchema = Schema.Struct({
   providerID: Schema.String,
@@ -92,11 +94,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     const id = createMemo(() => params.id || undefined)
 
-    const list = createMemo(() =>
-      normalizeAgentList(data.location.agent.list({ directory: sdk().directory }) ?? []).filter(
-        (item) => item.mode !== "subagent" && !item.hidden,
-      ),
-    )
+    const catalog = createMemo(() => {
+      const items = data.location.agent.list({ directory: sdk().directory })
+      return items === undefined ? undefined : normalizeAgentList(items)
+    })
+    const list = createMemo(() => (catalog() ?? []).filter((item) => item.mode !== "subagent" && !item.hidden))
 
     createEffect(() => {
       if (serverSDK.connection.status() !== "connected") return
@@ -212,10 +214,27 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       return session ? data.session.get(session) : undefined
     }
 
+    // Native agent.set writes choices; model-write actor snapshots alone are not agent intent.
+    const agentChoice = (draft: State | undefined) =>
+      roleProfiles(catalog()) && draft?.choices === undefined ? undefined : draft?.agent
+    const agentResolution = () => {
+      return resolveSavedAgent({
+        catalog: catalog(),
+        session: durable(),
+        choice: agentChoice(scope()),
+        // Web has no CP-104 Interlink exception; preserve its native off path.
+        interlink: false,
+      })
+    }
     const agent = {
       list,
       visible: agentsVisible,
+      roleProfiles: () => roleProfiles(catalog()),
+      resolution: agentResolution,
       current() {
+        const saved = agentResolution()
+        if (saved.state === "ready") return saved.agent
+        if (saved.state === "blocked") return
         return pickAgent(scope()?.agent ?? durable()?.agent ?? (agentsVisible() ? store.current : "build"))
       },
       set(name: string | undefined) {
@@ -336,13 +355,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const selected = () => {
       const draft = scope()
 
-      if (draft?.model && validModel(draft.model)) return draft.variant
+      if (draft?.model && (agent.roleProfiles() || validModel(draft.model))) return draft.variant
       const session = durable()
 
       if (session?.agent && session.agent !== agent.current()?.name) return
       const value = session?.model
 
-      if (value && validModel({ providerID: value.providerID, modelID: value.id })) return value.variant ?? null
+      if (value && (agent.roleProfiles() || validModel({ providerID: value.providerID, modelID: value.id })))
+        return value.variant ?? null
     }
 
     const snapshot = () => {
@@ -358,7 +378,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const write = (next: Partial<State>) => {
       const state = {
         ...scope(),
-        agent: agent.current()?.name,
+        // Preserve native off-path snapshots; feature-on model writes do not create a new agent choice.
+        ...(agent.roleProfiles() ? {} : { agent: agent.current()?.name }),
         ...next,
       } satisfies State
 
@@ -408,7 +429,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       pending.delete(sessionID)
       const draft = saved.session[sessionID]
 
-      if (id() !== sessionID || !draft || !sameSelection(draft, expected)) return
+      if (
+        id() !== sessionID ||
+        !draft ||
+        !sameSelection({ ...draft, agent: agentChoice(draft) ?? session.agent }, expected)
+      )
+        return
       setSaved("session", sessionID, { agent: undefined, model: undefined, variant: undefined })
     }
 
@@ -426,6 +452,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       key,
       preview,
       current,
+      error() {
+        try {
+          resolveVariant()
+        } catch (error) {
+          if (!(error instanceof ProfileSelectionError)) throw error
+          return error.message
+        }
+      },
       recent,
       favorite: { list: favorite, toggle: models.favorite.toggle },
       list: models.list,
@@ -460,12 +494,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (item && !validModel(item)) return
           const previous = current()
           const same = item && previous?.provider.id === item.providerID && previous.id === item.modelID
-          write({ model: item, variant: same ? (model.variant.current() ?? null) : undefined })
+          // A failed implicit default is not an explicit native default (null).
+          write({ model: item, variant: same && !model.error() ? (model.variant.current() ?? null) : undefined })
 
           if (!item) return
 
           // A session draft owns its variant even when preferences change in another session.
-          if (id() && !same) write({ variant: model.variant.current() ?? null })
+          if (id() && !same && !model.error()) write({ variant: model.variant.current() ?? null })
           models.setVisibility(item, true)
 
           if (!options?.recent) return
@@ -482,15 +517,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         configured,
         selected,
         current(item?: ModelKey) {
-          const model = item ? models.find(item) : current()
-          const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
-
-          return resolveModelVariant({
-            variants: Object.keys(model?.variants ?? {}),
-            selected: same ? this.selected() : undefined,
-            configured: configured(model),
-            preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
-          })
+          try {
+            return resolveVariant(item)
+          } catch (error) {
+            if (!(error instanceof ProfileSelectionError)) throw error
+          }
         },
         list() {
           const item = current()
@@ -521,6 +552,35 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           )
         },
       },
+    }
+
+    function resolveVariant(item?: ModelKey) {
+      const model = item ? models.find(item) : current()
+      const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
+      const explicit = same ? selected() : undefined
+      const preferred = model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined
+      if (agent.roleProfiles()) {
+        if (explicit === null) return
+        if (explicit !== undefined) return explicit
+      }
+      if (agent.roleProfiles() && model) {
+        const value = preferredModel(
+          agent.current(),
+          { providerID: model.provider.id, id: model.id },
+          {
+            saved: preferred,
+            fallback: configured(model),
+            variants: Object.keys(model.variants ?? {}),
+          },
+        ).variant
+        return value === "default" ? undefined : value
+      }
+      return resolveModelVariant({
+        variants: Object.keys(model?.variants ?? {}),
+        selected: explicit,
+        configured: configured(model),
+        preferred,
+      })
     }
 
     const result = {
@@ -587,5 +647,5 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   },
 })
 
-export type ModelSelection = Omit<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview"> &
-  Partial<Pick<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview">>
+export type ModelSelection = Omit<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview" | "error"> &
+  Partial<Pick<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview" | "error">>

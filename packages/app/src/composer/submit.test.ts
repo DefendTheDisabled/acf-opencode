@@ -176,6 +176,65 @@ function session(input: {
 }
 
 describe("Composer submission", () => {
+  test.each(["ordinary input", "", "/review command", "/btw side question"])(
+    "blocked saved identity retains %j with no switches, admission, command, or held replay",
+    async (text) => {
+      const state = createMemoryComposerState({ prompt: text }).capture()
+      const calls: string[] = []
+      const notices: string[] = []
+      const current = controls()
+      current.agents.current = "retired"
+      current.agents.resolution = { state: "blocked", id: "retired", reason: "catalog-unavailable" }
+      const adapter = active(state, session({ calls, command: async () => void calls.push("command") }), () => current)
+      const submit = submitInput(
+        adapter,
+        { missingSelection() {}, unqueueable() {}, failed: (_kind, error) => notices.push(String(error)) },
+        "normal",
+        () => [{ name: "review" }],
+        [],
+        (value) => (value.startsWith("/btw") ? () => void calls.push("btw") : undefined),
+      )
+      await submit.submit(new Event("submit"))
+      expect(submit.held()).toBe(false)
+      expect(calls).toEqual([])
+      expect(
+        state
+          .current()
+          .map((part) => ("content" in part ? part.content : ""))
+          .join(""),
+      ).toBe(text)
+      expect(notices[0]).toContain("catalog loading or unavailable: retired")
+      current.agents.resolution = { state: "native" }
+      await Promise.resolve()
+      expect(calls).toEqual([])
+    },
+  )
+
+  test("unsupported implicit profile effort refuses before optimistic admission", async () => {
+    const state = createMemoryComposerState({ prompt: "keep draft" }).capture()
+    const calls: string[] = []
+    const current = controls()
+    current.model.selection = { ...selection, error: () => "Model test/model does not support effort max" }
+    const submit = submitInput(active(state, session({ calls }), () => current))
+    await submit.submit(new Event("submit"))
+    expect(calls).toEqual([])
+    expect(state.current()).toMatchObject([{ content: "keep draft" }])
+  })
+
+  test("known-on saved-session model/config loading returns immediately instead of using native held-send replay", async () => {
+    const state = createMemoryComposerState({ prompt: "keep this draft" }).capture()
+    const calls: string[] = []
+    const current = controls()
+    current.agents.available[0].roleProfiles = true
+    current.model.loading = true
+    const submit = submitInput(active(state, session({ calls }), () => current))
+    await submit.submit(new Event("submit"))
+    expect(submit.held()).toBe(false)
+    current.model.loading = false
+    await Promise.resolve()
+    expect(calls).toEqual([])
+    expect(state.current()).toMatchObject([{ content: "keep this draft" }])
+  })
   test.each(["steer", "queue"] as const)(
     "sends only the selected quote as a %s, including its comment mentions, without clearing the draft",
     async (delivery) => {
