@@ -189,6 +189,46 @@ export const notice = {
       ? `Task ${task} is closed: its recipient can no longer use Interlink, so it cannot return it.`
       : `Task ${task} is closed: its recipient session now runs agent "${agent}", which cannot use Interlink, so it cannot return the task.`,
   withdrawn: (task: string) => `Task ${task} was withdrawn by the user before its recipient read it.`,
+  /**
+   * A recipient's turn ended in failure (ISC 517): one notice to each sender with open tasks there, or messages that
+   * turn read or left waiting. Tasks stay open.
+   */
+  failed: (input: {
+    readonly recipient: string
+    readonly error: string
+    readonly tasks: readonly string[]
+    readonly messages: readonly string[]
+  }) =>
+    [
+      `The last turn of session ${input.recipient} ended with an error: "${input.error}".`,
+      ...(input.tasks.length === 0
+        ? []
+        : input.tasks.length === 1
+          ? [
+              `Your task ${input.tasks[0]} stays open with it: that session takes it up when it next runs, and you may cancel it or send it elsewhere.`,
+            ]
+          : [
+              `Your tasks ${input.tasks.join(", ")} stay open with it: that session takes them up when it next runs, and you may cancel them or send them elsewhere.`,
+            ]),
+      ...(input.messages.length === 0
+        ? []
+        : input.messages.length === 1
+          ? [`Your message ${input.messages[0]} reached that turn or is waiting for it.`]
+          : [`Your messages ${input.messages.join(", ")} reached that turn or are waiting for it.`]),
+    ].join(" "),
+}
+
+/** A stored provider error as shown to a model: its status and message on one line, cut to 300 characters. */
+export const providerError = (error: { readonly message: string; readonly status?: number }) => {
+  const line = `${error.status === undefined ? "" : `${error.status} `}${error.message}`.replace(/\s+/g, " ").trim()
+  return line.length > 300 ? `${line.slice(0, 299)}…` : line
+}
+
+/** What `session_status` says of a session the provider is troubling (2.7, ISC 517). */
+export const trouble = {
+  retrying: (attempt: number, at: number, error: string) =>
+    `retrying after a provider error (attempt ${attempt}, next try at ${localTime(at)}): "${error}"`,
+  failed: (error: string) => `failed: its last turn ended with an error: "${error}"`,
 }
 
 export const receipt = {
@@ -196,6 +236,9 @@ export const receipt = {
     `Accepted ${kind} ${id} for ${recipient}. This confirms the input was accepted, not that it was read.`,
   /** The admission woke a recipient that had no running execution (CP-ocp-103 §2.5). */
   started: "The recipient was idle; this woke it.",
+  /** The recipient is running but waiting to retry its provider (ISC 517). */
+  retrying: (attempt: number, at: number, error: string) =>
+    `The recipient is retrying after a provider error (attempt ${attempt}, next try at ${localTime(at)}): "${error}".`,
   closed: (task: string) => `It closed task ${task}.`,
   asMessage: (task: string) => `Task ${task} was already closed, so this was delivered as a message citing it.`,
   cancelled: (task: string) => `Task ${task} is cancelled.`,

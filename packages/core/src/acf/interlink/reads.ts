@@ -36,6 +36,7 @@ import {
   type View,
   type NativeCall,
   type Interface,
+  type Retrying,
 } from "./contract.js"
 import type { InterlinkBase } from "./base.js"
 import type { InterlinkRows } from "./rows.js"
@@ -532,7 +533,68 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       return field(part.state.input, "prompt")
     })
 
+    // ---- §2.7 a recipient's provider trouble (ISC 517) -----------------------------------------------------------
+
+    /** One stored `SessionError.Error`'s shown fields, by JSON path into the row's data. */
+    const errorAt = (path: string) => ({
+      type: sql<string | null>`json_extract(${SessionMessageTable.data}, ${`${path}.type`})`,
+      message: sql<string | null>`json_extract(${SessionMessageTable.data}, ${`${path}.message`})`,
+      status: sql<number | null>`json_extract(${SessionMessageTable.data}, ${`${path}.status`})`,
+    })
+
+    const errorOf = (found: { type: string | null; message: string | null; status: number | null }) =>
+      found.type === null || found.message === null
+        ? undefined
+        : {
+            type: found.type,
+            message: found.message,
+            ...(typeof found.status === "number" ? { status: found.status } : {}),
+          }
+
+    /**
+     * The latest assistant row's `retry`, which native sets before each retry wait and clears when the turn moves on
+     * or ends (`message-updater.ts:59-66, 425-433`). Read only while the session runs: an idle one is not waiting.
+     */
+    const retrying: Interface["retrying"] = Effect.fnUntraced(function* (sessionID) {
+      if (!(yield* execution.isActive(sessionID))) return undefined
+      const found = yield* db
+        .select({
+          attempt: sql<number | null>`json_extract(${SessionMessageTable.data}, '$.retry.attempt')`,
+          at: sql<number | null>`json_extract(${SessionMessageTable.data}, '$.retry.at')`,
+          ...errorAt("$.retry.error"),
+        })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "assistant")))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      const error = found === undefined ? undefined : errorOf(found)
+      if (found === undefined || typeof found.attempt !== "number" || typeof found.at !== "number" || !error)
+        return undefined
+      return { attempt: found.attempt, at: found.at, error } satisfies Retrying
+    })
+
+    /** The error on the session's latest idle marker, when that turn's outcome was `failed` (`message-updater.ts:69-82`). */
+    const failure: Interface["failure"] = Effect.fnUntraced(function* (sessionID) {
+      const found = yield* db
+        .select({
+          outcome: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.outcome')`,
+          ...errorAt("$.error"),
+        })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "idle")))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      if (found?.outcome !== "failed") return undefined
+      return errorOf(found) ?? { type: "unknown", message: "no error was recorded" }
+    })
+
     return {
+      retrying,
+      failure,
       loaded,
       readIdentity,
       located,
