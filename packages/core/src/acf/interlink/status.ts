@@ -5,6 +5,7 @@ import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { SessionSchema } from "../../session/schema.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { AcfInterlink } from "./service.js"
+import { InterlinkText } from "./text.js"
 
 // `session_status` (CP-ocp-103 §2.7): live state, read-only. It writes no row, admits no input and wakes no session.
 // Every list has a fixed cap and says how many it left out; there is no paging and no history browsing.
@@ -131,6 +132,25 @@ const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessio
   ]
 })
 
+/**
+ * A session's state as shown: running, with any provider retry wait native records; stopped; failed, with the error
+ * that ended its last turn; or idle (ISC 517). Reads only for a running or failed session.
+ */
+const condition = Effect.fnUntraced(function* (service: AcfInterlink.Interface, session: Session, running: boolean) {
+  if (running) {
+    const retry = yield* service.retrying(session.id)
+    return retry === undefined
+      ? "running"
+      : `running · ${InterlinkText.trouble.retrying(retry.attempt, retry.at, InterlinkText.providerError(retry.error))}`
+  }
+  if (session.outcome === "interrupted") return "stopped"
+  if (session.outcome !== "failed") return "idle"
+  const error = yield* service.failure(session.id)
+  return InterlinkText.trouble.failed(
+    error === undefined ? "no error was recorded" : InterlinkText.providerError(error),
+  )
+})
+
 const one = Effect.fnUntraced(function* (
   service: AcfInterlink.Interface,
   caller: Caller,
@@ -146,7 +166,7 @@ const one = Effect.fnUntraced(function* (
       : yield* reach(service, caller, session)
   if (seen === undefined) return [`${id}: not visible`]
   const off = "off" in seen && seen.off ? " · Interlink is off in its project" : ""
-  const state = running.has(session.id) ? "running" : session.outcome === "interrupted" ? "stopped" : "idle"
+  const state = yield* condition(service, session, running.has(session.id))
   const view = yield* service.view(session.id, { limit: OPEN_LIMIT })
   return [
     `${InterlinkIdentity.label(seen.identity)} · ${state} · last activity ${ago(now, updated(session))}${off}${session.parentID === undefined ? "" : ` · subagent of ${session.parentID}`}`,
@@ -177,9 +197,10 @@ const active = Effect.fnUntraced(function* (
   if (input.project !== undefined && project === undefined) return [`No project ${input.project}.`]
   const inProject = (session: Session) => project === undefined || session.projectID === project.id
   /** The session's line, or undefined when the caller may not contact it. */
-  const describe = Effect.fnUntraced(function* (session: Session, state: string) {
+  const describe = Effect.fnUntraced(function* (session: Session, running: boolean) {
     const seen = yield* reach(service, caller, session)
     if (seen === undefined || seen.off) return undefined
+    const state = yield* condition(service, session, running)
     const identity = seen.identity
     // An unknown profile is shown with its reason. A loaded project whose plugin or configuration scan is incomplete
     // (CP-102's inventory guard) reads catalog-unavailable: told apart from a cold one, which is never loaded here.
@@ -199,7 +220,7 @@ const active = Effect.fnUntraced(function* (
     (session) => session.parentID === undefined && session.id !== caller.sessionID && inProject(session),
   )
   const runningIDs = new Set(running.map((session) => session.id))
-  const runningLines = yield* Effect.forEach(running, (session) => describe(session, "running"))
+  const runningLines = yield* Effect.forEach(running, (session) => describe(session, true))
   // Then at most IDLE_CANDIDATES top-level rows, newest first; running roots take slots and are skipped.
   const candidates = yield* service.roots({
     ...(project === undefined ? {} : { project: project.id }),
@@ -209,7 +230,7 @@ const active = Effect.fnUntraced(function* (
   for (const session of candidates) {
     if (idle.length >= IDLE_LIMIT) break
     if (runningIDs.has(session.id) || session.id === caller.sessionID || session.parentID !== undefined) continue
-    const line = yield* describe(session, "idle")
+    const line = yield* describe(session, false)
     if (line !== undefined) idle.push(line)
   }
   const shown = runningLines.filter((line) => line !== undefined)

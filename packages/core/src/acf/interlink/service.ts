@@ -74,6 +74,7 @@ const watched = [
   SessionEvent.RevertEvent.Committed,
   SessionEvent.AgentSelected,
   Agent.Event.Updated,
+  SessionEvent.Execution.Failed,
 ] as const
 
 const make = (settings: Settings) =>
@@ -109,6 +110,8 @@ const make = (settings: Settings) =>
     const finished = readPart.finished
     const measurements = readPart.measurements
     const text = readPart.text
+    const retrying = readPart.retrying
+    const failure = readPart.failure
     const deliver = sendPart.deliver
     const answer = sendPart.answer
     const cancel = sendPart.cancel
@@ -120,6 +123,7 @@ const make = (settings: Settings) =>
     const reconcile = lifePart.reconcile
     const deleted = lifePart.deleted
     const withdrawn = lifePart.withdrawn
+    const failed = lifePart.failed
     const captureStop = lifePart.captureStop
     const boot = lifePart.boot
     const loadedHolders = lifePart.loadedHolders
@@ -151,6 +155,10 @@ const make = (settings: Settings) =>
           return
         }
         if (event.type === SessionEvent.AgentSelected.type) return yield* replyTool(event.data.sessionID)
+        if (event.type === SessionEvent.Execution.Failed.type) {
+          // A turn ended in failure (ISC 517): its idle marker is this event's row, at this event's sequence.
+          return yield* failed(event.data.sessionID, { seq: event.durable.seq, error: event.data.error })
+        }
         // Agent definitions or plugins changed in some Location: check holders whose Location is loaded.
         yield* loadedHolders
       }).pipe(
@@ -214,6 +222,8 @@ const make = (settings: Settings) =>
       finished,
       measurements,
       text,
+      retrying,
+      failure,
       counted: gates,
       replyTool,
       reconcile,
@@ -259,6 +269,8 @@ const disabled = Effect.gen(function* () {
     finished: () => none([]),
     measurements: () => none([]),
     text: () => none(undefined),
+    retrying: () => none(undefined),
+    failure: () => none(undefined),
     counted: (_input, _ask, send) => send(false),
     replyTool: () => Effect.void,
     reconcile: () => none([]),

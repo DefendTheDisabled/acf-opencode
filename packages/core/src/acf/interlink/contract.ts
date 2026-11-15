@@ -2,6 +2,7 @@
 
 import { Effect, Schema } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import type { SessionError } from "@opencode/schema/session-error"
 import { Agent } from "../../agent.js"
 import { Database } from "../../database/database.js"
 import { Location } from "../../location.js"
@@ -66,6 +67,13 @@ export interface DeliverInput {
   readonly delivery?: SessionInbox.Delivery
   /** A caller's message citing its own open task is a follow-up (§2.12). */
   readonly followup?: boolean
+}
+
+/** Native's retry record, `retry: { attempt, at, error }` on the assistant row; `at` is the next attempt, in ms. */
+export interface Retrying {
+  readonly attempt: number
+  readonly at: number
+  readonly error: SessionError.Error
 }
 
 export interface Receipt {
@@ -286,6 +294,13 @@ export interface Interface {
   readonly measurements: () => Effect.Effect<readonly Measurement[]>
   /** The exact text of a task's prompt or return, from a named retained source, or undefined when none remains. */
   readonly text: (id: ID) => Effect.Effect<string | undefined>
+  /**
+   * A running session's current provider retry wait, from native's own record on its latest assistant row (cleared
+   * when the turn moves on); undefined when it is not running or not waiting (2.7, ISC 517).
+   */
+  readonly retrying: (sessionID: SessionID) => Effect.Effect<Retrying | undefined>
+  /** The error that ended a session's last turn, when that turn failed; read from its latest idle marker (2.7). */
+  readonly failure: (sessionID: SessionID) => Effect.Effect<SessionError.Error | undefined>
   /**
    * §2.13 counted gates for one send, in order: the per-turn limit, a rejected-turn latch, a pending reset ask and
    * the pair limit, whose reset ask `ask` raises. `send` runs only after they pass, told whether that ask was raised;

@@ -1,9 +1,11 @@
 export * as InterlinkLifecycle from "./lifecycle.js"
 
-import { and, asc, eq, inArray, sql } from "drizzle-orm"
+import { and, asc, eq, gt, inArray, lt, lte, or, sql } from "drizzle-orm"
 import { Cause, Duration, Effect, Fiber, Option } from "effect"
+import type { SessionError } from "@opencode/schema/session-error"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionNotice } from "../../session/notice.js"
+import { SessionMessageTable } from "../../session/sql.js"
 import { InterlinkSql } from "./sql.js"
 import { InterlinkText } from "./text.js"
 import {
@@ -387,6 +389,86 @@ export const make = (
 
     // ---- §2.8 Stop capture ---------------------------------------------------------------------------------------
 
+    // ---- §2.8 a recipient's turn ends in failure (ISC 517) -----------------------------------------------------
+
+    /**
+     * After native `Execution.Failed` commits: each sender with an open task held by the session, or a message that
+     * the failed turn read or left waiting, is told once, in one notice. Tasks stay open (tasks survive errors); a
+     * return closed its task and is not named. The notice wakes the sender unless the sender's own last turn failed
+     * too, so two peers on a failing provider do not wake each other in a loop. Read first (ISC 308): a session with
+     * no Interlink row costs one indexed read.
+     */
+    const failed = Effect.fn("AcfInterlink.failed")(function* (
+      sessionID: SessionID,
+      failure: { readonly seq: number; readonly error: SessionError.Error },
+    ) {
+      if (!state.ready) return
+      if (!(yield* touches(Table.recipient_session, sessionID))) return
+      // The failed turn runs from the session's previous idle marker to this one, which sits at the event's sequence.
+      const previous = yield* db
+        .select({ seq: sql<number | null>`max(${SessionMessageTable.seq})` })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, "idle"),
+            lt(SessionMessageTable.seq, failure.seq),
+          ),
+        )
+        .get()
+        .pipe(Effect.orDie)
+      const since = previous?.seq ?? 0
+      const items = yield* db
+        .select({ id: Table.id, kind: Table.kind, sender: Table.sender_session })
+        .from(Table)
+        .where(
+          and(
+            eq(Table.recipient_session, sessionID),
+            or(
+              and(eq(Table.kind, "task"), eq(Table.state, OPEN)),
+              and(
+                eq(Table.kind, "message"),
+                or(
+                  inArray(Table.admitted, live),
+                  and(eq(Table.admitted, "read"), gt(Table.read_seq, since), lte(Table.read_seq, failure.seq)),
+                ),
+              ),
+            ),
+          ),
+        )
+        .orderBy(asc(Table.time_created), asc(Table.id))
+        .all()
+        .pipe(Effect.orDie)
+      const senders = new Map<SessionID, { tasks: ID[]; messages: ID[] }>()
+      for (const item of items) {
+        if (item.sender === null) continue
+        const group = senders.get(item.sender) ?? { tasks: [], messages: [] }
+        if (item.kind === "task") group.tasks.push(item.id)
+        if (item.kind === "message") group.messages.push(item.id)
+        senders.set(item.sender, group)
+      }
+      const error = InterlinkText.providerError(failure.error)
+      // One notice per sender per failure, by grouping. No key guards a second handling: the committed stream delivers
+      // each event once and nothing replays it (a notice lost to a crash is an accepted residual, §9).
+      const decided: Notified[] = []
+      for (const [sender, group] of senders) {
+        const first = group.tasks[0] ?? group.messages[0]
+        if (first === undefined) continue
+        const session = yield* store.get(sender)
+        if (session === undefined) continue
+        const id = yield* notice({
+          kind: "failed",
+          recipient: sender,
+          task: first,
+          text: InterlinkText.notice.failed({ recipient: sessionID, error, ...group }),
+          passive: session.outcome === "failed",
+          bare: true,
+        })
+        decided.push({ recipient: sender, id })
+      }
+      yield* admitAll(decided)
+    })
+
     const captureStop: Interface["captureStop"] = Effect.fn("AcfInterlink.captureStop")(function* (sessionID) {
       if (!state.ready) return undefined
       const held = yield* db
@@ -585,6 +667,7 @@ export const make = (
       reconcile,
       deleted,
       withdrawn,
+      failed,
       captureStop,
       stage,
       started,
