@@ -300,6 +300,7 @@ export const Plugin = {
         title: `Interlink ${receipt.kind} → ${label}`,
         text: [
           InterlinkText.receipt.accepted(receipt.kind, receipt.id, label),
+          ...(receipt.started ? [InterlinkText.receipt.started] : []),
           ...(extra === undefined ? [] : [extra]),
         ].join("\n"),
         sessions: [sender, receipt.recipient],

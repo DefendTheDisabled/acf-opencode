@@ -75,6 +75,8 @@ export interface Receipt {
   readonly task?: ID
   /** For a return: whether it closed its task, or was delivered as a message because the task was already closed. */
   readonly closed?: boolean
+  /** This call's admission woke its recipient, which had no running execution: the send started it (§2.5). */
+  readonly started?: true
   readonly state: InterlinkSql.Admitted
   /** Whether this call reconciled to a row an earlier execution of the same call wrote. */
   readonly repeated: boolean
