@@ -1397,8 +1397,8 @@ effect: (ctx) =>
 
 The initial `decision` is OpenCode's policy, so hooks may make a normally terminal provider failure retryable or veto a
 proposed retry. Multiple hooks run in registration order and later hooks see the current decision. In standard mode the built-in maximum
-attempt count remains a hard limit. With [persistent retry](/retry), incomplete-response limits and the outage-time budget stop
-before the hook; vouched usage-limit waits have no policy cutoff. `attempt` is the physical attempt being proposed; the initial request is attempt `1`,
+attempt count remains a hard limit. With [persistent retry](/retry), incomplete-response limits, the outage lane's eight retries per
+outage streak (hook-made retries included) and the outage-time budget stop before the hook; vouched usage-limit waits have no policy cutoff. `attempt` is the physical attempt being proposed; the initial request is attempt `1`,
 so the first retry is attempt `2`. Invalid delays (`NaN`, infinity, or negative values) fall back to the computed delay.
 Context-overflow recovery remains separate because it compacts the conversation instead of retrying the same request.
 
