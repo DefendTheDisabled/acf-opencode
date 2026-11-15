@@ -5,7 +5,7 @@
 // OFF and no-model-rule paths keep their native input. Through the real graph (harness.ts); no provider is called.
 import { beforeEach, describe, expect, spyOn } from "bun:test"
 import { Database as Native } from "bun:sqlite"
-import { Effect, Exit, Fiber, RcMap } from "effect"
+import { Effect, Exit, Fiber, Option, RcMap } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { ProfileIdentity } from "@opencode/core/acf/profiles/identity"
@@ -29,6 +29,7 @@ import {
   location,
   metadata,
   party,
+  pendingAsks,
   ref,
   reply,
   scope,
@@ -144,6 +145,15 @@ const task = (from: Party, sessionID: string, prompt = "do it") =>
 const start = (from: Party, project: string, agent: string, extra: Record<string, unknown> = {}) =>
   call(from, "interlink", { kind: "task", target_project: project, agent, prompt: "work", ...extra })
 
+/** A call that must finish without raising an ask: one waiting on an ask would never finish on its own. */
+const beforeAnyAsk = <A, E, R>(body: Effect.Effect<A, E, R>) =>
+  body.pipe(
+    Effect.timeoutOption("5 seconds"),
+    Effect.flatMap((result) =>
+      Option.isSome(result) ? Effect.succeed(result.value) : Effect.die(new Error("the call waited on an ask")),
+    ),
+  )
+
 const cannotReturn = (
   result: { readonly status: string; readonly output?: unknown; readonly error?: { readonly message?: string } },
   label: string,
@@ -222,6 +232,10 @@ describe("an existing recipient is judged on its selected model (C-3 at D-21)", 
         )
         const a = yield* party(where, "principal")
         const sessions = yield* Session.Service
+        // Refused before the caller is asked anything: a call that raised an ask would block here and time out.
+        const n = yield* recipient(where, "otherDenied", "test/other")
+        cannotReturn(yield* beforeAnyAsk(task(a, n.id, "never asked")), n.id)
+        expect(yield* pendingAsks(a.scoped)).toEqual([])
         const b = yield* recipient(where, "otherDenied", "test/parent")
         const moving = yield* task(a, b.id, "moving").pipe(Effect.forkChild)
         const ask = yield* asked(a.scoped, "interlink")
@@ -312,6 +326,16 @@ describe("a new session is judged on exactly the model start creates it with (C-
           const a = yield* party(yield* location(home, ruled(asking)), "principal")
           yield* party(yield* location(other, ruled()), "principal")
           const sessions = yield* Session.Service
+          // The noReturnTool refusal still comes before the caller is asked anything, on both new-target paths.
+          cannotReturn(
+            yield* beforeAnyAsk(start(a, other, "profiledOtherDenied", { model_profile: "two" })),
+            "agent profiledOtherDenied",
+          )
+          cannotReturn(
+            yield* beforeAnyAsk(start(a, other, "otherDenied", { model: "test/other" })),
+            "agent otherDenied",
+          )
+          expect(yield* pendingAsks(a.scoped)).toEqual([])
           const pending = yield* start(a, other, "parentDenied", { model: "test/other" }).pipe(Effect.forkChild)
           yield* reply(a.scoped, (yield* asked(a.scoped, "interlink")).id, "once")
           const accepted = yield* Fiber.join(pending)
