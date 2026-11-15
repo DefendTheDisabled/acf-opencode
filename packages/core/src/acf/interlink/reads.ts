@@ -1,7 +1,7 @@
 export * as InterlinkReads from "./reads.js"
 
 import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm"
-import { DateTime, Effect, Option, RcMap } from "effect"
+import { Cause, DateTime, Effect, Option, RcMap } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Database } from "../../database/database.js"
@@ -20,6 +20,7 @@ import { SessionHistory } from "../../session/history.js"
 import { SessionMessageTable, SessionPartTable } from "../../session/sql.js"
 import { SessionStore } from "../../session/store.js"
 import { Tool } from "../../tool.js"
+import { ProfileAgent } from "../profiles/agent.js"
 import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
@@ -44,6 +45,23 @@ import type { InterlinkRows } from "./rows.js"
 // Identity, discovery and status reads: the sender (P-1), targets in their own Location (P-2/P-3), native
 // subagent work and calls, session lists, and the `session_status` data. One of the AcfInterlink service's parts
 // (CP-ocp-103); service.ts composes them.
+
+/**
+ * CP-ocp-102 C-3 (ISC 548): whether one of this agent's model rules can change `interlink`'s whole-tool availability,
+ * an in-memory read of the definition. The tool is direct (`codemode: false`), so only its own action matters. Where
+ * no agent's rules can, reachability and the model-switch watch (plugin.ts) stay native and read nothing more.
+ */
+export const modelRuled = (definition: Agent.Info) =>
+  definition.roleProfiles === true && ProfileAgent.needsModelRules(definition, InterlinkText.action)
+
+/** D-21's answer, with the selected model it was judged on when a model rule concerning Interlink applied. */
+export interface Reach {
+  readonly reachable: boolean
+  readonly model?: Model.Ref
+}
+
+const decided = (reachable: boolean, model?: Model.Ref): Reach =>
+  model === undefined ? { reachable } : { reachable, model }
 
 export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
   Effect.gen(function* () {
@@ -112,16 +130,61 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       )
     })
 
-    const reachable: Interface["reachable"] = Effect.fn("AcfInterlink.reachable")(function* (session) {
+    /** D-21's exact whole-tool check: whether `interlink` is wholly available under these rules. */
+    const shows = (rules: Permission.Ruleset) =>
+      Effect.gen(function* () {
+        const snapshot = yield* (yield* Tool.Service).snapshot(rules)
+        return snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
+      })
+
+    /**
+     * The rules `interlink`'s whole-tool availability is judged under for `model`: CP-102's central rule function
+     * (`ProfileAgent.permissions`: native prefix, that model's rules, then the session's), the one the selected-model
+     * tool snapshot and the call-time check both use; with no model, the native rules.
+     */
+    const turnRules = (definition: Agent.Info, model: Model.Ref | undefined, session?: Permission.Ruleset) =>
+      model === undefined
+        ? Permission.merge(definition.permissions, session ?? [])
+        : ProfileAgent.permissions(definition, model, session)
+
+    /**
+     * An existing recipient's selected model, as P-2 reads it (`ProfileIdentity.read`): the session's model, else the
+     * agent's native selection from the Location's own model catalog, which this activated scope must provide. A
+     * selection, never a served model.
+     */
+    const selectedOf = Effect.fnUntraced(function* (session: SessionSchema.Info, definition: Agent.Info) {
+      if (session.model !== undefined) return session.model
+      return yield* ProfileIdentity.selected(definition, yield* Model.Service)
+    })
+
+    /**
+     * D-21 for an existing recipient, in its own (already loaded) Location. Once one of its agent's model rules
+     * concerns Interlink (C-3), the answer is whole-tool availability under its selected model's rules, and `model`
+     * names that model, so a close can say which model cannot use Interlink (OE-01, ISC 551 C3).
+     */
+    const reach = Effect.fn("AcfInterlink.reach")(function* (session: SessionSchema.Info) {
       return yield* located(session, (agent) =>
-        agent === undefined
-          ? Effect.succeed(false)
-          : Effect.gen(function* () {
-              const snapshot = yield* (yield* Tool.Service).snapshot(
-                Permission.merge(agent.permissions, session.permissions ?? []),
-              )
-              return snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
-            }),
+        Effect.gen(function* () {
+          if (agent === undefined) return decided(false)
+          if (!modelRuled(agent))
+            return decided(yield* shows(Permission.merge(agent.permissions, session.permissions ?? [])))
+          const model = yield* selectedOf(session, agent)
+          return decided(yield* shows(turnRules(agent, model, session.permissions)), model)
+        }),
+      )
+    })
+
+    const reachable: Interface["reachable"] = Effect.fn("AcfInterlink.reachable")(function* (session) {
+      return (yield* reach(session)).reachable
+    })
+
+    /**
+     * The selected model a close names (ISC 551 C3), when the holder's agent has a model rule concerning Interlink;
+     * undefined otherwise, so the native notice stays byte-identical. For a close another read already decided.
+     */
+    const ruledModel = Effect.fn("AcfInterlink.ruledModel")(function* (session: SessionSchema.Info) {
+      return yield* located(session, (agent) =>
+        agent !== undefined && modelRuled(agent) ? selectedOf(session, agent) : Effect.succeed(undefined),
       )
     })
 
@@ -350,16 +413,55 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           : { parentID: null, limit: input.limit, order: "desc", project: Project.ID.make(input.project) },
       )
 
-    const catalog: Interface["catalog"] = Effect.fn("AcfInterlink.catalog")(function* (where, agentID, profile) {
+    const catalog: Interface["catalog"] = Effect.fn("AcfInterlink.catalog")(function* (where, agentID, profile, raw) {
       return yield* Effect.gen(function* () {
         yield* Plugin.awaitActivation
-        const agent = yield* (yield* Agent.Service).get(agentID)
-        const models = yield* (yield* Model.Service).available()
+        const agents = yield* Agent.Service
+        const agent = yield* agents.get(agentID)
+        const modelService = yield* Model.Service
+        const models = yield* modelService.available()
         const available = new Set(models.map((model) => `${model.providerID}/${model.id}`))
         const on = yield* onHere
         if (agent === undefined) return { agent, on, reachable: false, available }
-        const snapshot = yield* (yield* Tool.Service).snapshot(agent.permissions)
-        const reachable = snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
+        // Native D-21 from the agent's view wherever no model rule concerns Interlink (C-3): the same input as before.
+        const native = modelRuled(agent) ? undefined : yield* shows(agent.permissions)
+        /** An unprofiled agent's raw model as `start` would use it: parsed, and served by this Location. */
+        const rawModel = (input: string) =>
+          Effect.try({ try: () => Model.Ref.parse(input), catch: () => undefined }).pipe(
+            Effect.map((model) => (available.has(`${model.providerID}/${model.id}`) ? model : undefined)),
+            Effect.orElseSucceed(() => undefined),
+          )
+        /**
+         * C-3 (ISC 548): D-21 under exactly the model `start` creates the session with: a profiled agent's preflighted
+         * selection; an unprofiled agent's raw model; with no raw model, the native selection the new session's first
+         * turn resolves as P-2 does. A new session has no session rules. When that model cannot be known (a failed
+         * preflight; a raw model that does not parse or is not served here), no substitute is judged (ISC 551 C4): it
+         * answers true, not judged, so the precise refusal that already follows (the preflight problem or
+         * `unavailableModel`) keeps its place and timing.
+         */
+        const reachableOn = (profiled: boolean, selection: Model.Ref | undefined) =>
+          native !== undefined
+            ? Effect.succeed(native)
+            : Effect.gen(function* () {
+                const model = profiled
+                  ? selection
+                  : raw !== undefined
+                    ? yield* rawModel(raw)
+                    : yield* ProfileIdentity.selected(agent, modelService)
+                if (model === undefined && (profiled || raw !== undefined)) return true
+                // The definition itself, not the view `get` renders on the agent's declared model. An incompatible
+                // role-profile generation shows every agent a deny-all view, so nothing is reachable there, as before.
+                const definition = yield* agents
+                  .resolve(agentID, { unfiltered: true })
+                  .pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.squash(cause) instanceof ProfileAgent.ConfigurationError
+                        ? Effect.succeed(undefined)
+                        : Effect.failCause(cause),
+                    ),
+                  )
+                return definition === undefined ? false : yield* shows(turnRules(definition, model))
+              })
         // CP-102 P-3 in this (current, activated) Location: passive first, then the profile preflight when it applies.
         // The passive read never preflights, so its only failure is the agent vanishing meanwhile: unverified.
         const read: ProfileIdentity.Catalog = yield* ProfileIdentity.catalog(agentID).pipe(
@@ -367,7 +469,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         )
         const profiles = read.state === "ready" ? read.profiles : []
         if (profiles.length === 0 || (profile !== undefined && !profiles.some((item) => item.alias === profile)))
-          return { agent, on, read, reachable, available }
+          return { agent, on, read, reachable: yield* reachableOn(profiles.length > 0, undefined), available }
         const preflight = yield* ProfileIdentity.catalog(agentID, {
           activate: true,
           ...(profile === undefined ? {} : { profile }),
@@ -375,7 +477,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           Effect.map((value) => ({ selection: value.state === "ready" ? value.selection : undefined })),
           Effect.catch((error) => Effect.succeed({ problem: preflightProblem(error) })),
         )
-        return { agent, on, read, reachable, available, ...preflight }
+        const selection = "selection" in preflight ? preflight.selection : undefined
+        return { agent, on, read, reachable: yield* reachableOn(true, selection), available, ...preflight }
       }).pipe(
         Effect.provide(locations.get(LocationServiceMap.canonical(where))),
         Effect.catchTag("FileSystem.DirectoryNotFoundError", () =>
@@ -600,7 +703,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       located,
       on,
       identify,
+      reach,
       reachable,
+      ruledModel,
       projectOf,
       sender,
       field,
