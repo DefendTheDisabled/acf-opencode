@@ -376,6 +376,49 @@ describe("persistent session retries (CP-ocp-054)", () => {
     }),
   )
 
+  it.effect("T-7 hook-made retries spend the outage streak, and a spent streak stops before any hook", () =>
+    exact(
+      Effect.gen(function* () {
+        // An always-flipping hook that leaves the delay to the policy follows the ladder, then stops.
+        const flips = yield* persistent(false)
+        const seen: number[] = []
+        const flip = (event: PluginHooks.Domains["session"]["retry"]) => {
+          seen.push(event.attempt)
+          event.decision = { retry: true, delay: Number.NaN }
+        }
+        for (const delay of ladder)
+          expect(yield* flips(input(fatal, false, flip))).toMatchObject({ retry: true, delay })
+        expect(yield* flips(input(fatal, false, flip))).toEqual({ retry: false })
+        expect(seen).toEqual([2, 3, 4, 5, 6, 7, 8, 9])
+        // After eight ordinary outage retries, a normally fatal failure reaches no hook to revive it.
+        const spent = yield* persistent(false)
+        for (let i = 0; i < 8; i++) expect((yield* spent(input(internal))).retry).toBe(true)
+        let hooked = false
+        expect(
+          yield* spent(
+            input(fatal, false, (event) => {
+              hooked = true
+              event.decision = { retry: true, delay: 0 }
+            }),
+          ),
+        ).toEqual({ retry: false })
+        expect(hooked).toBe(false)
+        // A single credential-refresh flip, as Snowflake makes at attempt 2, is one of the eight.
+        const refresh = yield* persistent(false)
+        expect(
+          yield* refresh(
+            input(fatal, false, (event) => {
+              event.decision = { retry: true, delay: 0 }
+            }),
+          ),
+        ).toMatchObject({ retry: true, attempt: 2, delay: 0 })
+        for (const delay of ladder.slice(1))
+          expect(yield* refresh(input(internal))).toMatchObject({ retry: true, delay })
+        expect(yield* refresh(input(internal))).toEqual({ retry: false })
+      }),
+    ),
+  )
+
   it.effect("T-7 quota stays fatal without override; x-should-retry is outage, not a vouched limit", () =>
     Effect.gen(function* () {
       const policy = yield* persistent(100)

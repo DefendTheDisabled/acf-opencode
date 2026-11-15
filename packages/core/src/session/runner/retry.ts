@@ -32,14 +32,16 @@ export interface Decision {
   readonly delay: number
 }
 
-// Outage ladder (CP-ocp-054 A1, Sean 2026-11-15): waits double from 2 s to 256 s, and the failure
-// after the eighth retry stops. A run of zero-wait vouched limits keeps its own 2 s to 60 s pacing
-// and is never stopped by the count.
+// Outage ladder (CP-ocp-054 A1, Sean 2026-11-15): nominal waits double from 2 s to 256 s, and the
+// failure after eight retries in one outage streak stops. A vouched wait or an incomplete answer
+// starts a new streak. A run of zero-wait vouched limits keeps its own 2 s to 60 s pacing and is
+// never stopped by the count.
 const OUTAGE_RETRIES = 8
 const OUTAGE_CEILING = 256_000
 const ZERO_CEILING = 60_000
 
-// Jitter is ±20%, but never lifts a wait above its ceiling.
+// Jitter is ±20%, but never lifts a wait above its ceiling. The eight outage waits total about
+// 6m48s to 9m21s, against 8m30s nominal.
 const pace = (index: number, ceiling: number) =>
   Random.nextBetween(0.8, 1.2).pipe(
     Effect.map((jitter) => Math.min(ceiling, Math.ceil(Math.min(2_000 * 2 ** index, ceiling) * jitter))),
@@ -95,6 +97,9 @@ export const policy = (sessionID: SessionSchema.ID) =>
               ? { ...next, attempt, delay: Math.max(next.delay, Math.min(stated ?? 0, 900_000)) }
               : undefined
           }
+          // Like expiry, a spent streak stops before hooks, even for a normally fatal error, so no hook
+          // can extend the ladder or revive the operation.
+          if (!vouched && backoff >= OUTAGE_RETRIES) return undefined
           if (!input.retry) return { attempt, retry: false, delay: yield* pace(backoff, OUTAGE_CEILING) }
           if (vouched) {
             backoff = 0
@@ -105,8 +110,6 @@ export const policy = (sessionID: SessionSchema.ID) =>
               delay: zeros > 1 ? yield* pace(zeros - 2, ZERO_CEILING) : Math.min(stated, 7 * 86_400_000),
             }
           }
-          // Like expiry, the count stop precedes hooks, so a hook cannot extend the ladder.
-          if (backoff >= OUTAGE_RETRIES) return undefined
           const guessed = yield* pace(backoff++, OUTAGE_CEILING)
           return { attempt, retry: true, delay: Math.max(guessed, Math.min(stated ?? 0, 900_000)) }
         })
@@ -126,6 +129,9 @@ export const policy = (sessionID: SessionSchema.ID) =>
             ? Math.ceil(event.decision.delay)
             : next.delay
         if (settings.persistent) {
+          // A hook's retry of a proposed stop is an outage retry: it spends a ladder step and starts the
+          // outage clock.
+          if (!next.retry) backoff++
           if (!next.retry && outageStart === undefined) {
             outageStart = yield* Clock.currentTimeMillis
             paused = 0

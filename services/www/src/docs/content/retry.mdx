@@ -22,10 +22,10 @@ or compaction delivery begins. A change affects the next operation, not a wait a
 { "retry": { "persistent": true, "give_up_after": false } }
 ```
 
-| Field           | Default    | Meaning                                                                                                                                                                                                        |
-| --------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `persistent`    | `false`    | Use the persistent retry lanes for primary and compaction requests.                                                                                                                                            |
-| `give_up_after` | `10800000` | Positive integer milliseconds of outage time, excluding vouched limit waits. `false` disables this time cutoff; the outage lane still stops after eight retries. It has no effect unless `persistent` is true. |
+| Field           | Default    | Meaning                                                                                                                                                                                                                          |
+| --------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `persistent`    | `false`    | Use the persistent retry lanes for primary and compaction requests.                                                                                                                                                              |
+| `give_up_after` | `10800000` | Positive integer milliseconds of outage time, excluding vouched limit waits. `false` disables this time cutoff; the outage lane still stops after eight retries per outage streak. It has no effect unless `persistent` is true. |
 
 ## Retry lanes
 
@@ -38,14 +38,14 @@ no output + ordinary retryable failure  -> outage pacing
 output started + retryable failure      -> bounded incomplete retry
 ```
 
-| Lane                | Delay                                                                                                                 | Stopping rule                                                                                                                                                                                                               |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Incomplete response | Standard jittered 2–10 seconds, raised to a stated wait up to 15 minutes                                              | Ten retries, or three retries after incomplete timeouts.                                                                                                                                                                    |
-| Vouched usage limit | Exact stated wait, capped at seven days per wait; no jitter or minimum                                                | No retry-policy cutoff. The provider is asked again after each wait. Consecutive zero waits after the first use growing pacing (about 2 seconds to 60 seconds), still outside the outage budget and the outage retry count. |
-| Outage              | Jittered (±20%) 2, 4, 8, 16, 32, 64, 128, then 256 seconds, never above 256; raised to a stated wait up to 15 minutes | The failure after the eighth retry, or the first failure after `give_up_after` of outage time, whichever comes first.                                                                                                       |
+| Lane                | Delay                                                                                                                                                                                     | Stopping rule                                                                                                                                                                                                               |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Incomplete response | Standard jittered 2–10 seconds, raised to a stated wait up to 15 minutes                                                                                                                  | Ten retries, or three retries after incomplete timeouts.                                                                                                                                                                    |
+| Vouched usage limit | Exact stated wait, capped at seven days per wait; no jitter or minimum                                                                                                                    | No retry-policy cutoff. The provider is asked again after each wait. Consecutive zero waits after the first use growing pacing (about 2 seconds to 60 seconds), still outside the outage budget and the outage retry count. |
+| Outage              | Nominal 2, 4, 8, 16, 32, 64, 128, then 256 seconds, each jittered ±20% but never above 256 (about 6m48s to 9m21s in all, against 8m30s nominal); raised to a stated wait up to 15 minutes | The failure after eight retries in one outage streak, or the first failure after `give_up_after` of outage time, whichever comes first. A retry a hook makes from a proposed stop counts as one of the eight.               |
 
 Vouched waits scheduled after the outage clock starts pause it; neither a hold nor
-an incomplete response resets that clock, though either restarts the outage waits and their count at 2 seconds.
+an incomplete response resets that clock, though either starts a new outage streak, whose waits and count restart at 2 seconds.
 A successful step or compaction ends its policy instance.
 
 ## Provider plugins
@@ -77,8 +77,9 @@ In standard mode the mark changes no policy: its ten-retry, timeout and 15-minut
 ## Hooks and stopping
 
 A retry hook may stop a proposed retry or replace its delay. Its finite, non-negative
-delay is rounded up and used without the policy's caps. Eight spent outage retries and expired
-outage or incomplete budgets stop **before** the hook; a hook cannot revive them.
+delay is rounded up and used without the policy's caps. A spent outage streak (eight retries,
+counting any a hook made from a proposed stop) and expired outage or incomplete budgets stop
+**before** the hook, even for a normally fatal error; a hook cannot revive them.
 
 ```text
 outage budget: 3 hours
