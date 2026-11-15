@@ -32,9 +32,17 @@ export interface Decision {
   readonly delay: number
 }
 
-const pace = (index: number) =>
+// Outage ladder (CP-ocp-054 A1, Sean 2026-11-15): waits double from 2 s to 256 s, and the failure
+// after the eighth retry stops. A run of zero-wait vouched limits keeps its own 2 s to 60 s pacing
+// and is never stopped by the count.
+const OUTAGE_RETRIES = 8
+const OUTAGE_CEILING = 256_000
+const ZERO_CEILING = 60_000
+
+// Jitter is ±20%, but never lifts a wait above its ceiling.
+const pace = (index: number, ceiling: number) =>
   Random.nextBetween(0.8, 1.2).pipe(
-    Effect.map((jitter) => Math.min(60_000, Math.ceil(Math.min(2_000 * 2 ** Math.min(index, 5), 60_000) * jitter))),
+    Effect.map((jitter) => Math.min(ceiling, Math.ceil(Math.min(2_000 * 2 ** index, ceiling) * jitter))),
   )
 
 export const policy = (sessionID: SessionSchema.ID) =>
@@ -87,17 +95,19 @@ export const policy = (sessionID: SessionSchema.ID) =>
               ? { ...next, attempt, delay: Math.max(next.delay, Math.min(stated ?? 0, 900_000)) }
               : undefined
           }
-          if (!input.retry) return { attempt, retry: false, delay: yield* pace(backoff) }
+          if (!input.retry) return { attempt, retry: false, delay: yield* pace(backoff, OUTAGE_CEILING) }
           if (vouched) {
             backoff = 0
             zeros = stated === 0 ? zeros + 1 : 0
             return {
               attempt,
               retry: true,
-              delay: zeros > 1 ? yield* pace(zeros - 2) : Math.min(stated, 7 * 86_400_000),
+              delay: zeros > 1 ? yield* pace(zeros - 2, ZERO_CEILING) : Math.min(stated, 7 * 86_400_000),
             }
           }
-          const guessed = yield* pace(backoff++)
+          // Like expiry, the count stop precedes hooks, so a hook cannot extend the ladder.
+          if (backoff >= OUTAGE_RETRIES) return undefined
+          const guessed = yield* pace(backoff++, OUTAGE_CEILING)
           return { attempt, retry: true, delay: Math.max(guessed, Math.min(stated ?? 0, 900_000)) }
         })
         if (!next) return { retry: false as const }

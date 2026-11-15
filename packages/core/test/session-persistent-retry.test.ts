@@ -95,7 +95,8 @@ describe("persistent session retries (CP-ocp-054)", () => {
           }).pipe(Random.withSeed("standard-equivalence"))
         expect(yield* run(true)).toEqual(yield* run(false))
         const policy = yield* persistent()
-        for (let i = 0; i < 11; i++) expect((yield* policy(input(internal))).retry).toBe(true)
+        for (let i = 0; i < 8; i++) expect((yield* policy(input(internal))).retry).toBe(true)
+        expect(yield* policy(input(internal))).toEqual({ retry: false })
       }),
     )
 
@@ -112,7 +113,8 @@ describe("persistent session retries (CP-ocp-054)", () => {
         }),
       )
 
-  it.effect("T-2 consecutive zero marks grow to outage pacing but never spend its budget", () =>
+  // A1 leaves this run on CP-054's original 2 s to 60 s pacing; only outage waits take the ladder.
+  it.effect("T-2 consecutive zero marks keep 2 s to 60 s pacing, never stop and never spend the outage budget", () =>
     exact(
       Effect.gen(function* () {
         const policy = yield* persistent(1)
@@ -154,32 +156,89 @@ describe("persistent session retries (CP-ocp-054)", () => {
     exact(
       Effect.gen(function* () {
         const policy = yield* persistent(1_000)
-        for (const delay of [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000])
+        for (const delay of [2_000, 4_000, 8_000, 16_000, 32_000])
           expect(yield* policy(input(timeout("request")))).toMatchObject({ retry: true, delay })
         expect(yield* policy(input(limit(3_600_000, false)))).toMatchObject({ delay: 900_000 })
-        // Expiry does not interrupt a previously chosen wait or request.
+        // Expiry does not interrupt a previously chosen wait or request. Two ladder steps remain,
+        // so this stop is the outage budget's, not the count's.
         yield* TestClock.adjust(900_000 + 300_001)
         expect(yield* policy(input(internal))).toEqual({ retry: false })
-        const never = yield* persistent(false)
-        for (let i = 0; i < 30; i++) {
-          expect((yield* never(input(timeout("request")))).retry).toBe(true)
-          yield* TestClock.adjust(86_400_000)
-        }
       }),
     ),
   )
 
-  it.effect("T-3 jitter never puts an outage gap above 60 seconds", () =>
+  // CP-ocp-054 Amendment A1 (Sean, 2026-11-15): "2 4 8 16 32 64 128 256s, then stop."
+  const ladder = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000]
+
+  it.effect("T-3 outage waits double from 2 s to 256 s and the failure after the eighth retry stops before hooks", () =>
+    exact(
+      Effect.gen(function* () {
+        // Without an outage budget and with a day between failures, only the count can stop.
+        const policy = yield* persistent(false)
+        for (const [index, delay] of ladder.entries()) {
+          expect(yield* policy(input(timeout("request")))).toEqual({ retry: true, attempt: index + 2, delay })
+          yield* TestClock.adjust(86_400_000)
+        }
+        let hooked = false
+        expect(
+          yield* policy(
+            input(internal, false, () => {
+              hooked = true
+            }),
+          ),
+        ).toEqual({ retry: false })
+        expect(hooked).toBe(false)
+      }),
+    ),
+  )
+
+  for (const draw of [0, 0.999])
+    it.effect(`T-3 jitter draw ${draw} keeps each ladder wait within ±20% and never above 256 seconds`, () =>
+      Effect.gen(function* () {
+        const policy = yield* persistent(false)
+        for (const nominal of ladder) {
+          const decision = yield* policy(input(internal))
+          expect(decision.retry).toBe(true)
+          if (!decision.retry) return
+          expect(decision.delay).toBeGreaterThanOrEqual(Math.min(nominal * (draw ? 1.19 : 0.8), 256_000))
+          expect(decision.delay).toBeLessThanOrEqual(Math.min(nominal * (draw ? 1.2 : 0.81), 256_000))
+        }
+        expect(yield* policy(input(internal))).toEqual({ retry: false })
+      }).pipe(Effect.provideService(Random.Random, { nextDoubleUnsafe: () => draw, nextIntUnsafe: () => 0 })),
+    )
+
+  it.effect(
+    "T-3 a stated wait raises a ladder step up to fifteen minutes, never lowers one, and cannot extend the count",
+    () =>
+      exact(
+        Effect.gen(function* () {
+          const policy = yield* persistent(false)
+          expect(yield* policy(input(limit(30_000, false)))).toMatchObject({ retry: true, delay: 30_000 })
+          for (const delay of ladder.slice(1, 7)) expect(yield* policy(input(internal))).toMatchObject({ delay })
+          expect(yield* policy(input(limit(100_000, false)))).toMatchObject({ retry: true, delay: 256_000 })
+          expect(yield* policy(input(limit(60_000, false)))).toEqual({ retry: false })
+        }),
+      ),
+  )
+
+  it.effect("T-3 give_up_after stops first when stated waits spend the outage budget", () =>
     Effect.gen(function* () {
-      const policy = yield* persistent(false)
-      for (let i = 0; i < 30; i++) {
-        const decision = yield* policy(input(internal))
-        expect(decision.retry).toBe(true)
-        if (!decision.retry) return
-        expect(decision.delay).toBeLessThanOrEqual(60_000)
-        if (i >= 5) expect(decision.delay).toBeGreaterThanOrEqual(48_000)
-      }
-    }).pipe(Effect.provideService(Random.Random, { nextDoubleUnsafe: () => 0.999, nextIntUnsafe: () => 0 })),
+      // Batch-3's fifteen-minute budget against a provider that keeps asking for ten minutes.
+      const policy = yield* persistent(900_000)
+      expect(yield* policy(input(limit(600_000, false)))).toMatchObject({ retry: true, attempt: 2, delay: 600_000 })
+      yield* TestClock.adjust(600_000)
+      expect(yield* policy(input(limit(600_000, false)))).toMatchObject({ retry: true, attempt: 3, delay: 600_000 })
+      yield* TestClock.adjust(600_000)
+      let hooked = false
+      expect(
+        yield* policy(
+          input(limit(600_000, false), false, () => {
+            hooked = true
+          }),
+        ),
+      ).toEqual({ retry: false })
+      expect(hooked).toBe(false)
+    }),
   )
 
   it.effect("T-4 incomplete counts are separate from pre-output reads, limits and request timeouts", () =>
@@ -242,6 +301,20 @@ describe("persistent session retries (CP-ocp-054)", () => {
         expect((yield* policy(input(limit(800)))).retry).toBe(true)
         const fresh = yield* persistent(10_000)
         expect(yield* fresh(input(internal))).toMatchObject({ delay: 2_000 })
+      }),
+    ),
+  )
+
+  it.effect("T-5 a vouched wait or an incomplete answer restarts the ladder, as it restarts the gaps", () =>
+    exact(
+      Effect.gen(function* () {
+        for (const reset of [limit(800), incomplete]) {
+          const policy = yield* persistent(false)
+          for (let i = 0; i < 8; i++) expect((yield* policy(input(internal))).retry).toBe(true)
+          expect((yield* policy(input(reset))).retry).toBe(true)
+          for (const delay of ladder) expect(yield* policy(input(internal))).toMatchObject({ retry: true, delay })
+          expect(yield* policy(input(internal))).toEqual({ retry: false })
+        }
       }),
     ),
   )

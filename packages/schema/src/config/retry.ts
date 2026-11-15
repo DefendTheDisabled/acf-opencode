@@ -6,12 +6,12 @@ import { PositiveInt, optional } from "../schema.js"
 export class Info extends Schema.Class<Info>("Config.Retry")({
   persistent: Schema.Boolean.pipe(optional).annotate({
     description:
-      "Keep retrying long-running work: wait out usage limits a provider plugin vouches for (up to 7 days per wait, then ask again), and keep retrying other failures until give_up_after of outage time has passed. Defaults to false.",
+      "Keep retrying long-running work: wait out usage limits a provider plugin vouches for (up to 7 days per wait, then ask again), and retry other failures after waits that double from 2 to 256 seconds, stopping at the failure after the eighth retry, or sooner once give_up_after of outage time has passed. Defaults to false.",
   }),
   give_up_after: Schema.Union([PositiveInt, Schema.Literal(false)])
     .pipe(optional)
     .annotate({
       description:
-        "With persistent retry, how much failing time in milliseconds, excluding vouched limit waits, ends the operation at its next failure. Defaults to 10800000 (3 hours); false never stops.",
+        "With persistent retry, how much failing time in milliseconds, excluding vouched limit waits, ends the operation at its next failure. Defaults to 10800000 (3 hours); false removes this time limit, leaving the eight-retry stop.",
     }),
 }) {}
