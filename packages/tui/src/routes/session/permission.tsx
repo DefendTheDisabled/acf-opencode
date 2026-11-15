@@ -238,8 +238,12 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
     const current = toolPart(props.request.source)
     const verified = current?.name === "request_access" ? toolPart(petition()?.originalSource) : undefined
     const part = petition() ? verified : current
-    if (part && part.state.status !== "streaming") return { input: part.state.input, metadata: part.state.metadata }
-    return { input: undefined, metadata: undefined }
+    if (part && part.state.status !== "streaming")
+      return { input: part.state.input, metadata: part.state.metadata, absent: false }
+    // ACF CP-ocp-104 §2.4: the request names a call this client has not loaded (another session's question, or a
+    // child's call this view has not synced), so its body is shown from the request alone. A petition keeps its own
+    // rule above, which already falls back to the request's resources, and its fitted layout.
+    return { input: undefined, metadata: undefined, absent: !petition() && props.request.source !== undefined }
   })
 
   const theme = useTheme()
@@ -299,12 +303,25 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
               input: source().input,
               toolMetadata: source().metadata,
               petition: petition(),
+              sourceAbsent: source().absent,
             },
             pathFormatter.format,
           )
           const presentationBody = (flat?: boolean) =>
             props.request.action === "edit" ? (
-              <EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />
+              // ACF CP-ocp-104 2.4: a loaded edit has no lines; one shown from the request alone lists the request's
+              // other files and metadata above its diff.
+              <Show
+                when={current.lines.length > 0}
+                fallback={<EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />}
+              >
+                <box flexDirection="column" gap={1}>
+                  <box paddingLeft={1}>
+                    <For each={current.lines}>{(line) => <text fg={theme.text.muted}>{line}</text>}</For>
+                  </box>
+                  <EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />
+                </box>
+              </Show>
             ) : props.request.action === "external_directory" ? (
               <Show when={current.lines.length > 0}>
                 <box paddingLeft={1} gap={1}>
@@ -349,6 +366,13 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
                   </text>
                   <text fg={theme.text.base}>{current.title}</text>
                 </box>
+              </Show>
+              <Show when={current.incomplete}>
+                {(notice) => (
+                  <box paddingLeft={4} flexShrink={0}>
+                    <text fg={theme.text.feedback.warning.base}>{notice()}</text>
+                  </box>
+                )}
               </Show>
             </box>
           )

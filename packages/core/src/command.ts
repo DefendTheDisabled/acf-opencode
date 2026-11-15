@@ -1,6 +1,7 @@
 export * as Command from "./command.js"
 
 import { Command } from "@opencode/schema/command"
+import type { AcfOrigin } from "@opencode/schema/acf-origin"
 import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { Session } from "@opencode/schema/session"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
@@ -17,6 +18,11 @@ export interface Invocation {
   readonly sessionID: Session.ID
   readonly prompt: PromptInput.Prompt
   readonly delivery: SessionInbox.Delivery
+  /**
+   * ACF CP-ocp-104 §2.1: where the invocation came from, when the server recorded it (Interlink on). A callback
+   * forwards it as `metadata.acf.origin` on the prompts it admits; absent otherwise.
+   */
+  readonly origin?: AcfOrigin.Info
 }
 
 export interface Definition {

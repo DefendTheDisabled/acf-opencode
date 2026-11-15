@@ -1,4 +1,5 @@
 import type { CommandApi } from "@opencode/client/effect/api"
+import type { AcfOrigin } from "@opencode/schema/acf-origin"
 import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { Session } from "@opencode/schema/session"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
@@ -9,6 +10,8 @@ export interface CommandInvocation {
   readonly sessionID: Session.ID
   readonly prompt: PromptInput.Prompt
   readonly delivery: SessionInbox.Delivery
+  /** ACF: where the invocation came from, when the host recorded it. Forward it as `metadata.acf.origin`. */
+  readonly origin?: AcfOrigin.Info
 }
 
 export interface CommandDefinition {

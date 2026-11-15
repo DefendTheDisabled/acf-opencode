@@ -82,6 +82,7 @@ import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { useSessionWindow } from "./dialog-session-tree"
 import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
+import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
@@ -96,6 +97,7 @@ import type { ProjectedPrompt } from "../../prompt/codec"
 import { deduplicateVisibleImages } from "../../prompt/attachment"
 import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
+import { permissionAutoAnswered } from "../../util/permission"
 import { PermissionPrompt } from "./permission"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
@@ -145,6 +147,8 @@ import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
 import { isCarriedCopy, isSentPrompt } from "../../acf/handover"
 import { HandoverCarried } from "../../acf/handover-view"
+import { interlinkInput } from "../../util/interlink"
+import { InterlinkRow } from "./interlink-row"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -222,7 +226,31 @@ export function Session(props: {
       (sessionID) => data.session.permission.list(sessionID) ?? [],
     )
   })
-  const promptedPermissions = createMemo(() => (local.permission.mode === "autoaccept" ? [] : permissions()))
+  // ACF CP-ocp-104 §2.4 (review B-05): the Interlink exchange-limit question is never answered automatically, so in
+  // auto-accept mode it is still the one prompted here.
+  const promptedPermissions = createMemo(() =>
+    local.permission.mode === "autoaccept"
+      ? permissions().filter((request) => !permissionAutoAnswered(request.action))
+      : permissions(),
+  )
+  // ACF CP-ocp-104 §2.4: the asks list. Pending questions this view's own prompt does not show; in a subagent view,
+  // whose own prompt shows none, that is every pending question. Selecting one answers it here, in place.
+  const foreignAsks = createMemo(() => {
+    if (config.session?.pending_asks !== true) return []
+    const own = new Set(session()?.parentID ? [] : [route.sessionID, ...descendantSessionIDs()])
+    return pendingAsks(
+      {
+        sessions: () => data.session.permission.sessions(),
+        list: (id) => data.session.permission.list(id),
+        session: (id) => data.session.get(id),
+        project: (id) => data.project.get(id),
+      },
+      own,
+    )
+  })
+  const [answering, setAnswering] = createSignal<string>()
+  // Gone once the question is answered anywhere, or once it becomes this view's own.
+  const answeringAsk = createMemo(() => foreignAsks().find((ask) => ask.request.id === answering()))
   const forms = createMemo(() => {
     const global = data.session.form.list("global", location()) ?? []
     if (session()?.parentID) return global
@@ -248,7 +276,9 @@ export function Session(props: {
   })
   props.onTerminalPicker?.(() => sessionWindow.open("terminals"))
   onCleanup(() => props.onTerminalPicker?.(undefined))
-  const disabled = createMemo(() => promptedPermissions().length > 0 || forms().length > 0)
+  const disabled = createMemo(
+    () => promptedPermissions().length > 0 || forms().length > 0 || answeringAsk() !== undefined,
+  )
 
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
@@ -283,6 +313,7 @@ export function Session(props: {
   createEffect(() => {
     if (local.permission.mode !== "autoaccept") return
     permissions().forEach((request) => {
+      if (!permissionAutoAnswered(request.action)) return
       if (autoApproved.has(request.id)) return
       autoApproved.add(request.id)
       void data.session.permission
@@ -837,6 +868,23 @@ export function Session(props: {
       if (!(await requestPending("cancel", inboxID, failureLabel))) return
       return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod) }
     })
+  const openPendingAsks = () => {
+    const asks = foreignAsks()
+    if (asks.length === 1) {
+      setAnswering(asks[0]!.request.id)
+      return
+    }
+    dialog.replace(() => (
+      <DialogSelect
+        title="Pending questions"
+        options={asks.map((ask) => ({ title: pendingAskLine(ask), value: ask.request.id }))}
+        onSelect={(option) => {
+          setAnswering(option.value)
+          dialog.clear()
+        }}
+      />
+    ))
+  }
   const openQueuedPrompts = () =>
     dialog.replace(() => (
       <DialogSelect
@@ -1513,6 +1561,14 @@ export function Session(props: {
       run: openQueuedPrompts,
     },
     {
+      // ACF CP-ocp-104 §2.4: palette-only; no default chord (Sean's choice, ISC 106 condition 2).
+      title: "Answer pending questions",
+      id: "session.pending_asks",
+      group: "Session",
+      enabled: foreignAsks().length > 0,
+      run: openPendingAsks,
+    },
+    {
       title: "Go to parent session",
       id: "session.parent",
       group: "Session",
@@ -1773,11 +1829,29 @@ export function Session(props: {
               </Show>
             </box>
             <box flexShrink={0}>
+              <PendingAsksList
+                asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
+                onSelect={(ask) => setAnswering(ask.request.id)}
+              />
               <Show when={!disabled() && queuedPrompts().length > 0}>
                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
               </Show>
               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
               <Switch>
+                {/* ACF CP-ocp-104 §2.4: a question chosen from the asks list, answered for the session that asked. */}
+                <Match when={answeringAsk()}>
+                  <Show when={answeringAsk()?.request.id} keyed>
+                    {(_) => {
+                      const ask = answeringAsk()
+                      return ask ? (
+                        <PermissionPrompt
+                          request={ask.request}
+                          directory={data.session.get(ask.request.sessionID)?.location.directory}
+                        />
+                      ) : null
+                    }}
+                  </Show>
+                </Match>
                 <Match when={promptedPermissions().length > 0}>
                   <Show when={promptedPermissions()[0]?.id} keyed>
                     {(_) => {
@@ -2100,8 +2174,14 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
 }
 
 function SessionMessageView(props: { message: SessionMessageInfo }) {
+  // ACF CP-ocp-104 §2.3: another session's Interlink task, return or message, including the first task of a session
+  // Interlink created (a user-type input), renders from its stored origin; harness notices keep the notice row.
+  const interlink = createMemo(() => interlinkInput(props.message))
   return (
     <Switch>
+      <Match when={interlink()}>
+        {(input) => <InterlinkRow input={input()} text={"text" in props.message ? String(props.message.text) : ""} />}
+      </Match>
       <Match when={props.message.type === "user"}>
         <UserMessage message={props.message as SessionMessageUser} />
       </Match>

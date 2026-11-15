@@ -27,6 +27,8 @@ import { useData } from "./data"
 import { usePermission } from "./permission"
 import { useLocation } from "./location"
 import { parse } from "../util/model"
+import { interlinkOn } from "../util/interlink"
+import type { SessionInfo } from "@opencode/client"
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   name: "Local",
@@ -75,6 +77,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             setAgentStore("draftBySession", evt.data.sessionID, { agent: undefined })
         }),
       )
+      // ACF CP-ocp-104 §2.3 (audit M-3): Interlink may start a top-level session with an agent the picker does not
+      // list (a subagent-mode one). Where Interlink is on in the viewed session's Location, that session keeps its
+      // saved agent instead of the first listed one, so the first Enter does not switch it. A launch or picker choice,
+      // a child session, a hidden agent and every Location with Interlink off resolve as upstream does. While that
+      // Location's configuration is not yet known (loading, or its read failed), the saved agent is kept too: guessing
+      // "off" would let Enter send upstream's fallback and silently retarget the session (B3-01).
+      const kept = (session: SessionInfo | undefined, chosen: string | undefined) => {
+        if (chosen !== undefined || session?.agent === undefined || session.parentID !== undefined) return undefined
+        if (interlinkOn(data.location.config.list(location.ref)) === false) return undefined
+        return visibleAgents().find((agent) => agent.id === session.agent)
+      }
       const colors = createMemo(() => {
         // The new designs palette keeps its vivid accent at 400; 200 there is a muted tint.
         const step = newDesigns() ? 400 : 200
@@ -89,14 +102,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
         current() {
           const draft = route.data.type === "session" ? agentStore.draftBySession[route.data.sessionID] : undefined
+          const session = route.data.type === "session" ? data.session.get(route.data.sessionID) : undefined
+          const chosen = draft?.agent ?? (draft ? undefined : args.agent)
           const selected =
-            route.data.type === "session"
-              ? (draft?.agent ??
-                (draft ? undefined : args.agent) ??
-                data.session.get(route.data.sessionID)?.agent ??
-                agentStore.current)
-              : agentStore.current
-          return agents().find((agent) => agent.id === selected) ?? agents().at(0)
+            route.data.type === "session" ? (chosen ?? session?.agent ?? agentStore.current) : agentStore.current
+          return agents().find((agent) => agent.id === selected) ?? kept(session, chosen) ?? agents().at(0)
         },
         set(id: string) {
           if (!agents().some((agent) => agent.id === id))

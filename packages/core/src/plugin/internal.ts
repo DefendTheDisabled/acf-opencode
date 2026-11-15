@@ -2,6 +2,8 @@ export * as PluginInternal from "./internal.js"
 
 import { LLMClient } from "@opencode/ai/effect"
 import { AcfDelegation } from "../acf/delegation/plugin.js"
+import { AcfInterlink } from "../acf/interlink/service.js"
+import { AcfInterlinkPlugin } from "../acf/interlink/plugin.js"
 import { AcfPermission } from "../acf/permission/plugin.js"
 import { AcfSpeed } from "../acf/speed/plugin.js"
 import { ContextOwners } from "../acf/context/owners.js"
@@ -180,6 +182,7 @@ const services = [
   WorktreeStrategies.Service,
   ContextOwners.Service,
   ContextStore.Service,
+  AcfInterlink.Service,
 ] as const
 
 export type Requirements = Context.Service.Identifier<(typeof services)[number]>
@@ -241,6 +244,7 @@ export const requirements = LayerNode.group([
   WorktreeStrategies.node,
   ContextOwners.node,
   ContextStore.node,
+  AcfInterlink.node,
 ])
 
 export type InternalPlugin = Plugin<Requirements | Scope.Scope>
@@ -283,6 +287,8 @@ const pre = [
   SubagentTool.Plugin,
   // ACF (CP-ocp-055): must follow SubagentTool.Plugin, whose tool it adapts and whose description hook it overrides.
   AcfDelegation.Plugin,
+  // ACF (CP-ocp-103): native Interlink's tools and catalog hook; it registers nothing while Interlink is disabled.
+  AcfInterlinkPlugin.Plugin,
   TodoTool.Plugin,
   WebFetchTool.Plugin,
   WebSearchTool.Plugin,

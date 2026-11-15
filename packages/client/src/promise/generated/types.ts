@@ -408,6 +408,13 @@ export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
 
+export type ConfigExperimentalInterlink = {
+  enabled?: boolean
+  pair_limit?: number
+  per_turn?: number
+  marker?: boolean
+}
+
 export type ConfigExperimentalContentFilterFallback = {
   models: { [x: string]: string }
   retry_only?: Array<string>
@@ -2628,6 +2635,7 @@ export type ConfigEntry =
               ...Array<{ alias: string; model: string | { providerID: string; model: string; variant?: string } }>,
             ]
             task_budget?: number
+            interlink_per_turn?: number
           }
         }
         snapshots?: boolean
@@ -2777,6 +2785,7 @@ export type ConfigEntry =
           schedules?: boolean
           artifacts?: boolean
           subagent_depth?: number
+          interlink?: ConfigExperimentalInterlink
           subagent_attached_return?: boolean
           location_idle_timeout?: string | false
           content_filter_fallback?: ConfigExperimentalContentFilterFallback
@@ -2908,6 +2917,7 @@ export type AgentInfo = {
   permissions: PermissionRuleset
   modelProfiles?: Array<AgentModelProfile>
   taskBudget?: number
+  interlinkPerTurn?: number
 }
 
 export type SessionsResponse = {
@@ -5323,7 +5333,10 @@ export type ConfigGetOutput = Array<ConfigEntry>
 
 export type ConfigShellsOutput = Array<ConfigShellOption>
 
-export type ExperimentalConfigUpdateInput = { readonly shell: string | null }
+export type ExperimentalConfigUpdateInput = {
+  readonly shell?: string | null | undefined
+  readonly username?: string | null | undefined
+}
 
 export type ExperimentalConfigUpdateOutput = void
 

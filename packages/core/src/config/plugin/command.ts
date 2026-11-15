@@ -84,6 +84,8 @@ export const Plugin = define({
                         providerID: command.model.providerID,
                         ...(command.model.variant === undefined ? {} : { variant: command.model.variant }),
                       }
+                // ACF CP-ocp-104 §2.1: each prompt this command admits carries the invocation's origin, when it has one.
+                const origin = input.origin === undefined ? {} : { metadata: { acf: { origin: input.origin } } }
                 const text = yield* evaluateTemplate(command.template, input.prompt.text, {
                   location,
                   processes,
@@ -115,6 +117,7 @@ export const Plugin = define({
                         sessionID: child.id,
                         text: ["You are a subagent spawned by another session.", text].join("\n"),
                         resume: false,
+                        ...origin,
                       }),
                     })
                     .pipe(
@@ -137,6 +140,7 @@ export const Plugin = define({
                   sessionID: input.sessionID,
                   text,
                   delivery: input.delivery,
+                  ...origin,
                 })
               }).pipe(Effect.asVoid),
           })

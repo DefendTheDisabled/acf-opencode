@@ -8,7 +8,9 @@ import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { Form } from "@opencode/core/form"
-import { DateTime, Effect, Stream } from "effect"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { InterlinkOrigin } from "@opencode/core/acf/interlink/origin"
+import { Clock, DateTime, Effect, Stream } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
@@ -45,6 +47,29 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
     const subagents = yield* SubagentJob.Service
     const instructions = yield* InstructionEntry.Service
     const instances = yield* Instance.Service
+    const interlink = yield* AcfInterlink.Service
+    // CP-ocp-104 §2.1: the origin of input arriving here, only where Interlink is on for the session it reaches.
+    const origin = Effect.fnUntraced(function* (sessionID: Session.ID, ingress: InterlinkOrigin.Ingress, via?: string) {
+      if (!(yield* InterlinkOrigin.stamping(interlink, sessionID))) return undefined
+      const request = yield* HttpServerRequest.HttpServerRequest
+      return InterlinkOrigin.classify({
+        ingress,
+        client: request.headers[InterlinkOrigin.CLIENT],
+        from: request.headers[InterlinkOrigin.FROM],
+        at: yield* Clock.currentTimeMillis,
+        via,
+      })
+    })
+    // A client-supplied `acf.origin` is discarded whether or not Interlink is on; every other key is kept.
+    const ingress = Effect.fnUntraced(function* (
+      sessionID: Session.ID,
+      kind: InterlinkOrigin.Ingress,
+      metadata: Record<string, unknown> | undefined,
+    ) {
+      const kept = InterlinkOrigin.strip(metadata)
+      const found = yield* origin(sessionID, kind)
+      return found === undefined ? kept : InterlinkOrigin.stamp(kept, found)
+    })
     const requireSession = (sessionID: Session.ID) =>
       session.get(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
     const requireOwnedForm = Effect.fnUntraced(function* (sessionID: Form.Info["sessionID"], formID: Form.ID) {
@@ -324,7 +349,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 files: ctx.payload.files,
                 agents: ctx.payload.agents,
                 skills: ctx.payload.skills,
-                metadata: ctx.payload.metadata,
+                metadata: yield* ingress(ctx.params.sessionID, "prompt", ctx.payload.metadata),
                 delivery: ctx.payload.delivery,
                 resume: ctx.payload.resume,
               })
@@ -362,6 +387,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               agents: ctx.payload.agents,
               skills: ctx.payload.skills,
               delivery: ctx.payload.delivery,
+              origin: yield* origin(ctx.params.sessionID, "command", ctx.payload.name),
             })
             .pipe(
               Effect.catchTag("Session.NotFoundError", missingSession),
@@ -415,7 +441,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               sessionID: ctx.params.sessionID,
               text: ctx.payload.text,
               description: ctx.payload.description,
-              metadata: ctx.payload.metadata,
+              metadata: yield* ingress(ctx.params.sessionID, "synthetic", ctx.payload.metadata),
               delivery: ctx.payload.delivery,
               resume: ctx.payload.resume,
             })

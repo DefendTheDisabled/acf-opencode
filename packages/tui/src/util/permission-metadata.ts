@@ -134,6 +134,12 @@ function toRow(key: string, value: unknown): MetadataDisplayRow {
   }
 }
 
+// One value as consent text, with the same escaping and caps as a metadata row (ACF CP-ocp-104: the Interlink asks'
+// harness-written fields, which also cross the SDK JSON boundary).
+export function consentValue(value: unknown): string {
+  return toRow("", value).value
+}
+
 export function buildMetadataDisplay(metadata: unknown): MetadataDisplay {
   if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) {
     return { reasonMissing: false, rows: [], notices: [], empty: true }
