@@ -12,6 +12,7 @@ mock.module("@/settings/model", () => ({
 
 const { createPermissionAutoApprover, permissionAutoAnswered } = await import("@/session/requests/auto-approve")
 
+// SAFETY: a partial request; the approver and the attention state read only id, sessionID and action.
 const request = (id: string, action: string, sessionID = "ses_a"): PermissionRequest =>
   ({ id, sessionID, action, resources: ["*"] }) as PermissionRequest
 
@@ -20,12 +21,14 @@ function fixture(input: { pending: PermissionRequest[]; stored: PermissionReques
   const handlers: ((event: { data: PermissionRequest }) => void)[] = []
   const [status, setStatus] = createSignal("disconnected")
   const session = { id: "ses_a", projectID: "prj", location: { directory: "/project" } }
+
   const sdk = {
     scope: "local",
     connection: { status },
     event: {
       on: (_name: string, handler: (event: { data: PermissionRequest }) => void) => {
         handlers.push(handler)
+
         return () => undefined
       },
     },
@@ -39,6 +42,7 @@ function fixture(input: { pending: PermissionRequest[]; stored: PermissionReques
       },
     },
   }
+
   const data = {
     session: {
       list: () => [session],
@@ -48,10 +52,15 @@ function fixture(input: { pending: PermissionRequest[]; stored: PermissionReques
       permission: { list: () => input.stored },
     },
   }
+
   const dispose = createRoot((dispose) => {
+    // SAFETY: partial SDK and data fakes; a call to any member they lack throws and fails the test, so every member
+    // these paths reach is implemented.
     createPermissionAutoApprover({ sdk, data } as never)
+
     return dispose
   })
+
   return {
     replies,
     connect: () => setStatus("connected"),
@@ -67,6 +76,7 @@ test("each path answers ordinary requests and leaves the exchange-limit question
     stored: [request("per_store", "shell"), request("per_store_reset", "interlink_reset")],
     pending: [request("per_sweep", "edit"), request("per_sweep_reset", "interlink_reset")],
   })
+
   try {
     await settle()
     // Store sweep (at creation).
@@ -88,6 +98,7 @@ test("each path answers ordinary requests and leaves the exchange-limit question
 
 test("only the exchange-limit question is withheld", () => {
   expect(permissionAutoAnswered("interlink_reset")).toBe(false)
+
   for (const action of ["interlink", "shell", "edit", "subagent", "external_directory", "mcp_query"])
     expect(permissionAutoAnswered(action)).toBe(true)
 })
@@ -96,6 +107,8 @@ test("only the exchange-limit question is withheld", () => {
 test("auto-approve hides the requests it answers from the attention state, not the Interlink limit question", async () => {
   const { sessionRequests } = await import("@/shell/layout/project-avatar-state")
   const session = { id: "ses_a", projectID: "prj", location: { directory: "/project" } }
+
+  // SAFETY: a fake of only the session reads sessionRequests makes: get, family, list and the permission and form lists.
   const data = (pending: PermissionRequest[]) =>
     ({
       session: {
@@ -106,6 +119,7 @@ test("auto-approve hides the requests it answers from the attention state, not t
         form: { list: () => [] },
       },
     }) as never
+
   expect(sessionRequests(data([request("per_1", "shell")]), "ses_a", true, false).permission).toBe(true)
   expect(sessionRequests(data([request("per_1", "shell")]), "ses_a", true, true).permission).toBe(false)
   expect(sessionRequests(data([request("per_1", "interlink_reset")]), "ses_a", true, true).permission).toBe(true)

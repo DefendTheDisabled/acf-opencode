@@ -138,6 +138,7 @@ export function createPermissionAutoApprover(input: { sdk: ServerSDK; data: Data
   // project before a per-project choice can apply to it.
   function consider(permission: PermissionRequest) {
     if (!permissionAutoAnswered(permission.action)) return
+
     if (covers(undefined) || input.data.session.get(permission.sessionID)) return approve(permission)
     void input.sdk.api.session
       .get({ sessionID: permission.sessionID })
@@ -153,6 +154,7 @@ export function createPermissionAutoApprover(input: { sdk: ServerSDK; data: Data
     // covers() guards the retry timer path: the user may disable the setting
     // between a failed reply and its scheduled retry.
     if (!permissionAutoAnswered(permission.action)) return
+
     if (state.disposed || !covers(projectID) || state.responded.has(permission.id)) return
     remember(permission.id)
     input.sdk.api.permission

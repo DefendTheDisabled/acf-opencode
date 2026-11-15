@@ -5,11 +5,13 @@ import { expect, mock, test } from "bun:test"
 import { createRoot } from "solid-js"
 import type { PermissionRequest } from "@opencode/client/promise"
 
-const state = {
-  auto: true,
-  permissions: {} as Record<string, PermissionRequest[]>,
-  replies: [] as { sessionID: string; requestID: string; decision: string }[],
+type State = {
+  auto: boolean
+  permissions: Record<string, PermissionRequest[]>
+  replies: { sessionID: string; requestID: string; decision: string }[]
 }
+
+const state: State = { auto: true, permissions: {}, replies: [] }
 
 const sessions = [
   { id: "ses_root", projectID: "prj", location: { directory: "/project" } },
@@ -17,13 +19,18 @@ const sessions = [
 ]
 
 mock.module("@solidjs/router", () => ({ useParams: () => ({ id: "ses_root" }) }))
+
 mock.module("@/shell/notifications/toast", () => ({ showToast: () => undefined }))
+
 mock.module("@/runtime/i18n/language", () => ({ useLanguage: () => ({ t: (key: string) => key }) }))
+
 mock.module("@/workspaces/location", () => ({ useWorkspaceLocation: () => () => ({ directory: "/project" }) }))
+
 mock.module("@/settings/model", () => ({
   projectSettingsKey: (scope: string, projectID?: string) => `${scope}:${projectID ?? ""}`,
   useSettings: () => ({ permissions: { autoApproves: () => state.auto, autoApprovesOnServer: () => state.auto } }),
 }))
+
 mock.module("@/runtime/server/client", () => ({
   useServerSDK: () => ({
     scope: "local",
@@ -39,6 +46,7 @@ mock.module("@/runtime/server/client", () => ({
     },
   }),
 }))
+
 mock.module("@/runtime/server/current", () => ({
   useData: () => ({
     shell: { sync: async () => undefined, list: () => [] },
@@ -55,6 +63,7 @@ mock.module("@/runtime/server/current", () => ({
 
 const { createSessionRequestModel } = await import("@/session/requests/model")
 
+// SAFETY: a partial request; the selector under test reads only id, sessionID and action.
 const request = (id: string, sessionID: string, action: string): PermissionRequest =>
   ({ id, sessionID, action, resources: ["*"] }) as PermissionRequest
 
@@ -62,6 +71,7 @@ function model(auto: boolean, permissions: Record<string, PermissionRequest[]>) 
   state.auto = auto
   state.permissions = permissions
   state.replies = []
+
   return createRoot((dispose) => ({ value: createSessionRequestModel(), dispose }))
 }
 
