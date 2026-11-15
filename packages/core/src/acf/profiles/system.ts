@@ -89,17 +89,23 @@ export function tagged(system: string | undefined) {
   return system !== undefined && reserved.test(system)
 }
 
+/** Exact configured provider/model key; shared by section selectors and model-permission declarations. */
+export function modelKey(value: string) {
+  return selectorForm.test(value)
+}
+
 /**
  * The role text for `model`. Only its provider and id select; a variant never does. Throws CompileError for a tagged
  * text that is malformed, unbalanced or has no unconditional text, whichever model is asked for.
  */
-export function compile(system: string | undefined, model: Model.Ref, options?: Options): Result {
+export function compile(system: string | undefined, model: Model.Ref | undefined, options?: Options): Result {
   if (system === undefined) return { system, diagnostics: [] }
   if (!tagged(system)) return { system, diagnostics: [] }
   // Each line keeps its own terminator, so a kept line is emitted byte for byte.
   const lines = system.split(/(?<=\n)/)
 
-  const current = `${model.providerID}/${model.id}`
+  // An unqualified catalog view without a configured model exposes common role text, not guessed sections.
+  const current = model && `${model.providerID}/${model.id}`
   const source = options?.source
   const models = options?.models
   const fail = (reason: Reason, line: number | undefined, detail: string) =>
@@ -122,7 +128,7 @@ export function compile(system: string | undefined, model: Model.Ref, options?: 
       const keys = [...new Set(tag[1].split(/[ \t]+/).filter((key) => key !== ""))]
       if (keys.length === 0)
         throw fail("selector", line, "<acf-model> lists no model; ids names one or more provider/model selectors")
-      const invalid = keys.find((key) => !selectorForm.test(key))
+      const invalid = keys.find((key) => !modelKey(key))
       if (invalid !== undefined)
         throw fail(
           "selector",
@@ -133,7 +139,7 @@ export function compile(system: string | undefined, model: Model.Ref, options?: 
         if (models?.has(key)) continue
         diagnostics.push({ type: models === undefined ? "unverified-selector" : "unknown-selector", source, line, key })
       }
-      section = { line, keep: keys.includes(current) }
+      section = { line, keep: current !== undefined && keys.includes(current) }
       continue
     }
     if (closing.test(text)) {

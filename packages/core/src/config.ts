@@ -27,6 +27,8 @@ import { WellKnown } from "./wellknown.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
 import type { ContextInventory } from "./acf/context/inventory.js"
+import { ProfileConfig } from "./acf/profiles/config.js"
+import type { ProfileAgent } from "./acf/profiles/agent.js"
 
 export function latest<K extends keyof Info>(entries: readonly Entry[], key: K): Info[K] | undefined {
   return entries.findLast((entry): entry is Document => entry.type === "document" && entry.info[key] !== undefined)
@@ -38,6 +40,8 @@ export interface Interface {
   readonly entries: () => Effect.Effect<Entry[]>
   /** Evidence belongs to the exact entries returned, never to a later asynchronous config reload. */
   readonly contextInventory?: (entries: readonly Entry[]) => ContextInventory.Health
+  /** Lost model-role declarations for these exact loaded entries, not a later reload. */
+  readonly profileLosses?: (entries: readonly Entry[]) => readonly ProfileAgent.Loss[]
   /** Compatibility roots consumed by internal compatibility plugins. */
   readonly compatibility?: () => Effect.Effect<{
     readonly claude: readonly AbsolutePath[]
@@ -105,6 +109,7 @@ export const testLayer = (
             Effect.map(([documents, entries]) => [...documents.values(), ...entries]),
           ),
         contextInventory: () => ({ complete: true }),
+        profileLosses: () => [],
         compatibility: () => Effect.succeed(compatibility),
         changes: () => Stream.fromPubSub(updates),
         setEntries: (next) => Ref.set(entries, next),
@@ -140,6 +145,8 @@ export const layer = (options?: Options) =>
       const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
       const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
       const inventories = new WeakMap<readonly Entry[], ContextInventory.Health>()
+      const profileEvidence = new WeakMap<readonly Entry[], readonly ProfileAgent.Loss[]>()
+      let profileLosses: ProfileAgent.Loss[] = []
       let inventoryReason: string | undefined
       const incomplete = (reason: string) => (inventoryReason ??= reason)
       // ACF: each decoded document's V1 `mcp.<name>: { enabled }` entries, which `load` applies across documents.
@@ -151,6 +158,7 @@ export const layer = (options?: Options) =>
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
         if (errors.length) {
+          profileLosses.push(...ProfileConfig.declarations(input, source))
           incomplete(`Configuration document is malformed: ${source}`)
           yield* Effect.logWarning("configuration normalization diagnostic", {
             source,
@@ -161,6 +169,14 @@ export const layer = (options?: Options) =>
           return
         }
         const result = ConfigNormalize.normalize(input)
+        if (result.type === "normalized")
+          profileLosses.push(
+            ...(result.profileLosses ?? []).map((loss) => ({
+              ...loss,
+              source: `${source}:${loss.agent}.${loss.field}`,
+            })),
+          )
+        if (result.type === "rejected") profileLosses.push(...ProfileConfig.declarations(input, source))
         if (result.type === "rejected") incomplete(`Configuration document was rejected: ${source}`)
         if (result.diagnostics.some((diagnostic) => ["plugin", "plugins"].includes(diagnostic.path[0])))
           incomplete(`Configuration plugin list lost an invalid entry: ${source}`)
@@ -177,6 +193,7 @@ export const layer = (options?: Options) =>
         if (info && result.mcpEnabled && Object.keys(result.mcpEnabled).length)
           mcpEnabled.set(info, { source, enabled: result.mcpEnabled })
         if (info) return info
+        profileLosses.push(...ProfileConfig.declarations(input, source))
         incomplete(`Configuration document failed validation: ${source}`)
         yield* Effect.logWarning("configuration normalization diagnostic", {
           source,
@@ -307,6 +324,7 @@ export const layer = (options?: Options) =>
 
       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
         inventoryReason = undefined
+        profileLosses = []
         // Discovery intentionally treats denied roots as absent. That preserves ordinary config loading,
         // but absence is not sufficient evidence to hand a previously managed session over.
         yield* Effect.forEach(
@@ -421,6 +439,7 @@ export const layer = (options?: Options) =>
           ...managedSettings,
         ])
         inventories.set(entries, { complete: inventoryReason === undefined, reason: inventoryReason })
+        profileEvidence.set(entries, profileLosses)
         return entries
       })
 
@@ -506,6 +525,7 @@ export const layer = (options?: Options) =>
           if (
             isDeepStrictEqual(configs, next) &&
             isDeepStrictEqual(inventories.get(configs), inventories.get(next)) &&
+            isDeepStrictEqual(profileEvidence.get(configs), profileEvidence.get(next)) &&
             !compatibilityChanged
           )
             return
@@ -607,6 +627,7 @@ export const layer = (options?: Options) =>
       return Service.of({
         contextInventory: (entries) =>
           inventories.get(entries) ?? { complete: false, reason: "Unknown configuration scan" },
+        profileLosses: (entries) => profileEvidence.get(entries) ?? [],
         entries: Effect.fnUntraced(function* () {
           return configs
         }),

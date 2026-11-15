@@ -1,6 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Effect, Equal, Exit, Option, RcMap } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -19,6 +19,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
 import { ProfileIdentity } from "@opencode/core/acf/profiles/identity"
+import { ProfileSystem } from "@opencode/core/acf/profiles/system"
 import { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { Tool } from "@opencode/schema/tool"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -95,6 +96,41 @@ const issuer = Effect.fn("ProfileIdentityTest.issuer")(function* (
 })
 
 describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder graph", () => {
+  it.live("flag-on config loading receives a non-empty model catalog through the actual plugin graph", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      yield* Effect.promise(() =>
+        fs.writeFile(
+          path.join(directory.path, "opencode.json"),
+          JSON.stringify({
+            experimental: { acf_role_profiles: true },
+            providers: { test: { models: { one: {} } } },
+            agents: {
+              profiled: {
+                model: "test/one",
+                system: 'Common role.\n<acf-model ids="test/one">\nKnown model.\n</acf-model>\n',
+              },
+            },
+          }),
+        ),
+      )
+      const spy = spyOn(ProfileSystem, "compile")
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* plugins.awaitActivation
+        const agents = yield* Agent.Service
+        expect((yield* agents.get(id))?.roleProfiles).toBe(true)
+        const load = spy.mock.calls.find(
+          (call) => call[1] === undefined && call[2]?.source?.includes("agents.profiled.system"),
+        )
+        expect(load).toBeDefined()
+        expect(load?.[2]?.models?.size).toBeGreaterThan(0)
+        expect(load?.[2]?.models?.has("test/one")).toBe(true)
+      }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))))
+    }),
+  )
   it.live("cold passive reads/catalogs never boot or confuse cold with unprofiled", () =>
     Effect.gen(function* () {
       const fixture = yield* project()

@@ -109,4 +109,58 @@ describe("ProfileAgent.resolve", () => {
       expect(ProfileAgent.resolve(native, ref("test/m")).agent).toBe(native)
     }
   })
+
+  test("an unqualified model keeps the complete common role, and permission-only views do not parse text", () => {
+    expect(ProfileAgent.resolve(definition, undefined).agent.system).toBe("Common role.\n")
+    const malformed = { ...definition, system: '<acf-model ids="test/m">\nnot balanced' }
+    expect(ProfileAgent.resolve(malformed, ref("test/m"), { permissionsOnly: true }).agent.permissions).toEqual([
+      ...base,
+      { action: "*", resource: "*", effect: "deny" },
+    ])
+  })
+})
+
+describe("ProfileAgent configuration refusal and derived state", () => {
+  test("recognized dependent declarations refuse off; ordinary whitespace, escaped tags and CP-055 lists do not", () => {
+    const plain = Agent.Info.default(Agent.ID.make("plain"))
+    expect(ProfileAgent.refusal(definition)?.message).toContain("requires experimental.acf_role_profiles")
+    expect(ProfileAgent.refusal({ ...plain, modelPermissions: {} })).toBeInstanceOf(ProfileAgent.ConfigurationError)
+    for (const system of [undefined, "", " \t\r\n", '\\<acf-model ids="test/m">\nordinary text'])
+      expect(ProfileAgent.refusal({ ...plain, system })).toBeUndefined()
+    expect(ProfileAgent.refusal({ ...plain, modelProfiles: [{ alias: "m", model: ref("test/m") }] })).toBeUndefined()
+    expect(ProfileAgent.refusal(definition, { enabled: true })).toBeUndefined()
+  })
+
+  test("invalid keys, malformed/all-conditional text and lost source evidence are explicit errors", () => {
+    for (const key of ["alias", "test/*", "test/m#high"])
+      expect(
+        ProfileAgent.refusal({ ...definition, modelPermissions: { [key]: [] } }, { enabled: true })?.message,
+      ).toContain("invalid model key")
+    for (const system of ['<acf-model ids="test/m">\nonly conditional\n</acf-model>\n', "Common\n</acf-model>\n"])
+      expect(ProfileAgent.refusal({ ...definition, system }, { enabled: true })?.field).toBe("system")
+    expect(
+      ProfileAgent.refusal(definition, {
+        enabled: true,
+        lost: [
+          {
+            agent: "associate",
+            field: "model_permissions",
+            source: "test.json:agents.associate",
+            reason: "decoder rejected entry",
+          },
+        ],
+      })?.message,
+    ).toContain("decoder rejected entry")
+  })
+
+  test("the catalog signal is derived, absent-off rather than false, and not inferred from profiles", () => {
+    const plain = Agent.Info.default(Agent.ID.make("plain"))
+    expect(ProfileAgent.publish(plain, false)).toBe(plain)
+    expect(Object.hasOwn(ProfileAgent.publish(plain, false), "roleProfiles")).toBe(false)
+    expect(ProfileAgent.publish(plain, true).roleProfiles).toBe(true)
+    expect(Object.hasOwn(ProfileAgent.publish({ ...plain, roleProfiles: true }, false), "roleProfiles")).toBe(false)
+    expect(
+      ProfileAgent.publish({ ...plain, modelProfiles: [{ alias: "m", model: ref("test/m") }] }, false).roleProfiles,
+    ).toBeUndefined()
+  })
 })
