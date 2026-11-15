@@ -540,8 +540,10 @@ describe("a model switch closes held tasks as an agent switch does (2.7, OE-01)"
 })
 
 describe("a model switch's watcher reads nothing unless its own Location is on and ruled (ISC 551 C1, user0963)", () => {
-  const sorted = (statements: readonly string[]) => [...statements].sort()
   const interlink = (statement: string) => statement.includes("_acf_interlink")
+  // Native services read their `kv` caches (models.dev, well-known config, repository cache) on their own timers and
+  // first uses, whatever the event: that table is outside the comparison, which concerns what a switch causes.
+  const background = (statement: string) => /from "kv"/.test(statement)
   /** The SQL prepared while one model switch is published and its subscribers have had time to act on it. */
   const switching = (sessionID: Session.ID, model: string) =>
     traced(
@@ -573,13 +575,18 @@ describe("a model switch's watcher reads nothing unless its own Location is on a
                     .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild)
                   yield* Effect.sleep("20 millis")
                   // Instrument baseline, before Interlink's table exists: a ruled holder's switch, which nothing of
-                  // Interlink's can read for yet, prepares only the native event's own statements.
+                  // Interlink's can read for yet, prepares only the native event's own statements. A first switch
+                  // warms native first-use reads; the second is the baseline.
                   expect(yield* InterlinkSql.exists(db)).toBe(false)
-                  const baseline = yield* switching(holder.id, "test/third")
+                  yield* switching(holder.id, "test/third")
                   const [event] = Array.from(yield* Fiber.join(seen))
                   expect(event?.data.sessionID).toBe(holder.id)
                   expect(event?.location).toBeUndefined()
+                  const baseline = yield* switching(holder.id, "test/parent")
                   expect(baseline.filter(interlink)).toEqual([])
+                  // The instrument sees the native commit itself (the event's sequence row).
+                  expect(baseline.some((statement) => statement.includes("event_sequence"))).toBe(true)
+                  const nativeStatements = new Set(baseline)
                   // The table and an open task held by the off and unruled subjects, so a read would find something.
                   const offTask = metadata(yield* task(a, off.id)).id
                   const plainTask = metadata(yield* task(a, plain.id)).id
@@ -590,7 +597,9 @@ describe("a model switch's watcher reads nothing unless its own Location is on a
                   for (const subject of [off, plain, dimmed]) {
                     const run = yield* switching(subject.id, "test/other")
                     expect(run.filter(interlink)).toEqual([])
-                    expect(sorted(run)).toEqual(sorted(baseline))
+                    expect(
+                      run.filter((statement) => !nativeStatements.has(statement) && !background(statement)),
+                    ).toEqual([])
                   }
                   expect((yield* rowOf(offTask))!.state).toBe("open")
                   expect((yield* rowOf(plainTask))!.state).toBe("open")
