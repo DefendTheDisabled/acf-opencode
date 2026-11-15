@@ -82,6 +82,7 @@ import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { useSessionWindow } from "./dialog-session-tree"
 import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
+import { sessionAgentLabel } from "@opencode/client/profile-selection"
 import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
@@ -1216,6 +1217,8 @@ export function Session(props: {
         name: "compact",
       },
       run: () => {
+        const problem = local.selectionProblem()
+        if (problem) return toast.show({ message: problem, variant: "warning" })
         const selection = local.model.current()
         void data.session
           .compact({
@@ -3663,6 +3666,11 @@ function Subagent(props: ToolProps) {
     return props.part.state.status === "running" || Boolean(id && data.session.status(id) === "running")
   })
   const status = useSubagentStatus({ sessionID, description, running: isRunning, part: () => props.part })
+  const identity = createMemo(() => {
+    const id = sessionID()
+    const session = id && data.session.get(id)
+    return session ? sessionAgentLabel(data.location.agent.list(session.location), session, true) : undefined
+  })
 
   return (
     <InlineTool
@@ -3689,7 +3697,9 @@ function Subagent(props: ToolProps) {
         ) : undefined
       }
     >
-      {`${Locale.titlecase(agent() ?? "General")} Subagent — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
+      {identity()
+        ? `${identity()} Subagent — ${description() ?? "Subagent"}`
+        : `${Locale.titlecase(agent() ?? "General")} Subagent — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
     </InlineTool>
   )
 }

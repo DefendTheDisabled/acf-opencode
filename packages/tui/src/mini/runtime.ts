@@ -23,6 +23,8 @@ import {
 } from "./runtime.boot"
 import { createRuntimeLifecycle } from "./runtime.lifecycle"
 import { cycleVariant, formatModelLabel, resolveVariant } from "./variant.shared"
+import { resolveSavedAgent, roleProfiles, savedAgentMessage } from "@opencode/client/saved-agent"
+import { preferredModel, ProfileSelectionError } from "@opencode/client/profile-selection"
 import { verbosityPreset } from "./verbosity"
 import type {
   LocalReplayRow,
@@ -118,6 +120,7 @@ type RuntimeState = {
   model: RunInput["model"]
   defaultModel: RunInput["model"]
   providers: RunProvider[]
+  agents?: Awaited<ReturnType<typeof loadRunAgents>>
   variants: string[]
   activeVariant: string | undefined
   sessionID: string
@@ -127,6 +130,7 @@ type RuntimeState = {
   agent: string | undefined
   location: LocationRef
   switching?: Promise<void>
+  selectionError?: string
   demo?: RunDemo
   selectSubagent?: (sessionID: string | undefined) => void
   session?: Promise<void>
@@ -206,8 +210,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     history: [] as RunPrompt[],
     model: undefined as RunInput["model"],
     variant: undefined as string | undefined,
+    preference: undefined as string | undefined,
+    resume: undefined as boolean | undefined,
   }
   const savedVariant = await input.host.preferences.resolveVariant(ctx.model)
+  session.preference = savedVariant
   const state: RuntimeState = {
     sdk: ctx.sdk,
     shown: !session.first,
@@ -221,6 +228,14 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     localRows: [],
     agent: ctx.agent,
     location: ctx.location,
+  }
+  const selectionProblem = () => {
+    if (state.selectionError) return state.selectionError
+    // Before a target is known, and for a new root without a derived signal, retain native launch/defaulting.
+    // The existing target result tells us whether this is a saved session; no new profile intent/flag is stored.
+    if (!session.resume && !roleProfiles(state.agents)) return
+    const saved = resolveSavedAgent({ catalog: state.agents, session: { agent: state.agent }, interlink: false })
+    if (saved.state === "blocked") return savedAgentMessage(saved)
   }
   const settleForm = async (sessionID: string, formID: string) => {
     if (!state.stream) return
@@ -249,6 +264,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     agent: state.agent,
     model: state.model,
     variant: state.activeVariant,
+    selectionProblem,
     tuiConfig: tuiConfigTask,
     onMiniSettingChange: config
       ? async (change) => {
@@ -275,7 +291,10 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     onFormReply: async (next) => {
       if (state.demo?.formReply(next)) return
       try {
-        await state.sdk.session.form.reply(next, formRequestOptions(next.sessionID === "global" ? next.location : undefined))
+        await state.sdk.session.form.reply(
+          next,
+          formRequestOptions(next.sessionID === "global" ? next.location : undefined),
+        )
       } catch (error) {
         if (!formAlreadySettled(error)) throw error
       }
@@ -284,7 +303,10 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     onFormCancel: async (next) => {
       if (state.demo?.formCancel(next)) return
       try {
-        await state.sdk.session.form.cancel(next, formRequestOptions(next.sessionID === "global" ? next.location : undefined))
+        await state.sdk.session.form.cancel(
+          next,
+          formRequestOptions(next.sessionID === "global" ? next.location : undefined),
+        )
       } catch (error) {
         if (!formAlreadySettled(error)) throw error
       }
@@ -300,15 +322,20 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
       if (!state.model) state.model = model
       state.activeVariant = cycleVariant(state.activeVariant, state.variants)
+      session.preference = state.activeVariant ?? "default"
+      state.selectionError = undefined
+      if (roleProfiles(state.agents)) state.switching = undefined
       void input.host.preferences.saveVariant(model, state.activeVariant)
       return {
         status: state.activeVariant ? `variant ${state.activeVariant}` : "variant default",
-        modelLabel: formatModelLabel(model, state.activeVariant, state.providers),
+        modelLabel: formatModelLabel(model, state.activeVariant, state.providers, roleProfiles(state.agents)),
         variant: state.activeVariant,
       }
     },
     onAgentSelect: (agent) => {
       state.agent = agent
+      state.selectionError = undefined
+      if (roleProfiles(state.agents)) state.switching = undefined
     },
     onModelSelect: async (model) => {
       if (state.model?.providerID === model.providerID && state.model.modelID === model.modelID) {
@@ -316,16 +343,40 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
 
       state.model = model
+      state.selectionError = undefined
       state.activeVariant = undefined
       state.variants = variantsFor(state.providers, model)
-      const switching = input.host.preferences.resolveVariant(model).then((saved) => {
-        const current = state.model
-        if (!current || current.providerID !== model.providerID || current.modelID !== model.modelID) {
-          return
-        }
+      const switching: Promise<void> = input.host.preferences
+        .resolveVariant(model)
+        .then((saved) => {
+          // Existing native switching identity also retires a pending implicit profile default when a user has
+          // since made an explicit agent/effort choice, including native default (undefined).
+          if (roleProfiles(state.agents) && state.switching !== switching) return
+          const current = state.model
+          if (!current || current.providerID !== model.providerID || current.modelID !== model.modelID) {
+            return
+          }
 
-        state.activeVariant = resolveVariant(undefined, undefined, saved, state.variants)
-      })
+          const agent = state.agents?.find((agent) => agent.id === state.agent)
+          state.activeVariant =
+            roleProfiles(state.agents) && agent
+              ? resolveVariant(
+                  preferredModel(
+                    agent,
+                    { providerID: model.providerID, id: model.modelID },
+                    { saved, variants: state.variants },
+                  ).variant,
+                  undefined,
+                  undefined,
+                  state.variants,
+                )
+              : resolveVariant(undefined, undefined, saved, state.variants)
+        })
+        .catch((error) => {
+          if (!(error instanceof ProfileSelectionError)) throw error
+          if (state.model?.providerID === model.providerID && state.model.modelID === model.modelID)
+            state.selectionError = error.message
+        })
       state.switching = switching
       await switching
       if (state.switching === switching) {
@@ -338,8 +389,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
 
       return {
-        modelLabel: formatModelLabel(model, state.activeVariant, state.providers),
-        status: `model ${model.modelID}`,
+        modelLabel: formatModelLabel(model, state.activeVariant, state.providers, roleProfiles(state.agents)),
+        status: state.selectionError ?? `model ${model.modelID}`,
         variant: state.activeVariant,
         variants: state.variants,
       }
@@ -360,10 +411,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
       if (!state.model) state.model = model
       state.activeVariant = variant
+      session.preference = variant ?? "default"
+      state.selectionError = undefined
+      if (roleProfiles(state.agents)) state.switching = undefined
       void input.host.preferences.saveVariant(model, state.activeVariant)
       return {
         status: state.activeVariant ? `variant ${state.activeVariant}` : "variant default",
-        modelLabel: formatModelLabel(model, state.activeVariant, state.providers),
+        modelLabel: formatModelLabel(model, state.activeVariant, state.providers, roleProfiles(state.agents)),
         variant: state.activeVariant,
         variants: state.variants,
       }
@@ -463,13 +517,15 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       .then(async (next) => {
         if (next.sdk) updateClient(next.sdk)
         if (footer.isClosed || runtimeController.signal.aborted) return
+        session.resume = next.resume === true
         state.sessionID = next.sessionID
         state.sessionTitle = next.sessionTitle ?? state.sessionTitle
         shell.setTitle(state.sessionTitle)
         state.agent = next.agent
         state.location = next.location
         state.model = next.model
-        state.activeVariant = next.variant
+        state.activeVariant =
+          ctx.variant === undefined ? next.variant : resolveVariant(ctx.variant, undefined, undefined, [])
         footer.event({ type: "agent", agent: state.agent })
         if (!next.resume) return
         const resumed = await resolveSessionInfo(state.sdk, next.sessionID, next.model, runtimeController.signal)
@@ -481,9 +537,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         state.shown = !resumed.first
         state.history = [...resumed.history]
         state.model = next.model ?? resumed.model
-        const resumedSavedVariant = state.model ? await input.host.preferences.resolveVariant(state.model) : undefined
-        state.activeVariant = resolveVariant(next.variant, resumed.variant, resumedSavedVariant, [])
-        session.variant = state.activeVariant
+        // Keep the actual restored ref until the existing catalog tells applyModelInfo which policy applies.
+        // That native off branch still supplies preferences; profile-on must not fill a durable missing effort.
+        state.activeVariant =
+          ctx.variant === undefined
+            ? (next.variant ?? resumed.variant)
+            : resolveVariant(ctx.variant, undefined, undefined, [])
+        session.preference = state.model ? await input.host.preferences.resolveVariant(state.model) : undefined
         footer.event({ type: "history", history: resumed.history })
         footer.event({ type: "first", first: resumed.first })
         if (footer.isClosed || runtimeController.signal.aborted) return
@@ -581,12 +641,18 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     attempt: ClientAttempt,
   ) => {
     if (!currentClient(attempt)) return
+    const first = state.agents === undefined
+    state.agents = catalog.agents
     footer.event({
       type: "catalog",
       agents: catalog.agents,
       references: catalog.references,
       commands: catalog.commands,
     })
+    // Model metadata may win this existing startup race. Do not irreversibly fit its saved ref before the
+    // agent response supplies policy; once both reads have arrived, reuse the metadata already in memory.
+    if (first && state.providers.length > 0)
+      applyModelInfo({ providers: state.providers }, state.activeVariant, attempt, true)
   }
 
   const fetchCatalog = async (attempt: ClientAttempt) => {
@@ -615,24 +681,56 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     current: string | undefined,
     attempt: ClientAttempt,
     boot = false,
-    saved = savedVariant,
+    saved = session.preference,
   ) {
     if (!currentClient(attempt)) return
     state.providers = info.providers
     const model = state.model ?? state.defaultModel
     state.variants = variantsFor(state.providers, model)
-    state.activeVariant = boot
-      ? resolveVariant(ctx.variant, current, saved, state.variants)
-      : current && !state.variants.includes(current)
-        ? undefined
-        : current
+    const profiles = roleProfiles(state.agents)
+    const choice =
+      profiles &&
+      boot &&
+      ctx.variant === undefined &&
+      (ctx.model
+        ? model?.providerID === ctx.model.providerID && model.modelID === ctx.model.modelID
+        : session.resume !== undefined && session.model === undefined && state.model === undefined)
+    // Native active effort already came from an explicit/saved choice, not Agent.Info's derived scalar.
+    if (choice && model && state.activeVariant === undefined) {
+      const agent = state.agents?.find((agent) => agent.id === state.agent)
+      try {
+        state.selectionError = undefined
+        state.activeVariant = agent
+          ? resolveVariant(
+              preferredModel(
+                agent,
+                { providerID: model.providerID, id: model.modelID },
+                { saved, variants: state.variants },
+              ).variant,
+              undefined,
+              undefined,
+              state.variants,
+            )
+          : resolveVariant(undefined, state.activeVariant, saved, state.variants)
+      } catch (error) {
+        if (!(error instanceof ProfileSelectionError)) throw error
+        state.selectionError = error.message
+        footer.event({ type: "stream.patch", patch: { status: error.message } })
+      }
+    }
+    if (state.agents !== undefined && !profiles)
+      state.activeVariant = boot
+        ? resolveVariant(ctx.variant, current, saved, state.variants)
+        : current && !state.variants.includes(current)
+          ? undefined
+          : current
     if (footer.isClosed) return
     footer.event({ type: "models", providers: info.providers })
     footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
     if (model)
       footer.event({
         type: "model",
-        model: formatModelLabel(model, state.activeVariant, state.providers),
+        model: formatModelLabel(model, state.activeVariant, state.providers, roleProfiles(state.agents)),
         selection: model,
       })
   }
@@ -672,12 +770,17 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         if (state.model || !currentClient(attempt)) return
         state.defaultModel = model
         state.variants = variantsFor(state.providers, model)
-        if (changed) state.activeVariant = resolveVariant(ctx.variant, state.activeVariant, saved, state.variants)
+        if (changed) {
+          session.preference = saved
+          state.activeVariant = resolveVariant(ctx.variant, state.activeVariant, saved, state.variants)
+          if (roleProfiles(state.agents) && state.providers.length > 0)
+            applyModelInfo({ providers: state.providers }, state.activeVariant, attempt, true, saved)
+        }
         if (state.activeVariant) state.model = model
         footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
         footer.event({
           type: "model",
-          model: formatModelLabel(model, state.activeVariant, state.providers),
+          model: formatModelLabel(model, state.activeVariant, state.providers, roleProfiles(state.agents)),
           selection: model,
         })
       })
@@ -890,6 +993,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     const createSession = input.createSession
     await mod.runPromptQueue({
       footer,
+      selectionProblem,
       initialInput: input.initialInput,
       trace: log,
       onSend: (prompt, emittedUser) => {
@@ -908,6 +1012,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       },
       admit: async (prompt, delivery, signal) => {
         await state.switching?.catch(() => {})
+        await ensureSession()
+        const problem = selectionProblem()
+        if (problem) throw new ProfileSelectionError(problem)
         const next = await ensureStream()
         await next.handle.admitPromptTurn(
           {
@@ -924,6 +1031,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       },
       onAdmissionError: renderPromptError,
       onCompact: async () => {
+        await ensureSession()
+        const problem = selectionProblem()
+        if (problem) throw new ProfileSelectionError(problem)
         await state.sdk.session.compact({ sessionID: state.sessionID }, formRequestOptions(state.location))
       },
       settle: async () => {
@@ -1024,6 +1134,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         await state.switching?.catch(() => {})
 
         try {
+          await ensureSession()
+          const problem = selectionProblem()
+          if (problem) throw new ProfileSelectionError(problem)
           const next = await ensureStream()
           await next.handle.runPromptTurn(
             {

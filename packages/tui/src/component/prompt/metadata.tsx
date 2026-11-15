@@ -8,6 +8,7 @@ import { stringWidth } from "../../util/string-width"
 export function PromptMetadataRow(props: {
   mode: "normal" | "shell"
   agent?: string
+  identity?: string
   project?: string
   auto: boolean
   model: string
@@ -29,6 +30,7 @@ export function PromptMetadataRow(props: {
       width: Math.max(0, dimensions().width - (dimensions().width < 44 ? 9 : 13)),
       terminalWidth: dimensions().width,
       agent: props.agent ?? "",
+      identity: props.identity,
       project: props.project,
       auto: props.auto,
       model: props.model,
@@ -120,13 +122,25 @@ export function promptMetadataLayout(input: {
   width: number
   terminalWidth: number
   agent: string
+  identity?: string
   project?: string
   auto?: boolean
   model: string
   provider: string
   variant?: string
   limit?: string
-}) {
+}): Layout {
+  if (input.identity) {
+    const frame = { auto: input.auto, model: "", variant: input.variant, limit: input.limit }
+    const overhead = text(frame)
+    return {
+      ...frame,
+      model: Locale.truncateWidth(
+        input.identity,
+        Math.max(1, input.width - stringWidth(overhead) - (overhead ? 1 : 0)),
+      ),
+    }
+  }
   const agent = input.terminalWidth < 44 ? undefined : input.agent
   const provider = input.terminalWidth < 44 ? "" : input.provider
   const limit = input.limit

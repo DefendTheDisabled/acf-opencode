@@ -36,6 +36,7 @@ import { footerStatuslinePolicy } from "./footer.width"
 import { Keymap } from "../context/keymap"
 import type { ClipboardService } from "../context/clipboard"
 import { modelInfo } from "./variant.shared"
+import { roleProfiles } from "@opencode/client/saved-agent"
 import { monoShortcut } from "./mono"
 import { stringWidth } from "../util/string-width"
 import { formatContextUsage } from "../util/session"
@@ -190,7 +191,7 @@ export function RunFooterView(props: RunFooterViewProps) {
   const foregroundSubagents = createMemo(() => activeTabs().some((item) => !item.background))
   const model = createMemo(() => {
     const current = props.currentModel()
-    return current ? modelInfo(props.providers(), current) : undefined
+    return current ? modelInfo(props.providers(), current, roleProfiles(props.agents())) : undefined
   })
   const detail = createMemo(() => {
     const current = route()
@@ -888,6 +889,7 @@ export function RunFooterView(props: RunFooterViewProps) {
                             theme={theme}
                             providers={props.providers}
                             current={props.currentModel}
+                            agent={() => props.agents().find((agent) => agent.id === props.currentAgentID())}
                             onClose={closePanel}
                             onSelect={(model) => {
                               props.onModelSelect(model)
