@@ -5,6 +5,7 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import { Effect, Option, Schema } from "effect"
 import { ClaudeSystemPrompt } from "./language-model/system-prompt.js"
 import { ClaudeProvider } from "./provider.js"
+import { Agent } from "../../../agent.js"
 
 const KINDS = ["context", "generate", "compaction"] as const
 
@@ -18,6 +19,7 @@ const InstructionsMetadata = Schema.Struct({
 const SUPPLIED_BY_CLAUDE = new Set(["core/date", "core/environment"])
 
 export const register = Effect.fn("ClaudeInstructions.register")(function* (ctx: Context) {
+  const agents = yield* Agent.Service
   yield* Effect.forEach(
     KINDS,
     (kind) =>
@@ -25,9 +27,10 @@ export const register = Effect.fn("ClaudeInstructions.register")(function* (ctx:
         kind,
         (event) =>
           Effect.gen(function* () {
-            const agent = yield* ctx.agent.get({ agentID: event.agent }).pipe(Effect.orDie)
+            const agent = yield* agents.resolve(event.agent, { model: event.model })
+            if (!agent) return yield* Effect.die(new Error(`Agent not found: ${event.agent}`))
             // Read the role from the resolved agent, not by guessing which prompt text is a built-in.
-            event.options[ClaudeSystemPrompt.AGENT_OPTION] = agent.data.system ?? ""
+            event.options[ClaudeSystemPrompt.AGENT_OPTION] = agent.system ?? ""
             event.options[ClaudeSystemPrompt.INSTRUCTIONS_OPTION] = instructions(event.system)
           }),
         { providerID: ClaudeProvider.ID },

@@ -5,6 +5,7 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Model } from "@opencode/schema/model"
 import { Effect } from "effect"
 import { SessionSystemPrompt } from "../session/system-prompt.js"
+import { Agent } from "../agent.js"
 
 import PROMPT_GPT from "./system-prompt/gpt.txt"
 import PROMPT_ASTRA from "./system-prompt/gpt-astra.txt"
@@ -83,13 +84,15 @@ function make(
   return define({
     id,
     effect: Effect.fn(`OptimizePlugin.${id}`)(function* (ctx) {
+      const agents = yield* Agent.Service
       const hook = (event: SessionHooks["context"]) =>
         Effect.gen(function* () {
           const model = yield* resolveModel(ctx, event)
           // Curate tools before rendering their guidance, including for agents with a custom system prompt.
           const template = optimize(model, event.tools)
           if (!template) return
-          if ((yield* ctx.agent.get({ agentID: event.agent })).data.system) return
+          const agent = yield* agents.resolve(event.agent, { model: event.model })
+          if (!agent || agent.system) return
           const system = event.system[0]
           if (!system) return
           const rendered = SessionSystemPrompt.render(template, Object.keys(event.tools))

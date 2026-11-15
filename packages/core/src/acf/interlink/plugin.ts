@@ -709,7 +709,7 @@ export const Plugin = {
         if (!state.on) return
         const tool = event.tools[InterlinkText.name]
         if (!tool) return
-        const selected = yield* agents.resolve(event.agent)
+        const selected = yield* agents.resolve(event.agent, { model: event.model, permissionsOnly: true })
         if (!selected) return
         const entries = (yield* agents.list())
           .filter(
