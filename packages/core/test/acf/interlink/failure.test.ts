@@ -5,6 +5,7 @@
 // as failed, not idle. Every case has a confusable control.
 import { beforeEach, describe, expect } from "bun:test"
 import { Effect } from "effect"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Bus } from "@opencode/core/bus"
@@ -12,6 +13,7 @@ import { Database } from "@opencode/core/database/database"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import {
   call,
   enabled,
@@ -293,4 +295,41 @@ describe("native Interlink, a recipient the provider is troubling, as shown (2.7
       }),
     ),
   )
+
+  // Narrow confirmation N-S01, probe N6 with its control: the notice is decided while the delivery lock is held, and in
+  // one case the recipient then finishes a later turn well before the notice is delivered. The notice reports a past
+  // event, so it stays true whatever the recipient's current outcome is when it is read.
+  for (const later of [false, true])
+    enabled.live(
+      `the notice names a past turn, so a later good turn does not falsify it (later success: ${later})`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const where = yield* location(dir)
+            const a = yield* party(where, "principal")
+            const b = yield* party(where, "principal")
+            yield* send(a, b, "task", "do the work")
+            const service = yield* AcfInterlink.Service
+            yield* SubagentJob.Service.use((jobs) =>
+              jobs.withDeliveryLock(
+                Effect.gen(function* () {
+                  yield* fail(b.session.id)
+                  yield* eventually(failures(a.session.id).pipe(Effect.map((found) => found.length === 1)))
+                  expect((yield* service.session(b.session.id))?.outcome).toBe("failed")
+                  if (later) yield* idle(b.session.id)
+                }),
+              ),
+            )
+            yield* eventually(
+              waiting(a.session.id).pipe(Effect.map((found) => found.some((item) => item.includes("ended with an")))),
+            )
+            const notice = (yield* failures(a.session.id))[0]!.payload!.text
+            const current = (yield* service.session(b.session.id))?.outcome
+            expect(current).toBe(later ? "succeeded" : "failed")
+            expect(notice).toContain(`A turn of session ${b.session.id} ended with an error:`)
+            // The audit's soundness check: a claim about the current last turn must match the current outcome.
+            expect(!notice.includes("The last turn of session") || current === "failed").toBe(true)
+          }),
+        ),
+    )
 })

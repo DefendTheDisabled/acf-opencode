@@ -200,7 +200,7 @@ export const notice = {
     readonly messages: readonly string[]
   }) =>
     [
-      `The last turn of session ${input.recipient} ended with an error: "${input.error}".`,
+      `A turn of session ${input.recipient} ended with an error: "${input.error}".`,
       ...(input.tasks.length === 0
         ? []
         : input.tasks.length === 1
