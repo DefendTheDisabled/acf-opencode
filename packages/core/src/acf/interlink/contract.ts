@@ -145,8 +145,10 @@ export interface Catalog {
   readonly selection?: Model.Ref
   readonly problem?: string
   /**
-   * D-21: whether the agent would be shown `interlink` in a fresh session there, started on the model `start` will
-   * use (the profile selection, else the raw model, else the agent's native selection) once model rules apply (C-3).
+   * D-21: whether `interlink` is wholly available to the agent in a fresh session there; once a model rule concerning
+   * Interlink applies (C-3), under the rules of exactly the model `start` will use (the preflighted profile selection,
+   * the served raw model, else the native selection). True, not judged, when that model cannot be known (a failed
+   * preflight, a raw model that does not parse or is not served): the precise refusal that follows says why.
    */
   readonly reachable: boolean
   /** The provider/model pairs the Location can serve, for the raw-model preflight of an unprofiled agent. */
@@ -231,9 +233,9 @@ export interface Interface {
    */
   readonly identify: (session: SessionSchema.Info) => Effect.Effect<Identified, Refused>
   /**
-   * D-21 in the target's loaded Location, as `identify` loads it: whether its agent would be shown `interlink`, by the
-   * exact whole-tool check, on its selected model's rules once model rules apply (C-3). False when the agent no
-   * longer resolves.
+   * D-21 in the target's loaded Location, as `identify` loads it: whether `interlink` is wholly available to its agent,
+   * by the exact whole-tool check; once a model rule concerning Interlink applies (C-3), under its selected model's
+   * rules (a selection, never a served model). False when the agent no longer resolves.
    */
   readonly reachable: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
   /** 2.1: whether Interlink is on in the session's own Location, loading it if it is cold. */

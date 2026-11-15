@@ -55,7 +55,8 @@ export const make = (
     const tellOnce = rowPart.tellOnce
     const admitAll = rowPart.admitAll
     const loaded = readPart.loaded
-    const reachable = readPart.reachable
+    const reach = readPart.reach
+    const ruledModel = readPart.ruledModel
     const finishCancel = sendPart.finishCancel
     const unfinishedCancel = sendPart.unfinishedCancel
     const withdrawIn = sendPart.withdrawIn
@@ -93,12 +94,22 @@ export const make = (
       if ((yield* holding(sessionID)).length === 0) return
       // Read once: the check below needs it, and the callers' notice names the agent the holder now runs.
       const session = yield* store.get(sessionID)
-      const sees =
-        known ??
-        // A deleted holder is handled by the deletion rules. A Location that cannot be read now is not evidence the
-        // tool was withdrawn.
-        (session === undefined ? true : yield* reachable(session).pipe(Effect.orElseSucceed(() => true)))
+      // A deleted holder is handled by the deletion rules. A Location that cannot be read now is not evidence the
+      // tool was withdrawn.
+      const read =
+        known !== undefined || session === undefined
+          ? undefined
+          : yield* reach(session).pipe(Effect.orElseSucceed((): InterlinkReads.Reach => ({ reachable: true })))
+      const sees = known ?? read?.reachable ?? true
       if (sees) return
+      // ISC 551 C3: for a holder whose agent has a model rule concerning Interlink, the notice names the selected model
+      // the tool was judged on; otherwise it is the native text. A close another read decided reads only that name.
+      const model =
+        read !== undefined
+          ? read.model
+          : session === undefined
+            ? undefined
+            : yield* ruledModel(session).pipe(Effect.orElseSucceed(() => undefined))
       const at = yield* now
       // In the holder's gate, so no admission of these inputs falls between the decision and the withdrawal.
       const decided = yield* SessionInbox.serialized(
@@ -128,7 +139,7 @@ export const make = (
                         kind: "unanswerable",
                         recipient: item.caller,
                         task: item.id,
-                        text: InterlinkText.notice.noReturnTool(item.id, session?.agent),
+                        text: InterlinkText.notice.noReturnTool(item.id, session?.agent, model),
                         passive: false,
                       }),
                 )

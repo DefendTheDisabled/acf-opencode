@@ -73,7 +73,6 @@ const watched = [
   SessionEvent.Deleted,
   SessionEvent.RevertEvent.Committed,
   SessionEvent.AgentSelected,
-  SessionEvent.ModelSelected,
   Agent.Event.Updated,
 ] as const
 
@@ -151,9 +150,7 @@ const make = (settings: Settings) =>
           yield* reconcile(event.data.sessionID)
           return
         }
-        // A holder's agent or model switch can take away the tool its next turn is offered (2.7; C-3, ISC 548).
-        if (event.type === SessionEvent.AgentSelected.type || event.type === SessionEvent.ModelSelected.type)
-          return yield* replyTool(event.data.sessionID)
+        if (event.type === SessionEvent.AgentSelected.type) return yield* replyTool(event.data.sessionID)
         // Agent definitions or plugins changed in some Location: check holders whose Location is loaded.
         yield* loadedHolders
       }).pipe(

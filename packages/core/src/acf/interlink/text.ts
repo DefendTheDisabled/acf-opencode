@@ -184,10 +184,13 @@ export const notice = {
   callerDeleted: (task: string) =>
     `Task ${task} is cancelled: the session that sent it was deleted. No answer is needed.`,
   undone: (task: string) => `Task ${task} is closed: the user undid it in the recipient's session.`,
-  noReturnTool: (task: string, agent?: string) =>
+  /** With `model`, the selected model the holder's model rules were judged on (ISC 551 C3); without it, native text. */
+  noReturnTool: (task: string, agent?: string, model?: { readonly providerID: string; readonly id: string }) =>
     agent === undefined
       ? `Task ${task} is closed: its recipient can no longer use Interlink, so it cannot return it.`
-      : `Task ${task} is closed: its recipient session now runs agent "${agent}", which cannot use Interlink, so it cannot return the task.`,
+      : model === undefined
+        ? `Task ${task} is closed: its recipient session now runs agent "${agent}", which cannot use Interlink, so it cannot return the task.`
+        : `Task ${task} is closed: its recipient session now runs agent "${agent}" on ${model.providerID}/${model.id}, which cannot use Interlink, so it cannot return the task.`,
   withdrawn: (task: string) => `Task ${task} was withdrawn by the user before its recipient read it.`,
 }
 

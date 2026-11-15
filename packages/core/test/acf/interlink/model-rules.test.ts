@@ -5,17 +5,20 @@
 // OFF and no-model-rule paths keep their native input. Through the real graph (harness.ts); no provider is called.
 import { beforeEach, describe, expect, spyOn } from "bun:test"
 import { Database as Native } from "bun:sqlite"
-import { Effect, Exit, Fiber, Option, RcMap } from "effect"
+import { Effect, Exit, Fiber, Option, RcMap, Stream } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { ProfileIdentity } from "@opencode/core/acf/profiles/identity"
 import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin/service"
 import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionTable } from "@opencode/core/session/sql"
 import { Tool } from "@opencode/core/tool"
 import {
@@ -45,7 +48,7 @@ beforeEach(() => {
   execution.wakes.length = 0
 })
 
-const deny = [{ action: "interlink", resource: "*", effect: "deny" }]
+const deny = [{ action: "interlink", resource: "*", effect: "deny" as const }]
 const profiles = [
   { alias: "one", model: "test/parent" },
   { alias: "two", model: "test/other" },
@@ -99,9 +102,49 @@ const ruled = (agents: Record<string, unknown> = {}) => ({
       permissions: allow,
       model_permissions: { "test/other": [{ action: "bash", resource: "*", effect: "deny" }] },
     },
+    // ISC 551 C4: a profile whose preflight fails ("gone": not served) while the native selection (M) is denied.
+    profiledGone: {
+      mode: "primary",
+      permissions: allow,
+      model_profiles: [
+        { alias: "one", model: "test/parent" },
+        { alias: "gone", model: "test/missing" },
+      ],
+      model_permissions: { "test/parent": deny },
+    },
+    // ISC 551 C4: a rule for a model this Location does not serve, while the native selection (M) is denied too.
+    missingDenied: {
+      mode: "primary",
+      model: "test/parent",
+      permissions: allow,
+      model_permissions: { "test/missing": deny, "test/parent": deny },
+    },
     ...agents,
   },
 })
+
+/** Role profiles on, but no agent with a model rule concerning Interlink: only `bashRuled`'s rule on another action. */
+const unruled = {
+  ...configuration,
+  experimental: { acf_role_profiles: true },
+  providers: { test: { models: { parent: {}, other: {}, third: {} } } },
+  agents: {
+    ...configuration.agents,
+    principal,
+    bashRuled: {
+      mode: "primary",
+      model: "test/parent",
+      permissions: allow,
+      model_permissions: { "test/other": [{ action: "bash", resource: "*", effect: "deny" }] },
+    },
+  },
+}
+
+/** The ruled agents, with Interlink switched off in their Location. */
+const dark = () => {
+  const value = ruled()
+  return { ...value, experimental: { ...value.experimental, interlink: { enabled: false } } }
+}
 
 /** The same agents with role profiles off and no model rules: the native configuration. */
 const native = {
@@ -310,6 +353,38 @@ describe("a new session is judged on exactly the model start creates it with (C-
     ),
   )
 
+  enabled.live(
+    "no substitute is judged (ISC 551 C4): a failed preflight or unusable raw model gets its precise refusal",
+    () =>
+      withDir((home) =>
+        withDir((other) =>
+          Effect.gen(function* () {
+            const a = yield* party(yield* location(home, ruled()), "principal")
+            yield* party(yield* location(other, ruled()), "principal")
+            const before = yield* sessionCount()
+            // Profile "gone" fails its preflight while the native selection (M) is denied: the preflight problem.
+            const gone = yield* start(a, other, "profiledGone", { model_profile: "gone" })
+            expect(gone.status).toBe("error")
+            expect(text(gone)).toContain("missing")
+            expect(text(gone)).not.toContain("cannot use Interlink")
+            // Control: its default profile (M) is the model start would use, so it is judged, and refused.
+            cannotReturn(yield* start(a, other, "profiledGone"), "agent profiledGone")
+            // A raw model that does not parse, or that this project does not serve (and whose own rule would deny), with
+            // the native selection denied too: the existing unavailable-model refusal, not noReturnTool.
+            for (const model of ["not-a-model", "test/missing"]) {
+              const result = yield* start(a, other, "missingDenied", { model })
+              expect(result.status).toBe("error")
+              expect(text(result)).toContain(`Model ${model} is not available in the target project.`)
+              expect(text(result)).not.toContain("cannot use Interlink")
+            }
+            // Control: a served raw model is judged on its own rules (M denied).
+            cannotReturn(yield* start(a, other, "missingDenied", { model: "test/parent" }), "agent missingDenied")
+            expect(yield* sessionCount()).toBe(before)
+          }),
+        ),
+      ),
+  )
+
   enabled.live("after an ask the target is read again with the same raw model, beside the resource compare", () =>
     withDir((home) =>
       withDir((other) =>
@@ -402,16 +477,145 @@ describe("a model switch closes held tasks as an agent switch does (2.7, OE-01)"
         yield* sessions.switchModel({ sessionID: b.id, model: ref("test/parent") })
         yield* sessions.switchModel({ sessionID: b.id, model: ref("test/other") })
         yield* Effect.sleep("50 millis")
-        // OE-01's notice form, which names the agent the holder runs.
+        // OE-01's notice, naming the selected model its model rules were judged on (ISC 551 C3), exactly once.
         expect(
           (yield* waiting(a.session.id)).filter((item) =>
-            item.includes(`${held} is closed: its recipient session now runs agent "otherDenied"`),
+            item.includes(
+              `Task ${held} is closed: its recipient session now runs agent "otherDenied" on test/other, which cannot use Interlink, so it cannot return the task.`,
+            ),
           ),
         ).toHaveLength(1)
+        expect((yield* waiting(a.session.id)).filter((item) => item.includes(`Task ${held} is closed`))).toHaveLength(1)
         expect((yield* waiting(a.session.id)).some((item) => item.includes(kept))).toBe(false)
         expect((yield* rowOf(kept))!.state).toBe("open")
       }),
     ),
+  )
+
+  enabled.live(
+    "a holder without Interlink model rules keeps the native notice byte-for-byte, even among ruled agents",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, ruled())
+          const a = yield* party(where, "principal")
+          const sessions = yield* Session.Service
+          const u = yield* recipient(where, "principal", "test/parent")
+          const id = metadata(yield* task(a, u.id)).id
+          yield* sessions.switchAgent({ sessionID: u.id, agent: Agent.ID.make("plain") })
+          yield* eventually(rowOf(id).pipe(Effect.map((row) => row?.state === "closed")))
+          yield* eventually(waiting(a.session.id).pipe(Effect.map((texts) => texts.length > 0)))
+          // The pre-C3 text, written out: unchanged bytes for an unruled holder.
+          const native = `Task ${id} is closed: its recipient session now runs agent "plain", which cannot use Interlink, so it cannot return the task.`
+          expect((yield* waiting(a.session.id)).filter((item) => item.includes(native))).toHaveLength(1)
+          expect((yield* waiting(a.session.id)).some((item) => item.includes(" on test/"))).toBe(false)
+        }),
+      ),
+  )
+
+  enabled.live("a close a send decided names the ruled holder's selected model too (reply tool given the answer)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, ruled())
+        const a = yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        const b = yield* recipient(where, "otherDenied", "test/parent")
+        const held = metadata(yield* task(a, b.id, "held")).id
+        // No watched event: the holder's own session rules now deny Interlink, so the next send finds it unreachable
+        // and passes that answer to the reply-tool check, which closes what b holds.
+        yield* sessions.setPermissions({ sessionID: b.id, permissions: deny })
+        cannotReturn(yield* task(a, b.id, "refused"), b.id)
+        yield* eventually(rowOf(held).pipe(Effect.map((row) => row?.state === "closed")))
+        yield* eventually(waiting(a.session.id).pipe(Effect.map((texts) => texts.length > 0)))
+        expect(
+          (yield* waiting(a.session.id)).filter((item) =>
+            item.includes(
+              `Task ${held} is closed: its recipient session now runs agent "otherDenied" on test/parent, which cannot use Interlink, so it cannot return the task.`,
+            ),
+          ),
+        ).toHaveLength(1)
+      }),
+    ),
+  )
+})
+
+describe("a model switch's watcher reads nothing unless its own Location is on and ruled (ISC 551 C1, user0963)", () => {
+  const sorted = (statements: readonly string[]) => [...statements].sort()
+  const interlink = (statement: string) => statement.includes("_acf_interlink")
+  /** The SQL prepared while one model switch is published and its subscribers have had time to act on it. */
+  const switching = (sessionID: Session.ID, model: string) =>
+    traced(
+      Effect.gen(function* () {
+        yield* Session.Service.use((sessions) => sessions.switchModel({ sessionID, model: ref(model) }))
+        yield* Effect.sleep("150 millis")
+      }),
+    ).pipe(Effect.map((run) => run.all))
+
+  enabled.live(
+    "flag off, no Interlink rule, Interlink off: the native event's SQL only; a ruled holder reads and closes",
+    () =>
+      withDir((home) =>
+        withDir((ruledDir) =>
+          withDir((flagOff) =>
+            withDir((noRules) =>
+              withDir((darkDir) =>
+                Effect.gen(function* () {
+                  const { db } = yield* Database.Service
+                  const a = yield* party(yield* location(home, native), "principal")
+                  const holder = yield* recipient(yield* location(ruledDir, ruled()), "otherDenied", "test/parent")
+                  const off = yield* recipient(yield* location(flagOff, native), "principal", "test/parent")
+                  const plain = yield* recipient(yield* location(noRules, unruled), "bashRuled", "test/parent")
+                  const dimmed = yield* recipient(yield* location(darkDir, dark()), "otherDenied", "test/parent")
+                  // The published event carries no location of its own (Session.switchModel passes none, and this fiber
+                  // has no ambient Location); delivery to the holder's Location is the Bus's owner routing.
+                  const seen = yield* (yield* Bus.Service)
+                    .subscribe(SessionEvent.ModelSelected)
+                    .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild)
+                  yield* Effect.sleep("20 millis")
+                  // Instrument baseline, before Interlink's table exists: a ruled holder's switch, which nothing of
+                  // Interlink's can read for yet, prepares only the native event's own statements.
+                  expect(yield* InterlinkSql.exists(db)).toBe(false)
+                  const baseline = yield* switching(holder.id, "test/third")
+                  const [event] = Array.from(yield* Fiber.join(seen))
+                  expect(event?.data.sessionID).toBe(holder.id)
+                  expect(event?.location).toBeUndefined()
+                  expect(baseline.filter(interlink)).toEqual([])
+                  // The table and an open task held by the off and unruled subjects, so a read would find something.
+                  const offTask = metadata(yield* task(a, off.id)).id
+                  const plainTask = metadata(yield* task(a, plain.id)).id
+                  const ruledTask = metadata(yield* task(a, holder.id)).id
+                  expect(yield* InterlinkSql.exists(db)).toBe(true)
+                  // Flag off; flag on with no rule concerning Interlink; Interlink off in a ruled Location. The ruled
+                  // Location stays loaded throughout: its own watcher never sees these sessions' events.
+                  for (const subject of [off, plain, dimmed]) {
+                    const run = yield* switching(subject.id, "test/other")
+                    expect(run.filter(interlink)).toEqual([])
+                    expect(sorted(run)).toEqual(sorted(baseline))
+                  }
+                  expect((yield* rowOf(offTask))!.state).toBe("open")
+                  expect((yield* rowOf(plainTask))!.state).toBe("open")
+                  // Positive: the same switch on the ruled holder reads what it holds and closes it, telling its caller
+                  // once, so the instrument is not blind.
+                  const positive = yield* traced(
+                    Effect.gen(function* () {
+                      yield* Session.Service.use((sessions) =>
+                        sessions.switchModel({ sessionID: holder.id, model: ref("test/other") }),
+                      )
+                      yield* eventually(rowOf(ruledTask).pipe(Effect.map((row) => row?.state === "closed")))
+                    }),
+                  )
+                  expect(positive.all.some(interlink)).toBe(true)
+                  expect((yield* rowOf(ruledTask))!.reason).toBe("no return tool")
+                  yield* eventually(waiting(a.session.id).pipe(Effect.map((texts) => texts.length > 0)))
+                  expect(
+                    (yield* waiting(a.session.id)).filter((item) => item.includes(`Task ${ruledTask} is closed`)),
+                  ).toHaveLength(1)
+                }),
+              ),
+            ),
+          ),
+        ),
+      ),
   )
 })
 
@@ -445,21 +649,36 @@ const observe = <A, E, R>(where: Location.Ref, body: Effect.Effect<A, E, R>) =>
     const scoped = locations.get(where)
     const registry = yield* Tool.Service.pipe(Effect.provide(scoped))
     const agents = yield* Agent.Service.pipe(Effect.provide(scoped))
+    // The Location's own native model catalog: what P-2's selection must be handed, and whose reads an OFF path owes none.
+    const models = yield* Model.Service.pipe(Effect.provide(scoped))
     const snapshot = spyOn(registry, "snapshot")
     const resolve = spyOn(agents, "resolve")
     const selected = spyOn(ProfileIdentity, "selected")
+    const available = spyOn(models, "available")
+    const fallback = spyOn(models, "default")
     const built = Array.from(yield* RcMap.keys(locations.rcMap)).length
     // Read before restoring: restoring a spy clears what it recorded.
-    const recorded = { snapshots: [] as unknown[], resolved: 0, selected: 0 }
+    const recorded = {
+      snapshots: [] as unknown[],
+      resolved: 0,
+      selected: 0,
+      selectedWith: [] as unknown[],
+      modelReads: 0,
+      models: models as unknown,
+    }
     const run = yield* traced(body).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           recorded.snapshots = snapshot.mock.calls.map((args) => args[0])
           recorded.resolved = resolve.mock.calls.length
           recorded.selected = selected.mock.calls.length
+          recorded.selectedWith = selected.mock.calls.map((args) => args[1])
+          recorded.modelReads = available.mock.calls.length + fallback.mock.calls.length
           snapshot.mockRestore()
           resolve.mockRestore()
           selected.mockRestore()
+          available.mockRestore()
+          fallback.mockRestore()
         }),
       ),
     )
@@ -498,6 +717,8 @@ describe("OFF and no-model-rule paths keep their native snapshot input (ISC 548 
               Permission.merge(definition.info!.permissions, target.permissions ?? []),
             ])
             expect([existing.resolved, existing.selected, existing.built]).toEqual([0, 0, 0])
+            // No model-catalog lookup at all on the native path (user0963 item 2).
+            expect(existing.modelReads).toBe(0)
             expect(existing.sql).toEqual([])
             const fresh = yield* observe(
               where,
@@ -524,8 +745,12 @@ describe("OFF and no-model-rule paths keep their native snapshot input (ISC 548 
         )).info!
         const existing = yield* observe(where, service.reachable(target))
         expect(existing.value).toBe(true)
-        // P-2's selection was read (no session model): test/parent, whose rules add nothing to the native ones.
+        // P-2's selection was read (no session model): test/parent, whose rules add nothing to the native ones. The
+        // resolver was handed the recipient Location's own native Model.Service, and read it (user0963 item 2).
         expect(existing.selected).toBe(1)
+        expect(existing.selectedWith).toHaveLength(1)
+        expect(existing.selectedWith[0]).toBe(existing.models)
+        expect(existing.modelReads).toBeGreaterThan(0)
         expect(existing.snapshots).toEqual([definition.permissions])
         expect(existing.built).toBe(0)
         const onN = yield* recipient(where, "otherDenied", "test/other")
