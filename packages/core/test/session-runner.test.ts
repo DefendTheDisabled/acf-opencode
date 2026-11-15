@@ -1675,7 +1675,7 @@ scenario(
 describe("refusing primary requests (CP-ocp-075)", () => {
   for (const policy of ["refuse", "allow"] as const)
     scenario(`T-8 actual Plan ${policy}: in-step retry waits for ordinary stored-copy promotion`, function* (s) {
-      s.notices = { default: policy }
+      s.notices = policy === "allow" ? { requestOnly: "allow" } : { default: "refuse" }
       yield* s.db
         .update(SessionTable)
         .set({ agent: Agent.ID.make("plan") })
@@ -1810,9 +1810,31 @@ describe("refusing primary requests (CP-ocp-075)", () => {
     },
   )
 
+  // CP-ocp-108: with no user setting the serving model refuses, whether or not a plugin recommends "allow". The context
+  // event carries the policy explicitly (SAMS reads an absent policy as allow), and nothing request-only is sent.
+  for (const plugin of [undefined, "allow"] as const)
+    scenario(`CP-ocp-108 default refuse, plugin default ${plugin ?? "absent"}`, function* (s) {
+      s.notices = plugin === undefined ? undefined : { default: plugin }
+      const policies: unknown[] = []
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          policies.push(event.notices)
+          event.tail?.push(Message.user("CP108 volatile tail"))
+        }),
+      )
+      yield* s.llm.push(TestLLM.text("Stored by default", "cp108-default"))
+      yield* s.runPrompt("Use the default policy")
+      expect(policies.length).toBeGreaterThan(0)
+      for (const policy of policies) expect(policy).toEqual({ requestOnly: "refuse", source: "default" })
+      expect(s.requests).toHaveLength(1)
+      expect(s.requests[0]!.messages.some((message) => message.requestOnly === true)).toBe(false)
+      expect(requestText(s.requests[0]!)).not.toContain("CP108 volatile tail")
+    })
+
   for (const policy of ["refuse", "allow"] as const)
     scenario(`T-6 ${policy}: attached-zero status uses its policy carrier and attachment epoch`, function* (s) {
-      s.notices = { default: policy }
+      s.notices = policy === "allow" ? { requestOnly: "allow" } : { default: "refuse" }
       s.attachedEnabled = true
       s.attachedRunning = true
       const seen: number[] = []
@@ -1935,7 +1957,7 @@ describe("refusing primary requests (CP-ocp-075)", () => {
 
   for (const change of ["before", "after"] as const)
     scenario(`T-23 i–iii policy changes ${change} serving bind once per reused-row preparation`, function* (s) {
-      s.notices = { default: "allow" }
+      s.notices = { requestOnly: "allow" }
       let resolutions = 0
       let calls = 0
       const policies: Array<string | undefined> = []
@@ -2051,7 +2073,7 @@ describe("refusing primary requests (CP-ocp-075)", () => {
   for (const existing of [false, true])
     for (const policy of ["refuse", "allow"] as const)
       scenario(`T-20b RecoverFull ${policy}, response row ${existing ? "exists" : "does not exist"}`, function* (s) {
-        s.notices = { default: policy }
+        s.notices = policy === "allow" ? { requestOnly: "allow" } : { default: "refuse" }
         const hooks = yield* PluginHooks.Service
         const seen: Array<SessionMessage.ID | undefined> = []
         yield* hooks.register("session", "context", (event) =>
@@ -3602,7 +3624,7 @@ describe("SessionRunnerLLM", () => {
     scenario(
       `T-23 ${policy}: missing instruction fold stays blocked until its initial source is available`,
       function* (s) {
-        s.notices = { default: policy }
+        s.notices = policy === "allow" ? { requestOnly: "allow" } : { default: "refuse" }
         const messageID = SessionMessage.ID.create()
         s.systemUnavailable = true
         yield* s.session.prompt({
@@ -7796,6 +7818,8 @@ describe("SessionRunnerLLM", () => {
       scenario(
         `B2 assembled ${child ? "child" : "root"} primary request preserves ${cache} cache with step limit and two tails`,
         function* (s) {
+          // CP-ocp-108: this tests the request-only (allow) path, which a model now opts in to.
+          s.notices = { requestOnly: "allow" }
           const agents = yield* Agent.Service
           const hooks = yield* PluginHooks.Service
           yield* agents.transform((editor) =>
@@ -7913,6 +7937,8 @@ describe("SessionRunnerLLM", () => {
       )
 
   scenario("forces a text response on an agent's configured final step", function* (s) {
+    // CP-ocp-108: this tests the request-only (allow) path, which a model now opts in to.
+    s.notices = { requestOnly: "allow" }
     const agents = yield* Agent.Service
     yield* agents.transform((editor) =>
       editor.update(Agent.ID.make("build"), (agent) => {
@@ -9877,6 +9903,8 @@ describe("stored notices (CP-ocp-060)", () => {
   })
 
   scenario("a notice saved by the context hook reaches the step's retry request", function* (s) {
+    // CP-ocp-108: this tests the request-only (allow) path, which a model now opts in to.
+    s.notices = { requestOnly: "allow" }
     const hooks = yield* PluginHooks.Service
     let calls = 0
     yield* hooks.register("session", "context", () =>
@@ -9900,6 +9928,8 @@ describe("stored notices (CP-ocp-060)", () => {
   })
 
   scenario("between attempts a notice overtakes waiting real input without delivering it", function* (s) {
+    // CP-ocp-108: this tests the request-only (allow) path, which a model now opts in to.
+    s.notices = { requestOnly: "allow" }
     yield* s.admit("First")
     yield* s.llm.push(Stream.fail(incompleteStream()), TestLLM.stop(), TestLLM.stop())
     const gate = yield* s.llm.gate()
@@ -10945,7 +10975,8 @@ describe("content-filter recovery (CP-ocp-053)", () => {
   ] as const)
     scenario(`CP075 T-1 fallback changes notice policy from ${selected} to ${served}`, function* (s) {
       s.notices = { requestOnly: selected }
-      s.replacementNotices = { default: served }
+      // CP-ocp-108: a plugin default can only tighten, so the fallback's allow is the user's opt-in.
+      s.replacementNotices = served === "allow" ? { requestOnly: "allow" } : { default: "refuse" }
       yield* configure({ ...PAIR, repeat: 1 })
       const policies: unknown[] = []
       const hooks = yield* PluginHooks.Service
@@ -10960,7 +10991,7 @@ describe("content-filter recovery (CP-ocp-053)", () => {
       expect(requestedModels(s)).toEqual(["fake-model", "replacement"])
       expect(policies).toEqual([
         { requestOnly: selected, source: "user" },
-        { requestOnly: served, source: "plugin" },
+        { requestOnly: served, source: served === "allow" ? "user" : "plugin" },
       ])
       expect(s.requests.map((request) => request.messages.some((message) => message.requestOnly === true))).toEqual([
         selected === "allow",

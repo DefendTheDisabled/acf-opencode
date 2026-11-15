@@ -4,6 +4,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Effect, Layer, RcMap } from "effect"
 import { Instance } from "../instance/service.js"
+import { PermissionTemporary } from "../permission/temporary.js"
 
 const instances = makeGlobalNode({
   service: Instance.Service,
@@ -22,7 +23,7 @@ const instances = makeGlobalNode({
 
 export function build<A, E>(root: LayerNode.Graph<A, E>, replacements: LayerNode.Replacements = []) {
   const bindings = [Instance.node.replace(instances), ...replacements]
-  return LayerNode.compile(root, {
+  return LayerNode.compile(LayerNode.group([PermissionTemporary.node, root]), {
     replacements: [LocationServiceMap.node.replace(buildLocationServiceMap(bindings)), ...bindings],
   })
 }

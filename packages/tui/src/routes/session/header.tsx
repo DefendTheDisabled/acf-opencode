@@ -8,7 +8,6 @@ import { useData } from "../../context/data"
 import { useTheme } from "../../context/theme"
 import { useClipboard } from "../../context/clipboard"
 import { useToast } from "../../ui/toast"
-import { Keymap } from "../../context/keymap"
 import { SplitBorder } from "../../ui/border"
 import { Locale } from "../../util/locale"
 import { stringWidth } from "../../util/string-width"
@@ -16,8 +15,8 @@ import { contextUsage, formatContextUsage } from "../../util/session"
 import { BREADCRUMB_ELISION, BREADCRUMB_SEPARATOR, fitBreadcrumb, formatSessionIdShort } from "../../util/session-id"
 import { useSpeedLabel } from "../../feature-plugins/acf/speed"
 
-// ACF CP-ocp-070 C8: the navigation header inside a subagent — where you are, and moving
-// from there. v1's two lines (Group 1b), with titles instead of agent names in the path.
+// ACF CP-ocp-070 C8: the navigation header inside a subagent — where you are. v1's two lines (Group 1b), with titles
+// instead of agent names in the path. Moving from here is by key and the Session Tree, not by buttons on line 2.
 
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
 
@@ -67,42 +66,6 @@ export function fitHeaderLeft(input: { agent: string; position?: string; usage?:
   return { agent: "", rest: Locale.truncateWidth(input.usage ?? input.agent, Math.max(1, width)) }
 }
 
-export type HeaderItem = { id: string; label: string; key?: string }
-
-/**
- * Line 2's layout in `width` columns: drop the cost, then the Tree item, then the keys beside the labels, then the
- * navigation buttons, keeping the interrupt (its armed hint must not vanish on the first press), then everything. The
- * agent, position and usage stay.
- */
-export function headerLineLayout(input: { left: string; cost?: string; items: HeaderItem[]; width: number }) {
-  const text = (item: HeaderItem, keys: boolean) => (keys && item.key ? `${item.label} ${item.key}` : item.label)
-  const right = (items: HeaderItem[], keys: boolean) =>
-    items.length === 0
-      ? 0
-      : items.reduce((sum, item) => sum + stringWidth(text(item, keys)), 0) + 2 * (items.length - 1)
-  const fits = (cost: boolean, items: HeaderItem[], keys: boolean) =>
-    stringWidth(input.left) +
-      (cost && input.cost ? stringWidth(input.cost) + 4 : 0) +
-      (items.length ? 2 : 0) +
-      right(items, keys) <=
-    input.width
-  const noTree = input.items.filter((item) => item.id !== "session.tree")
-  const stop = input.items.filter((item) => item.id === "session.interrupt")
-  const steps: Array<{ cost: boolean; items: HeaderItem[]; keys: boolean }> = [
-    { cost: true, items: input.items, keys: true },
-    { cost: false, items: input.items, keys: true },
-    { cost: false, items: noTree, keys: true },
-    { cost: false, items: noTree, keys: false },
-    { cost: false, items: stop, keys: true },
-    { cost: false, items: stop, keys: false },
-  ]
-  const step = steps.find((item) => fits(item.cost, item.items, item.keys)) ?? { cost: false, items: [], keys: false }
-  return {
-    cost: step.cost && Boolean(input.cost),
-    items: step.items.map((item) => ({ ...item, text: text(item, step.keys) })),
-  }
-}
-
 function HeaderButton(props: { onClick: () => void; children: JSX.Element }) {
   const theme = useTheme()
   const [hover, setHover] = createSignal(false)
@@ -119,19 +82,12 @@ function HeaderButton(props: { onClick: () => void; children: JSX.Element }) {
   )
 }
 
-export function SubagentHeader(props: {
-  sessionID: string
-  width?: number
-  /** The interrupt has had its first press. */
-  armed?: boolean
-}) {
+export function SubagentHeader(props: { sessionID: string; width?: number }) {
   const data = useData()
   const route = useRoute()
   const theme = useTheme()
   const clipboard = useClipboard()
   const toast = useToast()
-  const keymap = Keymap.use()
-  const shortcuts = Keymap.useShortcuts()
   const dimensions = useTerminalDimensions()
   // The session column's own width (a terminal pane or a vertical tab rail narrows it), less the border and padding;
   // the terminal width only when the column's is not given.
@@ -205,30 +161,11 @@ export function SubagentHeader(props: {
     ),
   )
   const left = createMemo(() => fitted().agent + fitted().rest)
-  const layout = createMemo(() =>
-    headerLineLayout({
-      left: left(),
-      cost: cost(),
-      width: width(),
-      items: [
-        // The interrupt while the subagent runs or after its first press. It names its first key other than Esc and
-        // Ctrl+C, which go to the parent here (Esc is upstream's default; ACF's config moves the interrupt to Ctrl+X K).
-        ...(data.session.status(props.sessionID) === "running" || props.armed
-          ? [
-              {
-                id: "session.interrupt",
-                label: props.armed ? "Interrupt again" : "Interrupt",
-                key: shortcuts.list("session.interrupt").find((key) => key !== "escape" && key !== "ctrl+c"),
-              },
-            ]
-          : []),
-        { id: "session.parent", label: "Parent", key: shortcuts.get("session.parent") },
-        { id: "session.child.previous", label: "Prev", key: shortcuts.get("session.child.previous") },
-        { id: "session.child.next", label: "Next", key: shortcuts.get("session.child.next") },
-        { id: "session.tree", label: "Tree", key: shortcuts.get("session.tree") },
-      ],
-    }),
-  )
+  // The cost follows the left part when it fits: `  · ` is four columns.
+  const showCost = createMemo(() => {
+    const value = cost()
+    return value !== undefined && stringWidth(left()) + stringWidth(value) + 4 <= width()
+  })
 
   const copy = () =>
     void clipboard
@@ -287,49 +224,14 @@ export function SubagentHeader(props: {
           </text>
         </HeaderButton>
       </box>
-      <box flexDirection="row" justifyContent="space-between" height={1}>
-        <box flexDirection="row" flexShrink={0}>
-          <text fg={theme.text.base} attributes={TextAttributes.BOLD} wrapMode="none">
-            {fitted().agent}
-          </text>
-          <text fg={theme.text.muted} wrapMode="none">
-            {fitted().rest}
-            {layout().cost ? `  · ${cost()}` : ""}
-          </text>
-        </box>
-        <box flexDirection="row" gap={2} flexShrink={0}>
-          {/* The interrupt is its own button, outside the Index: it comes and goes as the subagent runs, and in the
-              Index it would shift which command each position's button runs, even between mouse-down and mouse-up. */}
-          <Show when={layout().items.find((item) => item.id === "session.interrupt")}>
-            {(item) => (
-              <HeaderButton onClick={() => keymap.dispatch("session.interrupt")}>
-                <text
-                  fg={props.armed ? theme.text.feedback.warning.base : theme.text.base}
-                  wrapMode="none"
-                  selectable={false}
-                >
-                  {item().label}
-                  <span style={{ fg: theme.text.muted }}>{item().text.slice(item().label.length)}</span>
-                </text>
-              </HeaderButton>
-            )}
-          </Show>
-          <Index each={layout().items.filter((item) => item.id !== "session.interrupt")}>
-            {(item) => (
-              <HeaderButton onClick={() => keymap.dispatch(item().id)}>
-                <text
-                  fg={theme.text.base}
-                  wrapMode="none"
-                  // A button: a click must not leave a selection, which the next Esc would clear instead of going up.
-                  selectable={false}
-                >
-                  {item().label}
-                  <span style={{ fg: theme.text.muted }}>{item().text.slice(item().label.length)}</span>
-                </text>
-              </HeaderButton>
-            )}
-          </Index>
-        </box>
+      <box flexDirection="row" height={1}>
+        <text fg={theme.text.base} attributes={TextAttributes.BOLD} wrapMode="none">
+          {fitted().agent}
+        </text>
+        <text fg={theme.text.muted} wrapMode="none">
+          {fitted().rest}
+          {showCost() ? `  · ${cost()}` : ""}
+        </text>
       </box>
     </box>
   )

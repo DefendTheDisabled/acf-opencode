@@ -73,6 +73,7 @@ import {
   toolIdentity,
   waitForTool,
 } from "./lib/tool"
+import { permissionLayer } from "./lib/permission"
 
 let assertion: Deferred.Deferred<Permission.AssertInput> | undefined
 let decision: Effect.Effect<void, Permission.Error> = Effect.void
@@ -548,7 +549,7 @@ const mcp = Layer.mock(Mcp.Service, {
       } satisfies Mcp.ToolResult
     }),
 })
-const permissions = Layer.mock(Permission.Service, {
+const permissions = permissionLayer({
   assert: (input) =>
     Effect.gen(function* () {
       if (!assertion) return yield* Effect.die("Permission test is not initialized")
@@ -2402,7 +2403,7 @@ testEffect(Layer.empty).live("preserves plugin transforms through MCP catalog up
                   } satisfies Mcp.ToolResult),
               }),
             ),
-            Permission.node.replace(Layer.mock(Permission.Service, { assert: () => Effect.void })),
+            Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
             Image.node.replace(imagePassthrough),
           ]),
         ),
@@ -2445,7 +2446,7 @@ testEffect(Layer.empty).effect("coalesces queued MCP tool notifications after in
               ]),
           }),
         ),
-        Permission.node.replace(Layer.mock(Permission.Service, { assert: () => Effect.void })),
+        Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
         Image.node.replace(imagePassthrough),
       ]),
     ),

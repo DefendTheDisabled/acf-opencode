@@ -204,9 +204,9 @@ describe("V1Migration.transformSession", () => {
     if (input.end === undefined) expect(data).not.toHaveProperty("snapshot.end")
     if (input.end !== undefined) expect(data).toHaveProperty("snapshot.end", input.end)
     expect(data).toHaveProperty("snapshot.files", ["a.ts", "b.ts"])
-    expect(data).not.toHaveProperty("snapshotCoverage")
+    expect(data).toHaveProperty("snapshotCoverage", { status: "unavailable" })
   })
-  test("keeps all legacy authority unknown and retains failure/recovery evidence without per-step inference", () => {
+  test("stamps unavailable modern authority and retains legacy failure/recovery diagnostics without inference", () => {
     const parent = user("msg_legacy_parent")
     const finish = (id: string, owner: string, snapshot?: string) =>
       part(id, owner, {
@@ -243,7 +243,7 @@ describe("V1Migration.transformSession", () => {
     )
     const data = (id: string) => result.messages.find((message) => message.id === id)?.data
     for (const message of [complete, hole, pending, restored, failed])
-      expect(data(message.id)).not.toHaveProperty("snapshotCoverage")
+      expect(data(message.id)).toHaveProperty("snapshotCoverage", { status: "unavailable" })
     expect(data(hole.id)).toHaveProperty("snapshot", { start: "first", end: "last" })
     expect(data(pending.id)).toHaveProperty("metadata.snapshotLegacy.status", "pending")
     expect(data(restored.id)).toHaveProperty("metadata.snapshotLegacy.status", "restored")
@@ -290,6 +290,7 @@ describe("V1Migration.transformSession", () => {
         data: {
           text: "first\n\nsecond",
           agents: [{ name: "build", mention: { text: "@build", start: 2, end: 8 } }, { name: "review" }],
+          metadata: { acf: { importedV1: true } },
           time: { created: 10 },
         },
       },
@@ -340,6 +341,7 @@ describe("V1Migration.transformSession", () => {
           mention: { text: "item", start: 1, end: 5 },
         },
       ],
+      metadata: { acf: { importedV1: true } },
       time: { created: 10 },
     })
   })
@@ -397,6 +399,7 @@ describe("V1Migration.transformSession", () => {
           mention: { text: "symbol", start: 2, end: 8 },
         },
       ],
+      metadata: { acf: { importedV1: true } },
       time: { created: 10 },
     })
   })
@@ -421,7 +424,11 @@ describe("V1Migration.transformSession", () => {
     expect(first.messages[2].id.slice(0, 16)).toBe(mixed.id.slice(0, 16))
     expect(first.messages[2].id).toMatch(/^msg_[0-9A-Za-z]{26}_\d+$/)
     expect(first.messages[2].id).toBe(second.messages[2].id)
-    expect(first.messages[2].data).toEqual({ text: "hidden", time: { created: 2 } })
+    expect(first.messages[2].data).toEqual({
+      text: "hidden",
+      metadata: { acf: { importedV1: true } },
+      time: { created: 2 },
+    })
     const collision = user(first.messages[2].id, {}, 4)
     const collided = transform(
       [all, mixed, later, collision],
@@ -453,14 +460,22 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages.map((row) => row.type)).toEqual(["synthetic", "synthetic", "synthetic", "synthetic"])
     expect(result.messages[0].data).toEqual({
       text: '<notice producer="sams">state</notice>',
-      metadata: { stored_notice: { producer: "sams", key: "start:1:x", kind: "context" } },
+      metadata: { stored_notice: { producer: "sams", key: "start:1:x", kind: "context" }, acf: { importedV1: true } },
       time: { created: 1 },
     })
     expect(result.messages[1].data).toMatchObject({
       metadata: { stored_notice: { producer: "icm", key: "status:1", kind: "event" } },
     })
-    expect(result.messages[2].data).toEqual({ text: "invalid", time: { created: 3 } })
-    expect(result.messages[3].data).toEqual({ text: "date marker", time: { created: 4 } })
+    expect(result.messages[2].data).toEqual({
+      text: "invalid",
+      metadata: { acf: { importedV1: true } },
+      time: { created: 3 },
+    })
+    expect(result.messages[3].data).toEqual({
+      text: "date marker",
+      metadata: { acf: { importedV1: true } },
+      time: { created: 4 },
+    })
   })
 
   test("keeps a v1 branch-closure record visible, with its marker and any stored-notice marker (CP-ocp-066 T-3)", () => {
@@ -487,13 +502,17 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages[0].data).toEqual({
       text: "Branch closed.",
       description: "Branch closed.",
-      metadata: { "acf.branch_closure": payload },
+      metadata: { "acf.branch_closure": payload, acf: { importedV1: true } },
       time: { created: 1 },
     })
     expect(result.messages[1].data).toEqual({
       text: "Closed too.",
       description: "Closed too.",
-      metadata: { stored_notice: { producer: "icm", key: "status:2", kind: "event" }, "acf.branch_closure": payload },
+      metadata: {
+        stored_notice: { producer: "icm", key: "status:2", kind: "event" },
+        "acf.branch_closure": payload,
+        acf: { importedV1: true },
+      },
       time: { created: 2 },
     })
   })
@@ -509,11 +528,11 @@ describe("V1Migration.transformSession", () => {
     const result = transform(
       [parent, message],
       [
-        part("prt_1", message.id, { type: "text", text: "", metadata: { separator: true } }),
+        part("prt_1", message.id, { type: "text", text: "", metadata: { provider: { separator: true } } }),
         part("prt_2", message.id, {
           type: "reasoning",
           text: "think",
-          metadata: { provider: 1 },
+          metadata: { provider: { provider: 1 } },
           time: { start: 21, end: 22 },
         }),
         part("prt_3", message.id, { type: "step-start", snapshot: "snap_start" }),
@@ -543,6 +562,8 @@ describe("V1Migration.transformSession", () => {
         { type: "reasoning", text: "think", native: { provider: 1 }, time: { created: 21, completed: 22 } },
       ],
       snapshot: { start: "snap_start", end: "snap_end", files: ["a.ts", "b.ts", "c.ts"] },
+      snapshotCoverage: { status: "unavailable" },
+      metadata: { acf: { importedV1: true } },
       finish: "stop",
       cost: 2.5,
       tokens: { input: 2, output: 3, reasoning: 4, cache: { read: 5, write: 6 } },
@@ -588,7 +609,7 @@ describe("V1Migration.transformSession", () => {
               },
             ],
           },
-          { provider: true },
+          { provider: { provider: true } },
         ),
         tool("prt_4", "compacted", {
           status: "completed",
@@ -999,7 +1020,7 @@ describe("V1Migration.transformSession", () => {
     expect(result.messages[0].data).toEqual({
       text: "ignored",
       description: "ignored",
-      metadata: { acf: { userOnly: true } },
+      metadata: { acf: { userOnly: true, importedV1: true } },
       time: { created: 1 },
     })
     expect(result.messages[1].data).toMatchObject({ content: [], snapshot: { start: "standalone" } })
@@ -1610,7 +1631,7 @@ describe("V1Migration database workflow", () => {
               seq: 0,
               time_created: 10,
               time_updated: 11,
-              data: '{"text":"don\'t stop","time":{"created":10}}',
+              data: '{"text":"don\'t stop","time":{"created":10},"metadata":{"acf":{"importedV1":true}}}',
             },
           ],
         )

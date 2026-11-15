@@ -4,6 +4,7 @@ import { Context, Effect, Layer, Option, Schema, Scope } from "effect"
 import {
   CONTEXT_API_FEATURES,
   CONTEXT_API_VERSION,
+  type OwnerHooks,
   type RegisterInput,
   type Registration,
 } from "@opencode/plugin/effect/acf-context"
@@ -74,8 +75,8 @@ export interface Interface {
     expected?: string,
     enrolling?: boolean,
   ) => Effect.Effect<Decision | undefined>
-  readonly failed: (sessionID: Session.ID) => void
-  readonly succeeded: (sessionID: Session.ID) => void
+  readonly failed: (sessionID: Session.ID, hook: keyof OwnerHooks) => void
+  readonly succeeded: (sessionID: Session.ID, hook: keyof OwnerHooks) => void
   /** At M1b's pre-render load point, before choosing raw versus presented history. */
   readonly enroll: (input: EnrollmentInput) => Effect.Effect<EnrollmentResult>
 }
@@ -92,7 +93,9 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
   const last = new Map<Session.ID, boolean>()
   const gated = new Set<Session.ID>()
   const reasons = new Map<Session.ID, string>()
-  const failures = new Set<Session.ID>()
+  // owns keeps its immediate failure bit; the five owner hooks have independent consecutive counts.
+  const predicates = new Set<Session.ID>()
+  const failures = new Map<Session.ID, Map<keyof OwnerHooks, number>>()
   const refresh: Interface["refresh"] = (state, sessionID) => {
     if (!slot.owner && !enrollments.has(sessionID)) return
     const enrollment = state?.enrolledSeq
@@ -108,6 +111,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     enrollments.clear()
     last.clear()
     gated.clear()
+    predicates.clear()
     failures.clear()
     reasons.clear()
   }
@@ -133,10 +137,10 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
             enrolling,
             current: () => current,
             failed: () => {
-              failures.add(input.sessionID)
+              predicates.add(input.sessionID)
               reasons.set(input.sessionID, `${owner.input.owner} owns failed; it will be retried on the next load`)
             },
-            succeeded: () => void failures.delete(input.sessionID),
+            succeeded: () => void predicates.delete(input.sessionID),
             run: () =>
               owner.input
                 .owns(input.sessionID, input.agent, input.model, { parentID: input.parentID })
@@ -218,7 +222,12 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
           ? state?.owner && incompatible.has(state.owner)
             ? "incompatible"
             : "absent"
-          : sessionID !== undefined && failures.has(sessionID)
+          : sessionID !== undefined &&
+              (predicates.has(sessionID) ||
+                failures
+                  .get(sessionID)
+                  ?.values()
+                  .some((count) => count >= 2))
             ? "failing"
             : "active",
     mode: (state, sessionID) =>
@@ -239,8 +248,17 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     },
     refresh,
     decide,
-    failed: (id) => void failures.add(id),
-    succeeded: (id) => void failures.delete(id),
+    failed: (id, hook) => {
+      const session = failures.get(id) ?? new Map<keyof OwnerHooks, number>()
+      session.set(hook, (session.get(hook) ?? 0) + 1)
+      failures.set(id, session)
+    },
+    succeeded: (id, hook) => {
+      predicates.delete(id)
+      const session = failures.get(id)
+      session?.delete(hook)
+      if (session?.size === 0) failures.delete(id)
+    },
     enroll: Effect.fn("ContextOwners.enroll")(function* (input) {
       if (!slot.owner) return
       const state = yield* store.session(input.sessionID)

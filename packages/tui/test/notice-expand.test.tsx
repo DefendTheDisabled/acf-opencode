@@ -190,30 +190,32 @@ const receipt = {
   metadata: { acf: { userOnly: true } },
   time: { created: 2.5 },
 }
+// The badge text removed from user-only notes (Sean, 2026-11-13): a note is an ordinary collapsible notice row.
 const disclosure = "User only · not sent to model"
 const readable = (frame: string) => frame.replace(/\s+/g, " ")
 
-test.each([100, 44, 30])("Q-AT explicit note marker survives collapse, expansion and width %s", async (width) => {
+test.each([100, 44, 30])("Q-AT a user-only note has no label; it collapses and expands at width %s", async (width) => {
   const app = await start(width, { animations: false, tabs: { mode: "off" } }, [receipt])
   try {
     await app.setup.waitForFrame((frame) => frame.includes("After the notices"))
     await app.setup.waitForVisualIdle()
-    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(app.setup.captureCharFrame()).toContain("+ Management receipt")
+    expect(readable(app.setup.captureCharFrame())).not.toContain(disclosure)
     expect(app.setup.captureCharFrame()).not.toContain("Last receipt line.")
     await app.click("Management receipt")
-    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(readable(app.setup.captureCharFrame())).not.toContain(disclosure)
     expect(app.setup.captureCharFrame()).toContain("Last receipt line.")
     await app.click("Management receipt", 6)
-    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(readable(app.setup.captureCharFrame())).not.toContain(disclosure)
     expect(app.setup.captureCharFrame()).not.toContain("Last receipt line.")
-    expect(app.lines().filter((line) => line.includes("User only"))).toHaveLength(1)
+    expect(app.lines().filter((line) => line.includes("User only"))).toHaveLength(0)
     expect(app.lines().find((line) => line.includes("Plain notice"))).not.toContain("User only")
   } finally {
     await app.stop()
   }
 })
 
-test("Q-AT notices show preference opens a note without losing its marker", async () => {
+test("Q-AT notices show preference opens a note, and its key collapses it again, with no audience label", async () => {
   const settings = {
     animations: false,
     tabs: { mode: "off" },
@@ -223,23 +225,24 @@ test("Q-AT notices show preference opens a note without losing its marker", asyn
   const app = await start(100, settings, [receipt])
   try {
     await app.setup.waitForFrame((frame) => frame.includes("Last receipt line."))
-    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(readable(app.setup.captureCharFrame())).not.toContain(disclosure)
     app.setup.mockInput.pressKey("F8")
     await app.setup.waitForFrame((frame) => frame.includes("+ Management receipt"))
-    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(readable(app.setup.captureCharFrame())).not.toContain(disclosure)
     expect(app.setup.captureCharFrame()).not.toContain("Last receipt line.")
   } finally {
     await app.stop()
   }
 })
 
-test("Q-AT a single-line note still states its audience without changing ordinary notices", async () => {
+test("Q-AT a single-line note is a plain notice row with no audience label, beside ordinary notices", async () => {
   const app = await start(100, { animations: false, tabs: { mode: "off" } }, [
     { ...receipt, text: receipt.description },
   ])
   try {
     await app.setup.waitForFrame((frame) => frame.includes("After the notices"))
-    expect(readable(app.setup.captureCharFrame())).toContain(disclosure)
+    expect(app.setup.captureCharFrame()).toContain("Management receipt")
+    expect(readable(app.setup.captureCharFrame())).not.toContain(disclosure)
     expect(app.setup.captureCharFrame()).not.toContain("+ Management receipt")
     expect(app.lines().find((line) => line.includes("Plain notice"))).not.toContain("User only")
   } finally {

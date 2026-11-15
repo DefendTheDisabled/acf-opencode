@@ -424,7 +424,8 @@ export const layer = Layer.effect(
                   input.context,
                   request,
                   sources,
-                  (measured) => outputLimit(model.limit, { measured, estimated: 0 }, WINDOW_HEADROOM),
+                  (measured, separate) =>
+                    outputLimit(model.limit, separate ? undefined : { measured, estimated: 0 }, WINDOW_HEADROOM),
                   fitted,
                   input.fit !== undefined,
                 )
@@ -433,8 +434,8 @@ export const layer = Layer.effect(
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
         (yield* hooks.has("session", "http.response", model.ref.providerID))
-      const cacheHold =
-        kind === "primary" && model.ref.providerID === "anthropic" && !refusing ? input.cacheHold : undefined
+      // Holds replay encoded bytes outside context preparation; their discarded replies never enter history.
+      const cacheHold = kind === "primary" && model.ref.providerID === "anthropic" ? input.cacheHold : undefined
       const http: StreamOptions["http"] = hasHttpHooks
         ? (req, handler) =>
             Effect.gen(function* () {

@@ -46,7 +46,7 @@ export interface Interface {
     input: Attempt,
     request: LLMRequest,
     sources: Sources,
-    refit?: (figure: number) => number,
+    refit?: (figure: number, separate?: boolean) => number,
     initial?: number,
     carried?: boolean,
   ) => Effect.Effect<Observation>
@@ -170,13 +170,14 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
             : undefined
         if (floor && floor.accepted !== "none") return { rerender: floor }
         const current = request.generation
+        const separate = Option.isSome(projected) && projected.value.outputBudget === "separate"
         // A later fix of ignored agent.request.body must bind caps via model.limit.output or a wire override,
         // so they remain binding over this refit (CP-097 §17.38).
         const limit =
           refit && figure > 0 && current?.maxTokens !== undefined
             ? !carried && current.maxTokens === initial
-              ? refit(figure)
-              : Math.min(current.maxTokens, refit(figure))
+              ? refit(figure, separate)
+              : Math.min(current.maxTokens, refit(figure, separate))
             : current?.maxTokens
         // These values are already validated; schema constructors would rebuild their request/stop arrays.
         const fitted =

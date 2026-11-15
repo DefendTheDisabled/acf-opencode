@@ -89,6 +89,8 @@ const routine = new Set([
   "tool-title-raw-not-projected",
   "ignored-text-not-projected",
   "ignored-only-user-converted",
+  "empty-reasoning-closed-at-import",
+  "imported-snapshot-unavailable",
   "session-permission-rule-translated",
   "session-permission-alias-expanded",
   "captured-file-reference-retained",

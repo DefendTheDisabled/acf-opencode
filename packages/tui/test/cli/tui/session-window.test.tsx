@@ -711,6 +711,7 @@ test.each([76, 60])(
   },
 )
 
+// The badge text removed from user-only notes (Sean, 2026-11-13): no note shows it.
 const audience = "User only · not sent to model"
 const readable = (frame: string) => frame.replace(/\s+/g, " ")
 const textarea = (node: Renderable): boolean => node instanceof TextareaRenderable || node.getChildren().some(textarea)
@@ -742,12 +743,13 @@ test.each([100, 44, 30])("Q-AT note at %s columns preserves CP-101 footer counts
   expect(column).toBeGreaterThanOrEqual(0)
   expect(textarea(app.renderer.root)).toBe(true)
   post(app, ids.root)
-  const collapsed = await app.waitForFrame((frame) => readable(frame).includes(audience))
+  const collapsed = await app.waitForFrame((frame) => frame.includes("+ Management receipt"))
   expect(collapsed).not.toContain("QAT report end")
   await clickText(app, "Management receipt")
   const expanded = await app.waitForFrame((frame) => frame.includes("QAT report end"))
   for (const frame of [collapsed, expanded]) {
-    expect(readable(frame)).toContain(audience)
+    expect(frame).toContain("Management receipt")
+    expect(readable(frame)).not.toContain(audience)
     const current = footerRow(frame)
     // The independent location label may finish loading; counts keep their cells and text.
     expect(current.indexOf("1 session")).toBe(column)
@@ -767,13 +769,14 @@ test.each([100, 44, 30])("Q-AT note at %s columns leaves the subagent bottom res
       .every((line) => line.trim() === ""),
   ).toBe(true)
   post(app, ids.review)
-  const collapsed = await app.waitForFrame((frame) => readable(frame).includes(audience))
+  const collapsed = await app.waitForFrame((frame) => frame.includes("+ Management receipt"))
   expect(textarea(app.renderer.root)).toBe(false)
   await clickText(app, "Management receipt")
   const expanded = await app.waitForFrame((frame) => frame.includes("QAT report end"))
   expect(textarea(app.renderer.root)).toBe(false)
   for (const frame of [collapsed, expanded]) {
-    expect(readable(frame)).toContain(audience)
+    expect(frame).toContain("Management receipt")
+    expect(readable(frame)).not.toContain(audience)
     expect(
       frame
         .split("\n")

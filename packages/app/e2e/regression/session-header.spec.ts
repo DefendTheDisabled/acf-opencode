@@ -689,9 +689,84 @@ test.describe("revert", () => {
 
     await expect(page.getByRole("textbox", { name: "Prompt" })).toHaveText("Second prompt")
     expect(staged).toEqual([{ sessionID: session.id, messageID: "msg_second" }])
+    await expect(page.getByRole("dialog")).toHaveCount(0)
     // Interrupt acknowledges before the run settles, and the server refuses to stage while it is active.
     expect(settles).toEqual(["/interrupt", "/wait", "/revert/stage"])
   })
+
+  for (const choice of ["accept", "cancel", "dismiss", "pending", "pending-empty"] as const)
+    test(`imported-history rewind requires explicit messages-only confirmation (${choice})`, async ({ page }) => {
+      const staged: { sessionID: string; messageID: string; files?: boolean }[] = []
+      const pending = choice === "pending" || choice === "pending-empty"
+      const restores = choice === "pending"
+      const accepted = choice === "accept" || pending
+      const messageID = pending ? "msg_first" : "msg_second"
+      const { session, editor } = await openSession(page, {
+        ...workspace,
+        ...(pending
+          ? {
+              sessions: [
+                {
+                  id: "ses_imported_pending",
+                  title: "Imported pending",
+                  revert: {
+                    messageID: "msg_second",
+                    snapshot: "a".repeat(40),
+                    restoreFiles: restores ? ["fixture.txt"] : [],
+                    files: [],
+                  },
+                },
+              ],
+            }
+          : {}),
+        onRevertStage: (input) => staged.push(input),
+        revertStageAnswer: (input) =>
+          input.files === false
+            ? undefined
+            : {
+                status: 409,
+                body: {
+                  _tag: "SnapshotRefusalError",
+                  reason: "imported_history_files",
+                  sessionID: input.sessionID,
+                  message: "Choose files:false",
+                },
+              },
+      })
+      await editor.pressSequentially("Unsent draft")
+      await expect(editor).toHaveText("Unsent draft")
+      const message = page.locator(`[data-message-id="${messageID}"][data-timeline-row="UserMessage"]`)
+      await message.hover()
+      await message.getByRole("button", { name: "Rewind to here" }).click()
+      const dialog = page.getByRole("dialog")
+      await expect(
+        dialog.getByRole("heading", {
+          name: restores
+            ? "Undo messages only; files will not be restored by this undo. Your earlier pending undo is cancelled first, which brings back the file changes it had undone."
+            : "Undo messages only; files will not be restored",
+          exact: true,
+        }),
+      ).toBeVisible()
+      await expect(editor).toHaveText("Unsent draft")
+      expect(staged).toEqual([{ sessionID: session.id, messageID }])
+      if (accepted) {
+        const response = page.waitForResponse(
+          (response) =>
+            response.request().method() === "POST" &&
+            new URL(response.url()).pathname === `/api/session/${session.id}/revert/stage`,
+        )
+        await dialog.getByRole("button", { name: "Undo", exact: true }).click()
+        expect((await response).ok()).toBe(true)
+      }
+      if (choice === "cancel") await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+      if (choice === "dismiss") await page.keyboard.press("Escape")
+      await expect(dialog).toHaveCount(0)
+      await expect(editor).toHaveText(accepted ? (pending ? "First prompt" : "Second prompt") : "Unsent draft")
+      expect(staged).toEqual([
+        { sessionID: session.id, messageID },
+        ...(accepted ? [{ sessionID: session.id, messageID, files: false }] : []),
+      ])
+    })
 
   test("Undo on the Rewound toast clears the revert and puts the draft back before the staged event arrives", async ({
     page,

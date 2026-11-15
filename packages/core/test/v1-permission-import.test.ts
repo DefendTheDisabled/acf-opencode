@@ -89,7 +89,7 @@ describe("CP092 native import permission binding", () => {
     )
   })
 
-  test("refuses all unsupported source policies before project, event, cursor or history mutation", async () => {
+  test("a malformed whole value still refuses the batch before any mutation", async () => {
     await using tmp = await tmpdir()
     const file = path.join(tmp.path, "legacy.sqlite")
     await V1Database.build(file, tmp.path, [source("ses_a"), source("ses_b"), source("ses_c")])
@@ -114,10 +114,10 @@ describe("CP092 native import permission binding", () => {
         expect(result._tag).toBe("Failure")
         if (result._tag === "Failure") {
           const message = String(Cause.squash(result.cause))
-          expect(message).toContain("3 refusal(s) in 3 session(s)")
+          expect(message).toContain("1 refusal(s) in 1 session(s)")
           expect(message).toContain("ses_a:malformed-json")
-          expect(message).toContain("ses_b[0]:read-pattern")
-          expect(message).toContain("ses_c[0]:edit-pattern")
+          expect(message).not.toContain("read-pattern")
+          expect(message).not.toContain("edit-pattern")
           expect(message).not.toContain("SYNTHETIC_PRIVATE_CANARY")
         }
         expect(yield* db.all(sql`SELECT id FROM project ORDER BY id`)).toEqual(projects)
@@ -128,6 +128,105 @@ describe("CP092 native import permission binding", () => {
       }),
     )
   })
+
+  test("narrowed rules import beside an ordinary session, preserve source bytes and account without content", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "legacy.sqlite")
+    await V1Database.build(file, tmp.path, [source("ses_narrow"), source("ses_ordinary")])
+    const policy = JSON.stringify([
+      { permission: "ta*", pattern: "SECRET_CANARY", action: "deny" },
+      { permission: "read", pattern: "SECRET_CANARY", action: "allow" },
+      { permission: "read", pattern: "SECRET_CANARY", action: "ask" },
+      { permission: "edit", pattern: "SECRET_CANARY", action: "deny" },
+      { permission: "external_directory", pattern: "SECRET_CANARY", action: "deny" },
+      { permission: "skill", pattern: "SECRET_CANARY", action: "ask" },
+      { permission: "shell", pattern: "*", action: "deny" },
+      { permission: "external_directory", pattern: "*", action: "allow" },
+      { permission: "webfetch", pattern: "*", action: "allow" },
+    ])
+    await V1Database.run(
+      file,
+      tmp.path,
+      Effect.gen(function* () {
+        const db = (yield* Database.Service).db
+        yield* db.run(sql`UPDATE session SET permission = ${policy} WHERE id = 'ses_narrow'`)
+        const original = yield* db.all(sql`SELECT id, permission FROM session ORDER BY id`)
+        expect(yield* migrate(tmp.path)).toEqual({ status: "completed" })
+        expect(yield* db.all(sql`SELECT id, permission FROM session ORDER BY id`)).toEqual(original)
+        expect(yield* db.all(sql`SELECT id FROM session_v2 ORDER BY id`)).toEqual([
+          { id: "ses_narrow" },
+          { id: "ses_ordinary" },
+        ])
+        const sessions = yield* Session.Service
+        const info = yield* sessions.get(SessionSchema.ID.make("ses_narrow"))
+        expect(Permission.evaluate("subagent", "general", allowed, info.permissions ?? []).effect).toBe("deny")
+        expect(Permission.evaluate("read", "public.txt", allowed, info.permissions ?? []).effect).toBe("deny")
+        expect(Permission.evaluate("webfetch", "fixture", allowed, info.permissions ?? []).effect).toBe("allow")
+        const row = yield* db.get<{ value: string }>(
+          sql`SELECT value FROM kv WHERE key = ${V1Fidelity.reportKey("ses_narrow")}`,
+        )
+        expect(row!.value).not.toContain("SECRET_CANARY")
+        expect(JSON.parse(row!.value).counts["session-permission-rule-translated"]).toBe(1)
+        expect(JSON.parse(row!.value).counts).toMatchObject({
+          "session-permission-action-glob-widened": 1,
+          "session-permission-read-pattern-dropped": 1,
+          "session-permission-read-pattern-widened": 1,
+          "session-permission-edit-pattern-widened": 1,
+          "session-permission-external-directory-pattern-widened": 1,
+          "session-permission-skill-pattern-widened": 1,
+          "session-permission-native-reserved-dropped": 1,
+          "session-permission-external-directory-allow-dropped": 1,
+          "session-permission-alias-expanded": 3,
+        })
+        expect(yield* db.all(sql`PRAGMA foreign_key_check`)).toEqual([])
+      }),
+    )
+  })
+
+  test.each(["metadata", "model", "summary_diffs"])(
+    "stop census: copied session %s JSON is a batch stop, not a skipped message",
+    async (column) => {
+      await using tmp = await tmpdir()
+      const file = path.join(tmp.path, "legacy.sqlite")
+      await V1Database.build(file, tmp.path, [source("ses_json")])
+      await V1Database.run(
+        file,
+        tmp.path,
+        Effect.gen(function* () {
+          const db = (yield* Database.Service).db
+          yield* db.run(`UPDATE session SET ${column} = 'INVALID_SYNTHETIC_JSON'`)
+          expect((yield* migrate(tmp.path).pipe(Effect.exit))._tag).toBe("Failure")
+          expect(yield* db.all(sql`SELECT id FROM session_v2`)).toEqual([])
+          expect(yield* db.all(sql`SELECT id FROM session_message`)).toEqual([])
+          expect(yield* db.get(sql`SELECT key FROM kv WHERE key = ${V1Fidelity.reportKey("ses_json")}`)).toBeUndefined()
+        }),
+      )
+    },
+  )
+
+  test.each(["INVALID_SYNTHETIC_JSON", "42", '{"phase":"sessions"}'])(
+    "stop census: migration KV JSON %s is decoded before state-shape fallback",
+    async (value) => {
+      await using tmp = await tmpdir()
+      const file = path.join(tmp.path, "legacy.sqlite")
+      await V1Database.build(file, tmp.path, [source("ses_state")])
+      await V1Database.run(
+        file,
+        tmp.path,
+        Effect.gen(function* () {
+          const db = (yield* Database.Service).db
+          yield* db.run(
+            sql`INSERT OR REPLACE INTO kv (key, value, time_created, time_updated) VALUES ('migration.v1-v2', ${value}, 1, 1)`,
+          )
+          const result = yield* migrate(tmp.path).pipe(Effect.exit)
+          const recognized = value === '{"phase":"sessions"}'
+          expect(result._tag).toBe(recognized ? "Success" : "Failure")
+          if (value === "42" && result._tag === "Failure") expect(String(Cause.squash(result.cause))).toContain("kv")
+          expect(yield* db.all(sql`SELECT id FROM session_v2`)).toHaveLength(recognized ? 1 : 0)
+        }),
+      )
+    },
+  )
 
   test("permission, history, report and cursor roll back together, then retry once", async () => {
     await using tmp = await tmpdir()

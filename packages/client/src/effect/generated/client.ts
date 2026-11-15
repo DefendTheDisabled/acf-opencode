@@ -201,6 +201,10 @@ import type {
   PermissionGetOutput,
   PermissionReplyInput,
   PermissionReplyOutput,
+  ExperimentalPermissionTemporaryListInput,
+  ExperimentalPermissionTemporaryListOutput,
+  ExperimentalPermissionTemporaryRemoveInput,
+  ExperimentalPermissionTemporaryRemoveOutput,
   FileListInput,
   FileListOutput,
   FileFindInput,
@@ -315,6 +319,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalUsageSubscriptionInput,
+  ExperimentalUsageSubscriptionOutput,
   ConfigGetInput,
   ConfigGetOutput,
   ConfigShellsOutput,
@@ -1382,6 +1388,33 @@ const adaptGroupPermission = (raw: RawClient["server.permission"]) => ({
   reply: EndpointPermissionReply(raw),
 })
 
+const EndpointExperimentalPermissionTemporaryList =
+  (raw: RawClient["server.permission"]) => (input: ExperimentalPermissionTemporaryListInput) =>
+    preserveEffect<ExperimentalPermissionTemporaryListOutput>()(
+      raw["experimental.session.permission.temporary.list"]({ params: { sessionID: input["sessionID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const EndpointExperimentalPermissionTemporaryRemove =
+  (raw: RawClient["server.permission"]) => (input: ExperimentalPermissionTemporaryRemoveInput) =>
+    preserveEffect<ExperimentalPermissionTemporaryRemoveOutput>()(
+      raw["experimental.session.permission.temporary.remove"]({
+        params: { sessionID: input["sessionID"], id: input["id"] },
+      }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
+const adaptGroupExperimentalPermission = (raw: RawClient["server.permission"]) => ({
+  temporary: {
+    list: EndpointExperimentalPermissionTemporaryList(raw),
+    remove: EndpointExperimentalPermissionTemporaryRemove(raw),
+  },
+})
+
 const EndpointFileList = (raw: RawClient["server.fs"]) => (input?: FileListInput) =>
   preserveEffect<FileListOutput>()(
     raw["fs.list"]({ query: { location: input?.["location"], path: input?.["path"] } }).pipe(
@@ -1946,8 +1979,18 @@ const EndpointExperimentalUsageLimits = (raw: RawClient["server.usage"]) => (inp
     raw["usage.limits"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
   )
 
+const EndpointExperimentalUsageSubscription =
+  (raw: RawClient["server.usage"]) => (input: ExperimentalUsageSubscriptionInput) =>
+    preserveEffect<ExperimentalUsageSubscriptionOutput>()(
+      raw["usage.subscription"]({
+        params: { providerID: input["providerID"] },
+        query: { location: input["location"], refresh: input["refresh"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const adaptGroupExperimentalUsage = (raw: RawClient["server.usage"]) => ({
   limits: EndpointExperimentalUsageLimits(raw),
+  subscription: EndpointExperimentalUsageSubscription(raw),
 })
 
 const EndpointConfigGet = (raw: RawClient["server.config"]) => (input?: ConfigGetInput) =>
@@ -1986,6 +2029,7 @@ const adaptClient = (raw: RawClient) => {
       voice: adaptGroupExperimentalVoice(raw["server.voice"]),
       integration: adaptGroupExperimentalIntegration(raw["server.integration"]),
       mcp: adaptGroupExperimentalMcp(raw["server.mcp"]),
+      permission: adaptGroupExperimentalPermission(raw["server.permission"]),
       file: adaptGroupExperimentalFile(raw["server.fs"]),
       migration: adaptGroupExperimentalMigration(raw["server.migration"]),
       usage: adaptGroupExperimentalUsage(raw["server.usage"]),
@@ -2085,6 +2129,16 @@ const adaptClient = (raw: RawClient) => {
         token: client.experimental.mcp.client.token,
       },
     },
+    permission: {
+      ...client.permission,
+      /** @deprecated Use `client.experimental.permission.temporary`. Removed in the next minor. */
+      temporary: {
+        /** @deprecated Use `client.experimental.permission.temporary.list`. Removed in the next minor. */
+        list: client.experimental.permission.temporary.list,
+        /** @deprecated Use `client.experimental.permission.temporary.remove`. Removed in the next minor. */
+        remove: client.experimental.permission.temporary.remove,
+      },
+    },
     file: {
       ...client.file,
       /** @deprecated Use `client.experimental.file.watch`. Removed in the next minor. */
@@ -2104,6 +2158,8 @@ const adaptClient = (raw: RawClient) => {
     usage: {
       /** @deprecated Use `client.experimental.usage.limits`. Removed in the next minor. */
       limits: client.experimental.usage.limits,
+      /** @deprecated Use `client.experimental.usage.subscription`. Removed in the next minor. */
+      subscription: client.experimental.usage.subscription,
     },
     config: {
       ...client.config,

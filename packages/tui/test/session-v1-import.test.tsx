@@ -89,9 +89,9 @@ describe("imported v1 history in the full TUI", () => {
     await setup.mockMouse.click(lines[at].indexOf("+ Imported management receipt") + 1, at)
     const expanded = await setup.waitForFrame((value) => value.includes("Original report body"))
     expect(expanded).toContain("Indented report detail")
-    // Q-AT's real renderer, not importer-owned display logic, supplies this explicit disclosure.
-    expect(frame.replace(/\s+/g, " ")).toContain("User only · not sent to model")
-    expect(expanded.replace(/\s+/g, " ")).toContain("User only · not sent to model")
+    // The renderer shows an imported receipt as an ordinary collapsed notice, with no audience label (removed 2026-11-13).
+    expect(frame.replace(/\s+/g, " ")).not.toContain("User only · not sent to model")
+    expect(expanded.replace(/\s+/g, " ")).not.toContain("User only · not sent to model")
   })
 
   test.each(["medium", "low"] as const)("a post-import receipt does not finish active work (%s)", (verbosity) => {

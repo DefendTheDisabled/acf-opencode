@@ -121,7 +121,8 @@ export const Info = Schema.Struct({
   name: Schema.String,
   compatibility: Compatibility.pipe(optional),
   package: Provider.Package.pipe(optional),
-  /** ACF CP-ocp-075: plugin recommendation; an explicit user setting always wins. */
+  /** ACF CP-ocp-075: plugin recommendation; an explicit user setting always wins. CP-ocp-108: it can only make
+   * delivery stricter; "allow" here is ignored, because only the user opts a model in to request-only content. */
   notices: Schema.Struct({ default: Schema.Literals(["allow", "refuse"]).pipe(optional) }).pipe(optional),
   ...Overlays,
   capabilities: Capabilities,

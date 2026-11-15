@@ -1,4 +1,7 @@
-import type { SessionMessageUser } from "@opencode/client/promise"
+import { isSnapshotRefusalError, type SessionMessageUser } from "@opencode/client/promise"
+import { useDialog } from "@opencode/ui/context/dialog"
+import { Dialog, DialogFooter, DialogHeader, DialogTitle } from "@opencode/ui/dialog"
+import { Button } from "@opencode/ui/button"
 import { useComposerState } from "@/composer/persistence"
 import { useData } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
@@ -20,6 +23,7 @@ export function createSessionRevert(input: {
   const data = useData()
   const location = useWorkspaceLocation()
   const language = useLanguage()
+  const dialog = useDialog()
 
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- a rejected request is opaque; the toast formats it
   const fail = (error: unknown) =>
@@ -28,13 +32,53 @@ export function createSessionRevert(input: {
       description: error instanceof Error ? error.message : String(error),
     })
 
-  const request = async <A>(action: () => Promise<A>) =>
+  const request = async <A,>(action: () => Promise<A>) =>
     action()
       .then(() => true)
       .catch((error) => {
         fail(error)
 
         return false
+      })
+
+  const rewind = (sessionID: string, messageID: string) =>
+    server.api.session.revert
+      .stage({ sessionID, messageID })
+      .then(() => true)
+      .catch(async (error) => {
+        if (!isSnapshotRefusalError(error) || error.reason !== "imported_history_files") {
+          fail(error)
+          return false
+        }
+        const label = data.session.get(sessionID)?.revert?.restoreFiles?.length
+          ? "session.rewind.messagesOnly.pending"
+          : "session.rewind.messagesOnly.confirm"
+        const confirmed = await new Promise<boolean>((resolve) =>
+          dialog.show(
+            () => (
+              <Dialog fit>
+                <DialogHeader>
+                  <DialogTitle>{language.t(label)}</DialogTitle>
+                </DialogHeader>
+                <DialogFooter>
+                  <Button variant="ghost" autofocus onClick={() => dialog.close()}>
+                    {language.t("common.cancel")}
+                  </Button>
+                  <Button
+                    onClick={() => {
+                      resolve(true)
+                      dialog.close()
+                    }}
+                  >
+                    {language.t("session.rewind.toast.undo")}
+                  </Button>
+                </DialogFooter>
+              </Dialog>
+            ),
+            () => resolve(false),
+          ),
+        )
+        return confirmed && request(() => server.api.session.revert.stage({ sessionID, messageID, files: false }))
       })
 
   const messageDraft = (message: SessionMessageUser) =>
@@ -93,7 +137,7 @@ export function createSessionRevert(input: {
     // Read before staging: the staged event can land before the request resolves.
     const prior = input.session.data.revertMessageID()
 
-    if (!(await request(() => server.api.session.revert.stage({ sessionID, messageID: message.id })))) return
+    if (!(await rewind(sessionID, message.id))) return
 
     const draft = {
       prompt: clonePrompt(target.current()),
@@ -109,9 +153,7 @@ export function createSessionRevert(input: {
     // Rewinding also puts the files back, so offer the way out right where it happened. Undo is bound to
     // this Session and its earlier revert, not to whatever the route and the event stream show when clicked.
     const undoRewind = async () => {
-      const undone = prior
-        ? request(() => server.api.session.revert.stage({ sessionID, messageID: prior }))
-        : request(() => server.api.session.revert.clear({ sessionID }))
+      const undone = prior ? rewind(sessionID, prior) : request(() => server.api.session.revert.clear({ sessionID }))
 
       if (!(await undone)) return
       target.set(draft.prompt, draft.cursor ?? promptLength(draft.prompt))

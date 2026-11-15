@@ -171,6 +171,19 @@ it.live("encodes a refused undo and redo as a typed 409 through both generated c
     })
     expect(yield* revision()).toBeUndefined()
 
+    outcome.next = { reason: "imported_history_files" }
+    expect(yield* raw("POST", stage, { messageID: ids.user })).toEqual({
+      status: 409,
+      body: {
+        _tag: "SnapshotRefusalError",
+        reason: "imported_history_files",
+        sessionID,
+        message:
+          "Undo refused: imported v1 history cannot restore files. Choose messages-only revert (files: false); files will not be restored. No files or messages were changed.",
+      },
+    })
+    expect(yield* revision()).toBeUndefined()
+
     // A path that is unsafe to show, or longer than 512 code points, is omitted, never echoed. 512 still shows.
     for (const unsafe of [
       "bell\u0007.txt",

@@ -27,7 +27,10 @@ for (const form of ["effect-sync", "promise-sync", "sync-then-await", "control-n
           yield* f.owners.register("icm", ContextFixture.registration())
           const state = (yield* f.owners.enroll(f.input))!
           const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, f.owners))
-          if (status === "failing") f.owners.failed(f.id)
+          if (status === "failing") {
+            f.owners.failed(f.id, name)
+            f.owners.failed(f.id, name)
+          }
           const value = name === "project" ? { figure: 1, overTrigger: false } : undefined
           const before = (yield* TestConsole.logLines).length
           // Wall-clock work is the stimulus, not a speed assertion: the timeout cannot preempt this prefix.
@@ -59,7 +62,7 @@ for (const form of ["effect-sync", "promise-sync", "sync-then-await", "control-n
           if (form === "control-never") {
             expect(Option.isNone(result)).toBe(true)
             expect(warnings[0]).toContain("context-owner hook unavailable")
-            expect(f.owners.status(state)).toBe(name === "preRender" ? status : "failing")
+            expect(f.owners.status(state)).toBe(status)
             return
           }
           expect(Option.isSome(result)).toBe(true)
@@ -86,12 +89,14 @@ it.live("A7 D-1 slow successful preRender recovers a failing owner without stori
       }),
     ).toMatchObject({ ok: true })
     const current = (yield* f.store.session(f.id))!
-    expect(Option.isNone(yield* hooks.call(current, "project", () => Effect.die("prior owner failure")))).toBe(true)
+    expect(Option.isNone(yield* hooks.call(current, "preRender", () => Effect.die("prior owner failure")))).toBe(true)
+    expect(f.owners.status(current)).toBe("active")
+    expect(Option.isNone(yield* hooks.call(current, "preRender", () => Effect.die("prior owner failure")))).toBe(true)
     expect(f.owners.status(current)).toBe("failing")
     const before = yield* f.db.select({ id: SessionMessageTable.id }).from(SessionMessageTable).all()
     const result = yield* hooks.call(current, "preRender", () => Effect.sync(() => busy(3 * HOOK_BUDGETS.preRender)))
     expect(Option.isSome(result)).toBe(true)
-    // The runner checks this after loading, before any project hook can clear the failure.
+    // The runner checks this after loading; the same hook's late success has recovered its own failure.
     const notice = yield* ContextNotice.store(f.db, f.bus, f.owners, current, { reused: false })
     expect(yield* f.db.select({ id: SessionMessageTable.id }).from(SessionMessageTable).all()).toEqual(before)
     expect(notice.status).toBe("skipped")

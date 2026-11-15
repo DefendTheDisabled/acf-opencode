@@ -112,7 +112,7 @@ describe("CP-075 durable snapshot cadence", () => {
   })
 })
 
-test("T-1 policy precedence is user → plugin → allow, including reversed explicit values", () => {
+test("T-1 / CP-ocp-108 policy precedence is user → refuse; a plugin default can only tighten", () => {
   expect(SessionNotice.policy({ notices: { requestOnly: "allow", default: "refuse" } })).toEqual({
     requestOnly: "allow",
     source: "user",
@@ -122,5 +122,9 @@ test("T-1 policy precedence is user → plugin → allow, including reversed exp
     source: "user",
   })
   expect(SessionNotice.policy({ notices: { default: "refuse" } })).toEqual({ requestOnly: "refuse", source: "plugin" })
-  expect(SessionNotice.policy({})).toEqual({ requestOnly: "allow", source: "default" })
+  // A plugin cannot opt a model in: its "allow" leaves the ACF default in place.
+  expect(SessionNotice.policy({ notices: { default: "allow" } })).toEqual({ requestOnly: "refuse", source: "default" })
+  // Always explicit: readers such as SAMS treat an absent policy as allow.
+  expect(SessionNotice.policy({})).toEqual({ requestOnly: "refuse", source: "default" })
+  expect(SessionNotice.policy({ notices: {} })).toEqual({ requestOnly: "refuse", source: "default" })
 })

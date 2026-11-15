@@ -34,7 +34,6 @@ import { Formatter } from "@opencode/core/formatter"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
-import { Permission } from "@opencode/core/permission"
 import { Provider } from "@opencode/core/provider"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { IdentityPlugin } from "@opencode/core/plugin/identity"
@@ -69,6 +68,7 @@ import { DateTime, Duration, Effect, FileSystem, Layer, Stream, Types } from "ef
 import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
+import { permissionLayer } from "./lib/permission"
 import { nativeContext } from "./fixture/context-gate"
 import { agentHost, host, modelHost } from "./plugin/host"
 
@@ -169,7 +169,7 @@ const it = testEffect(
     Layer.mock(Formatter.Service, {}),
     Layer.mock(FSUtil.Service, { ...FileSystem.makeNoop({}), globMatch: () => unexpected() }),
     Layer.mock(Job.Service, { version: () => 0, liveVersion: () => 0 }),
-    Layer.mock(Permission.Service, {}),
+    permissionLayer(),
     Layer.mock(Session.Service, {
       revert: { stage: () => unexpected(), clear: () => unexpected(), commit: () => unexpected() },
     }),
@@ -635,10 +635,21 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
               const before = JSON.stringify(original)
               const length = original.length
               const inject = policy === "allow" && status === "active" && !visible
+              // CP-ocp-108: under refuse the same reminder is stored as a notice, keyed by this preparation.
+              const store = policy === "refuse" && status === "active" && !visible
               yield* f.run(event)
               expect(event.messages).toBe(original)
               expect(event.messages).toHaveLength(length + Number(inject))
-              expect(f.writes).toEqual([])
+              expect(f.writes).toHaveLength(Number(store))
+              if (store) {
+                expect(f.writes[0]).toMatchObject({
+                  sessionID,
+                  metadata: { stored_notice: { producer: "opencode.goal", key: "reminder:t17-goal:msg_t17_next", kind: "event" } },
+                })
+                expect(f.writes[0]?.text).toContain("<untrusted_objective>\nT17 objective\n</untrusted_objective>")
+                expect(f.writes[0]).not.toHaveProperty("description")
+                expect(f.writes[0]?.metadata).not.toHaveProperty("goalID")
+              }
               if (policy === "refuse") expect(event.tail).toEqual([])
               if (policy === "allow") expect(texts(event.tail ?? [])).toEqual([snapshot, DelegationText.STATUS])
               if (!inject) { expect(JSON.stringify(event.messages)).toBe(before); return }
