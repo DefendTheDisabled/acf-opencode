@@ -87,7 +87,7 @@ describe("CP106 Q-AV historical assistant settlement", () => {
     const message = interrupted(result.decoded)
     expect(time(message)).toEqual({ created: 2_000, completed: 3_456 })
     expect(message.error).toBeUndefined()
-    expect(message.metadata).toEqual({ snapshotLegacy: { status: "pending" } })
+    expect(message.metadata).toEqual({ snapshotLegacy: { status: "pending" }, acf: { importedV1: true } })
     expect(message.content.find((item) => item.type === "tool")).toMatchObject({
       state: { status: "error", error: { type: "tool.interrupted" } },
     })
@@ -177,7 +177,11 @@ describe("CP106 Q-AV historical assistant settlement", () => {
     const message = interrupted(result.decoded)
     expect(time(message)).toEqual({ created: 2_000 })
     expect(message.error).toEqual({ type: "aborted", message: "Step interrupted" })
-    expect(message.metadata).toEqual({ snapshotLegacy: { status: "pending" }, v1_abort: "Existing source abort" })
+    expect(message.metadata).toEqual({
+      snapshotLegacy: { status: "pending" },
+      v1_abort: "Existing source abort",
+      acf: { importedV1: true },
+    })
     expect(result.report.counts["assistant-interrupted-settled"]).toBeUndefined()
   })
 

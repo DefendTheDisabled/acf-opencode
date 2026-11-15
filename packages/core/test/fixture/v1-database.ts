@@ -89,6 +89,7 @@ export function run<A, E>(
     | FSUtil.Service
     | Session.Service
     | SessionTransfer.Service
+    | Bus.Service
     | Scope.Scope
   >,
   real = false,
@@ -103,6 +104,7 @@ export function run<A, E>(
       Session.node,
       SessionTransfer.node,
       SessionProjector.node,
+      Bus.node,
     ]),
     [
       Global.node.replace(global),

@@ -251,6 +251,7 @@ describe("CP-083 schema and upstream controls", () => {
         const ack = yield* acknowledgements(w)
         const result = yield* invoke(w, { command, background: true, ...(on ? {} : { attach: true }) })
         expect(text(result)).not.toContain("This command is attached")
+        expect(text(result)).not.toContain("This command is not attached")
         expect(result.metadata).not.toHaveProperty("attach")
         const record = yield* recordOf(w, w.root.id)
         expect(record.recovery).not.toHaveProperty("attach")
@@ -1152,6 +1153,12 @@ describe("CP-083 recovery, termination and exhaustion", () => {
         expect(text(result)).toContain("UNATTACHED-ANSWER")
         const record = yield* recordOf(w, childOf(result))
         expect(record.recovery).not.toHaveProperty("attach")
+        const part = (yield* w.rt.store.messages({ sessionID: childOf(result), order: "asc" }))
+          .flatMap((row) => (row.type === "assistant" ? row.content : []))
+          .find((part) => part.type === "tool" && part.name === "shell")
+        const receipt = part?.type === "tool" && part.state.status === "completed" ? text(part.state) : ""
+        expect(receipt).toContain("You will be notified automatically")
+        expect(receipt.includes("This command is not attached")).toBe(on)
         yield* w.controls.release("shell:1")
         yield* ack(record.notificationID)
       }),

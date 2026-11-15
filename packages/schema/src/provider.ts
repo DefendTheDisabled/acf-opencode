@@ -63,7 +63,8 @@ export type Cache = typeof Cache.Type
 export const Encoding = Schema.Literals(["zstd", "gzip", "none"]).annotate({ identifier: "Provider.Encoding" })
 export type Encoding = typeof Encoding.Type
 
-/** ACF CP-ocp-075: the user's request-only content policy, separate from plugin defaults. */
+/** ACF CP-ocp-075: the user's request-only content policy, separate from plugin defaults. CP-ocp-108: absent means
+ * "refuse" (notices are stored); "allow" opts in to request-only content. */
 export const Notices = Schema.Struct({ requestOnly: Schema.Literals(["allow", "refuse"]).pipe(optional) })
 export type Notices = typeof Notices.Type
 

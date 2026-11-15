@@ -54,7 +54,7 @@ import {
   executeCalls,
   executeCallSummary,
   finiteNumber,
-  primitiveInputSummary,
+  toolCallSummary,
   toolDisplayContent,
   toolDisplayMetadata,
   type ExecuteCall,
@@ -80,7 +80,6 @@ import { useStorage } from "../../context/storage"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { useSessionWindow } from "./dialog-session-tree"
-import { userOnly } from "@opencode/plugin/effect/acf-context"
 import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
 import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
@@ -92,6 +91,7 @@ import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
 import { usePromptRestore } from "../../prompt/restore"
+import { useRevert } from "./revert"
 import { appendToSessionPrompt } from "../../component/prompt/draft-stash"
 import type { ProjectedPrompt } from "../../prompt/codec"
 import { deduplicateVisibleImages } from "../../prompt/attachment"
@@ -307,6 +307,7 @@ export function Session(props: {
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   const toast = useToast()
   const restorePrompt = usePromptRestore()
+  const revert = useRevert()
   const client = useClient()
   const autoApproved = new Set<string>()
   createEffect(() => {
@@ -1251,7 +1252,7 @@ export function Session(props: {
               const restored = await restorePrompt(message)
               await client.api.session.interrupt({ sessionID })
               await client.api.experimental.session.wait({ sessionID })
-              await client.api.session.revert.stage({ sessionID, messageID: message.id })
+              if (!(await revert({ sessionID, messageID: message.id }))) return
               appendToSessionPrompt(sessionID, restored, renderer.widthMethod)
             })()
         void undo.catch((error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))
@@ -1637,8 +1638,8 @@ export function Session(props: {
     ],
   }))
 
-  // ACF CP-ocp-070: a subagent has no prompt, so its interrupt lives here. Deliberate keys and clicks
-  // stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
+  // ACF CP-ocp-070: a subagent has no prompt, so its interrupt lives here. Deliberate keys and explicit command
+  // dispatches stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
   // The route is keyed by session, so a first press never carries over to another session.
   const [stopArmedAt, setStopArmedAt] = createSignal(0)
   const stopSubagent = (_input: string | undefined, event?: KeyEvent) => {
@@ -1660,6 +1661,23 @@ export function Session(props: {
     enabled: subagentKeys,
     priority: 1,
     commands: [{ id: "session.interrupt", title: "Interrupt session", group: "Session", run: stopSubagent }],
+  }))
+  // That layer is off while a dialog is open, which the command palette is, so the palette cannot list it. With
+  // upstream's default keys the interrupt is Esc, which goes to the parent here: this entry stops the subagent on screen.
+  Keymap.createLayer(() => ({
+    mode: "global",
+    commands: [
+      {
+        id: "session.interrupt",
+        title: "Interrupt session",
+        description: "Stop the subagent on screen",
+        group: "Session",
+        palette: true,
+        bind: false,
+        enabled: !!session()?.parentID,
+        run: stopSubagent,
+      },
+    ],
   }))
 
   createEffect(
@@ -1735,7 +1753,7 @@ export function Session(props: {
         >
           <Show when={session()}>
             <Show when={session()?.parentID}>
-              <SubagentHeader sessionID={route.sessionID} width={contentWidth()} armed={stopArmedAt() > 0} />
+              <SubagentHeader sessionID={route.sessionID} width={contentWidth()} />
             </Show>
             <box flexGrow={1} minHeight={0} position="relative">
               <scrollbox
@@ -2350,6 +2368,12 @@ function SessionSwitchMessageV2(props: { message: SessionMessageInfo }) {
   )
 }
 
+/** Columns of text on a one-line row: the row's padding and icon come off the content width, and so does a visible
+ * scrollbar (it takes the viewport's right padding, its own left padding and its track). */
+function rowTextWidth(ctx: ReturnType<typeof use>) {
+  return Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - (ctx.config.session?.scrollbar ? 3 : 0))
+}
+
 function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const ctx = use()
   const theme = useTheme()
@@ -2361,7 +2385,6 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const completion = () => source() === "subagent" || source() === "shell"
   const childID = () => (source() === "subagent" ? stringValue(metadata()?.childID) : undefined)
   const state = () => stringValue(metadata()?.state)
-  const badge = () => (userOnly(props.message) ? <StatusBadge>User only · not sent to model</StatusBadge> : undefined)
   const actor = () => (source() === "shell" ? "Shell" : Locale.titlecase(stringValue(metadata()?.agent) ?? "Subagent"))
   const text = () => {
     if (props.message.type === "system") return props.message.description ?? "Instructions updated"
@@ -2380,9 +2403,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     if (always()) return text()
     if (open()) return `- ${text()}`
     const line = `+ ${text().replace(/\s+/g, " ").trim()}`
-    // Row padding and icon; a visible scrollbar takes the viewport's right padding, its own left padding and its track.
-    const scrollbar = ctx.config.session?.scrollbar ? 3 : 0
-    return Locale.truncateWidth(line, Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - scrollbar))
+    return Locale.truncateWidth(line, rowTextWidth(ctx))
   }
   const status = () => {
     if (state() === "completed") return "finished"
@@ -2409,7 +2430,6 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
               color={theme.text.muted}
               pending="Notice"
               complete={true}
-              status={badge()}
             >
               {text()}
             </InlineToolRow>
@@ -2421,7 +2441,6 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
               color={hover() && !always() ? theme.text.base : theme.text.muted}
               pending="Notice"
               complete={true}
-              status={badge()}
               onMouseOver={() => setHover(true)}
               onMouseOut={() => setHover(false)}
               onMouseUp={() => {
@@ -3061,6 +3080,7 @@ type ToolProps = {
   part: SessionMessageAssistantTool
 }
 function GenericTool(props: ToolProps) {
+  const ctx = use()
   const theme = useTheme()
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => Object.entries(props.input))
@@ -3078,7 +3098,7 @@ function GenericTool(props: ToolProps) {
         part={props.part}
         onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
       >
-        {genericToolSummary(props.tool, props.input)}
+        {genericToolSummary(props.tool, props.input, rowTextWidth(ctx))}
       </InlineTool>
       <Show when={expanded()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
@@ -3112,9 +3132,8 @@ function GenericTool(props: ToolProps) {
   )
 }
 
-export function genericToolSummary(tool: string, input: Record<string, unknown>) {
-  const args = primitiveInputSummary(input).replace(/\s+/g, " ")
-  return `${tool}${args ? ` ${args}` : ""}`
+export function genericToolSummary(tool: string, input: Record<string, unknown>, width?: number) {
+  return toolCallSummary(tool, input, width)
 }
 
 function useToolPermission(part: () => SessionMessageAssistantTool | undefined) {
@@ -3629,6 +3648,16 @@ function Subagent(props: ToolProps) {
   const description = createMemo(() => stringValue(props.input.description))
   const continuation = createMemo(() => Boolean(stringValue(props.input.sessionID)))
   const model = createMemo(() => subagentModelLabel(stringValue(props.input.model), data.location.model.list()))
+  // A continuation that leaves the agent out still resumes a session that has one. sessionID() is empty for a failed
+  // call, whose named session may be unrelated.
+  const agent = createMemo(() => {
+    const id = sessionID()
+    return (
+      stringValue(props.input.agent) ??
+      stringValue(props.input.subagent_type) ??
+      (continuation() && id ? data.session.get(id)?.agent : undefined)
+    )
+  })
   const isRunning = createMemo(() => {
     const id = sessionID()
     return props.part.state.status === "running" || Boolean(id && data.session.status(id) === "running")
@@ -3660,7 +3689,7 @@ function Subagent(props: ToolProps) {
         ) : undefined
       }
     >
-      {`${continuation() ? "Continue subagent" : `${Locale.titlecase(stringValue(props.input.agent) ?? stringValue(props.input.subagent_type) ?? "General")} Subagent`} — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
+      {`${Locale.titlecase(agent() ?? "General")} Subagent — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
     </InlineTool>
   )
 }
@@ -3831,6 +3860,7 @@ export function formatCompletedSubagentDetail(toolcalls: number, duration: strin
 export { executeCallSummary }
 
 function ExecuteCallView(props: { call: Accessor<ExecuteCall> }) {
+  const ctx = use()
   const theme = useTheme()
   const renderer = useRenderer()
   const [expanded, setExpanded] = createSignal(false)
@@ -3859,7 +3889,7 @@ function ExecuteCallView(props: { call: Accessor<ExecuteCall> }) {
           <text fg={color()}>{props.call().status === "error" ? "✗" : "›"}</text>
         </box>
         <text flexGrow={1} wrapMode="none" truncate fg={color()}>
-          {expanded() ? props.call().tool : executeCallSummary(props.call())}
+          {expanded() ? props.call().tool : executeCallSummary(props.call(), rowTextWidth(ctx))}
         </text>
       </box>
       <Show when={expanded()}>

@@ -302,6 +302,7 @@ export const Plugin = {
       })
     yield* ctx.session.hook("context", hook)
     // CP-ocp-066 C-1: the protocol's status line, on primary requests only, recomputed each request from the stored run.
+    // Under refuse the runner stores the same line instead, once per attachment epoch (runner/llm.ts, `attached-zero:`).
     yield* ctx.session.hook("context", (event) =>
       Effect.gen(function* () {
         if (!Array.isArray(event.tail)) return

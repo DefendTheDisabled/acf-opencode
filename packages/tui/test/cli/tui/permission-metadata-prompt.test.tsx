@@ -116,6 +116,8 @@ test("SAMS-shaped metadata: reason, then label: value rows in slot order, labels
       operation: "DELETE",
       expected_rows: "1",
     }),
+    // Ordering/emphasis gets enough room; the following 100-column cases exercise scrolling.
+    120,
   )
   try {
     await prompt.app.waitForFrame((frame) => frame.includes("Remove the duplicate entry 1742"))

@@ -10,7 +10,8 @@ const NOTE_2 =
 const NOTE_3 =
   "3. When the agent is done, it will return a single message back to you for each answer it completes. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result. The output includes a sessionID you can reuse later to continue the same subagent session."
 
-/** The status line the protocol promises (CP-ocp-066 C-1); a request-only message, never stored. */
+/** The status line the protocol promises (CP-ocp-066 C-1). Under allow, the delegation plugin adds it request-only
+ * to each primary request; under refuse (the ACF default, CP-ocp-108) the runner stores it once per attachment epoch. */
 export const STATUS = "[attached async subagents: 0]"
 
 export const protocol = [

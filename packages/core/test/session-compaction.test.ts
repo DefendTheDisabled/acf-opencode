@@ -1247,7 +1247,10 @@ for (const status of ["active", "failing", "incompatible", "absent"] as const)
         agent: Agent.defaultID,
         model: resolved.ref,
       })
-      if (status === "failing") owners.failed(session.id)
+      if (status === "failing") {
+        owners.failed(session.id, "project")
+        owners.failed(session.id, "project")
+      }
       if (status === "absent") yield* registration.dispose()
       if (status === "incompatible")
         yield* (yield* Database.Service).db

@@ -62,7 +62,10 @@ describe("V1Permission.translate", () => {
         unverified: item.expect.unverified,
         omitted: item.expect.omitted ?? 0,
       })
-      expect(result.emitted).toBe(result.source + result.expanded)
+      expect(result.narrowed).toEqual(item.expect.narrowed ?? [])
+      expect(result.emitted).toBe(
+        result.source - result.narrowed.filter((item) => item.operation === "dropped").length + result.expanded,
+      )
       for (const check of item.checks ?? [])
         expect([check.action, check.resource, decide(check, item.agent ?? [], result.permissions ?? [])]).toEqual([
           check.action,
@@ -80,8 +83,14 @@ describe("V1Permission discriminating controls", () => {
         expect(negative.effect).not.toBe(negative.faithful)
         expect(decide(negative, item.agent ?? [], negative.permissions)).toBe(negative.effect)
         const result = V1Permission.translate(item.raw)
-        if (result.type === "translated")
-          expect(decide(negative, item.agent ?? [], result.permissions ?? [])).toBe(negative.faithful)
+        if (result.type === "translated") {
+          const actual = decide(negative, item.agent ?? [], result.permissions ?? [])
+          if (!result.narrowed.length) expect(actual).toBe(negative.faithful)
+          if (result.narrowed.length)
+            expect(["allow", "ask", "deny"].indexOf(actual)).toBeGreaterThanOrEqual(
+              ["allow", "ask", "deny"].indexOf(negative.faithful),
+            )
+        }
       })
 })
 
@@ -98,9 +107,9 @@ describe("V1Permission folder-query controls (production scoped)", () => {
   for (const control of scopedControls)
     test(control.name, () => {
       const merged = Permission.merge(rules(control.agent), rules(control.rules))
-      expect(Permission.scoped({ action: control.action, metadata: control.metadata })(control.resource, merged).effect).toBe(
-        control.scoped,
-      )
+      expect(
+        Permission.scoped({ action: control.action, metadata: control.metadata })(control.resource, merged).effect,
+      ).toBe(control.scoped)
       expect(Permission.evaluate(control.action, control.resource, merged).effect).toBe(control.plain)
     })
 })
@@ -143,8 +152,8 @@ describe("V1Permission native path vocabulary", () => {
         expect(Permission.evaluate("edit", spelled, allow, copy).effect).toBe("deny")
         expect(Permission.evaluate("edit", target.resource, allow, copy).effect).toBe("allow")
         expect(translated({ permission: "edit", pattern: "pkg/src/*", action: "deny" })).toMatchObject({
-          type: "refused",
-          refusals: [{ reason: "edit-pattern", index: 0 }],
+          type: "translated",
+          permissions: [{ action: "edit", resource: "*", effect: "deny" }],
         })
         const star = translated({ permission: "edit", pattern: "*", action: "deny" })
         if (star.type !== "translated") throw new Error("edit * must translate")
@@ -167,8 +176,8 @@ describe("V1Permission native path vocabulary", () => {
         expect(Permission.evaluate("edit", spelled, allow, copy).effect).toBe("deny")
         expect(Permission.evaluate("edit", target.resource, allow, copy).effect).toBe("allow")
         expect(translated({ permission: "edit", pattern: "../other/*", action: "deny" })).toMatchObject({
-          type: "refused",
-          refusals: [{ reason: "edit-pattern", index: 0 }],
+          type: "translated",
+          permissions: [{ action: "edit", resource: "*", effect: "deny" }],
         })
       }).pipe(provide(path.join(root, "repo"), path.join(root, "repo"))),
     ),
@@ -194,8 +203,8 @@ describe("V1Permission native path vocabulary", () => {
         expect(scoped(lexical, Permission.merge(ask, copy)).effect).toBe("allow")
         expect(scoped(slash(path.join(real, "*")), Permission.merge(ask, copy)).effect).toBe("ask")
         expect(translated({ permission: "external_directory", pattern: lexical, action: "allow" })).toMatchObject({
-          type: "refused",
-          refusals: [{ reason: "external-directory-pattern", index: 0 }],
+          type: "translated",
+          permissions: [],
         })
       }).pipe(provide(path.join(root, "repo"), path.join(root, "repo"))),
     ),

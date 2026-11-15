@@ -525,7 +525,10 @@ for (const status of ["first-action", "active", "failing", "incompatible", "abse
         }),
       )
       if (status !== "first-action" && status !== "no-row-failing") yield* f.prompt()
-      if (status === "failing") f.owners.failed(f.session.id)
+      if (status === "failing") {
+        f.owners.failed(f.session.id, "project")
+        f.owners.failed(f.session.id, "project")
+      }
       if (status === "absent" || status === "incompatible") yield* registered.dispose()
       if (status === "incompatible")
         yield* f.owners
@@ -927,6 +930,8 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const f = yield* setup()
+      // CP-ocp-108: the final request's plugin tail is the request-only (allow) path, which a model opts in to.
+      f.run.model = { ...f.run.model, notices: { requestOnly: "allow" } }
       f.overrides.project = () => Effect.succeed({ figure: 1000 - f.projects.length, overTrigger: true })
       f.overrides.floor = (facts) =>
         Effect.succeed({
@@ -1602,7 +1607,7 @@ it.effect(
         f.projects.length === 1
           ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
           : Effect.succeed({ figure: 123, overTrigger: false })
-      // A successful prepared hook would clear the project's failing status and mask the active-only defect.
+      // Keep the unavailable prepared stimulus; an explicit standing floor failure pins the failing-owner guard.
       f.overrides.prepared = () => (f.prepared.length === 1 ? Effect.die("prepared also unavailable") : Effect.void)
       f.overrides.floor = (facts) =>
         Effect.gen(function* () {
@@ -1623,6 +1628,8 @@ it.effect(
           }
         })
       yield* f.register()
+      f.owners.failed(f.session.id, "floor")
+      f.owners.failed(f.session.id, "floor")
       const fiber = yield* f.prompt().pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
       yield* Deferred.await(started)
       yield* drain
@@ -1798,5 +1805,144 @@ seamIt.effect("M1 a retry's floor re-render stays resumed; a mid-attempt decline
     yield* f.prompt()
     expect(seam.resolves.map((item) => item.resumed)).toEqual([false, true, true, false])
     expect(seam.handovers).toMatchObject([{ owner: "icm", current: true }])
+  }),
+)
+
+// Q-AW (CP-ocp-097 17.40): owner status is per session and per hook, and a hook stands failed after two consecutive
+// failures of that hook with no success of it between. These drive real prompts with live management records, so the
+// inactive notice is observed where the runner stores it (the start of the next load, before project), not by calling
+// ContextNotice.store. hook-status.test.ts holds the per-hook rule cases.
+type Step = "ok" | "throw" | "timeout"
+type Rig = Effect.Success<ReturnType<typeof setup>>
+const hang = (started: Deferred.Deferred<void>) =>
+  Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+const managed = Effect.fn(function* (f: Rig) {
+  yield* f.register()
+  const state = yield* f.owners.enroll({
+    sessionID: f.session.id,
+    parentID: f.session.parentID,
+    agent: Agent.defaultID,
+    model: f.run.model.ref,
+  })
+  if (!state) throw new Error("Q-AW enrollment failed")
+  // Live management records make the stored inactive notice meaningful.
+  expect(
+    yield* f.commits.commit("icm", f.session.id, {
+      base: state.revision,
+      author: { kind: "preparation" },
+      records: [
+        {
+          id: "qaw-carrier",
+          kind: "carrier",
+          anchor: SessionMessage.ID.fromEvent(f.original.id),
+          text: "managed summary",
+        },
+      ],
+    }),
+  ).toMatchObject({ ok: true })
+})
+const inactive = (f: Rig) =>
+  SessionHistory.load(f.db, f.session.id, f.run.model.ref).pipe(
+    Effect.map((rows) =>
+      rows.filter((row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context"),
+    ),
+  )
+// One real prompt per step. A hook that never answers signals once it has started; only then does the virtual clock
+// pass its budget, so the timeout is real and nothing sleeps. Each result is read after its prompt has finished.
+const loads = Effect.fn(function* (
+  f: Rig,
+  budget: number,
+  steps: readonly Step[],
+  arm: (started: Deferred.Deferred<void>, step: Step) => void,
+) {
+  const seen: Array<{ readonly status: ContextOwners.Status; readonly notices: number }> = []
+  for (const step of steps) {
+    const started = yield* Deferred.make<void>()
+    arm(started, step)
+    const prompt = yield* f.prompt().pipe(Effect.forkChild({ startImmediately: true }))
+    if (step === "timeout") {
+      yield* Deferred.await(started)
+      yield* Effect.yieldNow
+      yield* TestClock.adjust(budget + 1)
+    }
+    yield* Fiber.join(prompt)
+    seen.push({
+      status: f.owners.status(yield* f.store.session(f.session.id)),
+      notices: (yield* inactive(f)).length,
+    })
+  }
+  return seen
+})
+
+it.effect(
+  "Q-AW a project timeout on every request fails the owner at the second request and stores the notice at the third load",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      yield* managed(f)
+      const seen = yield* loads(f, HOOK_BUDGETS.project, ["timeout", "timeout", "timeout"], (started) => {
+        f.overrides.project = () => hang(started)
+      })
+      // Durable output first, so calibration on the old tree fails on the real defect: no notice is ever stored.
+      expect(seen.map((item) => item.notices)).toEqual([0, 0, 1])
+      expect(JSON.stringify(f.run.requests[1])).not.toContain("Context management is inactive")
+      expect(JSON.stringify(f.run.requests[2])).toContain(
+        "Context management is inactive (icm hook failed or timed out)",
+      )
+      expect(seen.map((item) => item.status)).toEqual(["active", "failing", "failing"])
+      // Project really ran and timed out on every request, and a successful prepared ran between the requests.
+      expect(f.projects).toHaveLength(3)
+      expect(f.prepared).toHaveLength(3)
+      expect(f.run.requests).toHaveLength(3)
+    }),
+)
+
+it.effect("Q-AW a project timeout then a project success never surfaces: the success resets the count", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    const seen = yield* loads(f, HOOK_BUDGETS.project, ["timeout", "ok", "timeout", "ok"], (started, step) => {
+      f.overrides.project = () =>
+        step === "timeout" ? hang(started) : Effect.succeed({ figure: 123, overTrigger: false })
+    })
+    // Holds on the unchanged tree as well. A count that the success does not reset stands failed after request three,
+    // and request four's load would then store the notice.
+    expect(seen).toEqual(Array.from({ length: 4 }, () => ({ status: "active", notices: 0 })))
+    expect(JSON.stringify(f.run.requests)).not.toContain("Context management is inactive")
+    expect(f.projects).toHaveLength(4)
+    expect(f.prepared).toHaveLength(4)
+  }),
+)
+
+it.effect("Q-AW a project throw on every request fails the owner at the second request, not at the first", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    const seen = yield* loads(f, HOOK_BUDGETS.project, ["throw", "throw", "throw"], () => {
+      f.overrides.project = () => Effect.die(new Error("Q-AW project threw"))
+    })
+    // One throw is one failure (the invoker used to report a project throw twice), and the preRender and prepared
+    // successes around it are not successes of project.
+    expect(seen.map((item) => item.notices)).toEqual([0, 0, 1])
+    expect(seen.map((item) => item.status)).toEqual(["active", "failing", "failing"])
+    expect(f.before).toHaveLength(3)
+    expect(f.prepared).toHaveLength(3)
+  }),
+)
+
+it.effect("Q-AW a floor timeout on every request fails the owner at the second request despite a project success", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    const seen = yield* loads(f, HOOK_BUDGETS.floor, ["timeout", "timeout", "timeout"], (started) => {
+      f.overrides.floor = () => hang(started)
+    })
+    expect(seen.map((item) => item.notices)).toEqual([0, 0, 1])
+    expect(seen.map((item) => item.status)).toEqual(["active", "failing", "failing"])
+    // Every request ran project (its success is not a floor success), timed out in floor, then ran prepared.
+    expect(f.projects).toHaveLength(3)
+    expect(f.floors).toHaveLength(3)
+    expect(f.prepared).toHaveLength(3)
   }),
 )

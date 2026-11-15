@@ -80,6 +80,7 @@ import { DialogThemeList } from "./component/dialog-theme-list"
 import { DialogHelp } from "./ui/dialog-help"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
+import { DialogSavedApprovals } from "./component/dialog-saved-approvals"
 import { DialogOpen, DialogOpenKey, moveOpenSession } from "./component/dialog-open"
 import { SessionTabs } from "./component/session-tabs"
 import { clampSessionTabsWidth, sessionTabsFitVertically, SESSION_SIDEBAR_WIDTH } from "./ui/layout"
@@ -812,6 +813,15 @@ function App() {
         run: () => {
           dialog.replace(() => <DialogSessionList />)
         },
+      },
+      {
+        name: "permission.saved",
+        title: "Saved approvals",
+        category: "System",
+        run: () =>
+          dialog.replace(() => (
+            <DialogSavedApprovals sessionID={route.data.type === "session" ? route.data.sessionID : undefined} />
+          )),
       },
       {
         name: "session.new",

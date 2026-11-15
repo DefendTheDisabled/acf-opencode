@@ -7,7 +7,7 @@
 // evidence) runs V1's actual evaluate/scoped on the original rules against the `v1` request and `v1Agent`;
 // agreement there is evaluator agreement under these authored strings, not proof that every native tool or
 // configuration builds the string V1's tool built. Path vocabularies that are known to differ (edit, read,
-// external_directory) are refused unless "*", with witnesses below; resource strings for shell commands and
+// external_directory) are narrowed unless "*", with witnesses below; resource strings for shell commands and
 // subagent names are copied as plausible but not independently confirmed. These tests read no V1 checkout.
 import type { Permission } from "@opencode/schema/permission"
 import type { PermissionV1 } from "@opencode/schema/permission-v1"
@@ -71,6 +71,10 @@ export interface Case {
         readonly expanded: number
         readonly unverified: number
         readonly omitted?: number
+        readonly narrowed?: ReadonlyArray<{
+          readonly reason: V1Permission.Reason
+          readonly operation: "dropped" | "widened"
+        }>
       }
     | { readonly type: "refused"; readonly refusals: ReadonlyArray<V1Permission.Refusal> }
   readonly agent?: Permission.Ruleset
@@ -128,7 +132,11 @@ export const cases: ReadonlyArray<Case> = [
   // Empty values keep their meaning; a missing value is not NULL.
   { name: "sql null stays null", raw: null, expect: empty },
   { name: "json null stays null", raw: "null", expect: empty },
-  { name: "missing value is refused, not read as null", raw: undefined, expect: { type: "refused", refusals: [{ reason: "missing-value" }] } },
+  {
+    name: "missing value is refused, not read as null",
+    raw: undefined,
+    expect: { type: "refused", refusals: [{ reason: "missing-value" }] },
+  },
   {
     name: "empty array stays empty and falls through to the agent",
     raw: "[]",
@@ -140,16 +148,29 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "already-decoded array input",
     raw: [{ permission: "todowrite", pattern: "*", action: "deny" }],
-    expect: { type: "translated", permissions: native([["todowrite", "*", "deny"]]), source: 1, expanded: 0, unverified: 0 },
+    expect: {
+      type: "translated",
+      permissions: native([["todowrite", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+    },
   },
 
   // Default child shapes.
   {
     name: "default child denies: task gains an adjacent subagent alias",
-    raw: json([["task", "*", "deny"], ["todowrite", "*", "deny"]]),
+    raw: json([
+      ["task", "*", "deny"],
+      ["todowrite", "*", "deny"],
+    ]),
     expect: {
       type: "translated",
-      permissions: native([["task", "*", "deny"], ["subagent", "*", "deny"], ["todowrite", "*", "deny"]]),
+      permissions: native([
+        ["task", "*", "deny"],
+        ["subagent", "*", "deny"],
+        ["todowrite", "*", "deny"],
+      ]),
       source: 2,
       expanded: 1,
       unverified: 0,
@@ -163,7 +184,10 @@ export const cases: ReadonlyArray<Case> = [
     negatives: [
       {
         label: "task alias withdrawn",
-        permissions: native([["task", "*", "deny"], ["todowrite", "*", "deny"]]),
+        permissions: native([
+          ["task", "*", "deny"],
+          ["todowrite", "*", "deny"],
+        ]),
         action: "subagent",
         resource: "general",
         effect: "allow",
@@ -173,10 +197,19 @@ export const cases: ReadonlyArray<Case> = [
   },
   {
     name: "default child with todoread: todoread copied and inert",
-    raw: json([["task", "*", "deny"], ["todowrite", "*", "deny"], ["todoread", "*", "deny"]]),
+    raw: json([
+      ["task", "*", "deny"],
+      ["todowrite", "*", "deny"],
+      ["todoread", "*", "deny"],
+    ]),
     expect: {
       type: "translated",
-      permissions: native([["task", "*", "deny"], ["subagent", "*", "deny"], ["todowrite", "*", "deny"], ["todoread", "*", "deny"]]),
+      permissions: native([
+        ["task", "*", "deny"],
+        ["subagent", "*", "deny"],
+        ["todowrite", "*", "deny"],
+        ["todoread", "*", "deny"],
+      ]),
       source: 3,
       expanded: 1,
       unverified: 0,
@@ -288,7 +321,13 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "unmatched requests fall through to the agent",
     raw: json([["webfetch", "https://bad.example/*", "deny"]]),
-    expect: { type: "translated", permissions: native([["webfetch", "https://bad.example/*", "deny"]]), source: 1, expanded: 0, unverified: 0 },
+    expect: {
+      type: "translated",
+      permissions: native([["webfetch", "https://bad.example/*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+    },
     agent: native([["webfetch", "*", "ask"]]),
     v1Agent: v1([["webfetch", "*", "ask"]]),
     checks: [
@@ -299,7 +338,13 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "home-style resource copied without expansion",
     raw: json([["glob", "~/notes/**", "deny"]]),
-    expect: { type: "translated", permissions: native([["glob", "~/notes/**", "deny"]]), source: 1, expanded: 0, unverified: 0 },
+    expect: {
+      type: "translated",
+      permissions: native([["glob", "~/notes/**", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+    },
     agent: native([["glob", "*", "ask"]]),
     v1Agent: v1([["glob", "*", "ask"]]),
     checks: [
@@ -321,13 +366,25 @@ export const cases: ReadonlyArray<Case> = [
     checks: [
       { action: "edit", resource: "src/a.ts", effect: "deny", v1: { permission: "edit", pattern: "pkg/src/a.ts" } },
       { action: "edit", resource: "../README.md", effect: "deny", v1: { permission: "edit", pattern: "README.md" } },
-      { action: "edit", resource: absolute("other/a.ts"), effect: "deny", v1: { permission: "edit", pattern: "../other/a.ts" } },
+      {
+        action: "edit",
+        resource: absolute("other/a.ts"),
+        effect: "deny",
+        v1: { permission: "edit", pattern: "../other/a.ts" },
+      },
     ],
   },
   {
-    name: "edit with a worktree-relative pattern is refused",
+    name: "edit with a worktree-relative pattern is narrowed",
     raw: json([["edit", "pkg/src/*", "deny"]]),
-    expect: { type: "refused", refusals: [{ reason: "edit-pattern", index: 0 }] },
+    expect: {
+      type: "translated",
+      permissions: native([["edit", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+      narrowed: [{ reason: "edit-pattern", operation: "widened" }],
+    },
     ...allowAll,
     negatives: [
       {
@@ -342,9 +399,16 @@ export const cases: ReadonlyArray<Case> = [
     ],
   },
   {
-    name: "edit with an external relative pattern is refused",
+    name: "edit with an external relative pattern is narrowed",
     raw: json([["edit", "../other/*", "deny"]]),
-    expect: { type: "refused", refusals: [{ reason: "edit-pattern", index: 0 }] },
+    expect: {
+      type: "translated",
+      permissions: native([["edit", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+      narrowed: [{ reason: "edit-pattern", operation: "widened" }],
+    },
     ...allowAll,
     negatives: [
       {
@@ -359,21 +423,41 @@ export const cases: ReadonlyArray<Case> = [
     ],
   },
   {
-    name: "windows case: a stored Edit pattern is refused like edit",
+    name: "windows case: a stored Edit Allow pattern is dropped like edit",
     raw: json([["Edit", "src/*", "allow"]]),
     expect: windows
-      ? { type: "refused", refusals: [{ reason: "edit-pattern", index: 0 }] }
-      : { type: "translated", permissions: native([["Edit", "src/*", "allow"]]), source: 1, expanded: 0, unverified: 1 },
+      ? {
+          type: "translated",
+          permissions: [],
+          source: 1,
+          expanded: 0,
+          unverified: 0,
+          narrowed: [{ reason: "edit-pattern", operation: "dropped" }],
+        }
+      : {
+          type: "translated",
+          permissions: native([["Edit", "src/*", "allow"]]),
+          source: 1,
+          expanded: 0,
+          unverified: 1,
+        },
   },
   // external_directory Allow rules pass through the folder-query projection in both versions' scoped()
   // (V1 permission/index.ts:221-231, native core/src/permission.ts:108-121). For the hinted bracket query
   // below V1 allows and native asks; that is shown on these evaluator surfaces only, and whether either
-  // shell scanner emits such a query is unproved. Allow "*" is therefore refused (deferred); deny and ask
+  // shell scanner emits such a query is unproved. Allow "*" is therefore dropped; deny and ask
   // are not projected and translate.
   {
-    name: "external_directory allow star is refused as deferred",
+    name: "external_directory allow star is dropped",
     raw: json([["external_directory", "*", "allow"]]),
-    expect: { type: "refused", refusals: [{ reason: "external-directory-allow", index: 0 }] },
+    expect: {
+      type: "translated",
+      permissions: [],
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+      narrowed: [{ reason: "external-directory-allow", operation: "dropped" }],
+    },
     agent: native([["external_directory", "*", "ask"]]),
     v1Agent: v1([["external_directory", "*", "ask"]]),
     negatives: [
@@ -393,7 +477,13 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "external_directory deny star translates and denies every query",
     raw: json([["external_directory", "*", "deny"]]),
-    expect: { type: "translated", permissions: native([["external_directory", "*", "deny"]]), source: 1, expanded: 0, unverified: 0 },
+    expect: {
+      type: "translated",
+      permissions: native([["external_directory", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+    },
     agent: native([["external_directory", "*", "allow"]]),
     v1Agent: v1([["external_directory", "*", "allow"]]),
     checks: [
@@ -405,7 +495,13 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "external_directory ask star translates and asks for every query",
     raw: json([["external_directory", "*", "ask"]]),
-    expect: { type: "translated", permissions: native([["external_directory", "*", "ask"]]), source: 1, expanded: 0, unverified: 0 },
+    expect: {
+      type: "translated",
+      permissions: native([["external_directory", "*", "ask"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+    },
     agent: native([["external_directory", "*", "allow"]]),
     v1Agent: v1([["external_directory", "*", "allow"]]),
     checks: [
@@ -418,9 +514,16 @@ export const cases: ReadonlyArray<Case> = [
     // V1 on Windows asked for the real directory (V1 tool/external-directory.ts:116-136 through
     // FSUtil.normalizePath/normalizePathPattern, fs-util.ts:211-228); native asks for the lexical one
     // (file-access.ts:104,122,129). Through a junction `link` -> `real` the spellings differ.
-    name: "external_directory with a directory pattern is refused",
+    name: "external_directory Allow with a directory pattern is dropped",
     raw: json([["external_directory", absolute("link/*"), "allow"]]),
-    expect: { type: "refused", refusals: [{ reason: "external-directory-pattern", index: 0 }] },
+    expect: {
+      type: "translated",
+      permissions: [],
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+      narrowed: [{ reason: "external-directory-pattern", operation: "dropped" }],
+    },
     agent: native([["external_directory", "*", "ask"]]),
     v1Agent: v1([["external_directory", "*", "ask"]]),
     negatives: [
@@ -441,7 +544,16 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "bash with a pattern gains a shell alias at the same position",
     raw: json([["bash", "git *", "allow"]]),
-    expect: { type: "translated", permissions: native([["bash", "git *", "allow"], ["shell", "git *", "allow"]]), source: 1, expanded: 1, unverified: 0 },
+    expect: {
+      type: "translated",
+      permissions: native([
+        ["bash", "git *", "allow"],
+        ["shell", "git *", "allow"],
+      ]),
+      source: 1,
+      expanded: 1,
+      unverified: 0,
+    },
     agent: native([["shell", "*", "ask"]]),
     v1Agent: v1([["bash", "*", "ask"]]),
     checks: [
@@ -463,15 +575,32 @@ export const cases: ReadonlyArray<Case> = [
     name: "windows case alias: a stored Task matched task in V1",
     raw: json([["Task", "*", "deny"]]),
     expect: windows
-      ? { type: "translated", permissions: native([["Task", "*", "deny"], ["subagent", "*", "deny"]]), source: 1, expanded: 1, unverified: 0 }
+      ? {
+          type: "translated",
+          permissions: native([
+            ["Task", "*", "deny"],
+            ["subagent", "*", "deny"],
+          ]),
+          source: 1,
+          expanded: 1,
+          unverified: 0,
+        }
       : { type: "translated", permissions: native([["Task", "*", "deny"]]), source: 1, expanded: 0, unverified: 1 },
     ...allowAll,
-    checks: windows ? [{ action: "subagent", resource: "general", effect: "deny", v1: { permission: "task", pattern: "general" } }] : [],
+    checks: windows
+      ? [{ action: "subagent", resource: "general", effect: "deny", v1: { permission: "task", pattern: "general" } }]
+      : [],
   },
   {
     name: "windows case on a stable name stays a known literal",
     raw: json([["TodoWrite", "*", "deny"]]),
-    expect: { type: "translated", permissions: native([["TodoWrite", "*", "deny"]]), source: 1, expanded: 0, unverified: windows ? 0 : 1 },
+    expect: {
+      type: "translated",
+      permissions: native([["TodoWrite", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: windows ? 0 : 1,
+    },
     ...allowAll,
     checks: windows ? [{ action: "todowrite", resource: "*", effect: "deny" }] : [],
   },
@@ -480,7 +609,11 @@ export const cases: ReadonlyArray<Case> = [
     raw: json([["read", "*", "deny"]]),
     expect: {
       type: "translated",
-      permissions: native([["read", "*", "deny"], ["opencode_list_mcp_resources", "*", "deny"], ["opencode_read_mcp_resource", "*", "deny"]]),
+      permissions: native([
+        ["read", "*", "deny"],
+        ["opencode_list_mcp_resources", "*", "deny"],
+        ["opencode_read_mcp_resource", "*", "deny"],
+      ]),
       source: 1,
       expanded: 2,
       unverified: 0,
@@ -488,8 +621,18 @@ export const cases: ReadonlyArray<Case> = [
     ...allowAll,
     checks: [
       { action: "read", resource: "src/a.ts", effect: "deny" },
-      { action: "opencode_read_mcp_resource", resource: "sams:res://x", effect: "deny", v1: { permission: "read", pattern: "mcp:sams:res://x" } },
-      { action: "opencode_list_mcp_resources", resource: "sams", effect: "deny", v1: { permission: "read", pattern: "mcp:sams:*" } },
+      {
+        action: "opencode_read_mcp_resource",
+        resource: "sams:res://x",
+        effect: "deny",
+        v1: { permission: "read", pattern: "mcp:sams:res://x" },
+      },
+      {
+        action: "opencode_list_mcp_resources",
+        resource: "sams",
+        effect: "deny",
+        v1: { permission: "read", pattern: "mcp:sams:*" },
+      },
     ],
     negatives: [
       {
@@ -507,7 +650,13 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "literal write stays write, not normalized to edit",
     raw: json([["write", "*", "deny"]]),
-    expect: { type: "translated", permissions: native([["write", "*", "deny"]]), source: 1, expanded: 0, unverified: 0 },
+    expect: {
+      type: "translated",
+      permissions: native([["write", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+    },
     agent: native([["edit", "*", "allow"]]),
     v1Agent: v1([["edit", "*", "allow"]]),
     checks: [{ action: "edit", resource: "src/a.ts", effect: "allow" }],
@@ -527,56 +676,141 @@ export const cases: ReadonlyArray<Case> = [
   {
     name: "MCP-style custom literal copied and counted unverified",
     raw: json([["sams_search", "*", "deny"]]),
-    expect: { type: "translated", permissions: native([["sams_search", "*", "deny"]]), source: 1, expanded: 0, unverified: 1 },
+    expect: {
+      type: "translated",
+      permissions: native([["sams_search", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 1,
+    },
     ...allowAll,
     checks: [{ action: "sams_search", resource: "*", effect: "deny" }],
   },
   {
     name: "opencode-prefixed custom literal is not reserved",
     raw: json([["opencode_custom_fixture", "*", "deny"]]),
-    expect: { type: "translated", permissions: native([["opencode_custom_fixture", "*", "deny"]]), source: 1, expanded: 0, unverified: 1 },
+    expect: {
+      type: "translated",
+      permissions: native([["opencode_custom_fixture", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 1,
+    },
     ...allowAll,
     checks: [{ action: "opencode_custom_fixture", resource: "*", effect: "deny" }],
   },
   {
     name: "unrecognized rule keys are counted, never projected",
     raw: '[{"permission":"todowrite","pattern":"*","action":"deny","secret_canary_k7":"CANARY-VALUE-91c2"}]',
-    expect: { type: "translated", permissions: native([["todowrite", "*", "deny"]]), source: 1, expanded: 0, unverified: 0, omitted: 1 },
+    expect: {
+      type: "translated",
+      permissions: native([["todowrite", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+      omitted: 1,
+    },
     secrets: ["secret_canary_k7", "CANARY-VALUE-91c2"],
   },
 
-  // Refusals: content-free reason and index; never NULL, never partial.
+  // Fatal malformed inputs and content-free narrowing of valid unsupported rules.
   { name: "unparseable text", raw: "[{", expect: { type: "refused", refusals: [{ reason: "malformed-json" }] } },
-  { name: "json object, not an array", raw: '{"permission":"task"}', expect: { type: "refused", refusals: [{ reason: "malformed-ruleset" }] } },
+  {
+    name: "json object, not an array",
+    raw: '{"permission":"task"}',
+    expect: { type: "refused", refusals: [{ reason: "malformed-ruleset" }] },
+  },
   { name: "non-string scalar", raw: 42, expect: { type: "refused", refusals: [{ reason: "malformed-ruleset" }] } },
   {
     name: "malformed elements are indexed without echoing them",
     raw: '[{"permission":"task","pattern":"*","action":"maybe"},{"permission":"todowrite","pattern":"*","action":"deny"},{"pattern":"*","action":"secret-canary-m3"}]',
-    expect: { type: "refused", refusals: [{ reason: "malformed-rule", index: 0 }, { reason: "malformed-rule", index: 2 }] },
+    expect: {
+      type: "refused",
+      refusals: [
+        { reason: "malformed-rule", index: 0 },
+        { reason: "malformed-rule", index: 2 },
+      ],
+    },
     secrets: ["secret-canary-m3", "maybe"],
   },
   {
-    name: "malformed and unsupported rules are both reported in index order",
+    name: "a malformed rule remains fatal beside a narrowable rule",
     raw: '[{"permission":"s*","pattern":"*","action":"deny"},{"pattern":"*"}]',
-    expect: { type: "refused", refusals: [{ reason: "action-glob", index: 0 }, { reason: "malformed-rule", index: 1 }] },
+    expect: { type: "refused", refusals: [{ reason: "malformed-rule", index: 1 }] },
   },
   {
-    name: "action globs are refused",
-    raw: json([["*", "*", "deny"], ["s*", "*", "deny"], ["todo?rite", "*", "deny"]]),
+    name: "action globs are narrowed with all protected aliases",
+    raw: json([
+      ["*", "*", "deny"],
+      ["s*", "*", "deny"],
+      ["todo?rite", "*", "deny"],
+    ]),
     expect: {
-      type: "refused",
-      refusals: [{ reason: "action-glob", index: 0 }, { reason: "action-glob", index: 1 }, { reason: "action-glob", index: 2 }],
+      type: "translated",
+      permissions: native([
+        ["*", "*", "deny"],
+        ["shell", "*", "deny"],
+        ["subagent", "*", "deny"],
+        ["opencode_list_mcp_resources", "*", "deny"],
+        ["opencode_read_mcp_resource", "*", "deny"],
+        ["s*", "*", "deny"],
+        ["todo?rite", "*", "deny"],
+      ]),
+      source: 3,
+      expanded: 4,
+      unverified: 0,
+      narrowed: [0, 1, 2].map(() => ({ reason: "action-glob" as const, operation: "widened" as const })),
     },
   },
   {
-    name: "one unsupported rule refuses the whole value",
-    raw: json([["task", "*", "deny"], ["s*", "*", "deny"]]),
-    expect: { type: "refused", refusals: [{ reason: "action-glob", index: 1 }] },
+    name: "one unsupported rule no longer refuses the whole value",
+    raw: json([
+      ["task", "*", "deny"],
+      ["s*", "*", "deny"],
+    ]),
+    expect: {
+      type: "translated",
+      permissions: native([
+        ["task", "*", "deny"],
+        ["subagent", "*", "deny"],
+        ["s*", "*", "deny"],
+      ]),
+      source: 2,
+      expanded: 1,
+      unverified: 0,
+      narrowed: [{ reason: "action-glob", operation: "widened" }],
+    },
   },
-  { name: "read with a non-star pattern is deferred", raw: json([["read", "src/*", "deny"]]), expect: { type: "refused", refusals: [{ reason: "read-pattern", index: 0 }] } },
-  { name: "skill with a non-star pattern", raw: json([["skill", "pdf", "deny"]]), expect: { type: "refused", refusals: [{ reason: "skill-pattern", index: 0 }] } },
   {
-    name: "renamed or gated native names are refused",
+    name: "read with a non-star pattern is narrowed",
+    raw: json([["read", "src/*", "deny"]]),
+    expect: {
+      type: "translated",
+      permissions: native([
+        ["read", "*", "deny"],
+        ["opencode_list_mcp_resources", "*", "deny"],
+        ["opencode_read_mcp_resource", "*", "deny"],
+      ]),
+      source: 1,
+      expanded: 2,
+      unverified: 0,
+      narrowed: [{ reason: "read-pattern", operation: "widened" }],
+    },
+  },
+  {
+    name: "skill with a non-star pattern is narrowed",
+    raw: json([["skill", "pdf", "deny"]]),
+    expect: {
+      type: "translated",
+      permissions: native([["skill", "*", "deny"]]),
+      source: 1,
+      expanded: 0,
+      unverified: 0,
+      narrowed: [{ reason: "skill-pattern", operation: "widened" }],
+    },
+  },
+  {
+    name: "renamed or gated native names are dropped as v1-inert",
     raw: json([
       ["shell", "*", "deny"],
       ["subagent", "*", "deny"],
@@ -584,7 +818,14 @@ export const cases: ReadonlyArray<Case> = [
       ["opencode_list_mcp_resources", "*", "deny"],
       ["opencode_read_mcp_resource", "*", "deny"],
     ]),
-    expect: { type: "refused", refusals: [0, 1, 2, 3, 4].map((index) => ({ reason: "native-reserved" as const, index })) },
+    expect: {
+      type: "translated",
+      permissions: [],
+      source: 5,
+      expanded: 0,
+      unverified: 0,
+      narrowed: [0, 1, 2, 3, 4].map(() => ({ reason: "native-reserved" as const, operation: "dropped" as const })),
+    },
     agent: native([["shell", "*", "allow"]]),
     negatives: [
       {
@@ -602,9 +843,16 @@ export const cases: ReadonlyArray<Case> = [
   ...(windows
     ? [
         {
-          name: "windows case on a reserved name is refused",
+          name: "windows case on a reserved name is dropped",
           raw: json([["Shell", "*", "deny"]]),
-          expect: { type: "refused" as const, refusals: [{ reason: "native-reserved" as const, index: 0 }] },
+          expect: {
+            type: "translated" as const,
+            permissions: [],
+            source: 1,
+            expanded: 0,
+            unverified: 0,
+            narrowed: [{ reason: "native-reserved" as const, operation: "dropped" as const }],
+          },
         },
       ]
     : []),

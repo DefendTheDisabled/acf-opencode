@@ -777,7 +777,11 @@ export const fork = Effect.fn(function* (host: Host, input: ForkInput) {
   )
   equal(child.events[0], fact, "actual owner callback receives projected fact")
   if (input.failCallback)
-    equal(child.owners.status(yield* child.store.session(child.id)), "failing", "failed native callback")
+    equal(
+      child.owners.status(yield* child.store.session(child.id)),
+      "active",
+      "one failed native callback is transient",
+    )
   return { host: child, watermark, reservation: Math.max(watermark, after.enrolledSeq ?? 0) }
 })
 
@@ -1044,13 +1048,14 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
         if (fixture.slice !== "M1c") continue
       }
       const current = (yield* host.store.session(host.id))!
-      const failing = host.owners.status(current) === "failing"
+      const before = host.calls.length
       yield* host.hooks.reconcile(current)
+      const reconciled = host.calls.length !== before
       const result = yield* host.hooks.call(current, "preRender", (hooks) =>
         hooks.preRender(facts(current.revision, host.id)),
       )
       equal(Option.isSome(result), true, "actual preRender wrapper succeeds after reconcile")
-      if (failing) equal(host.calls.slice(-2), ["reconcile", "preRender"], "reconcile precedes preRender")
+      if (reconciled) equal(host.calls.slice(-2), ["reconcile", "preRender"], "reconcile precedes preRender")
       equal(host.owners.status(current), "active", "successful hook recovers actual owner status")
       continue
     }

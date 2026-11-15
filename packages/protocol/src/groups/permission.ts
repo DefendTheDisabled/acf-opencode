@@ -8,6 +8,7 @@ import { Context, Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, HttpApiSchema, OpenApi } from "effect/http-api"
 import {
   ConflictError,
+  InvalidRequestError,
   LocationNotFoundError,
   PermissionNotFoundError,
   PermissionSavedNotFoundError,
@@ -139,14 +140,54 @@ export const makePermissionGroup = <
         ),
     )
     .add(
+      HttpApiEndpoint.get(
+        "experimental.session.permission.temporary.list",
+        "/api/experimental/session/:sessionID/permission/temporary",
+        {
+          params: { sessionID: Session.ID },
+          success: Schema.Struct({ data: Schema.Array(Permission.Temporary) }),
+          error: SessionNotFoundError,
+        },
+      )
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.permission.temporary.list",
+            summary: "List temporary conversation approvals",
+            description:
+              "Experimental: may change without compatibility guarantees. List this location's in-memory approvals for the session's root conversation and its subagents. Approvals last until OpenCode's server restarts or they are removed.",
+          }),
+        ),
+    )
+    .add(
+      HttpApiEndpoint.delete(
+        "experimental.session.permission.temporary.remove",
+        "/api/experimental/session/:sessionID/permission/temporary/:id",
+        {
+          params: { sessionID: Session.ID, id: Permission.ID },
+          success: Schema.Struct({ data: Schema.Boolean }),
+          error: SessionNotFoundError,
+        },
+      )
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.permission.temporary.remove",
+            summary: "Remove temporary conversation approval",
+            description:
+              "Experimental: Remove a matching approval in the session's current location and root conversation. Returns false when no matching row is present; it does not search other locations.",
+          }),
+        ),
+    )
+    .add(
       HttpApiEndpoint.post("session.permission.reply", "/api/session/:sessionID/permission/:requestID/reply", {
         params: { sessionID: Session.ID, requestID: Permission.ID },
         payload: Schema.Struct({
-          decision: Permission.Reply,
+          decision: Permission.Decision,
           message: Schema.String.pipe(Schema.optional),
         }),
         success: HttpApiSchema.NoContent,
-        error: [SessionNotFoundError, PermissionNotFoundError],
+        error: [SessionNotFoundError, PermissionNotFoundError, InvalidRequestError],
       })
         .middleware(sessionLocationMiddleware)
         .annotateMerge(

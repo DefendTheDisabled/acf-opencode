@@ -45,7 +45,7 @@ describe("CP106 ignored-only receipts", () => {
     expect(result.messages[1].data).toEqual({
       text: report,
       description: "ICM management receipt",
-      metadata: { retained: { value: "original metadata" }, acf: { sibling: 7, userOnly: true } },
+      metadata: { retained: { value: "original metadata" }, acf: { sibling: 7, userOnly: true, importedV1: true } },
       time: { created: 2 },
     })
     expect(Buffer.from(String(result.messages[1].data.text))).toEqual(Buffer.from(report))

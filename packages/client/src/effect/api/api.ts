@@ -2360,7 +2360,7 @@ export type PermissionGetOperation<E = never> = (input: PermissionGetInput) => E
 export type PermissionReplyInput = {
   readonly sessionID: Session.ID
   readonly requestID: Permission.ID
-  readonly decision: Permission.Reply
+  readonly decision: Permission.Decision
   readonly message?: string | undefined
 }
 export type PermissionReplyOutput = void
@@ -2379,6 +2379,34 @@ export interface PermissionApi<E = never> {
   readonly list: PermissionListOperation<E>
   readonly get: PermissionGetOperation<E>
   readonly reply: PermissionReplyOperation<E>
+
+  /** @deprecated Use `client.experimental.permission.temporary`. Removed in the next minor. */
+  readonly temporary: {
+    /** @deprecated Use `client.experimental.permission.temporary.list`. Removed in the next minor. */
+    readonly list: ExperimentalPermissionTemporaryListOperation<E>
+
+    /** @deprecated Use `client.experimental.permission.temporary.remove`. Removed in the next minor. */
+    readonly remove: ExperimentalPermissionTemporaryRemoveOperation<E>
+  }
+}
+
+export type ExperimentalPermissionTemporaryListInput = { readonly sessionID: Session.ID }
+export type ExperimentalPermissionTemporaryListOutput = ReadonlyArray<Permission.Temporary>
+export type ExperimentalPermissionTemporaryListOperation<E = never> = (
+  input: ExperimentalPermissionTemporaryListInput,
+) => Effect.Effect<ExperimentalPermissionTemporaryListOutput, E>
+
+export type ExperimentalPermissionTemporaryRemoveInput = { readonly sessionID: Session.ID; readonly id: Permission.ID }
+export type ExperimentalPermissionTemporaryRemoveOutput = boolean
+export type ExperimentalPermissionTemporaryRemoveOperation<E = never> = (
+  input: ExperimentalPermissionTemporaryRemoveInput,
+) => Effect.Effect<ExperimentalPermissionTemporaryRemoveOutput, E>
+
+export interface ExperimentalPermissionApi<E = never> {
+  readonly temporary: {
+    readonly list: ExperimentalPermissionTemporaryListOperation<E>
+    readonly remove: ExperimentalPermissionTemporaryRemoveOperation<E>
+  }
 }
 
 export type FileListInput = {
@@ -3170,8 +3198,22 @@ export type ExperimentalUsageLimitsOperation<E = never> = (
   input?: ExperimentalUsageLimitsInput,
 ) => Effect.Effect<ExperimentalUsageLimitsOutput, E>
 
+export type ExperimentalUsageSubscriptionInput = {
+  readonly providerID: Provider.ID
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly refresh?: boolean | undefined
+}
+export type ExperimentalUsageSubscriptionOutput = {
+  readonly location: Location.PublicRef
+  readonly data: UsageLimits.Subscription
+}
+export type ExperimentalUsageSubscriptionOperation<E = never> = (
+  input: ExperimentalUsageSubscriptionInput,
+) => Effect.Effect<ExperimentalUsageSubscriptionOutput, E>
+
 export interface ExperimentalUsageApi<E = never> {
   readonly limits: ExperimentalUsageLimitsOperation<E>
+  readonly subscription: ExperimentalUsageSubscriptionOperation<E>
 }
 
 export type ConfigGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
@@ -3392,6 +3434,24 @@ export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
 /** @deprecated Use `ExperimentalMcpClientTokenOperation`. Removed in the next minor. */
 export type McpClientTokenOperation<E = never> = ExperimentalMcpClientTokenOperation<E>
 
+/** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
+export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryListOutput`. Removed in the next minor. */
+export type PermissionTemporaryListOutput = ExperimentalPermissionTemporaryListOutput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryListOperation`. Removed in the next minor. */
+export type PermissionTemporaryListOperation<E = never> = ExperimentalPermissionTemporaryListOperation<E>
+
+/** @deprecated Use `ExperimentalPermissionTemporaryRemoveInput`. Removed in the next minor. */
+export type PermissionTemporaryRemoveInput = ExperimentalPermissionTemporaryRemoveInput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryRemoveOutput`. Removed in the next minor. */
+export type PermissionTemporaryRemoveOutput = ExperimentalPermissionTemporaryRemoveOutput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryRemoveOperation`. Removed in the next minor. */
+export type PermissionTemporaryRemoveOperation<E = never> = ExperimentalPermissionTemporaryRemoveOperation<E>
+
 /** @deprecated Use `ExperimentalFileWatchInput`. Removed in the next minor. */
 export type FileWatchInput = ExperimentalFileWatchInput
 
@@ -3424,6 +3484,15 @@ export type UsageLimitsOutput = ExperimentalUsageLimitsOutput
 
 /** @deprecated Use `ExperimentalUsageLimitsOperation`. Removed in the next minor. */
 export type UsageLimitsOperation<E = never> = ExperimentalUsageLimitsOperation<E>
+
+/** @deprecated Use `ExperimentalUsageSubscriptionInput`. Removed in the next minor. */
+export type UsageSubscriptionInput = ExperimentalUsageSubscriptionInput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionOutput`. Removed in the next minor. */
+export type UsageSubscriptionOutput = ExperimentalUsageSubscriptionOutput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionOperation`. Removed in the next minor. */
+export type UsageSubscriptionOperation<E = never> = ExperimentalUsageSubscriptionOperation<E>
 
 /** @deprecated Use `ExperimentalConfigUpdateInput`. Removed in the next minor. */
 export type ConfigUpdateInput = ExperimentalConfigUpdateInput
@@ -3458,6 +3527,7 @@ export interface AppApi<E = never> {
     readonly voice: ExperimentalVoiceApi<E>
     readonly integration: ExperimentalIntegrationApi<E>
     readonly mcp: ExperimentalMcpApi<E>
+    readonly permission: ExperimentalPermissionApi<E>
     readonly file: ExperimentalFileApi<E>
     readonly migration: ExperimentalMigrationApi<E>
     readonly usage: ExperimentalUsageApi<E>
@@ -3520,5 +3590,8 @@ export interface AppApi<E = never> {
   readonly usage: {
     /** @deprecated Use `client.experimental.usage.limits`. Removed in the next minor. */
     readonly limits: ExperimentalUsageLimitsOperation<E>
+
+    /** @deprecated Use `client.experimental.usage.subscription`. Removed in the next minor. */
+    readonly subscription: ExperimentalUsageSubscriptionOperation<E>
   }
 }

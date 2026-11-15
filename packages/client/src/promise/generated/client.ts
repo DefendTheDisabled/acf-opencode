@@ -195,6 +195,10 @@ import type {
   PermissionGetOutput,
   PermissionReplyInput,
   PermissionReplyOutput,
+  ExperimentalPermissionTemporaryListInput,
+  ExperimentalPermissionTemporaryListOutput,
+  ExperimentalPermissionTemporaryRemoveInput,
+  ExperimentalPermissionTemporaryRemoveOutput,
   FileReadInput,
   FileReadOutput,
   FileListInput,
@@ -317,6 +321,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalUsageSubscriptionInput,
+  ExperimentalUsageSubscriptionOutput,
   ConfigGetInput,
   ConfigGetOutput,
   ConfigShellsOutput,
@@ -1344,6 +1350,32 @@ export function make(options: ClientOptions) {
             ),
         },
       },
+      permission: {
+        temporary: {
+          list: (input: ExperimentalPermissionTemporaryListInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalPermissionTemporaryListOutput }>(
+              {
+                method: "GET",
+                path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/permission/temporary`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          remove: (input: ExperimentalPermissionTemporaryRemoveInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalPermissionTemporaryRemoveOutput }>(
+              {
+                method: "DELETE",
+                path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/permission/temporary/${encodeURIComponent(input.id)}`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+        },
+      },
       file: {
         write: (input: ExperimentalFileWriteInput, requestOptions?: RequestOptions) =>
           request<ExperimentalFileWriteOutput>(
@@ -1725,6 +1757,18 @@ export function make(options: ClientOptions) {
               query: { location: input?.["location"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 404, 503],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        subscription: (input: ExperimentalUsageSubscriptionInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalUsageSubscriptionOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/usage/subscription/${encodeURIComponent(input.providerID)}`,
+              query: { location: input["location"], refresh: input["refresh"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
               empty: false,
             },
             requestOptions,
@@ -2774,6 +2818,16 @@ export function make(options: ClientOptions) {
         token: client.experimental.mcp.client.token,
       },
     },
+    permission: {
+      ...client.permission,
+      /** @deprecated Use `client.experimental.permission.temporary`. Removed in the next minor. */
+      temporary: {
+        /** @deprecated Use `client.experimental.permission.temporary.list`. Removed in the next minor. */
+        list: client.experimental.permission.temporary.list,
+        /** @deprecated Use `client.experimental.permission.temporary.remove`. Removed in the next minor. */
+        remove: client.experimental.permission.temporary.remove,
+      },
+    },
     file: {
       ...client.file,
       /** @deprecated Use `client.experimental.file.write`. Removed in the next minor. */
@@ -2795,6 +2849,8 @@ export function make(options: ClientOptions) {
     usage: {
       /** @deprecated Use `client.experimental.usage.limits`. Removed in the next minor. */
       limits: client.experimental.usage.limits,
+      /** @deprecated Use `client.experimental.usage.subscription`. Removed in the next minor. */
+      subscription: client.experimental.usage.subscription,
     },
     config: {
       ...client.config,

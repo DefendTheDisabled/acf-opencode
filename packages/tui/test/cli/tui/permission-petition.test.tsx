@@ -25,6 +25,7 @@ import { TestTuiContexts } from "../../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 
 const label = "Access petition: the agent will wait for your answer"
+const choiceLabels = "Allow once Allow until restart Always allow Reject"
 const reason = "The stale build output blocks the retry."
 const declined = { type: "tool" as const, messageID: "msg_declined", id: "call_declined" }
 const current = { type: "tool" as const, messageID: "msg_current", id: "call_current" }
@@ -271,7 +272,12 @@ function expectContained(prompt: Mounted, width: number) {
   expect(view.y).toBeGreaterThanOrEqual(box.y)
   expect(view.y + view.height).toBeLessThanOrEqual(choices.y)
   const rows = prompt.app.captureCharFrame().split("\n")
-  expect(rows[choices.y]?.replace(/\s+/g, " ")).toContain("Allow once Always allow Reject")
+  expect(
+    rows
+      .slice(choices.y, choices.y + choices.height)
+      .map(rowText)
+      .join(" "),
+  ).toBe(choiceLabels)
   expect(rows.filter((row, index) => (index < box.y || index >= box.y + box.height) && row.trim() !== "")).toEqual([])
   expect(flat(prompt)).toContain("Permission required")
 }
@@ -294,6 +300,16 @@ function rowText(line: string) {
     .replace(/^[\s│┃▌]+/, "")
     .replace(/[\s\u2580-\u259f]+$/, "")
     .replace(/\s+/g, " ")
+}
+
+function choiceText(prompt: Mounted) {
+  const choices = node(prompt, "session.permission.actions")
+  return prompt.app
+    .captureCharFrame()
+    .split("\n")
+    .slice(choices.y, choices.y + choices.height)
+    .map(rowText)
+    .join(" ")
 }
 
 // The rows the prompt's own box covers, top to bottom; rows below the screen are not captured.
@@ -659,15 +675,17 @@ test("no petition text is drawn under the scrollbar", async () => {
 // The native choices answer the same for a petition and for an ordinary request whose source is the declined call.
 test.each([
   ["petition", "once", 0],
-  ["petition", "always", 1],
-  ["petition", "reject", 2],
+  ["petition", "session", 1],
+  ["petition", "always", 2],
+  ["petition", "reject", 3],
   ["ordinary", "once", 0],
-  ["ordinary", "always", 1],
-  ["ordinary", "reject", 2],
+  ["ordinary", "session", 1],
+  ["ordinary", "always", 2],
+  ["ordinary", "reject", 3],
 ] as const)("the %s request replies %s from the keyboard", async (kind, decision, steps) => {
   await using tmp = await tmpdir()
   const input = kind === "petition" ? request() : request({ source: declined, metadata: {} })
-  const prompt = await mountPrompt(tmp.path, input, { width: 44, messages: transcript })
+  const prompt = await mountPrompt(tmp.path, input, { width: 44, dock: true, messages: transcript })
   try {
     await prompt.app.waitForFrame((frame) => frame.includes("$ git push --force origin main"))
     expect(flat(prompt).includes(label)).toBe(kind === "petition")
@@ -675,19 +693,34 @@ test.each([
     if (decision === "always") {
       // Highlighting Always swaps the body for the native persistent-approval wording. It keeps all its room at 44
       // columns, so a clipped "for this project" cannot hide the grant's scope; the petition returns with its body.
-      await prompt.app.waitForFrame((frame) => frame.includes("patterns for this project."))
+      await prompt.app.waitForFrame(() => flat(prompt).includes("patterns for this project."))
       const text = flat(prompt)
       expect(text).toContain("This will always allow the following patterns for this project.")
       expect(text).toContain("- git push *")
       expect(text).not.toContain("$ git push --force")
       expect(text).not.toContain(label)
       prompt.app.mockInput.pressArrow("left")
+      prompt.app.mockInput.pressArrow("left")
       await prompt.app.waitForFrame((frame) => frame.includes("$ git push --force origin main"))
       expect(flat(prompt).includes(label)).toBe(kind === "petition")
       prompt.app.mockInput.pressArrow("right")
-      await prompt.app.waitForFrame((frame) => frame.includes("patterns for this project."))
+      prompt.app.mockInput.pressArrow("right")
+      await prompt.app.waitForFrame(() => flat(prompt).includes("patterns for this project."))
+    }
+    if (decision === "session") {
+      // At 44 columns the full lifetime and exact scope need the existing expanded view.
+      prompt.app.mockInput.pressKey("f", { ctrl: true })
+      await prompt.app.waitForFrame((frame) => frame.includes("minimize"))
+      await prompt.app.waitForFrame((frame) => flat(prompt).includes("or you remove this approval"))
+      expect(flat(prompt)).toContain("- git push *")
+      expect(flat(prompt)).not.toContain(label)
     }
     prompt.app.mockInput.pressEnter()
+    if (decision === "always") {
+      await prompt.app.waitForFrame((frame) => frame.includes("until you remove it."))
+      expect(prompt.replies).toEqual([])
+      prompt.app.mockInput.pressEnter()
+    }
     await prompt.app.waitFor(() => prompt.replies.length === 1)
     expect(prompt.replies).toEqual([{ decision }])
   } finally {
@@ -886,12 +919,11 @@ test.each([
       const rows = boxRows(prompt)
       expect(rows.slice(0, 4)).toEqual(["", "△ Permission required", "⚙ Call tool acf_consent_fixture", ""])
       if (scenario.petition) expect(rows[4] === "" || label.startsWith(rows[4] ?? "?")).toBe(true)
-      expect([rows.at(-5), rows.at(-4), rows.at(-3), rows.at(-1)]).toEqual([
-        "",
-        "Allow once Always allow Reject",
-        "",
-        "",
-      ])
+      expect(choiceText(prompt)).toBe(choiceLabels)
+      const choices = node(prompt, "session.permission.actions")
+      const captured = prompt.app.captureCharFrame().split("\n")
+      expect(viewport(prompt).viewport.y + viewport(prompt).viewport.height).toBeLessThanOrEqual(choices.y)
+      expect(rowText(captured[choices.y + choices.height] ?? "")).toBe("")
       expect(rows.at(-2)).toMatch(/^ctrl\+f minimize/)
       expect("ctrl+f minimize ⇆ select enter confirm".startsWith(rows.at(-2) ?? "?")).toBe(true)
 
@@ -917,9 +949,7 @@ test("on a 24-row terminal the dock shows the choices and fullscreen shows the w
     // and the start of the reason; the end of the reason is a scroll away.
     const actions = node(prompt, "session.permission.actions")
     expect(actions.y + actions.height).toBeLessThan(23)
-    expect(prompt.app.captureCharFrame().split("\n")[actions.y]?.replace(/\s+/g, " ")).toContain(
-      "Allow once Always allow Reject",
-    )
+    expect(choiceText(prompt)).toBe(choiceLabels)
     expect(flat(prompt)).toContain(label)
     expect(flat(prompt)).not.toContain("unanswered.")
 
@@ -936,8 +966,9 @@ test("on a 24-row terminal the dock shows the choices and fullscreen shows the w
     const whole = flat(prompt)
     for (const part of [label, "Needed to finish the requested", "unanswered.", "5}"]) expect(whole).toContain(part)
     const rows = boxRows(prompt)
-    expect(rows.at(-5)).toBe("")
-    expect(rows.at(-4)).toBe("Allow once Always allow Reject")
+    const choices = node(prompt, "session.permission.actions")
+    expect(rowText(prompt.app.captureCharFrame().split("\n")[choices.y + choices.height] ?? "")).toBe("")
+    expect(choiceText(prompt)).toBe(choiceLabels)
     expect(rows.at(-2)).toMatch(/^ctrl\+f minimize/)
 
     prompt.app.mockInput.pressKey("f", { ctrl: true })

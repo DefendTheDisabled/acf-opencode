@@ -3,7 +3,7 @@ import { createEffect, createMemo, For, Match, Show, Switch } from "solid-js"
 import { Portal, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import type { TextareaRenderable } from "@opentui/core"
 import { useTheme, useThemes } from "../../context/theme"
-import type { PermissionReply, PermissionRequest } from "@opencode/client"
+import type { PermissionReplyInput, PermissionRequest } from "@opencode/client"
 import { SplitBorder } from "../../ui/border"
 import { useData } from "../../context/data"
 import { filetype } from "../../util/filetype"
@@ -13,6 +13,7 @@ import {
   permissionOptionLabel,
   permissionPetition,
   permissionPresentation,
+  permissionTemporaryLines,
 } from "../../util/permission"
 import type { MetadataDisplay } from "../../util/permission-metadata"
 import { getScrollAcceleration } from "../../util/scroll"
@@ -24,7 +25,7 @@ import { SimulationSemantics } from "../../simulation/semantics"
 import { PatchDiff } from "../../component/patch-diff"
 import { useToast } from "../../ui/toast"
 
-type PermissionStage = "permission" | "reject"
+type PermissionStage = "permission" | "always" | "reject"
 
 // The viewport a body scrolls in when it is taller than the prompt. `flat` leaves the content unscrolled, for a body
 // that sits inside a petition's own viewport (PetitionBody) rather than in a second one nested in it.
@@ -186,6 +187,15 @@ function PetitionBody(props: { children: JSX.Element }) {
 }
 
 export function PermissionPrompt(props: { request: PermissionRequest; directory?: string }) {
+  // Confirmation and rejection state belong to this request, never its replacement after expiry.
+  return (
+    <Show when={props.request.id} keyed>
+      {(_) => <RequestPrompt request={props.request} directory={props.directory} />}
+    </Show>
+  )
+}
+
+function RequestPrompt(props: { request: PermissionRequest; directory?: string }) {
   const data = useData()
   const toast = useToast()
   const [store, setStore] = createStore({
@@ -238,7 +248,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
   const theme = useTheme()
 
-  function reply(value: PermissionReply, message?: string) {
+  function reply(value: PermissionReplyInput["decision"], message?: string) {
     void data.session.permission
       .reply({ sessionID: props.request.sessionID, requestID: props.request.id, decision: value, message })
       .catch((error: unknown) => toast.error(error))
@@ -246,6 +256,31 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
   return (
     <Switch>
+      <Match when={store.stage === "always"}>
+        <SessionQuestion
+          title="Always allow"
+          instance={props.request.id}
+          body={
+            <PetitionBody>
+              <box>
+                <text fg={theme.text.base}>Action: {props.request.action}</text>
+                <text fg={theme.text.muted}>This project, until you remove it.</text>
+                <For each={permissionAlwaysLines(props.request)}>
+                  {(line) => <text fg={theme.text.base}>{line}</text>}
+                </For>
+              </box>
+            </PetitionBody>
+          }
+          options={{ confirm: "Confirm", cancel: "Cancel" }}
+          escapeKey="cancel"
+          fullscreen
+          escapeCancels
+          onSelect={(option) => {
+            setStore("stage", "permission")
+            if (option === "confirm" && props.request.save?.length) reply("always")
+          }}
+        />
+      </Match>
       <Match when={store.stage === "reject"}>
         <RejectPrompt
           action={props.request.action}
@@ -368,28 +403,42 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               instance={props.request.id}
               header={header()}
               body={(option) => (
-                <Show when={option === "always"} fallback={requestBody()}>
-                  <box paddingLeft={1} gap={1}>
-                    <For each={permissionAlwaysLines(props.request)}>
-                      {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
-                    </For>
-                  </box>
+                <Show when={option === "always" || option === "session"} fallback={requestBody()}>
+                  <PetitionBody>
+                    <box paddingLeft={1}>
+                      <For
+                        each={
+                          option === "session"
+                            ? permissionTemporaryLines(props.request)
+                            : permissionAlwaysLines(props.request)
+                        }
+                      >
+                        {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
+                      </For>
+                    </box>
+                  </PetitionBody>
                 </Show>
               )}
               options={
                 props.request.save?.length
                   ? {
                       once: permissionOptionLabel("once"),
+                      session: permissionOptionLabel("session"),
                       always: permissionOptionLabel("always"),
                       reject: permissionOptionLabel("reject"),
                     }
                   : { once: permissionOptionLabel("once"), reject: permissionOptionLabel("reject") }
               }
               escapeKey="reject"
+              stackBelow={props.request.save?.length ? 110 : 80}
               fullscreen
               onSelect={(option) => {
+                if (option === "session") {
+                  reply("session")
+                  return
+                }
                 if (option === "always") {
-                  reply("always")
+                  if (props.request.save?.length) setStore("stage", "always")
                   return
                 }
                 if (option === "reject") {
@@ -567,6 +616,8 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   body: JSX.Element | ((option: keyof T) => JSX.Element)
   options: T
   escapeKey?: keyof T
+  escapeCancels?: boolean
+  stackBelow?: number
   fullscreen?: boolean
   onSelect: (option: keyof T) => void
 }) {
@@ -577,12 +628,12 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
     selected: keys[0],
     expanded: false,
   })
-  const narrow = createMemo(() => dimensions().width < 80)
+  const narrow = createMemo(() => dimensions().width < (props.stackBelow ?? 80))
   const shortcuts = Keymap.useShortcuts()
   const id = () => props.id ?? "session.permission"
   const group = () => props.group ?? "Permission"
   const dismiss = () => {
-    if (store.expanded) {
+    if (store.expanded && !props.escapeCancels) {
       setStore("expanded", false)
       return
     }
@@ -596,7 +647,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         ? [
             {
               id: "app.exit",
-              title: "Reject permission",
+              title: props.escapeKey === "cancel" ? "Cancel confirmation" : "Reject permission",
               group: group(),
               bind: false as const,
               run: dismiss,
@@ -642,7 +693,16 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         group: group(),
         run: () => props.onSelect(store.selected),
       },
-      ...(props.escapeKey ? [{ bind: "escape", title: "Reject permission", group: group(), run: dismiss }] : []),
+      ...(props.escapeKey
+        ? [
+            {
+              bind: "escape",
+              title: props.escapeKey === "cancel" ? "Cancel confirmation" : "Reject permission",
+              group: group(),
+              run: dismiss,
+            },
+          ]
+        : []),
     ],
     bindings: [...(props.escapeKey ? ["app.exit"] : []), ...(props.fullscreen ? ["permission.prompt.fullscreen"] : [])],
   }))
@@ -694,7 +754,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         flexDirection={narrow() ? "column" : "row"}
         flexShrink={0}
         gap={1}
-        paddingTop={1}
+        paddingTop={keys.length > 3 && narrow() ? 0 : 1}
         paddingLeft={2}
         paddingRight={3}
         paddingBottom={1}
@@ -710,7 +770,9 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
             label: props.choicesLabel ?? "Permission choices",
           }))}
           flexDirection="row"
-          gap={1}
+          flexWrap="wrap"
+          maxWidth="100%"
+          columnGap={1}
           flexShrink={0}
         >
           <For each={keys}>
