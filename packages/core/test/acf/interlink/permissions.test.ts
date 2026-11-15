@@ -132,6 +132,49 @@ describe("native Interlink, permissions and targets", () => {
   )
 
   enabled.live(
+    "the contact ask saves its resources: Always allow covers that agent and alias, not another alias (2.11)",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, profiled([{ action: "interlink", resource: "*", effect: "ask" }]))
+          const a = yield* party(where, "principal")
+          const sessions = yield* Session.Service
+          const one = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/parent"),
+          })
+          const two = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/other"),
+          })
+
+          const first = yield* call(a, "interlink", { sessionID: one.id, prompt: "first" }).pipe(Effect.forkChild)
+          const ask = yield* asked(a.scoped)
+          expect(ask.action).toBe("interlink")
+          expect(ask.save).toEqual(["profiled", "profiled#one"])
+          yield* reply(a.scoped, ask.id, "always")
+          expect((yield* Fiber.join(first)).status).toBe("completed")
+
+          // The saved approval answers the next send to the same agent and alias without asking.
+          const again = yield* call(a, "interlink", { sessionID: one.id, prompt: "again" }).pipe(
+            Effect.timeoutOption("10 seconds"),
+          )
+          expect(again._tag).toBe("Some")
+          expect(yield* sessions.inbox(one.id)).toHaveLength(2)
+
+          // Another alias of the same agent is not covered, so it asks.
+          const other = yield* call(a, "interlink", { sessionID: two.id, prompt: "other" }).pipe(Effect.forkChild)
+          const next = yield* asked(a.scoped)
+          expect(next.save).toEqual(["profiled", "profiled#two"])
+          yield* reply(a.scoped, next.id, "once")
+          expect((yield* Fiber.join(other)).status).toBe("completed")
+        }),
+      ),
+  )
+
+  enabled.live(
     "a cold target is listed on its bare agent and stays cold; a send loads it and succeeds (proofs 16, 17)",
     () =>
       withDir((home) =>
