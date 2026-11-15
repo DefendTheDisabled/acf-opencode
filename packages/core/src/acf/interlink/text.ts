@@ -16,7 +16,7 @@ export const description = [
   'Every task you hold is answered with kind "return": your final text is not delivered to an Interlink caller. The first return closes the task.',
   'A "message" (the default kind) sends text without asking for work. A message citing a task goes to that task\'s other party.',
   'To withdraw a task you sent, give its ID as "cancel".',
-  'A send to an idle recipient starts it; "delivery" says how a send reaches a busy one.',
+  'A send to an idle recipient wakes it; "delivery" says how a send reaches a busy one.',
   "session_status shows the sessions you may contact and your open tasks.",
 ].join("\n")
 
@@ -195,7 +195,7 @@ export const receipt = {
   accepted: (kind: string, id: string, recipient: string) =>
     `Accepted ${kind} ${id} for ${recipient}. This confirms the input was accepted, not that it was read.`,
   /** The admission woke a recipient that had no running execution (CP-ocp-103 §2.5). */
-  started: "The recipient was idle; this started it.",
+  started: "The recipient was idle; this woke it.",
   closed: (task: string) => `It closed task ${task}.`,
   asMessage: (task: string) => `Task ${task} was already closed, so this was delivered as a message citing it.`,
   cancelled: (task: string) => `Task ${task} is cancelled.`,
