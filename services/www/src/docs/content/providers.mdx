@@ -185,7 +185,7 @@ WebSocket transport, `chunkTimeout` bounds the gap between frames instead and de
 ```
 
 A request that exceeds either limit fails with a transport error. Standard retry allows up to three timeout retries.
-With [persistent retry](/retry), pre-output timeouts use the outage-time budget; incomplete timeouts remain bounded at three retries.
+With [persistent retry](/retry), pre-output timeouts use the outage lane's eight retries and time budget; incomplete timeouts remain bounded at three retries.
 
 ## Request encoding
 

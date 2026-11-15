@@ -403,7 +403,7 @@ Persistent retry is disabled by default; buffered generation and titles do not u
 {
   "retry": {
     "persistent": true,
-    "give_up_after": 10800000, // milliseconds of outage time; false means no outage cutoff
+    "give_up_after": 10800000, // milliseconds of outage time; false means no time cutoff (eight outage retries still end it)
   },
 }
 ```
