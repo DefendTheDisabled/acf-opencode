@@ -9606,7 +9606,8 @@ const persistentSettings = (giveUpAfter: number | false = false) =>
     yield* settings.transform((editor) => editor.configure({ persistent: true, giveUpAfter }))
   })
 
-scenario("CP-054 primary pre-output reads do not spend incomplete retries", function* (s) {
+// The incomplete lane would retry a tenth time and recover; the outage ladder stops at the ninth failure.
+scenario("CP-054 primary pre-output reads are outage failures that the ladder ends", function* (s) {
   yield* persistentSettings()
   const hooks = yield* PluginHooks.Service
   yield* hooks.register("session", "retry", (event) =>
@@ -9614,12 +9615,10 @@ scenario("CP-054 primary pre-output reads do not spend incomplete retries", func
       event.decision = { retry: true, delay: 0 }
     }),
   )
-  yield* s.llm.push(
-    ...Array.from({ length: 12 }, () => Stream.fail(streamDisconnected())),
-    TestLLM.text("Recovered", "done"),
-  )
-  yield* s.runPrompt("Recover before output")
-  expect(s.requests).toHaveLength(13)
+  const failure = streamDisconnected()
+  yield* s.llm.push(...Array.from({ length: 9 }, () => Stream.fail(failure)), TestLLM.text("Recovered", "done"))
+  expect(yield* s.runPrompt("Recover before output").pipe(Effect.flip)).toBe(failure)
+  expect(s.requests).toHaveLength(9)
 })
 
 scenario("CP-054 primary actual output uses the incomplete timeout bound before hooks", function* (s) {
@@ -9804,8 +9803,8 @@ for (const type of ["text", "reasoning", "nudge"] as const)
     yield* hooks.register("session", "retry", (event) =>
       Effect.sync(() => {
         hooked++
-        event.decision = { retry: true, delay: 0 }
-        if (type === "nudge" && hooked === 12) event.decision = { retry: false }
+        // Bounds a regression to a clear count mismatch instead of a timeout.
+        event.decision = hooked > 20 ? { retry: false } : { retry: true, delay: 0 }
       }),
     )
     const failure = new AIError({
@@ -9819,8 +9818,9 @@ for (const type of ["text", "reasoning", "nudge"] as const)
     yield* s.llm.always(type === "nudge" ? Stream.fail(failure) : TestLLM.failAfter(failure, ...progress))
     yield* s.session.compact({ sessionID })
     yield* s.resume
-    expect(s.requests).toHaveLength(type === "nudge" ? 13 : 4)
-    expect(hooked).toBe(type === "nudge" ? 12 : 3)
+    // Nudge failures carry no output, so the outage ladder ends them: eight hooked retries, a ninth failure.
+    expect(s.requests).toHaveLength(type === "nudge" ? 10 : 4)
+    expect(hooked).toBe(type === "nudge" ? 8 : 3)
     expect((yield* s.messages).find((message) => message.type === "compaction")).toMatchObject({ status: "failed" })
   })
 

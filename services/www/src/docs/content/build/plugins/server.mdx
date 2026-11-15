@@ -1577,7 +1577,8 @@ Retry decisions follow these rules:
 
 - Multiple hooks run in registration order, and later hooks see the current decision.
 - In standard mode, the built-in maximum attempt count remains a hard limit. With [persistent retry](/retry),
-  incomplete-response limits and the outage-time budget stop before the hook; vouched usage limits have no policy cutoff.
+  incomplete-response limits, the outage lane's eight retries per outage streak (hook-made retries included) and the
+  outage-time budget stop before the hook; vouched usage limits have no policy cutoff.
 - `attempt` is the physical attempt under consideration. The initial request is `1`, so the first retry is `2`.
 - Invalid delays such as `NaN`, infinity, or negative values fall back to the computed delay.
 - Context-overflow recovery is separate because it compacts the conversation instead of retrying the same request.

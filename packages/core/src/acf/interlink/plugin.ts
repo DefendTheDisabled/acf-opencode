@@ -322,17 +322,31 @@ export const Plugin = {
       },
     })
 
-    const accepted = (receipt: AcfInterlink.Receipt, sender: string, label: string, extra?: string) =>
-      result({
+    /**
+     * A send's result. It says when the send woke an idle recipient (2.5), or when the recipient is running but
+     * waiting to retry its provider (ISC 517): one indexed read, only for a running recipient the send did not wake.
+     */
+    const accepted = Effect.fnUntraced(function* (
+      receipt: AcfInterlink.Receipt,
+      sender: string,
+      label: string,
+      extra?: string,
+    ) {
+      const retry = receipt.started ? undefined : yield* service.retrying(receipt.recipient)
+      return result({
         title: `Interlink ${receipt.kind} → ${label}`,
         text: [
           InterlinkText.receipt.accepted(receipt.kind, receipt.id, label),
           ...(receipt.started ? [InterlinkText.receipt.started] : []),
+          ...(retry === undefined
+            ? []
+            : [InterlinkText.receipt.retrying(retry.attempt, retry.at, InterlinkText.providerError(retry.error))]),
           ...(extra === undefined ? [] : [extra]),
         ].join("\n"),
         sessions: [sender, receipt.recipient],
         receipt,
       })
+    })
 
     /** §2.4: a task that starts a new top-level session. The sender check (§2.3 step 1.1) has already run. */
     const startSession = Effect.fnUntraced(function* (
@@ -472,7 +486,7 @@ export const Plugin = {
           (value) => value,
         )
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-      return accepted(receipt, context.sessionID, `${read.agent.id} (new session ${receipt.recipient})`)
+      return yield* accepted(receipt, context.sessionID, `${read.agent.id} (new session ${receipt.recipient})`)
     })
 
     const execute = Effect.fnUntraced(function* (input: Input, context: Tool.Context) {
@@ -481,7 +495,7 @@ export const Plugin = {
       const earlier = yield* service.byCall(ref)
       if (earlier !== undefined) {
         const receipt = yield* service.resume(earlier).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-        return accepted(receipt, context.sessionID, receipt.recipient)
+        return yield* accepted(receipt, context.sessionID, receipt.recipient)
       }
       const caller = yield* service.session(context.sessionID)
       if (caller === undefined) return yield* fail(InterlinkText.refusal.unknown(context.sessionID))
@@ -544,7 +558,7 @@ export const Plugin = {
           })
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         if (closing !== undefined)
-          return accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
+          return yield* accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
         // A closing return is not a counted send and goes through whatever either switch says; a converted one is.
         // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return); its row is written only
         // after the counted gates pass (Fresh R3). 2.1: its sender's switch is read here, where it becomes counted, and
@@ -578,7 +592,7 @@ export const Plugin = {
             (value) => value,
           )
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-        return accepted(receipt, context.sessionID, receipt.recipient, InterlinkText.receipt.asMessage(task.id))
+        return yield* accepted(receipt, context.sessionID, receipt.recipient, InterlinkText.receipt.asMessage(task.id))
       }
 
       if (kind === "message" && input.task !== undefined) {
@@ -622,7 +636,7 @@ export const Plugin = {
             (value) => value,
           )
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-        return accepted(receipt, context.sessionID, receipt.recipient)
+        return yield* accepted(receipt, context.sessionID, receipt.recipient)
       }
 
       if (kind === "task" && input.target_project !== undefined) {
@@ -660,7 +674,7 @@ export const Plugin = {
           (value) => value.receipt,
         )
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-      return accepted(sent.receipt, context.sessionID, InterlinkIdentity.label(sent.identityNow))
+      return yield* accepted(sent.receipt, context.sessionID, InterlinkIdentity.label(sent.identityNow))
     })
 
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {

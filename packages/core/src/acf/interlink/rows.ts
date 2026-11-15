@@ -463,6 +463,8 @@ export const make = (base: InterlinkBase.Part) =>
       readonly text: string
       /** A passive stored notice: always steered, never waking, never a turn. */
       readonly passive: boolean
+      /** The label names no task: the notice covers several inputs, which its text names. */
+      readonly bare?: boolean
     }) {
       const at = yield* now
       const id = SessionMessage.ID.create()
@@ -483,7 +485,7 @@ export const make = (base: InterlinkBase.Part) =>
         created: false,
         payload: {
           type: "synthetic",
-          text: `${InterlinkText.notice.label(input.task, at)}\n${input.text}`,
+          text: `${InterlinkText.notice.label(input.bare ? undefined : input.task, at)}\n${input.text}`,
           description: `Interlink: ${input.kind}`,
           metadata: metadata(info, marker),
           delivery: "steer",

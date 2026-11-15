@@ -24,7 +24,7 @@ export const LIVE = "(admitted IN ('pending', 'admitted') OR (kind = 'task' AND 
 export const SCHEMA_VERSION = 1
 
 export type RowKind = "task" | "return" | "message" | "cancel" | "notice"
-export type Notice = "stopped" | "stopped-tasks" | "cancelled" | "unanswerable" | "closed"
+export type Notice = "stopped" | "stopped-tasks" | "cancelled" | "unanswerable" | "closed" | "failed"
 /** Input state. `read` means promoted into the transcript, not consumed by a provider request. */
 export type Admitted = "pending" | "admitted" | "read" | "withdrawn" | "undeliverable"
 export type TaskState = "open" | "returned" | "cancelled" | "stopped" | "closed"
