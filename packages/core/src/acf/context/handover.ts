@@ -1,8 +1,8 @@
 export * as ContextHandover from "./handover.js"
 
-import { desc, eq } from "drizzle-orm"
+import { and, desc, eq, not } from "drizzle-orm"
 import { Cause, Effect, Option, Schema } from "effect"
-import type { PresentedRow } from "@opencode/plugin/effect/acf-context"
+import { userOnly, type PresentedRow } from "@opencode/plugin/effect/acf-context"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { Event } from "@opencode/schema/event"
 import { Money } from "@opencode/schema/money"
@@ -14,7 +14,7 @@ import { Database } from "../../database/database.js"
 import { InstructionState } from "../../session/instruction-state.js"
 import { SessionBlob } from "../../session/blob.js"
 import { SessionHistory } from "../../session/history.js"
-import { SessionMessageTable } from "../../session/sql.js"
+import { SessionMessageTable, SessionMessageUserOnly } from "../../session/sql.js"
 import { SessionSnapshot } from "../../session/snapshot-coverage.js"
 import { ContextHandoverProjector } from "./handover-projector.js"
 import { ContextFigure } from "./figure.js"
@@ -31,7 +31,9 @@ export type Result = "handed-over" | "stale" | "deferred"
 /** Shared mechanism: preserve presented rows, never inherited execution, usage or filesystem authority. */
 export const copies = (rows: readonly PresentedRow[], eventID: Event.ID) => {
   const head = rows.find((row) => row.message.type === "compaction" && row.message.status === "completed")
-  const selected = rows.filter((row) => row !== head && InstructionState.kind(row.message) !== "update")
+  const selected = rows.filter(
+    (row) => row !== head && !userOnly(row.message) && InstructionState.kind(row.message) !== "update",
+  )
   const messages = selected
     .flatMap((row): SessionMessage.Info[] => {
       const message = row.message
@@ -90,7 +92,7 @@ export const handover = Effect.fn("ContextHandover.handover")(function* (
     const newest = yield* db
       .select({ seq: SessionMessageTable.seq, type: SessionMessageTable.type, data: SessionMessageTable.data })
       .from(SessionMessageTable)
-      .where(eq(SessionMessageTable.session_id, sessionID))
+      .where(and(eq(SessionMessageTable.session_id, sessionID), not(SessionMessageUserOnly)))
       .orderBy(desc(SessionMessageTable.seq))
       .limit(1)
       .get()

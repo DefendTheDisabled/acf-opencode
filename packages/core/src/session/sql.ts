@@ -104,6 +104,9 @@ export const SessionMessageTable = sqliteTable(
   ],
 )
 
+/** Q-AT: CASE avoids parsing non-synthetic JSON; coalesce keeps every exclusion NULL-safe. */
+export const SessionMessageUserOnly = sql<number>`CASE WHEN ${SessionMessageTable.type} = 'synthetic' THEN coalesce(json_type(${SessionMessageTable.data}, '$.metadata.acf.userOnly') = 'true', 0) ELSE 0 END`
+
 export const SessionPartTable = sqliteTable(
   "session_part",
   {

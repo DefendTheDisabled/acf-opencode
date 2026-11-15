@@ -88,7 +88,12 @@ const setup = Effect.fn(function* () {
       const selected = yield* context.select(id)
       yield* InstructionState.prepare(db, bus, selected.instructions, id)
       const serving = yield* context.serving(selected.session)
-      yield* ownership.resolve({ sessionID: id, agent: selected.agent.id, model: serving.served.ref })
+      yield* ownership.resolve({
+        sessionID: id,
+        parentID: selected.session.parentID,
+        agent: selected.agent.id,
+        model: serving.served.ref,
+      })
       return yield* context.load(selected)
     })
   return { db, bus, sessions, session, context, load, plugins }

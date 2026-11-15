@@ -23,6 +23,7 @@ import type { PresentOptions } from "../../../src/acf/context/present.js"
 import type { LabelPlan } from "../../../src/acf/context/labels.js"
 import type { ForkInput } from "./fork.js"
 import type { HandoverInput, HandoverResult } from "./handover.js"
+import { userOnly } from "../../../../plugin/src/promise/acf-context.js"
 import fixtures from "./fixtures.json" with { type: "json" }
 import audit from "./audit-fixtures.json" with { type: "json" }
 import consumer from "./consumer-fixtures.json" with { type: "json" }
@@ -86,11 +87,27 @@ export function decodeRow(input: unknown): SessionMessage.Info {
   equal(Schema.encodeSync(SessionMessage.Info)(decoded), input, "stored row roundtrip")
   return decoded
 }
-export const fixtureRows = (): StoredRow[] =>
-  [...fixtures.rows, ...audit.rows, ...consumer.rows, ...reaudit.rows].map((row) => ({
+/** One session-shaped shared pool: every range or ID selection inherits unique seqs and IDs.
+ * Optional encoded input exercises this same decode/identity boundary in regression controls. */
+export const fixtureRows = (
+  input: readonly { readonly seq: number; readonly message: unknown }[] = [
+    ...fixtures.rows,
+    ...audit.rows,
+    ...consumer.rows,
+    ...reaudit.rows,
+  ],
+): StoredRow[] => {
+  const rows = input.map((row) => ({
     seq: row.seq,
     message: decodeRow(row.message),
   }))
+  equal(
+    { seqs: new Set(rows.map((row) => row.seq)).size, ids: new Set(rows.map((row) => row.message.id)).size },
+    { seqs: rows.length, ids: rows.length },
+    "fixture pool requires unique seqs and IDs",
+  )
+  return rows
+}
 
 /** Minimal waiting-inbox metadata for revert drivers, not an encoded stored message row.
  * enqueuedSeq orders enqueue events and is unique per session. */
@@ -123,6 +140,8 @@ export interface Harness {
     readonly append: (row: StoredRow) => void
     /** Simulate reused session.step.started clearing an assistant's time.completed. */
     readonly reopen: (id: SessionMessage.ID) => void
+    /** Stored-state projection of an assistant terminal update; does not create a new row. */
+    readonly complete: (id: SessionMessage.ID) => void
     readonly floor: (input: FloorInput) => Promise<{ readonly accepted: number; readonly floor: FloorOutcome }>
     readonly prepared: (input: Omit<PreparedInput, "population" | "intervals">) => Promise<PreparedInput | undefined>
     readonly present: (
@@ -139,7 +158,8 @@ export interface RegistrationInput {
   readonly caller?: string
   readonly api?: number
   readonly requires?: readonly string[]
-  /** overrun-false moves a mocked invocation clock past owns' budget on its first call, then returns true. */
+  /** overrun-false moves the invocation clock past owns' budget on its first synchronous call and returns false.
+   * If asked again it returns true: enrollment caches the decline; an enrolled session discards it and retries. */
   readonly owns?: boolean | "throw" | "timeout" | "overrun-false"
 }
 export interface ContractAdapter {
@@ -285,7 +305,7 @@ export async function runContracts(
           .filter((row) => {
             const message = bodies.get(row.id)
             if (!message) throw new Error(`${name}: fixture or adapter defect: missing raw body for binding`)
-            return message.type !== "assistant" || message.time.completed !== undefined
+            return !userOnly(message) && (message.type !== "assistant" || message.time.completed !== undefined)
           })
           .reduce<(typeof view.rows)[number] | undefined>(
             (previous, row) => (!previous || row.seq > previous.seq ? row : previous),
@@ -307,6 +327,10 @@ export async function runContracts(
       }
       if (step.op === "reopen") {
         host.drive.reopen(step.id as SessionMessage.ID)
+        continue
+      }
+      if (step.op === "complete") {
+        host.drive.complete(step.id as SessionMessage.ID)
         continue
       }
       if (step.op === "revert") {
@@ -444,7 +468,15 @@ export async function runContracts(
           ...(input.commit ? { commit: { ...input.commit, base: input.commit.base ?? view.revision } } : {}),
           ...(input.fallback ? { fallback: { ...input.fallback, base: input.fallback.base ?? view.revision } } : {}),
         })
-        const tailSeq = Math.max(...view.rows.map((row) => row.seq))
+        const bodies = await host.domain.bodies(session, undefined, { presented: false })
+        const eligible = new Set(
+          bodies
+            .filter(
+              (message) => !userOnly(message) && (message.type !== "assistant" || message.time.completed !== undefined),
+            )
+            .map((message) => message.id),
+        )
+        const tailSeq = Math.max(-1, ...view.rows.filter((row) => eligible.has(row.id)).map((row) => row.seq))
         match(
           await host.drive.floor({
             ...(step.mode === "late"

@@ -15,7 +15,7 @@ import { SessionHistory } from "../history.js"
 import { SessionRecentText } from "../recent-text.js"
 import type { FileAttachment } from "@opencode/schema/prompt"
 import { SessionSnapshot } from "../snapshot-coverage.js"
-import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { userOnly, type PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { ContextIdentity } from "../../acf/context/identity.js"
 import type { LabelPlan } from "../../acf/context/labels.js"
 
@@ -278,7 +278,9 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
         }),
       ]
     case "synthetic":
-      return message.text === "" ? [] : [Message.make({ id: message.id, role: "user", content: message.text })]
+      return userOnly(message) || message.text === ""
+        ? []
+        : [Message.make({ id: message.id, role: "user", content: message.text })]
     case "skill":
       return [Message.make({ id: message.id, role: "user", content: message.text, metadata: message.metadata })]
     case "system":

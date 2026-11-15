@@ -2,7 +2,7 @@ export * as GoalPlugin from "./goal.js"
 
 import { isContextOverflowFailure, Message } from "@opencode/ai/effect"
 import { define } from "@opencode/plugin/effect/plugin"
-import type { SessionIdleBackground } from "@opencode/plugin/effect/session"
+import { storedNoticeKey, type SessionIdleBackground } from "@opencode/plugin/effect/session"
 import { Goal } from "@opencode/schema/goal"
 import { Session } from "@opencode/schema/session"
 import { isExactRootFallback } from "@opencode/util/session-title-fallback"
@@ -226,16 +226,36 @@ export const Plugin = define({
       ),
     )
 
-    // Until the next continuation restates the objective, a compacted history may not show it. Add it near the tail,
-    // without persisting it, so the cached prefix stays warm and the reminder stops once a continuation lands.
+    // Until the next continuation restates the objective, a compacted history may not show it. Under allow, add it near
+    // the tail without persisting it, so the cached prefix stays warm and the reminder stops once a continuation lands.
+    // Under refuse (the ACF default, CP-ocp-108) store it as a notice instead: the model reads it from the next request
+    // on, and the stored copy keeps the objective visible until a later compaction removes it. The key names this
+    // preparation, so a retried response reuses its copy. No goalID: a notice is not a kickoff for `usedTools`.
     yield* ctx.session.hook("context", (event) =>
       read(event.sessionID).pipe(
-        Effect.map((goal) => {
-          if (goal?.status !== "active" || event.notices?.requestOnly === "refuse") return
+        Effect.flatMap((goal) => {
+          if (goal?.status !== "active") return Effect.void
           const objective = objectiveBlock(goal.objective)
-          if (event.messages.some((message) => message.role === "user" && textOf(message).includes(objective))) return
+          if (event.messages.some((message) => message.role === "user" && textOf(message).includes(objective)))
+            return Effect.void
+          const text = render(REMINDER, { objective: escape(goal.objective) })
+          if (event.notices?.requestOnly === "refuse")
+            return ctx.session
+              .synthetic({
+                sessionID: event.sessionID,
+                text,
+                metadata: {
+                  [storedNoticeKey]: {
+                    producer: "opencode.goal",
+                    key: `reminder:${goal.id}:${event.assistantMessageID ?? goal.rounds}`,
+                    kind: "event",
+                  },
+                },
+              })
+              .pipe(Effect.asVoid)
           const at = event.messages.at(-1)?.role === "user" ? event.messages.length - 1 : event.messages.length
-          event.messages.splice(at, 0, Message.user(render(REMINDER, { objective: escape(goal.objective) })))
+          event.messages.splice(at, 0, Message.user(text))
+          return Effect.void
         }),
         Effect.catchCause((cause) => Effect.logWarning("failed to remind the model of the goal", { cause })),
       ),

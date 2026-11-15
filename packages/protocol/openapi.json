@@ -9862,6 +9862,167 @@
         "summary": "Get permission request"
       }
     },
+    "/api/experimental/session/{sessionID}/permission/temporary": {
+      "get": {
+        "tags": ["permission"],
+        "operationId": "experimental.session.permission.temporary.list",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Permission.Temporary"
+                      }
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError | LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. List this location's in-memory approvals for the session's root conversation and its subagents. Approvals last until OpenCode's server restarts or they are removed.",
+        "summary": "List temporary conversation approvals"
+      }
+    },
+    "/api/experimental/session/{sessionID}/permission/temporary/{id}": {
+      "delete": {
+        "tags": ["permission"],
+        "operationId": "experimental.session.permission.temporary.remove",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Permission.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError | LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: Remove a matching approval in the session's current location and root conversation. Returns false when no matching row is present; it does not search other locations.",
+        "summary": "Remove temporary conversation approval"
+      }
+    },
     "/api/session/{sessionID}/permission/{requestID}/reply": {
       "post": {
         "tags": ["permission"],
@@ -9939,7 +10100,7 @@
                 "type": "object",
                 "properties": {
                   "decision": {
-                    "$ref": "#/components/schemas/Permission.Reply"
+                    "$ref": "#/components/schemas/Permission.Decision"
                   },
                   "message": {
                     "anyOf": [
@@ -16656,6 +16817,123 @@
         "summary": "Get usage limits"
       }
     },
+    "/api/experimental/usage/subscription/{providerID}": {
+      "get": {
+        "tags": ["usage"],
+        "operationId": "experimental.usage.subscription",
+        "parameters": [
+          {
+            "name": "providerID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Provider.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "location",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "directory": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false,
+            "style": "deepObject",
+            "explode": true
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": ["true", "false"]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "$ref": "#/components/schemas/Location.PublicRef"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/UsageLimits.Subscription"
+                    }
+                  },
+                  "required": ["location", "data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Return the usage figures of the provider subscription the location is signed in with, never the sign-in. Only openai's ChatGPT sign-in is read. Without refresh=true Core answers from memory and never asks the provider; with it, Core asks at most once a minute.",
+        "summary": "Get subscription usage"
+      }
+    },
     "/api/config": {
       "get": {
         "tags": ["config"],
@@ -22500,6 +22778,17 @@
         "required": ["token"],
         "additionalProperties": false
       },
+      "Permission.Decision": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Permission.Reply"
+          },
+          {
+            "type": "string",
+            "enum": ["session"]
+          }
+        ]
+      },
       "Permission.Effect": {
         "type": "string",
         "enum": ["allow", "deny", "ask"]
@@ -22591,6 +22880,43 @@
             "additionalProperties": false
           }
         ]
+      },
+      "Permission.Temporary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Permission.ID"
+          },
+          "rootID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "action": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "created": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string",
+                    "enum": ["Infinity", "-Infinity", "NaN"]
+                  }
+                ]
+              }
+            },
+            "required": ["created"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "rootID", "action", "resource", "time"],
+        "additionalProperties": false
       },
       "PermissionNotFoundErrorEncoded": {
         "type": "object",
@@ -26334,6 +26660,7 @@
           "nested_repository_boundary",
           "gitlink_pointer",
           "incomplete_coverage",
+          "imported_history_files",
           "baseline_unavailable",
           "saved_authority_unavailable",
           "unresolved_marker",
@@ -26660,6 +26987,48 @@
           }
         },
         "required": ["percent", "limited", "resetsAt"],
+        "additionalProperties": false
+      },
+      "UsageLimits.Subscription": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": ["ok", "not_signed_in", "unsupported", "unavailable"]
+          },
+          "plan": {
+            "type": "string"
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageLimits.SubscriptionWindow"
+            }
+          },
+          "sampledAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          }
+        },
+        "required": ["state", "windows", "sampledAt"],
+        "additionalProperties": false
+      },
+      "UsageLimits.SubscriptionWindow": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": ["5h", "7d"]
+          },
+          "usedPercent": {
+            "type": "number"
+          },
+          "resetAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          }
+        },
+        "required": ["key", "usedPercent", "resetAt"],
         "additionalProperties": false
       },
       "V2EventEncoded": {

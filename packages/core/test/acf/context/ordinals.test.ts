@@ -3,7 +3,7 @@ import { sql, type SQL } from "drizzle-orm"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
 import { SessionMessage } from "@opencode/schema/session-message"
-import type { StoredRow } from "@opencode/plugin/effect/acf-context"
+import { userOnly, type StoredRow } from "@opencode/plugin/effect/acf-context"
 import { ContextLabelMap } from "@opencode/core/acf/context/label-map"
 import { ContextOrdinals } from "@opencode/core/acf/context/ordinals"
 import { ordinals } from "@opencode/core/acf/context/labels"
@@ -14,18 +14,23 @@ import { graph, observe, seed } from "./real-fixture"
 const it = testEffect(graph)
 const dialect = new SQLiteDialect()
 const ranges = (query: SQL) => JSON.parse(String(dialect.sqlToQuery(query).params.at(-1))) as number[][]
-it.effect("ordinals: one index-only batched prefix/gap count agrees with C0 over sparse seqs and every type", () =>
+it.effect("ordinals: one batched covering and filtered-JSON count agrees with C0 over sparse seqs and every type", () =>
   Effect.gen(function* () {
     const rows = fixtureRows()
-    // Fixture sets may reuse seqs; pick one row at each seq, as the real table requires.
-    const unique = [...new Map(rows.map((row) => [row.seq, row])).values()]
+    // C0's pool enforces globally unique seqs and IDs.
+    const unique = rows
     const fixture = yield* seed(unique)
     const selected = unique.filter((_, index) => index % 3 === 0).sort((a, b) => a.seq - b.seq)
     const queries: SQL[] = []
     const result = yield* ContextOrdinals.resolve(
       observe(fixture.db, queries),
       fixture.sessionID,
-      selected.map((row) => ({ id: row.message.id, type: row.message.type, seq: row.seq })),
+      selected.map((row) => ({
+        id: row.message.id,
+        type: row.message.type,
+        seq: row.seq,
+        ...(userOnly(row.message) ? { userOnly: true as const } : {}),
+      })),
       { intervals: selected.map((row) => ({ lo: row.seq, hi: row.seq })) },
     )
     const expected = ordinals(unique)
@@ -56,7 +61,12 @@ it.effect("ordinals: frozen v1 map, unmapped imported rows and native continuati
       { messageID: rows[4]!.message.id, ordinal: 25 },
     ]
     yield* ContextLabelMap.write(fixture.db, fixture.sessionID, mapped)
-    const keys = rows.map((row) => ({ id: row.message.id, seq: row.seq, type: row.message.type }))
+    const keys = rows.map((row) => ({
+      id: row.message.id,
+      seq: row.seq,
+      type: row.message.type,
+      ...(userOnly(row.message) ? { userOnly: true as const } : {}),
+    }))
     const result = yield* ContextOrdinals.resolve(fixture.db, fixture.sessionID, keys, {
       intervals: [{ lo: 0, hi: keys.at(-1)!.seq }],
     })

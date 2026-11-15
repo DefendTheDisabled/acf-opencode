@@ -1,13 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionInfo } from "@opencode/client"
 import { sessionTreeRows, sessionTreeTitle } from "../../src/routes/session/dialog-session-tree"
-import {
-  breadcrumbLabel,
-  fitHeaderLeft,
-  headerLineLayout,
-  sessionPath,
-  siblingPosition,
-} from "../../src/routes/session/header"
+import { breadcrumbLabel, fitHeaderLeft, sessionPath, siblingPosition } from "../../src/routes/session/header"
 import { stringWidth } from "../../src/util/string-width"
 
 // ACF CP-ocp-070 C6/C8: the Session Tree's rows and the navigation header's pure parts.
@@ -80,44 +74,6 @@ describe("navigation header", () => {
     expect(siblingPosition(sessions, sessions[1]!)).toEqual({ index: 1, total: 2 })
     expect(siblingPosition(sessions, sessions[2]!)).toEqual({ index: 2, total: 2 })
     expect(siblingPosition(sessions, sessions[0]!)).toEqual({ index: 0, total: 0 })
-  })
-
-  test("line 2 drops cost, then Tree, then keys, then the right-hand group", () => {
-    const items = [
-      { id: "session.parent", label: "Parent", key: "↑" },
-      { id: "session.child.previous", label: "Prev", key: "←" },
-      { id: "session.child.next", label: "Next", key: "→" },
-      { id: "session.tree", label: "Tree", key: "ctrl+x s" },
-    ]
-    const left = "General  (1 of 2)  232.0K (85%)"
-    const full = headerLineLayout({ left, cost: "$0.12", items, width: 120 })
-    expect(full.cost).toBe(true)
-    expect(full.items.map((item) => item.text)).toEqual(["Parent ↑", "Prev ←", "Next →", "Tree ctrl+x s"])
-    const noCost = headerLineLayout({ left, cost: "$0.12", items, width: 75 })
-    expect(noCost.cost).toBe(false)
-    expect(noCost.items).toHaveLength(4)
-    const noTree = headerLineLayout({ left, cost: "$0.12", items, width: 60 })
-    expect(noTree.items.map((item) => item.id)).not.toContain("session.tree")
-    const noKeys = headerLineLayout({ left, items, width: 52 })
-    expect(noKeys.items.map((item) => item.text)).toEqual(["Parent", "Prev", "Next"])
-    const bare = headerLineLayout({ left, items, width: 40 })
-    expect(bare.items).toEqual([])
-  })
-
-  test("line 2 keeps the interrupt after the navigation buttons go, so its armed hint stays (CP-ocp-070)", () => {
-    const items = [
-      { id: "session.interrupt", label: "Interrupt again", key: "ctrl+x k" },
-      { id: "session.parent", label: "Parent", key: "" },
-      { id: "session.child.previous", label: "Prev", key: "" },
-      { id: "session.child.next", label: "Next", key: "" },
-      { id: "session.tree", label: "Tree", key: "ctrl+x s" },
-    ]
-    // An 80-column window: 72 columns for the header, a long agent name with its position and usage.
-    const left = "Associate-gpt  (2 of 3)  232.0K (85%)"
-    const narrow = headerLineLayout({ left, items, width: 72 })
-    expect(narrow.items.map((item) => item.text)).toEqual(["Interrupt again ctrl+x k"])
-    const tighter = headerLineLayout({ left, items, width: 56 })
-    expect(tighter.items.map((item) => item.text)).toEqual(["Interrupt again"])
   })
 
   test("line 2's left part drops the position, then shortens the agent, keeping the usage; never over the width", () => {

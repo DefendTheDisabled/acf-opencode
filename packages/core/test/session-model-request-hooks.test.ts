@@ -58,14 +58,19 @@ describe("SessionModelRequest HTTP hooks", () => {
       Effect.gen(function* () {
         yield* GithubCopilotPlugin.effect(yield* PluginHost.make(yield* Plugin.Service))
         const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
-        const selected = SessionRunnerModel.resolved(
-          LanguageModel.make({ id: "test", provider: "github-copilot", route: protocol.route }),
-          {
-            capabilities: { tools: true, input: ["text"], output: ["text"] },
-            cost: [],
-            limit: { context: 200_000, output: 32_000 },
-          },
-        )
+        // CP-ocp-108: this is the request-only step-limit path, which a model now opts in to. Under the refuse default
+        // the step-limit prompt is a stored notice instead, which this header rule does not recognise (CP-ocp-108 §5).
+        const selected = {
+          ...SessionRunnerModel.resolved(
+            LanguageModel.make({ id: "test", provider: "github-copilot", route: protocol.route }),
+            {
+              capabilities: { tools: true, input: ["text"], output: ["text"] },
+              cost: [],
+              limit: { context: 200_000, output: 32_000 },
+            },
+          ),
+          notices: { requestOnly: "allow" as const },
+        }
         const host = Message.make({ role: "user", content: MAX_STEPS_PROMPT, requestOnly: true })
         const seen: Headers[] = []
         const send = copilotFetch(

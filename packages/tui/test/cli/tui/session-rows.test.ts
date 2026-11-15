@@ -3,6 +3,7 @@ import type { SessionMessageAssistant, SessionMessageInfo } from "@opencode/clie
 import { createMemo, createRoot } from "solid-js"
 import { createStore } from "solid-js/store"
 import { SessionTurn } from "@opencode/util/session-turn"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
 import {
   cacheReuseDrop,
   messageBoundaryIDs,
@@ -467,6 +468,120 @@ test("renders synthetic messages with descriptions", () => {
       children: [partChild("assistant-2", "grep-1")],
     },
   ])
+})
+
+const receipt = (
+  id: string,
+  metadata: NonNullable<SessionMessageInfo["metadata"]> = { acf: { userOnly: true } },
+): SessionMessageInfo => ({
+  type: "synthetic",
+  id,
+  description: "Management receipt",
+  text: "Human report",
+  metadata,
+  time: { created: 2 },
+})
+
+test("Q-AT util-local note predicate equals the SDK over exact and confusable marks", () => {
+  class Namespace {
+    userOnly = true
+  }
+  const positive = [
+    { userOnly: true },
+    Object.assign(Object.create(null), { userOnly: true }),
+    { other: "kept", userOnly: true },
+  ]
+  const negative = [
+    undefined,
+    null,
+    [],
+    true,
+    1,
+    "true",
+    {},
+    { userOnly: false },
+    { userOnly: "true" },
+    { userOnly: 1 },
+    Object.create({ userOnly: true }),
+    new Namespace(),
+    Object.assign(new Date(0), { userOnly: true }),
+  ]
+  for (const type of ["synthetic", "user", "assistant"]) {
+    for (const acf of [...positive, ...negative]) {
+      const message = { type, metadata: { acf } }
+      const expected = type === "synthetic" && positive.includes(acf)
+      expect(userOnly(message)).toBe(expected)
+      expect(SessionTurn.note({ ...message, id: "candidate", time: { created: 0 } })).toBe(userOnly(message))
+    }
+  }
+  expect(SessionTurn.note({ type: "synthetic", id: "absent", time: { created: 0 } })).toBe(
+    userOnly({ type: "synthetic" }),
+  )
+})
+
+test.each(["medium", "low"] as const)("Q-AT cold notes do not finish active groups (%s)", (verbosity) => {
+  const messages = [
+    assistant("before", [{ type: "tool", id: "read-1", name: "read", state: pending(), time: { created: 1 } }]),
+    receipt("note"),
+    assistant("after", [{ type: "tool", id: "read-2", name: "read", state: pending(), time: { created: 3 } }]),
+  ]
+  const rows = reduceSessionRows(messages, new Set(), false, verbosity)
+  expect(rows.filter((row) => row.type === "group").map((row) => row.completed)).toEqual([false, false])
+  expect(rows.find((row) => row.type === "message")).toEqual({ type: "message", messageID: "note", userOnly: true })
+  const ordinary = reduceSessionRows([messages[0], receipt("plain", {}), messages[2]], new Set(), false, verbosity)
+  expect(ordinary.filter((row) => row.type === "group").map((row) => row.completed)).toEqual([true, false])
+  expect(ordinary.find((row) => row.type === "message")).toEqual({ type: "message", messageID: "plain" })
+})
+
+test("Q-AT cold reasoning behind consecutive notes completes from the real source end", () => {
+  const active = assistant("thinking", [{ type: "reasoning", text: "Work in progress", time: { created: 1 } }])
+  const notes = [receipt("note-1"), receipt("note-2")]
+  const queued: SessionMessageInfo = { type: "user", id: "queued", text: "Later", time: { created: 3 } }
+  const rows = () => reduceSessionRows([active, ...notes, queued], new Set([queued.id]))
+  expect(rows().find((row) => row.type === "group")?.completed).toBe(false)
+  active.time.completed = 5
+  active.finish = "tool-calls"
+  expect(rows().find((row) => row.type === "group")?.completed).toBe(true)
+  expect(rows().filter((row) => row.type === "assistant-footer")).toEqual([])
+})
+
+test("Q-AT cold rebuild keeps a terminal footer before a later receipt", () => {
+  const final = assistant("done", [{ type: "reasoning", text: "Finished", time: { created: 1 } }])
+  final.time.completed = 4
+  final.finish = "stop"
+  const rows = reduceSessionRows([final, receipt("note")])
+  expect(rows.find((row) => row.type === "group")?.completed).toBe(true)
+  expect(rows.slice(-2)).toEqual([
+    { type: "assistant-footer", messageID: "done" },
+    { type: "message", messageID: "note", userOnly: true },
+  ])
+})
+
+test("Q-AT cold note classification keeps literal, namespace and type controls ordinary", () => {
+  const before = assistant("before", [{ type: "reasoning", text: "Thinking", time: { created: 1 } }])
+  const controls: NonNullable<SessionMessageInfo["metadata"]>[string][] = [
+    null,
+    [],
+    "true",
+    1,
+    {},
+    { userOnly: false },
+    { userOnly: "true" },
+    { userOnly: 1 },
+  ]
+  for (const acf of controls) {
+    const rows = reduceSessionRows([before, receipt("control", { acf })])
+    expect(rows.find((row) => row.type === "group")?.completed).toBe(true)
+    expect(rows.at(-1)).toEqual({ type: "message", messageID: "control" })
+  }
+  const user: SessionMessageInfo = {
+    type: "user",
+    id: "prompt",
+    text: "Real prompt",
+    metadata: { acf: { userOnly: true } },
+    time: { created: 2 },
+  }
+  expect(reduceSessionRows([before, user]).at(-1)).toEqual({ type: "message", messageID: "prompt" })
 })
 
 function partChild(messageID: string, partID: string) {

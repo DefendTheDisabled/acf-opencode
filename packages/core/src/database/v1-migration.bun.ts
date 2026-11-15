@@ -25,6 +25,7 @@ import { V1Fidelity } from "./v1-fidelity.js"
 import { V1Permission } from "./v1-permission.js"
 import { V1Attachment } from "./v1-attachment.js"
 import { SessionContentFilter } from "../session/content-filter.js"
+import { SessionV1Origin } from "../session/v1-origin.js"
 import { DelegationProfile } from "../acf/delegation/profile.js"
 import { PluginStorageKey } from "../plugin/storage-key.js"
 
@@ -294,8 +295,7 @@ export function transformSession(input: TransformInput): TransformResult {
             )
           : undefined
       if (decoded) {
-        V1Fidelity.part(accounting, row.id, value, decoded, roles.get(row.message_id) === "user")
-        return { row, value: decoded }
+        return { row, value: decoded, raw: value }
       }
       warnings.push({
         reason: "invalid-part",
@@ -309,6 +309,11 @@ export function transformSession(input: TransformInput): TransformResult {
     .filter((item): item is NonNullable<typeof item> => item !== undefined)
     .sort((a, b) => a.row.id.localeCompare(b.row.id))
   const byMessage = Map.groupBy(parts, (item) => item.row.message_id)
+  for (const group of byMessage.values()) {
+    const user = roles.get(group[0]!.row.message_id) === "user"
+    const receipt = user && group.every((part) => part.value.type === "text" && part.value.ignored === true)
+    for (const part of group) V1Fidelity.part(accounting, part.row.id, part.raw, part.value, user, receipt)
+  }
   for (const warning of warnings) accounting.add(warning.reason, warning.messageID, warning.partID)
   const recovery =
     messages.some(
@@ -536,15 +541,35 @@ export function transformSession(input: TransformInput): TransformResult {
             }),
           ]
         }
-        if (owned.length > 0 && owned.every((part) => part.type === "text" && part.ignored === true)) {
-          // Preserve marker/recovery identity without turning ignored internal text into a human prompt.
+        if (
+          owned.length > 0 &&
+          owned.every((part): part is SessionV1.TextPart => part.type === "text" && part.ignored === true)
+        ) {
+          // Q-AT excludes this literal mark from model input/numbering; the original report stays user-visible.
+          const text = owned.map((part) => part.text).join("\n\n")
+          const saved: Record<string, unknown> = {
+            ...owned.reduce<Record<string, unknown>>((all, part) => ({ ...all, ...part.metadata }), {}),
+            ...metadata,
+          }
+          const acf = saved.acf
           accounting.add("ignored-only-user-converted", item.row.id)
           return [
             row(item.row, {
               id: item.row.id,
               type: "synthetic",
-              text: "",
-              ...(Object.keys(metadata).length ? { metadata } : {}),
+              text,
+              description:
+                text
+                  .split(/\r\n|\r|\n/)
+                  .find((line) => line.trim())
+                  ?.trim() || "ICM receipt",
+              metadata: {
+                ...saved,
+                acf: {
+                  ...(typeof acf === "object" && acf !== null && !Array.isArray(acf) ? acf : {}),
+                  userOnly: true,
+                },
+              },
               time: { created: item.row.time_created },
             }),
           ]
@@ -572,20 +597,30 @@ export function transformSession(input: TransformInput): TransformResult {
       }
       if (item.value.role !== "assistant") return []
       const assistant = item.value
+      const interrupted =
+        assistant.time.completed === undefined && assistant.error === undefined && item !== messages.at(-1)
+      const completed = assistant.time.completed === undefined && !interrupted ? undefined : item.row.time_updated
+      if (interrupted) accounting.add("assistant-interrupted-settled", item.row.id)
       const content = owned.flatMap((part): Array<Record<string, unknown>> => {
-        if (part.type === "text")
-          return [{ type: "text", text: part.text, ...(part.metadata ? { native: part.metadata } : {}) }]
-        if (part.type === "reasoning")
+        if (part.type !== "text" && part.type !== "reasoning" && part.type !== "tool") return []
+        const state = native(part.metadata, accounting, item.row.id, part.id)
+        if (part.type === "text") return [{ type: "text", text: part.text, ...(state ? { native: state } : {}) }]
+        if (part.type === "reasoning") {
+          const end = part.time.end ?? (part.text === "" ? completed : undefined)
+          if (part.time.end === undefined && part.text !== "")
+            accounting.add("nonempty-open-reasoning-retained", item.row.id, part.id)
+          if (part.time.end === undefined && end !== undefined)
+            accounting.add("empty-reasoning-closed-at-import", item.row.id, part.id)
           return [
             {
               type: "reasoning",
               text: part.text,
-              ...(part.metadata ? { native: part.metadata } : {}),
-              time: { created: part.time.start, ...(part.time.end === undefined ? {} : { completed: part.time.end }) },
+              ...(state ? { native: state } : {}),
+              time: { created: part.time.start, ...(end === undefined ? {} : { completed: end }) },
             },
           ]
-        if (part.type !== "tool") return []
-        return [migrateTool(part, item.row.time_created)]
+        }
+        return [migrateTool(part, item.row.time_created, state)]
       })
       const steps = owned.filter((part) => part.type === "step-start" || part.type === "step-finish")
       const first = steps[0]
@@ -601,6 +636,7 @@ export function transformSession(input: TransformInput): TransformResult {
       const snapshotFiles = V1Fidelity.paths(savedFiles, input.worktree)
       if (!snapshotFiles.resolved) accounting.add("unresolved-snapshot-paths", item.row.id)
       const finish = normalizeFinish(assistant.finish)
+      accounting.add("imported-snapshot-unavailable", item.row.id)
       return [
         row(item.row, {
           id: item.row.id,
@@ -612,7 +648,8 @@ export function transformSession(input: TransformInput): TransformResult {
             variant: assistant.variant ?? "default",
           },
           content,
-          // DD-2 keeps every imported interval unstamped; old failure/recovery evidence remains diagnostic.
+          // Modern file restoration is unavailable; the old tuples/failures remain diagnostic, never authority.
+          snapshotCoverage: { status: "unavailable" },
           ...(assistant.snapshotCoverage || assistant.error?.name === "MessageAbortedError"
             ? {
                 metadata: {
@@ -643,7 +680,7 @@ export function transformSession(input: TransformInput): TransformResult {
           ...(assistant.error ? { error: migrateError(assistant.error) } : {}),
           time: {
             created: item.row.time_created,
-            ...(assistant.time.completed === undefined ? {} : { completed: item.row.time_updated }),
+            ...(completed === undefined ? {} : { completed }),
           },
         }),
       ]
@@ -696,7 +733,10 @@ export function transformSession(input: TransformInput): TransformResult {
   if (revert !== null && !migrated.some((item) => item.id === revert.messageID))
     accounting.add("revert-boundary-not-projected")
   return {
-    messages: migrated,
+    messages: migrated.map((message) => ({
+      ...message,
+      data: { ...message.data, metadata: SessionV1Origin.mark(message.data.metadata) },
+    })),
     session: {
       agent: input.session.agent ?? (latestUser?.value.role === "user" ? Agent.ID.make(latestUser.value.agent) : null),
       model:
@@ -958,6 +998,10 @@ export function run(
       const profileColumn = (yield* db.all<{ name: string }>(sql`SELECT name FROM pragma_table_info('session')`)).some(
         (column) => column.name === "task_model_profile",
       )
+      // Context tables are optional; never initialize them or query per session when absent.
+      const contextTable = yield* db.get<{ name: string }>(
+        sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_acf_context_session'`,
+      )
       const directories = new Map<string, { project: Project.Resolved; path: string } | undefined>()
       let lookupTimedOut = false
       while (true) {
@@ -1032,6 +1076,44 @@ export function run(
                   set: { value: { phase: "sessions", cursor: nextID.id }, time_updated: Date.now() },
                 })
                 .run()
+              // Rewriting messages would cascade away context records but leave revision/state/readings behind.
+              if (
+                contextTable &&
+                (yield* tx.get<{ session_id: string }>(
+                  sql`SELECT session_id FROM _acf_context_session WHERE session_id = ${nextID.id}`,
+                ))
+              ) {
+                const stored = yield* tx.get<{ value: string }>(
+                  sql`SELECT value FROM kv WHERE key = ${V1Fidelity.reportKey(nextID.id)}`,
+                )
+                const previous = stored
+                  ? Option.getOrUndefined(Schema.decodeUnknownOption(V1Fidelity.Report)(V1Fidelity.json(stored.value)))
+                  : undefined
+                if (stored && !previous)
+                  return yield* Effect.logWarning("V1 re-import refused; saved conversion report left untouched", {
+                    sessionID: nextID.id,
+                    reason: "context-session-reimport-refused",
+                    key: V1Fidelity.reportKey(nextID.id),
+                  })
+                const counts = yield* tx.get<{ messages: number; parts: number }>(sql`
+                  SELECT (SELECT COUNT(*) FROM message WHERE session_id = ${nextID.id}) AS messages,
+                    (SELECT COUNT(*) FROM part WHERE session_id = ${nextID.id}) AS parts
+                `)
+                const accounting = V1Fidelity.accounting(
+                  previous?.source.messages ?? counts!.messages,
+                  previous?.source.parts ?? counts!.parts,
+                  previous,
+                )
+                accounting.add("context-session-reimport-refused")
+                const report = accounting.finish(previous?.output ?? 0)
+                const value = sql`${JSON.stringify(report)}`
+                yield* tx
+                  .insert(KVTable)
+                  .values({ key: V1Fidelity.reportKey(nextID.id), value })
+                  .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: Date.now() } })
+                  .run()
+                return report
+              }
               if (projectID !== nextID.project_id)
                 yield* Effect.logWarning("Reassigned V1 session with missing project", {
                   sessionID: nextID.id,
@@ -1103,8 +1185,11 @@ export function run(
                 attachments,
               })
               const accounting = V1Fidelity.accounting(sourceMessages.length, sourceParts.length, transformed.report)
-              Array.from({ length: permission.source }).forEach(() =>
+              Array.from({ length: permission.source - permission.narrowed.length }).forEach(() =>
                 accounting.add("session-permission-rule-translated"),
+              )
+              permission.narrowed.forEach((item) =>
+                accounting.add(`session-permission-${item.reason}-${item.operation}`),
               )
               Array.from({ length: permission.expanded }).forEach(() =>
                 accounting.add("session-permission-alias-expanded"),
@@ -1516,12 +1601,33 @@ function legacyToolNotice(messages: ReadonlyArray<TransformResult["messages"][nu
   return ["The available tools have changed.", ...parts].join("\n\n")
 }
 
-function migrateTool(part: typeof SessionV1.ToolPart.Type, fallback: number) {
+// V1 stored SDK namespace maps; v2 stores the producing provider's leaf. Do not guess from provider aliases.
+function native(
+  metadata: Record<string, unknown> | undefined,
+  report: V1Fidelity.Accounting,
+  messageID: string,
+  partID: string,
+) {
+  if (metadata === undefined) return undefined
+  const namespaces = Object.values(metadata).filter(
+    (value): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value),
+  )
+  if (namespaces.length === 1) return Object.keys(namespaces[0]!).length ? namespaces[0] : undefined
+  if (namespaces.length === 0) return undefined
+  report.add("provider-metadata-namespace-ambiguous", messageID, partID)
+  return metadata
+}
+
+function migrateTool(
+  part: typeof SessionV1.ToolPart.Type,
+  fallback: number,
+  native: Record<string, unknown> | undefined,
+) {
   const base = {
     type: "tool" as const,
     id: part.callID,
     name: part.tool,
-    ...(part.metadata ? { native: part.metadata } : {}),
+    ...(native ? { native } : {}),
   }
   if (part.state.status === "completed")
     return {

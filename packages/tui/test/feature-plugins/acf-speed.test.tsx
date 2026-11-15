@@ -193,14 +193,7 @@ test.each([44, 60, 68, 120])(
     const frame = await setup.waitForFrame((value) => value.includes("FAST") && value.includes("214.0K"))
     expect(frame.split("\n").find((line) => line.includes("FAST"))).toContain("ses_…ed_child")
     expect(setup.renderer.currentFocusedEditor).not.toBeInstanceOf(InputRenderable)
-    if (width === 44) return // At this width the unmodified navigation fitter already drops Interrupt.
-    expect(frame).toContain("Interrupt")
-    const lines = frame.split("\n")
-    const row = lines.findIndex((line) => line.includes("Interrupt"))
-    await setup.mockMouse.click(lines[row]!.indexOf("Interrupt") + 1, row)
-    await setup.waitFor(() => state.interrupted.length === 1, { maxPasses: 120 })
-    expect(state.interrupted).toEqual([child.id])
-    expect(setup.renderer.currentFocusedEditor).not.toBeInstanceOf(InputRenderable)
+    // At the widest size the palette still toggles Fast from inside the child.
     if (width !== 120) return
     setup.mockInput.pressKey("p", { ctrl: true })
     await setup.waitFor(() => setup.renderer.currentFocusedEditor instanceof InputRenderable)

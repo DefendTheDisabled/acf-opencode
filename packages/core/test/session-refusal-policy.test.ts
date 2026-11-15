@@ -36,12 +36,12 @@ const rows: ReadonlyArray<{
   readonly plugin?: Choice
   readonly policy: ReturnType<typeof from>
 }> = [
-  { id: "nothing", policy: from("default", "allow") },
+  { id: "nothing", policy: from("default", "refuse") },
   { id: "user model allow", model: "allow", policy: from("user", "allow") },
   { id: "user model refuse", model: "refuse", policy: from("user", "refuse") },
   { id: "user provider refuse", provider: "refuse", policy: from("user", "refuse") },
   { id: "plugin refuse", plugin: "refuse", policy: from("plugin", "refuse") },
-  { id: "plugin allow", plugin: "allow", policy: from("plugin", "allow") },
+  { id: "plugin allow", plugin: "allow", policy: from("default", "refuse") },
   // Reversed explicit values: the user's value wins whichever way it points.
   { id: "allow beats plugin refuse", provider: "allow", plugin: "refuse", policy: from("user", "allow") },
   { id: "refuse beats plugin allow", provider: "refuse", plugin: "allow", policy: from("user", "refuse") },
@@ -124,7 +124,7 @@ describe("CP-ocp-075 notice policy through configuration, model transforms and M
       expect((yield* served("p", "hard")).policy).toEqual(from("user", "allow"))
       expect((yield* served("p", "hard", "strict")).policy).toEqual(from("user", "refuse"))
       // Neither `soft`'s plugin default nor an unselected variant reaches a sibling model.
-      expect((yield* served("p", "bare")).policy).toEqual(from("default", "allow"))
+      expect((yield* served("p", "bare")).policy).toEqual(from("default", "refuse"))
     }),
   )
 
@@ -172,7 +172,7 @@ describe("CP-ocp-075 notice policy through configuration, model transforms and M
       expect(early.info.settings?.notices).toBeUndefined()
       expect([early.policy, late.policy]).toEqual([from("plugin", "refuse"), from("plugin", "refuse")])
       // The plugin wrote to the aliases only, never the base.
-      expect((yield* served("gateway", "claude-opus-5-5")).policy).toEqual(from("default", "allow"))
+      expect((yield* served("gateway", "claude-opus-5-5")).policy).toEqual(from("default", "refuse"))
     }),
   )
 })

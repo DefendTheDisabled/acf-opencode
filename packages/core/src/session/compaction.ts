@@ -41,7 +41,7 @@ import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
-import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { userOnly, type PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import { ContextCompactionGate } from "../acf/context/gate.js"
 import { ContextOwners } from "../acf/context/owners.js"
 import { ContextStore } from "../acf/context/store.js"
@@ -461,7 +461,7 @@ export const layer = Layer.effect(
     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
       const messages = context.messages
       // A compaction just completed; let the runner rebuild the request from it first.
-      const last = messages.at(-1)
+      const last = messages.findLast((message) => !userOnly(message))
       if (last?.type === "compaction" && last.status === "completed") return false
       // An encrypted native window estimates as nothing, so wait for a response to measure it.
       const measured = messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))

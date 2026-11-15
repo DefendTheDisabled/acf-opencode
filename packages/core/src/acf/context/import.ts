@@ -18,6 +18,7 @@ export const commit = Effect.fn("ContextImport.commit")(function* (
   input: ImportCommitInput,
   prepared: ContextCommit.Prepared,
   invalidate: (sessionID: Session.ID, reason: string) => Effect.Effect<void>,
+  refresh: (sessionID: Session.ID) => Effect.Effect<void>,
   source?: string,
 ) {
   const result = prepared.validation
@@ -45,6 +46,8 @@ export const commit = Effect.fn("ContextImport.commit")(function* (
       : {}),
     labelMap: input.labelMap,
   })
+  // The durable enrollment must invalidate pending predicates before any post-import invalidation yields.
+  if (event.data.enrollment) yield* refresh(sessionID)
   // Match C0, including map-only imports: invalidation follows the record/template change, not opaque state.
   if (input.records.length || input.retire?.length || input.supersede?.length || input.labels !== undefined)
     yield* invalidate(sessionID, AcfContextEvent.Committed.type)

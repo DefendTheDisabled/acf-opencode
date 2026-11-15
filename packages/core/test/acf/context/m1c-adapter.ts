@@ -4,12 +4,13 @@ import { spyOn } from "bun:test"
 import { and, asc, eq, sql } from "drizzle-orm"
 import { Effect, Exit, Fiber, Option, Schema, Scope } from "effect"
 import { TestClock } from "effect/testing"
-import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
+import { HOOK_BUDGETS, userOnly } from "@opencode/plugin/effect/acf-context"
 import type {
   Boundary,
   CommitInput,
   ImportCommitInput,
   FloorOutcome,
+  FloorInput,
   FloorResult,
   LifecycleEvent,
   PreRenderFacts,
@@ -139,7 +140,7 @@ const services = Effect.fn(function* (seed: Seed, clock: { now: number }) {
   const events: LifecycleEvent[] = []
   const calls: string[] = []
   const failures = new Set<Session.ID>()
-  const floor = { result: {} as FloorResult, trigger: false }
+  const floor = { result: {} as FloorResult, trigger: false, inputs: [] as FloorInput[], during: Effect.void }
   const prepared: PreparedInput[] = []
   const notices: PreRenderFacts["notices"][] = []
   const hooks = yield* ContextHooks.make().pipe(Effect.provideService(ContextOwners.Service, owners))
@@ -152,7 +153,12 @@ const services = Effect.fn(function* (seed: Seed, clock: { now: number }) {
           calls.push("preRender")
           notices.push(facts.notices)
         }),
-      floor: () => Effect.succeed(floor.result),
+      floor: (input) =>
+        Effect.gen(function* () {
+          floor.inputs.push(input)
+          yield* floor.during
+          return floor.result
+        }),
       project: () => Effect.succeed({ figure: 100, overTrigger: floor.trigger }),
       prepared: (facts) =>
         Effect.sync(() => {
@@ -268,6 +274,36 @@ export const create = Effect.fn(function* (input: readonly StoredRow[], enroll =
   return { ...host, scope, aliases: new Map<string, string>() }
 })
 export type Host = Effect.Success<ReturnType<typeof create>>
+
+/** `drive.complete(id)`: settle the existing assistant through its real terminal event, never a new row. */
+export const complete = Effect.fn(function* (host: Host, id: SessionMessage.ID) {
+  const before = yield* rows(host)
+  const row = before.find((row) => row.message.id === id)
+  if (row?.message.type !== "assistant") throw new Error("Native completion requires an assistant")
+  if (
+    row.message.content.some(
+      (part) => part.type === "tool" && part.state.status !== "completed" && part.state.status !== "error",
+    )
+  )
+    throw new Error("Native completion cannot finish outstanding tools")
+  yield* host.bus.publish(SessionEvent.Step.Ended, {
+    sessionID: host.id,
+    assistantMessageID: id,
+    finish: "stop",
+    cost: row.message.cost ?? Money.USD.make(0),
+    tokens: row.message.tokens ?? { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  })
+  const after = yield* rows(host)
+  equal(
+    after.map((row) => [row.seq, row.message.id]),
+    before.map((row) => [row.seq, row.message.id]),
+    "native completion preserves row identity and seq",
+  )
+  const updated = after.find((row) => row.message.id === id)?.message
+  if (updated?.type !== "assistant") throw new Error("Native terminal event lost its assistant")
+  equal(updated.time.completed !== undefined, true, "native terminal event completes assistant")
+  equal(updated.content, row.message.content, "native completion preserves assistant content")
+})
 
 /** C0 names generated copies by durable seq; native Core names them by unit index. Translate identity ONLY,
  * after reading the real rows. Contents, ordering, seqs, revisions, marks and retirement stamps stay exact.
@@ -674,7 +710,13 @@ export const fork = Effect.fn(function* (host: Host, input: ForkInput) {
     },
     { id: Event.ID.make(input.eventID) },
   )
-  const child = { ...host, id: input.sessionID, input: { ...host.input, sessionID: input.sessionID } }
+  const session = yield* host.raw.get(input.sessionID)
+  if (!session) return yield* Effect.die("Native fork did not create its session")
+  const child = {
+    ...host,
+    id: input.sessionID,
+    input: { ...host.input, sessionID: input.sessionID, parentID: session.parentID },
+  }
   const unit = handovers(raw).find((unit) => last !== undefined && unit.from <= last.seq && last.seq <= unit.to)
   const through = unit?.to ?? input.through
   const selected = raw.filter(
@@ -735,7 +777,11 @@ export const fork = Effect.fn(function* (host: Host, input: ForkInput) {
   )
   equal(child.events[0], fact, "actual owner callback receives projected fact")
   if (input.failCallback)
-    equal(child.owners.status(yield* child.store.session(child.id)), "failing", "failed native callback")
+    equal(
+      child.owners.status(yield* child.store.session(child.id)),
+      "active",
+      "one failed native callback is transient",
+    )
   return { host: child, watermark, reservation: Math.max(watermark, after.enrolledSeq ?? 0) }
 })
 
@@ -881,6 +927,10 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
       equal((yield* host.store.session(host.id))!.revision, revision, "native reopen preserves context revision")
       continue
     }
+    if (step.op === "complete") {
+      yield* complete(host, nativeID(host, step.id!))
+      continue
+    }
     if (step.op === "revert") {
       const raw = yield* rows(host)
       const unit = handovers(raw).find((unit) => unit.from <= Number(step.boundary) && Number(step.boundary) <= unit.to)
@@ -998,13 +1048,14 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
         if (fixture.slice !== "M1c") continue
       }
       const current = (yield* host.store.session(host.id))!
-      const failing = host.owners.status(current) === "failing"
+      const before = host.calls.length
       yield* host.hooks.reconcile(current)
+      const reconciled = host.calls.length !== before
       const result = yield* host.hooks.call(current, "preRender", (hooks) =>
         hooks.preRender(facts(current.revision, host.id)),
       )
       equal(Option.isSome(result), true, "actual preRender wrapper succeeds after reconcile")
-      if (failing) equal(host.calls.slice(-2), ["reconcile", "preRender"], "reconcile precedes preRender")
+      if (reconciled) equal(host.calls.slice(-2), ["reconcile", "preRender"], "reconcile precedes preRender")
       equal(host.owners.status(current), "active", "successful hook recovers actual owner status")
       continue
     }
@@ -1022,8 +1073,15 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
           ? { fallback: { ...batches.fallback, base: batches.fallback.base ?? current.revision } }
           : {}),
       }
+      const raw = yield* rows(host)
+      const expected = raw.findLast(
+        (row) =>
+          !userOnly(row.message) && (row.message.type !== "assistant" || row.message.time.completed !== undefined),
+      )?.seq
+      const previousInputs = host.floor.inputs.length
       const loaded = yield* SessionHistory.loadPresentedEntries(host.db, host.id, "local")
       if (!loaded.presentation) throw new Error(`${name}: enrolled floor load required`)
+      equal(loaded.presentation.tailSeq, expected, `${name}: Core saved eligible tail from the raw pre-load history`)
       const input: ContextPrepare.Attempt = {
         facts: facts(loaded.presentation.revision, host.id),
         presentation: loaded.presentation,
@@ -1050,6 +1108,8 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
         ),
       )
       if (!outcome) throw new Error(`${name}: actual floor hook was not called`)
+      equal(host.floor.inputs.length, previousInputs + 1, `${name}: actual floor input received`)
+      equal(host.floor.inputs.at(-1)!.tailSeq, expected, `${name}: actual Core FloorInput.tailSeq`)
       state.floor = outcome
       check({ accepted: outcome.accepted === "none" ? 0 : 1, floor: outcome }, step.expect)
       continue
@@ -1265,19 +1325,34 @@ export const run = Effect.fn(function* (fixture: Contract, options: RunOptions =
     }
     if (step.op === "present") {
       if (options.assembly) {
-        const current = (yield* host.store.session(host.id))!
+        const current = yield* host.store.session(host.id)
         const raw = yield* rows(host)
+        const native = current?.handoverID !== undefined
+        const loaded = native ? yield* SessionHistory.loadPresentedEntries(host.db, host.id, "local") : undefined
+        const visible = loaded ? new Set(loaded.entries.map((row) => row.message.id)) : undefined
+        const selected = visible ? raw.filter((row) => visible.has(row.message.id)) : raw
+        if (loaded)
+          equal(
+            selected.map((row) => row.message.id),
+            loaded.entries.map((row) => row.message.id),
+            `${name}: native handover window uses stored rows`,
+          )
         const actual =
           step.boundary === undefined
             ? render({
-                rows: raw,
-                records: yield* host.store.entries(host.id),
-                template: current.template,
+                rows: selected,
+                records: native ? [] : yield* host.store.entries(host.id),
+                template: native ? null : (current?.template ?? null),
                 model: ContextFixture.model,
                 ordinals: yield* ContextOrdinals.resolve(
                   host.db,
                   host.id,
-                  raw.map((row) => ({ id: row.message.id, seq: row.seq, type: row.message.type })),
+                  selected.map((row) => ({
+                    id: row.message.id,
+                    seq: row.seq,
+                    type: row.message.type,
+                    ...(userOnly(row.message) ? { userOnly: true as const } : {}),
+                  })),
                   { intervals: [{ lo: 0, hi: raw.at(-1)?.seq ?? 0 }] },
                 ),
                 options: step.population ? { population: step.population } : {},

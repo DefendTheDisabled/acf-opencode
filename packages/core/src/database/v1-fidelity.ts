@@ -28,16 +28,23 @@ export function validateReverts(rows: ReadonlyArray<{ readonly id: string; reado
 
 export const reportKey = (id: string) => `migration.v1-v2.report:${id}`
 
-export interface Report {
-  readonly version: 1
-  readonly source: { readonly messages: number; readonly parts: number }
-  readonly output: number
-  readonly counts: Readonly<Record<string, number>>
-  readonly examples: ReadonlyArray<{ readonly reason: string; readonly messageID?: string; readonly partID?: string }>
-  readonly total: number
-  readonly attention: number
-  readonly truncated: boolean
-}
+export const Report = Schema.Struct({
+  version: Schema.Literal(1),
+  source: Schema.Struct({ messages: Schema.Number, parts: Schema.Number }),
+  output: Schema.Number,
+  counts: Schema.Record(Schema.String, Schema.Number),
+  examples: Schema.Array(
+    Schema.Struct({
+      reason: Schema.String,
+      messageID: Schema.optional(Schema.String),
+      partID: Schema.optional(Schema.String),
+    }),
+  ),
+  total: Schema.Number,
+  attention: Schema.Number,
+  truncated: Schema.Boolean,
+})
+export type Report = typeof Report.Type
 export function accounting(messages: number, parts: number, previous?: Report) {
   const counts: Record<string, number> = { ...previous?.counts }
   const examples: Array<{ reason: string; messageID?: string; partID?: string }> = [...(previous?.examples ?? [])]
@@ -82,6 +89,8 @@ const routine = new Set([
   "tool-title-raw-not-projected",
   "ignored-text-not-projected",
   "ignored-only-user-converted",
+  "empty-reasoning-closed-at-import",
+  "imported-snapshot-unavailable",
   "session-permission-rule-translated",
   "session-permission-alias-expanded",
   "captured-file-reference-retained",
@@ -125,17 +134,25 @@ export function message(report: Accounting, id: string, raw: unknown, value: typ
     report.add("error-details-not-projected", id)
 }
 
-export function part(report: Accounting, id: string, raw: unknown, value: typeof SessionV1.Part.Type, user: boolean) {
+export function part(
+  report: Accounting,
+  id: string,
+  raw: unknown,
+  value: typeof SessionV1.Part.Type,
+  user: boolean,
+  receipt = false,
+) {
   if (!object(raw)) return
   const fields = PARTS[value.type].fields
   for (const key of Object.keys(raw))
     if (!Object.hasOwn(fields, key)) report.add("unknown-part-field", value.messageID, id)
   if (value.type === "retry") report.add("retry-part-not-projected", value.messageID, id)
-  if (value.type === "text" && value.ignored) report.add("ignored-text-not-projected", value.messageID, id)
+  if (value.type === "text" && value.ignored && !receipt) report.add("ignored-text-not-projected", value.messageID, id)
   if (value.type === "text" && value.time) report.add("text-timing-not-projected", value.messageID, id)
   if (
     value.type === "text" &&
     user &&
+    !receipt &&
     value.metadata &&
     Object.keys(value.metadata).some(
       (key) =>

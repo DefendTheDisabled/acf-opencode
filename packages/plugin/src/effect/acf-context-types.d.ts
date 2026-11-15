@@ -19,6 +19,11 @@ export interface ContextApi {
 export interface ContextStatus {
   readonly enrolled: boolean
   readonly owner?: string
+  /** In-memory, per-session OwnerHooks status: failing while any hook has two consecutive failures.
+   * Only that hook's success resets its count; reconcile is lifecycle. An owns throw still makes status failing
+   * immediately, outside these counts. As before, the next successful owns or OwnerHooks call clears that owns
+   * failure. An OwnerHooks success also resets its own count, never another hook's. Owns keeps its separate gate.
+   * The existing active, absent and incompatible rules still apply; failure alone never hands over. */
   readonly status: "active" | "absent" | "incompatible" | "failing"
   readonly mode: "managed" | "native"
 }
@@ -31,11 +36,23 @@ export interface StoredRow {
   readonly seq: number
   readonly message: SessionMessage.Info
 }
-/** Administrative metadata.acf written on new handover rows, retained on return and ordinary transfer.
- * copyOf is provenance (possibly in the parent), not a same-session foreign key; fork keeps its value. */
+/** Reserved metadata.acf for import/handover provenance and user-only synthetic rows.
+ * Handover marks survive return and ordinary transfer. copyOf is provenance (possibly in the parent),
+ * not a same-session foreign key; fork keeps its value. */
 export interface ContextRowMetadata {
+  /** Literal v1-import origin, preserved by fork and sanitized transfer; never grants file-restore authority. */
+  readonly importedV1?: true
   readonly handover?: { readonly owner: string }
   readonly copyOf?: SessionMessage.ID | `ctx_${string}`
+  /** A synthetic with this literal mark is user-only, never a presentation slot or ordinal; other row types are not.
+   * Intended ctx.session.note({sessionID,title,body}) -> {id}: direct durable store, no admission/inbox input,
+   * wake/resume, title generation or staged-revert commit. Core constructs the mark; no caller metadata is accepted.
+   * A blank title is a schema error. The durable insert moves changesRevision, not the context revision, and does
+   * not invalidate the cache hold or demand another preparation. There is no dedupe/exactly-once promise.
+   * Raw fork/transfer preserve the mark and body. Sanitized export retains acf.userOnly:true and any importedV1:true beside
+   * redaction; all other metadata, title and body remain redacted. The redacted description stays non-blank
+   * for human display. Notes require note-aware Core on replay. */
+  readonly userOnly?: true
 }
 /** Shared mechanism: presentation-only products are not stored SessionMessage rows (whose IDs start with msg_). */
 export type CarrierMessage = Omit<SessionMessage.Synthetic, "id"> & { readonly id: `ctx_${string}` }
@@ -131,16 +148,19 @@ export type ContextRecord = RecordBase &
     | { readonly kind: "hideCarrier"; readonly carrier: string }
   )
 /** Host integrity: undo-consistent position rules. Tool-call targets precede the author strictly; operator and
- * preparation targets are at or before their bound, and an omit cannot reach into the future. */
+ * preparation targets are at or before their bound. Raw interval bounds still apply: a note after the eligible
+ * author is future for an omit, despite the note having no presentation slot. */
 export type Author =
   | { readonly kind: "tool-call"; readonly messageID: SessionMessage.ID; readonly callID: string }
-  /** Outside the floor, Core binds the newest row that is not an assistant without time.completed (projector.ts:208). */
+  /** Core binds the newest non-user-only row that is not an assistant without time.completed. */
   | { readonly kind: "preparation" }
-  /** The same stored predicate as preparation; the floor instead binds its loaded snapshot tail. */
+  /** The same predicate as preparation; the floor pins its loaded snapshot's eligible tail, never a note. */
   | { readonly kind: "operator" }
+  /** Historical explicit anchor, not R-C4-derived; note exclusion does not change this existing import contract. */
   | { readonly kind: "import"; readonly anchor: SessionMessage.ID }
 /** Shared mechanism: bulk import has explicit historical authors.
- * ICM-originated default: legacy own-row groups serve the v1 converter window. */
+ * ICM-originated default: legacy own-row groups serve the v1 converter window. Explicit/legacy historical
+ * authors retain their existing row semantics (including marked rows); R-C4 governs only Core-bound authors. */
 export type ImportAuthor =
   | { readonly messageID: SessionMessage.ID; readonly callID: string }
   | { readonly messageID: SessionMessage.ID }
@@ -195,7 +215,8 @@ export type RejectionCode =
   | "not-settled"
   /** Host integrity: author-bound operations cannot hide or edit future rows. */
   | "after-author"
-  /** Host integrity: protect instruction, switch, checkpoint and goal structure. */
+  /** Host integrity: protect instruction, switch, checkpoint and goal structure. Direct replacement/drop targets
+   * and carrier anchors on user-only rows also refuse; interval coverage is transparent, not keep-only. */
   | "keep-only-target"
   /** Host integrity: per-item tool edits require a settled local result, not provider-owned content. */
   | "not-local-terminal"
@@ -237,6 +258,8 @@ export type CommitResult =
 export interface RecordView {
   readonly id: string
   readonly kind: ContextRecord["kind"]
+  /** Raw coverage, not model membership: an omit lists covered rows minus its effective keeps, including notes
+   * and upstream-skipped rows. This is distinct from a replace/dropItem's direct target or carrier anchor. */
   readonly targets: readonly SessionMessage.ID[]
   /** Shared mechanism: absent for a withholding record, whose lifetime follows its target. */
   readonly authorMessageID?: SessionMessage.ID
@@ -270,6 +293,8 @@ export interface ViewRow {
   readonly type: SessionMessage.Type
   /** Host integrity: this row's host role prevents whole-row omission. */
   readonly keepOnly: boolean
+  /** Lean classification bit only: a user-only synthetic is not keep-only and has no ordinal or presentation slot. */
+  readonly userOnly?: true
   /** Shared mechanism: derived from stored numbered keys, including unshown rows. */
   readonly ordinal?: number
 }
@@ -373,6 +398,13 @@ export interface ProjectInput extends PreRenderFacts {
 export interface Projection {
   readonly figure: number
   readonly overTrigger: boolean
+  /** Owner claim that this route's output budget does not share the input window.
+   * With a finite, positive figure, Core fits the primary request's output limit to the requested output
+   * (the catalog output limit, else 32,000, at most 256,000), without subtracting input.
+   * Hook values and a carried fit are only lowered; an undefined limit stays undefined.
+   * If this claim is wrong, the provider rejects the request and the late round recovers.
+   * Without this field, nothing changes. */
+  readonly outputBudget?: "separate"
 }
 export type FloorBatch = Omit<CommitInput, "author">
 /** Shared mechanism: last-moment prepare recovery and provider-overflow late recovery. */
@@ -381,6 +413,8 @@ export type FloorInput = {
   readonly revision: Revision
   /** Late mode: the same unchanged cached owner project figure as target, or 0 when unknown. */
   readonly projected: number
+  /** Saved newest eligible author at this load: skip user-only rows and assistants without time.completed.
+   * The separate raw watermark still includes notes; a later load may bind an assistant that has since completed. */
   readonly tailSeq: number
 } & (
   | { readonly mode: "prepare" }
@@ -421,7 +455,8 @@ export interface PreparedInput {
   readonly revision: Revision
   readonly boundary: Boundary
   readonly population: Population
-  /** Shown intervals read in the main population: includes skipped seqs, excludes the kept slice. */
+  /** Main-population intervals: may include skipped/user-only seqs without slots; excludes the kept slice.
+   * Actual membership subtracts upstream skipped rows and user-only rows without changing seq geometry. */
   readonly intervals: readonly SeqInterval[]
   readonly request: LLMRequest
 }
@@ -456,7 +491,13 @@ export type LifecycleEvent =
   | { readonly type: "import"; readonly sessionID: Session.ID; readonly revision: Revision }
   /** A lifecycle callback failed or timed out; re-read view(). */
   | { readonly type: "reconcile"; readonly sessionID: Session.ID }
-/** Shared mechanism: owner policy runs at host-controlled preparation and lifecycle seams. */
+/** Shared mechanism: owner policy runs at host-controlled preparation and lifecycle seams.
+ * Failures are counted per hook in this session. Two consecutive failures of a hook make it stand failed;
+ * only a success of that same hook resets its count. Any standing failed hook makes status failing.
+ * Warn-only timeouts leave counts unchanged; a returned success past budget still resets its hook's count.
+ * A returned success won the wait, possibly after synchronous work past budget; a value arriving after an
+ * asynchronous timeout has already won is ignored for status and cannot reset any count.
+ * Reconcile deliveries use lifecycle's count. Counts are runtime-only, with the registration's lifetime. */
 export interface OwnerHooks {
   /** In an owned session, Core calls preRender before every load whose primary request fires the context hook:
    * the first attempt, every later attempt (retry, continue, output limit, late round, RecoverFull, refusal),
@@ -465,14 +506,32 @@ export interface OwnerHooks {
    * Handover can take effect at any load; that load's context hook then has no preRender before it.
    * A gate-managed but unenrolled session gets none. The context hook fires for every session's primary request,
    * owned or not, so preRender is the only signal that a preparation is owned. It carries no attempt identity;
-   * the context event's assistantMessageID names the attempt. */
+   * the context event's assistantMessageID names the attempt.
+   * A throw counts as a preRender failure; two consecutive throws stand failed until preRender succeeds.
+   * A timeout only warns and leaves its count/status unchanged. */
   readonly preRender: (facts: PreRenderFacts) => Effect.Effect<void>
+  /** The figure is the owner's measured claim about the size of the final request.
+   * For a primary request Core also fits the output limit to it: when `maxTokens` is still Core's default,
+   * Core replaces it with the limit this figure leaves (1% window headroom, never above the model's requested output);
+   * with a finite, positive figure and outputBudget: "separate", it instead fits to the requested output without
+   * subtracting input (see Projection.outputBudget). A hook's value and a carried fit are only lowered,
+   * and a removed limit stays removed.
+   * An under-count is the owner's responsibility: on a provider that rejects input plus output past the window
+   * it surfaces as a rejection and the late round, never as a silent overrun.
+   * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
+   * another hook's success cannot clear them, and a returned over-budget success does clear project's count. */
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
+  /** A throw or timeout counts as a floor failure. Two consecutive failures stand failed until floor succeeds,
+   * even if project or another hook succeeds between them. A returned over-budget success resets floor's count. */
   readonly floor: (input: FloorInput) => Effect.Effect<FloorResult>
-  /** The prepared wait budget is 25 ms. A throw marks the owner failing; a timeout warns without changing status.
+  /** The prepared wait budget is 25 ms. A throw counts as a prepared failure; two consecutive throws stand failed
+   * until prepared succeeds. A timeout only warns and leaves its count/status unchanged.
    * Core waits up to the budget before transport. The request is final and nothing prepared returns can change it,
    * so lateness costs only the wait. */
   readonly prepared: (input: PreparedInput) => Effect.Effect<void>
+  /** A throw or timeout counts as a lifecycle failure and schedules reconcile, even before the second failure.
+   * Reconcile is another lifecycle delivery: its success resets lifecycle's count, not any other hook's count.
+   * Two consecutive failures stand failed until lifecycle succeeds; returned over-budget success also resets it. */
   readonly lifecycle: (event: LifecycleEvent) => Effect.Effect<void>
 }
 export interface Registration {
@@ -496,6 +555,10 @@ export interface ContextOwnerConflict {
   readonly owner: string
   readonly current: string
 }
+export interface OwnsFacts {
+  /** parentID is the session's parent, undefined for a top-level session; an owner may use it to treat subagents differently. */
+  readonly parentID: Session.ID | undefined
+}
 export interface RegisterInput {
   /** Host integrity: must equal the registering plugin's stable ID. */
   readonly owner: string
@@ -504,13 +567,19 @@ export interface RegisterInput {
   readonly requires?: readonly string[]
   /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
    * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
-   * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
-   * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
-   * with no enrollment or handover. Other hooks keep their existing overrun policy.
-   * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
+   * The owns wait budget is 50 ms. Its separate per-registration gate/failure policy is unchanged: a throw
+   * immediately makes status failing, outside OwnerHooks' two-failure counts; a timeout warns without changing
+   * status. As before, the next successful owns or OwnerHooks call clears that owns failure. Separately, an
+   * OwnerHooks success resets its own count, never another hook's. The two-failure counting does not apply to owns.
+   * In the enrollment path (no context row, no owner, or handed over), a late answer is used and cached with a warning
+   * while its registration and enrollment are current. In an enrolled session, a late answer is no answer:
+   * warning only, unchanged status, uncached; the session stays under its owner and a late decline never hands it over.
+   * On a throw or a still-pending async answer at the budget, a session with no context row or owner stays managed
+   * for the gate but is not enrolled for that load, and Core asks again next load. A handed-over session stays
+   * native until a current true. Other hooks keep their existing overrun policy.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement
-   * or when an import enrolls the session. */
-  readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Effect.Effect<boolean>
+   * or when an import enrolls the session. parentID is immutable, so it does not change the answer cache key. */
+  readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref, facts: OwnsFacts) => Effect.Effect<boolean>
   readonly labels?: LabelTemplate | null
   readonly hooks: OwnerHooks
 }

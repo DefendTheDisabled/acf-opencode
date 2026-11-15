@@ -539,7 +539,7 @@ it.effect(
     }),
 )
 
-it.effect("bounded lifecycle timeout sets failing, reconciles on next preparation, then success returns active", () =>
+it.effect("two bounded lifecycle timeouts set failing, and only same-hook recovery clears its failure", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     const calls: string[] = []
@@ -568,17 +568,29 @@ it.effect("bounded lifecycle timeout sets failing, reconciles on next preparatio
     yield* Effect.yieldNow
     yield* TestClock.adjust("1001 millis")
     yield* Fiber.join(fiber)
+    expect(f.owners.status(state)).toBe("active")
+    const second = yield* Effect.forkChild(
+      f.hooks.lifecycle({ type: "retired", sessionID: f.id, ids: ["stale"], reason: "content-changed" }),
+      { startImmediately: true },
+    )
+    yield* drain
+    yield* TestClock.adjust("1001 millis")
+    yield* Fiber.join(second)
     expect(f.owners.status(state)).toBe("failing")
     slow.value = false
     yield* f.hooks.reconcile(state)
-    expect(calls).toEqual(["retired", "reconcile"])
+    expect(calls).toEqual(["retired", "retired", "reconcile"])
     expect(f.owners.status(state)).toBe("active")
     yield* f.hooks.reconcile(state)
-    expect(calls).toHaveLength(2)
+    expect(calls).toHaveLength(3)
     const failed = yield* f.hooks.call(state, "project", () => Effect.die(new Error("owner threw")))
     expect(Option.isNone(failed)).toBe(true)
+    expect(f.owners.status(state)).toBe("active")
+    yield* f.hooks.call(state, "project", () => Effect.die(new Error("owner threw")))
     expect(f.owners.status(state)).toBe("failing")
     expect(Option.isSome(yield* f.hooks.call(state, "prepared", () => Effect.void))).toBe(true)
+    expect(f.owners.status(state)).toBe("failing")
+    expect(Option.isSome(yield* f.hooks.call(state, "project", () => Effect.void))).toBe(true)
     expect(f.owners.status(state)).toBe("active")
   }),
 )
@@ -591,7 +603,8 @@ it.effect("notice is stored once per inactive status, only with live records, an
     })
     const state = (yield* f.store.session(f.id))!
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("skipped")
-    f.owners.failed(f.id)
+    f.owners.failed(f.id, "project")
+    f.owners.failed(f.id, "project")
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: true })).status).toBe("deferred")
     const first = yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })
     expect(first.status).toBe("stored")
@@ -604,9 +617,10 @@ it.effect("notice is stored once per inactive status, only with live records, an
       expect(first.row.type === "synthetic" && first.row.text).not.toContain("/compact")
     }
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("existing")
-    f.owners.succeeded(f.id)
+    f.owners.succeeded(f.id, "project")
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("skipped")
-    f.owners.failed(f.id)
+    f.owners.failed(f.id, "project")
+    f.owners.failed(f.id, "project")
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("existing")
     yield* f.commit({ records: [], state: { version: 1, blob: "later management" } })
     const revised = (yield* f.store.session(f.id))!
@@ -615,7 +629,8 @@ it.effect("notice is stored once per inactive status, only with live records, an
     if (first.status !== "stored") throw new Error("Expected the first stored notice")
     yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.id, to: first.row.id })
     yield* drain
-    f.owners.failed(f.id)
+    f.owners.failed(f.id, "project")
+    f.owners.failed(f.id, "project")
     expect(
       (yield* ContextNotice.store(f.db, f.bus, f.owners, yield* f.store.session(f.id), { reused: false })).status,
     ).toBe("stored")
@@ -668,7 +683,9 @@ it.effect("a failed lifecycle delivery leaves the subscriber alive and queues th
       })
     yield* child(first)
     const state = (yield* f.store.session(first))!
-    yield* advance(() => f.owners.status(state) === "failing")
+    yield* advance(() => !fault.value)
+    yield* drain
+    expect(f.owners.status(state)).toBe("active")
     yield* child(Session.ID.make("ses_delivery_second"))
     yield* advance(() => calls.some((event) => event.type === "fork" && event.sessionID === "ses_delivery_second"))
     yield* hooks.reconcile(state)
@@ -724,8 +741,10 @@ it.effect("mixed owner defects and incidental interrupts become failing; caller 
     const state = (yield* f.store.session(f.id))!
     const mixed = Cause.combine(Cause.die(new Error("owner defect")), Cause.interrupt(42))
     expect(Option.isNone(yield* f.hooks.call(state, "project", () => Effect.failCause(mixed)))).toBe(true)
+    expect(f.owners.status(state)).toBe("active")
+    expect(Option.isNone(yield* f.hooks.call(state, "project", () => Effect.failCause(mixed)))).toBe(true)
     expect(f.owners.status(state)).toBe("failing")
-    yield* f.hooks.call(state, "prepared", () => Effect.void)
+    yield* f.hooks.call(state, "project", () => Effect.void)
     const waiting = yield* Effect.forkChild(
       f.hooks.call(state, "project", () => Effect.never),
       { startImmediately: true },

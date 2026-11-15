@@ -32,9 +32,16 @@ export function executeCalls(value: unknown): ExecuteCall[] {
   })
 }
 
-export function executeCallSummary(call: ExecuteCall) {
-  const args = primitiveInputSummary(call.input ?? {}).replace(/\s+/g, " ")
-  return `${call.tool}${args ? ` ${args}` : ""}`
+/** `<tool> [key=value, ...]` on one line. With a width it is cut to that many columns and ends in an ellipsis: one long
+ * string input would otherwise fill the screen. */
+export function toolCallSummary(tool: string, input: Record<string, unknown>, width?: number) {
+  const args = primitiveInputSummary(input).replace(/\s+/g, " ")
+  const line = `${tool}${args ? ` ${args}` : ""}`
+  return width === undefined ? line : Locale.truncateWidth(line, width)
+}
+
+export function executeCallSummary(call: ExecuteCall, width?: number) {
+  return toolCallSummary(call.tool, call.input ?? {}, width)
 }
 
 export function webSearchProviderName(provider: unknown) {
@@ -67,4 +74,5 @@ export function nonEmptyToolContent<T>(content: ReadonlyArray<T> | undefined): [
   return first === undefined ? undefined : [first, ...rest]
 }
 import type { SessionMessageAssistantTool } from "@opencode/client/promise"
+import { Locale } from "./locale"
 import { isRecord } from "./record"

@@ -31,6 +31,7 @@ import { ContextStore } from "@opencode/core/acf/context/store"
 import { Session } from "@opencode/core/session"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContext } from "@opencode/core/session/context"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -72,6 +73,7 @@ const layer = Layer.unwrap(
           }),
         ),
       ),
+      SessionExecution.node.replace(SessionExecution.noopLayer),
       Snapshot.node.replace(Snapshot.noopLayer),
       ToolOutput.node.replace(outputs),
       SessionRunnerModel.node.replace(
@@ -202,7 +204,7 @@ const setup = Effect.fn(function* (source: PluginSchema.Source = ICM) {
     sessions
       .prompt({ sessionID: session.id, text: "continue", resume: false })
       .pipe(Effect.andThen(runner.drain({ sessionID: session.id, force: false })))
-  const input = { sessionID: session.id, agent: Agent.defaultID, model: run.model.ref }
+  const input = { sessionID: session.id, parentID: session.parentID, agent: Agent.defaultID, model: run.model.ref }
   const handover: ContextOwnership.Handover = (sessionID, value) =>
     ContextHandover.handover(sessionID, value).pipe(
       Effect.provideService(Database.Service, database),
@@ -598,16 +600,20 @@ it.effect("17.8 confusable: Y registers late, after its activation; nothing is h
 it.effect("17.8 confusable: Y failing on hook throws and timeouts stays managed and is never handed over", () =>
   Effect.gen(function* () {
     const f = yield* setup()
-    const started = yield* Deferred.make<void>()
-    // A successful later hook would clear the failing status (the wrapper permits recovery), so all three fail.
+    const started = { value: yield* Deferred.make<void>() }
+    // Consecutive failures of the same hooks fail the owner, without changing managed/native mode.
     f.behaviour.preRender = () => Effect.die(new Error("preRender failed"))
-    f.behaviour.project = () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+    f.behaviour.project = () => Deferred.succeed(started.value, undefined).pipe(Effect.andThen(Effect.never))
     f.behaviour.prepared = () => Effect.die(new Error("prepared failed"))
-    const pending = yield* f.prompt().pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
-    yield* Deferred.await(started)
-    yield* drain
-    yield* TestClock.adjust(HOOK_BUDGETS.project + 1)
-    expect((yield* Fiber.join(pending))._tag).toBe("Success")
+    for (const attempt of [1, 2]) {
+      const pending = yield* f.prompt().pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(started.value)
+      yield* drain
+      yield* TestClock.adjust(HOOK_BUDGETS.project + 1)
+      expect((yield* Fiber.join(pending))._tag).toBe("Success")
+      expect(f.owners.status((yield* f.store.session(f.session.id))!)).toBe(attempt === 1 ? "active" : "failing")
+      started.value = yield* Deferred.make<void>()
+    }
     const l = yield* held(f)
     expect(f.owners.status(l.state)).toBe("failing")
     // The next load resolves against the failing owner: still managed, still no boundary.
@@ -616,7 +622,7 @@ it.effect("17.8 confusable: Y failing on hook throws and timeouts stays managed 
     f.behaviour.prepared = () => Effect.void
     yield* f.prompt()
     yield* held(f)
-    expect(f.calls.preRender).toHaveLength(3)
+    expect(f.calls.preRender).toHaveLength(4)
     // A reloaded registration whose owns throws: failing again, and a failure is never a decline (17.2, :2238 (c)).
     // Later successful hooks in the same step may clear the failing status, so the durable cause is the evidence.
     f.behaviour.owns = () => Effect.die(new Error("owns failed"))
@@ -627,13 +633,13 @@ it.effect("17.8 confusable: Y failing on hook throws and timeouts stays managed 
     expect(f.calls.owns).toBeGreaterThan(asks)
     expect(f.owners.reason(f.session.id)).toContain("owns failed")
     // The session stays managed by the owner: its hooks still run, nothing is cached, owns is asked again next load.
-    expect(f.calls.preRender).toHaveLength(4)
+    expect(f.calls.preRender).toHaveLength(5)
     f.behaviour.owns = () => Effect.succeed(true)
     const again = f.calls.owns
     yield* f.prompt()
     yield* held(f)
     expect(f.calls.owns).toBeGreaterThan(again)
-    expect(f.calls.preRender).toHaveLength(5)
+    expect(f.calls.preRender).toHaveLength(6)
     expect(f.owners.status((yield* f.store.session(f.session.id))!)).toBe("active")
   }),
 )

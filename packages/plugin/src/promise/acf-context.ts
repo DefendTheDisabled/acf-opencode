@@ -8,6 +8,7 @@ export {
   CONTEXT_API_FEATURES,
   HOOK_BUDGETS,
   contains,
+  userOnly,
   lineage,
   applies,
   type Lineage,
@@ -60,11 +61,19 @@ export type {
   FloorOutcome,
   PreparedInput,
   LifecycleEvent,
+  OwnsFacts,
   ContextApiIncompatible,
   ContextOwnerMismatch,
   ContextOwnerConflict,
 } from "../effect/acf-context-types.js"
 
+/** Shared mechanism: owner policy runs at host-controlled preparation and lifecycle seams.
+ * Failures are counted per hook in this session. Two consecutive failures of a hook make it stand failed;
+ * only a success of that same hook resets its count. Any standing failed hook makes status failing.
+ * Warn-only timeouts leave counts unchanged; a returned success past budget still resets its hook's count.
+ * A returned success won the wait, possibly after synchronous work past budget; a value arriving after an
+ * asynchronous timeout has already won is ignored for status and cannot reset any count.
+ * Reconcile deliveries use lifecycle's count. Counts are runtime-only, with the registration's lifetime. */
 export interface OwnerHooks {
   /** In an owned session, Core calls preRender before every load whose primary request fires the context hook:
    * the first attempt, every later attempt (retry, continue, output limit, late round, RecoverFull, refusal),
@@ -73,15 +82,33 @@ export interface OwnerHooks {
    * Handover can take effect at any load; that load's context hook then has no preRender before it.
    * A gate-managed but unenrolled session gets none. The context hook fires for every session's primary request,
    * owned or not, so preRender is the only signal that a preparation is owned. It carries no attempt identity;
-   * the context event's assistantMessageID names the attempt. */
-  readonly preRender: (facts: Contract.PreRenderFacts) => Promise<void>
-  readonly project: (input: Contract.ProjectInput) => Promise<Contract.Projection>
-  readonly floor: (input: Contract.FloorInput) => Promise<Contract.FloorResult>
-  /** The prepared wait budget is 25 ms. A throw marks the owner failing; a timeout warns without changing status.
+   * the context event's assistantMessageID names the attempt.
+   * A throw counts as a preRender failure; two consecutive throws stand failed until preRender succeeds.
+   * A timeout only warns and leaves its count/status unchanged. */
+  readonly preRender: (facts: Contract.PreRenderFacts) => void | Promise<void>
+  /** The figure is the owner's measured claim about the size of the final request.
+   * For a primary request Core also fits the output limit to it: when `maxTokens` is still Core's default,
+   * Core replaces it with the limit this figure leaves (1% window headroom, never above the model's requested output);
+   * with a finite, positive figure and outputBudget: "separate", it instead fits to the requested output without
+   * subtracting input (see Projection.outputBudget). A hook's value and a carried fit are only lowered,
+   * and a removed limit stays removed.
+   * An under-count is the owner's responsibility: on a provider that rejects input plus output past the window
+   * it surfaces as a rejection and the late round, never as a silent overrun.
+   * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
+   * another hook's success cannot clear them, and a returned over-budget success does clear project's count. */
+  readonly project: (input: Contract.ProjectInput) => Contract.Projection | Promise<Contract.Projection>
+  /** A throw or timeout counts as a floor failure. Two consecutive failures stand failed until floor succeeds,
+   * even if project or another hook succeeds between them. A returned over-budget success resets floor's count. */
+  readonly floor: (input: Contract.FloorInput) => Contract.FloorResult | Promise<Contract.FloorResult>
+  /** The prepared wait budget is 25 ms. A throw counts as a prepared failure; two consecutive throws stand failed
+   * until prepared succeeds. A timeout only warns and leaves its count/status unchanged.
    * Core waits up to the budget before transport. The request is final and nothing prepared returns can change it,
    * so lateness costs only the wait. */
-  readonly prepared: (input: Contract.PreparedInput) => Promise<void>
-  readonly lifecycle: (event: Contract.LifecycleEvent) => Promise<void>
+  readonly prepared: (input: Contract.PreparedInput) => void | Promise<void>
+  /** A throw or timeout counts as a lifecycle failure and schedules reconcile, even before the second failure.
+   * Reconcile is another lifecycle delivery: its success resets lifecycle's count, not any other hook's count.
+   * Two consecutive failures stand failed until lifecycle succeeds; returned over-budget success also resets it. */
+  readonly lifecycle: (event: Contract.LifecycleEvent) => void | Promise<void>
 }
 export interface Registration {
   readonly dispose: () => Promise<void>
@@ -89,13 +116,24 @@ export interface Registration {
 export interface RegisterInput extends Pick<Contract.RegisterInput, "owner" | "api" | "requires" | "labels"> {
   /** Shared mechanism / host integrity: only false from this current registration is a decline. A decline
    * hands an already-enrolled session to native compaction; a throw or timeout is not a decline and is not cached.
-   * The owns wait budget is 50 ms. A throw marks the owner failing; a timeout warns without changing status.
-   * An answer returned after that budget, including synchronous work, is no answer: warning only, uncached,
-   * with no enrollment or handover. Other hooks keep their existing overrun policy.
-   * On failure an unenrolled session is managed for the gate, but is not enrolled and is retried at the next load.
+   * The owns wait budget is 50 ms. Its separate per-registration gate/failure policy is unchanged: a throw
+   * immediately makes status failing, outside OwnerHooks' two-failure counts; a timeout warns without changing
+   * status. As before, the next successful owns or OwnerHooks call clears that owns failure. Separately, an
+   * OwnerHooks success resets its own count, never another hook's. The two-failure counting does not apply to owns.
+   * In the enrollment path (no context row, no owner, or handed over), a late answer is used and cached with a warning
+   * while its registration and enrollment are current. In an enrolled session, a late answer is no answer:
+   * warning only, unchanged status, uncached; the session stays under its owner and a late decline never hands it over.
+   * On a throw or a still-pending async answer at the budget, a session with no context row or owner stays managed
+   * for the gate but is not enrolled for that load, and Core asks again next load. A handed-over session stays
+   * native until a current true. Other hooks keep their existing overrun policy.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement
-   * or when an import enrolls the session. */
-  readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref) => Promise<boolean>
+   * or when an import enrolls the session. parentID is immutable, so it does not change the answer cache key. */
+  readonly owns: (
+    session: Session.ID,
+    agent: Agent.ID,
+    model: Model.Ref,
+    facts: Contract.OwnsFacts,
+  ) => boolean | Promise<boolean>
   readonly hooks: OwnerHooks
 }
 /** Plugin ctx.context is this domain; ctx.session.context remains the distinct raw conversation reader. */

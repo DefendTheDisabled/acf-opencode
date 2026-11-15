@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Deferred, Effect, Exit, Fiber, Option, Scope } from "effect"
-import { TestClock } from "effect/testing"
+import { TestClock, TestConsole } from "effect/testing"
 import { eq } from "drizzle-orm"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -34,7 +34,8 @@ it.effect("no registered owner does not read or enroll and leaves stock mode nat
     expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
     const enrolled = yield* owners.enroll(fixture.input)
     expect(enrolled).toMatchObject({ owner: "icm", ownerSource: "icm-plugin" })
-    expect(reads.count).toBe(2)
+    // Initial read, post-callback durable currentness, then the enrolled row.
+    expect(reads.count).toBe(3)
     expect(owners.mode(enrolled, fixture.id)).toBe("managed")
   }),
 )
@@ -92,9 +93,11 @@ it.effect("incompatible absent failing and active statuses reflect registry and 
     const registration = yield* fixture.owners.register("icm", ContextFixture.registration())
     const state = yield* fixture.owners.enroll(fixture.input)
     expect(fixture.owners.status(state)).toBe("active")
-    fixture.owners.failed(fixture.id)
+    fixture.owners.failed(fixture.id, "project")
+    expect(fixture.owners.status(state)).toBe("active")
+    fixture.owners.failed(fixture.id, "project")
     expect(fixture.owners.status(state)).toBe("failing")
-    fixture.owners.succeeded(fixture.id)
+    fixture.owners.succeeded(fixture.id, "project")
     expect(fixture.owners.status(state)).toBe("active")
     yield* registration.dispose()
     expect(fixture.owners.status(state)).toBe("absent")
@@ -251,39 +254,47 @@ it.effect("owns uses the exported 50ms deadline, warns without failure, and disc
 for (const answer of [true, false])
   for (const failing of [false, true])
     it.effect(
-      `synchronous late owns ${answer} leaves status ${failing ? "failing" : "active"}, no row/cache; an in-budget answer is cached`,
+      `synchronous late owns ${answer} is used and cached before enrollment, recovering ${failing ? "failing" : "active"} status`,
       () =>
         Effect.gen(function* () {
           const fixture = yield* ContextFixture.seed()
-          const clock = { value: 0, late: true, calls: 0 }
+          const clock = { value: 0, late: true, calls: 0, failure: failing }
           yield* fixture.owners.register(
             "icm",
             ContextFixture.registration({
               owns: () =>
                 Effect.sync(() => {
                   clock.calls++
+                  if (clock.failure) {
+                    clock.failure = false
+                    throw new Error("prior owns failure")
+                  }
                   clock.value = clock.late ? 51 : 50
                   return answer
                 }),
             }),
           )
-          if (failing) fixture.owners.failed(fixture.id)
+          if (failing) {
+            expect(yield* fixture.owners.enroll(fixture.input)).toBeUndefined()
+            expect(fixture.owners.status(undefined, fixture.id)).toBe("failing")
+            clock.calls = 0
+          }
+          const reason = fixture.owners.reason(fixture.id)
           const original = Object.getOwnPropertyDescriptor(performance, "now")
           Object.defineProperty(performance, "now", { configurable: true, value: () => clock.value })
           yield* Effect.gen(function* () {
-            expect(yield* fixture.owners.enroll(fixture.input)).toBeUndefined()
-            expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
-            expect(fixture.owners.mode(undefined, fixture.id)).toBe("managed")
-            expect(fixture.owners.status(undefined, fixture.id)).toBe(failing ? "failing" : "active")
-            expect(fixture.owners.reason(fixture.id)).toBeUndefined()
-            clock.value = 0
-            clock.late = false
+            const warnings = (yield* TestConsole.logLines).length
             const state = yield* fixture.owners.enroll(fixture.input)
             expect(state?.owner).toBe(answer ? "icm" : undefined)
             expect(fixture.owners.mode(state, fixture.id)).toBe(answer ? "managed" : "native")
             expect(fixture.owners.status(state, fixture.id)).toBe("active")
+            expect(fixture.owners.reason(fixture.id)).toBe(reason)
+            expect(JSON.stringify((yield* TestConsole.logLines).slice(warnings))).toContain("hook over budget")
+            clock.value = 0
+            clock.late = false
             yield* fixture.owners.enroll(fixture.input)
-            expect(clock.calls).toBe(2)
+            yield* fixture.owners.enroll(fixture.input)
+            expect(clock.calls).toBe(1)
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {
@@ -349,13 +360,27 @@ for (const answer of ["true", "false", "throw"] as const)
           )
           const pending = yield* Effect.forkChild(fixture.owners.enroll(fixture.input))
           yield* Deferred.await(started)
-          if (replace) yield* fixture.owners.register("icm", ContextFixture.registration())
-          if (replace && answer !== "throw") fixture.owners.failed(fixture.id)
+          const replacement = { failure: answer !== "throw" }
+          if (replace)
+            yield* fixture.owners.register(
+              "icm",
+              ContextFixture.registration({
+                owns: () =>
+                  Effect.sync(() => {
+                    if (replacement.failure) {
+                      replacement.failure = false
+                      throw new Error("new registration owns failure")
+                    }
+                    return true
+                  }),
+              }),
+            )
+          if (replace && answer !== "throw") expect(yield* fixture.owners.enroll(fixture.input)).toBeUndefined()
           yield* old.dispose()
           yield* Deferred.succeed(finish, undefined)
           expect(yield* Fiber.join(pending)).toBeUndefined()
           expect(yield* fixture.store.session(fixture.id)).toBeUndefined()
-          expect(fixture.owners.mode(undefined, fixture.id)).toBe("native")
+          expect(fixture.owners.mode(undefined, fixture.id)).toBe(replace && answer !== "throw" ? "managed" : "native")
           expect(fixture.owners.status(undefined, fixture.id)).toBe(
             replace ? (answer === "throw" ? "active" : "failing") : "absent",
           )

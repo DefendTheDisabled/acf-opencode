@@ -1,6 +1,8 @@
 export * as SessionTransfer from "./transfer.js"
 
 import { SessionTransfer } from "@opencode/schema/session-transfer"
+import { userOnly } from "@opencode/plugin/effect/acf-context"
+import { SessionV1Origin } from "./v1-origin.js"
 import { Tool } from "@opencode/schema/tool"
 import { Skill } from "@opencode/schema/skill"
 import { eq } from "drizzle-orm"
@@ -261,7 +263,12 @@ function sanitize(data: Data): Data {
           }
         : undefined,
     },
-    messages: data.messages.map(sanitizeMessage),
+    messages: data.messages.map((message) => {
+      const sanitized = sanitizeMessage(message)
+      return SessionV1Origin.marked(message)
+        ? { ...sanitized, metadata: SessionV1Origin.mark(sanitized.metadata) }
+        : sanitized
+    }),
   }
 }
 
@@ -302,7 +309,7 @@ function sanitizeMessage(message: SessionMessage.Info): SessionMessage.Info {
   if (message.type === "synthetic")
     return {
       ...message,
-      metadata: meta,
+      metadata: userOnly(message) ? { ...meta, acf: { userOnly: true } } : meta,
       text: redact("synthetic", message.id, message.text),
       description:
         message.description === undefined

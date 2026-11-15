@@ -91,12 +91,17 @@ export const withoutAdmissions = (
 /** Identity of a key within a session's notices. */
 export const identity = (value: Pick<Marker, "producer" | "key">) => `${value.producer}\u0000${value.key}`
 
-/** ACF CP-ocp-075: resolve on the serving model, never the originally selected route. */
-export const policy = (model: Pick<Resolved, "notices">): NoticePolicy => ({
-  requestOnly: model.notices?.requestOnly ?? model.notices?.default ?? "allow",
-  source:
-    model.notices?.requestOnly !== undefined ? "user" : model.notices?.default !== undefined ? "plugin" : "default",
-})
+/**
+ * ACF CP-ocp-075: resolve on the serving model, never the originally selected route. CP-ocp-108: the user's setting
+ * decides; without one the ACF default is "refuse", so only the user's explicit "allow" admits request-only content. A
+ * plugin's recommendation can only make delivery stricter: its "allow" is ignored. The result is always explicit, so a
+ * reader never has to guess what an absent policy means.
+ */
+export const policy = (model: Pick<Resolved, "notices">): NoticePolicy => {
+  const user = model.notices?.requestOnly
+  if (user !== undefined) return { requestOnly: user, source: "user" }
+  return { requestOnly: "refuse", source: model.notices?.default === "refuse" ? "plugin" : "default" }
+}
 
 /** Host-only same-request notice. A reused response row must never acquire a later, preceding notice. */
 export const storeNow = (

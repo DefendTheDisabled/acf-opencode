@@ -396,6 +396,8 @@ export type WebSearchResult = { url: string; title?: string; content?: string; t
 
 export type UsageLimitsMeter = { percent: number; limited: boolean; resetsAt: number }
 
+export type UsageLimitsSubscriptionWindow = { key: "5h" | "7d"; usedPercent: number; resetAt: number }
+
 export type McpProtocol = "legacy" | "auto" | "2026-07-28"
 
 export type ConfigCompactionPercent = string
@@ -959,6 +961,14 @@ export type Project = {
   sandboxes: Array<string>
 }
 
+export type PermissionTemporary = {
+  id: PermissionID
+  rootID: SessionID
+  action: string
+  resource: string
+  time: { created: number }
+}
+
 export type PermissionRequest = {
   id: PermissionID
   sessionID: SessionID
@@ -1110,6 +1120,13 @@ export type VcsInfo = { provider?: string; branch: VcsBranch }
 export type WebSearchProvider = { id: WebSearchID; name: string }
 
 export type UsageLimitsGo = { rolling: UsageLimitsMeter; weekly: UsageLimitsMeter; monthly: UsageLimitsMeter }
+
+export type UsageLimitsSubscription = {
+  state: "ok" | "not_signed_in" | "unsupported" | "unavailable"
+  plan?: string
+  windows: Array<UsageLimitsSubscriptionWindow>
+  sampledAt: number
+}
 
 export type ConfigModelCapabilities = {
   tools?: boolean
@@ -3263,6 +3280,7 @@ export type SnapshotRefusalError = {
     | "nested_repository_boundary"
     | "gitlink_pointer"
     | "incomplete_coverage"
+    | "imported_history_files"
     | "baseline_unavailable"
     | "saved_authority_unavailable"
     | "unresolved_marker"
@@ -4704,11 +4722,19 @@ export type PermissionGetOutput = { data: PermissionRequest }["data"]
 export type PermissionReplyInput = {
   readonly sessionID: string
   readonly requestID: string
-  readonly decision: "once" | "always" | "reject"
+  readonly decision: ("once" | "always" | "reject") | "session"
   readonly message?: string | undefined
 }
 
 export type PermissionReplyOutput = void
+
+export type ExperimentalPermissionTemporaryListInput = { readonly sessionID: string }
+
+export type ExperimentalPermissionTemporaryListOutput = { data: Array<PermissionTemporary> }["data"]
+
+export type ExperimentalPermissionTemporaryRemoveInput = { readonly sessionID: string; readonly id: string }
+
+export type ExperimentalPermissionTemporaryRemoveOutput = { data: boolean }["data"]
 
 export type FileReadInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
@@ -5283,6 +5309,14 @@ export type ExperimentalUsageLimitsInput = {
 
 export type ExperimentalUsageLimitsOutput = { location: LocationPublicRef; data: UsageLimitsInfo | null }
 
+export type ExperimentalUsageSubscriptionInput = {
+  readonly providerID: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly refresh?: boolean | undefined
+}
+
+export type ExperimentalUsageSubscriptionOutput = { location: LocationPublicRef; data: UsageLimitsSubscription }
+
 export type ConfigGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
 export type ConfigGetOutput = Array<ConfigEntry>
@@ -5416,6 +5450,18 @@ export type McpClientTokenInput = ExperimentalMcpClientTokenInput
 /** @deprecated Use `ExperimentalMcpClientTokenOutput`. Removed in the next minor. */
 export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
 
+/** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
+export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryListOutput`. Removed in the next minor. */
+export type PermissionTemporaryListOutput = ExperimentalPermissionTemporaryListOutput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryRemoveInput`. Removed in the next minor. */
+export type PermissionTemporaryRemoveInput = ExperimentalPermissionTemporaryRemoveInput
+
+/** @deprecated Use `ExperimentalPermissionTemporaryRemoveOutput`. Removed in the next minor. */
+export type PermissionTemporaryRemoveOutput = ExperimentalPermissionTemporaryRemoveOutput
+
 /** @deprecated Use `ExperimentalFileWriteInput`. Removed in the next minor. */
 export type FileWriteInput = ExperimentalFileWriteInput
 
@@ -5442,6 +5488,12 @@ export type UsageLimitsInput = ExperimentalUsageLimitsInput
 
 /** @deprecated Use `ExperimentalUsageLimitsOutput`. Removed in the next minor. */
 export type UsageLimitsOutput = ExperimentalUsageLimitsOutput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionInput`. Removed in the next minor. */
+export type UsageSubscriptionInput = ExperimentalUsageSubscriptionInput
+
+/** @deprecated Use `ExperimentalUsageSubscriptionOutput`. Removed in the next minor. */
+export type UsageSubscriptionOutput = ExperimentalUsageSubscriptionOutput
 
 /** @deprecated Use `ExperimentalConfigUpdateInput`. Removed in the next minor. */
 export type ConfigUpdateInput = ExperimentalConfigUpdateInput

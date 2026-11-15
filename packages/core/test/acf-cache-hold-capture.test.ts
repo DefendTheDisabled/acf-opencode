@@ -286,7 +286,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
     }),
   )
 
-  it.effect("off retains nothing; refusal and auxiliary requests never capture", () =>
+  it.effect("off retains nothing; auxiliary requests never capture", () =>
     Effect.gen(function* () {
       const off = yield* CacheHold.make()
       const current = yield* setup
@@ -298,7 +298,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
           }),
         )
       const attempt = yield* current.holds.acquire(current.root.id)
-      for (const kind of ["primary", "generate", "compaction", "title"] as const) {
+      for (const kind of ["generate", "compaction", "title"] as const) {
         const prepared = yield* current.requests[kind]({
           session: current.root,
           agent: Agent.ID.make("build"),
@@ -311,7 +311,6 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
             ],
             execute: () => Effect.succeed({ content: [] }),
           },
-          notices: kind === "primary" ? { requestOnly: "refuse", source: "user" } : undefined,
           cacheHold: attempt,
         })
         yield* LLMClient.generate(prepared.request, prepared.options).pipe(Effect.provide(current.response()))
@@ -319,7 +318,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
       }
       expect(off.stats()).toEqual({ captures: 0, pending: 0 })
       yield* TestClock.adjust("1 hour")
-      expect(current.sent).toHaveLength(4)
+      expect(current.sent).toHaveLength(3)
     }),
   )
 

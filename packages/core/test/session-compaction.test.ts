@@ -1241,8 +1241,16 @@ for (const status of ["active", "failing", "incompatible", "absent"] as const)
       yield* storeMessages(session.id, history.near)
       const owners = yield* ContextOwners.Service
       const registration = yield* owners.register("icm", ContextFixture.registration())
-      yield* owners.enroll({ sessionID: session.id, agent: Agent.defaultID, model: resolved.ref })
-      if (status === "failing") owners.failed(session.id)
+      yield* owners.enroll({
+        sessionID: session.id,
+        parentID: session.parentID,
+        agent: Agent.defaultID,
+        model: resolved.ref,
+      })
+      if (status === "failing") {
+        owners.failed(session.id, "project")
+        owners.failed(session.id, "project")
+      }
       if (status === "absent") yield* registration.dispose()
       if (status === "incompatible")
         yield* (yield* Database.Service).db

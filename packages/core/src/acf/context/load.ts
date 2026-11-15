@@ -4,7 +4,7 @@ import { Effect } from "effect"
 import { desc, eq, sql } from "drizzle-orm"
 import type { Session } from "@opencode/schema/session"
 import type { PresentedMessage, Population, SeqInterval, StoredRow } from "@opencode/plugin/effect/acf-context"
-import { SessionMessageTable } from "../../session/sql.js"
+import { SessionMessageTable, SessionMessageUserOnly } from "../../session/sql.js"
 import type { Database } from "../../database/database.js"
 import type { SessionStored } from "../../session/stored.js"
 import type { ItemPositions } from "./identity.js"
@@ -18,7 +18,7 @@ import { ContextSelection } from "./selection.js"
 import { ContextOrdinals } from "./ordinals.js"
 import { ContextIdentity } from "./identity.js"
 import { plan } from "./labels.js"
-import { CONTEXT_API_VERSION } from "@opencode/plugin/effect/acf-context"
+import { CONTEXT_API_VERSION, userOnly } from "@opencode/plugin/effect/acf-context"
 
 export type RecentRow = { readonly seq: number; readonly message: StoredRow["message"] | SessionStored.User }
 export interface Presentation {
@@ -88,9 +88,10 @@ export const build = Effect.fn("ContextLoad.build")(function* (
   const tail = yield* db
     .select({
       seq: SessionMessageTable.seq,
-      settled: sql<number | null>`(SELECT m.seq FROM session_message AS m
-        WHERE m.session_id=${sessionID} AND (m.type<>'assistant' OR json_extract(m.data,'$.time.completed') IS NOT NULL)
-        ORDER BY m.seq DESC LIMIT 1)`,
+      settled: sql<number | null>`(SELECT ${SessionMessageTable.seq} FROM ${SessionMessageTable}
+        WHERE ${SessionMessageTable.session_id}=${sessionID} AND NOT ${SessionMessageUserOnly}
+        AND (${SessionMessageTable.type}<>'assistant' OR json_extract(${SessionMessageTable.data},'$.time.completed') IS NOT NULL)
+        ORDER BY ${SessionMessageTable.seq} DESC LIMIT 1)`,
     })
     .from(SessionMessageTable)
     .where(eq(SessionMessageTable.session_id, sessionID))
@@ -103,7 +104,7 @@ export const build = Effect.fn("ContextLoad.build")(function* (
   const clock: {
     population: Population
     intervals: readonly SeqInterval[]
-    skipped: readonly Pick<ContextOrdinals.RowKey, "seq" | "type">[]
+    skipped: readonly Pick<ContextOrdinals.RowKey, "seq" | "type" | "userOnly">[]
   } = {
     population: { boundary: 0, skipped: [] },
     intervals: [],
@@ -160,7 +161,11 @@ export const build = Effect.fn("ContextLoad.build")(function* (
     observe: (boundary, rows, shown) => {
       const seqs = new Set(shown.map((row) => row.seq))
       const skipped = rows.filter((row) => !seqs.has(row.seq))
-      clock.skipped = skipped.map((row) => ({ seq: row.seq, type: row.message.type }))
+      clock.skipped = skipped.map((row) => ({
+        seq: row.seq,
+        type: row.message.type,
+        ...(userOnly(row.message) ? { userOnly: true as const } : {}),
+      }))
       clock.population = {
         ...clock.population,
         boundary,
@@ -184,7 +189,12 @@ export const build = Effect.fn("ContextLoad.build")(function* (
         (yield* ContextOrdinals.resolve(
           db,
           sessionID,
-          rows.map((row) => ({ id: row.message.id, type: row.message.type, seq: row.seq })),
+          rows.map((row) => ({
+            id: row.message.id,
+            type: row.message.type,
+            seq: row.seq,
+            ...(userOnly(row.message) ? { userOnly: true as const } : {}),
+          })),
           { intervals: clock.intervals, skipped: clock.skipped },
         )))
       : new Map<StoredRow["message"]["id"], number | undefined>()

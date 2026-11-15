@@ -93,6 +93,10 @@ const permissionLayer = Layer.succeed(
     assertNotDenied: () => Effect.void,
     allows: () => Effect.succeed(false),
     reply: () => Effect.void,
+    temporary: {
+      list: () => Effect.die("unexpected temporary.list"),
+      remove: () => Effect.die("unexpected temporary.remove"),
+    },
     get: () => Effect.succeed(undefined),
     forSession: () => Effect.succeed([]),
     list: () => Effect.succeed([]),

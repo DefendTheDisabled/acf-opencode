@@ -70,7 +70,8 @@ export interface SessionRequest {
   options: SessionRequestOptions
 }
 
-/** ACF CP-ocp-075: policy for the request's serving model, not the session's original selection. */
+/** ACF CP-ocp-075: policy for the request's serving model, not the session's original selection. CP-ocp-108: "refuse"
+ * unless the user's setting says "allow"; a plugin recommendation can only make it stricter. Always explicit. */
 export interface NoticePolicy {
   readonly requestOnly: "allow" | "refuse"
   readonly source: "user" | "plugin" | "default"
@@ -308,6 +309,10 @@ export type SessionDomain = Pick<
   | "context"
 > &
   Pick<ExperimentalSessionApi<unknown>, "wait" | "instructions"> & {
+    /** ACF Q-AT: a nonwaking, user-only chat receipt. No input, caller metadata, dedupe or context commit. Absent on stock hosts. */
+    readonly note?: (
+      input: typeof SessionInput.Note.Type,
+    ) => Effect.Effect<typeof SessionInput.NoteResult.Type, unknown>
     /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
     readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
     /** ACF S14: atomic whole-history baseline or changed rows in stored seq order. Feature-detect on stock hosts.

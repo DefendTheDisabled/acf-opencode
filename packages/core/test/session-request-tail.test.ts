@@ -29,16 +29,20 @@ const session = Session.Info.make({
   time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
   location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
 })
-const model = SessionRunnerModel.resolved(
-  AnthropicMessages.route
-    .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
-    .model({ id: "claude-sonnet-4-5", provider: "anthropic" }),
-  {
-    capabilities: { tools: true, input: ["text"], output: ["text"] },
-    cost: [],
-    limit: { context: 200_000, output: 32_000 },
-  },
-)
+// CP-ocp-108: request tails are the request-only (allow) path, which a model now opts in to; refusing cases override.
+const model = {
+  ...SessionRunnerModel.resolved(
+    AnthropicMessages.route
+      .with({ endpoint: { baseURL: "https://api.anthropic.test/v1/" }, auth: Auth.header("x-api-key", "test") })
+      .model({ id: "claude-sonnet-4-5", provider: "anthropic" }),
+    {
+      capabilities: { tools: true, input: ["text"], output: ["text"] },
+      cost: [],
+      limit: { context: 200_000, output: 32_000 },
+    },
+  ),
+  notices: { requestOnly: "allow" as const },
+}
 const transport = SessionModelTransport.Service.of({
   bind: () => ({ execute: () => Effect.die("unused WebSocket execution") }),
   close: () => Effect.void,

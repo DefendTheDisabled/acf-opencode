@@ -235,7 +235,10 @@ for (const name of ["preRender", "project", "floor", "prepared"] as const)
     it.effect(`Q-AN ${name} timeout preserves only observation-hook status from ${status}; throws still fail`, () =>
       Effect.gen(function* () {
         const f = yield* setup()
-        if (status === "failing") f.owners.failed(f.id)
+        if (status === "failing") {
+          f.owners.failed(f.id, name)
+          f.owners.failed(f.id, name)
+        }
         const before = (yield* TestConsole.logLines).length
         const fiber = yield* f.hooks
           .call(f.state, name, () => Effect.never)
@@ -243,7 +246,7 @@ for (const name of ["preRender", "project", "floor", "prepared"] as const)
         yield* drain
         yield* TestClock.adjust(HOOK_BUDGETS[name] + 1)
         expect(Option.isNone(yield* Fiber.join(fiber))).toBe(true)
-        expect(f.owners.status(f.state)).toBe(name === "preRender" || name === "prepared" ? status : "failing")
+        expect(f.owners.status(f.state)).toBe(status)
         const warning = (yield* TestConsole.logLines)
           .slice(before)
           .map((line) => JSON.stringify(line))
@@ -251,13 +254,17 @@ for (const name of ["preRender", "project", "floor", "prepared"] as const)
         expect(warning).toContain("context-owner hook unavailable")
         expect(warning).toContain(name)
         expect(Option.isNone(yield* f.hooks.call(f.state, name, () => Effect.die("throw")))).toBe(true)
+        expect(f.owners.status(f.state)).toBe(
+          status === "active" && (name === "preRender" || name === "prepared") ? "active" : "failing",
+        )
+        expect(Option.isNone(yield* f.hooks.call(f.state, name, () => Effect.die("throw")))).toBe(true)
         expect(f.owners.status(f.state)).toBe("failing")
         expect(Option.isSome(yield* f.hooks.call(f.state, name, () => Effect.void))).toBe(true)
         expect(f.owners.status(f.state)).toBe("active")
       }),
     )
 
-it.effect("an overrunning preRender stores no inactive notice, while a throwing preRender does", () =>
+it.effect("an overrunning or transient preRender stores no inactive notice, while two throws do", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     yield* f.commit({
@@ -271,6 +278,9 @@ it.effect("an overrunning preRender stores no inactive notice, while a throwing 
     yield* drain
     yield* TestClock.adjust(51)
     yield* Fiber.join(fiber)
+    expect(f.owners.status(state)).toBe("active")
+    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("skipped")
+    yield* f.hooks.call(state, "preRender", () => Effect.die("owner throw"))
     expect(f.owners.status(state)).toBe("active")
     expect((yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })).status).toBe("skipped")
     yield* f.hooks.call(state, "preRender", () => Effect.die("owner throw"))

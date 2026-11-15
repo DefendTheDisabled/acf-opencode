@@ -11,12 +11,12 @@ const root = "ses_root0000AAAAAAAA"
 const child = "ses_child000BBBBBBBB"
 const model = { providerID: "provider", id: "model" }
 
-function info(id: string, title: string, parentID?: string, idle?: number) {
+function info(id: string, title: string, parentID?: string, idle?: number, agent = parentID ? "general" : undefined) {
   return {
     id,
     title,
     parentID,
-    agent: parentID ? "general" : undefined,
+    agent,
     projectID: "proj_test",
     location: { directory: "/tmp/opencode" },
     cost: 0,
@@ -88,6 +88,8 @@ async function open(input: {
   page?: number
   running?: boolean
   idle?: number
+  /** The agent the child's session info carries; "general" when absent. */
+  childAgent?: string
   width?: number
 }) {
   const requests: string[] = []
@@ -104,7 +106,7 @@ async function open(input: {
     fetch: (url) => {
       if (url.pathname === "/api/session") {
         const parent = url.searchParams.get("parentID")
-        const all = [info(root, "Root work"), info(child, "Inspect the cache", root, input.idle)]
+        const all = [info(root, "Root work"), info(child, "Inspect the cache", root, input.idle, input.childAgent)]
         return json({
           data: all.filter((item) => (item.parentID ?? null) === (parent === "null" ? null : parent)),
           cursor: {},
@@ -115,7 +117,7 @@ async function open(input: {
       if (url.pathname === `/api/session/${root}`) return json({ data: info(root, "Root work") })
       if (url.pathname === `/api/session/${child}`) {
         infos.push(url.pathname)
-        return json({ data: info(child, "Inspect the cache", root, input.idle) })
+        return json({ data: info(child, "Inspect the cache", root, input.idle, input.childAgent) })
       }
       if (url.pathname === `/api/session/${root}/message`)
         return json({ data: [...input.rootMessages].reverse(), cursor: {} })
@@ -524,4 +526,81 @@ test("a subagent created while the window is open needs no message request: the 
   const frame = await app.waitForFrame((frame) => rows(frame).status.includes("↳ 0 toolcalls"))
   expect(rows(frame).status.trim()).toBe("↳ 0 toolcalls")
   expect(requests).toHaveLength(0)
+})
+
+// A resumed subagent's row reads as a new call's does, "<Agent> Subagent — <description>"; only the ↳ icon marks it.
+// The agent is the call's `agent`, else its `subagent_type`, else (a call that left both out) the resumed session's
+// own once its info is loaded, else General.
+
+/** A finished call to `child` as the transcript stores it. `input` is all it carries besides a description and a
+ * prompt; a `sessionID` in it makes the call a continuation. */
+function resumed(description: string, input: Record<string, unknown>, id = "a") {
+  const message = card("completed", description)
+  message.id = `msg_root_${id}`
+  message.content[0]!.id = `call_${id}`
+  ;(message.content[0]!.state as { input: Record<string, unknown> }).input = { description, prompt: "Look", ...input }
+  return message
+}
+
+const childWork = [user("msg_child_u", 3), assistant("msg_child_a", [tool("t1", "read", { path: "a" }, 4)], 4)]
+
+for (const key of ["agent", "subagent_type"] as const) {
+  test(`a continuation reads like a new call: its agent, then Subagent (${key})`, async () => {
+    const description = "Resume, agent named"
+    const { app } = await open({
+      config: tree,
+      rootMessages: [
+        user("msg_root_u", 1),
+        // The child's own agent is "general": the call's name wins over it.
+        resumed(description, { [key]: "explore", sessionID: child, async: true, model: "provider/model#high" }),
+      ],
+      childMessages: childWork,
+      idle: 5_000,
+    })
+    const frame = await app.waitForFrame((frame) => rows(frame, description).status.includes("↳ 1 toolcall"))
+    // The ↳ icon, the model suffix and the Async badge stay as they were; nothing else marks a continuation.
+    expect(rows(frame, description).title).toContain("↳ Explore Subagent — Resume, agent named · provider/model (high)")
+    expect(rows(frame, description).title).toContain("Async")
+    expect(rows(frame, description).title).not.toContain("Continue")
+  })
+}
+
+test("a continuation that leaves its agent out takes the resumed session's, unless the call failed", async () => {
+  const failed = resumed("Resume, call failed", { sessionID: child }, "b")
+  failed.content[0]!.state = {
+    status: "error",
+    input: { description: "Resume, call failed", prompt: "Look", sessionID: child },
+    error: { type: "tool", message: "aborted" },
+  } as never
+  const { app } = await open({
+    config: tree,
+    rootMessages: [user("msg_root_u", 1), resumed("Resume, agent left out", { sessionID: child }), failed],
+    childMessages: childWork,
+    // Not "general": that is also what a row with no agent at all shows.
+    childAgent: "explore",
+    idle: 5_000,
+  })
+  const frame = await app.waitForFrame((frame) => rows(frame, "Resume, agent left out").status.includes("↳ 1 toolcall"))
+  expect(rows(frame, "Resume, agent left out").title).toContain("↳ Explore Subagent — Resume, agent left out")
+  // That card shows the child's info is loaded. A failed call may name an unrelated session, so it borrows nothing.
+  expect(rows(frame, "Resume, call failed").title).toContain("General Subagent — Resume, call failed")
+  expect(rows(frame, "Resume, call failed").title).not.toContain("Explore")
+})
+
+test("a new call keeps its title: its agent, else General, never its session's", async () => {
+  const { app } = await open({
+    config: tree,
+    rootMessages: [
+      user("msg_root_u", 1),
+      resumed("New call, agent named", { agent: "explore" }),
+      resumed("New call, no agent", {}, "b"),
+    ],
+    childMessages: childWork,
+    // Only a continuation falls back to its session's agent.
+    childAgent: "review",
+    idle: 5_000,
+  })
+  const frame = await app.waitForFrame((frame) => rows(frame, "New call, no agent").status.includes("↳ 1 toolcall"))
+  expect(rows(frame, "New call, agent named").title).toContain("✓ Explore Subagent — New call, agent named")
+  expect(rows(frame, "New call, no agent").title).toContain("✓ General Subagent — New call, no agent")
 })

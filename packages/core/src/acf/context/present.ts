@@ -9,6 +9,7 @@ import type {
 import {
   applies,
   contains,
+  userOnly,
   lineage,
   type Lineage,
   type LineageEntry,
@@ -137,7 +138,11 @@ export function present(
   const source = ordered
     .filter((row) => {
       while (sweep.index < omissions.length && omissions[sweep.index]!.hi < row.seq) sweep.index++
-      return contains([population], row.seq) && !(omissions[sweep.index] && omissions[sweep.index]!.lo <= row.seq)
+      return (
+        !userOnly(row.message) &&
+        contains([population], row.seq) &&
+        !(omissions[sweep.index] && omissions[sweep.index]!.lo <= row.seq)
+      )
     })
     .map((row) => strip(row, options))
   const changed = source.flatMap((row): StoredRow[] => {

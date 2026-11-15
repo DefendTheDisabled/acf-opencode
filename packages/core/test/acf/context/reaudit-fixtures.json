@@ -1,18 +1,159 @@
 {
   "source": {
     "commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
-    "contract": "CP-ocp-097 v0.28 (8bd9b2b4), Q-AJ2: revert reports dropped waiting synthetic IDs; preserves v0.26 N-1 and earlier unit/presentation semantics",
+    "contract": "CP-ocp-097 v0.73 Q-AT (440c1cef), F-1 follow-up to e492: globally unique shared-pool seqs/IDs; described user-only synthetics and U/A/N. All170 pre-QAT case bytes and original62 stored rows stay unchanged",
     "producers": [
       "packages/core/src/session/message-updater.ts:176-187,247-289,427-475",
       "packages/core/src/session/projector.ts:189-256,738-748",
       "packages/core/src/session/prompt.ts:58-85",
       "packages/core/src/session/runner/step.ts:62-63,205-225; message-updater.ts:276-294,382-403",
       "packages/plugin/src/effect/session.ts:48-58; packages/core/src/session/compaction.ts:863",
-      "packages/core/src/session/history.ts:35-88,210-223"
+      "packages/core/src/session/history.ts:35-88,210-223",
+      "packages/schema/src/session-message.ts:93-99; packages/schema/src/session-event.ts:284-293; message-updater.ts:165-174 (described synthetics with metadata),247-258 (empty started assistant)"
     ],
-    "note": "Synthetic producer-supported projections, decoded through the real stored-row schema. The malformed native array is an intentional compaction-hook negative. Its fixture-only structural check is compared to the actual AI codec by the outer instrument."
+    "note": "Synthetic producer-supported projections, decoded through the real stored-row schema. msg_note_* groups QAT fixtures, including ordinary synthetics/users and an in-progress assistant; names never classify notes. The malformed native array is an intentional compaction-hook negative. Its structural check is compared to the actual AI codec by the outer instrument."
   },
   "rows": [
+    {
+      "seq": 32,
+      "message": {
+        "id": "msg_note_plain",
+        "type": "synthetic",
+        "description": "Ordinary synthetic",
+        "text": "unmarked synthetic must still count",
+        "time": { "created": 32 }
+      }
+    },
+    {
+      "seq": 38,
+      "message": {
+        "id": "msg_note_numeric",
+        "type": "synthetic",
+        "description": "Ordinary numeric mark",
+        "text": "numeric one is not a user-only mark",
+        "metadata": { "acf": { "userOnly": 1 } },
+        "time": { "created": 38 }
+      }
+    },
+    {
+      "seq": 39,
+      "message": {
+        "id": "msg_note_string",
+        "type": "synthetic",
+        "description": "Ordinary string mark",
+        "text": "string true is not a user-only mark",
+        "metadata": { "acf": { "userOnly": "true" } },
+        "time": { "created": 39 }
+      }
+    },
+    {
+      "seq": 41,
+      "message": {
+        "id": "msg_note_marked_user",
+        "type": "user",
+        "text": "a user remains numbered despite the same metadata bit",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 41 }
+      }
+    },
+    {
+      "seq": 20,
+      "message": {
+        "id": "msg_note_prefix",
+        "type": "synthetic",
+        "description": "User-only receipt",
+        "text": "QAT receipt before the first shown row",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 20 }
+      }
+    },
+    {
+      "seq": 42,
+      "message": {
+        "id": "msg_note_gap",
+        "type": "synthetic",
+        "description": "User-only receipt",
+        "text": "QAT receipt in an omitted gap",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 42 }
+      }
+    },
+    {
+      "seq": 34,
+      "message": {
+        "id": "msg_note_between",
+        "type": "synthetic",
+        "description": "User-only receipt",
+        "text": "QAT receipt between shown rows",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 34 }
+      }
+    },
+    {
+      "seq": 55,
+      "message": {
+        "id": "msg_note_skipped",
+        "type": "synthetic",
+        "description": "User-only receipt",
+        "text": "QAT receipt beside upstream-skipped rows",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 55 }
+      }
+    },
+    {
+      "seq": 45,
+      "message": {
+        "id": "msg_note_import_before",
+        "type": "synthetic",
+        "description": "Imported ICM receipt",
+        "text": "QAT frozen-map receipt before the imported cut",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 45 }
+      }
+    },
+    {
+      "seq": 105,
+      "message": {
+        "id": "msg_note_import_after",
+        "type": "synthetic",
+        "description": "User-only receipt",
+        "text": "QAT receipt after the imported cut",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 105 }
+      }
+    },
+    {
+      "seq": 122,
+      "message": {
+        "id": "msg_note_step",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [],
+        "time": { "created": 122 }
+      }
+    },
+    {
+      "seq": 134,
+      "message": {
+        "id": "msg_note_tail",
+        "type": "synthetic",
+        "description": "User-only receipt",
+        "text": "QAT receipt after the in-progress assistant",
+        "metadata": { "acf": { "userOnly": true } },
+        "time": { "created": 134 }
+      }
+    },
+    {
+      "seq": 150,
+      "message": {
+        "id": "msg_note_following",
+        "type": "synthetic",
+        "description": "Ordinary notification",
+        "text": "ordinary visible synthetic after the notes",
+        "time": { "created": 150 }
+      }
+    },
     {
       "seq": 37,
       "message": {
@@ -5675,17 +5816,25 @@
       ]
     },
     {
-      "name": "part2-synchronous-late-owns-false-is-not-a-decline-or-cached-answer",
+      "name": "qar-late-synchronous-decline-before-enrollment-is-cached",
       "slice": "Part2",
       "enroll": false,
       "rows": ["msg_user", "msg_tools"],
       "steps": [
         { "op": "configure", "input": { "owns": "overrun-false" } },
         { "op": "enroll", "expect": false },
-        { "op": "status", "expect": { "enrolled": false, "mode": "managed", "status": "active" } },
+        { "op": "status", "expect": { "enrolled": false, "mode": "native", "status": "active" } },
         { "op": "enrollment", "input": { "phase": "absent" } },
-        { "op": "enroll", "expect": true },
-        { "op": "status", "expect": { "enrolled": true, "mode": "managed", "status": "active" } },
+        { "op": "enroll", "expect": false },
+        { "op": "status", "expect": { "enrolled": false, "mode": "native", "status": "active" } },
+        { "op": "enrollment", "input": { "phase": "absent" } }
+      ]
+    },
+    {
+      "name": "qar-late-synchronous-decline-after-enrollment-is-discarded",
+      "slice": "Part2",
+      "rows": ["msg_user", "msg_tools"],
+      "steps": [
         { "op": "enrollment", "input": { "phase": "current" } },
         { "op": "configure", "input": { "owns": "overrun-false" } },
         { "op": "enroll", "expect": false },
@@ -5698,6 +5847,633 @@
         { "op": "enroll", "expect": false },
         { "op": "status", "expect": { "enrolled": true, "mode": "native" } },
         { "op": "enrollment", "input": { "phase": "same" } }
+      ]
+    },
+    {
+      "name": "qat-omit-spanning-note-is-transparent",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_note_prefix", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "transparent", "intervals": [{ "lo": 1, "hi": 20 }] }]
+          },
+          "expect": { "ok": true, "normalized": [] }
+        },
+        {
+          "op": "view",
+          "bodies": true,
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 0 },
+              { "id": "msg_note_prefix", "userOnly": true, "keepOnly": false, "ordinal": "absent" },
+              { "id": "msg_tail", "ordinal": 1 }
+            ],
+            "records": [{ "record": { "intervals": [{ "lo": 1, "hi": 20 }] } }],
+            "commits": [{ "normalized": [] }]
+          }
+        },
+        { "op": "present", "expect": { "rows": [{ "id": "msg_tail" }], "labels": [{ "messageID": "msg_tail" }] } }
+      ]
+    },
+    {
+      "name": "qat-unit-and-explicit-keep-cannot-give-a-note-a-slot",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_note_prefix", "msg_tail"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "msg_user" }, { "id": "msg_tail" }],
+            "labels": [{ "messageID": "msg_user" }, { "messageID": "msg_tail" }]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "qat-unit", "anchor": "msg_tail", "text": "covered" },
+              {
+                "kind": "omit",
+                "id": "qat-span",
+                "unit": "qat-unit",
+                "intervals": [{ "lo": 1, "hi": 20 }],
+                "keep": ["msg_note_prefix"]
+              }
+            ]
+          },
+          "expect": { "ok": true, "normalized": [] }
+        },
+        {
+          "op": "view",
+          "bodies": true,
+          "expect": {
+            "records": [{ "id": "qat-unit" }, { "id": "qat-span", "record": { "keep": ["msg_note_prefix"] } }]
+          }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "ctx_qat-unit" }, { "id": "msg_tail" }],
+            "labels": [{ "messageID": "msg_tail" }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-prefix-note-preserves-the-first-shown-number",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_text", "msg_note_prefix", "msg_between"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "prefix", "intervals": [{ "lo": 1, "hi": 20 }] }]
+          },
+          "expect": { "ok": true, "normalized": [] }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "local",
+          "expect": { "rows": [{ "id": "msg_between", "ordinal": 2 }] }
+        }
+      ]
+    },
+    {
+      "name": "qat-omitted-gap-note-preserves-both-visible-numbers",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_text", "msg_note_gap", "msg_between"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "gap", "intervals": [{ "lo": 2, "hi": 43 }] }]
+          },
+          "expect": { "ok": true, "normalized": [] }
+        },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 0 },
+              { "id": "msg_text", "ordinal": 1 },
+              { "id": "msg_note_gap", "ordinal": "absent" },
+              { "id": "msg_between", "ordinal": 2 }
+            ]
+          }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "msg_user" }, { "id": "msg_between" }],
+            "labels": [{ "messageID": "msg_user" }, { "messageID": "msg_between" }]
+          }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "local",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 0 },
+              { "id": "msg_between", "ordinal": 2 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-between-shown-note-has-no-number-or-label-only-product",
+      "slice": "QAT",
+      "rows": ["msg_text", "msg_note_between", "msg_usage"],
+      "steps": [
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_text", "ordinal": 0 },
+              { "id": "msg_note_between", "userOnly": true, "ordinal": "absent" },
+              { "id": "msg_usage", "ordinal": 1 }
+            ]
+          }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "msg_text" }, { "id": "msg_usage" }],
+            "labels": [{ "messageID": "msg_text" }, { "messageID": "msg_usage" }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-note-beside-upstream-skipped-rows-does-not-redefine-skipped",
+      "slice": "QAT",
+      "rows": [
+        "msg_summary",
+        "msg_between_system",
+        "msg_note_skipped",
+        "msg_between",
+        "msg_native",
+        "msg_unit_after",
+        "msg_appended"
+      ],
+      "steps": [
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_summary", "ordinal": 0 },
+              { "id": "msg_between_system", "ordinal": "absent" },
+              { "id": "msg_note_skipped", "ordinal": "absent" },
+              { "id": "msg_between", "ordinal": 1 },
+              { "id": "msg_native", "ordinal": 2 },
+              { "id": "msg_unit_after", "ordinal": 3 },
+              { "id": "msg_appended", "ordinal": 4 }
+            ]
+          }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": { "id": "b", "providerID": "test" },
+          "expect": {
+            "population": { "boundary": 40, "skipped": [50, 90] },
+            "rows": [
+              { "id": "msg_summary", "ordinal": 0 },
+              { "id": "msg_between", "ordinal": 1 },
+              { "id": "msg_unit_after", "ordinal": 3 },
+              { "id": "msg_appended", "ordinal": 4 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-notes-before-and-after-import-cut-preserve-the-frozen-map",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_text", "msg_note_prefix", "msg_note_import_before", "msg_unit_after", "msg_appended"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "import", "anchor": "msg_appended" },
+            "records": [],
+            "groups": [],
+            "labelMap": [
+              { "messageID": "msg_user", "ordinal": 10 },
+              { "messageID": "msg_note_import_before", "ordinal": 90 },
+              { "messageID": "msg_unit_after", "ordinal": 20 }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "append", "id": "msg_note_import_after" },
+        { "op": "append", "id": "msg_note_following" },
+        { "op": "restart" },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 10 },
+              { "id": "msg_text", "ordinal": "absent" },
+              { "id": "msg_note_prefix", "ordinal": "absent" },
+              { "id": "msg_note_import_before", "ordinal": "absent" },
+              { "id": "msg_unit_after", "ordinal": 20 },
+              { "id": "msg_appended", "ordinal": 91 },
+              { "id": "msg_note_import_after", "ordinal": "absent" },
+              { "id": "msg_note_following", "ordinal": 92 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-fork-keeps-raw-note-mark-numbers-and-whole-coverage-units",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_text", "msg_note_between", "msg_usage"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "fork-unit", "anchor": "msg_usage", "text": "covered" },
+              { "kind": "omit", "id": "fork-span", "unit": "fork-unit", "intervals": [{ "lo": 1, "hi": 34 }] }
+            ]
+          },
+          "expect": { "ok": true, "normalized": [] }
+        },
+        { "op": "fork", "input": { "sessionID": "ses_qat", "eventID": "evt_qat", "through": 37 } },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_qat_1", "ordinal": 0 },
+              { "id": "msg_qat_2", "ordinal": 1 },
+              { "id": "msg_qat_34", "userOnly": true, "keepOnly": false, "ordinal": "absent" },
+              { "id": "msg_qat_37", "ordinal": 2 }
+            ],
+            "records": [{ "id": "fork-unit" }, { "id": "fork-span" }]
+          }
+        },
+        {
+          "op": "bodies",
+          "ids": ["msg_qat_34"],
+          "expect": [
+            {
+              "id": "msg_qat_34",
+              "metadata": { "acf": { "userOnly": true } },
+              "text": "QAT receipt between shown rows"
+            }
+          ]
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [{ "id": "ctx_fork-unit" }, { "id": "msg_qat_37" }],
+            "labels": [{ "messageID": "msg_qat_37" }]
+          }
+        },
+        { "op": "fork", "input": { "sessionID": "ses_qat_before", "eventID": "evt_qat_before", "through": 34 } },
+        {
+          "op": "view",
+          "expect": {
+            "records": [],
+            "rows": [
+              { "id": "msg_qat_before_1", "ordinal": 0 },
+              { "id": "msg_qat_before_2", "ordinal": 1 },
+              { "id": "msg_qat_before_34", "userOnly": true, "ordinal": "absent" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-U-A-N-binds-U-for-preparation-operator-and-floor-then-completed-A",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_note_step", "msg_note_tail"],
+      "steps": [
+        { "op": "bind", "id": "msg_user" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "preparation" },
+            "records": [{ "kind": "carrier", "id": "qat-preparation", "anchor": "msg_user", "text": "preparation" }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "qat-operator", "anchor": "msg_user", "text": "operator" }]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "floor",
+          "input": {
+            "commit": { "records": [{ "kind": "carrier", "id": "qat-floor", "anchor": "msg_user", "text": "floor" }] }
+          },
+          "expect": { "accepted": 1 }
+        },
+        { "op": "prepared", "id": "msg_note_step", "boundary": "local" },
+        { "op": "complete", "id": "msg_note_step" },
+        { "op": "bind", "id": "msg_note_step" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "carrier", "id": "qat-after-completion", "anchor": "msg_user", "text": "after completion" }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "view",
+          "expect": {
+            "commits": [
+              { "authorSeq": 1, "authorMessageID": "msg_user" },
+              { "authorSeq": 1, "authorMessageID": "msg_user" },
+              { "authorSeq": 1, "authorMessageID": "msg_user" },
+              { "authorSeq": 122, "authorMessageID": "msg_note_step" }
+            ],
+            "rows": [
+              { "id": "msg_user", "ordinal": 0 },
+              { "id": "msg_note_step", "ordinal": 1 },
+              { "id": "msg_note_tail", "userOnly": true, "ordinal": "absent" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-handover-excludes-notes-retains-originals-and-revert-deletes-by-seq",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_text", "msg_note_prefix", "msg_tail"],
+      "steps": [
+        {
+          "op": "handover",
+          "input": { "eventID": "evt_qat_handover" },
+          "expect": {
+            "boundary": { "seq": 26 },
+            "copies": ["msg_qat_handover_27", "msg_qat_handover_28", "msg_qat_handover_29"]
+          }
+        },
+        { "op": "append", "id": "msg_note_import_after" },
+        {
+          "op": "bodies",
+          "ids": ["msg_note_prefix", "msg_note_import_after"],
+          "expect": [
+            { "id": "msg_note_prefix", "metadata": { "acf": { "userOnly": true } } },
+            { "id": "msg_note_import_after", "metadata": { "acf": { "userOnly": true } } }
+          ]
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              { "id": "msg_qat_handover" },
+              { "id": "msg_qat_handover_27" },
+              { "id": "msg_qat_handover_28" },
+              { "id": "msg_qat_handover_29" }
+            ],
+            "labels": []
+          }
+        },
+        { "op": "return", "expect": true },
+        { "op": "revert", "boundary": 20 },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 0 },
+              { "id": "msg_text", "ordinal": 1 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-note-without-owner-stays-raw-but-has-no-presentation-slot",
+      "slice": "QAT",
+      "enroll": false,
+      "rows": ["msg_user", "msg_text", "msg_note_prefix"],
+      "steps": [
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 0 },
+              { "id": "msg_text", "ordinal": 1 },
+              { "id": "msg_note_prefix", "userOnly": true, "keepOnly": false, "ordinal": "absent" }
+            ]
+          }
+        },
+        { "op": "present", "expect": { "rows": [{ "id": "msg_user" }, { "id": "msg_text" }], "labels": [] } },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "local",
+          "expect": { "rows": [{ "id": "msg_user" }, { "id": "msg_text" }] }
+        }
+      ]
+    },
+    {
+      "name": "qat-direct-note-targets-and-anchors-collect-refusals-after-shape-validation",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_note_prefix", "msg_tail"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "carrier", "id": "note-anchor", "anchor": "msg_note_prefix", "text": "not allowed" }]
+          },
+          "expectCodes": ["keep-only-target"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "note-text",
+                "target": { "messageID": "msg_note_prefix" },
+                "field": "text",
+                "value": "not allowed"
+              }
+            ]
+          },
+          "expectCodes": ["keep-only-target"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "dropItem",
+                "id": "note-call",
+                "target": { "messageID": "msg_note_prefix", "callID": "missing" }
+              }
+            ]
+          },
+          "expectCodes": ["keep-only-target", "unknown-target", "not-local-terminal"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "note-ordinal",
+                "target": { "messageID": "msg_note_prefix", "ordinal": 0 },
+                "field": "text",
+                "value": "not allowed"
+              }
+            ]
+          },
+          "expectCodes": ["keep-only-target", "schema"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "malformed",
+                "target": { "messageID": "msg_note_prefix" },
+                "field": "tool.output",
+                "value": "not allowed"
+              }
+            ]
+          },
+          "expectCodes": ["keep-only-target", "unknown-target", "not-local-terminal", "schema"]
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "bad-shape",
+                "target": { "messageID": "msg_note_prefix" },
+                "field": "text",
+                "value": 1
+              }
+            ]
+          },
+          "expectCodes": ["schema"]
+        }
+      ]
+    },
+    {
+      "name": "qat-prefix-counts-keep-SQL-NULL-truthiness-and-type-confusables",
+      "slice": "QAT",
+      "rows": [
+        "msg_user",
+        "msg_text",
+        "msg_note_prefix",
+        "msg_note_plain",
+        "msg_note_numeric",
+        "msg_note_string",
+        "msg_note_marked_user",
+        "msg_between"
+      ],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "confusable-prefix", "intervals": [{ "lo": 1, "hi": 41 }] }]
+          },
+          "expect": { "ok": true, "normalized": [] }
+        },
+        {
+          "op": "view",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "userOnly": "absent", "ordinal": 0 },
+              { "id": "msg_text", "userOnly": "absent", "ordinal": 1 },
+              { "id": "msg_note_prefix", "userOnly": true, "ordinal": "absent" },
+              { "id": "msg_note_plain", "userOnly": "absent", "ordinal": 2 },
+              { "id": "msg_note_numeric", "userOnly": "absent", "ordinal": 3 },
+              { "id": "msg_note_string", "userOnly": "absent", "ordinal": 4 },
+              { "id": "msg_note_marked_user", "userOnly": "absent", "ordinal": 5 },
+              { "id": "msg_between", "userOnly": "absent", "ordinal": 6 }
+            ]
+          }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "local",
+          "expect": { "rows": [{ "id": "msg_between", "ordinal": 6, "userOnly": "absent" }] }
+        }
+      ]
+    },
+    {
+      "name": "qat-omitted-gap-counts-keep-SQL-NULL-truthiness-and-type-confusables",
+      "slice": "QAT",
+      "rows": [
+        "msg_user",
+        "msg_text",
+        "msg_note_plain",
+        "msg_note_numeric",
+        "msg_note_string",
+        "msg_note_marked_user",
+        "msg_note_gap",
+        "msg_between"
+      ],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "confusable-gap", "intervals": [{ "lo": 2, "hi": 43 }] }]
+          },
+          "expect": { "ok": true, "normalized": [] }
+        },
+        {
+          "op": "view",
+          "presented": true,
+          "boundary": "local",
+          "expect": {
+            "rows": [
+              { "id": "msg_user", "ordinal": 0 },
+              { "id": "msg_between", "ordinal": 6 }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "qat-transparent-notes-do-not-waive-raw-author-position",
+      "slice": "QAT",
+      "rows": ["msg_user", "msg_note_prefix"],
+      "steps": [
+        { "op": "bind", "id": "msg_user" },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [{ "kind": "omit", "id": "future-note", "intervals": [{ "lo": 1, "hi": 20 }] }]
+          },
+          "expectCodes": ["after-author"]
+        }
       ]
     }
   ]
