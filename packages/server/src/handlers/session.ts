@@ -1,4 +1,6 @@
 import { Instance } from "@opencode/core/instance/service"
+import { Agent } from "@opencode/core/agent"
+import { ProfileAgent } from "@opencode/core/acf/profiles/agent"
 import { Session } from "@opencode/core/session"
 import { SessionStats } from "@opencode/core/session/stats"
 import { SessionTitle } from "@opencode/core/session/title"
@@ -10,7 +12,7 @@ import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { Form } from "@opencode/core/form"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkOrigin } from "@opencode/core/acf/interlink/origin"
-import { Clock, DateTime, Effect, Stream } from "effect"
+import { Cause, Clock, DateTime, Effect, Stream } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
@@ -72,6 +74,22 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
     })
     const requireSession = (sessionID: Session.ID) =>
       session.get(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
+    // CP-ocp-102 C4: selectors remain host-native for a cold Location. A live generation can refuse before a
+    // client commits an automatic replacement. Use the target's scope, not the requester's same-named catalog.
+    const selectionPreflight = Effect.fnUntraced(function* (sessionID: Session.ID) {
+      const info = yield* requireSession(sessionID)
+      if (!instances.live || !(yield* instances.live(info))) return
+      yield* Agent.Service.use((agents) => agents.resolve(info.agent, { unfiltered: true })).pipe(
+        instances.provide(info),
+        Effect.orDie,
+        Effect.catchCause((cause) => {
+          const error = Cause.squash(cause)
+          return error instanceof ProfileAgent.ConfigurationError
+            ? Effect.fail(new InvalidRequestError({ message: error.message, kind: "role_profiles_configuration" }))
+            : Effect.failCause(cause)
+        }),
+      )
+    })
     const requireOwnedForm = Effect.fnUntraced(function* (sessionID: Form.Info["sessionID"], formID: Form.ID) {
       const form = yield* Form.Service
       const info = yield* form.get(formID).pipe(Effect.catchTag("Form.NotFoundError", () => missingForm(formID)))
@@ -267,6 +285,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.switchAgent",
         Effect.fn(function* (ctx) {
+          yield* selectionPreflight(ctx.params.sessionID)
           yield* session
             .switchAgent({ sessionID: ctx.params.sessionID, agent: ctx.payload.agent })
             .pipe(Effect.catchTag("Session.NotFoundError", missingSession))
@@ -276,6 +295,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.switchModel",
         Effect.fn(function* (ctx) {
+          yield* selectionPreflight(ctx.params.sessionID)
           yield* session
             .switchModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model })
             .pipe(Effect.catchTag("Session.NotFoundError", missingSession))
