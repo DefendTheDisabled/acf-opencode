@@ -43,6 +43,8 @@ export const Info = Schema.Struct({
   modelProfiles: Schema.Array(ModelProfile).pipe(optional),
   /** ACF (CP-ocp-055): fresh subagents this agent may start per turn when it runs as a subagent. */
   taskBudget: NonNegativeInt.pipe(optional),
+  /** ACF (CP-ocp-103): Interlink tasks and messages this agent may send per turn; absent when unset. */
+  interlinkPerTurn: PositiveInt.pipe(optional),
 })
   .annotate({ identifier: "Agent.Info" })
   .pipe(

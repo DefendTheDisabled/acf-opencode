@@ -1,5 +1,6 @@
 // CP-ocp-075 T-17: actual builtin callbacks, checked before final barrier cleanup.
-// M0 760f + 9bbb census: 19 plugins / 21 callbacks; Claude's native gate closes to 18 / 19.
+// M0 760f + 9bbb census: 19 plugins / 21 callbacks; Claude's native gate closes to 18 / 19. CP-ocp-103 adds
+// acf.interlink (in the roster whether its Location switch is on or off): 20 / 22, gated 19 / 20.
 // acf.speed is post-external. session-refusal-census.test.ts independently pins source sites and list order.
 // Claude Agent's separate native-contract test is NOT refusing source-row/declaration parity (known limit).
 // Every upstream rebase must re-census PluginInternal.list, provider groups and tool plugins against this roster.
@@ -45,6 +46,8 @@ import { OpenAIPlugin } from "@opencode/core/plugin/provider/openai"
 import { VerbosityPlugin } from "@opencode/core/plugin/verbosity"
 import { WarmingPlugin } from "@opencode/core/plugin/warming"
 import { AcfDelegation } from "@opencode/core/acf/delegation/plugin"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { AcfInterlinkPlugin } from "@opencode/core/acf/interlink/plugin"
 import { AcfSpeed } from "@opencode/core/acf/speed/plugin"
 import { DelegationText } from "@opencode/core/acf/delegation/text"
 import { Session } from "@opencode/core/session"
@@ -89,6 +92,7 @@ const ROSTER = [
   ["opencode.tool.subagent", 1, null],
   ["acf.delegation", 1, null],
   ["acf.delegation", 2, null],
+  ["acf.interlink", 1, null],
   ["opencode.tool.websearch", 1, null],
   ["opencode.warming", 1, null],
   ["acf.speed", 1, "openai"],
@@ -116,6 +120,7 @@ const plugins = [
   ShellTool.Plugin,
   SubagentTool.Plugin,
   AcfDelegation.Plugin,
+  AcfInterlinkPlugin.Plugin,
   WebSearchTool.Plugin,
   WarmingPlugin.Plugin,
   AcfSpeed.Plugin,
@@ -131,10 +136,12 @@ type Case = (typeof cases)[number]
 const claude = { provider: "claude-agent", id: "claude-opus-5-5" } as const
 type Gate = "open" | "workspace" | "spawner"
 type Policy = "allow" | "refuse"
-const configured = (attached: boolean) => [
+const configured = (attached: boolean, interlink = true) => [
   new Document({
     type: "document",
-    info: new ConfigInfo({ experimental: { subagent_attached_return: attached } }),
+    // CP-ocp-103: native Interlink's Location switch. Off, its builtin still initializes (it observes the switch, as
+    // upstream's Schedule plugin does) but adds no tools, no permission defaults and nothing to a request.
+    info: new ConfigInfo({ experimental: { subagent_attached_return: attached, interlink: { enabled: interlink } } }),
   }),
 ]
 const privateGlobal = Layer.effect(
@@ -190,12 +197,14 @@ interface Seen {
   readonly after: string | undefined
   readonly subagent: string | undefined
 }
-const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = false) {
+/** CP-ocp-103: "absent" builds the roster without the Interlink builtin; "off" keeps it with its Location switch off. */
+type Interlink = "on" | "off" | "absent"
+const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = false, interlink: Interlink = "on") {
   const hooks = yield* PluginHooks.Service
   const bus = yield* Bus.Service
   const config = yield* Config.Test
   const global = yield* Global.Service
-  yield* config.setEntries(configured(true))
+  yield* config.setEntries(configured(true, interlink === "on"))
   const base = host()
   const registered: Slot[] = []
   const initialized: string[] = []
@@ -271,6 +280,8 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
         }),
     }),
     Layer.mock(Provider.Service, { get: () => Effect.undefined }),
+    // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service.
+    Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
         Effect.sync(() => {
@@ -297,7 +308,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
   )
   const sourceAgent = yield* Agent.Service.pipe(Effect.provide(captured))
   const sourceModel = yield* Model.Service.pipe(Effect.provide(captured))
-  for (const plugin of plugins) {
+  for (const plugin of plugins.filter((item) => interlink !== "absent" || item.id !== AcfInterlinkPlugin.Plugin.id)) {
     // Production places externals between internal.pre and internal.post, not after all builtins.
     if (external && plugin.id === AcfSpeed.Plugin.id)
       yield* hooks.register("session", "context", (event) =>
@@ -314,6 +325,8 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
         register: () => Effect.succeed({ ...registration, events: { emit: () => Effect.void } }),
       }),
       command: { ...base.command, transform: () => Effect.succeed(registration) },
+      // CP-ocp-103: native Interlink registers its two permission defaults at activation.
+      permission: { ...base.permission, defaults: () => Effect.succeed(registration) },
       aisdk: { ...base.aisdk, hook: () => Effect.succeed(registration) },
       storage: {
         get: (key) => Effect.sync(() => plugin.id === GoalPlugin.Plugin.id && key === `session:${sessionID}` ? state.goal : undefined),
@@ -454,10 +467,15 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     )
     if (ordinals.has(plugin.id)) initialized.push(plugin.id)
   }
-  const roster = gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")
-  expect(initialized).toHaveLength(gate === "open" ? 19 : 18)
+  // An off Location still initializes Interlink's plugin, which observes its switch as upstream's Schedule plugin does
+  // (CP-ocp-103 LC-M01); only the build without the plugin lacks it. Request bytes are compared below.
+  const roster = (gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")).filter(
+    (slot) => interlink !== "absent" || slot[0] !== "acf.interlink",
+  )
+  const without = interlink === "absent" ? 1 : 0
+  expect(initialized).toHaveLength((gate === "open" ? 20 : 19) - without)
   expect(initialized).toEqual([...new Set(roster.map((slot) => slot[0]))])
-  expect(registered).toHaveLength(gate === "open" ? 21 : 19)
+  expect(registered).toHaveLength((gate === "open" ? 22 : 20) - without)
   expect(registered).toEqual([...roster])
   expect(methods).toEqual(["chatgpt-browser", "chatgpt-headless", ...(gate === "open" ? ["claude-login"] : [])])
   const notice = (key: string, text: string) =>
@@ -492,7 +510,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     ],
     tail: policy === "refuse" ? [] : [Message.make({ role: "user", content: snapshot, requestOnly: true })],
     tools: Object.fromEntries(
-      ["edit", "write", "patch", "shell", "subagent", "websearch", "read", "grep", "glob"].map((name) => [
+      ["edit", "write", "patch", "shell", "subagent", "websearch", "read", "grep", "glob", "interlink"].map((name) => [
         name,
         { description: `T17 ${name}`, input: { type: "object" as const } },
       ]),
@@ -740,6 +758,9 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
           expect(event.tools.subagent?.description).not.toContain("- hidden-worker:")
           expect(event.tools.subagent?.description).not.toContain("- blocked-worker:")
           expect(event.tools.websearch).toBeDefined()
+          // CP-ocp-103: the catalog hook rewrites only its own tool's description, never messages.
+          expect(event.tools.interlink?.description).toContain("- worker (profiles: safe): T17 worker")
+          expect(event.tools.interlink?.description).not.toContain("- hidden-worker")
           if (policy === "refuse") {
             expect(event.messages).toBe(original)
             expect(f.seen.every((entry) => entry.messages === original)).toBe(true)
@@ -841,6 +862,49 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
       expect(JSON.stringify(event.messages)).toBe(before)
       expect(event.tail).toEqual([])
       expect(f.state.zero).toBe(0)
+    }),
+  )
+})
+
+// CP-ocp-103 (ISC 308): a Location with Interlink off sends exactly what a build without the Interlink builtin sends,
+// although the builtin is in the roster. Bun runs a file's tests in order: the first two record, the third compares.
+const requestBytes = new Map<Interlink, string[]>()
+const recordRequests = (interlink: Interlink) =>
+  Effect.gen(function* () {
+    const f = yield* fixture("open", false, interlink)
+    const bytes: string[] = []
+    for (const item of [cases[0], cases[1]])
+      for (const policy of ["allow", "refuse"] as const) {
+        const event = yield* f.run(f.request(item, policy))
+        // Each test has its own temporary directory, which the base prompt names; that name is not a difference.
+        bytes.push(
+          JSON.stringify({
+            system: event.system,
+            messages: event.messages,
+            tail: event.tail,
+            tools: event.tools,
+            options: event.options,
+          }).replace(/opencode-core-test-[A-Za-z0-9]+/g, "opencode-core-test-*"),
+        )
+      }
+    requestBytes.set(interlink, bytes)
+    return bytes
+  })
+
+describe("CP-ocp-103 T-17: a Location with Interlink off sends the request a build without it sends", () => {
+  it.effect("records the requests of a build without the Interlink builtin", () =>
+    recordRequests("absent").pipe(Effect.asVoid),
+  )
+  it.effect("records the requests with Interlink on (confusable control)", () => recordRequests("on").pipe(Effect.asVoid))
+  it.effect("Interlink off: byte-equal to the build without it; on differs", () =>
+    Effect.gen(function* () {
+      const off = yield* recordRequests("off")
+      const absent = requestBytes.get("absent")
+      const on = requestBytes.get("on")
+      expect(absent).toBeDefined()
+      expect(on).toBeDefined()
+      expect(off).toEqual(absent!)
+      expect(on).not.toEqual(absent!)
     }),
   )
 })

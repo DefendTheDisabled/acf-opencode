@@ -9,6 +9,7 @@ import { projectSettingsKey, useSettings } from "@/settings/model"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import { sessionPermissionRequest, sessionFormRequest, sessionTreeIDs } from "@/session/requests/session-request-tree"
 import { createWebSearchRequest } from "./websearch"
+import { permissionAutoAnswered } from "./auto-approve"
 import { createSessionBackground } from "@/session/requests/background"
 import { createSteerBackground } from "@/session/requests/steer-background"
 import { useData } from "@/runtime/server/current"
@@ -109,7 +110,15 @@ export function createSessionRequestModel() {
 
     const project = projectSettingsKey(serverSDK.scope, id ? data.session.get(id)?.projectID : undefined)
 
-    if (settings.permissions.autoApproves(project)) return
+    // ACF CP-ocp-104 §2.4: with auto-approve on, only a request it never answers is prompted (the Interlink
+    // exchange-limit question).
+    if (settings.permissions.autoApproves(project))
+      return sessionPermissionRequest(
+        data.session.list(),
+        data.session.permission.list,
+        id,
+        (item) => !permissionAutoAnswered(item.action),
+      )
 
     return sessionPermissionRequest(data.session.list(), data.session.permission.list, id)
   })

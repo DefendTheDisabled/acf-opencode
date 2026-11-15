@@ -554,6 +554,16 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.subagent_depth = value
       }
+      // CP-ocp-103 2.13: native Interlink; only `enabled: true` turns it on.
+      if (own(experimental, "interlink")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.interlink,
+          experimental.interlink,
+          ["experimental", "interlink"],
+          diagnostics,
+        )
+        if (value !== undefined) result.interlink = value
+      }
       // CP-ocp-065 C-1: attached return for subagent runs (optional boolean, default off).
       if (own(experimental, "subagent_attached_return")) {
         const value = decodeEncoded(

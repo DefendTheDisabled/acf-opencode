@@ -423,6 +423,19 @@ export function RunPermissionBody(props: {
                       </box>
                     )}
                   </Show>
+                  {/* ACF CP-ocp-104 2.4: an edit shown from the request alone keeps its notice and its other files
+                      above the diff; a loaded edit has no lines. */}
+                  <Show when={(info().diff || info().patch) && info().lines.length > 0}>
+                    <box width="100%" flexDirection="column" flexShrink={0}>
+                      <For each={info().lines}>
+                        {(line) => (
+                          <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
+                            {line}
+                          </text>
+                        )}
+                      </For>
+                    </box>
+                  </Show>
                   <Show
                     when={info().diff}
                     fallback={

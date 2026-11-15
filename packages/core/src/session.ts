@@ -238,6 +238,8 @@ export interface Interface {
     agents?: PromptInput.Prompt["agents"]
     skills?: PromptInput.Prompt["skills"]
     delivery?: SessionInbox.Delivery
+    /** ACF CP-ocp-104 §2.1: the invocation's origin, passed to the command's callback. */
+    origin?: Command.Invocation["origin"]
   }) => Effect.Effect<
     void,
     NotFoundError | Command.NotFoundError | Command.ExecutionError | FileSystem.DirectoryNotFoundError

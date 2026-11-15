@@ -328,6 +328,10 @@ export function createData(config: CreateDataInput) {
   const sync = createSync()
   let activeUpdates: Map<string, DataSessionStatus | undefined> | undefined
   const pendingUpdates = new Map<string, Map<string, SessionInboxInfo | SessionInbox.Delivery | undefined>>()
+  // ACF CP-ocp-104 §2.4 (review B-08): the `permission.asked` and `permission.replied` events for a session that arrive
+  // while its permission list is being read, as the inbox read keeps its own (`pendingUpdates`). Only the current read
+  // for a session records; it is dropped when that read ends, so nothing accumulates beyond one read.
+  const permissionUpdates = new Map<string, Map<string, PermissionRequest | undefined>>()
 
   function setSessionActive(sessionID: string, status: DataSessionStatus) {
     activeUpdates?.set(sessionID, status)
@@ -1396,6 +1400,7 @@ export function createData(config: CreateDataInput) {
         if (event.data.inputID) compacting.get(event.data.sessionID)?.observed.add(event.data.inputID)
         return
       case "permission.asked":
+        permissionUpdates.get(event.data.sessionID)?.set(event.data.id, event.data)
         if (store.session.permission[event.data.sessionID]?.some((request) => request.id === event.data.id)) return
         setStore("session", "permission", event.data.sessionID, [
           ...(store.session.permission[event.data.sessionID] ?? []),
@@ -1403,6 +1408,7 @@ export function createData(config: CreateDataInput) {
         ])
         return
       case "permission.replied":
+        permissionUpdates.get(event.data.sessionID)?.set(event.data.requestID, undefined)
         removePermission(event.data.sessionID, event.data.requestID)
         return
       case "form.replied":
@@ -2091,9 +2097,22 @@ export function createData(config: CreateDataInput) {
         sync(sessionID: string) {
           return sync.run(`session.permission:${sessionID}`, async () => {
             const started = deletionEpoch
-            const list = await api().permission.list({ sessionID }).catch(evictMissing)
-            if ((deletedAt.get(sessionID) ?? 0) > started) return
-            setStore("session", "permission", sessionID, list)
+            const updates = new Map<string, PermissionRequest | undefined>()
+            permissionUpdates.set(sessionID, updates)
+            try {
+              const snapshot = await api().permission.list({ sessionID }).catch(evictMissing)
+              if ((deletedAt.get(sessionID) ?? 0) > started) return
+              // Events can overtake this HTTP response: a request replied during the read leaves the snapshot, and one
+              // asked during it joins, once by ID.
+              const current = new Map(snapshot.map((request) => [request.id, request]))
+              updates.forEach((request, id) => {
+                if (request === undefined) current.delete(id)
+                else current.set(id, request)
+              })
+              setStore("session", "permission", sessionID, [...current.values()])
+            } finally {
+              if (permissionUpdates.get(sessionID) === updates) permissionUpdates.delete(sessionID)
+            }
           })
         },
         invalidate(sessionID: string) {
@@ -2105,6 +2124,7 @@ export function createData(config: CreateDataInput) {
             .catch((error: unknown) => {
               if (!isPermissionNotFoundError(error)) throw error
             })
+          permissionUpdates.get(input.sessionID)?.set(input.requestID, undefined)
           removePermission(input.sessionID, input.requestID)
         },
       },

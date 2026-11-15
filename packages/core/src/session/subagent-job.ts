@@ -102,6 +102,26 @@ export interface Interface {
   readonly zero: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** The failure report of a recorded run that will not be resumed (C-5; restart exhaustion). */
   readonly exhausted: (recovery: Recovery, cause: string) => Effect.Effect<string>
+  /** CP-ocp-103: registers the one Stop extension. With none registered, every path is native. */
+  readonly extend: (extension: Extension) => Effect.Effect<void>
+  /** CP-ocp-103: whether the session, or an ancestor, is under a stop intent (the native predicate). */
+  readonly stopped: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+  /** CP-ocp-103: runs the effect under the delivery lock native deliveries and stop intents take. */
+  readonly withDeliveryLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+}
+
+/**
+ * CP-ocp-103: what a native Stop calls into (ACF native Interlink, 2.8). `captureStop` reads the stopped session's own
+ * work; it takes no lock or gate and writes nothing, and is `undefined` when there is none. Its `commit` is one
+ * conditional transaction that takes no lock, and yields the follow-up the Stop forks. A failure is logged and the
+ * native path continues; an interruption propagates.
+ */
+export interface Extension {
+  readonly captureStop: (sessionID: SessionSchema.ID) => Effect.Effect<StopCapture | undefined>
+}
+
+export interface StopCapture {
+  readonly commit: Effect.Effect<Effect.Effect<void>>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SubagentJob") {}
@@ -165,6 +185,8 @@ const make = (options?: Options) =>
     // attempt, then decides its wake, under it. A notice committed once a stop has begun is a stored notice, and
     // none wakes the stopped receiver.
     const lock = Semaphore.makeUnsafe(1)
+    // CP-ocp-103: the one Stop extension, registered once by ACF native Interlink when it is enabled.
+    let extension: Extension | undefined
     const key = (child: SessionSchema.ID, generation: number) => `${child}:${generation}`
     const enabled = (sessionID: SessionSchema.ID) => AttachedReturn.enabled(store, instances, sessionID)
     // Async launches the child still awaits as its run begins, by notice id (F2).
@@ -978,6 +1000,12 @@ const make = (options?: Options) =>
           item.delivery === "steer" &&
           !SessionNotice.pending(item) &&
           !(item.type === "synthetic" && record(item.payload.metadata)?.source === "subagent") &&
+          // CP-ocp-103 (2.8 item 2): nor are peer sessions' Interlink inputs, while Interlink is enabled.
+          !(
+            extension !== undefined &&
+            item.type === "synthetic" &&
+            record(item.payload.metadata)?.source === "interlink"
+          ) &&
           !(
             item.type === "synthetic" &&
             record(item.payload.metadata)?.source === "shell" &&
@@ -986,8 +1014,35 @@ const make = (options?: Options) =>
       )
     })
 
+    // CP-ocp-103 (2.8 item 1): an extension step that fails is logged and the native path continues. Interruptions
+    // propagate, as `admit` re-raises them.
+    const isolated = <A>(step: string, sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError("Stop extension step failed", { step, sessionID }).pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                Effect.as(undefined),
+              ),
+        ),
+      )
+
     const stop: Interface["stop"] = Effect.fn("SubagentJob.stop")(function* (sessionID, input) {
-      if (!(yield* enabled(sessionID))) return yield* execution.interrupt(sessionID, input)
+      if (!(yield* enabled(sessionID))) {
+        if (extension === undefined) return yield* execution.interrupt(sessionID, input)
+        // CP-ocp-103 (2.8 item 4, attached return off): a read before the unchanged interrupt; the closure and its
+        // notices are forked after it, so the route waits on neither.
+        const capture = yield* isolated("capture", sessionID, extension.captureStop(sessionID))
+        const interrupted = yield* execution.interrupt(sessionID, input)
+        if (capture !== undefined)
+          yield* fork(
+            isolated("closure", sessionID, capture.commit).pipe(
+              Effect.flatMap((notify) => (notify === undefined ? Effect.void : isolated("notices", sessionID, notify))),
+            ),
+          )
+        return interrupted
+      }
       const records = new Set((yield* jobs.pendingBackground).map((record) => record.notificationID))
       // Registered before the native interrupt, and under the delivery lock (audit F6): an admission in progress
       // commits first, as input that predates the stop; every later attempt and every wake decision finds the intent,
@@ -1032,6 +1087,14 @@ const make = (options?: Options) =>
             Effect.logError("Stop summary failed", { sessionID }).pipe(Effect.annotateLogs({ cause: Cause.pretty(cause) })),
           ),
         )
+        // CP-ocp-103 (2.8 item 4, attached return on): after the native interrupt, walk and summary, while the intent
+        // is still registered, the stopped session's closure commits inline (one transaction, no lock) and only its
+        // notices are forked, so the route never waits on another session.
+        if (extension !== undefined) {
+          const capture = yield* isolated("capture", sessionID, extension.captureStop(sessionID))
+          const notify = capture === undefined ? undefined : yield* isolated("closure", sessionID, capture.commit)
+          if (notify !== undefined) yield* fork(isolated("notices", sessionID, notify))
+        }
         if (Exit.isFailure(walk)) return yield* Effect.die(Cause.squash(walk.cause))
         if (status === "incomplete")
           return yield* Effect.die(new Error(`Branch stop of ${sessionID} did not finish: subagent work kept starting`))
@@ -1072,7 +1135,23 @@ const make = (options?: Options) =>
         ),
       )
 
-    return Service.of({ launch, observe, recover, deliver, command, recoverCommand, stop, zero, exhausted })
+    return Service.of({
+      launch,
+      observe,
+      recover,
+      deliver,
+      command,
+      recoverCommand,
+      stop,
+      zero,
+      exhausted,
+      extend: (next) =>
+        Effect.sync(() => {
+          extension = next
+        }),
+      stopped: (sessionID) => stopped(sessionID),
+      withDeliveryLock: (effect) => lock.withPermit(effect),
+    })
   })
 
 export const layer = (options?: Options) => Layer.effect(Service, make(options))

@@ -30,6 +30,8 @@ export function apply(agent: Types.DeepMutable<Agent.Info>, item: ConfigAgent.In
     agent.model = { ...profiles[0].model }
   }
   if (item.task_budget !== undefined) agent.taskBudget = item.task_budget
+  // CP-ocp-103 2.13: absent from Agent.Info when unset, as task_budget is (ISC 179).
+  if (item.interlink_per_turn !== undefined) agent.interlinkPerTurn = item.interlink_per_turn
 }
 
 export type Conflict =

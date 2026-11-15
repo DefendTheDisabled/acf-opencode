@@ -135,6 +135,8 @@ test.each(
       "sound disabled",
       "resolved",
       "auto approve",
+      // ACF CP-ocp-104 §2.4: the Interlink limit question is never auto-answered, so it still alerts.
+      "auto approve limit ask",
       "root tab",
       "no tab",
       "disposed",
@@ -142,7 +144,8 @@ test.each(
   ),
 )("request alerts: $kind / $scenario", async (options) => {
   preferences.agent = false
-  preferences.autoApprove = options.scenario === "auto approve"
+  preferences.autoApprove = options.scenario.startsWith("auto approve")
+  const action = options.scenario === "auto approve limit ask" ? "interlink_reset" : "shell"
   preferences[options.category] = options.scenario !== "notifications disabled"
   preferences[options.category === "questions" ? "questionsSound" : "permissionsSound"] =
     options.scenario !== "sound disabled"
@@ -178,7 +181,7 @@ test.each(
         session: {
           get: () => ({ ...session, parentID: "root", projectID: "project-1" }),
           root: () => "root",
-          permission: { list: () => (pending.value ? [{ id: "request-1" }] : []) },
+          permission: { list: () => (pending.value ? [{ id: "request-1", action }] : []) },
           form: { list: () => (pending.value ? [{ id: "request-1" }] : []) },
         },
       },
@@ -203,7 +206,7 @@ test.each(
             created: 0,
             location: session.location,
             type: "permission.asked",
-            data: { sessionID: session.id, id: "request-1", action: "shell", resources: [], metadata: {} },
+            data: { sessionID: session.id, id: "request-1", action, resources: [], metadata: {} },
           }
         : {
             id: "event-1",

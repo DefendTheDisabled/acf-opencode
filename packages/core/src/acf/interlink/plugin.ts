@@ -1,0 +1,734 @@
+export * as AcfInterlinkPlugin from "./plugin.js"
+
+import type { Context } from "@opencode/plugin/effect/plugin"
+import type { SessionHooks } from "@opencode/plugin/effect/session"
+import { Tool as ToolSchema } from "@opencode/schema/tool"
+import { Effect, Schema, Scope } from "effect"
+import path from "path"
+import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
+import { Agent } from "../../agent.js"
+import { Config } from "../../config.js"
+import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
+import { FileAccess } from "../../file-access.js"
+import { Location } from "../../location.js"
+import { Model } from "../../model.js"
+import { AbsolutePath } from "../../schema.js"
+import { Permission } from "../../permission.js"
+import type { SessionSchema } from "../../session/schema.js"
+import type { Tool } from "../../tool.js"
+import { InterlinkConfig } from "./config.js"
+import { InterlinkIdentity } from "./identity.js"
+import type { InterlinkLimits } from "./limits.js"
+import { InterlinkMarker } from "./marker.js"
+import { AcfInterlink } from "./service.js"
+import { InterlinkStatus } from "./status.js"
+import { InterlinkText } from "./text.js"
+
+// CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. When the service is disabled (any entrypoint but the managed
+// venue) this plugin registers nothing at all. In the managed venue its tools and permission defaults exist exactly
+// while the Location's `experimental.interlink.enabled` is on, following native configuration reloads (LC-M01).
+
+export const Input = Schema.Struct({
+  kind: Schema.optionalKey(Schema.Literals(["message", "task", "return"])).annotate({
+    description: InterlinkText.field.kind,
+  }),
+  sessionID: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.sessionID }),
+  target_project: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.target_project }),
+  agent: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.agent }),
+  model_profile: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.model_profile }),
+  model: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.model }),
+  task: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.task }),
+  prompt: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.prompt }),
+  delivery: Schema.optionalKey(Schema.Literals(["steer", "queue"])).annotate({
+    description: InterlinkText.field.delivery,
+  }),
+  description: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.description }),
+  cancel: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.cancel }),
+})
+export type Input = typeof Input.Type
+
+export const StatusInput = Schema.Struct({
+  mode: Schema.optionalKey(Schema.Literals(["session", "active", "task", "report"])).annotate({
+    description: InterlinkText.status.field.mode,
+  }),
+  sessionIDs: Schema.optionalKey(Schema.Array(Schema.String)).annotate({
+    description: InterlinkText.status.field.sessionIDs,
+  }),
+  project: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.status.field.project }),
+  task: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.status.field.task }),
+})
+export type StatusInput = typeof StatusInput.Type
+
+const fail = (message: string) => Effect.fail(new ToolSchema.Error({ message }))
+const refused = (error: AcfInterlink.Refused) => fail(error.message)
+const creation = ["target_project", "agent", "model_profile", "model"] as const
+
+export const Plugin = {
+  id: "acf.interlink",
+  effect: Effect.fn("AcfInterlink.Plugin")(function* (ctx: Context) {
+    const service = yield* AcfInterlink.Service
+    if (!service.enabled) return
+    const config = yield* Config.Service
+    const agents = yield* Agent.Service
+    const permission = yield* Permission.Service
+    const files = yield* FileAccess.Service
+    const scope = yield* Scope.Scope
+
+    /**
+     * 2.1 (LC-M01): on only where this Location's configuration turns it on, following each native configuration
+     * reload as upstream's Schedule switch does (`tool/plugin/schedule.ts`): internal plugins are not re-run on a
+     * reload, so the observer reloads the tools, and the tools and the permission defaults exist exactly while the
+     * switch is on. As with OpenCode's own configuration switches, that is the whole promise (Sean, 2026-11-09): each
+     * call reads the switches once at entry, before any Interlink or reset ask, as Schedule rechecks its flag on each
+     * call (`senderOn`, and the first reads of the other party); a send already past them, waiting on an ask or on a
+     * project, may finish.
+     */
+    const defaults = () =>
+      ctx.permission
+        .defaults([
+          { action: InterlinkText.action, resource: "*", effect: "deny" },
+          { action: InterlinkText.resetAction, resource: "*", effect: "ask" },
+        ])
+        .pipe(Scope.provide(scope))
+    const state = { on: false, registration: undefined as Effect.Success<ReturnType<typeof defaults>> | undefined }
+    const follow = Effect.gen(function* () {
+      const on = InterlinkConfig.read(yield* config.entries()).on
+      if (on === state.on) return
+      state.on = on
+      if (on) state.registration = yield* defaults()
+      const off = on ? undefined : state.registration
+      if (off !== undefined) state.registration = undefined
+      if (off !== undefined) yield* off.dispose
+      yield* ctx.tool.reload()
+    })
+    const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, follow)
+    state.on = InterlinkConfig.read(loaded.entries).on
+    if (state.on) state.registration = yield* defaults()
+
+    /**
+     * CP-ocp-104 2.2: the user marker. One stored admission notice before an input the server stamped (2.1), where
+     * this Location has Interlink and its marker on; read at admission, so it follows the same reloads. Input with no
+     * origin (a plugin's, an imported row's) and Interlink's own and system input get none.
+     */
+    yield* ctx.session.hook("prompt", (event) =>
+      Effect.gen(function* () {
+        const origin = AcfOrigin.read(event.metadata)
+        if (origin === undefined) return
+        const entries = yield* config.entries()
+        const local = InterlinkConfig.read(entries)
+        if (!local.on || !local.marker) return
+        const text = InterlinkMarker.label(origin, InterlinkMarker.userName(Config.latest(entries, "username")))
+        if (text === undefined) return
+        event.notices.push({
+          text,
+          stored_notice: {
+            producer: InterlinkMarker.PRODUCER,
+            key: InterlinkMarker.key(event.messageID),
+            kind: "event",
+          },
+        })
+      }),
+    )
+
+    /**
+     * 2.13: the limits for a send from this Location: the sending agent's own `interlink_per_turn`, else this
+     * Location's `per_turn`, and its `pair_limit`; the service's defaults apply to what neither sets.
+     */
+    const limitsOf = (context: Tool.Context) =>
+      Effect.gen(function* () {
+        const local = InterlinkConfig.read(yield* config.entries())
+        const agent = yield* agents.get(Agent.ID.make(context.agent))
+        const perTurn = agent?.interlinkPerTurn ?? local.perTurn
+        return {
+          ...(perTurn === undefined ? {} : { perTurn }),
+          ...(local.pairLimit === undefined ? {} : { pairLimit: local.pairLimit }),
+        }
+      })
+
+    const source = (context: Tool.Context): Permission.Source => ({
+      type: "tool",
+      messageID: context.messageID,
+      id: context.id,
+    })
+
+    /** Allow-or-Ask without asking: fails only on a configured deny (§2.11 non-asking evaluations). */
+    const contactable = (context: Tool.Context, resources: readonly string[]) =>
+      permission
+        .assertNotDenied({
+          sessionID: context.sessionID,
+          agent: context.agent,
+          action: InterlinkText.action,
+          resources: [...resources],
+          source: source(context),
+        })
+        .pipe(
+          Effect.as(true),
+          Effect.catchTag("Permission.BlockedError", () => Effect.succeed(false)),
+          Effect.catchTag("Session.NotFoundError", () => Effect.succeed(false)),
+        )
+
+    /**
+     * §2.3 send step 1: the invariants on stored sessions, then the bare-agent resource without asking, then the
+     * target's own Location (loaded, plugins activated) for its profile and the D-21 check.
+     */
+    const target = Effect.fnUntraced(function* (context: Tool.Context, recipientID: string, kind: "task" | "message") {
+      if (recipientID === context.sessionID) return yield* fail(InterlinkText.refusal.self)
+      const recipient = yield* service.session(recipientID as SessionSchema.ID)
+      if (recipient === undefined) return yield* fail(InterlinkText.refusal.unknown(recipientID))
+      if (recipient.parentID !== undefined) return yield* fail(InterlinkText.refusal.subagentRecipient(recipientID))
+      if (
+        recipient.agent !== undefined &&
+        !(yield* contactable(context, [InterlinkIdentity.resource(recipient.agent)]))
+      )
+        return yield* fail(InterlinkText.refusal.denied(recipientID))
+      const read = yield* service.identify(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      if (read.missing) return yield* fail(InterlinkText.refusal.unknownAgent(recipientID, recipient.agent ?? ""))
+      // §2.7: a send to a holder that can no longer see the tool closes the tasks it holds.
+      const reachable = yield* service.reachable(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      if (!reachable) yield* service.replyTool(recipient.id, false)
+      // 2.1: a session whose Location has Interlink off is not a recipient, read before any ask. A send already past
+      // this read when the switch changes may finish (Sean, 2026-11-09).
+      if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
+      if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
+      const profile = read.identity.profile
+      if (profile.state === "unknown")
+        return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
+      const resources = InterlinkIdentity.resources(read.identity.agentID ?? recipient.agent ?? "", profile)
+      return { recipient, identity: read.identity, resources }
+    })
+
+    /**
+     * The send's assertion over all its resources, which may ask (§2.11). Returns whether it could have asked: an
+     * evaluated allow is what `assert` would find too, so it is not asserted again and nothing is rechecked.
+     */
+    const authorizeOver = Effect.fnUntraced(function* (
+      context: Tool.Context,
+      resources: readonly string[],
+      metadata: { readonly kind: "task" | "message"; readonly target: string },
+    ) {
+      // `save` is the resources, as for native asks with reusable patterns: "Always allow" saves them for the sender's
+      // project and "Allow until restart" for its conversation (2.11). The reset ask carries none (2.13).
+      const input = {
+        sessionID: context.sessionID,
+        agent: context.agent,
+        action: InterlinkText.action,
+        resources: [...resources],
+        save: [...resources],
+        source: source(context),
+        metadata: { ...metadata },
+      }
+      if (yield* permission.allows(input).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(false))))
+        return false
+      yield* ctx.permission.assert(input)
+      return true
+    })
+    const authorize = (
+      context: Tool.Context,
+      checked: Effect.Success<ReturnType<typeof target>>,
+      kind: "task" | "message",
+    ) => authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) })
+
+    /**
+     * §2.13 the pair-limit reset ask: native Allow once or Reject, with no `save`. Its default is ask; a configured
+     * allow resets without asking, and a deny is Q3's plain refusal.
+     */
+    const resetAsk = (context: Tool.Context, resources: readonly string[]) => (info: InterlinkLimits.Ask) =>
+      ctx.permission.assert({
+        sessionID: context.sessionID,
+        agent: context.agent,
+        action: InterlinkText.resetAction,
+        resources: [...resources],
+        source: source(context),
+        metadata: {
+          interlink_reset: {
+            pair: [...info.pair],
+            count: info.count,
+            limit: info.limit,
+            since: info.since,
+            sender: info.sender,
+            recent: info.recent.map((item) => ({ ...item })),
+          },
+        },
+      })
+
+    /**
+     * 2.1: the sender's own switch, read once when a counted send's callback runs, before any Interlink or reset ask,
+     * as Schedule rechecks its flag on each call (`tool/plugin/schedule.ts:57-64`: a request keeps the tools it started
+     * with after a reload). So a callback from a tool snapshot taken before the reload is refused here; a send that has
+     * passed this read and then waits on an ask or on a project may finish.
+     */
+    const senderOn = Effect.fnUntraced(function* (caller: SessionSchema.Info) {
+      if (!(yield* service.on(caller).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+        return yield* fail(InterlinkText.refusal.senderOff)
+    })
+
+    /**
+     * The authorization rule after a permission ask (§2.11; MF-06, LS-M01): a task goes on only if its recipient can
+     * still return it, judged on a read taken after the wait. Whether Interlink is still on is not checked again: a
+     * send under way when the switch changes may finish, as with OpenCode's own configuration switches (2.1).
+     */
+    const afterAsk = Effect.fnUntraced(function* (
+      fresh: { readonly reachable: boolean; readonly holder?: SessionSchema.ID; readonly label: string },
+      kind: "task" | "message",
+    ) {
+      // §2.7: a holder that can no longer see the tool closes the tasks it holds, as at the first check.
+      if (!fresh.reachable && fresh.holder !== undefined) yield* service.replyTool(fresh.holder, false)
+      if (kind === "task" && !fresh.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(fresh.label))
+    })
+
+    /**
+     * After any ask, a fresh read of the session and its loaded Location: the return tool (`afterAsk`) and the
+     * selection, which may have moved meanwhile.
+     */
+    const recheck = Effect.fnUntraced(function* (
+      context: Tool.Context,
+      checked: Effect.Success<ReturnType<typeof target>>,
+      kind: "task" | "message",
+    ) {
+      const current = yield* service.session(checked.recipient.id)
+      if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(checked.recipient.id))
+      const again = yield* service.identify(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const reachable = yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      yield* afterAsk({ reachable, holder: current.id, label: current.id }, kind)
+      const resources =
+        again.identity.profile.state === "unknown"
+          ? undefined
+          : InterlinkIdentity.resources(again.identity.agentID ?? "", again.identity.profile)
+      if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
+        return yield* fail(InterlinkText.refusal.changed)
+      return again.identity
+    })
+
+    const result = (input: {
+      title: string
+      text: string
+      sessions: readonly string[]
+      receipt?: AcfInterlink.Receipt
+    }) => ({
+      output: input.text,
+      content: input.text,
+      metadata: {
+        title: input.title,
+        acf_interlink: { sessions: [...input.sessions] },
+        ...(input.receipt === undefined
+          ? {}
+          : {
+              id: input.receipt.id,
+              kind: input.receipt.kind,
+              recipient: input.receipt.recipient,
+              ...(input.receipt.task === undefined ? {} : { task: input.receipt.task }),
+            }),
+      },
+    })
+
+    const accepted = (receipt: AcfInterlink.Receipt, sender: string, label: string, extra?: string) =>
+      result({
+        title: `Interlink ${receipt.kind} → ${label}`,
+        text: [
+          InterlinkText.receipt.accepted(receipt.kind, receipt.id, label),
+          ...(receipt.started ? [InterlinkText.receipt.started] : []),
+          ...(extra === undefined ? [] : [extra]),
+        ].join("\n"),
+        sessions: [sender, receipt.recipient],
+        receipt,
+      })
+
+    /** §2.4: a task that starts a new top-level session. The sender check (§2.3 step 1.1) has already run. */
+    const startSession = Effect.fnUntraced(function* (
+      input: Input & { target_project: string; prompt: string },
+      context: Tool.Context,
+      sender: AcfInterlink.SenderRef,
+    ) {
+      if (input.agent === undefined) return yield* fail(InterlinkText.refusal.noAgent)
+      // 1. Project: by ID, name or one of its directories; never created.
+      const wanted = input.target_project
+      const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value)
+      const directories = (project: { canonical: string; sandboxes: readonly string[] }) => [
+        project.canonical,
+        ...project.sandboxes,
+      ]
+      const matches = (yield* service.projects()).flatMap((project) => {
+        if (project.id === wanted || project.name === wanted) return [{ project, directory: project.canonical }]
+        const directory = directories(project).find((item) => fold(path.resolve(item)) === fold(path.resolve(wanted)))
+        return directory === undefined ? [] : [{ project, directory }]
+      })
+      if (matches.length === 0) return yield* fail(InterlinkText.refusal.noProject(wanted))
+      if (matches.length > 1)
+        return yield* fail(
+          InterlinkText.refusal.manyProjects(
+            wanted,
+            matches.map((match) => match.project.name ?? match.project.id),
+          ),
+        )
+      const match = matches[0]
+      // Preflight without persisting: refuse before anything is written if ownership moved.
+      if ((yield* service.preflight(match.directory)) !== match.project.id)
+        return yield* fail(InterlinkText.refusal.ownership(match.directory))
+      // 2. Directory gate in the caller's session, by native containment.
+      const directory = yield* files
+        .resolve({ path: match.directory, kind: "directory" })
+        .pipe(Effect.catchCause(() => fail(InterlinkText.refusal.ownership(match.directory))))
+      yield* files.authorizeExternal([directory], context).pipe(
+        Effect.catchTag("Permission.BlockedError", (error) => fail(error.message)),
+        Effect.catchTag("Permission.CorrectedError", (error) => fail(error.feedback)),
+        Effect.catchTag("Session.NotFoundError", () => fail(InterlinkText.refusal.unknown(context.sessionID))),
+        Effect.catchIf(
+          (error): error is Error => error instanceof Error,
+          (error) => fail(error.message),
+        ),
+      )
+      // 3. Agent and model, read in the target project's own Location.
+      const where = Location.Ref.make({ directory: AbsolutePath.make(path.resolve(match.directory)) })
+      const agentID = Agent.ID.make(input.agent)
+      const read = yield* service
+        .catalog(where, agentID, input.model_profile)
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      // 2.1: no session is started in a project where Interlink is off, read before any ask (as for a recipient).
+      if (!read.on) return yield* fail(InterlinkText.refusal.projectOff(match.project.name ?? match.project.id))
+      if (read.agent === undefined) return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
+      if (read.agent.hidden) return yield* fail(InterlinkText.refusal.hiddenAgent(input.agent))
+      // CP-102 P-3: an unverified target generation cannot show whether the agent is profiled; refuse as unknown.
+      if (read.read?.state !== "ready")
+        return yield* fail(InterlinkText.refusal.profileUnknown(`agent ${input.agent}`, "catalog-unavailable"))
+      const profiles = read.read.profiles
+      const aliases = profiles.map((profile) => profile.alias)
+      if (profiles.length > 0 && input.model !== undefined)
+        return yield* fail(InterlinkText.refusal.rawModel(input.agent, aliases))
+      if (profiles.length === 0 && input.model_profile !== undefined)
+        return yield* fail(InterlinkText.refusal.unprofiled(input.agent))
+      const choose = (list: typeof profiles) =>
+        list.length === 0
+          ? undefined
+          : input.model_profile === undefined
+            ? list[0]
+            : list.find((profile) => profile.alias === input.model_profile)
+      const profileOf = (picked: ReturnType<typeof choose>): AcfAgentIdentity.Profile =>
+        picked === undefined ? { state: "none" } : { state: "known", alias: picked.alias }
+      const chosen = choose(profiles)
+      if (profiles.length > 0 && chosen === undefined)
+        return yield* fail(InterlinkText.refusal.noProfile(input.agent, input.model_profile ?? "", aliases))
+      const agent = read.agent.id
+      const resources = InterlinkIdentity.resources(agent, profileOf(chosen))
+      const label = `agent ${read.agent.id}`
+      const projectName = match.project.name ?? match.project.id
+      // A task needs a recipient that can return it; refused before the caller is asked anything.
+      if (!read.reachable) return yield* fail(InterlinkText.refusal.noReturnTool(label))
+      // The caller's `interlink` rule, which may ask. After an ask the target project is read again and the one rule
+      // applies (LS-M01): nothing is created on the strength of the read taken before the wait.
+      const asked = yield* authorizeOver(context, resources, {
+        kind: "task",
+        target: `${read.agent.id} in ${projectName} (new session)`,
+      })
+      const now = asked
+        ? yield* service
+            .catalog(where, agentID, input.model_profile)
+            .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        : read
+      if (asked) {
+        if (now.agent === undefined || now.agent.hidden)
+          return yield* fail(InterlinkText.refusal.agentMissing(input.agent))
+        yield* afterAsk({ reachable: now.reachable, label }, "task")
+        // LC-M02: the agent and profile are chosen again from the fresh read. A resource set other than the one the ask
+        // authorized is refused without a second ask, as an existing session's recheck refuses one; a new model behind
+        // the same alias goes on, on the fresh selection.
+        const fresh = now.read?.state === "ready" ? now.read.profiles : undefined
+        const again = fresh === undefined ? undefined : choose(fresh)
+        if (
+          fresh === undefined ||
+          (fresh.length > 0 && again === undefined) ||
+          InterlinkIdentity.resources(agent, profileOf(again)).join("\n") !== resources.join("\n")
+        )
+          return yield* fail(InterlinkText.refusal.changed)
+      }
+      // A profiled agent starts on the preflighted profile model (P-3 active); an unprofiled one on the raw model
+      // given, checked against what its project serves, or on its native default when none is given.
+      if (chosen !== undefined && now.selection === undefined)
+        return yield* fail(now.problem ?? InterlinkText.refusal.unavailableModel(chosen.alias))
+      const model =
+        now.selection ??
+        (input.model === undefined
+          ? undefined
+          : yield* Effect.try({ try: () => Model.Ref.parse(input.model!), catch: () => undefined }).pipe(
+              Effect.catch(() => fail(InterlinkText.refusal.unavailableModel(input.model!))),
+            ))
+      if (model !== undefined && !now.available.has(`${model.providerID}/${model.id}`))
+        return yield* fail(InterlinkText.refusal.unavailableModel(`${model.providerID}/${model.id}`))
+      // 4–5. Create the root session and admit the first task.
+      // A new pair: only the per-turn limit applies; the task counts as the pair's first exchange (§2.13).
+      const receipt = yield* service
+        .counted(
+          { sender: context.sessionID, first: InterlinkText.firstLine(input.prompt), ...(yield* limitsOf(context)) },
+          () => Effect.void,
+          () =>
+            service.start({
+              sender,
+              location: where,
+              agent,
+              ...(model === undefined ? {} : { model }),
+              prompt: input.prompt,
+              description: input.description,
+            }),
+          (value) => value,
+        )
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      return accepted(receipt, context.sessionID, `${read.agent.id} (new session ${receipt.recipient})`)
+    })
+
+    const execute = Effect.fnUntraced(function* (input: Input, context: Tool.Context) {
+      const ref = { sessionID: context.sessionID, messageID: context.messageID, callID: context.id }
+      // L-076: a re-executed tool call finds the row its first execution wrote, and finishes that admission.
+      const earlier = yield* service.byCall(ref)
+      if (earlier !== undefined) {
+        const receipt = yield* service.resume(earlier).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        return accepted(receipt, context.sessionID, receipt.recipient)
+      }
+      const caller = yield* service.session(context.sessionID)
+      if (caller === undefined) return yield* fail(InterlinkText.refusal.unknown(context.sessionID))
+      // §2.9: a mechanism rule, checked before any permission evaluation, whatever the rules say.
+      if (caller.parentID !== undefined) return yield* fail(InterlinkText.refusal.subagentSender)
+      // P-1: frozen now, before any ask or wait.
+      const identity = yield* service.sender(context).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const sender = { ...ref, identity }
+
+      if (input.cancel !== undefined) {
+        const extra = (["kind", "sessionID", "task", "delivery", "description", ...creation] as const).filter(
+          (field) => input[field] !== undefined,
+        )
+        if (extra.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone)
+        const receipt = yield* service
+          .cancel({ sender, task: input.cancel as AcfInterlink.ID, reason: input.prompt })
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        const text =
+          receipt.closed === false
+            ? InterlinkText.receipt.alreadyClosed(
+                input.cancel,
+                (yield* service.row(input.cancel as AcfInterlink.ID))?.state ?? "closed",
+              )
+            : InterlinkText.receipt.cancelled(input.cancel)
+        return result({
+          title: `Interlink cancel ${input.cancel}`,
+          text,
+          sessions: [context.sessionID, receipt.recipient],
+          receipt,
+        })
+      }
+
+      const kind = input.kind ?? "message"
+      if (input.prompt === undefined || input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
+      const prompt = input.prompt
+      const named = creation.filter((field) => input[field] !== undefined)
+      if (kind !== "task" && named.length > 0) return yield* fail(InterlinkText.refusal.taskOnly(named))
+      if (input.sessionID !== undefined && named.length > 0)
+        return yield* fail(InterlinkText.refusal.creationFields(named))
+      // 2.1: every counted send reads the sender's switch at entry (a closing return is not counted; a converted one
+      // reads it where it becomes counted, below).
+      if (kind !== "return") yield* senderOn(caller)
+
+      if (kind === "return") {
+        if (input.task === undefined) return yield* fail(InterlinkText.refusal.returnTask)
+        const task = yield* service.row(input.task as AcfInterlink.ID)
+        if (task === undefined || task.kind !== "task")
+          return yield* fail(InterlinkText.refusal.unknownTask(input.task))
+        if (task.recipient_session !== context.sessionID)
+          return yield* fail(InterlinkText.refusal.notHolder(input.task))
+        if (input.sessionID !== undefined && input.sessionID !== task.sender_session)
+          return yield* fail(InterlinkText.refusal.notParty(input.task))
+        const closing = yield* service
+          .answer({
+            sender,
+            task: task.id,
+            prompt: input.prompt,
+            description: input.description,
+            delivery: input.delivery,
+          })
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        if (closing !== undefined)
+          return accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
+        // A closing return is not a counted send and goes through whatever either switch says; a converted one is.
+        // No closable task: an ordinary counted message citing it, to its caller (§2.3 Return); its row is written only
+        // after the counted gates pass (Fresh R3). 2.1: its sender's switch is read here, where it becomes counted, and
+        // a caller whose Location has Interlink off is not a recipient; both before any ask.
+        yield* senderOn(caller)
+        const taskCaller = yield* service.session(task.sender_session!)
+        if (
+          taskCaller !== undefined &&
+          !(yield* service.on(taskCaller).pipe(Effect.catchTag("AcfInterlink.Refused", refused)))
+        )
+          return yield* fail(InterlinkText.refusal.off(taskCaller.id))
+        const receipt = yield* service
+          .counted(
+            {
+              sender: context.sessionID,
+              recipient: task.sender_session!,
+              ...(yield* limitsOf(context)),
+              first: InterlinkText.firstLine(input.prompt),
+            },
+            resetAsk(context, [InterlinkIdentity.resource(taskCaller?.agent ?? "")]),
+            () =>
+              service.deliver({
+                kind: "message",
+                sender,
+                recipient: task.sender_session!,
+                task: task.id,
+                prompt,
+                description: input.description,
+                delivery: input.delivery,
+              }),
+            (value) => value,
+          )
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        return accepted(receipt, context.sessionID, receipt.recipient, InterlinkText.receipt.asMessage(task.id))
+      }
+
+      if (kind === "message" && input.task !== undefined) {
+        // Authorized by the task: it goes to the task's other party, with no rule check.
+        const task = yield* service.row(input.task as AcfInterlink.ID)
+        if (task === undefined || task.kind !== "task")
+          return yield* fail(InterlinkText.refusal.unknownTask(input.task))
+        const isCaller = task.sender_session === context.sessionID
+        const isHolder = task.recipient_session === context.sessionID
+        if (!isCaller && !isHolder) return yield* fail(InterlinkText.refusal.notParty(input.task))
+        const other = isCaller ? task.recipient_session : task.sender_session!
+        if (input.sessionID !== undefined && input.sessionID !== other)
+          return yield* fail(InterlinkText.refusal.notParty(input.task))
+        const party = yield* service.session(other)
+        if (party === undefined) return yield* fail(InterlinkText.refusal.recipientGone(other))
+        if (party.parentID !== undefined) return yield* fail(InterlinkText.refusal.subagentRecipient(other))
+        // 2.1: a party whose Location has Interlink off is not a recipient, read before any ask.
+        if (!(yield* service.on(party).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+          return yield* fail(InterlinkText.refusal.off(other))
+        // Authorized by the task, but still a counted message (§2.13).
+        const receipt = yield* service
+          .counted(
+            {
+              sender: context.sessionID,
+              recipient: other,
+              first: InterlinkText.firstLine(input.prompt),
+              ...(yield* limitsOf(context)),
+            },
+            resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
+            () =>
+              service.deliver({
+                kind: "message",
+                sender,
+                recipient: other,
+                task: task.id,
+                prompt,
+                description: input.description,
+                delivery: input.delivery,
+                followup: isCaller && task.state === "open",
+              }),
+            (value) => value,
+          )
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        return accepted(receipt, context.sessionID, receipt.recipient)
+      }
+
+      if (kind === "task" && input.target_project !== undefined) {
+        if (input.sessionID !== undefined) return yield* fail(InterlinkText.refusal.target)
+        return yield* startSession(input as Input & { target_project: string; prompt: string }, context, sender)
+      }
+      if (input.sessionID === undefined) return yield* fail(InterlinkText.refusal.target)
+
+      const checked = yield* target(context, input.sessionID, kind)
+      const authorizeAsked = yield* authorize(context, checked, kind)
+      // §2.13 counted gates, then the recheck only if the rule or the reset ask asked (§2.11), then admission.
+      const sent = yield* service
+        .counted(
+          {
+            sender: context.sessionID,
+            recipient: checked.recipient.id,
+            first: InterlinkText.firstLine(input.prompt!),
+            ...(yield* limitsOf(context)),
+          },
+          resetAsk(context, checked.resources),
+          (resetAsked) =>
+            Effect.gen(function* () {
+              const identityNow =
+                authorizeAsked || resetAsked ? yield* recheck(context, checked, kind) : checked.identity
+              const receipt = yield* service.deliver({
+                kind,
+                sender,
+                recipient: checked.recipient.id,
+                prompt: input.prompt!,
+                description: input.description,
+                delivery: input.delivery,
+              })
+              return { receipt, identityNow }
+            }),
+          (value) => value.receipt,
+        )
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      return accepted(sent.receipt, context.sessionID, InterlinkIdentity.label(sent.identityNow))
+    })
+
+    const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
+      const text = yield* InterlinkStatus.render(service, input, {
+        sessionID: context.sessionID,
+        // The bare agent for a cold target; the full set, `#alias` included, once its profile is read (§2.7, A1-01).
+        visible: (session, profile) =>
+          session.agent === undefined
+            ? Effect.succeed(true)
+            : contactable(
+                context,
+                profile === undefined
+                  ? [InterlinkIdentity.resource(session.agent)]
+                  : InterlinkIdentity.resources(session.agent, profile),
+              ),
+      })
+      return { output: text, content: text, metadata: { title: "session_status" } }
+    })
+
+    yield* ctx.tool.transform((editor) => {
+      if (!state.on) return
+      editor.add({
+        name: InterlinkText.name,
+        options: { permission: InterlinkText.action, codemode: false },
+        description: InterlinkText.description,
+        input: Input,
+        output: Schema.String,
+        execute: (input: Input, context: Tool.Context) => execute(input, context),
+      })
+      editor.add({
+        name: InterlinkText.statusName,
+        options: { permission: InterlinkText.action, codemode: false },
+        description: InterlinkText.status.description,
+        input: StatusInput,
+        output: Schema.String,
+        execute: status,
+      })
+    })
+
+    // §2.2 catalog: non-hidden agents of any mode the caller is not denied, with their profile aliases. The caller's
+    // rules come from native agent resolution until CP-ocp-102's C-3 integration (identical while no agent has
+    // model_permissions).
+    const hook = (event: SessionHooks["context"]) =>
+      Effect.gen(function* () {
+        // Off, the hook does nothing at all, whatever tools the request carries (LC-M01; T-17's byte equality).
+        if (!state.on) return
+        const tool = event.tools[InterlinkText.name]
+        if (!tool) return
+        const selected = yield* agents.resolve(event.agent)
+        if (!selected) return
+        const entries = (yield* agents.list())
+          .filter(
+            (agent) =>
+              !agent.hidden &&
+              Permission.evaluate(InterlinkText.action, InterlinkIdentity.resource(agent.id), selected.permissions)
+                .effect !== "deny",
+          )
+          .toSorted((a, b) => a.id.localeCompare(b.id))
+        tool.description = InterlinkText.withCatalog(
+          entries.map((agent) => ({
+            id: agent.id,
+            description: agent.description,
+            profiles: agent.modelProfiles?.map((profile) => profile.alias) ?? [],
+          })),
+        )
+      })
+    yield* ctx.session.hook("context", hook)
+    yield* ctx.session.hook("compaction", hook)
+    yield* ctx.session.hook("generate", hook)
+  }),
+}

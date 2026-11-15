@@ -3,6 +3,7 @@ export * as ServerProcess from "./process"
 import { NodeHttpServer } from "@effect/platform-node"
 import { Bus } from "@opencode/core/bus"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { Schedule } from "@opencode/core/schedule"
 import { InstallationEvent } from "@opencode/schema/installation-event"
 import { hasPtyConnectTicketURL } from "@opencode/protocol/groups/pty"
@@ -103,13 +104,21 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
           password,
         },
         urls,
+        // ACF (CP-ocp-103 2.1): native Interlink runs only on the managed path, where each Location's own
+        // `experimental.interlink.enabled` then turns it on for its sessions. Everywhere else it is the disabled node.
+        lifecycle ? [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true }))] : [],
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
     if (lifecycle) {
-      yield* installRestartContinuity(Context.get(context, SessionRestart.Service)).pipe(
-        Effect.provideService(Scope.Scope, applicationScope),
-      )
+      // CP-ocp-103 2.14: Interlink's own recovery, waited for at most its bound and failing open, before native
+      // recovery; its after-recovery step follows recovery in the same fork. Inert until its table exists.
+      const interlink = Context.get(context, AcfInterlink.Service)
+      const stage = yield* interlink.boot
+      yield* installRestartContinuity(
+        Context.get(context, SessionRestart.Service),
+        interlink.afterRecovery(stage),
+      ).pipe(Effect.provideService(Scope.Scope, applicationScope))
     }
     // Schedules fire from any server process (`service`, `opencode serve`, or `--standalone`); the table holds all their state.
     yield* Effect.forkIn(Context.get(context, Schedule.Service).run, applicationScope)
@@ -242,6 +251,18 @@ function unavailable(status: Status.State) {
  * never released. Claims are written when execution starts (see SessionExecution), so recovery covers
  * graceful restarts and unclean deaths alike — no shutdown hook participates.
  */
-const installRestartContinuity = Effect.fnUntraced(function* (restart: SessionRestart.Interface) {
-  yield* Effect.forkScoped(restart.resumeSuspendedSessions)
+const installRestartContinuity = Effect.fnUntraced(function* (
+  restart: SessionRestart.Interface,
+  after: Effect.Effect<void> = Effect.void,
+) {
+  // CP-ocp-103: `after` runs once recovery has ended, however it ended, but not when the service is shutting down.
+  // It runs as ordinary work in this fiber, not as an exit finalizer (which would be uninterruptible), so a shutdown
+  // that closes this scope can still interrupt it once it has begun, including a wait on work owned by another scope
+  // (LS-M02). The fiber still ends with recovery's own exit, as it did before Interlink (the audit's F5).
+  yield* Effect.forkScoped(
+    restart.resumeSuspendedSessions.pipe(
+      Effect.exit,
+      Effect.flatMap((exit) => (Exit.hasInterrupts(exit) ? exit : Effect.andThen(after, exit))),
+    ),
+  )
 })

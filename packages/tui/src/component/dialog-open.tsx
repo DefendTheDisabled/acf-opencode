@@ -23,6 +23,7 @@ import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { sessionStatusGutter } from "./dialog-session-list"
 import { Spinner } from "./spinner"
 import { projectName } from "../util/project"
+import { syncActiveRequests } from "../context/pending-requests"
 
 const RECENT_LIMIT = 8
 export const DialogOpenKey = Symbol("DialogOpen")
@@ -175,22 +176,9 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
   })
 
   createEffect(() => {
-    const knownRoots = new Set(props.sessions.map((session) => session.id))
-    const active = data.session.active()
-    active.forEach((id) => {
-      void data.session.permission.sync(id).catch(() => undefined)
-      void data.session.form.sync(id).catch(() => undefined)
-    })
-    new Set(
-      [
-        ...data.session.permission.sessions(),
-        ...data.session.form.sessions(),
-        ...(recent() === true ? active : []),
-      ].map((id) => data.session.root(id)),
-    ).forEach((rootID) => {
-      if (!knownRoots.has(rootID) && !data.session.get(rootID)) {
-        void data.session.sync(rootID).catch(() => undefined)
-      }
+    syncActiveRequests(data, {
+      known: new Set(props.sessions.map((session) => session.id)),
+      roots: recent() === true ? data.session.active() : [],
     })
   })
 
