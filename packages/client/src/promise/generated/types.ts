@@ -2538,6 +2538,8 @@ export type ModelInfo = {
   limit: { context: number; input?: number; output: number }
 }
 
+export type AgentModelPermissions = { [x: string]: PermissionRuleset }
+
 export type SessionInfo = {
   id: SessionID
   parentID?: SessionID
@@ -2591,6 +2593,120 @@ export type SessionPermissions = {
   data: { sessionID: SessionID; permissions: PermissionRuleset }
 }
 
+export type UsageLimitsInfo = {
+  workspace: { id: string; name?: string; usageURL: string }
+  go?: UsageLimitsGo
+  budgets: Array<UsageLimitsBudget>
+}
+
+export type GenerateImageResponse = { data: GenerateImageResult }
+
+export type SessionInboxUser = {
+  id: SessionMessageID
+  sessionID: SessionID
+  time: { created: number }
+  type: "user"
+  payload: SessionInboxUserPayload
+  delivery: SessionInboxDelivery
+}
+
+export type SessionMessageAssistantTool = {
+  type: "tool"
+  id: string
+  name: string
+  executed?: boolean
+  native?: SessionMessageNative
+  state:
+    | SessionMessageToolStateStreaming
+    | SessionMessageToolStateRunning
+    | SessionMessageToolStateCompleted
+    | SessionMessageToolStateError
+  time: { created: number; ran?: number; completed?: number }
+}
+
+export type SessionMessageCompaction =
+  | SessionMessageCompactionRunning
+  | SessionMessageCompactionCompleted
+  | SessionMessageCompactionFailed
+
+export type FormFields = [FormField, ...Array<FormField>]
+
+export type SessionInboxItem =
+  | { type: "user"; payload: SessionInboxUserPayload1; delivery: SessionInboxDelivery }
+  | { type: "synthetic"; payload: SessionInboxSyntheticPayload1; delivery: SessionInboxDelivery }
+  | { type: "compaction"; payload: SessionInboxCompactionPayload; delivery: SessionInboxDelivery }
+  | { type: "move"; payload: SessionInboxMovePayload1; delivery: SessionInboxDelivery }
+
+export type SessionMessageAssistantTool1 = {
+  type: "tool"
+  id: string
+  name: string
+  executed?: boolean
+  native?: SessionMessageNative1
+  state:
+    | SessionMessageToolStateStreaming
+    | SessionMessageToolStateRunning1
+    | SessionMessageToolStateCompleted1
+    | SessionMessageToolStateError1
+  time: { created: number; ran?: number; completed?: number }
+}
+
+export type GenerateDecisionResult = {
+  answers: Array<GenerateDecisionAnswer>
+  cost?: MoneyUSD
+  tokens?: GenerateUsage
+  native?: GenerateNative
+}
+
+export type CredentialEntry = {
+  id: CredentialID
+  integrationID: IntegrationID
+  label: string
+  active: boolean
+  value: CredentialValue
+}
+
+export type FormFields1 = [FormField1, ...Array<FormField1>]
+
+export type ScheduleInfo = {
+  id: ScheduleID
+  sessionID?: SessionID
+  name?: string
+  when: ScheduleWhen
+  tz: string
+  if?: ScheduleCondition
+  until?: ScheduleCondition
+  action: ScheduleAction
+  status: ScheduleStatus
+  nextDueAt?: number
+  endsAt?: number
+  remainingRuns?: number
+  runCount: number
+  lastFiredAt?: number
+  lastOutcome?: ScheduleOutcome
+  lastOutput?: string
+  time: { created: number; updated: number }
+}
+
+export type AgentInfo = {
+  id: AgentID
+  name: string
+  model?: ModelRef
+  request: ProviderRequest
+  system?: string
+  description?: string
+  mode: "subagent" | "primary" | "all"
+  hidden: boolean
+  color?: AgentColor
+  steps?: number
+  permissions: PermissionRuleset
+  modelProfiles?: Array<AgentModelProfile>
+  modelPermissions?: AgentModelPermissions
+  roleProfiles?: true
+  taskBudget?: number
+  interlinkPerTurn?: number
+}
+
 export type ConfigEntry =
   | {
       type: "document"
@@ -2630,6 +2746,7 @@ export type ConfigEntry =
             steps?: number
             disabled?: boolean
             permissions?: PermissionRuleset
+            model_permissions?: AgentModelPermissions
             model_profiles?: [
               { alias: string; model: string | { providerID: string; model: string; variant?: string } },
               ...Array<{ alias: string; model: string | { providerID: string; model: string; variant?: string } }>,
@@ -2775,6 +2892,7 @@ export type ConfigEntry =
           }
         }
         experimental?: {
+          acf_role_profiles?: boolean
           cache_hold?: JsonValue
           fast_models?: Array<string>
           portable_shell_scanner?: boolean
@@ -2807,118 +2925,6 @@ export type ConfigEntry =
       }
     }
   | { type: "directory"; path: AbsolutePath }
-
-export type UsageLimitsInfo = {
-  workspace: { id: string; name?: string; usageURL: string }
-  go?: UsageLimitsGo
-  budgets: Array<UsageLimitsBudget>
-}
-
-export type GenerateImageResponse = { data: GenerateImageResult }
-
-export type SessionInboxUser = {
-  id: SessionMessageID
-  sessionID: SessionID
-  time: { created: number }
-  type: "user"
-  payload: SessionInboxUserPayload
-  delivery: SessionInboxDelivery
-}
-
-export type SessionMessageAssistantTool = {
-  type: "tool"
-  id: string
-  name: string
-  executed?: boolean
-  native?: SessionMessageNative
-  state:
-    | SessionMessageToolStateStreaming
-    | SessionMessageToolStateRunning
-    | SessionMessageToolStateCompleted
-    | SessionMessageToolStateError
-  time: { created: number; ran?: number; completed?: number }
-}
-
-export type SessionMessageCompaction =
-  | SessionMessageCompactionRunning
-  | SessionMessageCompactionCompleted
-  | SessionMessageCompactionFailed
-
-export type FormFields = [FormField, ...Array<FormField>]
-
-export type SessionInboxItem =
-  | { type: "user"; payload: SessionInboxUserPayload1; delivery: SessionInboxDelivery }
-  | { type: "synthetic"; payload: SessionInboxSyntheticPayload1; delivery: SessionInboxDelivery }
-  | { type: "compaction"; payload: SessionInboxCompactionPayload; delivery: SessionInboxDelivery }
-  | { type: "move"; payload: SessionInboxMovePayload1; delivery: SessionInboxDelivery }
-
-export type SessionMessageAssistantTool1 = {
-  type: "tool"
-  id: string
-  name: string
-  executed?: boolean
-  native?: SessionMessageNative1
-  state:
-    | SessionMessageToolStateStreaming
-    | SessionMessageToolStateRunning1
-    | SessionMessageToolStateCompleted1
-    | SessionMessageToolStateError1
-  time: { created: number; ran?: number; completed?: number }
-}
-
-export type GenerateDecisionResult = {
-  answers: Array<GenerateDecisionAnswer>
-  cost?: MoneyUSD
-  tokens?: GenerateUsage
-  native?: GenerateNative
-}
-
-export type CredentialEntry = {
-  id: CredentialID
-  integrationID: IntegrationID
-  label: string
-  active: boolean
-  value: CredentialValue
-}
-
-export type FormFields1 = [FormField1, ...Array<FormField1>]
-
-export type ScheduleInfo = {
-  id: ScheduleID
-  sessionID?: SessionID
-  name?: string
-  when: ScheduleWhen
-  tz: string
-  if?: ScheduleCondition
-  until?: ScheduleCondition
-  action: ScheduleAction
-  status: ScheduleStatus
-  nextDueAt?: number
-  endsAt?: number
-  remainingRuns?: number
-  runCount: number
-  lastFiredAt?: number
-  lastOutcome?: ScheduleOutcome
-  lastOutput?: string
-  time: { created: number; updated: number }
-}
-
-export type AgentInfo = {
-  id: AgentID
-  name: string
-  model?: ModelRef
-  request: ProviderRequest
-  system?: string
-  description?: string
-  mode: "subagent" | "primary" | "all"
-  hidden: boolean
-  color?: AgentColor
-  steps?: number
-  permissions: PermissionRuleset
-  modelProfiles?: Array<AgentModelProfile>
-  taskBudget?: number
-  interlinkPerTurn?: number
-}
 
 export type SessionsResponse = {
   data: Array<SessionInfo>

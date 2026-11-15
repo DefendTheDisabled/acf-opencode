@@ -47,6 +47,10 @@ export const Interlink = Schema.Struct({
 export type Interlink = typeof Interlink.Type
 
 export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
+  acf_role_profiles: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Enable model-tagged role prompts, executing-model permission resolution, profile effort defaults, model-aware display and preservation of an existing session's saved agent in clients. Defaults to false. Reserved model sections or model_permissions require it; incompatible configuration refuses visibly. Profile identity matches provider/model, not effort. Existing subagent model_profiles governance is unchanged.",
+  }),
   // Unknown absorbs undefined in the decoded type and makes SDK generation require this optional key.
   // Json still admits every config-file value; the policy owner validates its shape.
   cache_hold: Schema.Json.pipe(optional).annotate({

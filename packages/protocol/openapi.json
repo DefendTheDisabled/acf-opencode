@@ -18141,6 +18141,13 @@
               "$ref": "#/components/schemas/Agent.ModelProfile"
             }
           },
+          "modelPermissions": {
+            "$ref": "#/components/schemas/Agent.ModelPermissions"
+          },
+          "roleProfiles": {
+            "type": "boolean",
+            "enum": [true]
+          },
           "taskBudget": {
             "type": "integer",
             "minimum": 0,
@@ -18154,6 +18161,12 @@
         },
         "required": ["id", "name", "request", "mode", "hidden", "permissions"],
         "additionalProperties": false
+      },
+      "Agent.ModelPermissions": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/components/schemas/Permission.Ruleset"
+        }
       },
       "Agent.ModelProfile": {
         "type": "object",
@@ -18459,6 +18472,9 @@
           "permissions": {
             "$ref": "#/components/schemas/Permission.Ruleset"
           },
+          "model_permissions": {
+            "$ref": "#/components/schemas/Agent.ModelPermissions"
+          },
           "model_profiles": {
             "type": "array",
             "prefixItems": [
@@ -18492,7 +18508,7 @@
               "required": ["alias", "model"],
               "additionalProperties": false
             },
-            "description": "Ordered model profiles a caller selects by alias through the subagent tool's model_profile; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored."
+            "description": "Ordered target-owned model profiles selected by exact alias; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored. The subagent tool uses model_profile. With experimental.acf_role_profiles enabled, current identity matches provider and model ID, not variant. Repeated model keys are diagnosed without dropping the agent; their membership is unknown. A matching profile supplies the default effort when no explicit or saved effort wins. Existing child resume and variant governance is unchanged."
           },
           "task_budget": {
             "type": "integer",
@@ -19005,6 +19021,9 @@
           "experimental": {
             "type": "object",
             "properties": {
+              "acf_role_profiles": {
+                "type": "boolean"
+              },
               "cache_hold": {},
               "fast_models": {
                 "type": "array",
