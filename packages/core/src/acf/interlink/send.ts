@@ -19,7 +19,6 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
   Effect.gen(function* () {
     const db = base.db
     const store = base.store
-    const execution = base.execution
     const sessions = base.sessions
     const state = base.state
     const ensure = base.ensure
@@ -32,6 +31,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     const undeliverable = rowPart.undeliverable
     const admitInGate = rowPart.admitInGate
     const admitUnder = rowPart.admitUnder
+    const wakeOrCollect = rowPart.wakeOrCollect
     const receipt = rowPart.receipt
     const inputPayload = rowPart.inputPayload
     const insert = rowPart.insert
@@ -49,6 +49,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       const delivery = input.delivery ?? (input.kind === "task" ? "queue" : "steer")
       const at = yield* now
       const id = SessionMessage.ID.create()
+      const started = new Set<SessionID>()
       const written = yield* Effect.uninterruptible(
         state.ordering.withLock(
           Effect.gen(function* () {
@@ -94,7 +95,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               }),
             )
             // A lost sender triple leaves no row under `id`: undefined, then the earlier row is finished below.
-            return yield* admitInGate(input.recipient, id)
+            return yield* admitInGate(input.recipient, id, undefined, started)
           }),
         ),
       )
@@ -105,7 +106,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       }
       if (written?.admitted === "undeliverable")
         return yield* new Refused({ message: InterlinkText.refusal.recipientGone(input.recipient) })
-      return yield* receipt(written, false)
+      return yield* receipt(written, false, undefined, started.has(input.recipient))
     })
 
     /** A task's state as one conditional write; returns whether this write closed it. */
@@ -176,8 +177,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         )
         .pipe(Effect.orDie)
       if (!won) return undefined
-      const admitted = yield* Effect.uninterruptible(admitUnder(caller, id))
-      return yield* receipt(admitted, false, true)
+      const started = new Set<SessionID>()
+      const admitted = yield* Effect.uninterruptible(admitUnder(caller, id, undefined, started))
+      return yield* receipt(admitted, false, true, started.has(caller))
     })
 
     /**
@@ -325,7 +327,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      * §2.4 step 5.4: the first task's settlement from native presence, under the Stop ordering lock and in the new
      * session's gate. A Stop or a cancel during the prompt's preparation decided the task; this settles the input.
      */
-    const settleFirst = (sessionID: SessionID, id: ID, collect?: Set<SessionID>) =>
+    const settleFirst = (sessionID: SessionID, id: ID, collect?: Set<SessionID>, started?: Set<SessionID>) =>
       state.ordering.withLock(
         SessionInbox.serialized(
           sessionID,
@@ -352,10 +354,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
                 session !== undefined &&
                 !session.revert &&
                 !(yield* state.ordering.stopped(sessionID))
-              ) {
-                if (collect === undefined) yield* execution.wake(sessionID)
-                else collect.add(sessionID)
-              }
+              )
+                yield* wakeOrCollect(sessionID, collect, started)
               return { row: yield* row(id) }
             }
             // Stopped (or otherwise closed): the input stays readable beside the Stop notice, with no wake; one the
@@ -376,7 +376,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      * new session's gate. Used by a first execution, by a re-executed call and at boot. A session that was created and
      * has since been deleted is never recreated.
      */
-    const finishOnce = Effect.fnUntraced(function* (id: ID, collect?: Set<SessionID>) {
+    const finishOnce = Effect.fnUntraced(function* (id: ID, collect?: Set<SessionID>, started?: Set<SessionID>) {
       const current = yield* row(id)
       // Only a pending first input needs finishing; anything else was already settled or refused.
       if (current === undefined || current.admitted !== "pending") return current
@@ -426,7 +426,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               ),
             ),
           )
-      const settled = yield* Effect.uninterruptible(settleFirst(sessionID, id, collect))
+      const settled = yield* Effect.uninterruptible(settleFirst(sessionID, id, collect, started))
       if (settled.notify !== undefined) yield* admitAll([{ recipient: sessionID, id: settled.notify }], collect)
       return settled.row
     })
@@ -438,14 +438,20 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      * makes the process the whole scope; after a restart no earlier preparation can still admit.
      */
     const finishing = new Map<ID, Deferred.Deferred<void>>()
-    const finishFirst = (current: Row, collect?: Set<SessionID>): Effect.Effect<Row | undefined> =>
+    const finishFirst = (
+      current: Row,
+      collect?: Set<SessionID>,
+      started?: Set<SessionID>,
+    ): Effect.Effect<Row | undefined> =>
       Effect.suspend(() => {
         const running = finishing.get(current.id)
         if (running !== undefined)
-          return Deferred.await(running).pipe(Effect.andThen(Effect.suspend(() => finishFirst(current, collect))))
+          return Deferred.await(running).pipe(
+            Effect.andThen(Effect.suspend(() => finishFirst(current, collect, started))),
+          )
         const done = Deferred.makeUnsafe<void>()
         finishing.set(current.id, done)
-        return finishOnce(current.id, collect).pipe(
+        return finishOnce(current.id, collect, started).pipe(
           Effect.ensuring(
             Effect.suspend(() => {
               finishing.delete(current.id)
@@ -500,10 +506,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         if (earlier !== undefined) return yield* resume(earlier)
         return yield* Effect.die(new Error("Interlink row vanished after its write"))
       }
-      const settled = yield* finishFirst(written)
+      const started = new Set<SessionID>()
+      const settled = yield* finishFirst(written, undefined, started)
       if (settled?.admitted === "undeliverable")
         return yield* new Refused({ message: InterlinkText.refusal.firstFailed(sessionID) })
-      return yield* receipt(settled, false)
+      return yield* receipt(settled, false, undefined, started.has(sessionID))
     })
 
     /** A new-session task's first input: still to be created and prompted, or already decided. */
@@ -516,10 +523,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      */
     const resume: Interface["resume"] = Effect.fn("AcfInterlink.resume")(function* (current) {
       const recipient = current.recipient_session
+      const started = new Set<SessionID>()
       const after =
         first(current) && current.admitted === "pending"
-          ? yield* finishFirst(current)
-          : yield* Effect.uninterruptible(admitUnder(recipient, current.id))
+          ? yield* finishFirst(current, undefined, started)
+          : yield* Effect.uninterruptible(admitUnder(recipient, current.id, undefined, started))
       if (after?.admitted === "undeliverable")
         return yield* new Refused({
           message:
@@ -529,7 +537,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         })
       if (after?.admitted === "withdrawn")
         return yield* new Refused({ message: InterlinkText.refusal.withdrawn(current.id, recipient) })
-      return yield* receipt(after, true, current.kind === "return" ? true : undefined)
+      return yield* receipt(after, true, current.kind === "return" ? true : undefined, started.has(recipient))
     })
 
     return {

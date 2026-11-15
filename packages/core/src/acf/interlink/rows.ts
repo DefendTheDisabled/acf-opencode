@@ -123,7 +123,22 @@ export const make = (base: InterlinkBase.Part) =>
      * earlier attempt already admitted or that was already read needs no check of its own: `inbox.admit` reconciles
      * first-wins against the inbox and the transcript (`inbox.ts:177-190`) and publishes nothing for it.
      */
-    const admitInGate = (recipient: SessionID, id: ID, collect?: Set<SessionID>) =>
+    /**
+     * The wake rule's action (§2.5): boot collects the session and wakes it after native recovery (§2.14); a live
+     * admission wakes it now, adding it to `started` when it had no running execution, so the send's receipt can say
+     * the send started it.
+     */
+    const wakeOrCollect = (recipient: SessionID, collect?: Set<SessionID>, started?: Set<SessionID>) =>
+      Effect.gen(function* () {
+        if (collect !== undefined) {
+          collect.add(recipient)
+          return
+        }
+        if (started !== undefined && !(yield* execution.isActive(recipient))) started.add(recipient)
+        yield* execution.wake(recipient)
+      })
+
+    const admitInGate = (recipient: SessionID, id: ID, collect?: Set<SessionID>, started?: Set<SessionID>) =>
       SessionInbox.serialized(
         recipient,
         Effect.gen(function* () {
@@ -174,23 +189,16 @@ export const make = (base: InterlinkBase.Part) =>
           // The wake rule (§2.5): taken in the admission's own section, never deferred. A passive notice never wakes.
           // Boot collects instead, and wakes after native recovery (§2.14).
           // wake is the row's own decision: false exactly for a passive stored notice (`notice`).
-          if (
-            payload.wake &&
-            after.type === "inbox" &&
-            !session.revert &&
-            !(yield* state.ordering.stopped(recipient))
-          ) {
-            if (collect === undefined) yield* execution.wake(recipient)
-            else collect.add(recipient)
-          }
+          if (payload.wake && after.type === "inbox" && !session.revert && !(yield* state.ordering.stopped(recipient)))
+            yield* wakeOrCollect(recipient, collect, started)
           return yield* row(id)
         }),
       )
 
-    const admitUnder = (recipient: SessionID, id: ID, collect?: Set<SessionID>) =>
-      state.ordering.withLock(admitInGate(recipient, id, collect))
+    const admitUnder = (recipient: SessionID, id: ID, collect?: Set<SessionID>, started?: Set<SessionID>) =>
+      state.ordering.withLock(admitInGate(recipient, id, collect, started))
 
-    const receipt = (current: Row | undefined, repeated: boolean, closed?: boolean) =>
+    const receipt = (current: Row | undefined, repeated: boolean, closed?: boolean, started?: boolean) =>
       current === undefined
         ? Effect.die(new Error("Interlink row vanished after its write"))
         : Effect.succeed<Receipt>({
@@ -199,6 +207,7 @@ export const make = (base: InterlinkBase.Part) =>
             recipient: current.recipient_session,
             ...(current.task === null ? {} : { task: current.task }),
             ...(closed === undefined ? {} : { closed }),
+            ...(started === true ? { started } : {}),
             state: current.admitted,
             repeated,
           })
@@ -506,6 +515,7 @@ export const make = (base: InterlinkBase.Part) =>
       presence,
       settle,
       undeliverable,
+      wakeOrCollect,
       admitInGate,
       admitUnder,
       receipt,
