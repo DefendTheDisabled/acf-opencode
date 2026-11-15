@@ -19,6 +19,8 @@ import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { ToolOutput } from "@opencode/core/tool-output"
+import { Skill } from "@opencode/core/skill"
+import { AbsolutePath } from "@opencode/core/schema"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { handlerLayer } from "../../ai/test/lib/http"
 import { frames, model, outputs, setup } from "./fixture/cache-hold"
@@ -167,6 +169,101 @@ const noticeRows = (sessionID: Session.ID) =>
   SessionStore.Service.use((store) => store.context(sessionID)).pipe(
     Effect.map((rows) => rows.filter((row) => row.type === "system" && row.metadata?.notice === "instructions").length),
   )
+
+const skillID = "model-independent-proof"
+const registerSkill = Skill.Service.use((skills) =>
+  skills.transform((editor) =>
+    editor.add(
+      Skill.Info.make({
+        id: Skill.ID.make(skillID),
+        name: Skill.Name.make(skillID),
+        description: "MODEL-INDEPENDENT SKILL GUIDE.",
+        path: AbsolutePath.make("/skills/model-independent-proof/SKILL.md"),
+        content: "Shared skill body.",
+      }),
+    ),
+  ),
+)
+const restrictSelected = Agent.Service.use((agents) =>
+  agents.transform((editor) => {
+    Agent.profiles(editor, { enabled: true })
+    editor.update(Agent.defaultID, (agent) => {
+      agent.mode = "primary"
+      agent.system = role
+      agent.modelPermissions = {
+        "anthropic/claude-opus-5-5": [
+          { action: tool, resource: "*", effect: "deny" },
+          { action: "skill", resource: skillID, effect: "deny" },
+        ],
+      }
+    })
+  }),
+)
+
+it.live("fallback away from a restricted selected model restores the actual serving model's callables", () =>
+  Effect.gen(function* () {
+    const current = yield* setup
+    const run = yield* Run
+    yield* registerSkill
+    yield* restrictSelected
+    const sessions = yield* Session.Service
+    yield* sessions.switchModel({ sessionID: current.root.id, model: a.ref })
+    run.refusal = true
+    yield* (yield* SessionContentFilter.Service).transform((editor) =>
+      editor.configure({
+        models: { "anthropic/claude-opus-5-5": "anthropic/fallback" },
+        repeat: 1,
+      }),
+    )
+    yield* sessions.prompt({ sessionID: current.root.id, text: "Use the accepted fallback.", resume: false })
+    yield* (yield* SessionRunner.Service).drain({ sessionID: current.root.id, force: false })
+    expect(run.wire.map((body) => body.model)).toEqual([a.ref.id, b.ref.id])
+    expect(run.wire.map((body) => body.tools?.some((item) => item.name === tool) ?? false)).toEqual([false, true])
+    for (const body of run.wire) {
+      expect(JSON.stringify(body)).toContain(guide)
+      expect(JSON.stringify(body)).toContain("MODEL-INDEPENDENT SKILL GUIDE.")
+      expect((body.system ?? []).map((part) => part.text ?? "").join("\n")).toContain(expected(body.model))
+    }
+    expect(run.loads.some((load) => load.selected === a.ref.id && load.served === b.ref.id)).toBe(true)
+    expect(run.snapshots).toBe(run.selections + run.loads.filter((load) => load.selected !== load.served).length)
+    expect(run.servings).toBe(run.loads.length)
+  }),
+)
+
+it.live(
+  "selected A -> B -> A keeps MCP/skill guidance and instruction rows model-independent, with one same-key snapshot",
+  () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const run = yield* Run
+      yield* registerSkill
+      yield* restrictSelected
+      const sessions = yield* Session.Service
+      const runner = yield* SessionRunner.Service
+      const counts: number[] = []
+      for (const [index, ref] of [a.ref, b.ref, a.ref].entries()) {
+        yield* sessions.switchModel({ sessionID: current.root.id, model: ref })
+        yield* sessions.prompt({ sessionID: current.root.id, text: `Selection ${index}.`, resume: false })
+        yield* runner.drain({ sessionID: current.root.id, force: false })
+        counts.push(yield* noticeRows(current.root.id))
+      }
+      expect(run.wire.map((body) => body.model)).toEqual([a.ref.id, b.ref.id, a.ref.id])
+      expect(run.wire.map((body) => body.tools?.some((item) => item.name === tool) ?? false)).toEqual([
+        false,
+        true,
+        false,
+      ])
+      expect(counts).toEqual([counts[0], counts[0], counts[0]])
+      for (const body of run.wire) {
+        expect(JSON.stringify(body)).toContain(guide)
+        expect(JSON.stringify(body)).toContain("MODEL-INDEPENDENT SKILL GUIDE.")
+      }
+      expect(run.loads.every((load) => load.selected === load.served)).toBe(true)
+      // A carries two nonempty rules. Removing refresh's same-key return must now add a snapshot and fail this check.
+      expect(run.snapshots).toBe(run.selections)
+      expect(run.servings).toBe(run.loads.length)
+    }),
+)
 
 for (const refusing of [false, true])
   for (const mode of ["boundary", "fallback", "floor"] as const)

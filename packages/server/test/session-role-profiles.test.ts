@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Agent } from "@opencode/core/agent"
@@ -57,7 +57,10 @@ it.live(
   "live incompatible generation refuses both selection endpoints before mutation with existing InvalidRequestError",
   () =>
     Effect.gen(function* () {
-      const value = yield* fixture({ experimental: { acf_role_profiles: false }, agents: { held: { system: tagged } } })
+      const value = yield* fixture({
+        experimental: { acf_role_profiles: true },
+        agents: { held: { system: tagged.replace("</acf-model>", "") } },
+      })
       yield* value.warm
       expect(yield* value.instances.live!(value.info)).toBe(true)
       for (const [kind, body] of [
@@ -67,7 +70,7 @@ it.live(
         const response = yield* value.post(kind, body)
         expect(response.status).toBe(400)
         expect(yield* Effect.promise(() => response.json())).toMatchObject({
-          message: expect.stringContaining("requires experimental.acf_role_profiles"),
+          message: expect.stringContaining("acf-model"),
           kind: "role_profiles_configuration",
         })
         const current = yield* value.sessions.get(value.info.id)
@@ -92,6 +95,46 @@ for (const flag of [undefined, false, true])
       expect(current.model).toEqual(Model.Ref.parse("test/n#high"))
     }),
   )
+
+it.live("a known-off live generation skips its selection guard even when its next model operation must refuse", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({ experimental: { acf_role_profiles: false }, agents: { held: { system: tagged } } })
+    yield* value.warm
+    const agents = yield* Agent.Service.pipe(value.instances.provide(value.info))
+    const guard = spyOn(agents, "resolve")
+    yield* Effect.addFinalizer(() => Effect.sync(() => guard.mockRestore()))
+    expect((yield* value.post("agent", { agent: "deliberate-unregistered" })).status).toBe(204)
+    expect((yield* value.post("model", { model: Model.Ref.parse("test/n#high") })).status).toBe(204)
+    expect(guard.mock.calls).toHaveLength(0)
+    const current = yield* value.sessions.get(value.info.id)
+    expect(current.agent).toBe(Agent.ID.make("deliberate-unregistered"))
+    expect(current.model).toEqual(Model.Ref.parse("test/n#high"))
+    const next = yield* value.sessions
+      .generate({ sessionID: value.info.id, prompt: "must not call a provider" })
+      .pipe(Effect.exit)
+    expect(Exit.isFailure(next)).toBe(true)
+    if (Exit.isFailure(next)) expect(Cause.squash(next.cause)).toBeInstanceOf(ProfileAgent.ConfigurationError)
+  }),
+)
+
+it.live("an unrelated existing-Location boot failure passes through to native selectors, never a new 500", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({
+      experimental: { acf_role_profiles: true },
+      agents: { held: { system: "Ordinary role" } },
+    })
+    const boot = spyOn(value.locations, "contextEffectOption").mockImplementation(() =>
+      Effect.die(new Error("native Location boot failed")),
+    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => boot.mockRestore()))
+    expect((yield* value.post("agent", { agent: "deliberate-unregistered" })).status).toBe(204)
+    expect((yield* value.post("model", { model: Model.Ref.parse("test/n#high") })).status).toBe(204)
+    expect(boot.mock.calls).toHaveLength(2)
+    const current = yield* value.sessions.get(value.info.id)
+    expect(current.agent).toBe(Agent.ID.make("deliberate-unregistered"))
+    expect(current.model).toEqual(Model.Ref.parse("test/n#high"))
+  }),
+)
 
 it.live("cold incompatible selectors stay native without boot; the next model operation validates", () =>
   Effect.gen(function* () {

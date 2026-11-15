@@ -17,6 +17,7 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin/service"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionTable } from "@opencode/core/session/sql"
@@ -216,6 +217,45 @@ const turn = Effect.fn("ModelRulesTest.turn")(function* (where: Location.Ref, co
 })
 
 describe("an existing recipient is judged on its selected model (C-3 at D-21)", () => {
+  enabled.live("the Interlink caller catalog uses event.model for context/compaction/generate, not its default", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, ruled())
+        const caller = yield* party(where, "principal")
+        const agents = yield* Agent.Service.pipe(Effect.provide(caller.scoped))
+        yield* agents.transform((editor) => {
+          editor.update(Agent.ID.make("principal"), (agent) => {
+            agent.model = ref("test/parent")
+            agent.modelPermissions = {
+              "test/other": [{ action: "interlink", resource: "otherDenied", effect: "deny" }],
+            }
+          })
+          editor.update(Agent.ID.make("otherDenied"), (agent) => {
+            agent.description = "Catalog target proof."
+          })
+        })
+        const hooks = yield* PluginHooks.Service.pipe(Effect.provide(caller.scoped))
+        for (const kind of ["context", "compaction", "generate"] as const) {
+          for (const [model, visible] of [
+            ["test/parent", true],
+            ["test/other", false],
+          ] as const) {
+            const event = yield* hooks.trigger("session", kind, {
+              sessionID: caller.session.id,
+              agent: Agent.ID.make("principal"),
+              model: ref(model),
+              system: [],
+              messages: [],
+              options: {},
+              tools: { interlink: { description: "native", input: {} } },
+            })
+            expect(event.tools.interlink?.description.includes("- otherDenied:")).toBe(visible)
+          }
+        }
+      }),
+    ),
+  )
+
   enabled.live("selected N denied while the agent's default and native rules allow: refused; inverse accepted", () =>
     withDir((dir) =>
       Effect.gen(function* () {
@@ -456,6 +496,32 @@ describe("a new session is judged on exactly the model start creates it with (C-
 })
 
 describe("a model switch closes held tasks as an agent switch does (2.7, OE-01)", () => {
+  for (const [name, config, recipientAgent, extraLookup] of [
+    ["off", native, "principal", false],
+    ["on without Interlink model rules", unruled, "principal", false],
+    ["ruled positive", ruled(), "otherDenied", true],
+  ] as const)
+    enabled.live(`a known close gates model-name lookup in memory: ${name}`, () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, config)
+          const a = yield* party(where, "principal")
+          const holder = yield* recipient(where, recipientAgent, "test/parent")
+          const held = metadata(yield* task(a, holder.id)).id
+          const scoped = yield* scope(holder)
+          const agents = yield* Agent.Service.pipe(Effect.provide(scoped))
+          const select = spyOn(agents, "select")
+          yield* Effect.addFinalizer(() => Effect.sync(() => select.mockRestore()))
+          yield* (yield* AcfInterlink.Service).replyTool(holder.id, false)
+          expect((yield* rowOf(held))?.state).toBe("closed")
+          expect(select.mock.calls.length > 0).toBe(extraLookup)
+          const notices = yield* waiting(a.session.id)
+          expect(notices.some((value) => value.includes(`Task ${held} is closed`))).toBe(true)
+          expect(notices.some((value) => value.includes(" on test/parent"))).toBe(extraLookup)
+        }),
+      ),
+    )
+
   enabled.live("a switch to a model without the tool closes held tasks once and tells the caller; else none", () =>
     withDir((dir) =>
       Effect.gen(function* () {

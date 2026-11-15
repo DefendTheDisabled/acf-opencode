@@ -1,6 +1,7 @@
 import { Instance } from "@opencode/core/instance/service"
 import { Agent } from "@opencode/core/agent"
 import { ProfileAgent } from "@opencode/core/acf/profiles/agent"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
 import { SessionStats } from "@opencode/core/session/stats"
 import { SessionTitle } from "@opencode/core/session/title"
@@ -12,7 +13,7 @@ import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { Form } from "@opencode/core/form"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkOrigin } from "@opencode/core/acf/interlink/origin"
-import { Cause, Clock, DateTime, Effect, Stream } from "effect"
+import { Cause, Clock, DateTime, Effect, Option, Stream } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
@@ -49,6 +50,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
     const subagents = yield* SubagentJob.Service
     const instructions = yield* InstructionEntry.Service
     const instances = yield* Instance.Service
+    const locations = yield* LocationServiceMap.Service
     const interlink = yield* AcfInterlink.Service
     // CP-ocp-104 §2.1: the origin of input arriving here, only where Interlink is on for the session it reaches.
     const origin = Effect.fnUntraced(function* (sessionID: Session.ID, ingress: InterlinkOrigin.Ingress, via?: string) {
@@ -74,19 +76,27 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
     })
     const requireSession = (sessionID: Session.ID) =>
       session.get(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
-    // CP-ocp-102 C4: selectors remain host-native for a cold Location. A live generation can refuse before a
-    // client commits an automatic replacement. Use the target's scope, not the requester's same-named catalog.
+    // CP-ocp-102 C4: this advisory check never acquires a cold Location. Only a positively enabled existing
+    // target generation can refuse configuration; an off/unknown generation or unrelated boot failure stays native.
     const selectionPreflight = Effect.fnUntraced(function* (sessionID: Session.ID) {
       const info = yield* requireSession(sessionID)
-      if (!instances.live || !(yield* instances.live(info))) return
-      yield* Agent.Service.use((agents) => agents.resolve(info.agent, { unfiltered: true })).pipe(
-        instances.provide(info),
-        Effect.orDie,
+      yield* Effect.gen(function* () {
+        const context = yield* locations.contextEffectOption(LocationServiceMap.canonical(info.location))
+        if (Option.isNone(context)) return
+        yield* Agent.Service.use((agents) =>
+          Effect.gen(function* () {
+            if (!(yield* agents.list()).some((agent) => agent.roleProfiles === true)) return
+            yield* agents.resolve(info.agent, { unfiltered: true })
+          }),
+        ).pipe(Effect.provideContext(context.value))
+      }).pipe(
+        Effect.scoped,
         Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause).pipe(Effect.orDie)
           const error = Cause.squash(cause)
           return error instanceof ProfileAgent.ConfigurationError
             ? Effect.fail(new InvalidRequestError({ message: error.message, kind: "role_profiles_configuration" }))
-            : Effect.failCause(cause)
+            : Effect.void
         }),
       )
     })

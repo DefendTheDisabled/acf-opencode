@@ -183,10 +183,19 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      * undefined otherwise, so the native notice stays byte-identical. For a close another read already decided.
      */
     const ruledModel = Effect.fn("AcfInterlink.ruledModel")(function* (session: SessionSchema.Info) {
+      // A known close needs no model name in an off/unruled Location. Inspect only its existing native context
+      // before located can await activation or select an agent; never build a Location merely to decorate a notice.
+      const context = yield* locations.contextEffectOption(LocationServiceMap.canonical(session.location))
+      if (Option.isNone(context)) return undefined
+      const ruled = yield* Effect.gen(function* () {
+        if (!(yield* onHere)) return false
+        return (yield* (yield* Agent.Service).list()).some(modelRuled)
+      }).pipe(Effect.provideContext(context.value))
+      if (!ruled) return undefined
       return yield* located(session, (agent) =>
         agent !== undefined && modelRuled(agent) ? selectedOf(session, agent) : Effect.succeed(undefined),
       )
-    })
+    }, Effect.scoped)
 
     /**
      * 2.1: whether a Location's configuration turns Interlink on, read without waiting on its plugins: the

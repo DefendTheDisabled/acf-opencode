@@ -145,6 +145,38 @@ it.effect("one Agent generation publishes the same derived flag and actual-model
 )
 
 it.effect(
+  "a plugin-registered tagged definition refuses while off without relying on config declaration evidence",
+  () =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) => {
+        Agent.profiles(editor, { enabled: false })
+        editor.update(Agent.ID.make("plugin-tagged"), (agent) => {
+          agent.system = system
+        })
+        editor.update(Agent.ID.make("ordinary"), (agent) => {
+          agent.system = "Unconditional native role"
+        })
+      })
+      expect((yield* agents.get(Agent.ID.make("plugin-tagged")))?.system).toBe(system)
+      expect((yield* agents.list()).every((agent) => agent.roleProfiles === undefined)).toBe(true)
+      for (const id of ["plugin-tagged", "ordinary"]) {
+        const refused = yield* agents.resolve(id, { model }).pipe(Effect.exit)
+        expect(Exit.isFailure(refused)).toBe(true)
+        if (Exit.isFailure(refused)) expect(Cause.squash(refused.cause)).toBeInstanceOf(ProfileAgent.ConfigurationError)
+      }
+      // The literal escape is not a tag declaration. Removing the real tagged definition restores native operation.
+      yield* agents.transform((editor) => {
+        editor.remove(Agent.ID.make("plugin-tagged"))
+        editor.update(Agent.ID.make("literal"), (agent) => {
+          agent.system = 'Common role.\n\\<acf-model ids="test/m">\n'
+        })
+      })
+      expect((yield* agents.resolve("ordinary", { model }))?.system).toBe("Unconditional native role")
+    }),
+)
+
+it.effect(
   "an incompatible generation retains IDs and the config group, refuses selection, and correction recovers",
   () =>
     Effect.gen(function* () {
