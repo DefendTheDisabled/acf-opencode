@@ -11,6 +11,7 @@ export const builtinCommands = new Map([
 ])
 
 export type Catalog = {
+  readonly agents?: ReadonlyArray<Agent.Info>
   readonly models: ReadonlyArray<Model.Info>
   readonly defaultModel: Model.Ref
   readonly modes: ReadonlyArray<{ id: Agent.ID; name: string; description?: string }>
@@ -157,6 +158,7 @@ const read = Effect.fnUntraced(function* (client: OpenCodeClient, cwd: string) {
   const defaultAgent = agents[0]
   if (!defaultAgent) return yield* new ACPError.CatalogNotReadyError({ reason: "agents" })
   return {
+    agents: agentResult.data,
     models,
     defaultModel: {
       providerID: defaultModel.providerID,

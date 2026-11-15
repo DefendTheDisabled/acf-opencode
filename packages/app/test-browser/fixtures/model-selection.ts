@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import { createComponent, createRoot } from "solid-js"
 import { createStore } from "solid-js/store"
 import type { Agent } from "@/runtime/server/types"
+import type { AgentInfo } from "@opencode/client/promise"
 import type { ModelKey } from "@/providers/models/selection"
 import { ServerScope } from "@/runtime/server/scope"
 
@@ -98,7 +99,9 @@ afterEach(() =>
     .forEach((dispose) => dispose()),
 )
 
-function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigModel; preferred?: string } = {}) {
+function fixture(
+  input: { session?: Commit; agents?: Array<Agent | AgentInfo>; config?: ConfigModel; preferred?: string } = {},
+) {
   const directory = `/selection-test/${crypto.randomUUID()}`
 
   // SAFETY: fixture transitions clear the route as well as selecting session IDs.
@@ -235,6 +238,190 @@ test("restores durable agents even when the agent selector is hidden", () => {
   expect(local.agent.visible()).toBe(false)
   expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
 })
+
+test("role catalog keeps hidden saved IDs; model writes are not agent choices and explicit agent.set still wins", () => {
+  const f = fixture({
+    session: durable("a", "retired-effort", "old"),
+    agents: [
+      { ...agent("build"), roleProfiles: true },
+      { ...agent("old"), roleProfiles: true, hidden: true, mode: "subagent" },
+    ],
+  })
+  const { local } = f.mount()
+  expect(selection(local)).toEqual({ agent: "old", model: "a", variant: "retired-effort" })
+  expect(local.agent.list().map((agent) => agent.name)).toEqual(["build"])
+  local.model.set(key("b"))
+  expect(local.agent.current()?.name).toBe("old")
+  local.agent.set("build")
+  expect(local.agent.current()?.name).toBe("build")
+})
+
+test("role catalog defaults non-first model effort in both native web choice adapters", () => {
+  const definition: Agent = {
+    ...agent("build", key("a")),
+    roleProfiles: true,
+    modelProfiles: [{ alias: "second", model: { providerID: "provider", id: "b", variant: "high" } }],
+  }
+  const f = fixture({ session: durable("a"), agents: [definition] })
+  const { local } = f.mount()
+  local.model.set(key("b"))
+  expect(local.model.variant.current()).toBe("high")
+  local.model.variant.set(undefined)
+  expect(local.model.variant.current()).toBeUndefined()
+  f.set("route", "id", undefined)
+  const draft = f.mount(true).composer!
+  draft.set(key("b"))
+  expect(draft.variant.current()).toBeUndefined() // saved explicit default beats the profile
+})
+
+test("profile-on unavailable durable model keeps its full retired effort reference", () => {
+  const f = fixture({
+    session: durable("removed", "retired-effort", "old"),
+    agents: [{ ...agent("old"), roleProfiles: true, hidden: true }],
+  })
+  const { local } = f.mount()
+  expect(local.model.key()).toEqual(key("removed"))
+  expect(local.model.current()).toBeUndefined()
+  expect(local.model.variant.current()).toBe("retired-effort")
+})
+
+test("profile-on native draft reference is not rewritten when its model leaves the catalog", () => {
+  const f = fixture({ agents: [{ ...agent("build"), roleProfiles: true }] })
+  f.set("route", "id", undefined)
+  f.prompt.model.set({ ...key("removed"), variant: "retired-effort" })
+  const selected = f.mount(true).composer!
+  expect(selected.key()).toEqual(key("removed"))
+  expect(selected.current()).toBeUndefined()
+  expect(selected.variant.current()).toBe("retired-effort")
+  expect(f.prompt.model.current()).toEqual({ ...key("removed"), variant: "retired-effort" })
+})
+
+test.each([false, true])(
+  "a colliding derived scalar is not explicit effort in the native default choice; draft adapter %p",
+  (draft) => {
+    const f = fixture({
+      agents: [
+        {
+          id: "build",
+          name: "Build",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          request: { settings: {}, headers: {}, body: {} },
+          roleProfiles: true,
+          model: { providerID: "provider", id: "a" },
+        },
+        {
+          id: "plan",
+          name: "Plan",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          request: { settings: {}, headers: {}, body: {} },
+          roleProfiles: true,
+          model: { providerID: "provider", id: "a", variant: "high" },
+          modelProfiles: [
+            { alias: "one", model: { providerID: "provider", id: "a", variant: "high" } },
+            { alias: "two", model: { providerID: "provider", id: "a", variant: "low" } },
+          ],
+        },
+      ],
+    })
+    f.set("route", "id", undefined)
+    const mounted = f.mount(draft)
+    mounted.local.agent.set("plan")
+    const selected = draft ? mounted.composer! : mounted.local.model
+    if (draft) selected.set(key("a"))
+    expect(mounted.local.agent.current()?.modelProfiles).toHaveLength(2)
+    expect(selected.error?.()).toContain("Ambiguous model profile")
+    selected.variant.set("low")
+    expect(selected.error?.()).toBeUndefined()
+    expect(selected.variant.current()).toBe("low")
+    selected.variant.set(undefined)
+    expect(selected.error?.()).toBeUndefined()
+    expect(selected.variant.current()).toBeUndefined()
+    f.set("sessions", "ses_a", durable("a", "high", "plan"))
+    f.set("route", "id", "ses_a")
+    expect(mounted.local.model.variant.current()).toBe("high")
+  },
+)
+
+test("native Agent.Info survives web projection with both the role signal and model profiles", () => {
+  const f = fixture({
+    session: durable("a", "high", "old"),
+    agents: [
+      {
+        id: "build",
+        name: "Build",
+        mode: "primary",
+        hidden: false,
+        permissions: [],
+        request: { settings: {}, headers: {}, body: {} },
+        roleProfiles: true,
+      },
+      {
+        id: "old",
+        name: "Old retained definition",
+        mode: "subagent",
+        hidden: true,
+        permissions: [],
+        request: { settings: {}, headers: {}, body: {} },
+        roleProfiles: true,
+        modelProfiles: [{ alias: "second", model: { providerID: "provider", id: "b", variant: "high" } }],
+      },
+    ],
+  })
+  const { local } = f.mount()
+  expect(local.agent.current()?.name).toBe("old")
+  local.model.set(key("b"))
+  expect(local.model.variant.current()).toBe("high")
+})
+
+test("missing/disabled role IDs remain recorded and do not resolve to build", () => {
+  const f = fixture({ session: durable("a", "high", "retired"), agents: [{ ...agent("build"), roleProfiles: true }] })
+  const { local } = f.mount()
+  expect(local.agent.current()).toBeUndefined()
+  expect(local.agent.resolution()).toEqual({ state: "blocked", id: "retired", reason: "agent-not-found" })
+  local.agent.set("build")
+  expect(local.agent.current()?.name).toBe("build")
+})
+
+test.each([false, true])(
+  "a persisted model-write actor snapshot is not explicit agent choice; native choices marker %p",
+  async (explicit) => {
+    const f = fixture({
+      session: durable("a", "high", "old"),
+      agents: [
+        { ...agent("build"), roleProfiles: true },
+        { ...agent("old"), roleProfiles: true, hidden: true },
+      ],
+    })
+    const target = Persist.serverWorkspace(ServerScope.local, f.directory, "model-selection")
+    localStorage.setItem(
+      `${target.storage}:${target.key}`,
+      JSON.stringify({
+        session: {
+          ses_a: {
+            agent: "build",
+            model: key("b"),
+            variant: "low",
+            ...(explicit ? { choices: { old: { model: key("a"), variant: "high" } } } : {}),
+          },
+        },
+      }),
+    )
+    const { local } = f.mount()
+    await local.model.ready.promise
+    expect(local.agent.current()?.name).toBe(explicit ? "build" : "old")
+    if (!explicit) {
+      local.model.trackSessionCommit("ses_a", { agent: "old", model: key("b"), variant: "low" })
+      f.set("sessions", "ses_a", durable("b", "low", "old"))
+      f.emit("session.model.selected")
+      f.set("sessions", "ses_a", durable("c", "high", "old"))
+      expect(local.model.current()?.id).toBe("c")
+    }
+  },
+)
 
 test("waits for initial configuration and reloads it after reconnecting", () => {
   const f = fixture({ config: "provider/b" })

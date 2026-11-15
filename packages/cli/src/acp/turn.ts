@@ -28,6 +28,7 @@ import { ACPPermission } from "./permission"
 import { ACPPrompt } from "./prompt"
 import type { ACPSessions, Attached } from "./sessions"
 import { ACPTranslate } from "./translate"
+import { resolveSavedAgent, savedAgentMessage } from "@opencode/client/saved-agent"
 
 export interface Interface {
   readonly prompt: (input: PromptRequest, signal: AbortSignal) => Effect.Effect<PromptResponse, ACPError.Failure>
@@ -146,9 +147,7 @@ export const make = Effect.fnUntraced(function* (input: {
           return yield* input.connection.extNotification(ACPChild.UpdateMethod, { ...output.update, update })
         }).pipe(
           Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.void
-              : Effect.logWarning("ACP child session update failed", cause),
+            Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logWarning("ACP child session update failed", cause),
           ),
         )
       case "PermissionAsk": {
@@ -351,7 +350,15 @@ export const make = Effect.fnUntraced(function* (input: {
   // Forked uninterruptible: interruption lands only in `execute` and the last check in `settle`, so a response follows.
   const run = Effect.fn("cli.acp.turn.run")(function* (params: PromptRequest) {
     const attached = yield* input.sessions.require(params.sessionId)
-    const prompt = yield* ACPPrompt.prepare(yield* input.catalog.get(attached.cwd), params.prompt)
+    const catalog = yield* input.catalog.get(attached.cwd)
+    const selection = yield* Ref.get(attached.selection)
+    const saved = resolveSavedAgent({
+      catalog: catalog.agents,
+      session: { agent: selection.modeID },
+      interlink: false,
+    })
+    if (saved.state === "blocked") return yield* new ACPError.InvalidRequestError({ message: savedAgentMessage(saved) })
+    const prompt = yield* ACPPrompt.prepare(catalog, params.prompt)
     const capabilities = yield* Ref.get(input.capabilities)
     const state = yield* Ref.make(ACPTranslate.initial)
     const exit = yield* Effect.acquireUseRelease(

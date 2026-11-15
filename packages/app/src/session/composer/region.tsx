@@ -53,6 +53,7 @@ import { SessionLocationMissing } from "./location-missing"
 import { SessionPluginPills } from "./plugin-pills"
 import { createTimelineActions, type TimelineActionsView, type TimelinePendingActions } from "./timeline-actions"
 import type { MountedSession, SessionScreen } from "@opencode/plugin/gui"
+import { sessionAgentLabel } from "@opencode/client/profile-selection"
 
 export function createActiveSessionRegion(input: {
   session: SessionModel
@@ -554,6 +555,7 @@ export function ActiveSessionComposerRegion(props: {
           {(info) => (
             <SubagentBar
               agent={info().agent}
+              identity={sessionAgentLabel(data.location.agent.list(info().location), info(), true)}
               model={subagentModel()}
               status={subagentStatus()}
               started={info().time.created}

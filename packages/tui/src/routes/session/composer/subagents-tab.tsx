@@ -13,6 +13,7 @@ import { Keymap } from "../../../context/keymap"
 import { useComposerTab } from "./context"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { sessionFamily } from "../../../util/session"
+import { sessionAgentLabel } from "@opencode/client/profile-selection"
 
 interface SubagentEntry {
   sessionID: string
@@ -48,11 +49,13 @@ export function SubagentsTab(props: { sessionID: string }) {
         const agentMatch = title.match(/@(\w+) subagent/)
         return {
           sessionID: session.id,
-          agent: session.agent
-            ? Locale.titlecase(session.agent)
-            : agentMatch
-              ? Locale.titlecase(agentMatch[1])
-              : "Subagent",
+          agent:
+            sessionAgentLabel(data.location.agent.list(session.location), session, true) ??
+            (session.agent
+              ? Locale.titlecase(session.agent)
+              : agentMatch
+                ? Locale.titlecase(agentMatch[1])
+                : "Subagent"),
           title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
           status: data.session.status(session.id),
           current: session.id === route.sessionID,

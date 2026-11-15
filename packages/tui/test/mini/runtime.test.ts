@@ -50,6 +50,247 @@ afterEach(() => {
 })
 
 describe("run interactive runtime", () => {
+  test.each([
+    { variant: undefined, choice: false, saved: "high", explicit: undefined, expected: undefined },
+    { variant: "retired-effort", choice: false, saved: "high", explicit: undefined, expected: "retired-effort" },
+    { variant: undefined, choice: true, saved: undefined, explicit: undefined, expected: "high" },
+    { variant: undefined, choice: true, saved: "default", explicit: undefined, expected: undefined },
+    { variant: undefined, choice: true, saved: "high", explicit: "low", expected: "low" },
+  ])("profile-on Mini preserves native refs and choice precedence %j before queue admission", async (input) => {
+    const variant = input.variant
+    const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const events: FooterEvent[] = []
+    const ui = createFooterApiFixture({ events })
+    const loaded = defer<void>()
+    const catalogReady = defer<void>()
+    let lifecycle!: LifecycleInput
+    const runtimeHost = host()
+    runtimeHost.preferences.resolveVariant = async (model) => (model?.modelID === "first" ? input.saved : undefined)
+    stubCatalogLists(sdk, {
+      providers: [catalogProvider("test", "Provider")],
+      models: [
+        catalogModel({ id: "first", providerID: "test", variants: ["low", "high"] }),
+        catalogModel({ id: "second", providerID: "test", variants: ["low", "high"] }),
+        catalogModel({ id: "unsupported", providerID: "test", variants: ["low"] }),
+      ],
+    })
+    spyOn(sdk.agent, "list").mockResolvedValue({
+      location: { directory: "/tmp" },
+      data: [
+        {
+          id: "old",
+          name: "Old",
+          mode: "subagent",
+          hidden: true,
+          permissions: [],
+          roleProfiles: true,
+          modelProfiles: [
+            { alias: "first", model: { providerID: "test", id: "first", variant: "high" } },
+            { alias: "second", model: { providerID: "test", id: "second", variant: "high" } },
+            { alias: "unsupported", model: { providerID: "test", id: "unsupported", variant: "high" } },
+          ],
+        },
+      ],
+    } as never)
+    spyOn(sdk.session, "get").mockResolvedValue({
+      id: "ses_old",
+      projectID: "project",
+      title: "Saved",
+      agent: "old",
+      model: { providerID: "test", id: "first", variant },
+      location: { directory: "/tmp" },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 0, updated: 0 },
+    } as never)
+    spyOn(sdk.message, "list").mockResolvedValue({ data: [], cursor: {} } as never)
+    const emit = ui.api.event.bind(ui.api)
+    ui.api.event = (event) => {
+      emit(event)
+      if (event.type === "model") loaded.resolve()
+      if (event.type === "catalog") catalogReady.resolve()
+    }
+    const task = runInteractiveDeferredMode(
+      {
+        host: runtimeHost,
+        sdk,
+        directory: "/tmp",
+        agent: undefined,
+        model: input.choice ? { providerID: "test", modelID: "first" } : undefined,
+        variant: input.explicit,
+        files: [],
+        target: async () => ({
+          sessionID: "ses_old",
+          location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
+          agent: "old",
+          model: { providerID: "test", modelID: "first" },
+          variant,
+          resume: true,
+        }),
+      },
+      {
+        createRuntimeLifecycle: async (input) => {
+          lifecycle = input
+          return {
+            footer: ui.api,
+            onResize: () => () => {},
+            refreshTheme() {},
+            setTitle() {},
+            resetForReplay: async () => {},
+            close: async () => {},
+          }
+        },
+      },
+    )
+    try {
+      await loaded.promise
+      await catalogReady.promise
+      await ui.promptReady
+      expect(events.filter((event) => event.type === "variants").at(-1)).toEqual({
+        type: "variants",
+        variants: ["low", "high"],
+        current: input.expected,
+      })
+      expect(await lifecycle.onModelSelect?.({ providerID: "test", modelID: "second" })).toMatchObject({
+        variant: "high",
+      })
+      const preference = defer<string | undefined>()
+      runtimeHost.preferences.resolveVariant = async (model) =>
+        model?.modelID === "first" ? preference.promise : undefined
+      const changing = lifecycle.onModelSelect?.({ providerID: "test", modelID: "first" })
+      await lifecycle.onVariantSelect?.(undefined)
+      preference.resolve("high")
+      expect(await changing).toMatchObject({ variant: undefined })
+      expect(await lifecycle.onModelSelect?.({ providerID: "test", modelID: "unsupported" })).toMatchObject({
+        status: expect.stringContaining("does not support effort"),
+      })
+      expect(lifecycle.selectionProblem?.()).toContain("does not support effort")
+      ui.submit("do not admit this draft")
+      expect(ui.commits).toEqual([])
+    } finally {
+      ui.api.close()
+      await task
+    }
+  })
+
+  test.each([
+    { ambiguous: false, saved: undefined, expected: "high", actor: true },
+    { ambiguous: true, saved: undefined, expected: undefined, actor: true },
+    { ambiguous: true, saved: "low", expected: "low", actor: true },
+    { ambiguous: false, saved: undefined, expected: undefined, actor: false },
+  ])("Mini implicit native default does not promote a derived first-profile scalar: %j", async (input) => {
+    const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const events: FooterEvent[] = []
+    const ui = createFooterApiFixture({ events })
+    const shown = defer<void>()
+    const catalog = defer<void>()
+    const runtimeHost = host()
+    runtimeHost.preferences.resolveVariant = async (model) =>
+      model?.modelID === "second" ? "high" : model?.modelID === "first" ? input.saved : undefined
+    stubCatalogLists(sdk, {
+      providers: [catalogProvider("test", "Provider")],
+      models: [
+        catalogModel({ id: "first", providerID: "test", variants: ["low", "high"] }),
+        catalogModel({ id: "second", providerID: "test", variants: ["low", "high"] }),
+      ],
+    })
+    spyOn(sdk.model, "default").mockResolvedValue({
+      data: { providerID: "test", id: "first", variant: "high" },
+    } as never)
+    spyOn(sdk.agent, "list").mockResolvedValue({
+      location: { directory: "/tmp" },
+      data: [
+        {
+          id: "build",
+          name: "Build",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          roleProfiles: true,
+          model: { providerID: "test", id: "first", variant: "high" },
+          modelProfiles: [
+            { alias: "one", model: { providerID: "test", id: "first", variant: "high" } },
+            ...(input.ambiguous ? [{ alias: "two", model: { providerID: "test", id: "first", variant: "low" } }] : []),
+          ],
+        },
+      ],
+    } as never)
+    const emit = ui.api.event.bind(ui.api)
+    ui.api.event = (event) => {
+      emit(event)
+      if (event.type === "model" && event.selection?.modelID === "first") shown.resolve()
+      if (event.type === "catalog") catalog.resolve()
+    }
+    let lifecycle!: LifecycleInput
+    const task = runInteractiveDeferredMode(
+      {
+        host: runtimeHost,
+        sdk,
+        directory: "/tmp",
+        agent: undefined,
+        model: undefined,
+        variant: undefined,
+        files: [],
+        target: async () => ({
+          sessionID: "ses_new",
+          agent: input.actor ? "build" : undefined,
+          model: undefined,
+          variant: undefined,
+          location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
+          resume: false,
+        }),
+      },
+      {
+        createRuntimeLifecycle: async (value) => {
+          lifecycle = value
+          return {
+            footer: ui.api,
+            onResize: () => () => {},
+            refreshTheme() {},
+            setTitle() {},
+            resetForReplay: async () => {},
+            close: async () => {},
+          }
+        },
+        streamTransport: Promise.resolve({
+          createSessionTransport: async (input) => {
+            await input.onCatalogRefresh?.()
+            return {
+              runPromptTurn: async () => {},
+              admitPromptTurn: async () => {},
+              waitForIdle: async () => {},
+              interruptActiveTurn: async () => {},
+              selectSubagent: () => {},
+              replayOnResize: async () => false,
+              close: async () => {},
+            }
+          },
+          formatUnknownError: (error: unknown) => String(error),
+        }),
+      },
+    )
+    try {
+      await shown.promise
+      await catalog.promise
+      await ui.promptReady
+      expect(events.filter((event) => event.type === "variants").at(-1)).toMatchObject({ current: input.expected })
+      if (input.ambiguous && !input.saved) {
+        expect(lifecycle.selectionProblem?.()).toContain("Ambiguous model profile")
+        ui.submit("retain this invalid default draft")
+        expect(ui.commits).toEqual([])
+        await lifecycle.onVariantSelect?.("low")
+      }
+      expect(lifecycle.selectionProblem?.()).toBeUndefined()
+      if (!input.actor)
+        expect(await lifecycle.onModelSelect?.({ providerID: "test", modelID: "second" })).toMatchObject({
+          variant: "high",
+        })
+    } finally {
+      ui.api.close()
+      await task
+    }
+  })
+
   test("resolves the default model reactively without blocking catalog startup", async () => {
     const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
     const events: FooterEvent[] = []

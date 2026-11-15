@@ -13,6 +13,8 @@ import { blobDataUrl, resolveBlobUrl } from "@/runtime/persistence/drafts"
 import { isAttachment } from "./prompt-parts"
 import type { ModelSelection } from "@/providers/models/selection"
 import { parseSlashCommand } from "./client-slash-command"
+import { roleProfiles, savedAgentMessage } from "@opencode/client/saved-agent"
+import { profileSelectionUnavailable } from "@opencode/client/profile-selection"
 
 const submitting = new WeakSet<object>()
 
@@ -64,6 +66,11 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     event.preventDefault()
 
     if (held()) return
+    const problem = selectionProblem(input)
+    if (problem) {
+      input.notify.failed("prompt", new Error(problem))
+      return
+    }
 
     const prompt = clonePrompt(input.adapter.state.current())
     const text = submissionText(prompt)
@@ -207,6 +214,11 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
     submit,
     async submitQuote(key: string, comment: string) {
       if (input.adapter.kind !== "active-session" || held() || submitting.has(input.adapter.state)) return false
+      const problem = selectionProblem(input)
+      if (problem) {
+        input.notify.failed("prompt", new Error(problem))
+        return false
+      }
       const target = input.adapter.state
 
       const quote = target.context.items().find((item) => item.key === key)
@@ -409,6 +421,15 @@ function currentSelection(input: ComposerSubmitInput): ComposerSelection | undef
     model: { modelID: model.id, providerID: model.provider.id },
     variant: controls.model.selection.variant.current(),
   }
+}
+
+function selectionProblem(input: ComposerSubmitInput) {
+  const controls = input.adapter.controls()
+  const result = controls.agents.resolution
+  if (result?.state === "blocked") return savedAgentMessage(result)
+  if (input.adapter.kind === "active-session" && roleProfiles(controls.agents.available) && controls.model.loading)
+    return profileSelectionUnavailable(controls.agents.current).message
+  return controls.model.selection.error?.()
 }
 
 function dispatchPrompt(input: ComposerSubmitInput, session: ComposerSession, value: ComposerSubmission) {

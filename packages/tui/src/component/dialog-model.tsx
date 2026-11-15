@@ -15,6 +15,7 @@ import { DialogFreeModels } from "./dialog-model-free"
 import { FavoriteMarker, ModelDetail, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
 import { DialogUsage, useUsageLimits } from "./usage"
 import { formatDollars, usageLevel } from "../util/usage-limits"
+import { profileAnnotation } from "@opencode/client/profile-selection"
 
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
@@ -117,7 +118,9 @@ function DialogConnectedModels(props: {
             value: { providerID: model.providerID, modelID: model.id },
             title: model.name,
             releaseDate: model.time.released,
-            description: provider?.name ?? model.providerID,
+            description: [provider?.name ?? model.providerID, profileAnnotation(local.agent.current(), model)]
+              .filter(Boolean)
+              .join(" · "),
             category,
             footer: trailing(model, isFavorite(item)),
             detail: newDesigns() ? () => <ModelDetail model={model} usage={usage(model)} /> : undefined,
@@ -152,7 +155,13 @@ function DialogConnectedModels(props: {
             providerName: provider?.name ?? model.providerID,
             title: model.name,
             releaseDate: model.time.released,
-            description: newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
+            description:
+              [
+                newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
+                profileAnnotation(local.agent.current(), model),
+              ]
+                .filter(Boolean)
+                .join(" · ") || undefined,
             category: connected() ? (freeGroup(model) ? "Free" : (provider?.name ?? model.providerID)) : undefined,
             footer: trailing(model, favorite),
             free: isFreeModel(model),
@@ -190,7 +199,11 @@ function DialogConnectedModels(props: {
       // Search results name the provider inline. Without a category, the trailing slot keeps the favorite marker
       // instead of falling back to the provider name.
       if (!newDesigns()) return results
-      return results.map((option) => ({ ...option, description: option.providerName, category: undefined }))
+      return results.map((option) => ({
+        ...option,
+        description: [option.providerName, option.description].filter(Boolean).join(" · "),
+        category: undefined,
+      }))
     }
 
     return [

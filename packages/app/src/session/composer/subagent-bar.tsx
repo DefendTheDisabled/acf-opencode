@@ -14,6 +14,7 @@ export type SubagentStatus = "running" | "succeeded" | "failed" | "interrupted"
 // the run's state and duration, the agent, model and variant, and the way back.
 export function SubagentBar(props: {
   agent?: string
+  identity?: string
   model?: { provider?: string; name: string; variant?: string }
   status?: SubagentStatus
   started: number
@@ -26,8 +27,8 @@ export function SubagentBar(props: {
   // Only what is known shows, with one separator between neighbours.
   const parts = () => [
     ...(props.status ? (["status", "elapsed"] as const) : []),
-    ...(props.agent ? (["agent"] as const) : []),
-    ...(props.model ? (["model"] as const) : []),
+    ...(props.identity || props.agent ? (["agent"] as const) : []),
+    ...(props.model && !props.identity ? (["model"] as const) : []),
   ]
 
   createEffect(() => {
@@ -76,8 +77,10 @@ export function SubagentBar(props: {
                 <Match when={part === "elapsed"}>
                   <span class="shrink-0">{formatElapsed((props.ended ?? now()) - props.started, language.t)}</span>
                 </Match>
-                <Match when={part === "agent" && props.agent}>
-                  {(agent) => <span class="shrink-0 capitalize">{agent()}</span>}
+                <Match when={part === "agent" && (props.identity ?? props.agent)}>
+                  {(agent) => (
+                    <span class={props.identity ? "min-w-0 truncate" : "shrink-0 capitalize"}>{agent()}</span>
+                  )}
                 </Match>
                 <Match when={part === "model" && props.model}>
                   {(model) => (
@@ -92,7 +95,7 @@ export function SubagentBar(props: {
                       <Show when={model().variant !== "default" && model().variant}>
                         {(variant) => (
                           <>
-                            <span class="sr-only">{" "}</span>
+                            <span class="sr-only"> </span>
                             <span class="ms-1 shrink-0 capitalize opacity-[0.66]">{variant()}</span>
                           </>
                         )}
