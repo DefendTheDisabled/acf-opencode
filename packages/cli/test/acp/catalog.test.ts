@@ -1,8 +1,61 @@
 import { describe, expect, test } from "bun:test"
 import { currentValue } from "./select-options"
-import { rpcError, secondModel, startWire } from "./wire-fixture"
+import { makeSession, rpcError, secondModel, startWire } from "./wire-fixture"
 
 describe("acp catalog and config options over the wire", () => {
+  test("catalog signal preserves a hidden saved mode and supplies omitted effort over the existing ACP transport", async () => {
+    await using acp = await startWire()
+    acp.server.catalog.agents.forEach((agent) => Object.assign(agent, { roleProfiles: true }))
+    acp.server.catalog.agents.push({
+      ...acp.server.catalog.agents[0],
+      id: "old",
+      name: "Old",
+      hidden: true,
+      mode: "subagent",
+      roleProfiles: true,
+      modelProfiles: [{ alias: "second", model: { providerID: "test", id: secondModel.id, variant: "medium" } }],
+    })
+    acp.server.sessions.set(
+      "ses_old",
+      makeSession("ses_old", { agent: "old", model: { providerID: "test", id: "test-model", variant: "high" } }),
+    )
+    await acp.initialize()
+    const loaded = await acp.request("session/resume", { sessionId: "ses_old", cwd: "/workspace", mcpServers: [] })
+    expect(currentValue(loaded, "mode")).toBe("old")
+    expect(acp.server.selections).toEqual([])
+    const changed = await acp.request("session/set_config_option", {
+      sessionId: "ses_old",
+      configId: "model",
+      value: "test/second-model",
+    })
+    expect(currentValue(changed, "mode")).toBe("old")
+    expect(currentValue(changed, "effort")).toBe("medium")
+    expect(acp.server.selections).toEqual([
+      { sessionID: "ses_old", model: { providerID: "test", id: secondModel.id, variant: "medium" } },
+    ])
+  })
+
+  test("missing saved mode refuses an ACP prompt without admission or selection commits", async () => {
+    await using acp = await startWire()
+    acp.server.catalog.agents.forEach((agent) => Object.assign(agent, { roleProfiles: true }))
+    acp.server.sessions.set(
+      "ses_retired",
+      makeSession("ses_retired", { agent: "retired", model: { providerID: "test", id: "test-model" } }),
+    )
+    await acp.initialize()
+    const loaded = await acp.request("session/resume", { sessionId: "ses_retired", cwd: "/workspace", mcpServers: [] })
+    expect(currentValue(loaded, "mode")).toBe("retired")
+    expect(
+      await rpcError(
+        acp.request("session/prompt", {
+          sessionId: "ses_retired",
+          prompt: [{ type: "text", text: "preserve my input" }],
+        }),
+      ),
+    ).toMatchObject({ code: -32602 })
+    expect(acp.server.selections).toEqual([])
+    expect(acp.server.submissions).toEqual([])
+  })
   test("switches model, effort, and mode against the warm catalog", async () => {
     await using acp = await startWire()
     acp.server.catalog.models.push({ ...secondModel, providerID: "test/sub" })
