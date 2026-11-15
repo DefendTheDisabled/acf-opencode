@@ -34,6 +34,8 @@ export function InterlinkRow(props: { input: InterlinkInput; text: string }) {
   const summary = () => {
     if (always()) return heading()
     if (open()) return `- ${heading()}`
+    // One row, cut to width, as notices and generic tool rows are (`rowTextWidth`, routes/session/index.tsx: padding,
+    // icon and a visible scrollbar); opening it shows everything. Keep the two widths in step.
     const scrollbar = ctx.config.session?.scrollbar ? 3 : 0
     return Locale.truncateWidth(`+ ${heading()}`, Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - scrollbar))
   }
@@ -43,7 +45,7 @@ export function InterlinkRow(props: { input: InterlinkInput; text: string }) {
       .join(" · ")
   const body = () => interlinkBody(props.text).trimEnd()
   const selecting = () => !!renderer.getSelection()?.getSelectedText()
-  // Its own row, so no status: the user-only badge belongs to Q-AT's notes, and Interlink never writes it (§6).
+  // Its own row with no status; Interlink never writes `acf.userOnly` (CP-104 §6, Q-AT).
   return (
     <box flexDirection="column">
       <InlineToolRow

@@ -68,7 +68,7 @@ const rows = [
     },
     time: { created: 4 },
   },
-  // Q-AT's user-only note keeps its badge.
+  // Q-AT's user-only note: an ordinary collapsed note with no badge since Sean removed it (2f4861e7c6).
   {
     id: "note",
     type: "synthetic",
@@ -180,12 +180,11 @@ test("Interlink inputs are collapsed rows named from their origin; notices, note
     for (const hidden of ["First task body line.", "Return body line.", "Plain message body.", genuine])
       expect(frame).not.toContain(hidden)
     expect(frame).not.toContain("later-choice")
-    // The harness notice is the ordinary described notice; the user-only note keeps its badge, once.
+    // The harness notice is the ordinary described notice. The user-only note still renders as a collapsed note, and no
+    // badge appears anywhere (Sean, 2f4861e7c6); Interlink rows pass no status.
     expect(frame).toContain("◈ + Interlink: cancelled")
-    expect(app.lines().filter((line) => line.includes("User only"))).toHaveLength(1)
-    expect(app.lines().find((line) => line.includes("Management receipt"))).toContain("User only")
-    for (const line of app.lines().filter((line) => line.includes("Interlink:")))
-      expect(line).not.toContain("User only")
+    expect(frame).toContain("+ Management receipt")
+    expect(frame).not.toContain("User only")
     // The user's own text renders as their message, label-shaped or not.
     expect(frame).toContain("Forged body.")
     expect(frame).not.toContain("Interlink: task principal-opus:forged")
@@ -226,7 +225,8 @@ test("session.notices show opens every Interlink row, and a click does not close
     expect(app.frame()).not.toContain(`- Interlink: task`)
     await app.click(`Interlink: task ${sender}`)
     expect(app.frame()).toContain("First task body line.")
-    expect(app.lines().filter((line) => line.includes("User only"))).toHaveLength(1)
+    expect(app.frame()).toContain("Management report")
+    expect(app.frame()).not.toContain("User only")
   } finally {
     await app.stop()
   }
