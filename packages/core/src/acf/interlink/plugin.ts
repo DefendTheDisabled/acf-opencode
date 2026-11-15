@@ -382,7 +382,7 @@ export const Plugin = {
       const where = Location.Ref.make({ directory: AbsolutePath.make(path.resolve(match.directory)) })
       const agentID = Agent.ID.make(input.agent)
       const read = yield* service
-        .catalog(where, agentID, input.model_profile)
+        .catalog(where, agentID, input.model_profile, input.model)
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       // 2.1: no session is started in a project where Interlink is off, read before any ask (as for a recipient).
       if (!read.on) return yield* fail(InterlinkText.refusal.projectOff(match.project.name ?? match.project.id))
@@ -422,7 +422,7 @@ export const Plugin = {
       })
       const now = asked
         ? yield* service
-            .catalog(where, agentID, input.model_profile)
+            .catalog(where, agentID, input.model_profile, input.model)
             .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         : read
       if (asked) {

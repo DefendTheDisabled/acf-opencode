@@ -144,7 +144,10 @@ export interface Catalog {
   readonly read?: ProfileIdentity.Catalog
   readonly selection?: Model.Ref
   readonly problem?: string
-  /** D-21: whether the agent would be shown `interlink` in a fresh session there. */
+  /**
+   * D-21: whether the agent would be shown `interlink` in a fresh session there, started on the model `start` will
+   * use (the profile selection, else the raw model, else the agent's native selection) once model rules apply (C-3).
+   */
   readonly reachable: boolean
   /** The provider/model pairs the Location can serve, for the raw-model preflight of an unprofiled agent. */
   readonly available: ReadonlySet<string>
@@ -229,7 +232,8 @@ export interface Interface {
   readonly identify: (session: SessionSchema.Info) => Effect.Effect<Identified, Refused>
   /**
    * D-21 in the target's loaded Location, as `identify` loads it: whether its agent would be shown `interlink`, by the
-   * exact whole-tool check. False when the agent no longer resolves.
+   * exact whole-tool check, on its selected model's rules once model rules apply (C-3). False when the agent no
+   * longer resolves.
    */
   readonly reachable: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
   /** 2.1: whether Interlink is on in the session's own Location, loading it if it is cold. */
@@ -246,9 +250,15 @@ export interface Interface {
   readonly row: (id: ID) => Effect.Effect<Row | undefined>
   /**
    * P-3 `catalog(agent, { activate: true })`: loads the target project's Location, waits for its plugins and reads
-   * the agent there. Used only for a new session, after the caller's directory gate.
+   * the agent there. Used only for a new session, after the caller's directory gate. `model` is the caller's raw
+   * model input, which an unprofiled agent's session starts on; `reachable` is judged on the model `start` will use.
    */
-  readonly catalog: (location: Location.Ref, agent: Agent.ID, profile?: string) => Effect.Effect<Catalog, Refused>
+  readonly catalog: (
+    location: Location.Ref,
+    agent: Agent.ID,
+    profile?: string,
+    model?: string,
+  ) => Effect.Effect<Catalog, Refused>
   /** Resolves a directory's owning project without persisting it (§2.4 step 1 preflight). */
   readonly preflight: (directory: string) => Effect.Effect<string | undefined>
   /**
