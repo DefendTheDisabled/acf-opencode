@@ -537,8 +537,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         state.shown = !resumed.first
         state.history = [...resumed.history]
         state.model = next.model ?? resumed.model
-        // Begin with the restored ref. applyModelInfo uses native preference/effort resolution while the catalog
-        // is unknown/off, and preserves durable effort once the catalog actually supplies the profile signal.
+        // A stored effort stays authoritative. If none was stored, native saved-preference/fill applies even
+        // with role profiles on; filling an absent effort is not rewriting a stored selection.
         state.activeVariant =
           ctx.variant === undefined
             ? (next.variant ?? resumed.variant)
@@ -718,7 +718,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         footer.event({ type: "stream.patch", patch: { status: error.message } })
       }
     }
-    if (!profiles)
+    // A resumed selection with no stored/current effort uses native fill even if its profile catalog won the race.
+    if (!profiles || (boot && session.resume && !choice && current === undefined))
       state.activeVariant = boot
         ? resolveVariant(ctx.variant, current, saved, state.variants)
         : current && !state.variants.includes(current)

@@ -51,12 +51,12 @@ afterEach(() => {
 
 describe("run interactive runtime", () => {
   test.each([
-    { variant: undefined, choice: false, saved: "high", explicit: undefined, expected: undefined },
+    { variant: undefined, choice: false, saved: "high", explicit: undefined, expected: "high" },
     { variant: "retired-effort", choice: false, saved: "high", explicit: undefined, expected: "retired-effort" },
     { variant: undefined, choice: true, saved: undefined, explicit: undefined, expected: "high" },
     { variant: undefined, choice: true, saved: "default", explicit: undefined, expected: undefined },
     { variant: undefined, choice: true, saved: "high", explicit: "low", expected: "low" },
-  ])("known-on Mini preserves native refs and choice precedence %j before queue admission", async (input) => {
+  ])("known-on Mini keeps stored effort, fills absence and respects choice %j", async (input) => {
     const variant = input.variant
     const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
     const events: FooterEvent[] = []
@@ -75,8 +75,8 @@ describe("run interactive runtime", () => {
       providers: [catalogProvider("test", "Provider")],
       models,
     })
-    // This is the known-on control. Unknown/off startup preference behavior has a separate native-resume
-    // transport test; it must not acquire C2 policy merely because this later response will contain a flag.
+    // Force the catalog to win. Stored effort stays exact; a resumed absence uses native preference even then.
+    // A deliberate model choice still follows its separate C2 saved-preference/profile-default precedence.
     lists.model.mockImplementation(async () => {
       await catalogReady.promise
       return { location: { directory: "/tmp" }, data: models } as never

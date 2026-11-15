@@ -37,7 +37,13 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
   const instances = Context.get(context, Instance.Service)
   const locations = Context.get(context, LocationServiceMap.Service)
   const info = yield* sessions.create({ location, agent: Agent.ID.make("held"), model: Model.Ref.parse("test/m") })
-  const handler = Context.get(context, HttpRouter.HttpRouter).asHttpEffect().pipe(HttpEffect.toWebHandlerWith(context))
+  const exits: Exit.Exit<unknown, unknown>[] = []
+  const handler = Context.get(context, HttpRouter.HttpRouter)
+    .asHttpEffect()
+    .pipe(
+      Effect.onExit((exit) => Effect.sync(() => exits.push(exit))),
+      HttpEffect.toWebHandlerWith(context),
+    )
   const post = (kind: "agent" | "model", body: unknown) =>
     Effect.promise(() =>
       handler(
@@ -49,7 +55,7 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
       ),
     )
   const warm = Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(instances.provide(info))
-  return { info, sessions, instances, locations, location, post, warm }
+  return { info, sessions, instances, locations, location, post, warm, exits }
 })
 const tagged = 'Common role.\n<acf-model ids="test/m">\nModel text.\n</acf-model>\n'
 
@@ -133,6 +139,33 @@ it.live("an unrelated existing-Location boot failure passes through to native se
     const current = yield* value.sessions.get(value.info.id)
     expect(current.agent).toBe(Agent.ID.make("deliberate-unregistered"))
     expect(current.model).toEqual(Model.Ref.parse("test/n#high"))
+    expect(value.exits).toHaveLength(2)
+    expect(value.exits.every(Exit.isSuccess)).toBe(true)
+  }),
+)
+
+it.live("an interrupt-only borrowed-context failure remains cancellation and cannot commit either selector", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({
+      experimental: { acf_role_profiles: true },
+      agents: { held: { system: "Ordinary role" } },
+    })
+    const borrow = spyOn(value.locations, "contextEffectOption").mockImplementation(() => Effect.interrupt)
+    yield* Effect.addFinalizer(() => Effect.sync(() => borrow.mockRestore()))
+    for (const [kind, body] of [
+      ["agent", { agent: "deliberate-unregistered" }],
+      ["model", { model: Model.Ref.parse("test/n#high") }],
+    ] as const) {
+      const response = yield* value.post(kind, body)
+      expect(response.status).not.toBe(204)
+      const exit = value.exits.at(-1)!
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      const current = yield* value.sessions.get(value.info.id)
+      expect(current.agent).toBe(value.info.agent)
+      expect(current.model).toEqual(value.info.model)
+    }
+    expect(borrow.mock.calls).toHaveLength(2)
   }),
 )
 
