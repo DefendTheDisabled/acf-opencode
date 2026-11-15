@@ -1,7 +1,7 @@
 export * as InterlinkText from "./text.js"
 
-// Model-facing text for native Interlink (CP-ocp-103 §2.2). It defines the system and does not coach; CP-ocp-105's
-// D1 review owns the final wording.
+// Model-facing text for native Interlink (CP-ocp-103 §2.2). It defines the system and does not coach, and names no
+// configuration-specific tool or role. Reviewed under CP-ocp-105 D1 (v0.10.22).
 
 export const name = "interlink"
 export const statusName = "session_status"
@@ -10,15 +10,14 @@ export const action = "interlink"
 export const resetAction = "interlink_reset"
 
 export const description = [
-  "Send tasks, returns and messages to other top-level OpenCode sessions on this server.",
+  "Send tasks, returns and messages between top-level OpenCode sessions on this server; subagent sessions take no part.",
   "",
-  'A "task" asks the recipient for work and an answer. The call returns at once with the task\'s ID and a receipt that the input was accepted; it never waits for the work. The recipient may do the work, delegate it or decline it, and answers with a "return" citing the task.',
-  'Every task you hold is answered with kind "return". Your final text is not delivered to an Interlink caller. The first return closes the task.',
-  'A "message" (the default kind) sends text without asking for work. It may cite a task, and then goes to that task\'s other party.',
-  '"cancel" withdraws a task you sent.',
-  "Returns and messages start an idle recipient. A new task waits until the recipient's current turn ends.",
-  "Interlink connects top-level sessions only. A subagent session can neither send nor receive it, and reports to its parent session.",
-  "session_status shows the sessions you may contact and the tasks you hold and have sent.",
+  'A "task" asks the recipient for work and an answer. The call returns at once with the task\'s ID; it never waits for the work. The recipient may do it, delegate it or decline it, and answers with a "return" citing the task.',
+  'Every task you hold is answered with kind "return": your final text is not delivered to an Interlink caller. The first return closes the task.',
+  'A "message" (the default kind) sends text without asking for work. A message citing a task goes to that task\'s other party.',
+  'To withdraw a task you sent, give its ID as "cancel".',
+  'A send to an idle recipient starts it; "delivery" says how a send reaches a busy one.',
+  "session_status shows the sessions you may contact and your open tasks.",
 ].join("\n")
 
 /** The description with the agents the caller is not denied: the agents a new session may run (§2.2). */
@@ -51,19 +50,20 @@ export const field = {
   prompt: "The body, delivered in full. For a cancel, an optional reason.",
   delivery:
     '"steer" enters the recipient\'s ongoing work between its model steps; "queue" waits until its current turn ends. Default: queue for a task, steer for a message or return.',
-  description: "A short label for the card the recipient and the user see.",
+  description:
+    "Optional short title for this input, shown in some lists and clients; it is not sent to the recipient's model.",
   cancel: "Cancel a task you sent, by its ID. Use it alone; prompt may give a reason.",
 }
 
 export const status = {
   description: [
-    "Live state of sessions and their Interlink tasks, not history. For older sessions and transcripts, use SAMS's session tools or an exact session ID.",
+    "Live state of sessions and their Interlink tasks, not history; an older session is shown when named by its ID.",
     "",
-    "With no mode: your open tasks, held and sent, your running subagent work, and the 10 items you most recently finished.",
-    '"session": the same for the sessions you name, where you may see them.',
+    "With no mode: your open tasks, held and sent, your running subagent work, and your 10 most recently finished tasks and subagent sessions.",
+    '"session": the same for the sessions you name, where you may see them, with the tasks they sent as a count.',
     '"active": contactable top-level sessions running now, then the 10 most recently active idle ones.',
-    '"task": one Interlink task: its record, its prompt and its return, to the two parties only. Or one of your own subagent calls, by its call ID or notification ID: its exact prompt.',
-    '"report": measurement of returned and unreturned tasks.',
+    '"task": one Interlink task\'s record, prompt and return, for its two parties only; or one of your subagent calls, by call or notification ID, with its exact prompt.',
+    '"report": how often tasks were returned or left unreturned, by the recipient\'s model.',
   ].join("\n"),
   field: {
     mode: 'One of "session", "active", "task" or "report". Omit for your own view.',
@@ -131,7 +131,7 @@ export const refusal = {
   unprofiled: (agent: string) => `Agent "${agent}" has no model profiles; model_profile does not apply.`,
   unavailableModel: (model: string) => `Model ${model} is not available in the target project.`,
   perTurn: (limit: number) =>
-    `You have sent ${limit} Interlink tasks and messages in this turn, the most allowed (experimental.interlink.per_turn or the agent's interlink_per_turn). End the turn or wait for replies.`,
+    `You have sent ${limit} Interlink tasks and messages in this turn, the most allowed (experimental.interlink.per_turn or the agent's interlink_per_turn). The count starts again when this turn ends.`,
   resetPending: (sessionID: string) =>
     `The exchange limit with ${sessionID} is waiting on the user's answer to a reset request; nothing more can be sent to it until then.`,
   resetRejected: (sessionID: string) =>
