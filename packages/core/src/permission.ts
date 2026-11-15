@@ -1,7 +1,7 @@
 export * as Permission from "./permission.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Clock, Context, Deferred, Effect, Layer, Schema } from "effect"
+import { Cause, Clock, Context, Deferred, Effect, Layer, Schema } from "effect"
 import { Permission } from "@opencode/schema/permission"
 import { Bus } from "./bus.js"
 import { Location } from "./location.js"
@@ -13,6 +13,11 @@ import { Wildcard } from "./util/wildcard.js"
 import { PermissionSaved } from "./permission/saved.js"
 import { PermissionTemporary } from "./permission/temporary.js"
 import { PluginHooks } from "./plugin/hooks.js"
+import { Database } from "./database/database.js"
+import type { Model } from "@opencode/schema/model"
+import { ProfileAgent } from "./acf/profiles/agent.js"
+import { ProfileIdentity } from "./acf/profiles/identity.js"
+import { SessionMessage } from "@opencode/schema/session-message"
 
 const PermissionEffect = Permission.Effect
 export { PermissionEffect as Effect }
@@ -225,6 +230,8 @@ export interface PrivateHooks {
 interface Pending {
   readonly request: Request
   readonly agent?: Agent.ID
+  /** Already validated before Asked. Native sibling settlement reuses it; no header reads while waiting. */
+  readonly issuing?: { readonly agent: Agent.ID; readonly model: Model.Ref }
   readonly deferred: Deferred.Deferred<void, WaitError>
   claimed: boolean
   outcome?: Settlement
@@ -237,6 +244,7 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const location = yield* Location.Service
     const agents = yield* Agent.Service
+    const database = yield* Database.Service
     const sessions = yield* SessionStore.Service
     const saved = yield* PermissionSaved.Service
     const approvals = yield* PermissionTemporary.Service
@@ -386,22 +394,66 @@ const layer = Layer.effect(
       )
     })
 
-    const configured = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, agentID?: Agent.ID) {
-      const session = yield* sessions.get(sessionID)
-      if (!session) return yield* new SessionErrors.NotFoundError({ sessionID })
-      const agent = yield* agents.resolve(agentID ?? session.agent)
-      return merge(agent?.permissions ?? missingAgentPermissions, session.permissions ?? [])
+    const configured = Effect.fnUntraced(function* (
+      input: AssertInput,
+      prior?: { readonly issuing?: Pending["issuing"] },
+    ) {
+      const session = yield* sessions.get(input.sessionID)
+      if (!session) return yield* new SessionErrors.NotFoundError({ sessionID: input.sessionID })
+      const result = yield* agents.resolve(input.agent ?? session.agent, { unfiltered: true }).pipe(
+        Effect.map((agent) => ({ agent, message: undefined as string | undefined })),
+        Effect.catchCause((cause) => {
+          const error = Cause.squash(cause)
+          return error instanceof ProfileAgent.ConfigurationError
+            ? Effect.succeed({ agent: undefined, message: error.message })
+            : Effect.failCause(cause)
+        }),
+      )
+      const agent = result.agent
+      const base = merge(agent?.permissions ?? missingAgentPermissions, session.permissions ?? [])
+      if (result.message) return { rules: missingAgentPermissions, message: result.message }
+      if (agent?.roleProfiles !== true || !ProfileAgent.needsModelRules(agent, input.action)) return { rules: base }
+      const evidence =
+        prior !== undefined
+          ? prior.issuing
+          : input.source?.type === "tool"
+            ? yield* ProfileIdentity.issuing({
+                sessionID: input.sessionID,
+                messageID: SessionMessage.ID.make(input.source.messageID),
+                agent: agent.id,
+              }).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.catchTag("ProfileIdentity.EvidenceError", () => Effect.undefined),
+              )
+            : undefined
+      if (!evidence || evidence.agent !== agent.id)
+        return {
+          rules: base,
+          message: `Permission ${input.action} needs the validated issuing model; missing or conflicting executing-model context`,
+        }
+      return { rules: ProfileAgent.permissions(agent, evidence.model, session.permissions), issuing: evidence }
     })
 
     function relevant(input: AssertInput, rules: Permission.Ruleset) {
       return rules.filter((rule) => Wildcard.match(input.action, rule.action))
     }
 
-    const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
-      const rules = yield* configured(input.sessionID, input.agent)
+    const evaluateInput = Effect.fnUntraced(function* (
+      input: AssertInput,
+      prior?: { readonly issuing?: Pending["issuing"] },
+    ) {
+      const selected = yield* configured(input, prior)
+      const rules = selected.rules
+      if ("message" in selected && selected.message)
+        return { effect: "deny" as const, message: selected.message, rules }
       const rule = scoped(input)
       if (input.resources.some((resource) => rule(resource, rules).effect === "deny"))
-        return { effect: "deny" as const, rules }
+        return {
+          effect: "deny" as const,
+          rules,
+          ...("issuing" in selected && selected.issuing ? { issuing: selected.issuing } : {}),
+        }
+      const issuing = "issuing" in selected && selected.issuing ? { issuing: selected.issuing } : {}
       const transient = grants.has()
         ? yield* temporary
             .list(input.sessionID)
@@ -431,14 +483,15 @@ const layer = Layer.effect(
       })
       const unattended = yield* Unattended
       if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, rules: all }
+        return { effect: event.effect, message: event.message, rules: all, ...issuing }
       const settled = [...all, ...unattended]
       const allowed = input.resources.every((resource) => rule(resource, settled).effect === "allow")
-      if (allowed) return { effect: "allow" as const, rules: all }
+      if (allowed) return { effect: "allow" as const, rules: all, ...issuing }
       return {
         effect: "deny" as const,
         message: `Permission ${input.action} needs approval, and nobody is present to give it`,
         rules: all,
+        ...issuing,
       }
     })
 
@@ -459,11 +512,11 @@ const layer = Layer.effect(
       }
     }
 
-    const create = (request: Request, agent?: Agent.ID) =>
+    const create = (request: Request, agent?: Agent.ID, issuing?: Pending["issuing"]) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
           const deferred = yield* Deferred.make<void, WaitError>()
-          const item: Pending = { request, agent, deferred, claimed: false }
+          const item: Pending = { request, agent, deferred, claimed: false, ...(issuing ? { issuing } : {}) }
           if (closed) {
             item.claimed = true
             yield* finish(item, { type: "closed" }, new DeclinedError())
@@ -487,7 +540,7 @@ const layer = Layer.effect(
       if (closed) return { id: input.id ?? ID.create(), effect: "deny" as const }
       const result = yield* evaluateInput(input)
       const value = request(input, result.message)
-      if (result.effect === "ask") yield* create(value, input.agent)
+      if (result.effect === "ask") yield* create(value, input.agent, "issuing" in result ? result.issuing : undefined)
       return { id: value.id, effect: result.effect }
     })
 
@@ -511,7 +564,11 @@ const layer = Layer.effect(
               })
             }
             if (effect === "allow") return
-            const item = yield* create(request(input, result.message), input.agent)
+            const item = yield* create(
+              request(input, result.message),
+              input.agent,
+              "issuing" in result ? result.issuing : undefined,
+            )
             const event = wait(item, result.rules)
             return yield* Effect.gen(function* () {
               // Install settlement observation even if cancellation arrived while Asked was being published.
@@ -606,7 +663,7 @@ const layer = Layer.effect(
               )) !== family
             )
               continue
-            const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
+            const result = yield* evaluateInput({ ...item.request, agent: item.agent }, { issuing: item.issuing }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
             if (result?.effect !== "allow") continue
@@ -640,6 +697,7 @@ export const node = makeLocationNode({
     Bus.node,
     Location.node,
     Agent.node,
+    Database.node,
     SessionStore.node,
     PermissionSaved.node,
     PermissionTemporary.node,
