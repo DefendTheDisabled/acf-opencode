@@ -20,6 +20,7 @@ import { SessionEvent } from "../../session/event.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
 import { Wildcard } from "../../util/wildcard.js"
+import { ProfileAgent } from "../profiles/agent.js"
 import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { InterlinkLimits } from "./limits.js"
@@ -746,17 +747,20 @@ export const Plugin = {
       // A backstop for a stale tool list: the request hook keeps the tool out of top-level sessions.
       const parentID = caller.parentID
       if (parentID === undefined) return yield* fail(InterlinkText.parent.refusal.noParent)
-      // Delegation at entry, as the switches are read (GPT M03): a request's tool snapshot keeps its executors, so a
-      // callback from one taken before delegation was denied reaches here.
-      const issuing = yield* agents.resolve(context.agent)
-      if (
-        issuing === undefined ||
-        whollyDenied(delegation, Permission.merge(issuing.permissions, caller.permissions ?? []))
-      )
-        return yield* fail(InterlinkText.parent.refusal.notDelegating)
-      if (input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
-      // P-1: frozen now, before any ask or wait.
+      const definition = yield* agents.resolve(context.agent, { unfiltered: true })
+      if (definition === undefined) return yield* fail(InterlinkText.parent.refusal.notDelegating)
+      // P-1: frozen now, before any ask or wait. It also names the model this call was issued on.
       const identity = yield* service.sender(context).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      // Delegation at entry, as the switches are read (GPT M03): a request's tool snapshot keeps its executors, so a
+      // callback from one taken before delegation was denied reaches here. Judged as the snapshot judges presence:
+      // CP-ocp-102's central rules for the model the call was issued on (its model rules, if any, between the
+      // agent's and the session's); natively, the agent's and the session's rules.
+      const rules =
+        definition.roleProfiles === true && identity.served.state === "known"
+          ? ProfileAgent.permissions(definition, identity.served.model, caller.permissions)
+          : Permission.merge(definition.permissions, caller.permissions ?? [])
+      if (whollyDenied(delegation, rules)) return yield* fail(InterlinkText.parent.refusal.notDelegating)
+      if (input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
       const sender = { ...ref, identity }
       yield* senderOn(caller)
       const parent = yield* service.session(parentID)
@@ -887,19 +891,20 @@ export const Plugin = {
     })
 
     // §2.2 catalog: non-hidden agents of any mode the caller is not denied, with their profile aliases. The caller's
-    // rules come from native agent resolution until CP-ocp-102's C-3 integration (identical while no agent has
-    // model_permissions).
+    // rules are its agent's for this request's model (CP-ocp-102 C-3: with role profiles on, that model's rules follow
+    // the agent's; otherwise the native rules).
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
         // Off, the hook does nothing at all, whatever tools the request carries (LC-M01; T-17's byte equality).
         if (!state.on) return
         // CP-ocp-111 §2.1: kept only in a subagent session whose merged rules leave `interlink_parent` open. One
-        // session read through the host, only when the request carries the tool.
+        // session read through the host, only when the request carries the tool. The rules are this request's model's,
+        // as for the catalog below and the call-time permission check.
         if (event.tools[InterlinkText.parentName]) {
           const session = yield* ctx.session
             .get({ sessionID: event.sessionID })
             .pipe(Effect.orElseSucceed(() => undefined))
-          const own = yield* agents.resolve(event.agent)
+          const own = yield* agents.resolve(event.agent, { model: event.model, permissionsOnly: true })
           if (
             session?.parentID === undefined ||
             own === undefined ||
