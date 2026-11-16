@@ -90,6 +90,10 @@ for (const width of [120, 60])
     expect(own).toContain("Open tasks: 1 from")
     expect(own).not.toContain("msg_")
     if (width === 120) expect(own).toContain('"Requesting review" · principal-opus:model (3m)')
+    if (width === 60) {
+      expect(own).toContain('"Requesting')
+      expect(own).not.toContain("...")
+    }
     const running = frame.split("\n").find((line) => line.includes("Running review"))
     const idle = frame.split("\n").find((line) => line.includes("Idle review"))
     if (width === 120) {

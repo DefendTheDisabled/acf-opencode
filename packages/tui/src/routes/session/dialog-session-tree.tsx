@@ -4,7 +4,7 @@ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { useBindings } from "@opentui/keymap/solid"
 import type { SessionInfo } from "@opencode/client"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { dialogWidth, useDialog } from "../../ui/dialog"
+import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../../ui/dialog"
 import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
 import { useRoute, useRouteData } from "../../context/route"
 import { useData } from "../../context/data"
@@ -626,7 +626,8 @@ export function DialogSessionTree(
   const viewRow = () => {
     const line = openTaskLine(interlink(), undefined, {
       title: (id) => data.session.get(id)?.title,
-      width: Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 6),
+      // DialogSelect's header uses both list insets and reserves the native three-cell "esc" beside titleView.
+      width: Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - DIALOG_LIST_INSET * 2 - 3),
     })
     const tabs = <WindowViews views={views()} current={shown()} onSelect={setView} />
     if (!line || shown() !== "sessions") return tabs
