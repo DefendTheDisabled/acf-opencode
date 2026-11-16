@@ -196,6 +196,13 @@ export function foldTitle(fold: TreeFold) {
   return `${fold.open ? "▾" : "▸"} ${count} inactive session${count === 1 ? "" : "s"}`
 }
 
+/** Empty attention replies must not rebuild the tree. Row gutters still read each session's current request. */
+export function pendingAttention(data: Pick<ReturnType<typeof useData>["session"], "permission" | "form">) {
+  return createMemo(() => new Set([...data.permission.sessions(), ...data.form.sessions()]), new Set<string>(), {
+    equals: (before, after) => before.size === after.size && [...before].every((id) => after.has(id)),
+  })
+}
+
 /** Root rows keep their title; descendants read `Agent: title`, as v2's subagent panel names them. */
 export function sessionTreeTitle(session: SessionInfo, depth: number) {
   const title = withTimestampedFallback(session)
@@ -333,6 +340,7 @@ export function DialogSessionTree(
       : (data.session.form.list(id)?.length ?? 0) > 0
         ? ("question" as const)
         : (false as const)
+  const pending = pendingAttention(data.session)
   const ranks = new Map<string, number>()
   // CP-ocp-095: each session's activity when first seen, held like its rank so shown rows do not move while the tree
   // is open; the expanded folds; the fold each shown row belongs to and each fold's sessions. ctrl+a shows every
@@ -343,8 +351,7 @@ export function DialogSessionTree(
   const [filter, updateFilter] = useStorage().memory("session-tree-fold", { initial: { all: false } })
   let groups = new Map<string, string>()
   let folds = new Map<string, string[]>()
-  const live = (session: SessionInfo) =>
-    data.session.status(session.id) === "running" || attention(session.id) !== false
+  const live = (session: SessionInfo) => data.session.status(session.id) === "running" || pending().has(session.id)
   const treeRows = () => {
     const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
     const now = Date.now()
