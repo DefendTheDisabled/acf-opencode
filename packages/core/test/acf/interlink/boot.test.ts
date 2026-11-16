@@ -3,7 +3,7 @@
 // `process.ts` wiring is a late seam; these call the stage and the after-recovery step directly.
 import { beforeEach, describe, expect } from "bun:test"
 import { and, eq, sql } from "drizzle-orm"
-import { Effect, Fiber, Stream } from "effect"
+import { Deferred, Effect, Fiber, Stream } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
 import { Bus } from "@opencode/core/bus"
@@ -14,7 +14,20 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionInboxTable } from "@opencode/core/session/sql"
-import { call, disabled, enabled, execution, location, metadata, party, withDir, withSettings } from "./harness"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
+import {
+  call,
+  configuration,
+  disabled,
+  enabled,
+  eventually,
+  execution,
+  location,
+  metadata,
+  party,
+  withDir,
+  withSettings,
+} from "./harness"
 
 const Table = InterlinkSql.InterlinkTable
 const unbounded = withSettings({ bootStageMs: -1 })
@@ -22,6 +35,8 @@ const unbounded = withSettings({ bootStageMs: -1 })
 beforeEach(() => {
   execution.running.clear()
   execution.wakes.length = 0
+  execution.interrupts.length = 0
+  execution.hold = undefined
 })
 
 const rowOf = (id: string) =>
@@ -186,6 +201,59 @@ describe("native Interlink, boot", () => {
       }),
     ),
   )
+
+  // A stage past its bound can admit for a recipient that native recovery has already resumed. A live admission rings
+  // an active execution's bell (`rows.ts` `wakeOrCollect`); boot collects instead, so the bell is rung after recovery.
+  // Without it, a drain that already passed its last inbox check ends with the input unread (`bell.test.ts`).
+  unbounded.live(
+    "an input boot admits for an active recipient rings its bell after recovery, as live admission does",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir)
+          const a = yield* party(where, "principal")
+          const b = yield* party(where, "principal")
+          const id = metadata(yield* call(a, "interlink", { sessionID: b.session.id, prompt: "while resumed" })).id
+          yield* loseAdmission(b.session.id, id)
+          yield* backdate(id)
+          const service = yield* AcfInterlink.Service
+          // Native recovery resumed b while the stage ran on.
+          execution.running.add(b.session.id)
+          const boot = yield* service.boot
+          execution.wakes.length = 0
+          yield* service.afterRecovery(boot)
+          expect((yield* rowOf(id))!.admitted).toBe("admitted")
+          expect(execution.wakes).toEqual([b.session.id])
+        }),
+      ),
+  )
+
+  // Control for the case above: the wake rule's Stop exclusion still holds at boot, for an active or an idle recipient.
+  // A Stop registers its intent only with attached return on (`subagent-job.ts` `stop`); off, it is a native interrupt
+  // and a later input wakes the session, at boot as live.
+  for (const state of ["active", "idle"] as const)
+    enabled.live(`a Stop under way keeps a boot-admitted input stored without a wake (${state} recipient)`, () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, { ...configuration, experimental: { subagent_attached_return: true } })
+          const a = yield* party(where, "principal")
+          const b = yield* party(where, "principal")
+          yield* call(a, "interlink", { sessionID: b.session.id, prompt: "before the stop" })
+          if (state === "active") execution.running.add(b.session.id)
+          execution.hold = yield* Deferred.make<void>()
+          const route = yield* SubagentJob.Service.use((jobs) => jobs.stop(b.session.id, { resume: false })).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          )
+          yield* eventually(Effect.sync(() => execution.interrupts.length === 1))
+          execution.wakes.length = 0
+          const service = yield* AcfInterlink.Service
+          yield* service.afterRecovery({ complete: true, wakes: new Set([b.session.id]) })
+          expect(execution.wakes).toEqual([])
+          yield* Deferred.succeed(execution.hold, undefined)
+          yield* Fiber.join(route)
+        }),
+      ),
+    )
 
   enabled.live("decided notices a crash left unadmitted are admitted at boot; passive ones never wake", () =>
     withDir((dir) =>
