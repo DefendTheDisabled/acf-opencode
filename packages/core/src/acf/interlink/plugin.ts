@@ -17,6 +17,7 @@ import { AbsolutePath } from "../../schema.js"
 import { Permission } from "../../permission.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
+import { Wildcard } from "../../util/wildcard.js"
 import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { InterlinkLimits } from "./limits.js"
@@ -60,9 +61,26 @@ export const StatusInput = Schema.Struct({
 })
 export type StatusInput = typeof StatusInput.Type
 
+/** CP-ocp-111 §2.2: a message to the caller's own parent; no kind, recipient, task, cancel or delivery can be given. */
+export const ParentInput = Schema.Struct({
+  prompt: Schema.String.annotate({ description: InterlinkText.parent.field.prompt }),
+  description: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.parent.field.description }),
+})
+export type ParentInput = typeof ParentInput.Type
+
 const fail = (message: string) => Effect.fail(new ToolSchema.Error({ message }))
 const refused = (error: AcfInterlink.Refused) => fail(error.message)
 const creation = ["target_project", "agent", "model_profile", "model"] as const
+/** The subagent tool's permission key (`tool/plugin/subagent.ts:18`, registered without its own key). */
+const delegation = "subagent"
+/**
+ * Native's whole-tool rule (`tool.ts:381-384`): a tool is wholly disabled when the last rule matching its action is a
+ * deny on resource `*`. Used for `interlink_parent`'s presence and for the delegation check at entry (CP-ocp-111).
+ */
+const whollyDenied = (action: string, rules: Permission.Ruleset) => {
+  const rule = rules.findLast((item) => Wildcard.match(action, item.action))
+  return rule?.resource === "*" && rule.effect === "deny"
+}
 
 export const Plugin = {
   id: "acf.interlink",
@@ -89,6 +107,8 @@ export const Plugin = {
         .defaults([
           { action: InterlinkText.action, resource: "*", effect: "deny" },
           { action: InterlinkText.resetAction, resource: "*", effect: "ask" },
+          // CP-ocp-111: on by default where the subagent tool is; S12 places it (`config/plugin/agent.ts:89-103`).
+          { action: InterlinkText.parentAction, resource: "*", effect: "allow" },
         ])
         .pipe(Scope.provide(scope))
     const state = { on: false, registration: undefined as Effect.Success<ReturnType<typeof defaults>> | undefined }
@@ -153,12 +173,12 @@ export const Plugin = {
     })
 
     /** Allow-or-Ask without asking: fails only on a configured deny (§2.11 non-asking evaluations). */
-    const contactable = (context: Tool.Context, resources: readonly string[]) =>
+    const contactable = (context: Tool.Context, resources: readonly string[], action = InterlinkText.action) =>
       permission
         .assertNotDenied({
           sessionID: context.sessionID,
           agent: context.agent,
-          action: InterlinkText.action,
+          action,
           resources: [...resources],
           source: source(context),
         })
@@ -214,13 +234,14 @@ export const Plugin = {
       context: Tool.Context,
       resources: readonly string[],
       metadata: { readonly kind: "task" | "message"; readonly target: string },
+      action = InterlinkText.action,
     ) {
       // `save` is the resources, as for native asks with reusable patterns: "Always allow" saves them for the sender's
       // project and "Allow until restart" for its conversation (2.11). The reset ask carries none (2.13).
       const input = {
         sessionID: context.sessionID,
         agent: context.agent,
-        action: InterlinkText.action,
+        action,
         resources: [...resources],
         save: [...resources],
         source: source(context),
@@ -700,6 +721,102 @@ export const Plugin = {
       return yield* accepted(sent.receipt, context.sessionID, InterlinkIdentity.label(sent.identityNow))
     })
 
+    /**
+     * CP-ocp-111 §2.2: a subagent that may delegate sends a message to its own parent. The same Interlink system as the
+     * peer tool (rows, admission, label, limits, wake rule); only the entry differs, because native presence is decided
+     * per tool. Always a steer (§2.3 Selection). Every read that can refuse runs before any ask; after an ask the
+     * parent's agent and the send bound are read again.
+     */
+    const parentExecute = Effect.fnUntraced(function* (input: ParentInput, context: Tool.Context) {
+      const ref = { sessionID: context.sessionID, messageID: context.messageID, callID: context.id }
+      // L-076: a re-executed tool call finds the row its first execution wrote, and finishes that admission.
+      const earlier = yield* service.byCall(ref)
+      if (earlier !== undefined) {
+        const receipt = yield* service.resume(earlier).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        return yield* accepted(receipt, context.sessionID, receipt.recipient)
+      }
+      const caller = yield* service.session(context.sessionID)
+      if (caller === undefined) return yield* fail(InterlinkText.refusal.unknown(context.sessionID))
+      // A backstop for a stale tool list: the request hook keeps the tool out of top-level sessions.
+      const parentID = caller.parentID
+      if (parentID === undefined) return yield* fail(InterlinkText.parent.refusal.noParent)
+      // Delegation at entry, as the switches are read (GPT M03): a request's tool snapshot keeps its executors, so a
+      // callback from one taken before delegation was denied reaches here.
+      const issuing = yield* agents.resolve(context.agent)
+      if (
+        issuing === undefined ||
+        whollyDenied(delegation, Permission.merge(issuing.permissions, caller.permissions ?? []))
+      )
+        return yield* fail(InterlinkText.parent.refusal.notDelegating)
+      if (input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
+      // P-1: frozen now, before any ask or wait.
+      const identity = yield* service.sender(context).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const sender = { ...ref, identity }
+      yield* senderOn(caller)
+      const parent = yield* service.session(parentID)
+      if (parent === undefined) return yield* fail(InterlinkText.refusal.recipientGone(parentID))
+      if (!(yield* service.on(parent).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
+        return yield* fail(InterlinkText.refusal.off(parentID))
+      const resources = [InterlinkIdentity.resource(parent.agent ?? "")]
+      if (!(yield* contactable(context, resources, InterlinkText.parentAction)))
+        return yield* fail(InterlinkText.parent.refusal.parentDenied)
+      // §2.3: a parent that is itself a subagent takes the message only while its run still waits on this sender.
+      const open = (session: SessionSchema.Info) =>
+        session.parentID === undefined ? Effect.succeed(true) : service.parentOpen(session.id, caller.id)
+      if (!(yield* open(parent))) return yield* fail(InterlinkText.parent.refusal.parentClosed)
+      const label = InterlinkIdentity.label(InterlinkIdentity.stored(parent))
+      const asked = yield* authorizeOver(
+        context,
+        resources,
+        { kind: "message", target: label },
+        InterlinkText.parentAction,
+      )
+      const receipt = yield* service
+        .counted(
+          {
+            sender: context.sessionID,
+            recipient: parentID,
+            first: InterlinkText.firstLine(input.prompt),
+            ...(yield* limitsOf(context)),
+          },
+          resetAsk(context, resources),
+          (resetAsked) =>
+            Effect.gen(function* () {
+              if (asked || resetAsked) {
+                // After an ask (GPT M04): a changed bare agent is refused without a second ask, as on the peer path; a
+                // new model or profile of the same agent is not a change here.
+                const current = yield* service.session(parentID)
+                if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(parentID))
+                if (InterlinkIdentity.resource(current.agent ?? "") !== resources[0])
+                  return yield* fail(InterlinkText.refusal.changed)
+                if (!(yield* open(current))) return yield* fail(InterlinkText.parent.refusal.parentClosed)
+              }
+              return yield* service.deliver({
+                kind: "message",
+                sender,
+                recipient: parentID,
+                prompt: input.prompt,
+                description: input.description,
+                delivery: "steer",
+                child: true,
+              })
+            }),
+          (value) => value,
+        )
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      // §2.4: the parent's synchronous call, as it stands now.
+      const waiting = yield* service.waiting(parentID, caller)
+      const extra =
+        waiting === "you"
+          ? InterlinkText.parent.receipt.waitingForYou
+          : waiting === "other"
+            ? InterlinkText.parent.receipt.waitingOnOther
+            : undefined
+      const sent = yield* accepted(receipt, context.sessionID, label, extra)
+      // The sent row's display label (CP-ocp-104 B5's result metadata), beside the recipient's ID.
+      return { ...sent, metadata: { ...sent.metadata, recipientLabel: label } }
+    })
+
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
       const text = yield* InterlinkStatus.render(service, input, {
         sessionID: context.sessionID,
@@ -736,6 +853,16 @@ export const Plugin = {
         output: Schema.String,
         execute: status,
       })
+      // CP-ocp-111 §2.1: keyed on the subagent tool's permission, so native presence puts it exactly where delegation
+      // is; the request hook keeps it only in subagent sessions.
+      editor.add({
+        name: InterlinkText.parentName,
+        options: { permission: delegation, codemode: false },
+        description: InterlinkText.parent.description,
+        input: ParentInput,
+        output: Schema.String,
+        execute: parentExecute,
+      })
     })
 
     // §2.2 catalog: non-hidden agents of any mode the caller is not denied, with their profile aliases. The caller's
@@ -745,6 +872,20 @@ export const Plugin = {
       Effect.gen(function* () {
         // Off, the hook does nothing at all, whatever tools the request carries (LC-M01; T-17's byte equality).
         if (!state.on) return
+        // CP-ocp-111 §2.1: kept only in a subagent session whose merged rules leave `interlink_parent` open. One
+        // session read through the host, only when the request carries the tool.
+        if (event.tools[InterlinkText.parentName]) {
+          const session = yield* ctx.session
+            .get({ sessionID: event.sessionID })
+            .pipe(Effect.orElseSucceed(() => undefined))
+          const own = yield* agents.resolve(event.agent)
+          if (
+            session?.parentID === undefined ||
+            own === undefined ||
+            whollyDenied(InterlinkText.parentAction, Permission.merge(own.permissions, session.permissions ?? []))
+          )
+            delete event.tools[InterlinkText.parentName]
+        }
         const tool = event.tools[InterlinkText.name]
         if (!tool) return
         const selected = yield* agents.resolve(event.agent)

@@ -228,6 +228,31 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       return field(metadata?.subagent_call, "callID")
     }
 
+    /**
+     * CP-ocp-111 §2.4: a running `subagent` part is a synchronous call in progress (a background call's part completes
+     * at once with its receipt), including one that joined a running generation. It names its child by its input's
+     * `sessionID` or, for a new child, by the child's creating call.
+     */
+    const waiting: Interface["waiting"] = Effect.fnUntraced(function* (parent, sender) {
+      const calls = yield* runningCalls(parent)
+      if (calls.size === 0) return undefined
+      const created = creatingCall(sender)
+      if (calls.has(`session:${sender.id}`) || (created !== undefined && calls.has(`call:${created}`))) return "you"
+      return "other"
+    })
+
+    /** CP-ocp-111 §2.3, the send bound (a sample; the wake rule is the protection). */
+    const parentOpen: Interface["parentOpen"] = Effect.fnUntraced(function* (parent, sender) {
+      const run = yield* jobs.get(parent)
+      if (run?.type !== "subagent" || run.status !== "running") return false
+      if ((yield* state.ordering.stopped(parent)) || (yield* execution.isStopping(parent))) return false
+      if ((yield* jobs.get(sender))?.status !== "running") return false
+      const background = (yield* jobs.runningBackground).some(
+        (item) => item.kind === "subagent" && item.childSessionID === sender,
+      )
+      return !background || (yield* AttachedReturn.enabled(store, instances, parent))
+    })
+
     const native: Interface["native"] = Effect.fn("AcfInterlink.native")(function* (sessionID, id) {
       // Candidate assistant rows of this session whose content holds a `subagent` part with that call or
       // notification ID, in either storage shape (`session_part` rows replace inline content), as
@@ -619,6 +644,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       toolParts,
       runningCalls,
       creatingCall,
+      waiting,
+      parentOpen,
       native,
       work,
       runningSessions,

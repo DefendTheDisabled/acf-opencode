@@ -113,6 +113,8 @@ const make = (settings: Settings) =>
     const text = readPart.text
     const retrying = readPart.retrying
     const failure = readPart.failure
+    const parentOpen = readPart.parentOpen
+    const waiting = readPart.waiting
     const deliver = sendPart.deliver
     const answer = sendPart.answer
     const cancel = sendPart.cancel
@@ -226,6 +228,8 @@ const make = (settings: Settings) =>
       text,
       retrying,
       failure,
+      parentOpen,
+      waiting,
       counted: gates,
       replyTool,
       reconcile,
@@ -274,6 +278,8 @@ const disabled = Effect.gen(function* () {
     text: () => none(undefined),
     retrying: () => none(undefined),
     failure: () => none(undefined),
+    parentOpen: () => none(false),
+    waiting: () => none(undefined),
     counted: (_input, _ask, send) => send(false),
     replyTool: () => Effect.void,
     reconcile: () => none([]),

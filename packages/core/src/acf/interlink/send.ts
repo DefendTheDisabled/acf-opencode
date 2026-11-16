@@ -77,6 +77,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
                     description: input.description,
                     delivery,
                     at,
+                    child: input.child,
                   }),
                   admitted: "pending",
                   state: input.kind === "task" ? OPEN : null,

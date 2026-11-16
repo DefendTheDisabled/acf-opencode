@@ -67,6 +67,8 @@ export interface DeliverInput {
   readonly delivery?: SessionInbox.Delivery
   /** A caller's message citing its own open task is a follow-up (§2.12). */
   readonly followup?: boolean
+  /** A subagent's message to its own parent (CP-ocp-111): its label says "your subagent". */
+  readonly child?: boolean
 }
 
 /** Native's retry record, `retry: { attempt, at, error }` on the assistant row; `at` is the next attempt, in ms. */
@@ -307,6 +309,18 @@ export interface Interface {
   readonly retrying: (sessionID: SessionID) => Effect.Effect<Retrying | undefined>
   /** The error that ended a session's last turn, when that turn failed; read from its latest idle marker (2.7). */
   readonly failure: (sessionID: SessionID) => Effect.Effect<SessionError.Error | undefined>
+  /**
+   * CP-ocp-111 §2.3, the send bound: whether a parent that is itself a subagent still has a run that waits on this
+   * sender. Its Job is running and it is not being stopped; the sender's Job is running; a background sender also
+   * needs attached return on in the parent's Location. A sample, for the sender's information: the wake rule is the
+   * protection.
+   */
+  readonly parentOpen: (parent: SessionID, sender: SessionID) => Effect.Effect<boolean>
+  /**
+   * CP-ocp-111 §2.4: whether the parent is in a synchronous subagent call, to this sender or to another, from its
+   * running `subagent` calls; undefined when it is in none.
+   */
+  readonly waiting: (parent: SessionID, sender: SessionSchema.Info) => Effect.Effect<"you" | "other" | undefined>
   /**
    * §2.13 counted gates for one send, in order: the per-turn limit, a rejected-turn latch, a pending reset ask and
    * the pair limit, whose reset ask `ask` raises. `send` runs only after they pass, told whether that ask was raised;

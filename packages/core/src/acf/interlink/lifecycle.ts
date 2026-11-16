@@ -48,6 +48,7 @@ export const make = (
     const row = rowPart.row
     const presence = rowPart.presence
     const undeliverable = rowPart.undeliverable
+    const wakeable = rowPart.wakeable
     const admitUnder = rowPart.admitUnder
     const record = rowPart.record
     const closeTasks = rowPart.closeTasks
@@ -455,7 +456,9 @@ export const make = (
         const first = group.tasks[0] ?? group.messages[0]
         if (first === undefined) continue
         const session = yield* store.get(sender)
-        if (session === undefined) continue
+        // Notices go only to top-level senders (CP-ocp-111 §2.6): a subagent that messaged its parent learns of a failure
+        // natively, through its parent's run, and holds no Interlink tool to act on a notice.
+        if (session === undefined || session.parentID !== undefined) continue
         const id = yield* notice({
           kind: "failed",
           recipient: sender,
@@ -653,10 +656,13 @@ export const make = (
       yield* loadedHolders
       // Wake each recipient of an input this boot admitted, under the live wake rule (§2.5): an idle one starts, and an
       // active one has its bell rung, as a live admission rings it. Its drain may already have passed its last inbox
-      // check, and without the bell it would end with the input unread.
+      // check, and without the bell it would end with the input unread. A recipient with a parent is woken only inside
+      // its live run, as on the live path (CP-ocp-111): a recovered, held parent is rung; one recovery did not resume,
+      // or that has finished or is stopping, keeps the input stored and is never started.
       for (const id of wakes) {
         const session = yield* store.get(id)
         if (session === undefined || session.revert || (yield* state.ordering.stopped(id))) continue
+        if (!(yield* wakeable(session))) continue
         yield* execution.wake(id)
       }
     })

@@ -7,6 +7,7 @@ import { SessionEvent } from "../../session/event.js"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionNotice } from "../../session/notice.js"
+import type { SessionSchema } from "../../session/schema.js"
 import { SessionInboxTable, SessionMessageTable } from "../../session/sql.js"
 import { InterlinkIdentity } from "./identity.js"
 import { InterlinkSql } from "./sql.js"
@@ -128,6 +129,19 @@ export const make = (base: InterlinkBase.Part) =>
      * admission wakes it now, adding it to `started` when it had no running execution, so the send's receipt can say
      * the send started it.
      */
+    /**
+     * CP-ocp-111 §2.3, the wake rule for a recipient with a parent: woken only inside a live run, its Job running and
+     * its execution active and not stopping. A wake then rings an execution that exists, which its run awaits; it never
+     * starts one with no caller. Memory reads only. A top-level recipient is not restricted.
+     */
+    const wakeable = Effect.fnUntraced(function* (session: SessionSchema.Info) {
+      if (session.parentID === undefined) return true
+      const job = yield* base.jobs.get(session.id)
+      if (job?.type !== "subagent" || job.status !== "running") return false
+      if (!(yield* execution.isActive(session.id))) return false
+      return !(yield* execution.isStopping(session.id))
+    })
+
     const wakeOrCollect = (recipient: SessionID, collect?: Set<SessionID>, started?: Set<SessionID>) =>
       Effect.gen(function* () {
         if (collect !== undefined) {
@@ -188,8 +202,15 @@ export const make = (base: InterlinkBase.Part) =>
           if (after.type !== "absent") yield* settle(id, after)
           // The wake rule (§2.5): taken in the admission's own section, never deferred. A passive notice never wakes.
           // Boot collects instead, and wakes after native recovery (§2.14).
-          // wake is the row's own decision: false exactly for a passive stored notice (`notice`).
-          if (payload.wake && after.type === "inbox" && !session.revert && !(yield* state.ordering.stopped(recipient)))
+          // wake is the row's own decision: false exactly for a passive stored notice (`notice`). A recipient with a parent
+          // is woken live only inside its live run (CP-ocp-111); boot applies the same rule at its final wake.
+          if (
+            payload.wake &&
+            after.type === "inbox" &&
+            !session.revert &&
+            !(yield* state.ordering.stopped(recipient)) &&
+            (collect !== undefined || (yield* wakeable(session)))
+          )
             yield* wakeOrCollect(recipient, collect, started)
           return yield* row(id)
         }),
@@ -240,12 +261,14 @@ export const make = (base: InterlinkBase.Part) =>
       readonly description?: string
       readonly delivery: SessionInbox.Delivery
       readonly at: number
+      readonly child?: boolean
     }): InterlinkSql.Payload => {
       const relation = { kind: input.kind, ...(input.task === undefined ? {} : { task: input.task }) }
       const from = InterlinkIdentity.label(input.sender.identity)
+      const label = InterlinkText.label({ kind: input.kind, from, task: input.task, child: input.child, at: input.at })
       return {
         type: "synthetic",
-        text: `${InterlinkText.label({ kind: input.kind, from, task: input.task, at: input.at })}\n${input.prompt}`,
+        text: `${label}\n${input.prompt}`,
         description: input.description ?? `Interlink: ${input.kind} ${from}`,
         metadata: metadata(origin(input.sender, relation, input.at)),
         delivery: input.delivery,
@@ -517,6 +540,7 @@ export const make = (base: InterlinkBase.Part) =>
       presence,
       settle,
       undeliverable,
+      wakeable,
       wakeOrCollect,
       admitInGate,
       admitUnder,
