@@ -8,9 +8,15 @@ export const statusName = "session_status"
 /** The permission action both tools register under, and the pair-limit reset ask's action. */
 export const action = "interlink"
 export const resetAction = "interlink_reset"
+/**
+ * CP-ocp-111: the subagent's message to its parent. The tool registers under the `subagent` permission key, so it is
+ * present exactly where the subagent tool is; its own action is the off switch and the per-parent rule.
+ */
+export const parentName = "interlink_parent"
+export const parentAction = "interlink_parent"
 
 export const description = [
-  "Send tasks, returns and messages between top-level OpenCode sessions on this server; subagent sessions take no part.",
+  "Send tasks, returns and messages between top-level OpenCode sessions on this service; subagent sessions take no part.",
   "",
   'A "task" asks the recipient for work and an answer. The call returns at once with the task\'s ID; it never waits for the work. The recipient may do it, delegate it or decline it, and answers with a "return" citing the task.',
   'Every task you hold is answered with kind "return": your final text is not delivered to an Interlink caller. The first return closes the task.',
@@ -55,13 +61,43 @@ export const field = {
   cancel: "Cancel a task you sent, by its ID. Use it alone; prompt may give a reason.",
 }
 
+/** CP-ocp-111 §2.8: the subagent's tool. It states the contract; it names no role or configuration. */
+export const parent = {
+  description: [
+    "Interlink for a subagent that may delegate: send a message to your parent, the session that started you.",
+    "",
+    "The call does not wait for your parent to read or answer the message. The message enters your parent's work between its model steps; if your parent is in a synchronous call to you, it can read the message only after you return. A reply, if your parent sends one, arrives in this session as a follow-up.",
+    "",
+    "It sends messages only: your answer to your parent is still your final response.",
+  ].join("\n"),
+  field: {
+    prompt: "The message, delivered to your parent in full.",
+    description:
+      "Optional short title for this input, shown in some lists and clients; it is not sent to your parent's model.",
+  },
+  refusal: {
+    noParent: "This session has no parent session; interlink_parent is for subagents.",
+    notDelegating:
+      "Messaging your parent requires permission to use the subagent tool, which this session no longer has; nothing was sent.",
+    parentDenied: "Permission denied: messages to your parent session are turned off for this agent.",
+    parentClosed:
+      "Your parent is a subagent whose current run does not wait on you: it has finished, it is being stopped, or it does not wait for subagents it started in the background. The message was not sent; put what it needs in your final response.",
+  },
+  receipt: {
+    waitingForYou:
+      "Your parent is in a synchronous call to you; it can read this message only after that call returns.",
+    waitingOnOther:
+      "Your parent is in a synchronous call to another subagent; it can read this message only after that call returns.",
+  },
+}
+
 export const status = {
   description: [
     "Live state of sessions and their Interlink tasks, not history; an older session is shown when named by its ID.",
     "",
     "With no mode: your open tasks, held and sent, your running subagent work, and your 10 most recently finished tasks and subagent sessions.",
     '"session": the same for the sessions you name, where you may see them, with the tasks they sent as a count.',
-    '"active": contactable top-level sessions running now, then the 10 most recently active idle ones.',
+    '"active": contactable top-level sessions with a turn in progress, then the 10 most recently active idle ones.',
     '"task": one Interlink task\'s record, prompt and return, for its two parties only; or one of your subagent calls, by call or notification ID, with its exact prompt.',
     '"report": how often tasks were returned or left unreturned, by the recipient\'s model.',
   ].join("\n"),
@@ -77,7 +113,7 @@ export const refusal = {
   subagentSender:
     "Interlink connects top-level sessions. This session is a subagent: report to your parent session, which can contact peers.",
   subagentRecipient: (sessionID: string) =>
-    `${sessionID} is a subagent session. Interlink connects top-level sessions; contact the top-level session it belongs to.`,
+    `${sessionID} is a subagent session. Interlink connects top-level sessions. To reach a subagent of yours, send it a follow-up with the subagent tool; otherwise contact the top-level session it belongs to.`,
   self: "A session cannot send Interlink input to itself.",
   unknown: (sessionID: string) =>
     `No session ${sessionID} exists. Use session_status to find sessions you may contact.`,
@@ -115,7 +151,7 @@ export const refusal = {
   unavailable: (sessionID: string) => `The project of ${sessionID} cannot be loaded; Interlink cannot reach it now.`,
   stopping: "The recipient is being stopped by the user; send again in a moment.",
   prompt: "A task, return or message needs a prompt.",
-  disabled: "Interlink is not enabled on this server.",
+  disabled: "Interlink is not enabled on this service.",
   firstFailed: (sessionID: string) =>
     `The new session ${sessionID} was created, but its first task could not be admitted; the task is closed.`,
   noProject: (target: string) => `No project matches "${target}". Use a known project's ID, name or directory.`,
@@ -166,10 +202,11 @@ export const firstLine = (text: string | undefined) => {
 
 /**
  * The harness-written first line of every Interlink input (§2.6): stored text, written once at admission and never
- * rendered per request. A plain message omits the task unless it cites one.
+ * rendered per request. A plain message omits the task unless it cites one. A message from the recipient's own
+ * subagent says so (CP-ocp-111 §2.2), so the parent knows to reply with the subagent tool.
  */
-export const label = (input: { kind: LabelKind; from: string; task?: string; at: number }) =>
-  `[Interlink ${input.kind} · from ${input.from}${input.task === undefined ? "" : ` · task ${input.task}`} · ${localTime(input.at)}]`
+export const label = (input: { kind: LabelKind; from: string; task?: string; child?: boolean; at: number }) =>
+  `[Interlink ${input.kind} · from ${input.from}${input.child ? " · your subagent" : ""}${input.task === undefined ? "" : ` · task ${input.task}`} · ${localTime(input.at)}]`
 
 export const notice = {
   label: (task: string | undefined, at: number) =>
