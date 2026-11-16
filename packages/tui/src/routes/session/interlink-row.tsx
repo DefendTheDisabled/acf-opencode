@@ -4,6 +4,7 @@
 import { createSignal, Show } from "solid-js"
 import { useRenderer } from "@opentui/solid"
 import { useRoute } from "../../context/route"
+import { useData } from "../../context/data"
 import { useTheme } from "../../context/theme"
 import {
   interlinkBody,
@@ -11,26 +12,72 @@ import {
   interlinkModelNote,
   interlinkSender,
   interlinkTask,
+  interlinkOn,
   type InterlinkInput,
 } from "../../util/interlink"
 import { Locale } from "../../util/locale"
+import { interlinkPeerLabel } from "../../util/interlink-sent"
+import { stringWidth } from "../../util/string-width"
 import { INLINE_TOOL_ICON_WIDTH, InlineToolRow } from "./message-parts"
 import { use } from "./render-context"
 
 export const INTERLINK_ICON = "⇄"
 
+/** Both directions use the same native-ID navigation and selection guard. A title is current client data only. */
+export function InterlinkSessionLink(props: { sessionID: string; label: string; prefix?: string; bounded?: boolean }) {
+  const theme = useTheme()
+  const renderer = useRenderer()
+  const route = useRoute()
+  const [over, setOver] = createSignal(false)
+  return (
+    <box
+      flexShrink={props.bounded ? 0 : undefined}
+      onMouseOver={() => setOver(true)}
+      onMouseOut={() => setOver(false)}
+      onMouseUp={(event) => {
+        if (props.bounded) event.stopPropagation()
+        if (renderer.getSelection()?.getSelectedText()) return
+        route.navigate({ type: "session", sessionID: props.sessionID })
+      }}
+    >
+      <text fg={over() ? theme.text.base : theme.text.feedback.info.base} wrapMode={props.bounded ? "none" : undefined}>
+        {props.prefix}
+        {props.label}
+      </text>
+    </box>
+  )
+}
+
 export function InterlinkRow(props: { input: InterlinkInput; text: string }) {
   const ctx = use()
   const theme = useTheme()
   const renderer = useRenderer()
-  const { navigate } = useRoute()
+  const data = useData()
   const [hover, setHover] = createSignal(false)
-  const [over, setOver] = createSignal(false)
   const [expanded, setExpanded] = createSignal(false)
   // As a described notice: session.notices "show" opens every one (CP-ocp-093).
   const always = () => ctx.config.session?.notices === "show"
   const open = () => always() || expanded()
-  const heading = () => interlinkHeading(props.input)
+  const enabled = () => interlinkOn(data.location.config.list(data.session.get(ctx.sessionID)?.location)) === true
+  const peer = (width: number) =>
+    interlinkPeerLabel(
+      interlinkSender(props.input.sender.identity),
+      data.session.get(props.input.sender.sessionID)?.title,
+      width,
+    )
+  const heading = () => {
+    if (!enabled()) return interlinkHeading(props.input)
+    const prefix = `Interlink: ${props.input.kind} from `
+    return (
+      prefix +
+      peer(
+        Math.max(
+          0,
+          ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - (ctx.config.session?.scrollbar ? 3 : 0) - 2 - stringWidth(prefix),
+        ),
+      )
+    )
+  }
   const summary = () => {
     if (always()) return heading()
     if (open()) return `- ${heading()}`
@@ -64,18 +111,11 @@ export function InterlinkRow(props: { input: InterlinkInput; text: string }) {
       </InlineToolRow>
       <Show when={open()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH} flexDirection="column">
-          <box
-            onMouseOver={() => setOver(true)}
-            onMouseOut={() => setOver(false)}
-            onMouseUp={() => {
-              if (selecting()) return
-              navigate({ type: "session", sessionID: props.input.sender.sessionID })
-            }}
-          >
-            <text fg={over() ? theme.text.base : theme.text.feedback.info.base}>
-              From {interlinkSender(props.input.sender.identity)}
-            </text>
-          </box>
+          <InterlinkSessionLink
+            sessionID={props.input.sender.sessionID}
+            prefix="From "
+            label={enabled() ? peer(Math.max(0, ctx.width - 8)) : interlinkSender(props.input.sender.identity)}
+          />
           <text fg={theme.text.muted}>{facts()}</text>
           <Show when={body() !== ""}>
             <text fg={theme.text.muted}>{body()}</text>

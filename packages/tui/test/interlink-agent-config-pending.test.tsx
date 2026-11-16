@@ -57,6 +57,9 @@ async function probe(input: { viewed: boolean; home: boolean; held?: boolean; ar
             { id: "first", providerID: "demo", name: "First model", variants: [], cost: [], time: { released: 0 } },
           ],
         })
+      // B5's normal prompt footer reads the enabled family's metadata; this fixture has no open work.
+      if (url.pathname === `/api/experimental/interlink/session/${session.id}`)
+        return json({ root: session.id, counts: {}, tasks: [] })
       if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
       if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
         return json({ data: [], cursor: {} })

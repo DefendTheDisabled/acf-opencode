@@ -147,8 +147,11 @@ import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
 import { isCarriedCopy, isSentPrompt } from "../../acf/handover"
 import { HandoverCarried } from "../../acf/handover-view"
-import { interlinkInput } from "../../util/interlink"
-import { InterlinkRow } from "./interlink-row"
+import { interlinkInput, interlinkOn } from "../../util/interlink"
+import { openTaskLine } from "../../util/interlink-view"
+import { useInterlinkAsks } from "../../context/interlink"
+import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink } from "./interlink-row"
+import { interlinkPeerLabel, interlinkSent } from "../../util/interlink-sent"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -235,6 +238,10 @@ export function Session(props: {
   )
   // ACF CP-ocp-104 §2.4: the asks list. Pending questions this view's own prompt does not show; in a subagent view,
   // whose own prompt shows none, that is every pending question. Selecting one answers it here, in place.
+  const askInterlink = useInterlinkAsks(
+    () => data.session.permission.sessions(),
+    () => config.session?.pending_asks === true && interlinkOn(data.location.config.list(location())) === true,
+  )
   const foreignAsks = createMemo(() => {
     if (config.session?.pending_asks !== true) return []
     const own = new Set(session()?.parentID ? [] : [route.sessionID, ...descendantSessionIDs()])
@@ -244,6 +251,7 @@ export function Session(props: {
         list: (id) => data.session.permission.list(id),
         session: (id) => data.session.get(id),
         project: (id) => data.project.get(id),
+        tasks: (id) => openTaskLine(askInterlink(id), id, { compact: true }),
       },
       own,
     )
@@ -870,6 +878,10 @@ export function Session(props: {
     })
   const openPendingAsks = () => {
     const asks = foreignAsks()
+    if (asks.length === 0) {
+      toast.show({ message: "No questions waiting", variant: "info", duration: 3000 })
+      return
+    }
     if (asks.length === 1) {
       setAnswering(asks[0]!.request.id)
       return
@@ -1565,7 +1577,7 @@ export function Session(props: {
       title: "Answer pending questions",
       id: "session.pending_asks",
       group: "Session",
-      enabled: foreignAsks().length > 0,
+      enabled: config.session?.pending_asks === true,
       run: openPendingAsks,
     },
     {
@@ -3081,24 +3093,46 @@ type ToolProps = {
 }
 function GenericTool(props: ToolProps) {
   const ctx = use()
+  const data = useData()
   const theme = useTheme()
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => Object.entries(props.input))
   const [expanded, setExpanded] = createSignal(false)
   const expandable = createMemo(() => input().length > 0 || output().length > 0)
   const loading = createMemo(() => props.part.state.status === "streaming" || props.part.state.status === "running")
+  const sent = createMemo(() =>
+    interlinkOn(data.location.config.list(data.session.get(ctx.sessionID)?.location)) === true
+      ? interlinkSent(props.tool, props.input, props.metadata)
+      : undefined,
+  )
+  const prefix = () => `Interlink: ${sent()!.kind} to`
+  const recipient = () =>
+    interlinkPeerLabel(
+      sent()!.label,
+      sent()!.recipient ? data.session.get(sent()!.recipient!)?.title : undefined,
+      Math.max(0, rowTextWidth(ctx) - stringWidth(prefix()) - 1),
+    )
 
   return (
     <>
       <InlineTool
-        icon={props.part.state.status === "error" ? "✗" : "✓"}
-        complete={props.part.state.status === "completed"}
+        icon={props.part.state.status === "error" ? "✗" : sent() ? INTERLINK_ICON : "✓"}
+        complete={props.part.state.status === "completed" || (!!sent() && props.part.state.status === "error")}
         pending={props.tool}
         spinner={loading()}
         part={props.part}
+        status={
+          sent()?.verified && props.part.state.status === "completed" ? (
+            <InterlinkSessionLink sessionID={sent()!.recipient!} label={recipient()} bounded />
+          ) : undefined
+        }
         onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
       >
-        {genericToolSummary(props.tool, props.input, rowTextWidth(ctx))}
+        {sent()
+          ? sent()!.verified && props.part.state.status === "completed"
+            ? prefix()
+            : `${prefix()} ${recipient()}`
+          : genericToolSummary(props.tool, props.input, rowTextWidth(ctx))}
       </InlineTool>
       <Show when={expanded()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
