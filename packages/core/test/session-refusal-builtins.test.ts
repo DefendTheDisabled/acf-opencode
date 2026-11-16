@@ -280,7 +280,8 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
         }),
     }),
     Layer.mock(Provider.Service, { get: () => Effect.undefined }),
-    // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service.
+    // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service (CP-ocp-111's
+    // subagent check reads the session through the host, counted in `gets`).
     Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
@@ -510,7 +511,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     ],
     tail: policy === "refuse" ? [] : [Message.make({ role: "user", content: snapshot, requestOnly: true })],
     tools: Object.fromEntries(
-      ["edit", "write", "patch", "shell", "subagent", "websearch", "read", "grep", "glob", "interlink"].map((name) => [
+      ["edit", "write", "patch", "shell", "subagent", "websearch", "read", "grep", "glob", "interlink", "interlink_parent"].map((name) => [
         name,
         { description: `T17 ${name}`, input: { type: "object" as const } },
       ]),
@@ -734,7 +735,8 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
           expect(f.writes[0]?.text).toContain(path.join(f.home, ".opencode", "plan"))
           expect(f.state.shell).toBe(1)
           expect(f.state.search).toBe(1)
-          expect(f.state.gets).toBe(1)
+          // One read is CP-ocp-111's: the request carries interlink_parent.
+          expect(f.state.gets).toBe(2)
           const optimizers = new Set<string>(OptimizePlugin.Plugins.map((plugin) => plugin.id))
           expect(
             f.seen
@@ -761,6 +763,9 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
           // CP-ocp-103: the catalog hook rewrites only its own tool's description, never messages.
           expect(event.tools.interlink?.description).toContain("- worker (profiles: safe): T17 worker")
           expect(event.tools.interlink?.description).not.toContain("- hidden-worker")
+          // CP-ocp-111: the fixture's session is a subagent session, so the same hook keeps interlink_parent, under both
+          // policies, and touches nothing else.
+          expect(event.tools.interlink_parent?.description).toBe("T17 interlink_parent")
           if (policy === "refuse") {
             expect(event.messages).toBe(original)
             expect(f.seen.every((entry) => entry.messages === original)).toBe(true)
@@ -856,7 +861,9 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
       const before = JSON.stringify(event.messages)
       yield* f.run(event)
       expect(f.state.search).toBe(1)
-      expect(f.state.gets).toBe(1)
+      // One read is CP-ocp-111's; a top-level session's request does not keep interlink_parent.
+      expect(f.state.gets).toBe(2)
+      expect(event.tools.interlink_parent).toBeUndefined()
       expect(event.tools.websearch).toBeUndefined()
       expect(event.options.textVerbosity).toBe("high")
       expect(JSON.stringify(event.messages)).toBe(before)
