@@ -32,6 +32,7 @@ import type { Integration } from "@opencode/schema/integration"
 import type { Mcp } from "@opencode/schema/mcp"
 import type { PtyTicket } from "@opencode/schema/pty-ticket"
 import type { Credential } from "@opencode/schema/credential"
+import type { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
 import type { PermissionSaved } from "@opencode/schema/permission-saved"
 import type { FileSystem } from "@opencode/schema/filesystem"
 import type { Command } from "@opencode/schema/command"
@@ -2295,6 +2296,16 @@ export interface ProjectApi<E = never> {
   readonly update: ProjectUpdateOperation<E>
 }
 
+export type ExperimentalInterlinkViewInput = { readonly sessionID: Session.ID }
+export type ExperimentalInterlinkViewOutput = AcfInterlinkView.Info
+export type ExperimentalInterlinkViewOperation<E = never> = (
+  input: ExperimentalInterlinkViewInput,
+) => Effect.Effect<ExperimentalInterlinkViewOutput, E>
+
+export interface ExperimentalInterlinkApi<E = never> {
+  readonly view: ExperimentalInterlinkViewOperation<E>
+}
+
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 export type FormListOutput = { readonly location: Location.PublicRef; readonly data: ReadonlyArray<Form.Info> }
 export type FormListOperation<E = never> = (input?: FormListInput) => Effect.Effect<FormListOutput, E>
@@ -3527,6 +3538,7 @@ export interface AppApi<E = never> {
     readonly voice: ExperimentalVoiceApi<E>
     readonly integration: ExperimentalIntegrationApi<E>
     readonly mcp: ExperimentalMcpApi<E>
+    readonly interlink: ExperimentalInterlinkApi<E>
     readonly permission: ExperimentalPermissionApi<E>
     readonly file: ExperimentalFileApi<E>
     readonly migration: ExperimentalMigrationApi<E>

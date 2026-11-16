@@ -96,6 +96,7 @@ const make = (settings: Settings) =>
     const readIdentity = readPart.readIdentity
     const identify = readPart.identify
     const reachable = readPart.reachable
+    const agentOf = readPart.agentOf
     const on = readPart.on
     const projectOf = readPart.projectOf
     const sender = readPart.sender
@@ -112,6 +113,8 @@ const make = (settings: Settings) =>
     const text = readPart.text
     const retrying = readPart.retrying
     const failure = readPart.failure
+    const parentOpen = readPart.parentOpen
+    const waiting = readPart.waiting
     const deliver = sendPart.deliver
     const answer = sendPart.answer
     const cancel = sendPart.cancel
@@ -207,6 +210,7 @@ const make = (settings: Settings) =>
       projects: () => projectService.list(),
       identify,
       reachable,
+      agentOf,
       on,
       catalog,
       preflight,
@@ -224,6 +228,8 @@ const make = (settings: Settings) =>
       text,
       retrying,
       failure,
+      parentOpen,
+      waiting,
       counted: gates,
       replyTool,
       reconcile,
@@ -254,6 +260,7 @@ const disabled = Effect.gen(function* () {
     projects: () => none([]),
     identify: () => refuse,
     reachable: () => refuse,
+    agentOf: () => refuse,
     on: () => none(false),
     catalog: () => refuse,
     preflight: () => none(undefined),
@@ -271,6 +278,8 @@ const disabled = Effect.gen(function* () {
     text: () => none(undefined),
     retrying: () => none(undefined),
     failure: () => none(undefined),
+    parentOpen: () => none(false),
+    waiting: () => none(undefined),
     counted: (_input, _ask, send) => send(false),
     replyTool: () => Effect.void,
     reconcile: () => none([]),

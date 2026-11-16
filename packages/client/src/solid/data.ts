@@ -44,6 +44,9 @@ import type {
 import { Worktree } from "@opencode/schema/worktree"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { Schema } from "effect"
+import { interlinkSessions } from "./interlink"
 import {
   isFormAlreadySettledError,
   isFormNotFoundError,
@@ -142,6 +145,7 @@ type Store = {
     permission: Record<string, PermissionRequest[]>
     // Pending forms keyed by owner: a session ID or the temporary "global" elicitation sentinel.
     form: Record<string, FormWithLocation[]>
+    interlink: Record<string, AcfInterlinkView.Info>
   }
   project: {
     info: Record<string, Project>
@@ -311,6 +315,7 @@ export function createData(config: CreateDataInput) {
       pending: {},
       permission: {},
       form: {},
+      interlink: {},
     },
     project: {
       info: {},
@@ -326,6 +331,27 @@ export function createData(config: CreateDataInput) {
   const messageIndex = new Map<string, Map<string, number>>()
   const stored = (message: SessionMessageInfo) => (config.omitToolFileData ? omitMessageFileData(message) : message)
   const sync = createSync()
+  // B5's consumers share one native sync key per root. Only mounted, enabled consumers keep a read subscription;
+  // closing a window/route or turning the feature off must not refresh every formerly viewed family's metadata.
+  const interlinkReaders = new Map<string, number>()
+  const interlinkRevisions = new Map<string, number>()
+  function refreshInterlink(ids?: readonly string[]) {
+    if (ids?.length === 0) return
+    for (const id of interlinkReaders.keys()) {
+      const view = store.session.interlink[id]
+      if (
+        ids &&
+        view &&
+        !ids.some(
+          (changed) =>
+            changed === id || changed === view.root || view.tasks.some((task) => task.other?.sessionID === changed),
+        )
+      )
+        continue
+      result.session.interlink.invalidate(id)
+      refresh(() => result.session.interlink.sync(id))
+    }
+  }
   let activeUpdates: Map<string, DataSessionStatus | undefined> | undefined
   const pendingUpdates = new Map<string, Map<string, SessionInboxInfo | SessionInbox.Delivery | undefined>>()
   // ACF CP-ocp-104 §2.4 (review B-08): the `permission.asked` and `permission.replied` events for a session that arrive
@@ -1939,6 +1965,37 @@ export function createData(config: CreateDataInput) {
       invalidate(sessionID: string) {
         sync.invalidate(`session:${sessionID}`)
       },
+      interlink: {
+        get(sessionID: string) {
+          return store.session.interlink[sessionID] ?? store.session.interlink[resolveRoot(sessionID)]
+        },
+        watch(sessionID: string) {
+          if (!interlinkReaders.has(sessionID)) result.session.interlink.invalidate(sessionID)
+          interlinkReaders.set(sessionID, (interlinkReaders.get(sessionID) ?? 0) + 1)
+          return () => {
+            const count = (interlinkReaders.get(sessionID) ?? 1) - 1
+            if (count > 0) interlinkReaders.set(sessionID, count)
+            else interlinkReaders.delete(sessionID)
+          }
+        },
+        sync(sessionID: string) {
+          return sync.run(`session.interlink:${sessionID}`, async () => {
+            const version = interlinkRevisions.get(sessionID) ?? 0
+            const value = Schema.decodeUnknownSync(AcfInterlinkView.Info)(
+              await api().experimental.interlink.view({ sessionID }),
+            )
+            // An event during a read queues native revalidation. Do not briefly repaint its older snapshot first.
+            if (version !== (interlinkRevisions.get(sessionID) ?? 0)) return
+            // The revision guard belongs to this requested key. A normalized child result must not publish into
+            // a separately leased root key, whose newer snapshot has its own guard.
+            setStore("session", "interlink", sessionID, reconcile(value))
+          })
+        },
+        invalidate(sessionID: string) {
+          interlinkRevisions.set(sessionID, (interlinkRevisions.get(sessionID) ?? 0) + 1)
+          sync.invalidate(`session.interlink:${sessionID}`)
+        },
+      },
       message: {
         list(sessionID: string) {
           return store.session.message[sessionID] ?? []
@@ -2324,6 +2381,8 @@ export function createData(config: CreateDataInput) {
   onCleanup(
     config.event.listen(({ details }) => {
       handleEvent(details)
+      if (interlinkReaders.size > 0)
+        refreshInterlink(details.type === "server.connected" ? undefined : interlinkSessions(details))
     }),
   )
 

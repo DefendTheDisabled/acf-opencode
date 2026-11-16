@@ -13,7 +13,7 @@ import { tmpdir } from "../fixture/fixture"
 // ACF CP-ocp-070 C16 / CP-ocp-101: with ACF's counts the running-subagent count is a spinner in v1's active-task colour
 // (v1 `primary`, v2 `hue.interactive[200]`) that opens the Session Tree window, and the shell and terminal counts are
 // their own click targets; without them the component keeps upstream's single target (the app always passes them).
-async function render(tree: { shells: number; terminals: number } | undefined, running: boolean) {
+async function render(tree: { shells: number; terminals: number; partners?: number } | undefined, running: boolean) {
   await using state = await tmpdir()
   const dispatched: string[] = []
   let primary: unknown
@@ -85,6 +85,29 @@ test("ACF counts: running sessions open the tree, shells and terminals open thei
     await app.mockMouse.click(frame.indexOf("1 shell") + 1, 0)
     await app.mockMouse.click(frame.indexOf("2 terminals") + 1, 0)
     expect(dispatched).toEqual(["session.tree", "session.shells", "terminal.select"])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("B5: an idle partner with open sent work counts and opens the same Sessions window", async () => {
+  const { app, dispatched } = await render({ shells: 0, terminals: 0, partners: 2 }, false)
+  try {
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("⋯ 2 sessions")
+    expect(frame).not.toContain("subagent")
+    await app.mockMouse.click(frame.indexOf("2 sessions") + 1, 0)
+    expect(dispatched).toEqual(["session.tree"])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("B5: no extra holders keeps the native running-family count", async () => {
+  const { app } = await render({ shells: 0, terminals: 0, partners: 0 }, true)
+  try {
+    expect(app.captureCharFrame()).toContain("⋯ 1 session")
+    expect(app.captureCharFrame()).not.toContain("2 sessions")
   } finally {
     app.renderer.destroy()
   }

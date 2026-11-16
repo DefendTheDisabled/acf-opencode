@@ -4,7 +4,7 @@ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { useBindings } from "@opentui/keymap/solid"
 import type { SessionInfo } from "@opencode/client"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { dialogWidth, useDialog } from "../../ui/dialog"
+import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../../ui/dialog"
 import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
 import { useRoute, useRouteData } from "../../context/route"
 import { useData } from "../../context/data"
@@ -23,6 +23,9 @@ import { Spinner } from "../../component/spinner"
 import { DialogShellOutput } from "../../component/dialog-shell-output"
 import { Keymap } from "../../context/keymap"
 import { useSessionTerminals } from "../../context/session-terminals"
+import { useInterlinkView } from "../../context/interlink"
+import { interlinkPartners, openTaskLine } from "../../util/interlink-view"
+import { projectName } from "../../util/project"
 import { sessionPath } from "./header"
 import {
   familyShells,
@@ -287,6 +290,26 @@ export function DialogSessionTree(
   const config = useConfig()
   const renderer = useRenderer()
   const terminals = useSessionTerminals()
+  const interlink = useInterlinkView(() => current.sessionID)
+  const partners = createMemo(() => interlinkPartners(interlink()))
+  createEffect(() => {
+    for (const id of partners()) void data.session.sync(id).catch(() => undefined)
+  })
+  const partnerRows = createMemo(() =>
+    partners()
+      .flatMap((id) => {
+        const session = data.session.get(id)
+        if (!session || session.parentID) return []
+        const project = projectName(data.project.get(session.projectID)) || session.projectID
+        return [{ session, depth: 1, prefix: "", category: `Interlink · ${project}` }]
+      })
+      .toSorted(
+        (a, b) =>
+          a.category.localeCompare(b.category) ||
+          b.session.time.updated - a.session.time.updated ||
+          a.session.id.localeCompare(b.session.id),
+      ),
+  )
   let selection: DialogSelectRef<string> | undefined
   let pressed: string | undefined
 
@@ -384,26 +407,38 @@ export function DialogSessionTree(
   let previous: { key: string; options: DialogSelectOption<string>[] } | undefined
   const options = createMemo(() => {
     if (!settled()) return []
-    const rows = treeRows()
+    const rows: (FoldedTreeRow & { category?: string })[] = [...treeRows(), ...partnerRows()]
     groups = new Map(rows.flatMap((row) => (row.group && row.session ? [[row.session.id, row.group] as const] : [])))
     folds = new Map(rows.flatMap((row) => (row.fold ? [[row.fold.key, row.fold.members] as const] : [])))
     // Dialog width less row chrome (12), stamp gap (1), short ID (13) and the widest clock stamp.
+    const badgeWidth = Math.max(
+      0,
+      ...rows.map((row) =>
+        row.session && interlink()?.counts[row.session.id]?.open
+          ? stringWidth(`◷${interlink()!.counts[row.session.id]!.open}`) + 1
+          : 0,
+      ),
+    )
     const titleWidth = Math.max(
-      16,
-      Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - 13 - stampWidth(),
+      interlink() ? 1 : 16,
+      Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - 13 - stampWidth() - badgeWidth,
     )
     const titles = rows.map(
       (row) => row.prefix + (row.fold ? foldTitle(row.fold) : sessionTreeTitle(row.session, row.depth)),
     )
     const key = [
       titleWidth,
-      ...rows.map((row, index) => `${rowValue(row)} ${row.fold?.last ?? ""} ${titles[index]}`),
+      badgeWidth,
+      ...rows.map((row, index) => `${rowValue(row)} ${row.fold?.last ?? ""} ${titles[index]} ${row.category ?? ""}`),
     ].join("\n")
     if (previous?.key === key) return previous.options
     const list = rows.map((row, index): DialogSelectOption<string> => {
       if (row.fold) {
         // Padded by a short ID's width so the stamp lines up with the session rows' stamps.
-        const stamp = treeStamp(row.fold.last) + " ".repeat(1 + stringWidth(formatSessionIdShort(row.fold.key)))
+        const stamp =
+          " ".repeat(badgeWidth) +
+          treeStamp(row.fold.last) +
+          " ".repeat(1 + stringWidth(formatSessionIdShort(row.fold.key)))
         return {
           title: titles[index]!,
           value: FOLD + row.fold.key,
@@ -420,9 +455,15 @@ export function DialogSessionTree(
       return {
         title: titles[index]!,
         value: id,
+        category: row.category,
         titleWidth,
         footerView: (color: () => RGBA) => (
           <box flexDirection="row">
+            <Show when={badgeWidth > 0}>
+              <text fg={color()} wrapMode="none" width={badgeWidth}>
+                {interlink()?.counts[id]?.open ? `◷${interlink()!.counts[id]!.open} ` : ""}
+              </text>
+            </Show>
             <text fg={color()} wrapMode="none">
               {treeStamp(data.session.get(id)?.time.updated ?? row.session.time.updated)}{" "}
             </text>
@@ -582,7 +623,23 @@ export function DialogSessionTree(
       },
     ],
   }))
-  const viewRow = () => <WindowViews views={views()} current={shown()} onSelect={setView} />
+  const viewRow = () => {
+    const line = openTaskLine(interlink(), undefined, {
+      title: (id) => data.session.get(id)?.title,
+      // DialogSelect's header uses both list insets and reserves the native three-cell "esc" beside titleView.
+      width: Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - DIALOG_LIST_INSET * 2 - 3),
+    })
+    const tabs = <WindowViews views={views()} current={shown()} onSelect={setView} />
+    if (!line || shown() !== "sessions") return tabs
+    return (
+      <box>
+        {tabs}
+        <text fg={theme.text.muted} wrapMode="none" truncate>
+          {line}
+        </text>
+      </box>
+    )
+  }
   const loadNote = () => <Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>
   const shellFooter = () => (
     <Show when={note() || shellNote()}>

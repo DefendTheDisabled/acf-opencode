@@ -177,6 +177,8 @@ import type {
   ProjectListOutput,
   ProjectUpdateInput,
   ProjectUpdateOutput,
+  ExperimentalInterlinkViewInput,
+  ExperimentalInterlinkViewOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1349,6 +1351,19 @@ export function make(options: ClientOptions) {
               requestOptions,
             ),
         },
+      },
+      interlink: {
+        view: (input: ExperimentalInterlinkViewInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalInterlinkViewOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/interlink/session/${encodeURIComponent(input.sessionID)}`,
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
       },
       permission: {
         temporary: {
