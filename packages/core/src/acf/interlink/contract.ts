@@ -240,6 +240,12 @@ export interface Interface {
    * exact whole-tool check. False when the agent no longer resolves.
    */
   readonly reachable: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
+  /**
+   * The agent a session runs as: its stored agent, or, when none is stored, the one native `Agent.select` resolves in
+   * the session's own Location, as the runner does (`session/context.ts:213-218`). Undefined when none resolves. Only
+   * the unset case loads that Location. Every `interlink` and `interlink_reset` resource is this agent, never "".
+   */
+  readonly agentOf: (session: SessionSchema.Info) => Effect.Effect<Agent.ID | undefined, Refused>
   /** 2.1: whether Interlink is on in the session's own Location, loading it if it is cold. */
   readonly on: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
   /** Whether the target's Location is already loaded, without loading it. */

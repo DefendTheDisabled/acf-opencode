@@ -126,6 +126,16 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     })
 
     /**
+     * The agent a session runs as (`Interface.agentOf`): the stored one, else native `Agent.select`'s default in the
+     * session's own Location, which the runner also uses (`session/context.ts:213-218`). A default that resolves to no
+     * agent gives undefined, so no caller ever authorizes the empty resource.
+     */
+    const agentOf: Interface["agentOf"] = Effect.fn("AcfInterlink.agentOf")(function* (session) {
+      if (session.agent !== undefined) return session.agent
+      return yield* located(session, (agent) => Effect.succeed(agent?.id))
+    })
+
+    /**
      * 2.1: whether a Location's configuration turns Interlink on, read without waiting on its plugins: the
      * configuration's in-memory entries (`config.ts:602-604`) in that Location's services. A Location that is not
      * loaded is built first. It is advisory, as OpenCode's own configuration switches are (Sean, 2026-11-09): a send
@@ -601,6 +611,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       on,
       identify,
       reachable,
+      agentOf,
       projectOf,
       sender,
       field,

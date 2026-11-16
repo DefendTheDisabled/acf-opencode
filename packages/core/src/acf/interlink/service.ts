@@ -96,6 +96,7 @@ const make = (settings: Settings) =>
     const readIdentity = readPart.readIdentity
     const identify = readPart.identify
     const reachable = readPart.reachable
+    const agentOf = readPart.agentOf
     const on = readPart.on
     const projectOf = readPart.projectOf
     const sender = readPart.sender
@@ -207,6 +208,7 @@ const make = (settings: Settings) =>
       projects: () => projectService.list(),
       identify,
       reachable,
+      agentOf,
       on,
       catalog,
       preflight,
@@ -254,6 +256,7 @@ const disabled = Effect.gen(function* () {
     projects: () => none([]),
     identify: () => refuse,
     reachable: () => refuse,
+    agentOf: () => refuse,
     on: () => none(false),
     catalog: () => refuse,
     preflight: () => none(undefined),

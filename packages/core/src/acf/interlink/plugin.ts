@@ -183,7 +183,12 @@ export const Plugin = {
       )
         return yield* fail(InterlinkText.refusal.denied(recipientID))
       const read = yield* service.identify(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
-      if (read.missing) return yield* fail(InterlinkText.refusal.unknownAgent(recipientID, recipient.agent ?? ""))
+      if (read.missing)
+        return yield* fail(
+          recipient.agent === undefined
+            ? InterlinkText.refusal.noDefaultAgent(recipientID)
+            : InterlinkText.refusal.unknownAgent(recipientID, recipient.agent),
+        )
       // §2.7: a send to a holder that can no longer see the tool closes the tasks it holds.
       const reachable = yield* service.reachable(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       if (!reachable) yield* service.replyTool(recipient.id, false)
@@ -194,7 +199,10 @@ export const Plugin = {
       const profile = read.identity.profile
       if (profile.state === "unknown")
         return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
-      const resources = InterlinkIdentity.resources(read.identity.agentID ?? recipient.agent ?? "", profile)
+      // The agent the recipient runs as: P-2 resolves an unset stored agent to its project's default (`Agent.select`).
+      const agentID = read.identity.agentID ?? recipient.agent
+      if (agentID === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(recipientID))
+      const resources = InterlinkIdentity.resources(agentID, profile)
       return { recipient, identity: read.identity, resources }
     })
 
@@ -253,6 +261,21 @@ export const Plugin = {
       })
 
     /**
+     * The reset ask for a task's other party, whom these sends reach by the task, not by an `interlink` rule. Its
+     * resource is the agent that party runs as (`agentOf`), resolved only when the ask is raised; one that resolves to
+     * no agent is refused, never asked about as "".
+     */
+    const partyReset =
+      (context: Tool.Context, partyID: SessionSchema.ID, party: SessionSchema.Info | undefined) =>
+      (info: InterlinkLimits.Ask) =>
+        Effect.gen(function* () {
+          if (party === undefined) return yield* fail(InterlinkText.refusal.recipientGone(partyID))
+          const agent = yield* service.agentOf(party).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+          if (agent === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(partyID))
+          return yield* resetAsk(context, [InterlinkIdentity.resource(agent)])(info)
+        })
+
+    /**
      * 2.1: the sender's own switch, read once when a counted send's callback runs, before any Interlink or reset ask,
      * as Schedule rechecks its flag on each call (`tool/plugin/schedule.ts:57-64`: a request keeps the tools it started
      * with after a reload). So a callback from a tool snapshot taken before the reload is refused here; a send that has
@@ -292,9 +315,9 @@ export const Plugin = {
       const reachable = yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       yield* afterAsk({ reachable, holder: current.id, label: current.id }, kind)
       const resources =
-        again.identity.profile.state === "unknown"
+        again.identity.profile.state === "unknown" || again.identity.agentID === undefined
           ? undefined
-          : InterlinkIdentity.resources(again.identity.agentID ?? "", again.identity.profile)
+          : InterlinkIdentity.resources(again.identity.agentID, again.identity.profile)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
         return yield* fail(InterlinkText.refusal.changed)
       return again.identity
@@ -578,7 +601,7 @@ export const Plugin = {
               ...(yield* limitsOf(context)),
               first: InterlinkText.firstLine(input.prompt),
             },
-            resetAsk(context, [InterlinkIdentity.resource(taskCaller?.agent ?? "")]),
+            partyReset(context, task.sender_session!, taskCaller),
             () =>
               service.deliver({
                 kind: "message",
@@ -621,7 +644,7 @@ export const Plugin = {
               first: InterlinkText.firstLine(input.prompt),
               ...(yield* limitsOf(context)),
             },
-            resetAsk(context, [InterlinkIdentity.resource(party.agent ?? "")]),
+            partyReset(context, other, party),
             () =>
               service.deliver({
                 kind: "message",
@@ -681,14 +704,15 @@ export const Plugin = {
       const text = yield* InterlinkStatus.render(service, input, {
         sessionID: context.sessionID,
         // The bare agent for a cold target; the full set, `#alias` included, once its profile is read (§2.7, A1-01).
-        visible: (session, profile) =>
-          session.agent === undefined
-            ? Effect.succeed(true)
+        // A session whose agent is not known is not visible: there is nothing to judge it on.
+        visible: (agent, profile) =>
+          agent === undefined
+            ? Effect.succeed(false)
             : contactable(
                 context,
                 profile === undefined
-                  ? [InterlinkIdentity.resource(session.agent)]
-                  : InterlinkIdentity.resources(session.agent, profile),
+                  ? [InterlinkIdentity.resource(agent)]
+                  : InterlinkIdentity.resources(agent, profile),
               ),
       })
       return { output: text, content: text, metadata: { title: "session_status" } }

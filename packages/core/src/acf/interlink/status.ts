@@ -23,20 +23,27 @@ export interface Caller {
    * Whether the caller may contact (and so see the workload of) a session: Allow or Ask, never asking. Without a
    * profile only the bare agent resource is evaluated; with one, the full set a send would assert.
    */
-  readonly visible: (session: Session, profile?: AcfAgentIdentity.Profile) => Effect.Effect<boolean>
+  /** Whether the caller may contact this agent (and profile); false for an agent that is not known. */
+  readonly visible: (agent: string | undefined, profile?: AcfAgentIdentity.Profile) => Effect.Effect<boolean>
 }
 
 /**
  * Whether a session is visible to the caller, and the identity to show (§2.7, §2.11). A cold target is judged on its
- * bare agent resource and is never loaded. A loaded target is read in its own Location and judged on the full
- * resource set a send would assert, its `#alias` included, so a profile the caller may not contact is not listed.
+ * bare stored agent and is never loaded; one with no stored agent cannot be judged without loading its project, so it
+ * is not listed while that project is cold. A loaded target is read in its own Location and judged on the agent it
+ * runs as (its stored agent, or its project's default, as a send is authorized) with the full resource set a send
+ * would assert, its `#alias` included, so a profile the caller may not contact is not listed.
  */
 const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, caller: Caller, session: Session) {
-  if (!(yield* caller.visible(session))) return undefined
-  if (!(yield* service.live(session))) return { identity: yield* service.stored(session), cold: true }
+  if (session.agent !== undefined && !(yield* caller.visible(session.agent))) return undefined
+  if (!(yield* service.live(session)))
+    return session.agent === undefined ? undefined : { identity: yield* service.stored(session), cold: true }
   const read = yield* service.identify(session).pipe(Effect.option)
   const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
-  if (identity.profile.state === "known" && !(yield* caller.visible(session, identity.profile))) return undefined
+  const known = identity.profile.state === "known" ? identity.profile : undefined
+  // Already judged above on the same bare agent when no profile is known; otherwise judge what a send would assert.
+  if ((identity.agentID !== session.agent || known !== undefined) && !(yield* caller.visible(identity.agentID, known)))
+    return undefined
   // 2.1: a loaded Location with Interlink off; its sessions are not recipients.
   return { identity, cold: false, off: read._tag === "Some" && !read.value.on }
 })

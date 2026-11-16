@@ -83,6 +83,8 @@ export const refusal = {
     `No session ${sessionID} exists. Use session_status to find sessions you may contact.`,
   unknownAgent: (sessionID: string, agent: string) =>
     `${sessionID} runs agent "${agent}", which no longer exists in its project; new contact with it is refused.`,
+  noDefaultAgent: (sessionID: string) =>
+    `${sessionID} has no agent of its own, and its project resolves no default agent; contact with it is refused.`,
   denied: (sessionID: string) => `Permission denied: you may not contact ${sessionID}.`,
   noReturnTool: (sessionID: string) =>
     `${sessionID} cannot use Interlink, so it could never return a task. Send a message instead, or contact another session.`,
