@@ -318,6 +318,11 @@ export type ProjectCommands = { start?: string }
 
 export type ProjectTime = { created: number; updated: number; active: number; archived?: number }
 
+export type AcfAgentIdentityProfile =
+  | { state: "none" }
+  | { state: "known"; alias: string }
+  | { state: "unknown"; reason: "catalog-unavailable" | "selection-unavailable" | "unlisted" | "ambiguous" }
+
 export type PermissionID = string
 
 export type PermissionSource = { type: "tool"; messageID: string; id: string }
@@ -1203,6 +1208,10 @@ export type SessionMessageCompactionCompleted = {
 }
 
 export type SessionStatsModelUsage = { model: ModelRef; steps: number; tokens: TokenUsageInfo; cost: MoneyUSD }
+
+export type AcfAgentIdentityServed =
+  | { state: "unknown" }
+  | { state: "known"; model: ModelRef; assistantMessageID?: SessionMessageID }
 
 export type ProviderSettings = {
   timeout?: number | false
@@ -2496,6 +2505,19 @@ export type SessionStatsInfo = {
   models: Array<SessionStatsModelUsage>
 }
 
+export type AcfAgentIdentityInfo = {
+  sessionID: SessionID
+  projectID: ProjectID
+  projectLabel?: string
+  agentID?: AgentID
+  agentLabel?: string
+  parentID?: SessionID
+  selectedModel?: ModelRef
+  profile: AcfAgentIdentityProfile
+  served: AcfAgentIdentityServed
+  scope: "selection" | "attempt"
+}
+
 export type ProviderRequest = {
   settings: ProviderSettings
   headers: { [x: string]: string }
@@ -2903,6 +2925,8 @@ export type ScheduleInfo = {
   time: { created: number; updated: number }
 }
 
+export type AcfInterlinkViewParty = { sessionID: SessionID; projectID?: ProjectID; identity?: AcfAgentIdentityInfo }
+
 export type AgentInfo = {
   id: AgentID
   name: string
@@ -2991,6 +3015,17 @@ export type GenerateDecisionsResponse = { data: GenerateDecisionResult }
 
 export type FormInfo1 = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields1 }
 
+export type AcfInterlinkViewTask = {
+  id: SessionMessageID
+  state: "open"
+  admitted: "pending" | "admitted" | "read" | "withdrawn" | "undeliverable"
+  holder: SessionID
+  sender?: SessionID
+  other?: AcfInterlinkViewParty
+  created: number
+  age: number
+}
+
 export type SessionMessageInfo =
   | SessionMessageAgentSelected
   | SessionMessageModelSelected
@@ -3028,6 +3063,12 @@ export type FormCreated = {
   type: "form.created"
   location?: LocationRef
   data: { form: FormInfo1 }
+}
+
+export type AcfInterlinkView = {
+  root: SessionID
+  counts: { [x: string]: { open: number } }
+  tasks: Array<AcfInterlinkViewTask>
 }
 
 export type SessionTransferData = {
@@ -4684,6 +4725,10 @@ export type ProjectUpdateInput = {
 
 export type ProjectUpdateOutput = Project
 
+export type ExperimentalInterlinkViewInput = { readonly sessionID: string }
+
+export type ExperimentalInterlinkViewOutput = AcfInterlinkView
+
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
 export type FormListOutput = { location: LocationPublicRef; data: Array<FormInfo> }
@@ -5462,6 +5507,12 @@ export type McpClientTokenInput = ExperimentalMcpClientTokenInput
 
 /** @deprecated Use `ExperimentalMcpClientTokenOutput`. Removed in the next minor. */
 export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
+
+/** @deprecated Use `ExperimentalInterlinkViewInput`. Removed in the next minor. */
+export type InterlinkViewInput = ExperimentalInterlinkViewInput
+
+/** @deprecated Use `ExperimentalInterlinkViewOutput`. Removed in the next minor. */
+export type InterlinkViewOutput = ExperimentalInterlinkViewOutput
 
 /** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
 export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput

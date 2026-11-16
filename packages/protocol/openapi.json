@@ -9137,6 +9137,67 @@
         }
       }
     },
+    "/api/experimental/interlink/session/{sessionID}": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.view",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfInterlinkView",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfInterlinkView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Normalize the session to its native family root and return its open Interlink tasks and holder counts. Disabled or cold Locations return an empty view; this read never activates a project.",
+        "summary": "Read a family's open Interlink work"
+      }
+    },
     "/api/form": {
       "get": {
         "tags": ["form"],
@@ -17136,6 +17197,120 @@
       "AbsolutePath": {
         "type": "string"
       },
+      "AcfAgentIdentity.Info": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "projectLabel": {
+            "type": "string"
+          },
+          "agentID": {
+            "$ref": "#/components/schemas/Agent.ID"
+          },
+          "agentLabel": {
+            "type": "string"
+          },
+          "parentID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "selectedModel": {
+            "$ref": "#/components/schemas/Model.Ref"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Profile"
+          },
+          "served": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Served"
+          },
+          "scope": {
+            "type": "string",
+            "enum": ["selection", "attempt"]
+          }
+        },
+        "required": ["sessionID", "projectID", "profile", "served", "scope"],
+        "additionalProperties": false
+      },
+      "AcfAgentIdentity.Profile": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["none"]
+              }
+            },
+            "required": ["state"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["known"]
+              },
+              "alias": {
+                "type": "string"
+              }
+            },
+            "required": ["state", "alias"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["unknown"]
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["catalog-unavailable", "selection-unavailable", "unlisted", "ambiguous"]
+              }
+            },
+            "required": ["state", "reason"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "AcfAgentIdentity.Served": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["unknown"]
+              }
+            },
+            "required": ["state"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["known"]
+              },
+              "model": {
+                "$ref": "#/components/schemas/Model.Ref"
+              },
+              "assistantMessageID": {
+                "$ref": "#/components/schemas/Session.Message.ID"
+              }
+            },
+            "required": ["state", "model"],
+            "additionalProperties": false
+          }
+        ]
+      },
       "AcfContextFigure.Value": {
         "type": "object",
         "properties": {
@@ -18088,6 +18263,90 @@
           }
         },
         "required": ["version", "seqs", "session", "records", "commits", "readings", "labels"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkView": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "open": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": ["open"],
+              "additionalProperties": false
+            }
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfInterlinkView.Task"
+            }
+          }
+        },
+        "required": ["root", "counts", "tasks"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkView.Party": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Info"
+          }
+        },
+        "required": ["sessionID"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkView.Task": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "state": {
+            "type": "string",
+            "enum": ["open"]
+          },
+          "admitted": {
+            "type": "string",
+            "enum": ["pending", "admitted", "read", "withdrawn", "undeliverable"]
+          },
+          "holder": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "other": {
+            "$ref": "#/components/schemas/AcfInterlinkView.Party"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "age": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["id", "state", "admitted", "holder", "created", "age"],
         "additionalProperties": false
       },
       "Agent.Color": {
@@ -27565,6 +27824,9 @@
     {
       "name": "project",
       "description": "Project routes."
+    },
+    {
+      "name": "server.interlink"
     },
     {
       "name": "form",

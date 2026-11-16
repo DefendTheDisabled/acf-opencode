@@ -305,12 +305,14 @@ export const Plugin = {
       text: string
       sessions: readonly string[]
       receipt?: AcfInterlink.Receipt
+      recipientLabel?: string
     }) => ({
       output: input.text,
       content: input.text,
       metadata: {
         title: input.title,
         acf_interlink: { sessions: [...input.sessions] },
+        ...(input.recipientLabel === undefined ? {} : { recipientLabel: input.recipientLabel }),
         ...(input.receipt === undefined
           ? {}
           : {
@@ -345,6 +347,7 @@ export const Plugin = {
         ].join("\n"),
         sessions: [sender, receipt.recipient],
         receipt,
+        recipientLabel: label,
       })
     })
 

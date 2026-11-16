@@ -8,6 +8,7 @@ import {
   promiseOmitEndpoints,
 } from "@opencode/protocol/client"
 import { Agent } from "@opencode/schema/agent"
+import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
 import { Artifact } from "@opencode/schema/artifact"
 import { Command } from "@opencode/schema/command"
 import { Config } from "@opencode/schema/config"
@@ -65,6 +66,7 @@ const effectContract = compile(ClientApi, {
   aliases: true,
 })
 const effectTypeReferences = [
+  ...namespaceTypes("AcfInterlinkView", "@opencode/schema/acf-interlink-view", AcfInterlinkView),
   ...namespaceTypes("Agent", "@opencode/schema/agent", Agent),
   ...namespaceTypes("Artifact", "@opencode/schema/artifact", Artifact),
   ...namespaceTypes("Command", "@opencode/schema/command", Command),

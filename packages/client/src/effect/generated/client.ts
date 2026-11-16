@@ -183,6 +183,8 @@ import type {
   ProjectListOutput,
   ProjectUpdateInput,
   ProjectUpdateOutput,
+  ExperimentalInterlinkViewInput,
+  ExperimentalInterlinkViewOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1296,6 +1298,16 @@ const adaptGroupProject = (raw: RawClient["server.project"]) => ({
   update: EndpointProjectUpdate(raw),
 })
 
+const EndpointExperimentalInterlinkView =
+  (raw: RawClient["server.interlink"]) => (input: ExperimentalInterlinkViewInput) =>
+    preserveEffect<ExperimentalInterlinkViewOutput>()(
+      raw["interlink.view"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
+    )
+
+const adaptGroupExperimentalInterlink = (raw: RawClient["server.interlink"]) => ({
+  view: EndpointExperimentalInterlinkView(raw),
+})
+
 const EndpointFormList = (raw: RawClient["server.form"]) => (input?: FormListInput) =>
   preserveEffect<FormListOutput>()(
     raw["form.list"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
@@ -2031,6 +2043,7 @@ const adaptClient = (raw: RawClient) => {
       voice: adaptGroupExperimentalVoice(raw["server.voice"]),
       integration: adaptGroupExperimentalIntegration(raw["server.integration"]),
       mcp: adaptGroupExperimentalMcp(raw["server.mcp"]),
+      interlink: adaptGroupExperimentalInterlink(raw["server.interlink"]),
       permission: adaptGroupExperimentalPermission(raw["server.permission"]),
       file: adaptGroupExperimentalFile(raw["server.fs"]),
       migration: adaptGroupExperimentalMigration(raw["server.migration"]),
@@ -2130,6 +2143,11 @@ const adaptClient = (raw: RawClient) => {
         /** @deprecated Use `client.experimental.mcp.client.token`. Removed in the next minor. */
         token: client.experimental.mcp.client.token,
       },
+    },
+    /** @deprecated Use `client.experimental.interlink`. Removed in the next minor. */
+    interlink: {
+      /** @deprecated Use `client.experimental.interlink.view`. Removed in the next minor. */
+      view: client.experimental.interlink.view,
     },
     permission: {
       ...client.permission,
