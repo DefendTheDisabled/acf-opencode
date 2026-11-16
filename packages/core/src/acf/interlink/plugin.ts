@@ -757,14 +757,28 @@ export const Plugin = {
       if (parent === undefined) return yield* fail(InterlinkText.refusal.recipientGone(parentID))
       if (!(yield* service.on(parent).pipe(Effect.catchTag("AcfInterlink.Refused", refused))))
         return yield* fail(InterlinkText.refusal.off(parentID))
-      const resources = [InterlinkIdentity.resource(parent.agent ?? "")]
+      // The agent the parent runs as: its stored agent, or its project's default when none is stored (`agentOf`, as the
+      // runner selects it). The resource is never "": one that resolves to no agent is refused.
+      const runsAs = (session: SessionSchema.Info) =>
+        service.agentOf(session).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const parentAgent = yield* runsAs(parent)
+      if (parentAgent === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(parentID))
+      const resources = [InterlinkIdentity.resource(parentAgent)]
       if (!(yield* contactable(context, resources, InterlinkText.parentAction)))
         return yield* fail(InterlinkText.parent.refusal.parentDenied)
       // §2.3: a parent that is itself a subagent takes the message only while its run still waits on this sender.
       const open = (session: SessionSchema.Info) =>
         session.parentID === undefined ? Effect.succeed(true) : service.parentOpen(session.id, caller.id)
       if (!(yield* open(parent))) return yield* fail(InterlinkText.parent.refusal.parentClosed)
-      const label = InterlinkIdentity.label(InterlinkIdentity.stored(parent))
+      // The parent's label from facts already read: the agent it runs as, and the sender's frozen project name when
+      // both are in the same project, as `interlink` rows show it (no further read).
+      const label = InterlinkIdentity.label({
+        ...InterlinkIdentity.stored(parent),
+        agentID: parentAgent,
+        ...(identity.projectID === parent.projectID && identity.projectLabel !== undefined
+          ? { projectLabel: identity.projectLabel }
+          : {}),
+      })
       const asked = yield* authorizeOver(
         context,
         resources,
@@ -783,12 +797,14 @@ export const Plugin = {
           (resetAsked) =>
             Effect.gen(function* () {
               if (asked || resetAsked) {
-                // After an ask (GPT M04): a changed bare agent is refused without a second ask, as on the peer path; a
-                // new model or profile of the same agent is not a change here.
+                // After an ask (GPT M04): a changed agent is refused without a second ask, as on the peer path. It is
+                // the agent the parent now runs as, so a new default for a parent with no stored agent is a change too;
+                // a new model or profile of the same agent is not.
                 const current = yield* service.session(parentID)
                 if (current === undefined) return yield* fail(InterlinkText.refusal.recipientGone(parentID))
-                if (InterlinkIdentity.resource(current.agent ?? "") !== resources[0])
-                  return yield* fail(InterlinkText.refusal.changed)
+                const now = yield* runsAs(current)
+                if (now === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(parentID))
+                if (InterlinkIdentity.resource(now) !== resources[0]) return yield* fail(InterlinkText.refusal.changed)
                 if (!(yield* open(current))) return yield* fail(InterlinkText.parent.refusal.parentClosed)
               }
               return yield* service.deliver({

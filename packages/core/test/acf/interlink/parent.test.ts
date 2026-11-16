@@ -17,6 +17,7 @@ import { ConfigIntegration } from "@opencode/core/config/integration"
 import { Database } from "@opencode/core/database/database"
 import { Integration } from "@opencode/core/integration"
 import { Job } from "@opencode/core/job"
+import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -75,9 +76,11 @@ const config = (
     readonly permissions?: readonly Rule[]
     readonly on?: boolean
     readonly attached?: boolean
+    readonly defaultAgent?: string
   } = {},
 ) => ({
   ...(input.permissions === undefined ? {} : { permissions: input.permissions }),
+  ...(input.defaultAgent === undefined ? {} : { default_agent: input.defaultAgent }),
   agents: {
     principal: { mode: "primary", model: "test/parent", permissions: [interlink, ...(input.extra?.principal ?? [])] },
     other: { mode: "primary", model: "test/parent", permissions: [interlink] },
@@ -346,7 +349,17 @@ describe("CP-ocp-111 P2: the send", () => {
           const meta = result.metadata as Record<string, unknown>
           expect(meta.recipient).toBe(principal.session.id)
           expect(meta.kind).toBe("message")
-          expect(meta.recipientLabel).toBe(InterlinkIdentity.label(InterlinkIdentity.stored(principal.session)))
+          // The parent's label names its project as `interlink` rows do, by name, from the sender's frozen identity.
+          const read = yield* (yield* AcfInterlink.Service).stored(principal.session)
+          expect(read.projectLabel).toBeDefined()
+          expect(read.projectLabel).not.toBe(principal.session.projectID)
+          expect(meta.recipientLabel).toBe(
+            InterlinkIdentity.label({
+              ...InterlinkIdentity.stored(principal.session),
+              projectLabel: read.projectLabel,
+            }),
+          )
+          expect(text(result)).toContain(`@${read.projectLabel}:${principal.session.id}`)
           const waiting = yield* inbox(principal.session.id)
           expect(waiting).toHaveLength(1)
           const item = waiting[0]!
@@ -523,6 +536,107 @@ describe("CP-ocp-111 P2: the send", () => {
             expect(ok(result)).toBe(!switched)
             if (switched) expect(text(result)).toContain(InterlinkText.refusal.changed)
             expect(yield* rowsFrom(partner.session.id)).toHaveLength(switched ? 1 : 2)
+          }),
+        ),
+    )
+
+  /** A top-level parent created with no agent, as native `Session.create` allows: it runs as the project's default. */
+  const unsetParent = Effect.fn("InterlinkTest.unsetParent")(function* (where: Location.Ref) {
+    const session = yield* Session.Service.use((sessions) =>
+      sessions.create({ location: where, model: ref("test/parent") }),
+    )
+    expect(session.agent).toBeUndefined()
+    const scoped = yield* scope(session)
+    const registry = yield* Tool.Service.pipe(Effect.provide(scoped))
+    return { session, scoped, registry, agent: "principal" } satisfies Party
+  })
+
+  // Associate-GPT's CP-111 audit (ISC 745): a parent with no stored agent was authorized as the resource "".
+  for (const denied of [true, false])
+    enabled.live(
+      `a parent with no stored agent is judged as its project's default: ${denied ? "denied, refused" : "allowed, sent"}`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const deny = {
+              action: "interlink_parent",
+              resource: denied ? "principal" : "other",
+              effect: "deny",
+            } as const
+            const where = yield* location(dir, config({ defaultAgent: "principal", extra: { partner: [deny] } }))
+            const parent = yield* unsetParent(where)
+            const partner = yield* child(parent, "partner")
+            const result = yield* send(partner, "to my parent")
+            expect(ok(result)).toBe(!denied)
+            if (denied) expect(text(result)).toContain(InterlinkText.parent.refusal.parentDenied)
+            expect(yield* rowsFrom(partner.session.id)).toHaveLength(denied ? 0 : 1)
+            expect(yield* inbox(parent.session.id)).toHaveLength(denied ? 0 : 1)
+            // Its label names the agent it runs as, not "unknown agent".
+            if (!denied) expect((result.metadata as Record<string, unknown>).recipientLabel).toContain("principal")
+            // Control: the same agent stored explicitly is judged the same way.
+            const explicit = yield* child(yield* party(where, "principal"), "partner")
+            expect(ok(yield* send(explicit, "to my parent"))).toBe(!denied)
+          }),
+        ),
+    )
+
+  /** Rewrites the Location's configuration and reloads it in place, as an edit to `opencode.json` would. */
+  const reconfigure = (dir: string, scoped: Party["scoped"], input: Parameters<typeof config>[0]) =>
+    Effect.gen(function* () {
+      yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config(input))))
+      yield* configReload(scoped)
+    })
+
+  // Associate-GPT's CP-111 audit (ISC 747): the default changes while an ask waits; the stored agent stays unset.
+  for (const changed of [true, false])
+    enabled.live(
+      `after the contact ask, a parent with no stored agent is read again: default ${changed ? "changed, refused" : "unchanged, sent"}`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const rules = [
+              { action: "interlink_parent", resource: "*", effect: "ask" },
+              { action: "interlink_parent", resource: "other", effect: "deny" },
+            ] as const
+            const input = { defaultAgent: "principal", extra: { partner: [...rules] } }
+            const where = yield* location(dir, config(input))
+            const parent = yield* unsetParent(where)
+            const partner = yield* child(parent, "partner")
+            const fiber = yield* send(partner, "while asked").pipe(Effect.forkChild)
+            const ask = yield* asked(partner.scoped, InterlinkText.parentAction)
+            if (changed) yield* reconfigure(dir, partner.scoped, { ...input, defaultAgent: "other" })
+            yield* reply(partner.scoped, ask.id, "once")
+            const result = yield* Fiber.join(fiber)
+            expect(ok(result)).toBe(!changed)
+            if (changed) expect(text(result)).toContain(InterlinkText.refusal.changed)
+            expect(yield* rowsFrom(partner.session.id)).toHaveLength(changed ? 0 : 1)
+          }),
+        ),
+    )
+
+  const limitedOne = withSettings({ pairLimit: 1 })
+  for (const changed of [true, false])
+    limitedOne.live(
+      `after the reset ask, a parent with no stored agent is read again: default ${changed ? "changed, refused" : "unchanged, sent"}`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const input = {
+              defaultAgent: "principal",
+              extra: { partner: [{ action: "interlink_parent", resource: "other", effect: "deny" } as const] },
+            }
+            const where = yield* location(dir, config(input))
+            const parent = yield* unsetParent(where)
+            const partner = yield* child(parent, "partner")
+            expect(ok(yield* send(partner, "first"))).toBe(true)
+            const fiber = yield* send(partner, "past the limit").pipe(Effect.forkChild)
+            const ask = yield* asked(partner.scoped, InterlinkText.resetAction)
+            if (changed) yield* reconfigure(dir, partner.scoped, { ...input, defaultAgent: "other" })
+            yield* reply(partner.scoped, ask.id, "once")
+            const result = yield* Fiber.join(fiber)
+            expect(ok(result)).toBe(!changed)
+            if (changed) expect(text(result)).toContain(InterlinkText.refusal.changed)
+            expect(yield* rowsFrom(partner.session.id)).toHaveLength(changed ? 1 : 2)
           }),
         ),
     )
