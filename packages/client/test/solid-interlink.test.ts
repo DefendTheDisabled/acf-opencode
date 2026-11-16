@@ -158,6 +158,53 @@ test("B5 rejects an in-flight obsolete snapshot and coalesces an event burst int
   }
 })
 
+test("B5 a normalized child read remains valid in its own requested cache key", async () => {
+  const setup = fixture(async () => Response.json(view(1)))
+  const release = setup.data.session.interlink.watch("ses_b5_child")
+  try {
+    await setup.data.session.interlink.sync("ses_b5_child")
+    expect(setup.data.session.interlink.get("ses_b5_child")?.root).toBe(root)
+    expect(setup.data.session.interlink.get("ses_b5_child")?.counts[root]?.open).toBe(1)
+  } finally {
+    release()
+    setup.dispose()
+  }
+})
+
+test("B5 a late normalized child read cannot overwrite a newer canonical-root snapshot", async () => {
+  const old = Promise.withResolvers<Response>()
+  const started = Promise.withResolvers<void>()
+  const state = { reads: 0 }
+  const setup = fixture(() => {
+    if (state.reads++ === 0) {
+      started.resolve()
+      return old.promise
+    }
+    return Promise.resolve(Response.json(view(0)))
+  })
+  const child = setup.data.session.interlink.watch("ses_b5_child")
+  const pending = setup.data.session.interlink.sync("ses_b5_child")
+  await started.promise
+  child()
+  const release = setup.data.session.interlink.watch(root)
+  try {
+    setup.emit(receipt([root, peer]))
+    await setup.data.session.interlink.sync(root)
+    expect(setup.data.session.interlink.get(root)?.counts[root]?.open).toBe(0)
+    expect(setup.data.session.interlink.get(root)?.tasks).toHaveLength(0)
+    old.resolve(Response.json(view(1)))
+    await pending
+    expect(setup.data.session.interlink.get(root)?.counts[root]?.open).toBe(0)
+    expect(setup.data.session.interlink.get(root)?.tasks).toHaveLength(0)
+    expect(setup.data.session.interlink.get("ses_b5_child")?.counts[root]?.open).toBe(1)
+    expect(state.reads).toBe(2)
+  } finally {
+    old.resolve(Response.json(view(0)))
+    release()
+    setup.dispose()
+  }
+})
+
 test("B5 extracts only existing Interlink receipt/admission signals and the native closing/execution event families", () => {
   expect(interlinkSessions(receipt([root, peer]))).toEqual([root, peer])
   expect(

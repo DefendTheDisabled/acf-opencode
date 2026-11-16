@@ -76,12 +76,20 @@ for (const width of [120, 60])
     await app.waitForFrame((frame) => frame.includes("3 sessions"), { maxPasses: 200 })
     app.mockInput.pressKey("F6")
     const frame = await app.waitForFrame(
-      (value) => value.includes("Interlink · Reviews") && value.includes("◷2") && value.includes("Open tasks:"),
+      (value) =>
+        value.includes("Interlink · Reviews") &&
+        value.includes("Interlink · B5") &&
+        value.includes("◷2") &&
+        value.includes("Open tasks:"),
       { maxPasses: 200 },
     )
     expect(frame).toContain("Interlink · B5")
     expect(frame).not.toContain("Message-only contact")
     expect(frame).toContain("◷1")
+    const own = frame.split("\n").find((line) => line.includes("Open tasks:"))!
+    expect(own).toContain("Open tasks: 1 from")
+    expect(own).not.toContain("msg_")
+    if (width === 120) expect(own).toContain('"Requesting review" · principal-opus:model (3m)')
     const running = frame.split("\n").find((line) => line.includes("Running review"))
     const idle = frame.split("\n").find((line) => line.includes("Idle review"))
     if (width === 120) {

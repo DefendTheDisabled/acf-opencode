@@ -251,7 +251,11 @@ export function Session(props: {
         list: (id) => data.session.permission.list(id),
         session: (id) => data.session.get(id),
         project: (id) => data.project.get(id),
-        tasks: (id) => openTaskLine(askInterlink(id), id, { compact: true }),
+        tasks: (id) =>
+          openTaskLine(askInterlink(id), id, {
+            compact: true,
+            title: (caller) => data.session.get(caller)?.title,
+          }),
       },
       own,
     )

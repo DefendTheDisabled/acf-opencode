@@ -1986,10 +1986,9 @@ export function createData(config: CreateDataInput) {
             )
             // An event during a read queues native revalidation. Do not briefly repaint its older snapshot first.
             if (version !== (interlinkRevisions.get(sessionID) ?? 0)) return
-            batch(() => {
-              setStore("session", "interlink", sessionID, reconcile(value))
-              if (value.root !== sessionID) setStore("session", "interlink", value.root, reconcile(value))
-            })
+            // The revision guard belongs to this requested key. A normalized child result must not publish into
+            // a separately leased root key, whose newer snapshot has its own guard.
+            setStore("session", "interlink", sessionID, reconcile(value))
           })
         },
         invalidate(sessionID: string) {

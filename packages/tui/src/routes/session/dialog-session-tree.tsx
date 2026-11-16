@@ -624,7 +624,10 @@ export function DialogSessionTree(
     ],
   }))
   const viewRow = () => {
-    const line = openTaskLine(interlink())
+    const line = openTaskLine(interlink(), undefined, {
+      title: (id) => data.session.get(id)?.title,
+      width: Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 6),
+    })
     const tabs = <WindowViews views={views()} current={shown()} onSelect={setView} />
     if (!line || shown() !== "sessions") return tabs
     return (
