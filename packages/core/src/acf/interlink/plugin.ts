@@ -831,9 +831,8 @@ export const Plugin = {
           : waiting === "other"
             ? InterlinkText.parent.receipt.waitingOnOther
             : undefined
-      const sent = yield* accepted(receipt, context.sessionID, label, extra)
-      // The sent row's display label (CP-ocp-104 B5's result metadata), beside the recipient's ID.
-      return { ...sent, metadata: { ...sent.metadata, recipientLabel: label } }
+      // `accepted` also carries the sent row's display label (CP-ocp-104 B5's `recipientLabel`).
+      return yield* accepted(receipt, context.sessionID, label, extra)
     })
 
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
