@@ -651,9 +651,10 @@ export const make = (
       }
       // The reply-tool check for holders whose Location recovery loaded; any other holder is checked at its next send.
       yield* loadedHolders
-      // Wake each idle recipient of an input this boot admitted, under the wake rule (§2.5).
+      // Wake each recipient of an input this boot admitted, under the live wake rule (§2.5): an idle one starts, and an
+      // active one has its bell rung, as a live admission rings it. Its drain may already have passed its last inbox
+      // check, and without the bell it would end with the input unread.
       for (const id of wakes) {
-        if (yield* execution.isActive(id)) continue
         const session = yield* store.get(id)
         if (session === undefined || session.revert || (yield* state.ordering.stopped(id))) continue
         yield* execution.wake(id)
