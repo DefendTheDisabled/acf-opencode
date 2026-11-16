@@ -20,6 +20,8 @@ export type PendingAsk = {
   project?: string
   /** What the request is for, from the request alone (its tool call may not be loaded here). */
   title: string
+  /** The asking session's own held work, never its native parent's. */
+  tasks?: string
 }
 
 type Source = {
@@ -27,6 +29,7 @@ type Source = {
   list: (sessionID: string) => readonly PermissionRequest[] | undefined
   session: (sessionID: string) => SessionInfo | undefined
   project: (projectID: string) => { canonical: string; name?: string } | undefined
+  tasks?: (sessionID: string) => string | undefined
 }
 
 /** Every pending question outside `own`, the sessions this view's prompt already shows. */
@@ -41,11 +44,13 @@ export function pendingAsks(source: Source, own: ReadonlySet<string>): PendingAs
       const place =
         path.length === 0 ? sessionID : [...(missing ? [missing] : []), ...path.map(breadcrumbLabel)].join(" › ")
       const project = session ? projectName(source.project(session.projectID)) || undefined : undefined
+      const tasks = source.tasks?.(sessionID)
       return (source.list(sessionID) ?? []).map((request) => ({
         request,
         place,
         agent: session?.agent,
         project,
+        ...(tasks ? { tasks } : {}),
         title: permissionPresentation({
           action: request.action,
           resources: request.resources,
@@ -62,7 +67,7 @@ export function pendingAskLine(ask: PendingAsk) {
     .join(" · ")
 }
 
-/** One line per question, up to three, then a count. It takes no rows when nothing is pending. */
+/** Up to three native question rows, each with an optional compact held-work line, then a count. No pending: no rows. */
 export function PendingAsksList(props: { asks: readonly PendingAsk[]; onSelect: (ask: PendingAsk) => void }) {
   const theme = useTheme()
   const [hover, setHover] = createSignal<string>()
@@ -98,6 +103,13 @@ export function PendingAsksList(props: { asks: readonly PendingAsk[]; onSelect: 
                   <span style={{ fg: theme.text.feedback.warning.base }}>△ </span>
                   {pendingAskLine(ask)}
                 </text>
+                <Show when={ask.tasks}>
+                  {(tasks) => (
+                    <text fg={theme.text.muted} wrapMode="none" truncate minWidth={0}>
+                      {tasks()}
+                    </text>
+                  )}
+                </Show>
               </box>
             )}
           </For>

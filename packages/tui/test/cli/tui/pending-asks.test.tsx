@@ -3,6 +3,7 @@
 // is answered in place for the session that asked, and a reconnection re-reads every active session's questions.
 import type { PermissionRequest, SessionInfo } from "@opencode/client"
 import { describe, expect, test } from "bun:test"
+import { TextareaRenderable } from "@opentui/core"
 import { pendingAskLine, pendingAsks } from "../../../src/routes/session/pending-asks"
 import { createAppFixture } from "../../fixture/app"
 import { json } from "../../fixture/tui-client"
@@ -240,6 +241,39 @@ test("on: lists the question from outside this view's family and answers it for 
 
 // Sean's chord (November 8), shipped in ACF's TUI config by CP-105 rather than as a source default: the configured
 // `<leader>p` opens the only pending question, and without that config the same keys do nothing ("none").
+for (const enabled of [true, false])
+  test(`${enabled ? "on" : "off"}: the empty pending-asks chord ${enabled ? "shows a notice without typing p" : "keeps native fallthrough"}`, async () => {
+    const state = { late: false, requests: [] as string[], replies: [] }
+    await using app = await createAppFixture({
+      width: 120,
+      height: 36,
+      config: {
+        animations: false,
+        session: { pending_asks: enabled },
+        keybinds: { "session.pending_asks": "<leader>p" },
+      },
+      args: { sessionID: "ses_view" },
+      fetch: server(state, { mine: [], peer: [] }),
+    })
+    await app.waitForFrame(
+      (value) => value.includes("My session") && app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+      { maxPasses: 200 },
+    )
+    const prompt = app.renderer.currentFocusedRenderable as TextareaRenderable
+    await app.mockInput.typeText("Keep this draft")
+    const draft = prompt.plainText
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("p")
+    const frame = await app.waitForFrame(
+      (value) => (enabled ? value.includes("No questions waiting") : prompt.plainText === draft + "p"),
+      { maxPasses: 100 },
+    )
+    expect(prompt.plainText).toBe(enabled ? draft : draft + "p")
+    expect(frame.includes("No questions waiting")).toBe(enabled)
+    expect(frame).not.toContain("Pending questions")
+    expect(listed(frame)).toEqual([])
+  })
+
 for (const configured of [true, false])
   test(`on: ctrl+x p ${configured ? "opens the question when ACF's config binds it" : "does nothing with the source default"}`, async () => {
     const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }

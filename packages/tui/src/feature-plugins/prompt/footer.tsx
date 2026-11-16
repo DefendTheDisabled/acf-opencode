@@ -10,6 +10,8 @@ import { useData } from "../../context/data"
 import { useSessionTerminals } from "../../context/session-terminals"
 import { familyShells, syncFamilyShells } from "../../routes/session/session-window"
 import { createGoal, GoalStatus } from "./goal"
+import { useInterlinkView } from "../../context/interlink"
+import { interlinkCount } from "../../util/interlink-view"
 
 const money = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -25,7 +27,7 @@ export function PromptFooter(props: {
    * ACF CP-ocp-070 C16 / CP-ocp-101: ACF's styling and click targets, with the family's running shell commands and the
    * session's terminals counted by the registration. Omitted, the footer is upstream's.
    */
-  tree?: { shells: number; terminals: number }
+  tree?: { shells: number; terminals: number; partners?: number }
 }) {
   const tree = () => props.tree !== undefined
   const count = (value: number, noun: string) => (value ? `${value} ${noun}${value === 1 ? "" : "s"}` : undefined)
@@ -37,7 +39,8 @@ export function PromptFooter(props: {
       .family(props.sessionID)
       .filter((id) => id !== props.sessionID && props.context.data.session.status(id) === "running").length
     // ACF CP-ocp-101 v0.5 (Sean): ACF's count names running child sessions "sessions"; upstream's says "subagents".
-    return count ? `${count} ${props.tree ? "session" : "subagent"}${count === 1 ? "" : "s"}` : undefined
+    const total = count + (props.tree?.partners ?? 0)
+    return total ? `${total} ${props.tree ? "session" : "subagent"}${total === 1 ? "" : "s"}` : undefined
   })
   const shells = createMemo(() => {
     if (!props.sessionID) return 0
@@ -212,6 +215,7 @@ export default Plugin.define({
         const data = useData()
         const terminals = useSessionTerminals()
         const family = createMemo(() => (props.sessionID ? data.session.family(props.sessionID) : []))
+        const interlink = useInterlinkView(() => (props.mode === "normal" ? props.sessionID : undefined))
         createEffect(() =>
           syncFamilyShells(
             data,
@@ -226,7 +230,14 @@ export default Plugin.define({
           return value.terminals.filter((item) => item.status !== "exited" && item.id !== value.selectedTerminalID)
             .length
         }
-        const counts = createMemo(() => ({ shells: familyShells(data, family()).length, terminals: hidden() }))
+        const counts = createMemo(() => ({
+          shells: familyShells(data, family()).length,
+          terminals: hidden(),
+          partners: interlinkCount(
+            interlink(),
+            new Set(family().filter((id) => id !== props.sessionID && data.session.status(id) === "running")),
+          ),
+        }))
         return (
           <PromptFooter
             context={context}
