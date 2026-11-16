@@ -27,6 +27,8 @@ import { llmClient } from "../effect/app-node-platform.js"
 import { Instructions } from "../instructions/index.js"
 import { Model } from "../model.js"
 import { State } from "../state.js"
+import { Tool } from "../tool.js"
+import { Permission } from "../permission.js"
 import { Token } from "../util/token.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
@@ -262,6 +264,7 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const agents = yield* Agent.Service
+    const registry = yield* Tool.Service
     const bus = yield* Bus.Service
     const llm = yield* LLMClient.Service
     const catalog = yield* Model.Service
@@ -290,19 +293,39 @@ export const layer = Layer.effect(
       buffer: Settings["buffer"],
       native: boolean,
     ) {
-      const agent = native ? undefined : yield* agents.get(Agent.ID.make("compaction"))
+      const agent = native ? undefined : yield* agents.resolve("compaction", { unfiltered: true })
       const model =
         (agent?.model &&
           (yield* models
             .resolve({ ...context.session, model: agent.model }, catalog.available)
             .pipe(Effect.orElseSucceed(() => undefined)))) ??
         context.model
+      const effective =
+        context.agent.info.roleProfiles === true
+          ? yield* agents.resolve(context.agent.id, { model: model.ref })
+          : context.agent.info
+      if (!effective) return yield* Effect.die(new Error(`Agent not found: ${context.agent.id}`))
+      const selected = effective === context.agent.info ? context.agent : { ...context.agent, info: effective }
+      // Manual compaction starts from select (selected-model callables); auto/overflow can arrive already served.
+      // An auxiliary model can differ again. Rebuild this operation's list when model rules exist rather than add
+      // a snapshot-identity carrier or guess from the possibly precompiled agent. No-map/off stays native.
+      const tools =
+        effective.roleProfiles === true &&
+        Object.values(effective.modelPermissions ?? {}).some((rules) => rules.length > 0)
+          ? yield* registry.snapshot(Permission.merge(effective.permissions, context.session.permissions ?? []))
+          : context.tools
       const ceiling = calculateCeiling(model.limit, buffer)
       // An unknown window never triggers auto compaction, but the compaction request still needs a size to aim for.
       const cap = Number.isFinite(ceiling)
         ? ceiling
         : calculateCeiling({ ...model.limit, context: UNKNOWN_WINDOW }, buffer)
-      return { context: model === context.model ? context : { ...context, model }, cap }
+      return {
+        context:
+          model === context.model && selected === context.agent && tools === context.tools
+            ? context
+            : { ...context, model, agent: selected, tools },
+        cap,
+      }
     })
 
     const refuse: Interface["refuse"] = Effect.fn("SessionCompaction.refuse")(function* (input) {
@@ -1089,6 +1112,7 @@ export const node = makeLocationNode({
     Database.node,
     llmClient,
     Model.node,
+    Tool.node,
     SessionModelRequest.node,
     SessionRunnerModel.node,
     SessionRetrySettings.node,

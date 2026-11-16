@@ -10,11 +10,15 @@ import { createSession, sessionVariant, type RunSession, type SessionMessages } 
 import type { RunInput, RunProvider } from "./types"
 import { cycleModelVariant, normalizeModelVariant } from "../model-preference"
 
-export function modelInfo(providers: RunProvider[] | undefined, model: NonNullable<RunInput["model"]>) {
+export function modelInfo(
+  providers: RunProvider[] | undefined,
+  model: NonNullable<RunInput["model"]>,
+  configured = false,
+) {
   const provider = providers?.find((item) => item.id === model.providerID)
   return {
     provider: provider?.name ?? model.providerID,
-    model: provider?.models[model.modelID]?.name ?? model.modelID,
+    model: configured ? model.modelID : (provider?.models[model.modelID]?.name ?? model.modelID),
   }
 }
 
@@ -22,8 +26,9 @@ export function formatModelLabel(
   model: NonNullable<RunInput["model"]>,
   variant: string | undefined,
   providers?: RunProvider[],
+  configured = false,
 ): string {
-  const names = modelInfo(providers, model)
+  const names = modelInfo(providers, model, configured)
   const label = variant ? ` · ${variant}` : ""
   return `${names.model} · ${names.provider}${label}`
 }

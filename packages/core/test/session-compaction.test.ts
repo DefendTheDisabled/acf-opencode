@@ -41,6 +41,7 @@ import { App } from "@opencode/core/app"
 import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
+import { Tool } from "@opencode/core/tool"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Money } from "@opencode/schema/money"
 import { Skill } from "@opencode/schema/skill"
@@ -112,6 +113,46 @@ const resolved = SessionRunnerModel.resolved(model, {
   cost,
   limit: { context: 200_000, output: 32_000 },
 })
+const named = SessionRunnerModel.resolved(
+  LanguageModel.make({ id: "named-summary", provider: "test", route: OpenAIChat.route }),
+  {
+    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    cost: [],
+    limit: { context: 200_000, output: 32_000 },
+  },
+)
+const profileIt = testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([
+      Database.node,
+      Bus.node,
+      SessionProjector.node,
+      SessionStore.node,
+      Agent.node,
+      Tool.node,
+      SessionCompaction.node,
+      SessionModelRequest.node,
+      PluginHooks.node,
+      ContextOwners.node,
+    ]),
+    [
+      Bus.node.replace(Bus.configured({ persist: true })),
+      llmClient.replace(client),
+      Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+      SessionRunnerModel.node.replace(
+        Layer.succeed(
+          SessionRunnerModel.Service,
+          SessionRunnerModel.Service.of({ resolve: () => Effect.succeed(named) }),
+        ),
+      ),
+      Model.node.replace(
+        Layer.mock(Model.Service, {
+          available: () => Effect.succeed([Model.Info.default(named.ref.providerID, named.ref.id)]),
+        }),
+      ),
+    ],
+  ),
+)
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([
@@ -598,6 +639,81 @@ const compactManually = (
     })
     return yield* compaction.compact({ reason: "manual", context: loaded(session, messages), inputID })
   })
+
+for (const mode of ["raw", "already-compiled", "named"] as const)
+  profileIt.effect(`compaction resolves ${mode} input from the registry for its actual model and callable rules`, () =>
+    Effect.gen(function* () {
+      requests = []
+      const raw = [
+        "COMMON SUMMARY.",
+        "\\</acf-model>",
+        '<acf-model ids="test/summary-model">',
+        "SUMMARY ONLY.",
+        "</acf-model>",
+        '<acf-model ids="test/named-summary">',
+        "NAMED ONLY.",
+        "</acf-model>",
+      ].join("\n")
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) => {
+        Agent.profiles(editor, { enabled: true })
+        editor.update(Agent.defaultID, (agent) => {
+          agent.system = raw
+          agent.modelPermissions = { "test/summary-model": [{ action: "lookup", resource: "*", effect: "deny" }] }
+        })
+        if (mode === "named")
+          editor.update(Agent.ID.make("compaction"), (agent) => {
+            agent.model = named.ref
+          })
+      })
+      const registry = yield* Tool.Service
+      yield* registry.transform((editor) =>
+        editor.add({
+          name: "lookup",
+          description: "Fixture lookup",
+          input: Schema.Struct({}),
+          options: { codemode: false },
+          execute: () => Effect.die("Compaction must not execute tools"),
+        }),
+      )
+      const stale = yield* registry.snapshot([
+        { action: "lookup", resource: "*", effect: mode === "named" ? "deny" : "allow" },
+      ])
+      const session = yield* insertSession(Session.ID.make(`ses_profile_compact_${mode}`), {
+        agent: Agent.defaultID,
+        model: resolved.ref,
+      })
+      const messages = [textUser("Keep this history")]
+      yield* storeMessages(session.id, messages)
+      const info =
+        mode === "already-compiled"
+          ? yield* agents.resolve(Agent.defaultID, { model: resolved.ref })
+          : (yield* agents.select(Agent.defaultID)).info
+      if (!info) return yield* Effect.die("Profile compaction fixture agent missing")
+      const compaction = yield* SessionCompaction.Service
+      const inputID = SessionMessage.ID.create()
+      yield* (yield* Bus.Service).publish(SessionEvent.Compaction.Started, {
+        sessionID: session.id,
+        reason: "manual",
+        inputID,
+      })
+      const outcome = yield* compaction.compact({
+        reason: "manual",
+        inputID,
+        context: { ...loaded(session, messages), agent: { id: Agent.defaultID, info }, tools: stale },
+      })
+      expect(outcome.status).toBe("completed")
+      expect(requests).toHaveLength(1)
+      const text = requests[0]!.system.map((part) => part.text).join("\n")
+      expect(text).toContain(`COMMON SUMMARY.\n</acf-model>\n${mode === "named" ? "NAMED" : "SUMMARY"} ONLY.`)
+      expect(text).not.toContain(mode === "named" ? "SUMMARY ONLY." : "NAMED ONLY.")
+      expect(text).not.toContain('<acf-model ids="test/')
+      expect(requests[0]!.tools.some((entry) => entry.type === "tool" && entry.name === "lookup")).toBe(
+        mode === "named",
+      )
+      expect((yield* agents.resolve(Agent.defaultID, { unfiltered: true }))?.system).toBe(raw)
+    }),
+  )
 
 /** Stores messages as the session's history so far, ahead of anything published next. */
 const storeMessages = (sessionID: Session.ID, messages: readonly SessionMessage.Info[]) =>

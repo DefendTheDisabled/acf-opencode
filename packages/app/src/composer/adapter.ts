@@ -7,14 +7,16 @@ import type { SessionMessageHandoff } from "@/session/handoff"
 import type { ComposerStateTarget } from "./submission-state"
 import type { createComposerSubmission } from "./submission-state"
 import type { ComposerModelLabel } from "./model-label"
+import type { SavedAgentResult } from "@opencode/client/saved-agent"
 
 export type ComposerControls = {
   agents: {
-    available: { name: string; hidden?: boolean; mode: string }[]
+    available: { name: string; hidden?: boolean; mode: string; roleProfiles?: true }[]
     options: string[]
     current: string
     visible: boolean
     select: (name: string | undefined) => void
+    resolution?: SavedAgentResult<unknown>
   }
   model: {
     selection: ModelSelection

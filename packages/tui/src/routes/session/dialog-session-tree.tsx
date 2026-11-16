@@ -4,6 +4,7 @@ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { useBindings } from "@opentui/keymap/solid"
 import type { SessionInfo } from "@opencode/client"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
+import { sessionAgentLabel } from "@opencode/client/profile-selection"
 import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../../ui/dialog"
 import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
 import { useRoute, useRouteData } from "../../context/route"
@@ -197,8 +198,9 @@ export function foldTitle(fold: TreeFold) {
 }
 
 /** Root rows keep their title; descendants read `Agent: title`, as v2's subagent panel names them. */
-export function sessionTreeTitle(session: SessionInfo, depth: number) {
+export function sessionTreeTitle(session: SessionInfo, depth: number, identity?: string) {
   const title = withTimestampedFallback(session)
+  if (identity) return `${identity} — ${title}`
   if (depth === 0) return title
   const match = title.match(/@(\w+) subagent/)
   const agent = session.agent ?? match?.[1]
@@ -424,7 +426,15 @@ export function DialogSessionTree(
       Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - 13 - stampWidth() - badgeWidth,
     )
     const titles = rows.map(
-      (row) => row.prefix + (row.fold ? foldTitle(row.fold) : sessionTreeTitle(row.session, row.depth)),
+      (row) =>
+        row.prefix +
+        (row.fold
+          ? foldTitle(row.fold)
+          : sessionTreeTitle(
+              row.session,
+              row.depth,
+              sessionAgentLabel(data.location.agent.list(row.session.location), row.session, true),
+            )),
     )
     const key = [
       titleWidth,
@@ -651,7 +661,13 @@ export function DialogSessionTree(
   )
   const label = (sessionID: string) => {
     const session = data.session.get(sessionID)
-    return session ? sessionTreeTitle(session, depths().get(sessionID) ?? 1) : sessionID
+    return session
+      ? sessionTreeTitle(
+          session,
+          depths().get(sessionID) ?? 1,
+          sessionAgentLabel(data.location.agent.list(session.location), session, true),
+        )
+      : sessionID
   }
 
   const treeView = () => {

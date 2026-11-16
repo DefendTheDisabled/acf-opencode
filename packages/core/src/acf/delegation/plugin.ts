@@ -282,7 +282,7 @@ export const Plugin = {
       Effect.gen(function* () {
         const tool = event.tools[name]
         if (!tool) return
-        const selected = yield* agents.resolve(event.agent)
+        const selected = yield* agents.resolve(event.agent, { model: event.model, permissionsOnly: true })
         if (!selected) return
         const entries = (yield* agents.list())
           .filter(

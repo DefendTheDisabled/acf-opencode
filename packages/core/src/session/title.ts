@@ -17,6 +17,7 @@ import type { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionUsage } from "./usage.js"
 import { SessionStore } from "./store.js"
+import { ProfileAgent } from "../acf/profiles/agent.js"
 
 const MAX_LENGTH = 100
 const MAX_CONTEXT_LENGTH = 8_000
@@ -69,11 +70,13 @@ export const layer = Layer.effect(
             })
           : Effect.void,
       )
+      const agent =
+        input.agent.roleProfiles === true ? ProfileAgent.resolve(input.agent, input.model.ref).agent : input.agent
       const prepared = yield* context.request.title({
         session: input.session,
         agent: input.agent.id,
         model: input.model,
-        system: input.agent.system ? [SystemPart.make(input.agent.system)] : [],
+        system: agent.system ? [SystemPart.make(agent.system)] : [],
         messages: [Message.user(input.text)],
       })
       if (prepared.event.result !== undefined) return prepared.event.result

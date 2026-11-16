@@ -38,6 +38,9 @@ import { monoSnapshot } from "./mono"
 import { RunScrollbackStream } from "./scrollback.surface"
 import { resolveRunTheme, type RunTheme } from "./theme"
 import { modelInfo } from "./variant.shared"
+import { resolveSavedAgent, roleProfiles, savedAgentMessage } from "@opencode/client/saved-agent"
+import { agentIdentityLabel } from "@opencode/client/profile-selection"
+import { isExitCommand, isNewCommand } from "./prompt.shared"
 import { entrySplash } from "./splash"
 import { SEED_LAUNCH } from "../ui/one-cell-motion"
 import type {
@@ -99,6 +102,7 @@ type RunFooterOptions = {
   onAgentSelect?: (agent: string) => void
   onModelSelect?: (model: NonNullable<RunInput["model"]>) => CycleResult | void | Promise<CycleResult | void>
   onVariantSelect?: (variant: string | undefined) => CycleResult | void | Promise<CycleResult | void>
+  selectionProblem?: () => string | undefined
   onInterrupt?: () => void
   onBackground?: () => void
   onQueuedPromptAction?: (action: QueuedPromptAction, inboxID: string) => Promise<void>
@@ -109,6 +113,9 @@ type RunFooterOptions = {
 }
 
 export function resolveRunAgent(agents: RunAgent[], current: string | undefined) {
+  const saved = resolveSavedAgent({ catalog: agents, session: { agent: current }, interlink: false })
+  if (saved.state === "ready") return saved.agent
+  if (saved.state === "blocked") return
   const selectable = agents.filter((agent) => agent.mode !== "subagent" && !agent.hidden)
   if (current === undefined) return selectable.at(0)
   return selectable.find((agent) => agent.id === current)
@@ -274,6 +281,21 @@ export class RunFooter implements FooterApi {
     this.setCurrentAgentID = setCurrentAgentID
     this.currentAgent = () => {
       const agent = currentAgent()
+      const model = this.currentModel()
+      if (roleProfiles(this.agents()))
+        return (
+          agentIdentityLabel(
+            {
+              agent: agent?.id ?? selectedAgentID(),
+              model: model && { providerID: model.providerID, id: model.modelID },
+              sessionID: "",
+              projectID: "",
+            },
+            true,
+          ) ??
+          selectedAgentID() ??
+          "Default"
+        )
       if (agent) return agent.name
       const selected = selectedAgentID()
       return selected ? Locale.titlecase(selected) : "Default"
@@ -461,7 +483,9 @@ export class RunFooter implements FooterApi {
         .then(() =>
           this.scrollback.writeTurnSummary({
             agent,
-            model: current ? modelInfo(this.providers(), current).model : this.state().model,
+            model: current
+              ? modelInfo(this.providers(), current, roleProfiles(this.agents())).model
+              : this.state().model,
             duration: next.duration,
           }),
         )
@@ -797,6 +821,19 @@ export class RunFooter implements FooterApi {
   private handlePrompt = (input: RunPrompt): boolean => {
     if (this.isClosed) {
       return false
+    }
+
+    if (!isExitCommand(input.text) && !isNewCommand(input.text)) {
+      const saved = resolveSavedAgent({
+        catalog: this.agents(),
+        session: { agent: this.currentAgentID() },
+        interlink: false,
+      })
+      const problem = saved.state === "blocked" ? savedAgentMessage(saved) : this.options.selectionProblem?.()
+      if (problem) {
+        this.setNotice(problem)
+        return false
+      }
     }
 
     if (this.state().first) {

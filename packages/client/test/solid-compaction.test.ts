@@ -3,6 +3,57 @@ import { createRoot } from "solid-js"
 import { createData, type CreateDataInput } from "../src/solid"
 import { OpenCode, type OpenCodeEvent, type SessionInboxCompaction, type SessionInboxInfo } from "../src/promise"
 
+test.each([false, true])(
+  "native Compact keeps the saved ID while its catalog is unknown, later profiles=%p",
+  async (profiles) => {
+    const agents = Promise.withResolvers<Response>()
+    const requested = Promise.withResolvers<void>()
+    const saved = {
+      id: sessionID,
+      projectID: "project",
+      title: "Saved hidden role",
+      agent: "old",
+      model: { providerID: "demo", id: "model", variant: "high" },
+      location: { directory: "/project" },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 0, updated: 0 },
+    }
+    using fixture = setup(async (request) => {
+      const pathname = new URL(request.url).pathname
+      if (pathname === `/api/session/${sessionID}`) return Response.json({ data: saved })
+      if (pathname === "/api/agent") {
+        requested.resolve()
+        return agents.promise
+      }
+      return undefined
+    })
+    await fixture.data.session.sync(sessionID)
+    const loading = fixture.data.location.agent.sync({ directory: "/project" })
+    await requested.promise
+    expect(fixture.data.location.agent.list({ directory: "/project" })).toBeUndefined()
+    expect(fixture.data.session.get(sessionID)?.agent).toBe("old")
+    const compact = fixture.data.session.compact({ sessionID })
+    const proposed = fixture.data.session.pending.list(sessionID)[0]
+    fixture.response.resolve(Response.json({ data: item(proposed.id) }))
+    await compact
+    expect(fixture.calls).toEqual(["compact"])
+    expect(fixture.data.session.get(sessionID)?.agent).toBe("old")
+    agents.resolve(
+      Response.json({
+        location: { directory: "/project" },
+        data: [
+          { id: "build", mode: "primary", permissions: [], ...(profiles ? { roleProfiles: true } : {}) },
+          { id: "old", mode: "subagent", hidden: true, permissions: [], ...(profiles ? { roleProfiles: true } : {}) },
+        ],
+      }),
+    )
+    await loading
+    expect(fixture.calls).toEqual(["compact"])
+    expect(fixture.data.session.get(sessionID)?.agent).toBe("old")
+  },
+)
+
 test("admits compaction before model setup and serializes the following prompt", async () => {
   using fixture = setup()
   const compact = fixture.data.session.compact({ sessionID, model: { providerID: "demo", id: "model" } })

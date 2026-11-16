@@ -28,6 +28,7 @@ import type {
   RunProvider,
 } from "./types"
 import { matchMiniVerbosity, verbosityChange, verbosityLabel } from "./verbosity"
+import { profileAnnotation } from "@opencode/client/profile-selection"
 
 type PanelEntry = RunFooterMenuItem & {
   category: string
@@ -1111,6 +1112,7 @@ export function RunModelSelectBody(props: {
   theme: Accessor<RunFooterTheme>
   providers: Accessor<RunProvider[] | undefined>
   current: Accessor<RunInput["model"]>
+  agent?: Accessor<RunAgent | undefined>
   onClose: () => void
   onSelect: (model: NonNullable<RunInput["model"]>) => void
   mono?: boolean
@@ -1136,6 +1138,7 @@ export function RunModelSelectBody(props: {
               providerName: provider.name,
               category: provider.name,
               display: title,
+              description: profileAnnotation(props.agent?.(), { providerID: provider.id, id: modelID }),
               footer,
               footerTone: current ? ("selection" as const) : undefined,
               keywords: `${provider.id} ${provider.name} ${modelID} ${title} ${footer ?? ""}`,

@@ -237,6 +237,40 @@ const withDir = <A, E, R>(body: (dir: string) => Effect.Effect<A, E, R>) =>
   ).pipe(Effect.flatMap((dir) => body(dir.path)))
 
 describe("ACF delegation governance", () => {
+  it.live("the caller catalog uses each actual context/compaction/generate event model, not the agent default", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const agents = yield* Agent.Service.pipe(Effect.provide(setup.scoped))
+        yield* agents.transform((editor) => {
+          Agent.profiles(editor, { enabled: true })
+          editor.update(Agent.defaultID, (agent) => {
+            agent.model = ref("test/parent")
+            agent.modelPermissions = { "test/override": [{ action: "subagent", resource: "profiled", effect: "deny" }] }
+          })
+        })
+        const hooks = yield* PluginHooks.Service.pipe(Effect.provide(setup.scoped))
+        for (const kind of ["context", "compaction", "generate"] as const) {
+          for (const [model, visible] of [
+            ["test/parent", true],
+            ["test/override", false],
+          ] as const) {
+            const event = yield* hooks.trigger("session", kind, {
+              sessionID: setup.root.id,
+              agent: Agent.defaultID,
+              model: ref(model),
+              system: [],
+              messages: [],
+              options: {},
+              tools: { [SubagentTool.name]: { description: "native", input: {} } },
+            })
+            expect(event.tools[SubagentTool.name]?.description.includes("- profiled:")).toBe(visible)
+          }
+        }
+      }),
+    ),
+  )
+
   it.live("adapts the subagent tool: schema, description and per-request catalog (T-12, T-15)", () =>
     withDir((dir) =>
       Effect.gen(function* () {

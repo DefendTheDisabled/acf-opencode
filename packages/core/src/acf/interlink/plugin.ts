@@ -3,11 +3,12 @@ export * as AcfInterlinkPlugin from "./plugin.js"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Tool as ToolSchema } from "@opencode/schema/tool"
-import { Effect, Schema, Scope } from "effect"
+import { Cause, Effect, Schema, Scope, Stream } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
+import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { FileAccess } from "../../file-access.js"
@@ -15,6 +16,7 @@ import { Location } from "../../location.js"
 import { Model } from "../../model.js"
 import { AbsolutePath } from "../../schema.js"
 import { Permission } from "../../permission.js"
+import { SessionEvent } from "../../session/event.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
 import { Wildcard } from "../../util/wildcard.js"
@@ -22,6 +24,7 @@ import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { InterlinkLimits } from "./limits.js"
 import { InterlinkMarker } from "./marker.js"
+import { InterlinkReads } from "./reads.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
@@ -443,7 +446,7 @@ export const Plugin = {
       const where = Location.Ref.make({ directory: AbsolutePath.make(path.resolve(match.directory)) })
       const agentID = Agent.ID.make(input.agent)
       const read = yield* service
-        .catalog(where, agentID, input.model_profile)
+        .catalog(where, agentID, input.model_profile, input.model)
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       // 2.1: no session is started in a project where Interlink is off, read before any ask (as for a recipient).
       if (!read.on) return yield* fail(InterlinkText.refusal.projectOff(match.project.name ?? match.project.id))
@@ -483,7 +486,7 @@ export const Plugin = {
       })
       const now = asked
         ? yield* service
-            .catalog(where, agentID, input.model_profile)
+            .catalog(where, agentID, input.model_profile, input.model)
             .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         : read
       if (asked) {
@@ -906,7 +909,7 @@ export const Plugin = {
         }
         const tool = event.tools[InterlinkText.name]
         if (!tool) return
-        const selected = yield* agents.resolve(event.agent)
+        const selected = yield* agents.resolve(event.agent, { model: event.model, permissionsOnly: true })
         if (!selected) return
         const entries = (yield* agents.list())
           .filter(
@@ -927,5 +930,32 @@ export const Plugin = {
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)
     yield* ctx.session.hook("generate", hook)
+
+    /**
+     * 2.7 for a model switch (C-3; ISC 548 condition 6, ISC 551 C1): a holder's switch can take away the tool its next
+     * turn is offered, so the tasks it holds close as after an agent switch. Watched in this Location's own scope: the
+     * native Bus delivers a session event to this subscription only when this Location owns the session at
+     * publication, and only while this Location is loaded, so nothing is loaded or looked up for it and the event needs
+     * no location of its own. Before anything is read, it stops unless Interlink is on here and an agent here has a
+     * model rule concerning Interlink, both in memory; only then does the reply-tool check read anything.
+     */
+    yield* (yield* Bus.Service).subscribe(SessionEvent.ModelSelected).pipe(
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          if (!state.on) return
+          if (!(yield* agents.list()).some((agent) => InterlinkReads.modelRuled(agent))) return
+          yield* service.replyTool(event.data.sessionID)
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.logError("Interlink model-switch check failed", { sessionID: event.data.sessionID }).pipe(
+                  Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                ),
+          ),
+        ),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
   }),
 }

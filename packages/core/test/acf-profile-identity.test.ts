@@ -1,6 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Effect, Equal, Exit, Option, RcMap } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -19,6 +19,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStore } from "@opencode/core/session/store"
 import { ProfileIdentity } from "@opencode/core/acf/profiles/identity"
+import { ProfileSystem } from "@opencode/core/acf/profiles/system"
 import { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { Tool } from "@opencode/schema/tool"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -48,9 +49,9 @@ const config = {
   },
 }
 
-const project = Effect.fn("ProfileIdentityTest.project")(function* () {
+const project = Effect.fn("ProfileIdentityTest.project")(function* (configuration: unknown = config) {
   const directory = yield* tmpdirScoped()
-  yield* Effect.promise(() => fs.writeFile(path.join(directory.path, "opencode.json"), JSON.stringify(config)))
+  yield* Effect.promise(() => fs.writeFile(path.join(directory.path, "opencode.json"), JSON.stringify(configuration)))
   const location = Location.Ref.make({ directory: AbsolutePath.make(directory.path) })
   const sessions = yield* Session.Service
   const session = yield* sessions.create({ location, agent: id, model: ref("test/two#low") })
@@ -95,6 +96,41 @@ const issuer = Effect.fn("ProfileIdentityTest.issuer")(function* (
 })
 
 describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder graph", () => {
+  it.live("flag-on config loading receives a non-empty model catalog through the actual plugin graph", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      yield* Effect.promise(() =>
+        fs.writeFile(
+          path.join(directory.path, "opencode.json"),
+          JSON.stringify({
+            experimental: { acf_role_profiles: true },
+            providers: { test: { models: { one: {} } } },
+            agents: {
+              profiled: {
+                model: "test/one",
+                system: 'Common role.\n<acf-model ids="test/one">\nKnown model.\n</acf-model>\n',
+              },
+            },
+          }),
+        ),
+      )
+      const spy = spyOn(ProfileSystem, "compile")
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+      const locations = yield* LocationServiceMap.Service
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* plugins.awaitActivation
+        const agents = yield* Agent.Service
+        expect((yield* agents.get(id))?.roleProfiles).toBe(true)
+        const load = spy.mock.calls.find(
+          (call) => call[1] === undefined && call[2]?.source?.includes("agents.profiled.system"),
+        )
+        expect(load).toBeDefined()
+        expect(load?.[2]?.models?.size).toBeGreaterThan(0)
+        expect(load?.[2]?.models?.has("test/one")).toBe(true)
+      }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory.path) }))))
+    }),
+  )
   it.live("cold passive reads/catalogs never boot or confuse cold with unprofiled", () =>
     Effect.gen(function* () {
       const fixture = yield* project()
@@ -155,6 +191,40 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
     }),
   )
 
+  for (const activate of [false, true]) {
+    it.live(`P-3 reads an explicit different target from the caller's Location (activate:${activate})`, () =>
+      Effect.gen(function* () {
+        const target = yield* project()
+        const caller = yield* project()
+        const locations = yield* LocationServiceMap.Service
+        yield* populate().pipe(Effect.provide(locations.get(target.location)))
+        yield* Effect.gen(function* () {
+          yield* populate()
+          const agents = yield* Agent.Service
+          yield* agents.transform((editor) =>
+            editor.update(id, (agent) => {
+              agent.modelProfiles = [
+                { alias: "caller-only", model: ref("test/two#high") },
+                { alias: "two", model: ref("test/one#high") },
+              ]
+            }),
+          )
+          const catalog = yield* ProfileIdentity.catalog(id, {
+            location: target.location,
+            activate,
+            profile: activate ? "two" : undefined,
+          })
+          expect(catalog.state).toBe("ready")
+          if (catalog.state !== "ready") return
+          expect(catalog.profiles.map((item) => item.alias)).toEqual(["one", "two"])
+          expect(catalog.default).toEqual(ref("test/one#high"))
+          expect(catalog.selection).toEqual(activate ? ref("test/two#max") : undefined)
+          expect((yield* agents.get(id))?.modelProfiles?.map((item) => item.alias)).toEqual(["caller-only", "two"])
+        }).pipe(Effect.provide(locations.get(caller.location)))
+      }),
+    )
+  }
+
   it.live("pending activation is unavailable rather than an empty authoritative list", () =>
     Effect.gen(function* () {
       const fixture = yield* project()
@@ -167,6 +237,37 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
         expect(value.profile).toEqual({ state: "unknown", reason: "catalog-unavailable" })
         expect(yield* ProfileIdentity.catalog(id)).toEqual({ state: "unavailable", reason: "catalog-unavailable" })
         yield* release
+      }).pipe(Effect.provide(locations.get(fixture.location)))
+    }),
+  )
+
+  it.live("a loaded and activated project with incomplete source evidence refuses P-2/P-3, not native work", () =>
+    Effect.gen(function* () {
+      const fixture = yield* project({ ...config, plugins: [" "] })
+      const locations = yield* LocationServiceMap.Service
+      const sessions = yield* Session.Service
+      yield* Effect.gen(function* () {
+        yield* populate()
+        const plugins = yield* Plugin.Service
+        // Readiness has completed, but the real config-source scan cannot establish loss-free evidence.
+        yield* plugins.awaitActivation
+        expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(fixture.location))).toBe(true)
+        expect(plugins.contextInventory?.().complete).toBe(false)
+        expect(plugins.contextInventory?.().reason).toBe("Configured plugin target is empty")
+        const agents = yield* Agent.Service
+        expect((yield* agents.get(id))?.modelProfiles?.map((item) => item.alias)).toEqual(["one", "two"])
+        expect((yield* ProfileIdentity.read(fixture.session.id)).profile).toEqual({
+          state: "unknown",
+          reason: "catalog-unavailable",
+        })
+        for (const activate of [false, true])
+          expect(yield* ProfileIdentity.catalog(id, { activate })).toEqual({
+            state: "unavailable",
+            reason: "catalog-unavailable",
+          })
+        yield* sessions.switchModel({ sessionID: fixture.session.id, model: ref("test/one#high") })
+        expect((yield* sessions.get(fixture.session.id)).model).toEqual(ref("test/one#high"))
+        expect(yield* agents.get(id)).toBeDefined()
       }).pipe(Effect.provide(locations.get(fixture.location)))
     }),
   )
@@ -237,6 +338,39 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
       }).pipe(Effect.provide(locations.get(fixture.location)))
     }),
   )
+
+  for (const profile of [undefined, "b"]) {
+    it.live(
+      `active P-3 refuses a colliding ${profile === undefined ? "default" : "named alias"} with CatalogError`,
+      () =>
+        Effect.gen(function* () {
+          const fixture = yield* project()
+          const locations = yield* LocationServiceMap.Service
+          yield* Effect.gen(function* () {
+            yield* populate()
+            const agents = yield* Agent.Service
+            yield* agents.transform((editor) =>
+              editor.update(id, (agent) => {
+                agent.modelProfiles = [
+                  { alias: "a", model: ref("test/one#high") },
+                  { alias: "b", model: ref("test/one#max") },
+                  { alias: "safe", model: ref("test/two#max") },
+                ]
+              }),
+            )
+            const valid = yield* ProfileIdentity.catalog(id, { activate: true, profile: "safe" })
+            expect(valid.state === "ready" ? valid.selection : undefined).toEqual(ref("test/two#max"))
+            const result = yield* ProfileIdentity.catalog(id, { activate: true, profile }).pipe(Effect.exit)
+            expect(Exit.isFailure(result)).toBe(true)
+            expect(Option.getOrUndefined(Exit.findErrorOption(result))).toBeInstanceOf(ProfileIdentity.CatalogError)
+            expect(Exit.isFailure(result) ? result.cause.toString() : "").toContain(
+              "Ambiguous model profile for test/one",
+            )
+            expect((yield* agents.get(id))?.modelProfiles).toHaveLength(3)
+          }).pipe(Effect.provide(locations.get(fixture.location)))
+        }),
+    )
+  }
 
   it.live("active P-3 resolves the normalized list, exact alias and supported variant", () =>
     Effect.gen(function* () {

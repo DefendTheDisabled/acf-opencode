@@ -12,6 +12,29 @@ function runPromptQueue(input: Omit<QueueInput, "admit" | "settle"> & Partial<Pi
 }
 
 describe("run runtime queue", () => {
+  test("a known missing saved identity refuses input without a later automatic replay", async () => {
+    const ui = createFooterApiFixture()
+    const calls: string[] = []
+    let problem: string | undefined = "Agent not found: old"
+    const task = runPromptQueue({
+      footer: ui.api,
+      initialInput: "initial draft",
+      selectionProblem: () => problem,
+      run: async (input) => void calls.push(input.text),
+      admit: async () => void calls.push("admit"),
+    })
+    ui.submit("entered draft")
+    expect(calls).toEqual([])
+    problem = undefined
+    await Promise.resolve()
+    expect(calls).toEqual([])
+    ui.api.close()
+    await task
+    expect(ui.events).toContainEqual({
+      type: "stream.patch",
+      patch: { status: "Agent not found: old" },
+    })
+  })
   test("ignores empty prompts", async () => {
     const ui = createFooterApiFixture()
     let calls = 0

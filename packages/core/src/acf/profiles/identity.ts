@@ -77,7 +77,7 @@ const stored = Effect.fn("ProfileIdentity.stored")(function* (sessionID: Session
 })
 
 /** Native catalog selection only: no provider construction, serving resolution, credential or package loading. */
-const selected = Effect.fn("ProfileIdentity.selected")(function* (agent: Agent.Info, models: Model.Interface) {
+export const selected = Effect.fn("ProfileIdentity.selected")(function* (agent: Agent.Info, models: Model.Interface) {
   const available = yield* models.available()
   const preferred =
     agent.model &&
@@ -115,9 +115,10 @@ export const read = Effect.fn("ProfileIdentity.read")(function* (sessionID: Sess
   } satisfies AcfAgentIdentity.Info
 })
 
-/** Native tool execute entry, before any ask/wait. Streamed is NOT completed: tools are still settling. */
-export const forCall = Effect.fn("ProfileIdentity.forCall")(function* (context: Tool.Context) {
-  const value = yield* stored(context.sessionID)
+/** Header only. Native accepted tool execution is the precondition; streamed alone is not authentication. */
+export const issuing = Effect.fn("ProfileIdentity.issuing")(function* (
+  context: Pick<Tool.Context, "sessionID" | "messageID" | "agent">,
+) {
   const database = yield* Database.Service
   const row = yield* database.db
     .select({
@@ -157,6 +158,13 @@ export const forCall = Effect.fn("ProfileIdentity.forCall")(function* (context: 
       sessionID: context.sessionID,
       message: "Missing or conflicting accepted issuing-assistant evidence",
     })
+  return { agent: evidence.agent, model: copy(evidence.model) }
+})
+
+/** Native tool execute entry, before any ask/wait. Streamed is NOT completed: tools are still settling. */
+export const forCall = Effect.fn("ProfileIdentity.forCall")(function* (context: Tool.Context) {
+  const value = yield* stored(context.sessionID)
+  const evidence = yield* issuing(context)
   const location = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
   const agents = Option.getOrUndefined(yield* Effect.serviceOption(Agent.Service))
   const agent =

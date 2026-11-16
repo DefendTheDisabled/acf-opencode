@@ -23,6 +23,8 @@
     "./solid": "./src/solid/index.ts",
     "./snapshot-notices": "./src/snapshot-notices.ts",
     "./message-order": "./src/message-order.ts",
+    "./saved-agent": "./src/saved-agent.ts",
+    "./profile-selection": "./src/profile-selection.ts",
     "./effect": "./src/effect/index.ts",
     "./effect/api": "./src/effect/api.ts",
     "./effect/service": "./src/effect/service.ts",
