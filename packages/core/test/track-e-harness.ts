@@ -412,8 +412,8 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
   /** CP-083: opt-in real shell and delegation hooks; historical probes retain their default tool registration. */
   readonly shell?: boolean
   readonly retry?: ReadonlyArray<number>
-  /** CP-ocp-111: opt-in enabled Interlink service in the graph (its plugin is not registered). */
-  readonly interlink?: boolean
+  /** CP-ocp-111: opt-in enabled Interlink service in the graph (its plugin is not registered), with optional settings. */
+  readonly interlink?: boolean | Partial<AcfInterlink.Settings>
 }) {
   const scope = yield* Scope.make()
   yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
@@ -467,7 +467,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
     ...(input.interlink ? [AcfInterlink.node] : []),
   ])
   const replacements: LayerNode.Replacements = [
-    ...(input.interlink ? [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true }))] : []),
+    ...(input.interlink ? [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true, ...(input.interlink === true ? {} : input.interlink) }))] : []),
     ...(input.db === undefined ? [] : [Database.node.replace(Database.configured({ path: input.db }))]),
     Global.node.replace(input.global),
     offlineModels,
@@ -698,7 +698,7 @@ export const newWorld = Effect.fn("TrackE.world")(function* (input: {
   readonly agents?: ReadonlyArray<AgentSpec>
   readonly shell?: boolean
   readonly retry?: ReadonlyArray<number>
-  readonly interlink?: boolean
+  readonly interlink?: boolean | Partial<AcfInterlink.Settings>
 }) {
   const dir = input.dir ?? (yield* newDir()).path
   yield* writeConfig(dir, input.config)

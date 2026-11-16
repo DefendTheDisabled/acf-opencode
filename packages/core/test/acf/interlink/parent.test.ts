@@ -2,6 +2,7 @@
 // P3 the send bound and the wake rule, P5 notices, P6 restart, P7 do no harm, P8 text. The run-level proof (P4) is in
 // track-e-cp111.test.ts. Every case has a confusable control.
 import path from "path"
+import fs from "node:fs/promises"
 import { beforeEach, describe, expect } from "bun:test"
 import { and, eq, sql } from "drizzle-orm"
 import { Deferred, Effect, Fiber } from "effect"
@@ -21,6 +22,8 @@ import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Project } from "@opencode/core/project"
+import { RelativePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -28,6 +31,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Tool } from "@opencode/core/tool"
+import { initGit } from "../../fixture/git"
 import {
   asked,
   call,
@@ -637,6 +641,51 @@ describe("CP-ocp-111 P2: the send", () => {
             expect(ok(result)).toBe(!changed)
             if (changed) expect(text(result)).toContain(InterlinkText.refusal.changed)
             expect(yield* rowsFrom(partner.session.id)).toHaveLength(changed ? 1 : 2)
+          }),
+        ),
+    )
+
+  // Associate-GPT's CP-111 audit, Q2 (C111-C-S02): a child is created in its parent's Location, but a session can move
+  // later. Native `Moved` projection (`session/projector.ts:588-603`) moves the parent to another Location of the same
+  // project, leaving the child where it was and its `parentID` unchanged, so the two can have different switches.
+  for (const on of [false, true])
+    enabled.live(
+      `a parent moved to a Location ${on ? "with Interlink on: sent (control)" : "with Interlink off, the sender's still on: refused"}`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            // A nested Location in one Git project, not two unrelated projects.
+            yield* Effect.promise(() => initGit(dir))
+            const nested = path.join(dir, "nested")
+            yield* Effect.promise(() => fs.mkdir(nested))
+            const where = yield* location(dir, config())
+            const destination = yield* location(nested, config({ on }))
+            const principal = yield* party(where, "principal")
+            const partner = yield* child(principal, "partner")
+            const project = yield* Project.Service.use((projects) => projects.resolve(destination.directory))
+            yield* Bus.Service.use((bus) =>
+              bus.publish(SessionEvent.Moved, {
+                sessionID: principal.session.id,
+                projectID: project.id,
+                location: destination,
+                subpath: RelativePath.make(
+                  path.relative(project.directory, destination.directory).replaceAll("\\", "/"),
+                ),
+              }),
+            )
+            const service = yield* AcfInterlink.Service
+            const parent = (yield* service.session(principal.session.id))!
+            const sender = (yield* service.session(partner.session.id))!
+            expect(parent.location.directory).toBe(destination.directory)
+            expect(sender.location.directory).toBe(where.directory)
+            expect(sender.parentID).toBe(parent.id)
+            expect(sender.projectID).toBe(parent.projectID)
+            expect(yield* service.on(sender)).toBe(true)
+            expect(yield* service.on(parent)).toBe(on)
+            const result = yield* send(partner, "to a moved parent")
+            expect(ok(result)).toBe(on)
+            if (!on) expect(text(result)).toContain(InterlinkText.refusal.off(parent.id))
+            expect(yield* rowsFrom(partner.session.id)).toHaveLength(on ? 1 : 0)
           }),
         ),
     )
