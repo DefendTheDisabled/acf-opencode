@@ -5508,12 +5508,6 @@ export type McpClientTokenInput = ExperimentalMcpClientTokenInput
 /** @deprecated Use `ExperimentalMcpClientTokenOutput`. Removed in the next minor. */
 export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
 
-/** @deprecated Use `ExperimentalInterlinkViewInput`. Removed in the next minor. */
-export type InterlinkViewInput = ExperimentalInterlinkViewInput
-
-/** @deprecated Use `ExperimentalInterlinkViewOutput`. Removed in the next minor. */
-export type InterlinkViewOutput = ExperimentalInterlinkViewOutput
-
 /** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
 export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput
 

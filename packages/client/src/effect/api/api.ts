@@ -3445,15 +3445,6 @@ export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
 /** @deprecated Use `ExperimentalMcpClientTokenOperation`. Removed in the next minor. */
 export type McpClientTokenOperation<E = never> = ExperimentalMcpClientTokenOperation<E>
 
-/** @deprecated Use `ExperimentalInterlinkViewInput`. Removed in the next minor. */
-export type InterlinkViewInput = ExperimentalInterlinkViewInput
-
-/** @deprecated Use `ExperimentalInterlinkViewOutput`. Removed in the next minor. */
-export type InterlinkViewOutput = ExperimentalInterlinkViewOutput
-
-/** @deprecated Use `ExperimentalInterlinkViewOperation`. Removed in the next minor. */
-export type InterlinkViewOperation<E = never> = ExperimentalInterlinkViewOperation<E>
-
 /** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
 export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput
 
@@ -3529,9 +3520,6 @@ export type GenerateApi<E = never> = ExperimentalGenerateApi<E>
 /** @deprecated Use `ExperimentalVoiceApi`. Removed in the next minor. */
 export type VoiceApi<E = never> = ExperimentalVoiceApi<E>
 
-/** @deprecated Use `ExperimentalInterlinkApi`. Removed in the next minor. */
-export type InterlinkApi<E = never> = ExperimentalInterlinkApi<E>
-
 /** @deprecated Use `ExperimentalMigrationApi`. Removed in the next minor. */
 export type MigrationApi<E = never> = ExperimentalMigrationApi<E>
 
@@ -3599,12 +3587,6 @@ export interface AppApi<E = never> {
 
     /** @deprecated Use `client.experimental.voice.session`. Removed in the next minor. */
     readonly session: ExperimentalVoiceSessionOperation<E>
-  }
-
-  /** @deprecated Use `client.experimental.interlink`. Removed in the next minor. */
-  readonly interlink: {
-    /** @deprecated Use `client.experimental.interlink.view`. Removed in the next minor. */
-    readonly view: ExperimentalInterlinkViewOperation<E>
   }
 
   /** @deprecated Use `client.experimental.migration`. Removed in the next minor. */

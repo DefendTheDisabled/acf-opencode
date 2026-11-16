@@ -2144,11 +2144,6 @@ const adaptClient = (raw: RawClient) => {
         token: client.experimental.mcp.client.token,
       },
     },
-    /** @deprecated Use `client.experimental.interlink`. Removed in the next minor. */
-    interlink: {
-      /** @deprecated Use `client.experimental.interlink.view`. Removed in the next minor. */
-      view: client.experimental.interlink.view,
-    },
     permission: {
       ...client.permission,
       /** @deprecated Use `client.experimental.permission.temporary`. Removed in the next minor. */

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { compile } from "@opencode/httpapi-codegen"
 import {
   ClientApi,
+  clientAlias,
   clientNamespace,
   effectOmitEndpoints,
   groupNames,
@@ -14,7 +15,9 @@ import { OpenCode as PromiseOpenCode } from "../src/promise/index"
 
 // The pre-experimental paths stay until the next minor.
 const aliases = (omitEndpoints: ReadonlySet<string>) =>
-  compile(ClientApi, { groupNames, omitEndpoints, namespace: clientNamespace, aliases: true }).aliases ?? []
+  compile(ClientApi, { groupNames, omitEndpoints, namespace: clientNamespace, aliases: true }).aliases?.filter(
+    clientAlias,
+  ) ?? []
 
 const at = (root: unknown, path: ReadonlyArray<string>) =>
   path.reduce<unknown>((parent, key) => (parent as Record<string, unknown> | undefined)?.[key], root)
@@ -31,6 +34,21 @@ const expectSameFunctions = (client: unknown, list: ReturnType<typeof aliases>) 
 
 test("every Promise client alias is the same function as its client.experimental path", () => {
   expectSameFunctions(PromiseOpenCode.make({ baseUrl: "http://localhost:3000" }), aliases(promiseOmitEndpoints))
+})
+
+test("the new Interlink view has an experimental path, not an invented pre-namespace alias", async () => {
+  const promise = PromiseOpenCode.make({ baseUrl: "http://localhost:3000" })
+  expect(promise.experimental.interlink.view).toBeFunction()
+  expect("interlink" in promise).toBe(false)
+  const effect = await EffectOpenCode.make({ baseUrl: "http://localhost:3000" }).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make(() => Effect.die("unused")),
+    ),
+    Effect.runPromise,
+  )
+  expect(effect.experimental.interlink.view).toBeFunction()
+  expect("interlink" in effect).toBe(false)
 })
 
 test("every Effect client alias is the same function as its client.experimental path", async () => {
