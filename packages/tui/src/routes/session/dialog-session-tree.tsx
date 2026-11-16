@@ -533,9 +533,12 @@ export function DialogSessionTree(
   const note = createMemo(() => {
     const value = load()
     if (value.state === "loading") return "Loading the family…"
-    if (value.failed > 0) return `${value.failed} session${value.failed === 1 ? "" : "s"} could not be loaded`
-    if (value.truncated) return `Stopped after ${FAMILY_LIMIT} sessions; some are not shown`
-    return undefined
+    return (
+      [
+        ...(value.failed > 0 ? [`${value.failed} session${value.failed === 1 ? "" : "s"} could not be loaded`] : []),
+        ...(value.truncated ? [`Load limit reached (${FAMILY_LIMIT})`] : []),
+      ].join("\n") || undefined
+    )
   })
 
   // CP-ocp-101: the window's views. Each view is its own list, mounted only while shown, so only its keys are live;
