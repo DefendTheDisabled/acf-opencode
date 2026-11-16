@@ -9,6 +9,7 @@ import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Agent } from "@opencode/core/agent"
 import { Location } from "@opencode/core/location"
+import { Plugin } from "@opencode/core/plugin/service"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import {
@@ -128,6 +129,79 @@ describe("CP-ocp-103: a session with no stored agent is judged as its project's 
       ),
     ),
   )
+
+  // ISC 767 (re-audit of 51e9): with no stored agent and no agent read, an unset agent was taken as already judged.
+  enabled.live("session_status hides a loaded session that runs as no agent; an explicit one beside it is listed", () =>
+    withDir((dir) =>
+      withDir((other) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, config("allowed"))
+          const caller = yield* party(where, "principal")
+          // A second, loaded project where no agent is selectable, so native `Agent.select` resolves no default.
+          const far = yield* location(other, config("allowed"))
+          const sessions = yield* Session.Service
+          const none = yield* sessions.create({ location: far, model: ref("test/parent") })
+          const explicit = yield* sessions.create({
+            location: far,
+            agent: Agent.ID.make("allowed"),
+            model: ref("test/parent"),
+          })
+          const agents = yield* Agent.Service.pipe(Effect.provide(yield* scope(none)))
+          yield* agents.transform((editor) => {
+            for (const entry of editor.list()) editor.update(entry.id, (info) => void (info.mode = "subagent"))
+          })
+          const service = yield* AcfInterlink.Service
+          expect(yield* service.live(none)).toBe(true)
+          expect(yield* service.agentOf(none)).toBeUndefined()
+          const active = text(yield* call(caller, "session_status", { mode: "active" }))
+          expect(active).not.toContain(none.id)
+          expect(active).toContain(explicit.id)
+          const named = text(
+            yield* call(caller, "session_status", { mode: "session", sessionIDs: [none.id, explicit.id] }),
+          )
+          expect(named).toContain(`${none.id}: not visible`)
+          expect(named).not.toContain(`${explicit.id}: not visible`)
+        }),
+      ),
+    ),
+  )
+
+  // ISC 767: an incomplete plugin catalog makes the identity read return stored facts with no agent; the session still
+  // runs as its project's default, which is what is judged.
+  for (const runsAs of ["denied", "allowed"])
+    enabled.live(`session_status with an incomplete catalog judges the native default: default ${runsAs}`, () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, config(runsAs))
+          const caller = yield* party(where, "principal")
+          const target = yield* unset(where, runsAs)
+          const plugins = yield* Plugin.Service.pipe(Effect.provide(target.scoped))
+          const original = plugins.contextInventory!
+          const mutable = plugins as { contextInventory?: typeof original }
+          mutable.contextInventory = () => ({ ...original(), complete: false })
+          yield* Effect.gen(function* () {
+            const service = yield* AcfInterlink.Service
+            // The read no longer names the agent; native selection still does.
+            const read = yield* service.identify(target.session).pipe(Effect.option)
+            expect(read._tag === "Some" ? read.value.identity.agentID : undefined).toBeUndefined()
+            expect(yield* service.agentOf(target.session)).toBe(Agent.ID.make(runsAs))
+            const active = text(yield* call(caller, "session_status", { mode: "active" }))
+            expect(active.includes(target.session.id)).toBe(runsAs === "allowed")
+            const named = text(
+              yield* call(caller, "session_status", { mode: "session", sessionIDs: [target.session.id] }),
+            )
+            expect(named.includes(`${target.session.id}: not visible`)).toBe(runsAs === "denied")
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                mutable.contextInventory = original
+              }),
+            ),
+          )
+          expect(plugins.contextInventory!().complete).toBe(true)
+        }),
+      ),
+    )
 
   const limited = withSettings({ pairLimit: 1 })
 

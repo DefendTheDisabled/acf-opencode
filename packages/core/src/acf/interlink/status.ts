@@ -41,9 +41,15 @@ const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, call
   const read = yield* service.identify(session).pipe(Effect.option)
   const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
   const known = identity.profile.state === "known" ? identity.profile : undefined
-  // Already judged above on the same bare agent when no profile is known; otherwise judge what a send would assert.
-  if ((identity.agentID !== session.agent || known !== undefined) && !(yield* caller.visible(identity.agentID, known)))
-    return undefined
+  // The agent it runs as: the read's, else (an unread or incomplete catalog) its project's default, resolved natively in
+  // its own Location (already loaded here); undefined when none resolves or the read fails, which `visible` refuses.
+  const agent =
+    identity.agentID ??
+    (yield* service.agentOf(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))))
+  // Already judged above only for the same stored bare agent with no profile known; otherwise judge what a send would
+  // assert. An unset agent is never taken as judged.
+  const judged = session.agent !== undefined && agent === session.agent && known === undefined
+  if (!judged && !(yield* caller.visible(agent, known))) return undefined
   // 2.1: a loaded Location with Interlink off; its sessions are not recipients.
   return { identity, cold: false, off: read._tag === "Some" && !read.value.on }
 })
