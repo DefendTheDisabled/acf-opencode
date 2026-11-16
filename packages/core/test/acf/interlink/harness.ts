@@ -45,6 +45,8 @@ export const ref = (input: string) => Model.Ref.parse(input)
  */
 export const execution = {
   running: new Set<string>(),
+  /** Sessions the fake executor reports as stopping (an interrupt under way); CP-ocp-111's wake rule reads it. */
+  stopping: new Set<string>(),
   wakes: [] as string[],
   interrupts: [] as { readonly sessionID: string; readonly resume: boolean }[],
   hold: undefined as Deferred.Deferred<void> | undefined,
@@ -57,7 +59,7 @@ const executionNode = makeGlobalNode({
     SessionExecution.Service.of({
       active: Effect.sync(() => new Set([...execution.running].map((id) => Session.ID.make(id)))),
       isActive: (sessionID) => Effect.sync(() => execution.running.has(sessionID)),
-      isStopping: () => Effect.succeed(false),
+      isStopping: (sessionID) => Effect.sync(() => execution.stopping.has(sessionID)),
       closing: () => Effect.succeed(Effect.void),
       resume: () => Effect.void,
       wake: (sessionID) =>
@@ -110,6 +112,8 @@ export const withSettings = (settings: Partial<AcfInterlink.Settings>) =>
 
 /** Rows the native session list returned to its callers, by call: the native row budget, not only what is shown. */
 export const listed: { readonly input: SessionStore.ListInput | undefined; readonly rows: number }[] = []
+/** Every primary-key session read, by session (CP-ocp-111 P7's read counts). */
+export const gotten: string[] = []
 const spiedStore = SessionStore.node.mapLayer((layer) =>
   Layer.effect(
     SessionStore.Service,
@@ -117,6 +121,7 @@ const spiedStore = SessionStore.node.mapLayer((layer) =>
       const real = yield* SessionStore.Service
       return SessionStore.Service.of({
         ...real,
+        get: (sessionID) => real.get(sessionID).pipe(Effect.tap(() => Effect.sync(() => gotten.push(sessionID)))),
         list: (input) =>
           real.list(input).pipe(Effect.tap((rows) => Effect.sync(() => listed.push({ input, rows: rows.length })))),
       })
@@ -218,7 +223,7 @@ let calls = 0
 /** Calls an Interlink tool as the party's agent, from a fresh issuing response unless one is given. */
 export const call = Effect.fn("InterlinkTest.call")(function* (
   from: Party,
-  name: "interlink" | "session_status",
+  name: "interlink" | "session_status" | "interlink_parent",
   input: Record<string, unknown>,
   options: { readonly messageID?: SessionMessage.ID; readonly id?: string } = {},
 ) {

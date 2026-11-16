@@ -54,6 +54,7 @@ import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { FSUtil } from "@opencode/util/fs-util"
 import { AcfDelegation } from "@opencode/core/acf/delegation/plugin"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Location } from "@opencode/core/location"
 import { Instance } from "@opencode/core/instance"
@@ -385,6 +386,8 @@ export interface Runtime {
   readonly database: Database.Interface
   readonly store: SessionStore.Interface
   readonly subagents: SubagentJob.Interface
+  /** CP-ocp-111: the enabled Interlink service, when the runtime was built with `interlink`. */
+  readonly interlink?: AcfInterlink.Interface
   readonly close: Effect.Effect<void>
 }
 
@@ -409,6 +412,8 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
   /** CP-083: opt-in real shell and delegation hooks; historical probes retain their default tool registration. */
   readonly shell?: boolean
   readonly retry?: ReadonlyArray<number>
+  /** CP-ocp-111: opt-in enabled Interlink service in the graph (its plugin is not registered). */
+  readonly interlink?: boolean
 }) {
   const scope = yield* Scope.make()
   yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
@@ -459,8 +464,10 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
     LocationServiceMap.node,
     SessionRestart.node,
     SubagentJob.node,
+    ...(input.interlink ? [AcfInterlink.node] : []),
   ])
   const replacements: LayerNode.Replacements = [
+    ...(input.interlink ? [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true }))] : []),
     ...(input.db === undefined ? [] : [Database.node.replace(Database.configured({ path: input.db }))]),
     Global.node.replace(input.global),
     offlineModels,
@@ -542,6 +549,7 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
     database: Context.get(context, Database.Service),
     store: Context.get(context, SessionStore.Service),
     subagents: Context.get(context, SubagentJob.Service),
+    ...(input.interlink ? { interlink: Context.get(context as unknown as Context.Context<AcfInterlink.Service>, AcfInterlink.Service) } : {}),
     close: Scope.close(scope, Exit.void),
   }
   return runtime
@@ -690,6 +698,7 @@ export const newWorld = Effect.fn("TrackE.world")(function* (input: {
   readonly agents?: ReadonlyArray<AgentSpec>
   readonly shell?: boolean
   readonly retry?: ReadonlyArray<number>
+  readonly interlink?: boolean
 }) {
   const dir = input.dir ?? (yield* newDir()).path
   yield* writeConfig(dir, input.config)
@@ -703,6 +712,7 @@ export const newWorld = Effect.fn("TrackE.world")(function* (input: {
     db: input.db,
     shell: input.shell,
     retry: input.retry,
+    interlink: input.interlink,
   })
   const location = locationOf(dir)
   const root = yield* rt.sessions.create({ location, agent: Agent.ID.make("build"), model: parentModel, title: "R" })
