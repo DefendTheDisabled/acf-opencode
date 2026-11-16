@@ -290,6 +290,17 @@ describe("CP-ocp-111 P1: who has interlink_parent", () => {
       kept: true,
       config: { permissions: [{ action: "interlink*", resource: "*", effect: "deny" }] },
     },
+    // A literal global rule for the action anchors the default before it, so a later global wildcard deny wins.
+    {
+      name: "a global resource-scoped interlink_parent literal, then a global interlink* deny",
+      kept: false,
+      config: {
+        permissions: [
+          { action: "interlink_parent", resource: "principal", effect: "allow" },
+          { action: "interlink*", resource: "*", effect: "deny" },
+        ],
+      },
+    },
     {
       name: "a plain interlink deny (another action)",
       kept: true,
@@ -485,6 +496,37 @@ describe("CP-ocp-111 P2: the send", () => {
         ),
     )
 
+  const limited = withSettings({ pairLimit: 1 })
+  for (const switched of [true, false])
+    limited.live(
+      `after the pair-limit reset ask the parent's agent is read again: ${switched ? "changed, refused" : "unchanged, sent"}`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const where = yield* location(dir, config())
+            const principal = yield* party(where, "principal")
+            const partner = yield* child(principal, "partner")
+            expect(ok(yield* send(partner, "first"))).toBe(true)
+            const fiber = yield* send(partner, "past the limit").pipe(Effect.forkChild)
+            const ask = yield* asked(partner.scoped, InterlinkText.resetAction)
+            if (switched)
+              yield* Database.Service.use(({ db }) =>
+                db
+                  .update(SessionTable)
+                  .set({ agent: Agent.ID.make("other") })
+                  .where(eq(SessionTable.id, principal.session.id))
+                  .run()
+                  .pipe(Effect.orDie),
+              )
+            yield* reply(partner.scoped, ask.id, "once")
+            const result = yield* Fiber.join(fiber)
+            expect(ok(result)).toBe(!switched)
+            if (switched) expect(text(result)).toContain(InterlinkText.refusal.changed)
+            expect(yield* rowsFrom(partner.session.id)).toHaveLength(switched ? 1 : 2)
+          }),
+        ),
+    )
+
   enabled.live("fields outside the schema never make a task, a queued input or another recipient", () =>
     withDir((dir) =>
       Effect.gen(function* () {
@@ -555,6 +597,34 @@ describe("CP-ocp-111 P3: a parent that is itself a subagent", () => {
       }),
     ),
   )
+
+  for (const off of [true, false])
+    enabled.live(
+      `the send bound is read again after an ask: attached return ${off ? "switched off meanwhile, refused" : "kept on, sent"}`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const ask = { partner: [{ action: "interlink_parent", resource: "*", effect: "ask" }] as const }
+            const where = yield* location(dir, config({ attached: true, extra: ask }))
+            const principal = yield* party(where, "principal")
+            const orchestrator = yield* child(principal, "partner")
+            const sender = yield* child(orchestrator, "partner", { job: "background" })
+            const fiber = yield* send(sender, "while asked").pipe(Effect.forkChild)
+            const pending = yield* asked(sender.scoped, InterlinkText.parentAction)
+            if (off) {
+              yield* Effect.promise(() =>
+                Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config({ attached: false, extra: ask }))),
+              )
+              yield* configReload(sender.scoped)
+            }
+            yield* reply(sender.scoped, pending.id, "once")
+            const result = yield* Fiber.join(fiber)
+            expect(ok(result)).toBe(!off)
+            if (off) expect(text(result)).toContain(InterlinkText.parent.refusal.parentClosed)
+            expect(yield* rowsFrom(sender.session.id)).toHaveLength(off ? 0 : 1)
+          }),
+        ),
+    )
 
   enabled.live("the send bound: a parent under a Stop intent refuses; an unrelated Stop does not", () =>
     withDir((dir) =>
