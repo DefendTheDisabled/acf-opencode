@@ -4,7 +4,7 @@ import { interlinkPeerLabel } from "./interlink-sent"
 import { Locale } from "./locale"
 import { stringWidth } from "./string-width"
 
-/** Peer rows come from open tasks, not a widened native family or a history of message contacts. */
+/** Bilateral open-task counterparts, independent of the window's historical contact map and the footer's count. */
 export function interlinkPartners(view: AcfInterlinkView.Info | undefined) {
   return [
     ...new Set(

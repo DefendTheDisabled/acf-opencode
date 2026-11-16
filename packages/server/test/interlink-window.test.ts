@@ -55,6 +55,16 @@ for (const mode of ["managed-on", "managed-off", "standalone"] as const)
         const child = await client.session.create({ location: { directory }, parentID: session.id })
         const cold = await client.experimental.interlink.view({ sessionID: child.id })
         expect(cold).toEqual({ root: session.id, counts: {}, tasks: [] })
+        // The contact map's reads share the gate: empty while cold, and they leave the Location cold too.
+        expect(await client.experimental.interlink.contacts({ sessionID: child.id })).toEqual({
+          root: session.id,
+          contacts: [],
+        })
+        expect(await client.experimental.interlink.headers({ sessionID: child.id, ids: [session.id] })).toEqual({
+          root: session.id,
+          headers: [],
+        })
+        expect(await client.experimental.interlink.view({ sessionID: child.id })).toEqual(cold)
         // Only this explicit native catalog read activates the Location; B5 itself must not do so.
         expect((await client.agent.list({ location: { directory } })).data.length).toBeGreaterThan(0)
         const view = await client.experimental.interlink.view({ sessionID: child.id })
@@ -64,6 +74,30 @@ for (const mode of ["managed-on", "managed-off", "standalone"] as const)
         if (mode !== "managed-on") expect(view.counts).toEqual({})
         const missing = await fetch(`${baseUrl}/api/experimental/interlink/session/ses_b5_missing`, { headers })
         expect(missing.status).toBe(404)
+
+        // No send has happened, so there is no contact; headers are read only where the root's switch is on.
+        expect(await client.experimental.interlink.contacts({ sessionID: child.id })).toEqual({
+          root: session.id,
+          contacts: [],
+        })
+        const read = await client.experimental.interlink.headers({
+          sessionID: child.id,
+          ids: [session.id, child.id, "ses_b5_missing"],
+        })
+        expect(read.root).toBe(session.id)
+        expect(read.headers.map((item) => [item.sessionID, item.projectID, item.time.created])).toEqual(
+          mode === "managed-on" ? [[session.id, session.projectID, session.time.created]] : [],
+        )
+        const route = `${baseUrl}/api/experimental/interlink/session/${session.id}/contact-headers`
+        // A single `ids` value decodes as a one-element array; a value that is not a session ID is the native 400.
+        const single = await fetch(`${route}?ids=${session.id}`, { headers })
+        expect(single.status).toBe(200)
+        expect(((await single.json()) as { headers: unknown[] }).headers).toHaveLength(mode === "managed-on" ? 1 : 0)
+        expect((await fetch(`${route}?ids=not-a-session`, { headers })).status).toBe(400)
+        for (const path of ["contacts", "contact-headers"])
+          expect(
+            (await fetch(`${baseUrl}/api/experimental/interlink/session/ses_b5_missing/${path}`, { headers })).status,
+          ).toBe(404)
       }).pipe(Effect.ensuring(Scope.close(scope, Exit.void)))
     }),
   )

@@ -55,7 +55,7 @@ export function interlinkWindowFixture(on = true) {
     { id: "msg_b5task002AAAAAAA2", sender: interlinkIDs.root, holder: interlinkIDs.running },
     { id: "msg_b5task003AAAAAAA3", sender: interlinkIDs.root, holder: interlinkIDs.idle },
     { id: "msg_b5task004AAAAAAA4", sender: interlinkIDs.caller, holder: interlinkIDs.root },
-    // A task from another family must not turn R's message-only contact into its partner or footer count.
+    // Another family's task must not turn a historical contact into R's open-task partner or footer count.
     { id: "msg_b5task005AAAAAAA5", sender: interlinkIDs.caller, holder: interlinkIDs.message },
   ]
   const state = {
@@ -144,6 +144,43 @@ export function interlinkWindowFixture(on = true) {
     }
     const interlink = /^\/api\/experimental\/interlink\/session\/([^/]+)$/.exec(url.pathname)
     if (interlink) return Response.json(view(interlink[1]!))
+    const contacts = /^\/api\/experimental\/interlink\/session\/([^/]+)\/(contacts|contact-headers)$/.exec(url.pathname)
+    if (contacts) {
+      const root = sessions.find((item) => item.id === contacts[1])?.parentID ?? contacts[1]!
+      const ids = new Set([
+        interlinkIDs.running,
+        interlinkIDs.idle,
+        interlinkIDs.caller,
+        interlinkIDs.message,
+        ...state.tasks
+          .filter((task) => task.sender === root || task.holder === root)
+          .flatMap((task) => [task.sender, task.holder])
+          .filter((id) => id !== root),
+      ])
+      const members = on ? sessions.filter((item) => ids.has(item.id) && !item.parentID) : []
+      if (contacts[2] === "contacts")
+        return Response.json({
+          root,
+          contacts: members.map((item) => ({
+            sessionID: item.id,
+            projectID: item.projectID,
+            updated: item.time.updated,
+          })),
+        })
+      const wanted = new Set(url.searchParams.getAll("ids"))
+      return Response.json({
+        root,
+        headers: members
+          .filter((item) => wanted.has(item.id))
+          .map((item) => ({
+            sessionID: item.id,
+            projectID: item.projectID,
+            title: item.title,
+            agent: item.agent,
+            time: item.time,
+          })),
+      })
+    }
     const match = /^\/api\/session\/([^/]+)(?:\/(message|inbox|permission|form|interrupt))?$/.exec(url.pathname)
     const session = sessions.find((item) => item.id === match?.[1])
     if (!match || !session) return undefined
@@ -155,5 +192,5 @@ export function interlinkWindowFixture(on = true) {
     if (match[2]) return Response.json({ data: [] })
     return Response.json({ data: session })
   }
-  return { state, view, handler }
+  return { state, sessions, view, handler }
 }

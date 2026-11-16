@@ -9198,6 +9198,150 @@
         "summary": "Read a family's open Interlink work"
       }
     },
+    "/api/experimental/interlink/session/{sessionID}/contacts": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.contacts",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfInterlinkContacts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfInterlinkContacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Normalize the session to its native family root and list every existing top-level session that exchanged an admitted Interlink task, message or return with it, in either direction, newest activity first. Each contact is its session ID, project ID and last update; there is no time window. Disabled or cold Locations return no contacts; this read never activates a project.",
+        "summary": "List a family's Interlink contacts"
+      }
+    },
+    "/api/experimental/interlink/session/{sessionID}/contact-headers": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.headers",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "ids",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/Session.ID"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Session.ID"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The sessions whose headers to read. When omitted, none are read."
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfInterlinkContactHeaders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfInterlinkContactHeaders"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Behind the same family-root normalization and gate as the contact list, read the display header of each requested session that exists and is top-level; others are omitted. Disabled or cold Locations return no headers; this read never activates a project.",
+        "summary": "Read Interlink contact headers"
+      }
+    },
     "/api/form": {
       "get": {
         "tags": ["form"],
@@ -18265,6 +18409,38 @@
         "required": ["version", "seqs", "session", "records", "commits", "readings", "labels"],
         "additionalProperties": false
       },
+      "AcfInterlinkContactHeaders": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfInterlinkView.ContactHeader"
+            }
+          }
+        },
+        "required": ["root", "headers"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkContacts": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "contacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfInterlinkView.Contact"
+            }
+          }
+        },
+        "required": ["root", "contacts"],
+        "additionalProperties": false
+      },
       "AcfInterlinkView": {
         "type": "object",
         "properties": {
@@ -18294,6 +18470,60 @@
           }
         },
         "required": ["root", "counts", "tasks"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkView.Contact": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["sessionID", "projectID", "updated"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkView.ContactHeader": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "title": {
+            "type": "string"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/Agent.ID"
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "created": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "updated": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": ["created", "updated"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["sessionID", "projectID", "time"],
         "additionalProperties": false
       },
       "AcfInterlinkView.Party": {
