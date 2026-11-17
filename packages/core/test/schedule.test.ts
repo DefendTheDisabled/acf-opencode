@@ -231,13 +231,15 @@ const locations = makeGlobalNode({
               ),
             ) as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>
           }
-          // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
-          return Layer.mergeAll(
+          const config =
             ref.directory === enabledDirectory || ref.directory === missingDirectory
               ? enabled
               : ref.directory === toggleDirectory
                 ? toggled
-                : disabled,
+                : disabled
+          // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+          return Layer.mergeAll(
+            config,
             configureAgent.pipe(
               Layer.provideMerge(
                 LayerNode.compile(
@@ -257,6 +259,9 @@ const locations = makeGlobalNode({
                       // FileAccess needs Global. Rebuilt per acquisition it does real mkdir/realpath I/O that TestClock
                       // cannot wait for, so share the app's instance like the services above.
                       Global.node.replace(Layer.succeed(Global.Service, global)),
+                      // FileAccess reads Config for its refusal guidance (CP-ocp-112): use this Location's test config,
+                      // not a real Config whose file I/O TestClock cannot wait for.
+                      Config.node.replace(config),
                       SessionStore.node.replace(Layer.succeed(SessionStore.Service, store)),
                       PermissionSaved.node.replace(Layer.succeed(PermissionSaved.Service, saved)),
                       Location.node.replace(Layer.succeed(Location.Service, location(ref))),

@@ -2824,6 +2824,7 @@ export type ConfigEntry =
           content_filter_fallback?: ConfigExperimentalContentFilterFallback
           permission_timeout?: number
           continue_loop_on_deny?: boolean
+          work_dir?: string
           policies?: Array<{
             action:
               | "provider.use"

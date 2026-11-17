@@ -1,5 +1,5 @@
 ---
-# Edited by: Partner-GPT 2026-10-22T06:00-05:00 — CP-ocp-061 integration: precise blocking-assertion, continuation and Code Mode wording.
+# Edited by: Partner-Opus 2026-11-17T00:13-06:00 — CP-ocp-112: experimental work folder (work_dir).
 title: "Config"
 ---
 
@@ -747,6 +747,27 @@ unconditionally regardless of whether `continue_loop_on_deny` is enabled.
   },
 }
 ```
+
+### Work folder
+
+Give agents a folder for their working files: run roots, notes, data copies and evidence. OpenCode creates it, names it in the system prompt and shell description, and passes it to agents' shell commands as `OPENCODE_WORK_DIR`.
+
+```jsonc
+{
+  "experimental": {
+    "work_dir": "/home/me/agent-work",
+  },
+}
+```
+
+- Use an absolute path outside the OS temp folder. A relative path, or one inside or containing the OS temp folder, is ignored with a warning.
+- The `OPENCODE_WORK_DIR` environment variable overrides the setting. A shell's child OpenCode inherits it.
+- Only agents' shell commands receive a folder set in config. Other processes OpenCode starts (MCP servers, formatters, plugins' own processes) see `OPENCODE_WORK_DIR` only when OpenCode itself was started with it.
+- Changes apply on the next request.
+- Allow agents to use the folder with an `external_directory` permission rule.
+- OpenCode does not age-clean the folder and does not back it up. Choose a location no operating-system or vendor tool cleans, back up what you need, and clean it yourself.
+
+Without the setting, agents use OpenCode's temp folder, which the operating system may clean.
 
 ### Deprecated policies
 

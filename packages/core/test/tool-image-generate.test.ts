@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
+import { realpathSync } from "fs"
 import path from "path"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
@@ -21,6 +22,7 @@ import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import type { ImageRequest, ImageResult } from "@opencode/schema/generate"
 import { Global } from "@opencode/util/global"
 import { Effect, Layer, Schedule, Stream } from "effect"
+import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { executeTool, toolDefinitions, toolIdentity } from "./lib/tool"
@@ -41,36 +43,37 @@ const fixture = {
   deny: undefined as string | undefined,
 }
 
-const it = testEffect(
-  makePluginTestLayer(
-    permissionLayer({
-      assertNotDenied: (input) => Effect.sync(() => void fixture.checked.push(input)),
-      assert: (input) =>
-        Effect.sync(() => void fixture.assertions.push(input)).pipe(
-          Effect.andThen(
-            fixture.deny === input.action
-              ? Effect.fail(
-                  new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }),
-                )
-              : Effect.void,
-          ),
-        ),
-    }),
-    Layer.succeed(
-      Generate.Service,
-      Generate.Service.of({
-        text: () => Effect.succeed(""),
-        image: (input) =>
-          Effect.sync(() => fixture.requests.push(input)).pipe(
-            Effect.andThen(Effect.suspend(() => fixture.gate)),
-            Effect.andThen(
-              Effect.suspend(() => (fixture.failure ? Effect.fail(fixture.failure) : Effect.succeed(fixture.result))),
-            ),
-          ),
-        decisions: () => Effect.die("unused"),
-      }),
+const permissions = permissionLayer({
+  assertNotDenied: (input) => Effect.sync(() => void fixture.checked.push(input)),
+  assert: (input) =>
+    Effect.sync(() => void fixture.assertions.push(input)).pipe(
+      Effect.andThen(
+        fixture.deny === input.action
+          ? Effect.fail(
+              new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }),
+            )
+          : Effect.void,
+      ),
     ),
-  ),
+})
+const generator = Layer.succeed(
+  Generate.Service,
+  Generate.Service.of({
+    text: () => Effect.succeed(""),
+    image: (input) =>
+      Effect.sync(() => fixture.requests.push(input)).pipe(
+        Effect.andThen(Effect.suspend(() => fixture.gate)),
+        Effect.andThen(
+          Effect.suspend(() => (fixture.failure ? Effect.fail(fixture.failure) : Effect.succeed(fixture.result))),
+        ),
+      ),
+    decisions: () => Effect.die("unused"),
+  }),
+)
+const it = testEffect(makePluginTestLayer(permissions, generator))
+// CP-ocp-112: an OS temp folder apart from the Location, so a work folder beside the project can resolve.
+const workIt = testEffect(
+  makePluginTestLayer(permissions, [Generate.node.replace(generator), Global.node.replace(tempGlobalLayer)]),
 )
 
 const imageModel = (providerID: string, id: string, update: (model: Model.MutableInfo) => void = () => {}) =>
@@ -312,6 +315,28 @@ describe("experimental_image_generate", () => {
         ["cat.jpg"],
       ])
       expect(fixture.checked).toEqual([])
+    }),
+  )
+
+  workIt.live("defaults to the work folder when one resolves; the job keeps that path", () =>
+    Effect.gen(function* () {
+      yield* imageModel("test", "painter")
+      const { run, notice, session, directory } = yield* setup()
+      const work = path.join(directory, "work")
+      const config = yield* Config.Test
+      yield* config.setEntries([
+        new Document({
+          type: "document",
+          info: new Info({ experimental: new ConfigExperimental.Info({ work_dir: work }) }),
+        }),
+      ])
+      const result = yield* run({ prompt: "a cat" })
+      const folder = path.join(realpathSync(work), "images", session.id)
+      expect(path.dirname(result.output.path)).toBe(folder)
+      expect(result.metadata?.path).toBe(result.output.path)
+      const saved = `${result.output.path}.png`
+      expect(yield* notice(result)).toContain(`Saved image: ${saved} (test/painter).`)
+      expect(yield* Effect.promise(() => Bun.file(saved).exists())).toBe(true)
     }),
   )
 

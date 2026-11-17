@@ -5,6 +5,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Array, Context, Effect, Layer, Schema } from "effect"
 import path from "path"
+import { Config } from "./config.js"
 import { Environment } from "./environment/index.js"
 import { Location } from "./location.js"
 import { Permission } from "./permission.js"
@@ -12,6 +13,7 @@ import { Project } from "./project.js"
 import { AbsolutePath } from "./schema.js"
 import type { SessionErrors } from "./session/error.js"
 import type { Tool } from "./tool.js"
+import { WorkDir } from "./work-dir.js"
 
 export const Kind = Schema.Literals(["file", "directory"])
 export type Kind = typeof Kind.Type
@@ -99,6 +101,7 @@ const layer = Layer.effect(
     const location = yield* Location.Service
     const permission = yield* Permission.Service
     const global = yield* Global.Service
+    const config = yield* Config.Service
     const refused = new Map<string, Set<string>>()
     const canon = (value: string) => FSUtil.normalizePath(value)
 
@@ -155,22 +158,30 @@ const layer = Layer.effect(
           if (intent === "read") continue
           if (!FSUtil.contains(roots.scratch, full)) {
             const candidate = intent === "write" ? full : canon(target.externalDirectory.directory)
-            const present =
-              intent === "shell" && (yield* exists(candidate).pipe(Effect.orElseSucceed(() => false)))
+            const present = intent === "shell" && (yield* exists(candidate).pipe(Effect.orElseSucceed(() => false)))
             const key = process.platform === "win32" ? candidate.toLowerCase() : candidate
             const seen = refused.get(context.sessionID) ?? new Set<string>()
             if (!present && !seen.has(key)) {
               if (seen.size >= 64) seen.clear()
               seen.add(key)
               refused.set(context.sessionID, seen)
+              const work = yield* WorkDir.resolve(yield* config.entries(), global)
               return yield* Effect.fail(
                 new Error(
                   [
                     `Refusing to write inside the shared OS temp root: ${candidate}`,
                     "",
-                    `${global.tmp} is the directory agents are authorized to use for temporary files,`,
-                    "and is where $TMPDIR / %TEMP% already resolve.",
-                    `Retry with ${path.join(global.tmp, path.basename(candidate))}, or another path beneath it.`,
+                    ...(work === undefined
+                      ? [
+                          `${global.tmp} is the directory agents are authorized to use for temporary files,`,
+                          "and is where $TMPDIR / %TEMP% already resolve.",
+                          `Retry with ${path.join(global.tmp, path.basename(candidate))}, or another path beneath it.`,
+                        ]
+                      : [
+                          `${work} is the default for working files, and ${global.tmp} for programs' temporary files`,
+                          "(where $TMPDIR / %TEMP% already resolve).",
+                          `Retry with ${path.join(work, path.basename(candidate))}, or another path beneath either folder.`,
+                        ]),
                     "",
                     "If this exact path is genuinely required, repeat the identical request.",
                     "It will follow the configured permission rules, including user review when approval is required.",
@@ -225,5 +236,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Environment.node, Global.node, Location.node, Permission.node],
+  deps: [Environment.node, Global.node, Location.node, Permission.node, Config.node],
 })

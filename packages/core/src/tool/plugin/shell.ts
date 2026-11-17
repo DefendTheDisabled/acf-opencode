@@ -25,6 +25,7 @@ import { ShellResult } from "../../shell/result.js"
 import { Global } from "@opencode/util/global"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Location } from "../../location.js"
+import { WorkDir } from "../../work-dir.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -43,13 +44,19 @@ const OS =
       : process.platform === "linux"
         ? "Linux"
         : process.platform
-const description = (shell?: string, tmp?: string) =>
+const description = (shell?: string, tmp?: string, work?: string) =>
   [
     "Execute a shell command and return its output.",
     ...(shell ? [`Commands run on ${OS} using ${shell}.`] : []),
     "Quote file paths containing spaces or special characters.",
     "Prefer dedicated tools over shell commands when possible.",
-    ...(tmp ? [`This shell's TEMP, TMP and TMPDIR resolve to ${tmp} unless a plugin overrides them.`] : []),
+    ...(tmp && work
+      ? [
+          `This shell's TEMP, TMP and TMPDIR resolve to ${tmp} unless a plugin overrides them; that folder is for programs' own temporary files. OPENCODE_WORK_DIR is ${work}, the default for your working files.`,
+        ]
+      : tmp
+        ? [`This shell's TEMP, TMP and TMPDIR resolve to ${tmp} unless a plugin overrides them.`]
+        : []),
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
     "Commands accept an optional timeout, background commands have no timeout by default.",
@@ -466,12 +473,14 @@ export const Plugin = {
       Effect.gen(function* () {
         const tool = event.tools[name]
         if (!tool) return
-        if (Option.isNone(subagents) || !AttachedReturn.enabledIn(yield* config.entries())) {
+        const entries = yield* config.entries()
+        if (Option.isNone(subagents) || !AttachedReturn.enabledIn(entries)) {
           const properties = { ...(tool.input.properties as Record<string, unknown>) }
           delete properties.attach
           tool.input = { ...tool.input, properties }
         }
-        tool.description = description(ShellSelect.name(yield* compatibleShell), tmp)
+        const work = tmp === undefined ? undefined : yield* WorkDir.resolve(entries, global)
+        tool.description = description(ShellSelect.name(yield* compatibleShell), tmp, work)
       })
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)

@@ -3,7 +3,8 @@ import { realpathSync, watch } from "node:fs"
 import os from "os"
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Schedule, Scope, Stream } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Schedule, Schema, Scope, Stream } from "effect"
+import { Document, Info } from "@opencode/schema/config"
 import { Money } from "@opencode/schema/money"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -47,6 +48,7 @@ import { Expected } from "./lib/session-message"
 import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { SessionEnvironment } from "@opencode/core/session/environment"
+import type { SessionHooks } from "@opencode/plugin/effect/session"
 
 const sessionID = Session.ID.make("ses_shell_tool_test")
 const sessionModel = Model.Ref.make({ id: Model.ID.make("test"), providerID: Provider.ID.make("test") })
@@ -168,6 +170,25 @@ const replacements = [
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
+// CP-ocp-112: config the test changes between requests inside one Location graph.
+const hot = { entries: [] as Document[] }
+const workDocument = (work: string) =>
+  new Document({
+    type: "document",
+    path: AbsolutePath.make(path.resolve("/config/opencode.json")),
+    info: Schema.decodeUnknownSync(Info)({ experimental: { work_dir: work } }),
+  })
+const hotIt = testEffect(
+  AppNodeBuilder.build(nodes, [
+    ...replacements,
+    Config.node.replace(
+      Layer.succeed(
+        Config.Service,
+        Config.Service.of({ entries: () => Effect.sync(() => [...hot.entries]), changes: () => Stream.empty }),
+      ),
+    ),
+  ]),
+)
 const it = testEffect(
   AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(shellPluginSupervisor)]),
 )
@@ -471,6 +492,174 @@ describe("CP062 agent shell temp policy", () => {
           expect(denied.error?.message).toContain("Permission denied: external_directory")
           expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
         }),
+      )
+    }),
+  )
+})
+
+// CP-ocp-112: a configured agent work folder reaches agent shells and the shell description.
+describe("CP112 agent work folder in shells", () => {
+  const workCommand = isWindows
+    ? 'Write-Output "$env:OPENCODE_WORK_DIR|$env:TEMP|$env:TMP|$env:TMPDIR"'
+    : 'printf "%s|%s|%s|%s" "$OPENCODE_WORK_DIR" "$TEMP" "$TMP" "$TMPDIR"'
+  const configure = (directory: string, work: string) =>
+    Effect.promise(() =>
+      fs.writeFile(path.join(directory, "opencode.json"), JSON.stringify({ experimental: { work_dir: work } })),
+    )
+  const context = (description: string): SessionHooks["context"] => ({
+    sessionID,
+    agent: toolIdentity.agent,
+    model: sessionModel,
+    system: [],
+    messages: [],
+    options: {},
+    tools: { shell: { description, input: {} } },
+  })
+
+  it.live("a configured folder replaces a client-supplied value; temp variables stay OpenCode's temp folder", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const work = path.join(directory.path, "work")
+      yield* configure(directory.path, work)
+      reset()
+      return yield* withSession(directory.path, (registry) =>
+        Effect.gen(function* () {
+          const global = yield* Global.Service
+          const environments = yield* SessionEnvironment.Service
+          yield* environments.set(sessionID, { ...process.env, OPENCODE_WORK_DIR: "client-supplied" } as Record<
+            string,
+            string
+          >)
+          const result = yield* executeTool(registry, call({ command: workCommand }))
+          expect(result.status).toBe("completed")
+          const text = result.content?.[0]?.type === "text" ? result.content[0].text.trim() : ""
+          expect(text).toBe([realpathSync(work), global.tmp, global.tmp, global.tmp].join("|"))
+        }),
+      )
+    }),
+  )
+
+  it.live("without a work folder a client-supplied value is removed (intentional exception)", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      reset()
+      return yield* withSession(directory.path, (registry) =>
+        Effect.gen(function* () {
+          const global = yield* Global.Service
+          const environments = yield* SessionEnvironment.Service
+          yield* environments.set(sessionID, { ...process.env, OPENCODE_WORK_DIR: "client-supplied" } as Record<
+            string,
+            string
+          >)
+          const result = yield* executeTool(registry, call({ command: workCommand }))
+          expect(result.status).toBe("completed")
+          const text = result.content?.[0]?.type === "text" ? result.content[0].text.trim() : ""
+          expect(text).toBe(["", global.tmp, global.tmp, global.tmp].join("|"))
+        }),
+      )
+    }),
+  )
+
+  // The test process stands in for the service: a raw child spawned with its ordinary environment.
+  const rawChild = () =>
+    Effect.promise(async () => {
+      const child = Bun.spawn([process.execPath, "-e", "process.stdout.write(process.env.OPENCODE_WORK_DIR ?? '')"], {
+        env: process.env,
+        stdout: "pipe",
+      })
+      const output = await new Response(child.stdout).text()
+      await child.exited
+      return output
+    })
+  const shellWork = (registry: Tool.Interface) =>
+    Effect.gen(function* () {
+      const result = yield* executeTool(registry, call({ command: workCommand }))
+      expect(result.status).toBe("completed")
+      return (result.content?.[0]?.type === "text" ? result.content[0].text.trim() : "").split("|")[0]
+    })
+
+  it.live("config route: each Location's shells get their own folder; the service environment never does", () =>
+    Effect.gen(function* () {
+      const first = yield* tmpdirScoped()
+      const second = yield* tmpdirScoped()
+      yield* configure(first.path, path.join(first.path, "work"))
+      yield* configure(second.path, path.join(second.path, "work"))
+      reset()
+      expect(yield* withSession(first.path, shellWork)).toBe(realpathSync(path.join(first.path, "work")))
+      expect(yield* withSession(second.path, shellWork)).toBe(realpathSync(path.join(second.path, "work")))
+      expect(process.env.OPENCODE_WORK_DIR).toBeUndefined()
+      expect(yield* rawChild()).toBe("")
+    }),
+  )
+
+  it.live("environment route: agent shells and raw children see it, and it overrides config", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const inherited = path.join(directory.path, "inherited")
+      yield* configure(directory.path, path.join(directory.path, "configured"))
+      reset()
+      process.env.OPENCODE_WORK_DIR = inherited
+      return yield* Effect.gen(function* () {
+        expect(yield* withSession(directory.path, shellWork)).toBe(realpathSync(inherited))
+        expect(yield* rawChild()).toBe(inherited)
+      }).pipe(Effect.ensuring(Effect.sync(() => delete process.env.OPENCODE_WORK_DIR)))
+    }),
+  )
+
+  // One Location graph throughout: a changed setting reaches the next request without reloading the Location.
+  hotIt.live("a changed work folder reaches the next description and shell in the same Location graph", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const first = path.join(directory.path, "first")
+      const second = path.join(directory.path, "second")
+      reset()
+      hot.entries = [workDocument(first)]
+      return yield* withSession(directory.path, (registry) =>
+        Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          const shellDescription = () =>
+            hooks
+              .trigger("session", "context", context("base"))
+              .pipe(Effect.map((event) => event.tools.shell?.description ?? ""))
+          expect(yield* shellDescription()).toContain(`OPENCODE_WORK_DIR is ${realpathSync(first)},`)
+          expect(yield* shellWork(registry)).toBe(realpathSync(first))
+          hot.entries = [workDocument(second)]
+          expect(yield* shellDescription()).toContain(`OPENCODE_WORK_DIR is ${realpathSync(second)},`)
+          expect(yield* shellWork(registry)).toBe(realpathSync(second))
+          hot.entries = []
+          expect(yield* shellDescription()).not.toContain("OPENCODE_WORK_DIR")
+          expect(yield* shellWork(registry)).toBe("")
+        }),
+      )
+    }).pipe(Effect.ensuring(Effect.sync(() => (hot.entries = [])))),
+  )
+
+  // The production plugin registers the real session hook; the `it` stub's hook is a no-op.
+  productionIt.live("the per-request shell description names both folders only when a work folder resolves", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const work = path.join(directory.path, "work")
+      reset()
+      const unset = yield* withSession(directory.path, () =>
+        Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          return (yield* hooks.trigger("session", "context", context("base"))).tools.shell?.description ?? ""
+        }),
+      )
+      const global = yield* Global.Service
+      expect(unset).toContain(
+        `This shell's TEMP, TMP and TMPDIR resolve to ${global.tmp} unless a plugin overrides them.`,
+      )
+      expect(unset).not.toContain("OPENCODE_WORK_DIR")
+      yield* configure(directory.path, work)
+      const set = yield* withSession(directory.path, () =>
+        Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          return (yield* hooks.trigger("session", "context", context("base"))).tools.shell?.description ?? ""
+        }),
+      )
+      expect(set).toContain(
+        `This shell's TEMP, TMP and TMPDIR resolve to ${global.tmp} unless a plugin overrides them; that folder is for programs' own temporary files. OPENCODE_WORK_DIR is ${realpathSync(work)}, the default for your working files.`,
       )
     }),
   )

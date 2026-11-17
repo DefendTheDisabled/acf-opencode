@@ -19468,6 +19468,9 @@
               "continue_loop_on_deny": {
                 "type": "boolean"
               },
+              "work_dir": {
+                "type": "string"
+              },
               "policies": {
                 "type": "array",
                 "items": {

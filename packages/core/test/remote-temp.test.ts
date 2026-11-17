@@ -1,9 +1,12 @@
 import { describe, expect } from "bun:test"
+import fs from "fs"
+import os from "os"
 import path from "path"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { Global } from "@opencode/util/global"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { Config } from "@opencode/core/config"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { Location } from "@opencode/core/location"
@@ -14,6 +17,8 @@ import { Shell } from "@opencode/core/shell"
 import { Tool } from "@opencode/core/tool"
 import { ShellSelect } from "@opencode/core/shell/select"
 import { Workspace } from "@opencode/schema/workspace"
+import { Document, Info } from "@opencode/schema/config"
+import { WorkDir } from "@opencode/core/work-dir"
 import { nestedTempGlobalLayer } from "./fixture/global"
 import { location } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -32,8 +37,19 @@ const remote = Layer.effect(
     )
   }).pipe(Effect.orDie),
 )
+const remoteWork = path.join(os.tmpdir(), `cp112-remote-work-${process.pid}`)
+// CP-ocp-112: a configured work folder that a local placement would advertise. It sits in the contained test
+// temp root, so a gating failure creates nothing outside it.
+const configured = new Document({
+  type: "document",
+  path: AbsolutePath.make(path.resolve("/config/opencode.json")),
+  info: Schema.decodeUnknownSync(Info)({
+    experimental: { work_dir: remoteWork },
+  }),
+})
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Shell.node, FileAccess.node, Global.node]), [
+    Config.node.replace(Config.testLayer([configured])),
     Global.node.replace(nestedTempGlobalLayer),
     Location.node.replace(remote),
     Permission.node.replace(permissionLayer({ assert: (input) => Effect.sync(() => requests.push(input)) })),
@@ -71,12 +87,15 @@ describe("CP062 remote temp policy boundary", () => {
             expect(invocation.env.TMP).toBeUndefined()
             expect(invocation.env.TMPDIR).toBeUndefined()
             expect(invocation.env[Global.SYSTEM_TMP_ENV]).toBeUndefined()
+            expect(invocation.env[WorkDir.ENV]).toBeUndefined()
             expect(invocation.env.TERM).toBe("xterm-256color")
             return yield* Effect.fail(new Error("remote probe stopped before execution"))
           }),
         )
         .pipe(Effect.flip)
       expect(error.message).toBe("remote probe stopped before execution")
+      // The work folder was never resolved for the remote placement, so it was never created.
+      expect(fs.existsSync(remoteWork)).toBe(false)
     }),
   )
 })

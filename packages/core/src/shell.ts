@@ -22,6 +22,7 @@ import { SessionSchema } from "./session/schema.js"
 import { Config } from "./config.js"
 import { ToolOutput } from "./tool-output.js"
 import { ShellResult } from "./shell/result.js"
+import { WorkDir } from "./work-dir.js"
 
 export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Shell.NotFoundError", {
   id: Shell.ID,
@@ -274,23 +275,28 @@ const layer = () =>
           location.workspaceID !== undefined
             ? undefined
             : ((Schema.is(SessionSchema.ID)(sessionID) ? yield* environments.get(sessionID) : undefined) ?? process.env)
+        const agentTemp = input.agentTemp && location.workspaceID === undefined && global.systemTmp !== undefined
+        // CP-ocp-112: config reaches only agent shells; the service's own process.env is never changed.
+        const work = agentTemp ? yield* WorkDir.resolve(yield* config.entries(), global) : undefined
         const invocation: ShellCreateBefore = {
           command: input.command,
           cwd: input.cwd ?? location.directory,
           timeout: input.timeout ?? 0,
           shell: input.shell ?? (yield* shell.resolve({ priority: "config" })),
           env: {
-            ...(input.agentTemp && location.workspaceID === undefined && global.systemTmp !== undefined
+            ...(agentTemp
               ? {
                   ...Object.fromEntries(
                     Object.entries(baseEnv ?? {}).filter(
-                      ([key]) => !["TEMP", "TMP", "TMPDIR", Global.SYSTEM_TMP_ENV].includes(key.toUpperCase()),
+                      ([key]) =>
+                        !["TEMP", "TMP", "TMPDIR", Global.SYSTEM_TMP_ENV, WorkDir.ENV].includes(key.toUpperCase()),
                     ),
                   ),
                   TEMP: global.tmp,
                   TMP: global.tmp,
                   TMPDIR: global.tmp,
                   [Global.SYSTEM_TMP_ENV]: global.systemTmp,
+                  ...(work === undefined ? {} : { [WorkDir.ENV]: work }),
                 }
               : baseEnv),
             TERM: "xterm-256color",
