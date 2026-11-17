@@ -18516,6 +18516,9 @@
             "type": "boolean",
             "enum": [true]
           },
+          "agentResolution": {
+            "$ref": "#/components/schemas/Agent.ResolutionMap"
+          },
           "taskBudget": {
             "type": "integer",
             "minimum": 0,
@@ -18548,6 +18551,39 @@
         },
         "required": ["alias", "model"],
         "additionalProperties": false
+      },
+      "Agent.Resolution": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/Agent.ID"
+              },
+              "profile": {
+                "type": "string"
+              }
+            },
+            "required": ["agent", "profile"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": ["reason"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Agent.ResolutionMap": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/components/schemas/Agent.Resolution"
+        }
       },
       "AgentNotFoundErrorEncoded": {
         "type": "object",

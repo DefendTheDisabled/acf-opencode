@@ -22,8 +22,15 @@ export type Info = Agent.Info
 export { Event } from "@opencode/schema/agent"
 
 export interface Selection {
+  /** Canonical when a definition is present; a refused ID has no info. */
   readonly id: ID
   readonly info: Info | undefined
+  /** Original ID when a declared supersession or per-ID refusal was consulted. */
+  readonly requested?: ID
+  /** The pointer's default only; a durable or explicit model always wins. */
+  readonly profile?: Agent.ModelProfile
+  /** A per-ID failure leaves explicit selection of another agent possible. */
+  readonly reason?: string
 }
 
 type Data = {

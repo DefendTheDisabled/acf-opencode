@@ -444,6 +444,8 @@ export type LocationPublicInfo = {
   project: { id: ProjectID; directory: AbsolutePath; canonical: AbsolutePath }
 }
 
+export type AgentResolution = { agent: AgentID; profile: string } | { reason: string }
+
 export type ModelRef = { id: string; providerID: ProviderID; variant?: string }
 
 export type ProviderCache = { ttl?: ProviderCacheTTL }
@@ -1181,6 +1183,8 @@ export type V2EventServerConnected = {
 export type ReferenceSource = ReferenceLocalSource | ReferenceGitSource
 
 export type WorktreeList = Array<WorktreeDirectory>
+
+export type AgentResolutionMap = { [x: string]: AgentResolution }
 
 export type AgentModelProfile = { alias: string; model: ModelRef }
 
@@ -2739,6 +2743,7 @@ export type AgentInfo = {
   modelProfiles?: Array<AgentModelProfile>
   modelPermissions?: AgentModelPermissions
   roleProfiles?: true
+  agentResolution?: AgentResolutionMap
   taskBudget?: number
   interlinkPerTurn?: number
 }

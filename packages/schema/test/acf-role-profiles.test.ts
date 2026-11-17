@@ -62,4 +62,31 @@ describe("CP-ocp-102 configuration schema", () => {
     expect(() => decode({ ...original, roleProfiles: false })).toThrow()
     expect(Object.hasOwn(Schema.decodeUnknownSync(ConfigAgent.Info)({}), "roleProfiles")).toBe(false)
   })
+
+  test("a resolution snapshot carries a canonical target/profile or a visible per-ID reason", () => {
+    const original = Agent.Info.default(Agent.ID.make("principal"))
+    const reason = "Cannot resume this session: its Gemini model is no longer available. Start a new session."
+    const map = {
+      "principal-opus": { agent: Agent.ID.make("principal"), profile: "opus-5-5" },
+      "principal-gemini": { reason },
+    }
+    const result = Schema.decodeUnknownSync(Agent.Info)({ ...original, roleProfiles: true, agentResolution: map })
+    expect(result.id).toBe(original.id)
+    expect(result.agentResolution).toEqual(map)
+    expect(Schema.encodeSync(Agent.Info)(result).agentResolution).toEqual(map)
+    expect(Object.hasOwn(original, "agentResolution")).toBe(false)
+  })
+
+  test("an ordinary native Info still encodes without any resolution field", () => {
+    const original = Agent.Info.default(Agent.ID.make("build"))
+    expect(Schema.encodeSync(Agent.Info)(Schema.decodeUnknownSync(Agent.Info)(original))).toEqual(original)
+    expect(Object.hasOwn(original, "agentResolution")).toBe(false)
+  })
+
+  test("the resolution contract refuses incomplete targets and non-string reasons", () => {
+    const decode = Schema.decodeUnknownSync(Agent.ResolutionMap)
+    expect(() => decode({ old: { agent: "principal" } })).toThrow()
+    expect(() => decode({ old: { reason: false } })).toThrow()
+    expect(() => decode({ old: {} })).toThrow()
+  })
 })

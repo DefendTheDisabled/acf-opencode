@@ -4,11 +4,19 @@ import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
 import { Provider } from "@opencode/schema/provider"
 import { SessionID } from "@opencode/schema/session-id"
+import { Option, Schema } from "effect"
 import { roleProfiles, type SavedAgentEntry } from "./saved-agent.js"
 
 export type ProfileModel = { readonly providerID: string; readonly id: string; readonly variant?: string }
 export type ProfileAgent = SavedAgentEntry & {
   readonly modelProfiles?: readonly { readonly alias: string; readonly model: ProfileModel }[]
+}
+
+const task = Schema.decodeUnknownOption(Agent.TaskSelection)
+
+/** New subagent metadata carries both fields only with role profiles on; absent/old metadata stays native. */
+export function taskSelection(metadata: unknown) {
+  return Option.getOrUndefined(task(metadata))
 }
 
 function reference(model: ProfileModel): Model.Ref {

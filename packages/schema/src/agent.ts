@@ -26,6 +26,22 @@ export const ModelProfile = Schema.Struct({
   model: Model.Ref,
 }).annotate({ identifier: "Agent.ModelProfile" })
 
+/** One-hop declarations resolved in the same generation as the real catalog; no alias Agent.Info rows. */
+export const Resolution = Schema.Union([
+  Schema.Struct({ agent: ID, profile: Schema.String }),
+  Schema.Struct({ reason: Schema.String }),
+]).annotate({ identifier: "Agent.Resolution" })
+export type Resolution = typeof Resolution.Type
+
+export const ResolutionMap = Schema.Record(Schema.String, Resolution).annotate({ identifier: "Agent.ResolutionMap" })
+export type ResolutionMap = typeof ResolutionMap.Type
+
+/** Optional subagent-tool metadata fields describe launch selection, never a served-model claim. */
+export const TaskSelection = Schema.Struct({ agent: ID, model: Model.Ref }).annotate({
+  identifier: "Agent.TaskSelection",
+})
+export type TaskSelection = typeof TaskSelection.Type
+
 /** CP-ocp-102: exact provider/model keys; effective-config validation checks key syntax without losing declarations. */
 export const ModelPermissions = Schema.Record(Schema.String, Permission.Ruleset).annotate({
   identifier: "Agent.ModelPermissions",
@@ -51,6 +67,8 @@ export const Info = Schema.Struct({
   modelPermissions: ModelPermissions.pipe(optional),
   /** CP-ocp-102: derived from the effective feature flag in this catalog generation; absent on the native off path. */
   roleProfiles: Schema.Literal(true).pipe(optional),
+  /** Same-generation supersession/refusal snapshot; absent off and when no IDs declare a resolution. */
+  agentResolution: ResolutionMap.pipe(optional),
   /** ACF (CP-ocp-055): fresh subagents this agent may start per turn when it runs as a subagent. */
   taskBudget: NonNegativeInt.pipe(optional),
   /** ACF (CP-ocp-103): Interlink tasks and messages this agent may send per turn; absent when unset. */
