@@ -200,8 +200,11 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
   }
 
   if (action === "subagent") {
-    // With the call not loaded, the agent is the one the request names (its resource), never an assumed default.
-    const agent = text(input.agent) || (source.sourceAbsent ? resources[0] || "" : "general")
+    // With the call not loaded, the agent is the one the request names (its resource), never an assumed default. A
+    // loaded call is labelled by its resource too: that is the agent asked about, and with role profiles on an old
+    // agent ID in the call resolves to its role (row 4, a6fee87a §6.1). Without profiles the two are the same ID.
+    const named = text(input.agent)
+    const agent = (named && resources[0]) || named || (source.sourceAbsent ? resources[0] || "" : "general")
     const description = text(input.description)
     return {
       icon: "#",

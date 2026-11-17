@@ -28,6 +28,7 @@ import {
 import { formatPath } from "../util/path-format"
 import { isRecord } from "../util/record"
 import { parseTodos, todoMarker } from "../util/todo"
+import { taskSelectionLabel } from "../util/task-selection"
 import type { RunEntryBody, StreamCommit, ToolSnapshot } from "./types"
 
 export { canonicalToolName } from "../util/tool-display"
@@ -425,8 +426,14 @@ function runWebSearch(p: ToolProps): ToolInline {
   }
 }
 
+// Row 4 (a6fee87a §6.1): a call that carries its launch selection names it in the compact `agent:model` form, kept as
+// written; without one the native titlecased agent stays.
+function taskKind(p: ToolProps, fallback: string) {
+  return taskSelectionLabel(p.metadata) ?? Locale.titlecase(p.input.agent || fallback)
+}
+
 function runTask(p: ToolProps): ToolInline {
-  const kind = Locale.titlecase(p.input.agent || "unknown")
+  const kind = taskKind(p, "unknown")
   const desc = p.input.description
   const icon = p.frame.status === "error" ? "✗" : p.frame.status === "running" ? "•" : "✓"
   return {
@@ -612,7 +619,7 @@ function snapPatch(p: ToolProps): ToolSnapshot | undefined {
 }
 
 function snapTask(p: ToolProps): ToolSnapshot {
-  const kind = Locale.titlecase(p.input.agent || "general")
+  const kind = taskKind(p, "general")
   const desc = p.input.description
   const rows = [desc].filter((item): item is string => Boolean(item))
 
@@ -805,7 +812,7 @@ function scrollTaskFinal(p: ToolProps): string {
     return fail(p.frame)
   }
 
-  const kind = Locale.titlecase(p.input.agent || "general")
+  const kind = taskKind(p, "general")
   const row = p.input.description
   if (!row) {
     return `# ${kind} Subagent`

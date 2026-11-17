@@ -39,7 +39,6 @@ import { RunScrollbackStream } from "./scrollback.surface"
 import { resolveRunTheme, type RunTheme } from "./theme"
 import { modelInfo } from "./variant.shared"
 import { resolveSavedAgent, roleProfiles, savedAgentMessage } from "@opencode/client/saved-agent"
-import { agentIdentityLabel } from "@opencode/client/profile-selection"
 import { isExitCommand, isNewCommand } from "./prompt.shared"
 import { entrySplash } from "./splash"
 import { SEED_LAUNCH } from "../ui/one-cell-motion"
@@ -279,23 +278,10 @@ export class RunFooter implements FooterApi {
     const currentAgent = () => resolveRunAgent(this.agents(), selectedAgentID())
     this.currentAgentID = () => currentAgent()?.id ?? selectedAgentID()
     this.setCurrentAgentID = setCurrentAgentID
+    // Row 4 (a6fee87a §6.1): the agent field names the agent alone; the footer's own model field beside it reads the
+    // short model ID with role profiles on, so `principal · opus-5-5`.
     this.currentAgent = () => {
       const agent = currentAgent()
-      const model = this.currentModel()
-      if (roleProfiles(this.agents()))
-        return (
-          agentIdentityLabel(
-            {
-              agent: agent?.id ?? selectedAgentID(),
-              model: model && { providerID: model.providerID, id: model.modelID },
-              sessionID: "",
-              projectID: "",
-            },
-            true,
-          ) ??
-          selectedAgentID() ??
-          "Default"
-        )
       if (agent) return agent.name
       const selected = selectedAgentID()
       return selected ? Locale.titlecase(selected) : "Default"

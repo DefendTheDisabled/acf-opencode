@@ -44,6 +44,7 @@ import { AnimatedNumber } from "@opencode/ui/animated-number"
 import { changedFileDiff, patchFileGroups } from "../components/apply-patch-file"
 import { animate } from "@kitlangton/solid-motion"
 import { SessionProgressIndicatorV2 } from "../v2/components/session-progress-indicator-v2"
+import { taskSelectionTitle } from "./task-selection"
 import type {
   FileDiffInfo,
   SessionMessageAssistantReasoning,
@@ -1746,7 +1747,12 @@ ToolRegistry.register({
       () => metadata().sessionID || taskSession(input().description, data.sessionID, data.store.session),
     )
 
-    const title = createMemo(() => taskAgentName(input().agent, data.store.agent) ?? i18n.t("ui.tool.agent.default"))
+    const title = createMemo(
+      () =>
+        taskSelectionTitle(props.metadata) ??
+        taskAgentName(input().agent, data.store.agent) ??
+        i18n.t("ui.tool.agent.default"),
+    )
 
     const background = createMemo(() => {
       return metadata().background === true || (props.status === "completed" && metadata().status === "running")

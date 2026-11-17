@@ -18,6 +18,8 @@ import { sessionAgentLabel } from "@opencode/client/profile-selection"
 interface SubagentEntry {
   sessionID: string
   agent: string
+  /** Row 4 (a6fee87a §6.1): a compact `agent:model` identity takes ` — ` before the title, not a second colon. */
+  separator: string
   title: string
   status: string
   current: boolean
@@ -47,15 +49,17 @@ export function SubagentsTab(props: { sessionID: string }) {
       ({ session, prefix }): SubagentEntry => {
         const title = withTimestampedFallback(session)
         const agentMatch = title.match(/@(\w+) subagent/)
+        const identity = sessionAgentLabel(data.location.agent.list(session.location), session, true)
         return {
           sessionID: session.id,
           agent:
-            sessionAgentLabel(data.location.agent.list(session.location), session, true) ??
+            identity ??
             (session.agent
               ? Locale.titlecase(session.agent)
               : agentMatch
                 ? Locale.titlecase(agentMatch[1])
                 : "Subagent"),
+          separator: identity ? " — " : ": ",
           title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
           status: data.session.status(session.id),
           current: session.id === route.sessionID,
@@ -243,7 +247,9 @@ export function SubagentsTab(props: { sessionID: string }) {
                       wrapMode="none"
                     >
                       {entry.prefix}
-                      {entry.agent}: {entry.title}
+                      {entry.agent}
+                      {entry.separator}
+                      {entry.title}
                     </text>
                   </box>
                   <Show when={status()}>

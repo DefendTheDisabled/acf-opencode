@@ -5,7 +5,12 @@ import { createStore } from "solid-js/store"
 import type { Agent } from "@/runtime/server/types"
 import type { AgentInfo } from "@opencode/client/promise"
 import type { ModelKey } from "@/providers/models/selection"
-import type { ActiveComposerAdapter, ComposerControls, ComposerSession } from "@/composer/adapter"
+import type {
+  ActiveComposerAdapter,
+  ComposerControls,
+  ComposerSession,
+  NewSessionComposerAdapter,
+} from "@/composer/adapter"
 import { ServerScope } from "@/runtime/server/scope"
 
 // Bun does not compile Solid JSX. Compile the real context provider with the
@@ -859,4 +864,67 @@ test.each([1, -1] as const)("cycles %p from outside recents to the correct end a
   expect(local.model.current()?.id).toBe(direction === 1 ? "c" : "b")
   local.model.cycle(direction)
   expect(local.model.current()?.id).toBe(direction === 1 ? "b" : "c")
+})
+
+// Row 4 stage 3a (a6fee87a §6.2): at 12ad, with role profiles on, a new session's composer built its identity from an
+// empty session ID, which the Session ID schema refuses, so the controls threw and the first send never started. The
+// controls are built as the new-session adapter builds them (new-session/composer-adapter.ts:37-38).
+test.each([true, false])("a brand-new session's web composer keeps native labels and sends; profiles %p", async (on) => {
+  const f = fixture({ agents: [{ ...agent("build", key("a")), ...(on ? { roleProfiles: true } : {}) }] })
+  f.set("route", "id", undefined)
+  active = f
+  let controls!: () => ComposerControls
+  const dispose = createRoot((dispose) => {
+    createComponent(ModelsProvider, {
+      directory: f.directory,
+      get children() {
+        return createComponent(LocalProvider, {
+          get children() {
+            const local = useLocal()
+            const model = createComposerModelSelection({ agent: () => local.agent.current() })
+            controls = createComposerControls({ model })
+            return null
+          },
+        })
+      },
+    })
+    return dispose
+  })
+  cleanups.push(dispose)
+  // The model control is the catalog's own label; no combined `agent:model` identity.
+  expect(controls().model.label).toMatchObject({ model: "Model a", provider: "Provider" })
+  expect(JSON.stringify(controls())).not.toContain("build:a")
+  expect(controls().agents.current).toBe("build")
+  const started: Parameters<NewSessionComposerAdapter["start"]>[0][] = []
+  const adapter: NewSessionComposerAdapter = {
+    kind: "new-session",
+    state: createMemoryComposerState({ prompt: "FIRST_SEND" }).capture(),
+    ready: () => true,
+    controls,
+    working: () => false,
+    submitted() {},
+    start: async (selection) => {
+      started.push(selection)
+      return undefined
+    },
+  }
+  const submit = createRoot((dispose) => {
+    cleanups.push(dispose)
+    return createComposerSubmit({
+      adapter,
+      mode: () => "normal",
+      commands: () => [],
+      editor: () => undefined,
+      queueScroll() {},
+      addToHistory() {},
+      removeFromHistory() {},
+      resetHistory() {},
+      setMode() {},
+      closePopover() {},
+      notify: { missingSelection() {}, unqueueable() {}, failed() {} },
+      comments: { capture: () => [], clear() {}, restore() {} },
+    })
+  })
+  await submit.submit(new Event("submit"))
+  expect(started).toMatchObject([{ agent: "build", model: key("a") }])
 })
