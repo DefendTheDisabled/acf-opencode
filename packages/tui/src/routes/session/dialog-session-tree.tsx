@@ -456,7 +456,7 @@ export function DialogSessionTree(
     }
     const sessions = [...members.values()].flatMap((item) => {
       const cached = data.session.get(item.sessionID)
-      if (family.has(item.sessionID) || cached?.parentID || contacts.missing(item.sessionID)) return []
+      if (family.has(item.sessionID) || cached?.parentID || contacts.deleted(item.sessionID)) return []
       const header = contacts.header(item.sessionID)
       return [
         {
@@ -467,7 +467,7 @@ export function DialogSessionTree(
             header?.title ??
             (!header && !cached ? `Session ${formatSessionIdShort(item.sessionID)}` : undefined),
           agent: cached?.agent ?? header?.agent,
-          time: cached?.time ?? header?.time ?? { created: item.updated, updated: item.updated },
+          time: cached?.time ?? { created: header?.created ?? item.updated, updated: header?.updated ?? item.updated },
         },
       ]
     })
@@ -484,9 +484,6 @@ export function DialogSessionTree(
       project: (id) => projectName(data.project.get(id)) || id,
     })
   })
-  createEffect(() =>
-    contacts.ensure([...partners(), ...partnerRows().flatMap((row) => (row.session ? [row.session.id] : []))]),
-  )
   const rowValue = (row: WindowRow) =>
     row.more ? MORE + row.more.key : row.fold ? FOLD + row.fold.key : row.session.id
   const synthetic = (id: string) => id.startsWith(FOLD) || id.startsWith(MORE)
@@ -615,7 +612,7 @@ export function DialogSessionTree(
             </Show>
             <text fg={color()} wrapMode="none">
               {treeStamp(
-                data.session.get(id)?.time.updated ?? contacts.header(id)?.time.updated ?? row.session.time.updated,
+                data.session.get(id)?.time.updated ?? contacts.header(id)?.updated ?? row.session.time.updated,
               )}{" "}
             </text>
             <text
@@ -796,7 +793,7 @@ export function DialogSessionTree(
   }
   const loadNote = () => <Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>
   const treeFooter = () => {
-    if (!contacts.loading() && !contacts.problem() && !contacts.failed()) return loadNote()
+    if (!contacts.loading() && !contacts.problem()) return loadNote()
     return (
       <box>
         {loadNote()}
@@ -805,9 +802,6 @@ export function DialogSessionTree(
         </Show>
         <Show when={contacts.problem()}>
           <text fg={theme.text.muted}>Interlink contacts could not be loaded</text>
-        </Show>
-        <Show when={contacts.failed()}>
-          <text fg={theme.text.muted}>Some contact titles could not be loaded</text>
         </Show>
       </box>
     )

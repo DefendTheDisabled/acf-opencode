@@ -48,32 +48,36 @@ test("the new Interlink reads have experimental paths, not invented pre-namespac
   for (const client of [promise, effect]) {
     expect(client.experimental.interlink.view).toBeFunction()
     expect(client.experimental.interlink.contacts).toBeFunction()
-    expect(client.experimental.interlink.headers).toBeFunction()
+    expect("headers" in client.experimental.interlink).toBe(false)
     expect("interlink" in client).toBe(false)
   }
   for (const omit of [promiseOmitEndpoints, effectOmitEndpoints])
     expect(aliases(omit).filter((alias) => alias.from[0] === "interlink")).toEqual([])
 })
 
-test("Interlink contact headers send each requested ID as a repeated ids value", async () => {
+test("Interlink contacts return display metadata in one read, with no second header request", async () => {
   const requests: string[] = []
+  const response = {
+    root: "ses_root",
+    contacts: [
+      { sessionID: "ses_peer", projectID: "proj_peer", title: "Review", agent: "principal", created: 1, updated: 2 },
+    ],
+  }
   const client = PromiseOpenCode.make({
     baseUrl: "http://localhost:3000",
     fetch: Object.assign(
       async (input: string | URL | Request) => {
         requests.push(input instanceof Request ? input.url : String(input))
-        return Response.json({ root: "ses_root", headers: [] })
+        return Response.json(response)
       },
       { preconnect: fetch.preconnect },
     ),
   })
-  await client.experimental.interlink.headers({ sessionID: "ses_child", ids: ["ses_a", "ses_b"] })
-  await client.experimental.interlink.contacts({ sessionID: "ses_child" }).catch(() => undefined)
-  const [headers, contacts] = requests.map((url) => new URL(url))
-  expect(headers?.pathname).toBe("/api/experimental/interlink/session/ses_child/contact-headers")
-  expect(headers?.searchParams.getAll("ids")).toEqual(["ses_a", "ses_b"])
-  expect(contacts?.pathname).toBe("/api/experimental/interlink/session/ses_child/contacts")
-  expect(contacts?.search).toBe("")
+  expect(await client.experimental.interlink.contacts({ sessionID: "ses_child" })).toEqual(response)
+  expect(requests).toHaveLength(1)
+  const contacts = new URL(requests[0]!)
+  expect(contacts.pathname).toBe("/api/experimental/interlink/session/ses_child/contacts")
+  expect(contacts.search).toBe("")
 })
 
 test("every Effect client alias is the same function as its client.experimental path", async () => {

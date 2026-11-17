@@ -43,6 +43,9 @@ export interface Info extends Schema.Schema.Type<typeof Info> {}
 export const Contact = Schema.Struct({
   sessionID: SessionID,
   projectID: Project.ID,
+  title: Schema.String.pipe(optional),
+  agent: Agent.ID.pipe(optional),
+  created: NonNegativeInt,
   updated: NonNegativeInt,
 }).annotate({ identifier: "AcfInterlinkView.Contact" })
 export interface Contact extends Schema.Schema.Type<typeof Contact> {}
@@ -53,20 +56,3 @@ export const Contacts = Schema.Struct({
   contacts: Schema.Array(Contact),
 }).annotate({ identifier: "AcfInterlinkContacts" })
 export interface Contacts extends Schema.Schema.Type<typeof Contacts> {}
-
-/** The display fields of one top-level session's native row: a projection, not a `Session.Info`. */
-export const ContactHeader = Schema.Struct({
-  sessionID: SessionID,
-  projectID: Project.ID,
-  title: Schema.String.pipe(optional),
-  agent: Agent.ID.pipe(optional),
-  time: Schema.Struct({ created: NonNegativeInt, updated: NonNegativeInt }),
-}).annotate({ identifier: "AcfInterlinkView.ContactHeader" })
-export interface ContactHeader extends Schema.Schema.Type<typeof ContactHeader> {}
-
-/** The requested sessions that exist and are top-level; others are omitted. */
-export const ContactHeaders = Schema.Struct({
-  root: SessionID,
-  headers: Schema.Array(ContactHeader),
-}).annotate({ identifier: "AcfInterlinkContactHeaders" })
-export interface ContactHeaders extends Schema.Schema.Type<typeof ContactHeaders> {}

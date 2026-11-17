@@ -70,7 +70,7 @@ export const groupNames = {
 } as const
 
 // Legacy aliases preserve previously shipped paths. Interlink's reads are new, so they never had a stable path to keep.
-const unshipped = new Set(["interlink.view", "interlink.contacts", "interlink.headers"])
+const unshipped = new Set(["interlink.view", "interlink.contacts"])
 export const clientAlias = (alias: { readonly from: ReadonlyArray<string> }) => !unshipped.has(alias.from.join("."))
 
 // Experimental routes carry no compatibility promise, so the generated clients nest them under

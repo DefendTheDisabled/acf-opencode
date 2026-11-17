@@ -1,4 +1,4 @@
-// CP-ocp-104 B5 field item 1: the contact map's membership and header reads through the real graph, real sends and
+// CP-ocp-104 B5 field item 1: the contact map's membership/display read through the real graph, real sends and
 // real native session rows. Edge states the harness cannot drive (undo, a user's withdrawal, a pending refusal, a
 // child's own-parent message) are seeded with exactly the columns their source writers leave, each named below.
 import { beforeEach, expect } from "bun:test"
@@ -61,6 +61,15 @@ const touch = (id: Session.ID, updated: number) =>
   Database.Service.use(({ db }) =>
     db.update(SessionTable).set({ time_updated: updated }).where(eq(SessionTable.id, id)).run().pipe(Effect.orDie),
   )
+
+const display = (session: Session.Info) => ({
+  sessionID: session.id,
+  projectID: session.projectID,
+  ...(session.title === undefined ? {} : { title: session.title }),
+  ...(session.agent === undefined ? {} : { agent: session.agent }),
+  created: DateTime.toEpochMillis(session.time.created),
+  updated: DateTime.toEpochMillis(session.time.updated),
+})
 
 spied.live(
   "contacts: each admitted counterpart once, either direction; never-admitted, notices, children, deleted, unrelated and the root are not contacts",
@@ -216,7 +225,9 @@ spied.live(
         const map = yield* InterlinkWindow.contacts(child.id)
         expect(map.root).toBe(a.session.id)
         const tied = [undone.id, withdrawn.id].toSorted()
-        expect(map.contacts).toEqual(
+        expect(
+          map.contacts.map((item) => ({ sessionID: item.sessionID, projectID: item.projectID, updated: item.updated })),
+        ).toEqual(
           [b.session.id, c.session.id, d.session.id, ...tied, answered.id].map((id) => ({
             sessionID: id,
             projectID: a.session.projectID,
@@ -226,6 +237,9 @@ spied.live(
         // Root normalization only: no session read or list per contact.
         expect(new Set(gotten)).toEqual(new Set([child.id, a.session.id]))
         expect(listed).toEqual([])
+        // Display metadata comes from the same native rows, not a second request or a per-peer service read.
+        const native = yield* Effect.forEach(map.contacts, (item) => sessions.get(item.sessionID))
+        expect(map.contacts).toEqual(native.map(display))
         // The same read from a contact's side names the root.
         expect((yield* InterlinkWindow.contacts(withdrawn.id)).contacts.map((item) => item.sessionID)).toEqual([
           a.session.id,
@@ -234,7 +248,7 @@ spied.live(
     ),
 )
 
-spied.live("headers: primary-key reads of requested top-level sessions only, with no journal table or read", () =>
+spied.live("contacts include native titles, optional agents and times; no send means no journal is created", () =>
   withDir((dir) =>
     Effect.gen(function* () {
       const where = yield* location(dir)
@@ -242,43 +256,29 @@ spied.live("headers: primary-key reads of requested top-level sessions only, wit
       const a = yield* party(where, "principal")
       const titled = yield* sessions.create({ location: where, agent: principal, title: "Titled peer" })
       const bare = yield* sessions.create({ location: where })
-      const child = yield* sessions.create({ parentID: a.session.id, agent: principal })
-      const removed = yield* sessions.create({ location: where, agent: principal })
-      yield* sessions.remove(removed.id)
       const db = (yield* Database.Service).db
       expect(yield* InterlinkSql.exists(db)).toBe(false)
-
-      gotten.length = 0
-      const read = yield* InterlinkWindow.headers(child.id, [
-        titled.id,
-        titled.id,
-        bare.id,
-        child.id,
-        removed.id,
-        Session.ID.create(),
-      ])
-      // Root normalization only: the requested sessions are not read through the native session service.
-      expect(new Set(gotten)).toEqual(new Set([child.id, a.session.id]))
-      expect(read.root).toBe(a.session.id)
-      const native = (session: Session.Info) => ({
-        sessionID: session.id,
-        projectID: session.projectID,
-        ...(session.title === undefined ? {} : { title: session.title }),
-        ...(session.agent === undefined ? {} : { agent: session.agent }),
-        time: {
-          created: DateTime.toEpochMillis(session.time.created),
-          updated: DateTime.toEpochMillis(session.time.updated),
-        },
-      })
-      const expected = [yield* sessions.get(titled.id), yield* sessions.get(bare.id)].map(native)
-      expect(read.headers.toSorted((p, q) => p.sessionID.localeCompare(q.sessionID))).toEqual(
-        expected.toSorted((p, q) => p.sessionID.localeCompare(q.sessionID)),
-      )
-      expect(read.headers.find((item) => item.sessionID === titled.id)?.title).toBe("Titled peer")
-      expect((yield* InterlinkWindow.headers(a.session.id, [])).headers).toEqual([])
-      // Before the first send there is no journal: the membership read is empty and neither read creates the table.
       expect(yield* InterlinkWindow.contacts(a.session.id)).toEqual({ root: a.session.id, contacts: [] })
       expect(yield* InterlinkSql.exists(db)).toBe(false)
+
+      yield* call(a, "interlink", { sessionID: titled.id, kind: "message", prompt: "titled" })
+      // An admitted historical row may name a session with no current agent; that is metadata, not an agent fallback.
+      yield* seed({
+        kind: "message",
+        sender_session: bare.id,
+        recipient_session: a.session.id,
+        admitted: "read",
+        read_seq: 1,
+      })
+      gotten.length = 0
+      const read = yield* InterlinkWindow.contacts(a.session.id)
+      expect(new Set(gotten)).toEqual(new Set([a.session.id]))
+      const expected = [yield* sessions.get(titled.id), yield* sessions.get(bare.id)].map(display)
+      expect(read.contacts.toSorted((p, q) => p.sessionID.localeCompare(q.sessionID))).toEqual(
+        expected.toSorted((p, q) => p.sessionID.localeCompare(q.sessionID)),
+      )
+      expect(read.contacts.find((item) => item.sessionID === titled.id)?.title).toBe("Titled peer")
+      expect(read.contacts.find((item) => item.sessionID === bare.id)?.agent).toBeUndefined()
     }),
   ),
 )
@@ -291,6 +291,7 @@ enabled.live(
         Effect.gen(function* () {
           const where = yield* location(dir)
           const elsewhere = yield* location(other)
+          const sessions = yield* Session.Service
           const a = yield* party(where, "principal")
           const b = yield* party(elsewhere, "principal")
           yield* call(a, "interlink", { sessionID: b.session.id, kind: "message", prompt: "hello" })
@@ -301,19 +302,19 @@ enabled.live(
           const map = yield* InterlinkWindow.contacts(a.session.id)
           expect(map.contacts.map((item) => item.sessionID)).toEqual([b.session.id])
           expect(map.contacts[0]?.projectID).toBe(b.session.projectID)
-          expect((yield* InterlinkWindow.headers(a.session.id, [b.session.id])).headers[0]?.sessionID).toBe(
-            b.session.id,
-          )
+          expect(map.contacts[0]).toEqual(display(yield* sessions.get(b.session.id)))
           expect(yield* interlink.live(b.session)).toBe(false)
 
           yield* locations.invalidate(where)
           expect(yield* interlink.live(a.session)).toBe(false)
           expect(yield* InterlinkWindow.contacts(a.session.id)).toEqual({ root: a.session.id, contacts: [] })
-          expect(yield* InterlinkWindow.headers(a.session.id, [b.session.id])).toEqual({
-            root: a.session.id,
-            headers: [],
-          })
           expect(yield* interlink.live(a.session)).toBe(false)
+          // An ordinary native activation restores the same known contact; cold did not mean deleted.
+          yield* party(where, "principal")
+          expect((yield* InterlinkWindow.contacts(a.session.id)).contacts.map((item) => item.sessionID)).toEqual([
+            b.session.id,
+          ])
+          expect(yield* interlink.live(b.session)).toBe(false)
         }),
       ),
     ),
@@ -334,29 +335,23 @@ enabled.live("the root's own switch decides: an off root reads nothing even when
           1,
         )
         expect(yield* InterlinkWindow.contacts(off.session.id)).toEqual({ root: off.session.id, contacts: [] })
-        expect(yield* InterlinkWindow.headers(off.session.id, [a.session.id])).toEqual({
-          root: off.session.id,
-          headers: [],
-        })
       }),
     ),
   ),
 )
 
-disabled.live("disabled: both reads are empty and an unknown ID keeps the native not-found error", () =>
+disabled.live("disabled: contacts are empty and an unknown ID keeps the native not-found error", () =>
   withDir((dir) =>
     Effect.gen(function* () {
       const a = yield* party(yield* location(dir), "principal")
       expect(yield* InterlinkWindow.contacts(a.session.id)).toEqual({ root: a.session.id, contacts: [] })
-      expect(yield* InterlinkWindow.headers(a.session.id, [a.session.id])).toEqual({ root: a.session.id, headers: [] })
       expect((yield* Effect.flip(InterlinkWindow.contacts(Session.ID.create())))._tag).toBe("Session.NotFoundError")
-      expect((yield* Effect.flip(InterlinkWindow.headers(Session.ID.create(), [])))._tag).toBe("Session.NotFoundError")
     }),
   ),
 )
 
 enabled.live(
-  "query plans: membership searches both journal indexes with counterparts outermost; headers use the primary key only",
+  "query plans: contacts search both journal indexes with counterparts outermost and native rows by primary key",
   () =>
     withDir((dir) =>
       Effect.gen(function* () {
@@ -402,23 +397,6 @@ enabled.live(
         const reversed = text.replace('FROM other CROSS JOIN "session_v2" ON', 'FROM "session_v2" CROSS JOIN other ON')
         expect(unindexed).not.toBe(text)
         expect(reversed).not.toBe(text)
-        // The header read: a page of IDs by primary key, never the top-level index or a scan. A `parent_id IS NULL`
-        // term made the unanalyzed planner choose `session_v2_parent_idx` here; the control is the same statement
-        // without its index.
-        // A page small beside the table, as in use; when a request covers most of a tiny analyzed table, scanning it is
-        // the cheaper plan and SQLite rightly takes it.
-        const ids = others.slice(0, 8).map((session) => session.id)
-        const lookup = InterlinkContacts.lookup(db, ids).toSQL()
-        expect(lookup.params).toEqual(ids)
-        const lookupText = lookup.params.reduce<string>(
-          (statement, id) => statement.replace("?", `'${id}'`),
-          lookup.sql,
-        )
-        const forced = lookupText.replace('from "session_v2"', 'from "session_v2" NOT INDEXED')
-        expect(forced).not.toBe(lookupText)
-        const primary = (found: string) =>
-          /SEARCH session_v2 USING INDEX sqlite_autoindex_session_v2_1 \(id=\?\)/.test(found) &&
-          !/session_v2_parent_idx|SCAN session_v2|_acf_interlink/.test(found)
         for (const analyzed of [false, true]) {
           if (analyzed) yield* db.run(sql`ANALYZE`).pipe(Effect.orDie)
           const actual = yield* db
@@ -434,18 +412,6 @@ enabled.live(
           expect(scan).toMatch(/SCAN _acf_interlink\b/)
           expect(indexed(scan)).toBe(false)
           expect(indexed(yield* plan(reversed))).toBe(false)
-          const header = yield* db
-            .all<{ detail: string }>(sql`EXPLAIN QUERY PLAN ${InterlinkContacts.lookup(db, ids).getSQL()}`)
-            .pipe(
-              Effect.orDie,
-              Effect.map((rows) => rows.map((row) => row.detail).join("\n")),
-            )
-          expect(header).toMatch(/SEARCH session_v2 USING INDEX sqlite_autoindex_session_v2_1 \(id=\?\)/)
-          expect(primary(header)).toBe(true)
-          expect(primary(yield* plan(lookupText))).toBe(true)
-          const full = yield* plan(forced)
-          expect(full).toContain("SCAN session_v2")
-          expect(primary(full)).toBe(false)
         }
         // The rendered statement returns what the reader returns.
         expect((yield* db.all<{ id: string }>(sql.raw(text)).pipe(Effect.orDie)).map((row) => row.id)).toEqual(

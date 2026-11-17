@@ -144,7 +144,7 @@ export function interlinkWindowFixture(on = true) {
     }
     const interlink = /^\/api\/experimental\/interlink\/session\/([^/]+)$/.exec(url.pathname)
     if (interlink) return Response.json(view(interlink[1]!))
-    const contacts = /^\/api\/experimental\/interlink\/session\/([^/]+)\/(contacts|contact-headers)$/.exec(url.pathname)
+    const contacts = /^\/api\/experimental\/interlink\/session\/([^/]+)\/contacts$/.exec(url.pathname)
     if (contacts) {
       const root = sessions.find((item) => item.id === contacts[1])?.parentID ?? contacts[1]!
       const ids = new Set([
@@ -158,27 +158,16 @@ export function interlinkWindowFixture(on = true) {
           .filter((id) => id !== root),
       ])
       const members = on ? sessions.filter((item) => ids.has(item.id) && !item.parentID) : []
-      if (contacts[2] === "contacts")
-        return Response.json({
-          root,
-          contacts: members.map((item) => ({
-            sessionID: item.id,
-            projectID: item.projectID,
-            updated: item.time.updated,
-          })),
-        })
-      const wanted = new Set(url.searchParams.getAll("ids"))
       return Response.json({
         root,
-        headers: members
-          .filter((item) => wanted.has(item.id))
-          .map((item) => ({
-            sessionID: item.id,
-            projectID: item.projectID,
-            title: item.title,
-            agent: item.agent,
-            time: item.time,
-          })),
+        contacts: members.map((item) => ({
+          sessionID: item.id,
+          projectID: item.projectID,
+          title: item.title,
+          agent: item.agent,
+          created: item.time.created,
+          updated: item.time.updated,
+        })),
       })
     }
     const match = /^\/api\/session\/([^/]+)(?:\/(message|inbox|permission|form|interrupt))?$/.exec(url.pathname)

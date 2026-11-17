@@ -301,8 +301,6 @@ export interface Interface {
    * session, in either direction, newest activity first. One journal read; empty until the table exists.
    */
   readonly contacts: (sessionID: SessionID) => Effect.Effect<readonly AcfInterlinkView.Contact[]>
-  /** The display headers of the requested sessions that exist and are top-level: primary-key reads, no journal read. */
-  readonly headers: (ids: readonly SessionID[]) => Effect.Effect<readonly AcfInterlinkView.ContactHeader[]>
   /**
    * §2.12 `report` input: every task's measurement fields, never its payload. Open tasks are measured live, with one
    * read per recipient however many of its tasks are open.

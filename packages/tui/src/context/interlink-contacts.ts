@@ -11,18 +11,15 @@ export function useInterlinkContacts(root: () => string, opened: () => boolean) 
   const data = useData()
   const client = useClient()
   const [members, setMembers] = createSignal<readonly AcfInterlinkView.Contact[]>([])
-  const [headers, setHeaders] = createSignal<ReadonlyMap<string, AcfInterlinkView.ContactHeader>>(new Map())
-  const [missing, setMissing] = createSignal<ReadonlySet<string>>(new Set())
+  const indexed = createMemo(() => new Map(members().map((item) => [item.sessionID as string, item])))
+  // Only a native deletion event suppresses an open-task counterpart. A passive gated-empty read is not deletion.
+  const [deleted, setDeleted] = createSignal<ReadonlySet<string>>(new Set())
   const [loading, setLoading] = createSignal(false)
   const [problem, setProblem] = createSignal(false)
-  const [failed, setFailed] = createSignal(false)
-  const [ready, setReady] = createSignal<string>()
   const state = {
     root: undefined as string | undefined,
     epoch: 0,
     revision: 0,
-    pending: new Set<string>(),
-    failed: new Set<string>(),
   }
   const scope = createMemo(() => {
     if (!opened()) return
@@ -36,8 +33,6 @@ export function useInterlinkContacts(root: () => string, opened: () => boolean) 
     if (!id) return
     const epoch = state.epoch
     const revision = ++state.revision
-    state.failed.clear()
-    setFailed(false)
     setLoading(true)
     setProblem(false)
     void client.api.experimental.interlink
@@ -53,67 +48,21 @@ export function useInterlinkContacts(root: () => string, opened: () => boolean) 
         if (current(id, epoch) && revision === state.revision) setLoading(false)
       })
   }
-  const ensure = (ids: readonly string[]) => {
-    const id = scope()
-    if (!id || ready() !== id) return
-    const epoch = state.epoch
-    const wanted = [...new Set(ids)].filter(
-      (item) =>
-        !data.session.get(item) &&
-        !headers().has(item) &&
-        !missing().has(item) &&
-        !state.pending.has(item) &&
-        !state.failed.has(item),
-    )
-    wanted.forEach((item) => state.pending.add(item))
-    // A bounded URL and one primary-key projection per batch; inactive callers request only their explicit page.
-    for (const batch of Array.from({ length: Math.ceil(wanted.length / 100) }, (_, index) =>
-      wanted.slice(index * 100, (index + 1) * 100),
-    )) {
-      void client.api.experimental.interlink
-        .headers({ sessionID: id, ids: batch })
-        .then((value) => {
-          if (!current(id, epoch)) return
-          const result = Schema.decodeUnknownSync(AcfInterlinkView.ContactHeaders)(value)
-          const next = new Map(headers())
-          const absent = new Set(missing())
-          const found = new Set<string>()
-          for (const header of result.headers) {
-            next.set(header.sessionID, header)
-            found.add(header.sessionID)
-          }
-          for (const item of batch) if (!found.has(item)) absent.add(item)
-          setHeaders(next)
-          setMissing(absent)
-        })
-        .catch(() => {
-          if (!current(id, epoch)) return
-          batch.forEach((item) => state.failed.add(item))
-          setFailed(true)
-        })
-        .finally(() => {
-          if (current(id, epoch)) batch.forEach((item) => state.pending.delete(item))
-        })
-    }
-  }
   createEffect(() => {
     const id = scope()
     if (!id) return
     if (state.root !== id) {
       state.root = id
       setMembers([])
-      setHeaders(new Map<string, AcfInterlinkView.ContactHeader>())
-      setMissing(new Set<string>())
+      setDeleted(new Set<string>())
     }
     state.epoch++
-    // Downstream effects can request headers as scope changes, before this effect initializes its generation.
-    setReady(id)
     untrack(refresh)
     const stop = client.event.listen((event) => {
       const value = event.details
       if (value.type === "server.connected") return refresh()
       if (value.type === "session.deleted") {
-        setMissing((before) => new Set([...before, value.data.sessionID]))
+        setDeleted((before) => new Set([...before, value.data.sessionID]))
         return
       }
       // Inbox enqueue precedes journal settlement. The committed tool receipt is the authoritative new-contact hint.
@@ -124,21 +73,16 @@ export function useInterlinkContacts(root: () => string, opened: () => boolean) 
       if (ids.some((other) => other !== id && !known.has(other) && data.session.root(other) !== id)) refresh()
     })
     onCleanup(() => {
-      setReady(undefined)
       state.epoch++
-      state.pending.clear()
-      state.failed.clear()
       stop()
     })
   })
   return {
-    members: () => (scope() ? members().filter((item) => !missing().has(item.sessionID)) : []),
-    header: (id: string) => (scope() ? headers().get(id) : undefined),
-    missing: (id: string) => missing().has(id),
+    members: () => (scope() ? members().filter((item) => !deleted().has(item.sessionID)) : []),
+    header: (id: string) => (scope() && !deleted().has(id) ? indexed().get(id) : undefined),
+    deleted: (id: string) => deleted().has(id),
     enabled: () => scope() !== undefined,
     loading: () => scope() !== undefined && loading(),
     problem: () => scope() !== undefined && problem(),
-    failed: () => scope() !== undefined && failed(),
-    ensure,
   }
 }

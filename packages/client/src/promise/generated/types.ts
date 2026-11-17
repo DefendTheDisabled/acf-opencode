@@ -464,14 +464,13 @@ export type PermissionRule = { action: string; resource: string; effect: Permiss
 
 export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
 
-export type AcfInterlinkViewContact = { sessionID: SessionID; projectID: ProjectID; updated: number }
-
-export type AcfInterlinkViewContactHeader = {
+export type AcfInterlinkViewContact = {
   sessionID: SessionID
   projectID: ProjectID
   title?: string
   agent?: AgentID
-  time: { created: number; updated: number }
+  created: number
+  updated: number
 }
 
 export type SessionForkBoundary =
@@ -1269,8 +1268,6 @@ export type ModelVariant = {
 export type PermissionRuleset = Array<PermissionRule>
 
 export type AcfInterlinkContacts = { root: SessionID; contacts: Array<AcfInterlinkViewContact> }
-
-export type AcfInterlinkContactHeaders = { root: SessionID; headers: Array<AcfInterlinkViewContactHeader> }
 
 export type UsageLimitsBudget = {
   id: string
@@ -4746,13 +4743,6 @@ export type ExperimentalInterlinkViewOutput = AcfInterlinkView
 export type ExperimentalInterlinkContactsInput = { readonly sessionID: string }
 
 export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
-
-export type ExperimentalInterlinkHeadersInput = {
-  readonly sessionID: string
-  readonly ids?: ReadonlyArray<string> | undefined
-}
-
-export type ExperimentalInterlinkHeadersOutput = AcfInterlinkContactHeaders
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

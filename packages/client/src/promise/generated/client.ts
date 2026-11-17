@@ -181,8 +181,6 @@ import type {
   ExperimentalInterlinkViewOutput,
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
-  ExperimentalInterlinkHeadersInput,
-  ExperimentalInterlinkHeadersOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1373,18 +1371,6 @@ export function make(options: ClientOptions) {
             {
               method: "GET",
               path: `/api/experimental/interlink/session/${encodeURIComponent(input.sessionID)}/contacts`,
-              successStatus: 200,
-              declaredStatuses: [400, 401, 404],
-              empty: false,
-            },
-            requestOptions,
-          ),
-        headers: (input: ExperimentalInterlinkHeadersInput, requestOptions?: RequestOptions) =>
-          request<ExperimentalInterlinkHeadersOutput>(
-            {
-              method: "GET",
-              path: `/api/experimental/interlink/session/${encodeURIComponent(input.sessionID)}/contact-headers`,
-              query: { ids: input["ids"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 404],
               empty: false,

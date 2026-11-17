@@ -77,28 +77,14 @@ export const read = Effect.fn("InterlinkWindow.read")(function* (sessionID: Sess
 
 /**
  * B5's contact map behind the same root normalization and passive gate as `read`: every existing top-level session
- * the family root exchanged an admitted Interlink task, message or return with, as sparse membership. Window-only;
- * one journal read, never a Location, catalog or session read per contact.
+ * the family root exchanged an admitted Interlink task, message or return with, including its display fields.
+ * Window-only; one journal statement with native primary-key joins, never a Location or service read per contact.
  */
 export const contacts = Effect.fn("InterlinkWindow.contacts")(function* (sessionID: Session.ID) {
   const open = yield* gate(sessionID)
   const root = open.root.id
   if (!open.on) return { root, contacts: [] } satisfies AcfInterlinkView.Contacts
   return { root, contacts: yield* open.interlink.contacts(root) } satisfies AcfInterlinkView.Contacts
-}, Effect.scoped)
-
-/**
- * Display headers for the sessions the window asks for, behind the same gate: primary-key reads of the native rows,
- * with no journal read or membership check. These are operator-readable session headers, never `Session.Info`.
- */
-export const headers = Effect.fn("InterlinkWindow.headers")(function* (
-  sessionID: Session.ID,
-  ids: readonly Session.ID[],
-) {
-  const open = yield* gate(sessionID)
-  const root = open.root.id
-  if (!open.on) return { root, headers: [] } satisfies AcfInterlinkView.ContactHeaders
-  return { root, headers: yield* open.interlink.headers(ids) } satisfies AcfInterlinkView.ContactHeaders
 }, Effect.scoped)
 
 /**

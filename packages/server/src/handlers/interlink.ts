@@ -22,8 +22,5 @@ export const InterlinkHandler = HttpApiBuilder.group(Api, "server.interlink", (h
     return handlers
       .handle("interlink.view", ({ params }) => provide(InterlinkWindow.read(params.sessionID)))
       .handle("interlink.contacts", ({ params }) => provide(InterlinkWindow.contacts(params.sessionID)))
-      .handle("interlink.headers", ({ params, query }) =>
-        provide(InterlinkWindow.headers(params.sessionID, query.ids ?? [])),
-      )
   }),
 )

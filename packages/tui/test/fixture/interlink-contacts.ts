@@ -1,14 +1,14 @@
 import type { SessionInfo } from "@opencode/client"
 import { interlinkIDs, interlinkWindowFixture } from "./interlink-window"
 
-/** Sparse history in a cold project. Native session listing intentionally does not prefill its display headers. */
+/** Native contact history in a cold project; its display projection never fills the full Session.Info cache. */
 export function contactMapFixture(
   options: {
     on?: boolean
     inactive?: number
     contacts?: () => Promise<void>
     failContacts?: () => boolean
-    failHeaders?: () => boolean
+    gated?: () => boolean
   } = {},
 ) {
   const base = interlinkWindowFixture(options.on ?? true)
@@ -36,42 +36,29 @@ export function contactMapFixture(
     ...history.map((item) => item.id),
   ])
   const removed = new Set<string>()
-  const calls = { contacts: 0, headers: [] as string[][], metadata: [] as string[], requests: [] as URL[] }
+  const calls = { contacts: 0, metadata: [] as string[], requests: [] as URL[] }
   const handler = async (url: URL, request: Request): Promise<Response | undefined> => {
     calls.requests.push(url)
-    const map = /^\/api\/experimental\/interlink\/session\/([^/]+)\/(contacts|contact-headers)$/.exec(url.pathname)
+    const map = /^\/api\/experimental\/interlink\/session\/([^/]+)\/contacts$/.exec(url.pathname)
     if (map) {
       const root = map[1]!
-      if (map[2] === "contacts") {
-        calls.contacts++
-        await options.contacts?.()
-        if (options.failContacts?.()) return Response.json({ message: "fixture read failure" }, { status: 500 })
-        return Response.json({
-          root,
-          contacts:
-            options.on === false
-              ? []
-              : records
-                  .filter((item) => members.has(item.id) && !removed.has(item.id) && !item.parentID)
-                  .map((item) => ({ sessionID: item.id, projectID: item.projectID, updated: item.time.updated })),
-        })
-      }
-      const ids = url.searchParams.getAll("ids")
-      calls.headers.push(ids)
-      if (options.failHeaders?.()) return Response.json({ message: "fixture header failure" }, { status: 500 })
+      calls.contacts++
+      await options.contacts?.()
+      if (options.failContacts?.()) return Response.json({ message: "fixture read failure" }, { status: 500 })
       return Response.json({
         root,
-        headers:
-          options.on === false
+        contacts:
+          options.on === false || options.gated?.()
             ? []
             : records
-                .filter((item) => ids.includes(item.id) && !removed.has(item.id) && !item.parentID)
+                .filter((item) => members.has(item.id) && !removed.has(item.id) && !item.parentID)
                 .map((item) => ({
                   sessionID: item.id,
                   projectID: item.projectID,
                   title: item.title,
                   agent: item.agent,
-                  time: item.time,
+                  created: item.time.created,
+                  updated: item.time.updated,
                 })),
       })
     }

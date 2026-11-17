@@ -227,7 +227,6 @@ const make = (settings: Settings) =>
       finished,
       // Until the table exists no reader issues SQL against it (§2.3).
       contacts: (sessionID) => (state.ready ? InterlinkContacts.list(base.db, sessionID) : Effect.succeed([])),
-      headers: (ids) => InterlinkContacts.headers(base.db, ids),
       measurements,
       text,
       retrying,
@@ -279,7 +278,6 @@ const disabled = Effect.gen(function* () {
     view: (sessionID) => none({ sessionID, held: { items: [], total: 0 }, sent: { items: [], total: 0 } }),
     finished: () => none([]),
     contacts: () => none([]),
-    headers: () => none([]),
     measurements: () => none([]),
     text: () => none(undefined),
     retrying: () => none(undefined),
