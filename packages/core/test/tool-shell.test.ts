@@ -3,7 +3,8 @@ import { realpathSync, watch } from "node:fs"
 import os from "os"
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Schedule, Scope, Stream } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Schedule, Schema, Scope, Stream } from "effect"
+import { Document, Info } from "@opencode/schema/config"
 import { Money } from "@opencode/schema/money"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -169,6 +170,25 @@ const replacements = [
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
+// CP-ocp-112: config the test changes between requests inside one Location graph.
+const hot = { entries: [] as Document[] }
+const workDocument = (work: string) =>
+  new Document({
+    type: "document",
+    path: AbsolutePath.make(path.resolve("/config/opencode.json")),
+    info: Schema.decodeUnknownSync(Info)({ experimental: { work_dir: work } }),
+  })
+const hotIt = testEffect(
+  AppNodeBuilder.build(nodes, [
+    ...replacements,
+    Config.node.replace(
+      Layer.succeed(
+        Config.Service,
+        Config.Service.of({ entries: () => Effect.sync(() => [...hot.entries]), changes: () => Stream.empty }),
+      ),
+    ),
+  ]),
+)
 const it = testEffect(
   AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(shellPluginSupervisor)]),
 )
@@ -584,6 +604,34 @@ describe("CP112 agent work folder in shells", () => {
         expect(yield* rawChild()).toBe(inherited)
       }).pipe(Effect.ensuring(Effect.sync(() => delete process.env.OPENCODE_WORK_DIR)))
     }),
+  )
+
+  // One Location graph throughout: a changed setting reaches the next request without reloading the Location.
+  hotIt.live("a changed work folder reaches the next description and shell in the same Location graph", () =>
+    Effect.gen(function* () {
+      const directory = yield* tmpdirScoped()
+      const first = path.join(directory.path, "first")
+      const second = path.join(directory.path, "second")
+      reset()
+      hot.entries = [workDocument(first)]
+      return yield* withSession(directory.path, (registry) =>
+        Effect.gen(function* () {
+          const hooks = yield* PluginHooks.Service
+          const shellDescription = () =>
+            hooks
+              .trigger("session", "context", context("base"))
+              .pipe(Effect.map((event) => event.tools.shell?.description ?? ""))
+          expect(yield* shellDescription()).toContain(`OPENCODE_WORK_DIR is ${realpathSync(first)},`)
+          expect(yield* shellWork(registry)).toBe(realpathSync(first))
+          hot.entries = [workDocument(second)]
+          expect(yield* shellDescription()).toContain(`OPENCODE_WORK_DIR is ${realpathSync(second)},`)
+          expect(yield* shellWork(registry)).toBe(realpathSync(second))
+          hot.entries = []
+          expect(yield* shellDescription()).not.toContain("OPENCODE_WORK_DIR")
+          expect(yield* shellWork(registry)).toBe("")
+        }),
+      )
+    }).pipe(Effect.ensuring(Effect.sync(() => (hot.entries = [])))),
   )
 
   // The production plugin registers the real session hook; the `it` stub's hook is a no-op.

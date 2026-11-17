@@ -149,6 +149,61 @@ describe("WorkDir.resolve", () => {
     }),
   )
 
+  // A junction needs no symlink privilege on Windows; elsewhere the "junction" type is ignored and a symlink is made.
+  // Teardown unlinks the link itself, never its target.
+  const link = (target: string, alias: string) =>
+    Effect.acquireRelease(
+      Effect.promise(() => fs.symlink(target, alias, "junction")),
+      () => Effect.promise(() => fs.unlink(alias).catch(() => undefined)),
+    )
+
+  it.live("canonicalizes through an alias: the real folder, not the alias's spelling", () =>
+    Effect.gen(function* () {
+      const test = yield* fixture
+      const real = path.join(test.root, "real-work")
+      const alias = path.join(test.root, "alias-work")
+      yield* Effect.promise(() => fs.mkdir(real))
+      yield* link(real, alias)
+      const work = yield* withEnv(undefined, WorkDir.resolve([document({ work_dir: alias })], test.global))
+      expect(work).toBe(yield* Effect.promise(() => fs.realpath(real)))
+      expect(work).not.toBe(alias)
+    }),
+  )
+
+  it.live("refuses an alias that leads into the OS temp folder, though its spelling is outside", () =>
+    Effect.gen(function* () {
+      const test = yield* fixture
+      const alias = path.join(test.root, "temp-alias")
+      yield* link(test.global.systemTmp!, alias)
+      const log = warnings()
+      const work = yield* withEnv(
+        undefined,
+        WorkDir.resolve([document({ work_dir: path.join(alias, "work") })], test.global),
+      ).pipe(Effect.provide(log.layer))
+      expect(work).toBeUndefined()
+      expect(log.messages).toHaveLength(1)
+    }),
+  )
+
+  it.live("retries a folder that could not be created, warning once, and resolves once the cause is gone", () =>
+    Effect.gen(function* () {
+      const test = yield* fixture
+      const value = path.join(test.root, "occupied")
+      yield* Effect.promise(() => fs.writeFile(value, "a file where the folder should be"))
+      const entries = [document({ work_dir: value })]
+      const log = warnings()
+      yield* Effect.gen(function* () {
+        expect(yield* withEnv(undefined, WorkDir.resolve(entries, test.global))).toBeUndefined()
+        expect(yield* withEnv(undefined, WorkDir.resolve(entries, test.global))).toBeUndefined()
+      }).pipe(Effect.provide(log.layer))
+      expect(log.messages).toHaveLength(1)
+      yield* Effect.promise(() => fs.rm(value))
+      expect(yield* withEnv(undefined, WorkDir.resolve(entries, test.global))).toBe(
+        yield* Effect.promise(() => fs.realpath(value)),
+      )
+    }),
+  )
+
   it.live("is undefined without an OS temp folder (workerd)", () =>
     Effect.gen(function* () {
       const test = yield* fixture

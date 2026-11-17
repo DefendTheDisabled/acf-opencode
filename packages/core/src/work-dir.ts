@@ -9,9 +9,12 @@ import type { Global } from "@opencode/util/global"
 // CP-ocp-112: the agent work folder, the default place for agents' working files.
 export const ENV = "OPENCODE_WORK_DIR"
 
-// Keyed by configured value and OS temp folder, so repeated requests do no filesystem work and a
-// rejected value warns once. A folder removed while the process runs is not recreated.
+// Keyed by configured value and OS temp folder. A resolved folder and a rejected value are cached, so
+// repeated requests do no filesystem work and a rejection warns once (concurrent first requests may each
+// warn). A folder removed while the process runs is not recreated.
 const cache = new Map<string, string | undefined>()
+// A folder that could not be created is retried on later requests, warning once until it resolves.
+const unavailable = new Set<string>()
 
 /**
  * The canonical work folder, or undefined. The environment overrides config, so a nested OpenCode
@@ -24,9 +27,10 @@ export const resolve = Effect.fnUntraced(function* (entries: readonly Entry[], g
   const system = global.systemTmp
   const key = `${value}\0${system}`
   if (cache.has(key)) return cache.get(key)
-  const result = yield* canonical(value, system)
-  cache.set(key, result)
-  return result
+  const result = yield* canonical(value, system, key)
+  if (result.retry) return undefined
+  cache.set(key, result.path)
+  return result.path
 })
 
 function configured(entries: readonly Entry[]) {
@@ -35,21 +39,30 @@ function configured(entries: readonly Entry[]) {
   )?.info.experimental?.work_dir
 }
 
-const canonical = Effect.fnUntraced(function* (value: string, system: string) {
+const canonical = Effect.fnUntraced(function* (value: string, system: string, key: string) {
   if (!path.isAbsolute(value)) return yield* ignored(value, "not an absolute path")
-  // Check the configured path first so an overlapping value never creates a folder inside OS temp.
+  // Check the configured path first, so a value that names OS temp lexically creates no folder there. An alias
+  // into OS temp is caught after realpath, below.
   if (overlaps(path.resolve(value), system)) return yield* ignored(value, "overlaps the OS temp folder")
   const real = yield* Effect.tryPromise(async () => {
     await fs.promises.mkdir(value, { recursive: true })
     return fs.promises.realpath(value)
   }).pipe(Effect.orElseSucceed(() => undefined))
-  if (real === undefined) return yield* ignored(value, "could not be created")
+  if (real === undefined) {
+    if (!unavailable.has(key))
+      yield* Effect.logWarning("agent work folder could not be created; retried on later requests", { value })
+    unavailable.add(key)
+    return { retry: true as const }
+  }
+  unavailable.delete(key)
   if (overlaps(real, system)) return yield* ignored(value, "overlaps the OS temp folder")
-  return real
+  return { retry: false as const, path: real }
 })
 
 function ignored(value: string, reason: string) {
-  return Effect.logWarning("agent work folder ignored", { value, reason }).pipe(Effect.as(undefined))
+  return Effect.logWarning("agent work folder ignored", { value, reason }).pipe(
+    Effect.as({ retry: false as const, path: undefined }),
+  )
 }
 
 /** Equal to, inside, or containing the OS temp folder. win32 path.relative compares case-insensitively. */
