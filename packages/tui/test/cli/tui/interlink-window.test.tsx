@@ -61,7 +61,7 @@ async function windowState() {
 }
 
 for (const width of [120, 60])
-  test(`B5 ${width}: running and idle task partners, separate held badges, own tasks, and no message-only row`, async () => {
+  test(`B5 ${width}: current task partners and historical message contacts share the map, not the footer count`, async () => {
     const fake = interlinkWindowFixture()
     const state = await windowState()
     await using app = await createAppFixture({
@@ -80,11 +80,11 @@ for (const width of [120, 60])
         value.includes("Interlink · Reviews") &&
         value.includes("Interlink · B5") &&
         value.includes("◷2") &&
-        value.includes("Open tasks:"),
+        value.includes('Open tasks: 1 from "Requesting'),
       { maxPasses: 200 },
     )
     expect(frame).toContain("Interlink · B5")
-    expect(frame).not.toContain("Message-only contact")
+    if (width === 120) expect(frame).toContain("Message-only contact")
     expect(frame).toContain("◷1")
     const own = frame.split("\n").find((line) => line.includes("Open tasks:"))!
     expect(own).toContain("Open tasks: 1 from")
@@ -93,12 +93,14 @@ for (const width of [120, 60])
     if (width === 60) {
       expect(own).toContain('"Requesting')
       expect(own).not.toContain("...")
+      expect(frame).toContain("Idle review")
     }
     const running = frame.split("\n").find((line) => line.includes("Running review"))
     const idle = frame.split("\n").find((line) => line.includes("Idle review"))
     if (width === 120) {
       expect(running).toContain("⋯")
       expect(running).toContain("◷2")
+      expect(running!.indexOf("Running review")).toBeLessThan(running!.indexOf("Principal-Gpt"))
       expect(idle).not.toContain("⋯")
       expect(idle).toContain("◷1")
     }
@@ -184,13 +186,12 @@ test("B5 partner rows retain native Stop guards, copy ID and open by ID", async 
   await app.waitForFrame((frame) => frame.includes("Running review") && frame.includes("Interlink · Reviews"), {
     maxPasses: 200,
   })
-  // Native initial selection is the running family child, then caller, idle partner, running partner.
-  app.mockInput.pressArrow("down")
-  app.mockInput.pressArrow("down")
+  // Running contacts get their native held activity rank: caller, message, running partner, then idle partner.
+  for (let index = 0; index < 4; index++) app.mockInput.pressArrow("down")
   app.mockInput.pressKey("F7")
   await app.renderOnce()
   expect(fake.state.stopped).toEqual([])
-  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("up")
   app.mockInput.pressKey("F7")
   await app.waitForFrame(() => fake.state.stopped.length === 1, { maxPasses: 200 })
   expect(fake.state.stopped).toEqual([interlinkIDs.running])

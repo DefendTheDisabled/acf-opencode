@@ -50,10 +50,10 @@ export function Dialog(
     <ThemeContextProvider context="dialog">
       <box
         onMouseDown={() => {
-          dismiss = !!renderer.getSelection()
+          dismiss = !!renderer.getSelection()?.getSelectedText()
         }}
         onMouseUp={() => {
-          if (dismiss) {
+          if (dismiss || renderer.getSelection()?.getSelectedText()) {
             dismiss = false
             return
           }
@@ -112,11 +112,7 @@ export function DialogHeader(
         </text>
       )}
       {props.children}
-      <text
-        fg={theme.text.muted}
-        flexShrink={0}
-        onMouseUp={() => (props.onClose ?? dialog.clear)()}
-      >
+      <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => (props.onClose ?? dialog.clear)()}>
         {props.closeLabel ?? "esc"}
       </text>
     </box>

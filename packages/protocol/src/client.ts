@@ -69,9 +69,9 @@ export const groupNames = {
   "server.interlink": "interlink",
 } as const
 
-// Legacy aliases preserve previously shipped paths. Interlink's view is new, so it never had a stable path to keep.
-export const clientAlias = (alias: { readonly from: ReadonlyArray<string> }) =>
-  alias.from.join(".") !== "interlink.view"
+// Legacy aliases preserve previously shipped paths. Interlink's reads are new, so they never had a stable path to keep.
+const unshipped = new Set(["interlink.view", "interlink.contacts"])
+export const clientAlias = (alias: { readonly from: ReadonlyArray<string> }) => !unshipped.has(alias.from.join("."))
 
 // Experimental routes carry no compatibility promise, so the generated clients nest them under
 // `client.experimental` instead of beside stable methods. The URL decides rather than the OpenAPI

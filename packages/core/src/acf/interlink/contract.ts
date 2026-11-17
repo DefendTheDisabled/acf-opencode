@@ -2,6 +2,7 @@
 
 import { Effect, Schema } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import type { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
 import type { SessionError } from "@opencode/schema/session-error"
 import { Agent } from "../../agent.js"
 import { Database } from "../../database/database.js"
@@ -307,6 +308,14 @@ export interface Interface {
   readonly view: (sessionID: SessionID, options?: { readonly limit?: number }) => Effect.Effect<View>
   /** The most recently finished tasks a session held or sent, newest first. */
   readonly finished: (sessionID: SessionID, limit: number) => Effect.Effect<readonly TaskView[]>
+  /**
+   * B5's contact map: every existing top-level session that exchanged an admitted task, message or return with this
+   * session, in either direction, newest activity first. One journal read; empty until the table exists.
+   */
+  readonly contacts: (
+    sessionID: SessionID,
+    options?: { readonly model?: boolean },
+  ) => Effect.Effect<readonly AcfInterlinkView.Contact[]>
   /**
    * §2.12 `report` input: every task's measurement fields, never its payload. Open tasks are measured live, with one
    * read per recipient however many of its tasks are open.

@@ -1213,6 +1213,16 @@ export type AcfAgentIdentityServed =
   | { state: "unknown" }
   | { state: "known"; model: ModelRef; assistantMessageID?: SessionMessageID }
 
+export type AcfInterlinkViewContact = {
+  sessionID: SessionID
+  projectID: ProjectID
+  title?: string
+  agent?: AgentID
+  model?: ModelRef
+  created: number
+  updated: number
+}
+
 export type ProviderSettings = {
   timeout?: number | false
   headerTimeout?: number | false
@@ -2517,6 +2527,8 @@ export type AcfAgentIdentityInfo = {
   served: AcfAgentIdentityServed
   scope: "selection" | "attempt"
 }
+
+export type AcfInterlinkContacts = { root: SessionID; contacts: Array<AcfInterlinkViewContact> }
 
 export type ProviderRequest = {
   settings: ProviderSettings
@@ -4734,6 +4746,10 @@ export type ProjectUpdateOutput = Project
 export type ExperimentalInterlinkViewInput = { readonly sessionID: string }
 
 export type ExperimentalInterlinkViewOutput = AcfInterlinkView
+
+export type ExperimentalInterlinkContactsInput = { readonly sessionID: string }
+
+export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

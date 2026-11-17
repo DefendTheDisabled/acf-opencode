@@ -4,7 +4,8 @@ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { useBindings } from "@opentui/keymap/solid"
 import type { SessionInfo } from "@opencode/client"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { sessionAgentLabel } from "@opencode/client/profile-selection"
+import { agentIdentityLabel, sessionAgentLabel } from "@opencode/client/profile-selection"
+import { roleProfiles } from "@opencode/client/saved-agent"
 import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../../ui/dialog"
 import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
 import { useRoute, useRouteData } from "../../context/route"
@@ -25,6 +26,7 @@ import { DialogShellOutput } from "../../component/dialog-shell-output"
 import { Keymap } from "../../context/keymap"
 import { useSessionTerminals } from "../../context/session-terminals"
 import { useInterlinkView } from "../../context/interlink"
+import { useInterlinkContacts } from "../../context/interlink-contacts"
 import { interlinkPartners, openTaskLine } from "../../util/interlink-view"
 import { projectName } from "../../util/project"
 import { sessionPath } from "./header"
@@ -43,8 +45,18 @@ import {
 // re-derivation of v1's dialog (Groups 1c, 24, 25) on v2's DialogSelect. CP-ocp-101: it is the one window for
 // subagents, shell commands and terminals, replacing upstream's bottom panel; Shell and Terminals are its other views.
 
-export type SessionTreeRow = {
-  session: SessionInfo
+export type SessionTreeInfo = {
+  id: string
+  parentID?: string
+  title?: string
+  agent?: string
+  projectID?: string
+  model?: SessionInfo["model"]
+  time: { created: number; updated: number }
+}
+
+export type SessionTreeRow<T extends SessionTreeInfo = SessionInfo> = {
+  session: T
   depth: number
   prefix: string
 }
@@ -56,12 +68,12 @@ export function treeStamp(time: number) {
 }
 
 /** Fill only unseen ranks: later arrivals never lift a parent's held branch maximum while the tree is open. */
-export function rankFamily(
-  family: readonly SessionInfo[],
+export function rankFamily<T extends SessionTreeInfo>(
+  family: readonly T[],
   ranks: Map<string, number>,
-  activity: (session: SessionInfo) => number,
+  activity: (session: T) => number,
 ) {
-  const children = new Map<string, SessionInfo[]>()
+  const children = new Map<string, T[]>()
   for (const session of family) {
     if (!session.parentID) continue
     const list = children.get(session.parentID) ?? []
@@ -69,13 +81,13 @@ export function rankFamily(
     children.set(session.parentID, list)
   }
   const visiting = new Set<string>()
-  const rank = (session: SessionInfo): number => {
+  const rank = (session: T): number => {
     const held = ranks.get(session.id)
     if (held !== undefined) return held
     const own = activity(session)
     if (visiting.has(session.id)) return own
     visiting.add(session.id)
-    const value = Math.max(own, ...(children.get(session.id) ?? []).map(rank))
+    const value = (children.get(session.id) ?? []).reduce((value, child) => Math.max(value, rank(child)), own)
     visiting.delete(session.id)
     ranks.set(session.id, value)
     return value
@@ -84,8 +96,8 @@ export function rankFamily(
 }
 
 /** Each session's children, newest rank first, creation and wrap-safe ID as tie-breaks. */
-function childrenOf(sessions: readonly SessionInfo[], rank: (session: SessionInfo) => number) {
-  const byParent = new Map<string, SessionInfo[]>()
+function childrenOf<T extends SessionTreeInfo>(sessions: readonly T[], rank: (session: T) => number) {
+  const byParent = new Map<string, T[]>()
   for (const session of sessions) {
     if (!session.parentID) continue
     const list = byParent.get(session.parentID) ?? []
@@ -99,17 +111,17 @@ function childrenOf(sessions: readonly SessionInfo[], rank: (session: SessionInf
 }
 
 /** Root first, then depth-first. */
-export function sessionTreeRows(
-  sessions: readonly SessionInfo[],
+export function sessionTreeRows<T extends SessionTreeInfo>(
+  sessions: readonly T[],
   rootID: string,
-  rank = (session: SessionInfo) => session.time.created,
-): SessionTreeRow[] {
+  rank = (session: T) => session.time.created,
+): SessionTreeRow<T>[] {
   const children = childrenOf(sessions, rank)
   const root = sessions.find((session) => session.id === rootID)
   if (!root) return []
-  const rows: SessionTreeRow[] = []
+  const rows: SessionTreeRow<T>[] = []
   const seen = new Set<string>()
-  const visit = (session: SessionInfo, depth: number, indent: string, last: boolean) => {
+  const visit = (session: T, depth: number, indent: string, last: boolean) => {
     if (seen.has(session.id)) return
     seen.add(session.id)
     rows.push({ session, depth, prefix: depth === 0 ? "" : indent + (last ? "└─ " : "├─ ") })
@@ -123,9 +135,11 @@ export function sessionTreeRows(
 
 // ACF CP-ocp-095: fold each parent's fully idle subagent branches into one row after its active ones.
 const FOLD = "fold:"
+const MORE = "more:"
+const CONTACT_PAGE = 50
 export type TreeFold = { key: string; members: string[]; last: number; open: boolean }
-export type FoldedTreeRow =
-  | (SessionTreeRow & { fold?: undefined; group?: string })
+export type FoldedTreeRow<T extends SessionTreeInfo = SessionInfo> =
+  | (SessionTreeRow<T> & { fold?: undefined; group?: string })
   | { fold: TreeFold; depth: number; prefix: string; session?: undefined; group?: undefined }
 
 /**
@@ -136,19 +150,19 @@ export type FoldedTreeRow =
  * is sure to give the plain tree. `members` is every session in the folded branches; `last`, their latest update.
  * A lone idle session with no subagents is shown as itself.
  */
-export function foldTreeRows(
-  sessions: readonly SessionInfo[],
+export function foldTreeRows<T extends SessionTreeInfo>(
+  sessions: readonly T[],
   rootID: string,
-  rank: (session: SessionInfo) => number,
-  active: (session: SessionInfo) => boolean,
+  rank: (session: T) => number,
+  active: (session: T) => boolean,
   open: ReadonlySet<string>,
   keep?: string,
-): FoldedTreeRow[] {
+): FoldedTreeRow<T>[] {
   const children = childrenOf(sessions, rank)
   const root = sessions.find((session) => session.id === rootID)
   if (!root) return []
   const busy = new Map<string, boolean>()
-  const isBusy = (session: SessionInfo): boolean => {
+  const isBusy = (session: T): boolean => {
     const known = busy.get(session.id)
     if (known !== undefined) return known
     busy.set(session.id, false)
@@ -156,17 +170,17 @@ export function foldTreeRows(
     busy.set(session.id, value)
     return value
   }
-  const rows: FoldedTreeRow[] = []
+  const rows: FoldedTreeRow<T>[] = []
   const seen = new Set<string>()
-  const visit = (session: SessionInfo, depth: number, indent: string, last: boolean, group?: string) => {
+  const visit = (session: T, depth: number, indent: string, last: boolean, group?: string) => {
     if (seen.has(session.id)) return
     seen.add(session.id)
     rows.push({ session, depth, prefix: depth === 0 ? "" : indent + (last ? "└─ " : "├─ "), group })
     const next = depth === 0 ? "" : indent + (last ? "   " : "│  ")
     const list = children(session.id)
     let idle = group ? [] : list.filter((child) => !isBusy(child))
-    const members = new Map<string, SessionInfo>()
-    const collect = (item: SessionInfo) => {
+    const members = new Map<string, T>()
+    const collect = (item: T) => {
       if (members.has(item.id)) return
       members.set(item.id, item)
       children(item.id).forEach(collect)
@@ -180,7 +194,7 @@ export function foldTreeRows(
     )
     if (idle.length === 0) return
     const expanded = open.has(session.id)
-    const latest = Math.max(...[...members.values()].map((item) => item.time.updated))
+    const latest = [...members.values()].reduce((value, item) => Math.max(value, item.time.updated), 0)
     rows.push({
       fold: { key: session.id, members: [...members.keys()], last: latest, open: expanded },
       depth: depth + 1,
@@ -197,8 +211,15 @@ export function foldTitle(fold: TreeFold) {
   return `${fold.open ? "▾" : "▸"} ${count} inactive session${count === 1 ? "" : "s"}`
 }
 
+/** Empty attention replies must not rebuild the tree. Row gutters still read each session's current request. */
+export function pendingAttention(data: Pick<ReturnType<typeof useData>["session"], "permission" | "form">) {
+  return createMemo(() => new Set([...data.permission.sessions(), ...data.form.sessions()]), new Set<string>(), {
+    equals: (before, after) => before.size === after.size && [...before].every((id) => after.has(id)),
+  })
+}
+
 /** Root rows keep their title; descendants read `Agent: title`, as v2's subagent panel names them. */
-export function sessionTreeTitle(session: SessionInfo, depth: number, identity?: string) {
+export function sessionTreeTitle(session: SessionTreeInfo, depth: number, identity?: string) {
   const title = withTimestampedFallback(session)
   if (identity) return `${identity} — ${title}`
   if (depth === 0) return title
@@ -269,6 +290,72 @@ export async function loadFamily(
   return { state: "done", failed: failed.size, truncated: queue.length > 0 }
 }
 
+export type WindowRow =
+  | (FoldedTreeRow<SessionTreeInfo> & { category?: string; more?: undefined })
+  | {
+      more: { key: string; count: number }
+      category: string
+      fold?: undefined
+      session?: undefined
+      group: string
+      depth: number
+      prefix: string
+    }
+
+/** Native folds over project-grouped display headers. Pages bound requested headers, not lifetime membership. */
+export function contactTreeRows(
+  sessions: readonly (SessionTreeInfo & { projectID: string })[],
+  input: {
+    ranks: Map<string, number>
+    active: Map<string, boolean>
+    live: (session: SessionTreeInfo) => boolean
+    activity: (session: SessionTreeInfo) => number
+    open: ReadonlySet<string>
+    all: boolean
+    pages: ReadonlyMap<string, number>
+    project: (id: string) => string
+  },
+): WindowRow[] {
+  const projects = new Map<string, SessionTreeInfo[]>()
+  for (const session of sessions) {
+    if (!input.ranks.has(session.id)) input.ranks.set(session.id, input.activity(session))
+    // A contact that wakes beyond an unloaded page becomes visible, then holds its place until close.
+    const live = input.live(session)
+    if (!input.active.has(session.id) || live)
+      input.active.set(session.id, input.active.get(session.id) === true || live)
+    const list = projects.get(session.projectID) ?? []
+    list.push(session)
+    projects.set(session.projectID, list)
+  }
+  return [...projects]
+    .toSorted((a, b) => input.project(a[0]).localeCompare(input.project(b[0])) || a[0].localeCompare(b[0]))
+    .flatMap(([project, members]): WindowRow[] => {
+      const key = `interlink:${project}`
+      const category = `Interlink · ${input.project(project)} (${members.length})`
+      const root: SessionTreeInfo = { id: key, time: { created: 0, updated: 0 } }
+      const open = input.all ? new Set([...input.open, key]) : input.open
+      const rows = foldTreeRows(
+        [root, ...members.map((session) => ({ ...session, parentID: key }))],
+        key,
+        (session) => input.ranks.get(session.id) ?? session.time.updated,
+        (session) => input.active.get(session.id) === true,
+        open,
+      ).slice(1)
+      const inactive = rows.flatMap((row) => (row.fold ? row.fold.members : []))
+      const expanded = input.all || open.has(key)
+      const count = input.pages.get(key) ?? CONTACT_PAGE
+      const page = new Set(inactive.slice(0, count))
+      const shown = rows.flatMap((row): WindowRow[] => {
+        if (row.fold && input.all) return []
+        if (row.session && row.group && !page.has(row.session.id)) return []
+        return [{ ...row, category }]
+      })
+      if (expanded && inactive.length > count)
+        shown.push({ more: { key, count: inactive.length - count }, category, group: key, depth: 1, prefix: "└─ " })
+      return shown
+    })
+}
+
 export function DialogSessionTree(
   props: {
     view?: SessionWindowView
@@ -294,24 +381,8 @@ export function DialogSessionTree(
   const terminals = useSessionTerminals()
   const interlink = useInterlinkView(() => current.sessionID)
   const partners = createMemo(() => interlinkPartners(interlink()))
-  createEffect(() => {
-    for (const id of partners()) void data.session.sync(id).catch(() => undefined)
-  })
-  const partnerRows = createMemo(() =>
-    partners()
-      .flatMap((id) => {
-        const session = data.session.get(id)
-        if (!session || session.parentID) return []
-        const project = projectName(data.project.get(session.projectID)) || session.projectID
-        return [{ session, depth: 1, prefix: "", category: `Interlink · ${project}` }]
-      })
-      .toSorted(
-        (a, b) =>
-          a.category.localeCompare(b.category) ||
-          b.session.time.updated - a.session.time.updated ||
-          a.session.id.localeCompare(b.session.id),
-      ),
-  )
+  const [settled, setSettled] = createSignal(false)
+  const [contactsOpen, setContactsOpen] = createSignal(false)
   let selection: DialogSelectRef<string> | undefined
   let pressed: string | undefined
 
@@ -329,12 +400,14 @@ export function DialogSessionTree(
     if (data.session.get(root)) return root
     return sessionPath((id) => data.session.get(id), current.sessionID)[0]?.id ?? current.sessionID
   })
+  const contacts = useInterlinkContacts(rootID, () => settled() && contactsOpen())
   const attention = (id: string) =>
     (data.session.permission.list(id)?.length ?? 0) > 0
       ? ("permission" as const)
       : (data.session.form.list(id)?.length ?? 0) > 0
         ? ("question" as const)
         : (false as const)
+  const pending = pendingAttention(data.session)
   const ranks = new Map<string, number>()
   // CP-ocp-095: each session's activity when first seen, held like its rank so shown rows do not move while the tree
   // is open; the expanded folds; the fold each shown row belongs to and each fold's sessions. ctrl+a shows every
@@ -342,11 +415,11 @@ export function DialogSessionTree(
   // this window.
   const active = new Map<string, boolean>()
   const [unfolded, setUnfolded] = createSignal<ReadonlySet<string>>(new Set())
+  const [pages, setPages] = createSignal<ReadonlyMap<string, number>>(new Map())
   const [filter, updateFilter] = useStorage().memory("session-tree-fold", { initial: { all: false } })
   let groups = new Map<string, string>()
   let folds = new Map<string, string[]>()
-  const live = (session: SessionInfo) =>
-    data.session.status(session.id) === "running" || attention(session.id) !== false
+  const live = (session: SessionInfo) => data.session.status(session.id) === "running" || pending().has(session.id)
   const treeRows = () => {
     const family = sessionTreeRows(data.session.list(), rootID()).map((row) => row.session)
     const now = Date.now()
@@ -369,7 +442,69 @@ export function DialogSessionTree(
     for (const session of woke) active.set(session.id, true)
     return build()
   }
-  const rowValue = (row: FoldedTreeRow) => (row.fold ? FOLD + row.fold.key : row.session.id)
+  const contactRanks = new Map<string, number>()
+  const contactActive = new Map<string, boolean>()
+  const profiled = createMemo(() => {
+    const root = data.session.get(rootID())
+    return roleProfiles(root ? data.location.agent.list(root.location) : undefined) === true
+  })
+  const partnerRows = createMemo(() => {
+    if (!contacts.enabled()) return []
+    const family = new Set(sessionTreeRows(data.session.list(), rootID()).map((row) => row.session.id))
+    const open = new Set<string>(partners())
+    const members = new Map<
+      string,
+      { sessionID: string; projectID: string; updated: number; agent?: string; model?: SessionInfo["model"] }
+    >(contacts.members().map((item) => [item.sessionID, item]))
+    // Pending open work already appeared in B5; it need not yet have a journal admission position.
+    for (const task of interlink()?.tasks ?? []) {
+      const other = task.other
+      const cached = other ? data.session.get(other.sessionID) : undefined
+      const projectID = other?.projectID ?? cached?.projectID
+      if (other && projectID && !members.has(other.sessionID))
+        members.set(other.sessionID, {
+          sessionID: other.sessionID,
+          projectID,
+          updated: task.created,
+          agent: other.identity?.scope === "selection" ? other.identity.agentID : undefined,
+          // An incoming attempt's served model is frozen sender history, not its current selection.
+          model: other.identity?.scope === "selection" ? other.identity.selectedModel : undefined,
+        })
+    }
+    const sessions = [...members.values()].flatMap((item) => {
+      const cached = data.session.get(item.sessionID)
+      if (family.has(item.sessionID) || cached?.parentID || contacts.deleted(item.sessionID)) return []
+      const header = contacts.header(item.sessionID)
+      return [
+        {
+          id: item.sessionID,
+          projectID: item.projectID,
+          title:
+            cached?.title ??
+            header?.title ??
+            (!header && !cached ? `Session ${formatSessionIdShort(item.sessionID)}` : undefined),
+          agent: cached?.agent ?? header?.agent ?? item.agent,
+          model: cached ? cached.model : (header?.model ?? item.model),
+          time: cached?.time ?? { created: header?.created ?? item.updated, updated: header?.updated ?? item.updated },
+        },
+      ]
+    })
+    const now = Date.now()
+    return contactTreeRows(sessions, {
+      ranks: contactRanks,
+      active: contactActive,
+      live: (session) =>
+        open.has(session.id) || data.session.status(session.id) === "running" || attention(session.id) !== false,
+      activity: (session) => (data.session.status(session.id) === "running" ? now : session.time.updated),
+      open: unfolded(),
+      all: filter.all,
+      pages: pages(),
+      project: (id) => projectName(data.project.get(id)) || id,
+    })
+  })
+  const rowValue = (row: WindowRow) =>
+    row.more ? MORE + row.more.key : row.fold ? FOLD + row.fold.key : row.session.id
+  const synthetic = (id: string) => id.startsWith(FOLD) || id.startsWith(MORE)
   const toggle = (key: string, expand = !unfolded().has(key)) => {
     if (unfolded().has(key) === expand) return
     const next = new Set(unfolded())
@@ -389,15 +524,15 @@ export function DialogSessionTree(
   // that folds away to its fold's row.
   const showAll = () => {
     const value = selection?.selected?.value
+    const more = value?.startsWith(MORE) ? value.slice(MORE.length) : undefined
     const first = value?.startsWith(FOLD) ? folds.get(value.slice(FOLD.length))?.[0] : undefined
     updateFilter((draft) => (draft.all = !draft.all))
     setUnfolded(new Set<string>())
     options()
     const fold = value && !first ? [...folds].find(([, members]) => members.includes(value))?.[0] : undefined
-    const next = first ?? (fold === undefined ? undefined : FOLD + fold)
+    const next = first ?? (more === undefined ? (fold === undefined ? undefined : FOLD + fold) : FOLD + more)
     if (next) selection?.moveTo(next)
   }
-  const [settled, setSettled] = createSignal(false)
   const [target, setTarget] = createSignal<string>()
   // A locale's morning day-period label can be wider than its evening one. This depends only on the clock setting.
   const stampWidth = createMemo(() =>
@@ -409,33 +544,61 @@ export function DialogSessionTree(
   let previous: { key: string; options: DialogSelectOption<string>[] } | undefined
   const options = createMemo(() => {
     if (!settled()) return []
-    const rows: (FoldedTreeRow & { category?: string })[] = [...treeRows(), ...partnerRows()]
-    groups = new Map(rows.flatMap((row) => (row.group && row.session ? [[row.session.id, row.group] as const] : [])))
+    const rows: WindowRow[] = [...treeRows(), ...partnerRows()]
+    groups = new Map(
+      rows.flatMap((row) =>
+        row.more
+          ? [[MORE + row.more.key, row.more.key] as const]
+          : row.group && row.session
+            ? [[row.session.id, row.group] as const]
+            : [],
+      ),
+    )
     folds = new Map(rows.flatMap((row) => (row.fold ? [[row.fold.key, row.fold.members] as const] : [])))
     // Dialog width less row chrome (12), stamp gap (1), short ID (13) and the widest clock stamp.
-    const badgeWidth = Math.max(
+    const badgeWidth = rows.reduce(
+      (width, row) =>
+        Math.max(
+          width,
+          row.session && interlink()?.counts[row.session.id]?.open
+            ? stringWidth(`◷${interlink()!.counts[row.session.id]!.open}`) + 1
+            : 0,
+        ),
       0,
-      ...rows.map((row) =>
-        row.session && interlink()?.counts[row.session.id]?.open
-          ? stringWidth(`◷${interlink()!.counts[row.session.id]!.open}`) + 1
-          : 0,
-      ),
     )
     const titleWidth = Math.max(
       interlink() ? 1 : 16,
       Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - 13 - stampWidth() - badgeWidth,
     )
-    const titles = rows.map(
-      (row) =>
+    const titles = rows.map((row) => {
+      if (row.more) return row.prefix + `${row.more.count} more inactive contacts`
+      if (row.fold) return row.prefix + foldTitle(row.fold)
+      if (row.category) {
+        const identity =
+          profiled() && row.session.projectID
+            ? agentIdentityLabel(
+                {
+                  agent: row.session.agent,
+                  model: row.session.model,
+                  sessionID: row.session.id,
+                  projectID: row.session.projectID,
+                },
+                true,
+              )
+            : undefined
+        const agent = identity ?? (row.session.agent ? Locale.titlecase(row.session.agent) : undefined)
+        return row.prefix + sessionTreeTitle(row.session, 0) + (agent ? ` · ${agent}` : "")
+      }
+      const cached = data.session.get(row.session.id)
+      return (
         row.prefix +
-        (row.fold
-          ? foldTitle(row.fold)
-          : sessionTreeTitle(
-              row.session,
-              row.depth,
-              sessionAgentLabel(data.location.agent.list(row.session.location), row.session, true),
-            )),
-    )
+        sessionTreeTitle(
+          row.session,
+          row.depth,
+          cached ? sessionAgentLabel(data.location.agent.list(cached.location), cached, true) : undefined,
+        )
+      )
+    })
     const key = [
       titleWidth,
       badgeWidth,
@@ -443,15 +606,24 @@ export function DialogSessionTree(
     ].join("\n")
     if (previous?.key === key) return previous.options
     const list = rows.map((row, index): DialogSelectOption<string> => {
+      if (row.more)
+        return {
+          title: titles[index]!,
+          value: MORE + row.more.key,
+          category: row.category,
+          titleWidth,
+          gutter: () => <text> </text>,
+        }
       if (row.fold) {
         // Padded by a short ID's width so the stamp lines up with the session rows' stamps.
         const stamp =
           " ".repeat(badgeWidth) +
           treeStamp(row.fold.last) +
-          " ".repeat(1 + stringWidth(formatSessionIdShort(row.fold.key)))
+          " ".repeat(1 + (row.category ? 13 : stringWidth(formatSessionIdShort(row.fold.key))))
         return {
           title: titles[index]!,
           value: FOLD + row.fold.key,
+          category: row.category,
           titleWidth,
           footerView: (color: () => RGBA) => (
             <text fg={color()} wrapMode="none">
@@ -475,7 +647,9 @@ export function DialogSessionTree(
               </text>
             </Show>
             <text fg={color()} wrapMode="none">
-              {treeStamp(data.session.get(id)?.time.updated ?? row.session.time.updated)}{" "}
+              {treeStamp(
+                data.session.get(id)?.time.updated ?? contacts.header(id)?.updated ?? row.session.time.updated,
+              )}{" "}
             </text>
             <text
               fg={color()}
@@ -543,9 +717,12 @@ export function DialogSessionTree(
   const note = createMemo(() => {
     const value = load()
     if (value.state === "loading") return "Loading the family…"
-    if (value.failed > 0) return `${value.failed} session${value.failed === 1 ? "" : "s"} could not be loaded`
-    if (value.truncated) return `Stopped after ${FAMILY_LIMIT} sessions; some are not shown`
-    return undefined
+    return (
+      [
+        ...(value.failed > 0 ? [`${value.failed} session${value.failed === 1 ? "" : "s"} could not be loaded`] : []),
+        ...(value.truncated ? [`Load limit reached (${FAMILY_LIMIT})`] : []),
+      ].join("\n") || undefined
+    )
   })
 
   // CP-ocp-101: the window's views. Each view is its own list, mounted only while shown, so only its keys are live;
@@ -635,7 +812,7 @@ export function DialogSessionTree(
   }))
   const viewRow = () => {
     const line = openTaskLine(interlink(), undefined, {
-      title: (id) => data.session.get(id)?.title,
+      title: (id) => data.session.get(id)?.title ?? contacts.header(id)?.title,
       // DialogSelect's header uses both list insets and reserves the native three-cell "esc" beside titleView.
       width: Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - DIALOG_LIST_INSET * 2 - 3),
     })
@@ -651,6 +828,20 @@ export function DialogSessionTree(
     )
   }
   const loadNote = () => <Show when={note()}>{(value) => <text fg={theme.text.muted}>{value()}</text>}</Show>
+  const treeFooter = () => {
+    if (!contacts.loading() && !contacts.problem()) return loadNote()
+    return (
+      <box>
+        {loadNote()}
+        <Show when={contacts.loading()}>
+          <text fg={theme.text.muted}>Loading Interlink contacts…</text>
+        </Show>
+        <Show when={contacts.problem()}>
+          <text fg={theme.text.muted}>Interlink contacts could not be loaded</text>
+        </Show>
+      </box>
+    )
+  }
   const shellFooter = () => (
     <Show when={note() || shellNote()}>
       <box>
@@ -671,6 +862,8 @@ export function DialogSessionTree(
   }
 
   const treeView = () => {
+    onMount(() => setContactsOpen(true))
+    onCleanup(() => setContactsOpen(false))
     const list = treeList()
     // A viewed-session refresh can replace a named command's handler, so the list's own copy binding can resolve to
     // the route's "copy the session on screen". An inline binding keeps Copy tree-local; its priority puts it ahead of
@@ -682,7 +875,7 @@ export function DialogSessionTree(
         ...binding,
         cmd: () => {
           const id = selection?.selected?.value
-          if (id && !id.startsWith(FOLD)) copy(id)
+          if (id && !synthetic(id)) copy(id)
         },
       })),
     }))
@@ -713,12 +906,17 @@ export function DialogSessionTree(
       focusTarget={treeFocus ?? target()}
       preserveSelection={settled()}
       emptyView={settled() ? undefined : <box />}
-      footer={loadNote()}
+      footer={treeFooter()}
       footerHints={[{ title: "view", label: "tab" }]}
       onSelect={(option) => {
         const sessionID = pressed ?? option.value
         pressed = undefined
         if (sessionID.startsWith(FOLD)) return toggle(sessionID.slice(FOLD.length))
+        if (sessionID.startsWith(MORE)) {
+          const key = sessionID.slice(MORE.length)
+          setPages((before) => new Map([...before, [key, (before.get(key) ?? CONTACT_PAGE) + CONTACT_PAGE]]))
+          return
+        }
         route.navigate({ type: "session", sessionID })
         dialog.clear()
       }}
@@ -730,7 +928,7 @@ export function DialogSessionTree(
         {
           command: "session.copy.id",
           title: "copy ID",
-          disabled: (option) => !option || option.value.startsWith(FOLD),
+          disabled: (option) => !option || synthetic(option.value),
           onTrigger: (option) => copy(option.value),
         },
         {
@@ -738,11 +936,12 @@ export function DialogSessionTree(
           title: "stop",
           disabled: (option) =>
             !option ||
-            option.value.startsWith(FOLD) ||
+            synthetic(option.value) ||
             option.value === rootID() ||
             data.session.status(option.value) !== "running",
           onTrigger: (option) => {
-            if (option.value === rootID() || data.session.status(option.value) !== "running") return
+            if (synthetic(option.value) || option.value === rootID() || data.session.status(option.value) !== "running")
+              return
             // A failed stop is shown rather than left looking successful (CP-ocp-066 C-2).
             void client.api.session
               .interrupt({ sessionID: option.value })

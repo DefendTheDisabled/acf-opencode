@@ -78,6 +78,16 @@ describe("loadFamily", () => {
     expect(known.has("kid")).toBe(true)
   })
 
+  test("the 200 lookup limit is not a 200-row limit, and a failed read does not hide it", async () => {
+    const records = [session("root"), ...Array.from({ length: 201 }, (_, index) => session(`child-${index}`, "root"))]
+    for (const fail of [[], ["child-0"]]) {
+      const { store, known, reads } = fake(records, { known: ["root"], fail })
+      expect(await loadFamily(store, "root")).toEqual({ state: "done", failed: fail.length, truncated: true })
+      expect(known.size).toBe(202)
+      expect(reads.filter((value) => value.startsWith("family:"))).toHaveLength(200)
+    }
+  })
+
   test("stops reading when the dialog closes", async () => {
     const { store, reads } = fake(family, { known: ["root"] })
     await loadFamily(store, "root", { alive: () => reads.length === 0 })

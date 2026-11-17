@@ -21,6 +21,7 @@ import { InterlinkIdentity } from "./identity.js"
 import { InterlinkText } from "./text.js"
 import { defaults, Refused, type Settings, type Interface } from "./contract.js"
 import { InterlinkBase } from "./base.js"
+import { InterlinkContacts } from "./contacts.js"
 import { InterlinkRows } from "./rows.js"
 import { InterlinkReads } from "./reads.js"
 import { InterlinkSend } from "./send.js"
@@ -224,6 +225,9 @@ const make = (settings: Settings) =>
       cancel,
       view: open,
       finished,
+      // Until the table exists no reader issues SQL against it (§2.3).
+      contacts: (sessionID, options) =>
+        state.ready ? InterlinkContacts.list(base.db, sessionID, options?.model) : Effect.succeed([]),
       measurements,
       text,
       retrying,
@@ -274,6 +278,7 @@ const disabled = Effect.gen(function* () {
     cancel: () => refuse,
     view: (sessionID) => none({ sessionID, held: { items: [], total: 0 }, sent: { items: [], total: 0 } }),
     finished: () => none([]),
+    contacts: () => none([]),
     measurements: () => none([]),
     text: () => none(undefined),
     retrying: () => none(undefined),

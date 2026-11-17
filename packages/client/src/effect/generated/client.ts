@@ -185,6 +185,8 @@ import type {
   ProjectUpdateOutput,
   ExperimentalInterlinkViewInput,
   ExperimentalInterlinkViewOutput,
+  ExperimentalInterlinkContactsInput,
+  ExperimentalInterlinkContactsOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1304,8 +1306,15 @@ const EndpointExperimentalInterlinkView =
       raw["interlink.view"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
     )
 
+const EndpointExperimentalInterlinkContacts =
+  (raw: RawClient["server.interlink"]) => (input: ExperimentalInterlinkContactsInput) =>
+    preserveEffect<ExperimentalInterlinkContactsOutput>()(
+      raw["interlink.contacts"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const adaptGroupExperimentalInterlink = (raw: RawClient["server.interlink"]) => ({
   view: EndpointExperimentalInterlinkView(raw),
+  contacts: EndpointExperimentalInterlinkContacts(raw),
 })
 
 const EndpointFormList = (raw: RawClient["server.form"]) => (input?: FormListInput) =>
