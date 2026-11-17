@@ -55,6 +55,12 @@ for (const mode of ["managed-on", "managed-off", "standalone"] as const)
         const child = await client.session.create({ location: { directory }, parentID: session.id })
         const cold = await client.experimental.interlink.view({ sessionID: child.id })
         expect(cold).toEqual({ root: session.id, counts: {}, tasks: [] })
+        // The contact map shares the gate: empty while cold, and it leaves the Location cold too.
+        expect(await client.experimental.interlink.contacts({ sessionID: child.id })).toEqual({
+          root: session.id,
+          contacts: [],
+        })
+        expect(await client.experimental.interlink.view({ sessionID: child.id })).toEqual(cold)
         // Only this explicit native catalog read activates the Location; B5 itself must not do so.
         expect((await client.agent.list({ location: { directory } })).data.length).toBeGreaterThan(0)
         const view = await client.experimental.interlink.view({ sessionID: child.id })
@@ -64,6 +70,18 @@ for (const mode of ["managed-on", "managed-off", "standalone"] as const)
         if (mode !== "managed-on") expect(view.counts).toEqual({})
         const missing = await fetch(`${baseUrl}/api/experimental/interlink/session/ses_b5_missing`, { headers })
         expect(missing.status).toBe(404)
+
+        // No send has happened, so there is no contact.
+        expect(await client.experimental.interlink.contacts({ sessionID: child.id })).toEqual({
+          root: session.id,
+          contacts: [],
+        })
+        // The separate, never-shipped metadata route was removed rather than turned into an alias.
+        const route = `${baseUrl}/api/experimental/interlink/session/${session.id}/contact-headers`
+        expect((await fetch(route, { headers })).status).toBe(404)
+        expect(
+          (await fetch(`${baseUrl}/api/experimental/interlink/session/ses_b5_missing/contacts`, { headers })).status,
+        ).toBe(404)
       }).pipe(Effect.ensuring(Scope.close(scope, Exit.void)))
     }),
   )

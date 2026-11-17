@@ -12,13 +12,15 @@ export const InterlinkHandler = HttpApiBuilder.group(Api, "server.interlink", (h
     const interlink = yield* AcfInterlink.Service
     const locations = yield* LocationServiceMap.Service
     const sessions = yield* Session.Service
-    return handlers.handle("interlink.view", ({ params }) =>
-      InterlinkWindow.read(params.sessionID).pipe(
+    const provide = <A, R>(effect: Effect.Effect<A, Session.NotFoundError, R>) =>
+      effect.pipe(
         Effect.provideService(AcfInterlink.Service, interlink),
         Effect.provideService(LocationServiceMap.Service, locations),
         Effect.provideService(Session.Service, sessions),
         Effect.catchTag("Session.NotFoundError", missingSession),
-      ),
-    )
+      )
+    return handlers
+      .handle("interlink.view", ({ params }) => provide(InterlinkWindow.read(params.sessionID)))
+      .handle("interlink.contacts", ({ params }) => provide(InterlinkWindow.contacts(params.sessionID)))
   }),
 )

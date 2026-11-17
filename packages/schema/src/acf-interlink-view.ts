@@ -2,6 +2,7 @@ export * as AcfInterlinkView from "./acf-interlink-view.js"
 
 import { Schema } from "effect"
 import { AcfAgentIdentity } from "./acf-agent-identity.js"
+import { Agent } from "./agent.js"
 import { Project } from "./project.js"
 import { NonNegativeInt, optional } from "./schema.js"
 import { SessionID } from "./session-id.js"
@@ -34,3 +35,24 @@ export const Info = Schema.Struct({
   tasks: Schema.Array(Task),
 }).annotate({ identifier: "AcfInterlinkView" })
 export interface Info extends Schema.Schema.Type<typeof Info> {}
+
+/**
+ * A contact-map member: an existing top-level session that exchanged an admitted Interlink task, message or return with
+ * the family root, in either direction. A projection of its native session row, not a `Session.Info`.
+ */
+export const Contact = Schema.Struct({
+  sessionID: SessionID,
+  projectID: Project.ID,
+  title: Schema.String.pipe(optional),
+  agent: Agent.ID.pipe(optional),
+  created: NonNegativeInt,
+  updated: NonNegativeInt,
+}).annotate({ identifier: "AcfInterlinkView.Contact" })
+export interface Contact extends Schema.Schema.Type<typeof Contact> {}
+
+/** Every contact of the root, newest activity first; history from the retained Interlink journal, not a time window. */
+export const Contacts = Schema.Struct({
+  root: SessionID,
+  contacts: Schema.Array(Contact),
+}).annotate({ identifier: "AcfInterlinkContacts" })
+export interface Contacts extends Schema.Schema.Type<typeof Contacts> {}

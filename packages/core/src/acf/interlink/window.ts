@@ -11,36 +11,12 @@ import { AcfInterlink } from "./service.js"
 
 /** B5's home-global read. No Location middleware, cold activation, permission ask, write or new service. */
 export const read = Effect.fn("InterlinkWindow.read")(function* (sessionID: Session.ID) {
-  const sessions = yield* Session.Service
-  const get = (id: Session.ID) =>
-    sessions.get(id).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)))
-  const session = yield* get(sessionID)
-  if (!session) return yield* new SessionErrors.NotFoundError({ sessionID })
-  const seen = new Set<Session.ID>()
-  const ancestor = (value: Session.Info): Effect.Effect<Session.Info> =>
-    Effect.gen(function* () {
-      if (!value.parentID || seen.has(value.parentID)) return value
-      seen.add(value.id)
-      const parent = yield* get(value.parentID)
-      return parent ? yield* ancestor(parent) : value
-    })
-  const root = yield* ancestor(session)
+  const open = yield* gate(sessionID)
+  const root = open.root
   const empty: AcfInterlinkView.Info = { root: root.id, counts: {}, tasks: [] }
-  const interlink = yield* AcfInterlink.Service
-  if (!interlink.enabled) return empty
-  const locations = yield* LocationServiceMap.Service
-  // The native passive-borrow operation never constructs a cold Location. It may await an already-started boot.
-  // A removed directory can fail an already-booting graph. Like a cold graph it supplies no readable setting here;
-  // borrowing must not turn this metadata read into project activation. Cancellation is not caught.
-  const context = yield* locations
-    .contextEffectOption(LocationServiceMap.canonical(root.location))
-    .pipe(Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())))
-  if (Option.isNone(context)) return empty
-  const enabled = yield* Effect.gen(function* () {
-    const config = yield* Config.Service
-    return InterlinkConfig.read(yield* config.entries()).on
-  }).pipe(Effect.provideContext(context.value))
-  if (!enabled) return empty
+  if (!open.on) return empty
+  const interlink = open.interlink
+  const get = open.get
 
   // `view`'s default 20 is a session_status display limit, not a limit on which partners the window/count can show.
   const view = yield* interlink.view(root.id, { limit: Number.MAX_SAFE_INTEGER })
@@ -98,3 +74,52 @@ export const read = Effect.fn("InterlinkWindow.read")(function* (sessionID: Sess
     }),
   } satisfies AcfInterlinkView.Info
 }, Effect.scoped)
+
+/**
+ * B5's contact map behind the same root normalization and passive gate as `read`: every existing top-level session
+ * the family root exchanged an admitted Interlink task, message or return with, including its display fields.
+ * Window-only; one journal statement with native primary-key joins, never a Location or service read per contact.
+ */
+export const contacts = Effect.fn("InterlinkWindow.contacts")(function* (sessionID: Session.ID) {
+  const open = yield* gate(sessionID)
+  const root = open.root.id
+  if (!open.on) return { root, contacts: [] } satisfies AcfInterlinkView.Contacts
+  return { root, contacts: yield* open.interlink.contacts(root) } satisfies AcfInterlinkView.Contacts
+}, Effect.scoped)
+
+/**
+ * The window's root normalization and passive gate. `on` is false when Interlink is disabled, the root's Location is
+ * not built or booting, or its configuration turns Interlink off there. Runs in the caller's scope, which holds the
+ * Location borrow until the read ends.
+ */
+const gate = Effect.fnUntraced(function* (sessionID: Session.ID) {
+  const sessions = yield* Session.Service
+  const get = (id: Session.ID) =>
+    sessions.get(id).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)))
+  const session = yield* get(sessionID)
+  if (!session) return yield* new SessionErrors.NotFoundError({ sessionID })
+  const seen = new Set<Session.ID>()
+  const ancestor = (value: Session.Info): Effect.Effect<Session.Info> =>
+    Effect.gen(function* () {
+      if (!value.parentID || seen.has(value.parentID)) return value
+      seen.add(value.id)
+      const parent = yield* get(value.parentID)
+      return parent ? yield* ancestor(parent) : value
+    })
+  const root = yield* ancestor(session)
+  const interlink = yield* AcfInterlink.Service
+  if (!interlink.enabled) return { root, interlink, get, on: false }
+  const locations = yield* LocationServiceMap.Service
+  // The native passive-borrow operation never constructs a cold Location. It may await an already-started boot.
+  // A removed directory can fail an already-booting graph. Like a cold graph it supplies no readable setting here;
+  // borrowing must not turn this metadata read into project activation. Cancellation is not caught.
+  const context = yield* locations
+    .contextEffectOption(LocationServiceMap.canonical(root.location))
+    .pipe(Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())))
+  if (Option.isNone(context)) return { root, interlink, get, on: false }
+  const on = yield* Effect.gen(function* () {
+    const config = yield* Config.Service
+    return InterlinkConfig.read(yield* config.entries()).on
+  }).pipe(Effect.provideContext(context.value))
+  return { root, interlink, get, on }
+})

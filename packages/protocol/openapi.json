@@ -9198,6 +9198,67 @@
         "summary": "Read a family's open Interlink work"
       }
     },
+    "/api/experimental/interlink/session/{sessionID}/contacts": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.contacts",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfInterlinkContacts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfInterlinkContacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Normalize the session to its native family root and list every existing top-level session that exchanged an admitted Interlink task, message or return with it, in either direction, newest activity first. Each contact includes its session ID, project ID, title, agent and creation/update times; there is no time window. Disabled or cold Locations return no contacts; this read never activates a project.",
+        "summary": "List a family's Interlink contacts"
+      }
+    },
     "/api/form": {
       "get": {
         "tags": ["form"],
@@ -18265,6 +18326,22 @@
         "required": ["version", "seqs", "session", "records", "commits", "readings", "labels"],
         "additionalProperties": false
       },
+      "AcfInterlinkContacts": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "contacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfInterlinkView.Contact"
+            }
+          }
+        },
+        "required": ["root", "contacts"],
+        "additionalProperties": false
+      },
       "AcfInterlinkView": {
         "type": "object",
         "properties": {
@@ -18294,6 +18371,35 @@
           }
         },
         "required": ["root", "counts", "tasks"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkView.Contact": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "title": {
+            "type": "string"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/Agent.ID"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "updated": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["sessionID", "projectID", "created", "updated"],
         "additionalProperties": false
       },
       "AcfInterlinkView.Party": {

@@ -2302,8 +2302,15 @@ export type ExperimentalInterlinkViewOperation<E = never> = (
   input: ExperimentalInterlinkViewInput,
 ) => Effect.Effect<ExperimentalInterlinkViewOutput, E>
 
+export type ExperimentalInterlinkContactsInput = { readonly sessionID: Session.ID }
+export type ExperimentalInterlinkContactsOutput = AcfInterlinkView.Contacts
+export type ExperimentalInterlinkContactsOperation<E = never> = (
+  input: ExperimentalInterlinkContactsInput,
+) => Effect.Effect<ExperimentalInterlinkContactsOutput, E>
+
 export interface ExperimentalInterlinkApi<E = never> {
   readonly view: ExperimentalInterlinkViewOperation<E>
+  readonly contacts: ExperimentalInterlinkContactsOperation<E>
 }
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
