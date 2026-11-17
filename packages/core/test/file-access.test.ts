@@ -1,7 +1,9 @@
-import { describe, expect } from "bun:test"
+import { afterAll, describe, expect } from "bun:test"
 import fs from "fs/promises"
+import { realpathSync, rmSync } from "fs"
+import os from "os"
 import path from "path"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import { FileAccess } from "@opencode/core/file-access"
 import { Location } from "@opencode/core/location"
 import { Permission } from "@opencode/core/permission"
@@ -16,6 +18,8 @@ import { it } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { toolIdentity } from "./lib/tool"
 import { Global } from "@opencode/util/global"
+import { Config } from "@opencode/core/config"
+import { Document, Info } from "@opencode/schema/config"
 import { tempGlobalLayer } from "./fixture/global"
 
 const invocation = {
@@ -25,11 +29,12 @@ const invocation = {
 }
 const slash = (file: string) => file.replaceAll("\\", "/")
 
-function provide(requests: Permission.AssertInput[], denied?: string) {
+function provide(requests: Permission.AssertInput[], denied?: string, entries: Document[] = []) {
   return Effect.provide(
     AppNodeBuilder.build(LayerNode.group([FileAccess.node, Location.node, Global.node]), [
       Location.node.replace(tempLocationLayer),
       Global.node.replace(tempGlobalLayer),
+      Config.node.replace(Config.testLayer(entries)),
       Permission.node.replace(
         permissionLayer({
           assert: (input) =>
@@ -258,5 +263,73 @@ describe("CP062 temp policy", () => {
       yield* access.authorizeExternal([missing], invocation, undefined, { intent: "shell" })
       expect(requests).toHaveLength(2)
     }).pipe(provide(requests))
+  })
+})
+
+// CP-ocp-112: the refusal names the work folder when one resolves; otherwise its text is unchanged.
+describe("CP112 refusal guidance", () => {
+  const work = path.join(os.tmpdir(), `cp112-file-access-${process.pid}`)
+  afterAll(() => rmSync(work, { recursive: true, force: true }))
+  const configured = [
+    new Document({
+      type: "document",
+      path: AbsolutePath.make(path.resolve("/config/opencode.json")),
+      info: Schema.decodeUnknownSync(Info)({ experimental: { work_dir: work } }),
+    }),
+  ]
+  const tail = [
+    "",
+    "If this exact path is genuinely required, repeat the identical request.",
+    "It will follow the configured permission rules, including user review when approval is required.",
+  ]
+  const refusal = (file: string) =>
+    Effect.gen(function* () {
+      const access = yield* FileAccess.Service
+      const target = yield* access.resolve({ path: file, kind: "file" })
+      return yield* access.authorizeExternal([target], invocation, undefined, { intent: "write" }).pipe(Effect.flip)
+    })
+
+  it.live("keeps the pre-change text without a work folder", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const file = path.join(global.systemTmp!, "unset.txt")
+      expect((yield* refusal(file)).message).toBe(
+        [
+          `Refusing to write inside the shared OS temp root: ${file}`,
+          "",
+          `${global.tmp} is the directory agents are authorized to use for temporary files,`,
+          "and is where $TMPDIR / %TEMP% already resolve.",
+          `Retry with ${path.join(global.tmp, "unset.txt")}, or another path beneath it.`,
+          ...tail,
+        ].join("\n"),
+      )
+    }).pipe(provide(requests))
+  })
+
+  it.live("names both folders with a work folder, and still allows writes into the temp folder", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      const file = path.join(global.systemTmp!, "set.txt")
+      // The work folder is created when it first resolves.
+      const error = yield* refusal(file)
+      const canonical = realpathSync(work)
+      expect(error.message).toBe(
+        [
+          `Refusing to write inside the shared OS temp root: ${file}`,
+          "",
+          `${canonical} is the default for working files, and ${global.tmp} for programs' temporary files`,
+          "(where $TMPDIR / %TEMP% already resolve).",
+          `Retry with ${path.join(canonical, "set.txt")}, or another path beneath either folder.`,
+          ...tail,
+        ].join("\n"),
+      )
+      expect(requests).toEqual([])
+      const scratch = yield* access.resolve({ path: path.join(global.tmp, "kept.txt"), kind: "file" })
+      yield* access.authorizeExternal([scratch], invocation, undefined, { intent: "write" })
+      expect(requests.map((item) => item.action)).toEqual(["external_directory"])
+    }).pipe(provide(requests, undefined, configured))
   })
 })

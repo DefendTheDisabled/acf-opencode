@@ -613,6 +613,16 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.continue_loop_on_deny = value
       }
+      // CP-ocp-112: agent work folder; WorkDir validates the path when it resolves.
+      if (own(experimental, "work_dir")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.work_dir,
+          experimental.work_dir,
+          ["experimental", "work_dir"],
+          diagnostics,
+        )
+        if (value !== undefined) result.work_dir = value
+      }
     }
   }
   if (Object.keys(result).length || (isRecord(input.experimental) && !Object.keys(input.experimental).length))

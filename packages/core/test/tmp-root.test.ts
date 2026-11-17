@@ -97,6 +97,38 @@ describe("CP062 test temp containment", () => {
     }
   })
 
+  // CP-ocp-112: a suite started from an agent shell never sees the real agent work folder.
+  test("containment drops an inherited OPENCODE_WORK_DIR, on both the fresh and the inherited-container paths", async () => {
+    await using directory = await tmpdir()
+    const temporary = path.join(directory.path, "system")
+    await fs.mkdir(temporary)
+    for (const marker of [undefined, temporary]) {
+      const child = Bun.spawnSync({
+        cmd: [
+          process.execPath,
+          "--preload",
+          "./test/preload.ts",
+          "--eval",
+          "console.log(JSON.stringify(process.env.OPENCODE_WORK_DIR ?? null))",
+        ],
+        cwd: path.join(import.meta.dir, ".."),
+        env: {
+          ...process.env,
+          TEMP: temporary,
+          TMP: temporary,
+          TMPDIR: temporary,
+          OPENCODE_WORK_DIR: path.join(directory.path, "work"),
+          [TMP_ENV]: marker,
+          [GlobalTemp.SYSTEM_TMP_ENV]: undefined,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      expect(child.exitCode, child.stderr.toString()).toBe(0)
+      expect(child.stdout.toString().trim()).toBe("null")
+    }
+  })
+
   test("every split native package runs containment through its actual Bun test entry", async () => {
     await using directory = await tmpdir()
     const packages = path.resolve(import.meta.dir, "../..")

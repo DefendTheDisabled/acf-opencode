@@ -29,6 +29,8 @@ export async function sweepStale(root: string, maxAgeMs = 2 * 60 * 60 * 1000) {
 }
 
 export async function containTemp() {
+  // CP-ocp-112: suites run from an agent shell must never write into the real agent work folder.
+  delete process.env.OPENCODE_WORK_DIR
   const inherited = process.env[TMP_ENV]
   // A parent test already initialized this container, or supplied a contained private child temp.
   if (inherited && path.isAbsolute(inherited) && key(inherited) === key(os.tmpdir())) return os.tmpdir()

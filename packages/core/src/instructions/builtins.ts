@@ -3,7 +3,9 @@ export * as InstructionBuiltIns from "./builtins.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, DateTime, Effect, Layer, Schema } from "effect"
 import { Global } from "@opencode/util/global"
+import { Config } from "../config.js"
 import { Location } from "../location.js"
+import { WorkDir } from "../work-dir.js"
 import { Instructions } from "./index.js"
 
 export interface Interface {
@@ -22,6 +24,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const global = yield* Global.Service
     const location = yield* Location.Service
+    const config = yield* Config.Service
     return Service.of({
       load: () =>
         Effect.succeed(
@@ -38,17 +41,28 @@ const layer = Layer.effect(
             Instructions.make({
               key: Instructions.Key.make("core/environment"),
               codec: Schema.toCodecJson(Schema.String),
-              read: Effect.sync(() =>
-                [
+              read: Effect.gen(function* () {
+                const work =
+                  location.workspaceID === undefined
+                    ? yield* WorkDir.resolve(yield* config.entries(), global)
+                    : undefined
+                return [
                   "<env>",
                   `  Working directory: ${location.directory}`,
                   `  Workspace root folder: ${location.project.directory}`,
                   `  Is directory a git repo: ${location.vcs?.type === "git" ? "yes" : "no"}`,
                   `  Platform: ${process.platform}`,
-                  `  Prefer ${global.tmp} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+                  ...(work === undefined
+                    ? [
+                        `  Prefer ${global.tmp} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+                      ]
+                    : [
+                        `  Working files: ${work} is the default for your working files: run roots and their outputs and dependencies, notes, data copies and evidence. Project deliverables and worktrees keep their usual places. OpenCode does not age-clean this folder or back it up: save files you cannot regenerate to durable, backed-up storage.`,
+                        `  Temporary files: ${global.tmp} is for programs' own temporary files and files you delete in the same command; the operating system may remove its contents.`,
+                      ]),
                   "</env>",
-                ].join("\n"),
-              ),
+                ].join("\n")
+              }),
               render: {
                 initial: (environment) =>
                   ["Here is some useful information about the environment you are running in:", environment].join("\n"),
@@ -62,4 +76,4 @@ const layer = Layer.effect(
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer, deps: [Global.node, Location.node] })
+export const node = makeLocationNode({ service: Service, layer, deps: [Global.node, Location.node, Config.node] })

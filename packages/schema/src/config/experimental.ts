@@ -120,6 +120,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
     description:
       "Continue the agent loop when a permission request or question is rejected or dismissed. Defaults to false.",
   }),
+  work_dir: Schema.String.pipe(optional).annotate({
+    description:
+      "Absolute path of the agent work folder: the default place for agents' working files. OpenCode creates it and names it to agents; it does not age-clean it or back it up. OPENCODE_WORK_DIR overrides it. A relative path, or one inside or containing the OS temp folder, is ignored with a warning.",
+  }),
   policies: ConfigPolicy.Info.pipe(Schema.Array, optional).annotate({
     description: "Deprecated: use top-level policies. Ordered policies controlling access to configured resources",
   }),

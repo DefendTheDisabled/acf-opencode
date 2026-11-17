@@ -1473,6 +1473,21 @@ describe("Config", () => {
     ).toMatchObject({ permission_timeout: 10, continue_loop_on_deny: true })
   })
 
+  // CP-ocp-112: the agent work folder survives normalization; WorkDir validates the path later.
+  test("normalizes the experimental agent work folder", () => {
+    expect(ConfigNormalize.normalize({ experimental: { work_dir: "C:\\ai-work\\scratch" } })).toEqual({
+      type: "normalized",
+      encoded: { experimental: { work_dir: "C:\\ai-work\\scratch" } },
+      diagnostics: [],
+    })
+    expect(migrateV1({ experimental: { work_dir: "/home/me/agent-work" } }).experimental?.work_dir).toBe(
+      "/home/me/agent-work",
+    )
+    const invalid = ConfigNormalize.normalize({ experimental: { work_dir: 7 } })
+    expect(invalid.type === "normalized" ? invalid.encoded.experimental : undefined).toBeUndefined()
+    expect(invalid.type === "normalized" ? invalid.diagnostics.length : 0).toBe(1)
+  })
+
   test("migrates the v1 update policy", () => {
     expect(migrateV1({ autoupdate: false }).update).toBe("disable")
     expect(migrateV1({ autoupdate: "notify" }).update).toBe("notify")

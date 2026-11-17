@@ -15,6 +15,7 @@ import { FileAccess } from "../../file-access.js"
 import { Generate } from "../../generate.js"
 import { ImageNotice } from "../../image/notice.js"
 import { Job } from "../../job.js"
+import { Location } from "../../location.js"
 import { Mime } from "../../mime.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
@@ -22,6 +23,7 @@ import { Session } from "../../session.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionSchema } from "../../session/schema.js"
 import { collectBoundedResponseBody } from "../http-body.js"
+import { WorkDir } from "../../work-dir.js"
 
 export const name = "experimental_image_generate"
 export const MAX_INPUT_BYTES = 20 * 1024 * 1024
@@ -80,6 +82,7 @@ export const Plugin = {
     const global = yield* Global.Service
     const http = yield* HttpClient.HttpClient
     const config = yield* Config.Service
+    const location = yield* Location.Service
     const jobs = yield* Job.Service
     const scope = yield* Scope.Scope
     const sessions = yield* Session.Service
@@ -263,10 +266,15 @@ export const Plugin = {
               const variant = resolved.variant
               const ref = `${model.providerID}/${model.id}${variant ? `#${variant}` : ""}`
               const target = input.path ? yield* access.resolve({ path: input.path, kind: "file" }) : undefined
+              // CP-ocp-112: the job keeps this path for delivery and restart recovery, so it defaults to the work folder.
+              const work =
+                target === undefined && location.workspaceID === undefined
+                  ? yield* WorkDir.resolve(yield* config.entries(), global)
+                  : undefined
               // The extension the image is saved with follows its real format, whatever the requested path ends in.
               const stem = target
                 ? target.absolute.slice(0, target.absolute.length - path.extname(target.absolute).length)
-                : path.join(global.tmp, "images", context.sessionID, `image_${Identifier.create(false)}`)
+                : path.join(work ?? global.tmp, "images", context.sessionID, `image_${Identifier.create(false)}`)
 
               yield* permission.assert({
                 action: name,
