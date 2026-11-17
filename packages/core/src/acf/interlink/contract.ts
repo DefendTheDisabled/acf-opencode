@@ -155,7 +155,12 @@ export interface Catalog {
   readonly read?: ProfileIdentity.Catalog
   readonly selection?: Model.Ref
   readonly problem?: string
-  /** D-21: whether the agent would be shown `interlink` in a fresh session there. */
+  /**
+   * D-21: whether `interlink` is wholly available to the agent in a fresh session there; once a model rule concerning
+   * Interlink applies (C-3), under the rules of exactly the model `start` will use (the preflighted profile selection,
+   * the served raw model, else the native selection). True, not judged, when that model cannot be known (a failed
+   * preflight, a raw model that does not parse or is not served): the precise refusal that follows says why.
+   */
   readonly reachable: boolean
   /** The provider/model pairs the Location can serve, for the raw-model preflight of an unprofiled agent. */
   readonly available: ReadonlySet<string>
@@ -239,8 +244,9 @@ export interface Interface {
    */
   readonly identify: (session: SessionSchema.Info) => Effect.Effect<Identified, Refused>
   /**
-   * D-21 in the target's loaded Location, as `identify` loads it: whether its agent would be shown `interlink`, by the
-   * exact whole-tool check. False when the agent no longer resolves.
+   * D-21 in the target's loaded Location, as `identify` loads it: whether `interlink` is wholly available to its agent,
+   * by the exact whole-tool check; once a model rule concerning Interlink applies (C-3), under its selected model's
+   * rules (a selection, never a served model). False when the agent no longer resolves.
    */
   readonly reachable: (session: SessionSchema.Info) => Effect.Effect<boolean, Refused>
   /**
@@ -263,9 +269,15 @@ export interface Interface {
   readonly row: (id: ID) => Effect.Effect<Row | undefined>
   /**
    * P-3 `catalog(agent, { activate: true })`: loads the target project's Location, waits for its plugins and reads
-   * the agent there. Used only for a new session, after the caller's directory gate.
+   * the agent there. Used only for a new session, after the caller's directory gate. `model` is the caller's raw
+   * model input, which an unprofiled agent's session starts on; `reachable` is judged on the model `start` will use.
    */
-  readonly catalog: (location: Location.Ref, agent: Agent.ID, profile?: string) => Effect.Effect<Catalog, Refused>
+  readonly catalog: (
+    location: Location.Ref,
+    agent: Agent.ID,
+    profile?: string,
+    model?: string,
+  ) => Effect.Effect<Catalog, Refused>
   /** Resolves a directory's owning project without persisting it (§2.4 step 1 preflight). */
   readonly preflight: (directory: string) => Effect.Effect<string | undefined>
   /**
@@ -300,7 +312,10 @@ export interface Interface {
    * B5's contact map: every existing top-level session that exchanged an admitted task, message or return with this
    * session, in either direction, newest activity first. One journal read; empty until the table exists.
    */
-  readonly contacts: (sessionID: SessionID) => Effect.Effect<readonly AcfInterlinkView.Contact[]>
+  readonly contacts: (
+    sessionID: SessionID,
+    options?: { readonly model?: boolean },
+  ) => Effect.Effect<readonly AcfInterlinkView.Contact[]>
   /**
    * §2.12 `report` input: every task's measurement fields, never its payload. Open tasks are measured live, with one
    * read per recipient however many of its tasks are open.

@@ -7,7 +7,9 @@ import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "@opencode/core/agent"
 import { Agent as AgentSchema } from "@opencode/schema/agent"
 import { Bus } from "@opencode/core/bus"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { InterlinkWindow } from "@opencode/core/acf/interlink/window"
 import { Database } from "@opencode/core/database/database"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -295,5 +297,101 @@ describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
         expect(listed).not.toContain("Lead")
       }),
     ),
+  )
+
+  // CP-ocp-102's inventory guard x the B5 window. The window's per-peer identity is the home-global STORED read: no
+  // Location is in its context, so P-2 returns its stored facts at the missing-Location step, before any inventory is
+  // consulted. Every outgoing row therefore says catalog-unavailable whatever its project's health, while P-2, P-3 and
+  // session_status in the peer's own settled Location verify it. This pins both reads side by side, plus the
+  // fail-closed control (the injected inventory function, restored in ensuring), so the unknown view is never read as
+  // the peer's health and the guard is never "fixed" through the view.
+  enabled.live(
+    "the home-global window view stays unverified beside a verified peer scope; an incomplete scope fails closed only there",
+    () =>
+      withDir((home) =>
+        withDir((far) =>
+          Effect.gen(function* () {
+            const a = yield* party(yield* location(home, starting), "principal")
+            const where = yield* location(far, starting)
+            const plain = yield* party(where, "principal")
+            const sessions = yield* Session.Service
+            const warm = yield* sessions.create({
+              location: where,
+              agent: Agent.ID.make("profiled"),
+              model: ref("test/parent"),
+            })
+            for (const peer of [plain.session, warm]) {
+              const sent = yield* call(a, "interlink", { kind: "task", sessionID: peer.id, prompt: "work" })
+              expect(sent.status).toBe("completed")
+            }
+            const service = yield* AcfInterlink.Service
+            const unverified = { state: "unknown", reason: "catalog-unavailable" } as const
+            const viewed = yield* InterlinkWindow.read(a.session.id)
+            const identity = (view: typeof viewed, id: Session.ID) =>
+              view.tasks.find((task) => task.holder === id)?.other?.identity
+            const line = (lines: readonly string[], id: string) => lines.find((item) => item.includes(id)) ?? ""
+            const status = Effect.map(call(a, "session_status", { mode: "active" }), (result) =>
+              text(result).split("\n"),
+            )
+
+            // The global view: stored facts only, for the unprofiled and the profiled peer alike.
+            expect(identity(viewed, plain.session.id)).toMatchObject({
+              agentID: "principal",
+              scope: "selection",
+              profile: unverified,
+            })
+            expect(identity(viewed, warm.id)).toMatchObject({
+              agentID: "profiled",
+              scope: "selection",
+              profile: unverified,
+            })
+            expect(identity(viewed, warm.id)?.selectedModel).toMatchObject({ providerID: "test", id: "parent" })
+
+            // The peer's own settled Location: P-2 tells the two apart, P-3 reads both catalogs, and status shows
+            // neither as unverified.
+            expect((yield* service.identify(plain.session)).identity.profile).toEqual({ state: "none" })
+            expect((yield* service.identify(warm)).identity.profile).toEqual({ state: "known", alias: "one" })
+            for (const agent of ["principal", "profiled"]) {
+              const catalog = yield* service.catalog(where, Agent.ID.make(agent))
+              expect(catalog.read?.state).toBe("ready")
+              expect(catalog.problem).toBeUndefined()
+            }
+            const healthy = yield* status
+            expect(line(healthy, warm.id)).toContain("· profile one")
+            for (const id of [plain.session.id, warm.id]) {
+              expect(line(healthy, id)).toContain(id)
+              expect(line(healthy, id)).not.toContain("not verified")
+            }
+
+            // Control: an incomplete inventory in that scope. Only the native reads there say so; the view never
+            // carried the signal and does not move.
+            const plugins = yield* Plugin.Service.pipe(Effect.provide(plain.scoped))
+            const original = plugins.contextInventory!
+            const mutable = plugins as { contextInventory?: typeof original }
+            mutable.contextInventory = () => ({ ...original(), complete: false })
+            yield* Effect.gen(function* () {
+              expect((yield* service.identify(plain.session)).identity.profile).toEqual(unverified)
+              expect((yield* service.identify(warm)).identity.profile).toEqual(unverified)
+              const blocked = yield* service.catalog(where, Agent.ID.make("principal"))
+              expect(blocked.read).toEqual({ state: "unavailable", reason: "catalog-unavailable" })
+              const lines = yield* status
+              for (const id of [plain.session.id, warm.id])
+                expect(line(lines, id)).toContain(
+                  "profile not verified (project loaded, but its plugins or configuration did not load completely)",
+                )
+              const again = yield* InterlinkWindow.read(a.session.id)
+              expect(identity(again, plain.session.id)).toEqual(identity(viewed, plain.session.id))
+              expect(identity(again, warm.id)).toEqual(identity(viewed, warm.id))
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  mutable.contextInventory = original
+                }),
+              ),
+            )
+            expect(plugins.contextInventory!().complete).toBe(true)
+          }),
+        ),
+      ),
   )
 })

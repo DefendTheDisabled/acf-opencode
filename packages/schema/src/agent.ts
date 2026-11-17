@@ -26,6 +26,12 @@ export const ModelProfile = Schema.Struct({
   model: Model.Ref,
 }).annotate({ identifier: "Agent.ModelProfile" })
 
+/** CP-ocp-102: exact provider/model keys; effective-config validation checks key syntax without losing declarations. */
+export const ModelPermissions = Schema.Record(Schema.String, Permission.Ruleset).annotate({
+  identifier: "Agent.ModelPermissions",
+})
+export type ModelPermissions = typeof ModelPermissions.Type
+
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 export const Info = Schema.Struct({
   id: ID,
@@ -41,6 +47,10 @@ export const Info = Schema.Struct({
   permissions: Permission.Ruleset,
   /** ACF (CP-ocp-055): ordered profiles; the first is the default and sets `model`. */
   modelProfiles: Schema.Array(ModelProfile).pipe(optional),
+  /** CP-ocp-102: kept separate from the complete native permission prefix until operation-model resolution. */
+  modelPermissions: ModelPermissions.pipe(optional),
+  /** CP-ocp-102: derived from the effective feature flag in this catalog generation; absent on the native off path. */
+  roleProfiles: Schema.Literal(true).pipe(optional),
   /** ACF (CP-ocp-055): fresh subagents this agent may start per turn when it runs as a subagent. */
   taskBudget: NonNegativeInt.pipe(optional),
   /** ACF (CP-ocp-103): Interlink tasks and messages this agent may send per turn; absent when unset. */

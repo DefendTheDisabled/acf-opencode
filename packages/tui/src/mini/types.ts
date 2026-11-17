@@ -25,6 +25,7 @@ import type { Config } from "../config"
 import type { Todo } from "../util/todo"
 import type { CliRenderer } from "@opentui/core"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
+import type { ProfileAgent } from "@opencode/client/profile-selection"
 
 export type RunFilePart = {
   type: "file"
@@ -106,6 +107,8 @@ export type RunAgent = {
   description?: string
   mode: "subagent" | "primary" | "all"
   hidden: boolean
+  modelProfiles?: ProfileAgent["modelProfiles"]
+  roleProfiles?: true
 }
 
 export type RunReference = ReferenceListOutput["data"][number]

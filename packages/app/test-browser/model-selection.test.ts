@@ -6,6 +6,8 @@ test("LocalProvider selection integration", async () => {
   const child = Bun.spawn(
     [
       process.execPath,
+      "--no-env-file",
+      "--no-install",
       "test",
       "--conditions=browser",
       "--preload",

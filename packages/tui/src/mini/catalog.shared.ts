@@ -35,6 +35,8 @@ function runAgent(input: CurrentAgent): RunAgent {
     description: input.description,
     mode: input.mode,
     hidden: input.hidden,
+    ...(input.modelProfiles === undefined ? {} : { modelProfiles: input.modelProfiles }),
+    ...(input.roleProfiles === undefined ? {} : { roleProfiles: input.roleProfiles }),
   }
 }
 

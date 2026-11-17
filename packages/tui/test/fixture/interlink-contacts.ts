@@ -1,6 +1,9 @@
 import type { SessionInfo } from "@opencode/client"
 import { interlinkIDs, interlinkWindowFixture } from "./interlink-window"
 
+/** A model selection as Core's contact rows and the agent catalog publish it. */
+export type ContactModel = { providerID: string; id: string; variant?: string }
+
 /** Native contact history in a cold project; its display projection never fills the full Session.Info cache. */
 export function contactMapFixture(
   options: {
@@ -9,6 +12,12 @@ export function contactMapFixture(
     contacts?: () => Promise<void>
     failContacts?: () => boolean
     gated?: () => boolean
+    /** The stored model Core publishes for a role-profile root's contact, asked per read; none publishes no key. */
+    models?: (id: string) => ContactModel | undefined
+    /** The root Location's agent catalog carries Core's role-profile signal, which is all the display gate reads. */
+    profiles?: boolean
+    /** A declared default model on every catalog agent: only the native family rows may fall back to it. */
+    catalogModel?: ContactModel
   } = {},
 ) {
   const base = interlinkWindowFixture(options.on ?? true)
@@ -52,14 +61,30 @@ export function contactMapFixture(
             ? []
             : records
                 .filter((item) => members.has(item.id) && !removed.has(item.id) && !item.parentID)
-                .map((item) => ({
-                  sessionID: item.id,
-                  projectID: item.projectID,
-                  title: item.title,
-                  agent: item.agent,
-                  created: item.time.created,
-                  updated: item.time.updated,
-                })),
+                .map((item) => {
+                  const model = options.models?.(item.id)
+                  return {
+                    sessionID: item.id,
+                    projectID: item.projectID,
+                    title: item.title,
+                    agent: item.agent,
+                    ...(model === undefined ? {} : { model }),
+                    created: item.time.created,
+                    updated: item.time.updated,
+                  }
+                }),
+      })
+    }
+    if (url.pathname === "/api/agent" && options.profiles) {
+      const response = await base.handler(url, request)
+      const body = (await response!.json()) as { data: Record<string, unknown>[] }
+      return Response.json({
+        ...body,
+        data: body.data.map((entry) => ({
+          ...entry,
+          roleProfiles: true,
+          ...(options.catalogModel === undefined ? {} : { model: options.catalogModel }),
+        })),
       })
     }
     if (url.pathname === "/api/project") {

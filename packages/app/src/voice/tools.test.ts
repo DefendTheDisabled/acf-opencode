@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
-import type { SessionInfo } from "@opencode/client/promise"
+import type { AgentInfo, SessionInfo } from "@opencode/client/promise"
 import type { ServerCtx } from "@/runtime/server/runtime"
 import { parseVoiceDelegation } from "@/session/timeline/voice-delegation"
 import { continuedHeader, header, headerLapse } from "./handoff"
@@ -42,11 +42,14 @@ function setup(
     open?: (session: SessionInfo, signal: AbortSignal) => Promise<void>
     tabs?: string[]
     sessions?: SessionInfo[]
+    agents?: AgentInfo[]
+    here?: Partial<SessionInfo>
   } = {},
 ) {
   const sessions = [
     session("ses_here", "HERE", {
       model: { id: "claude-opus-4", providerID: "anthropic", variant: "high" },
+      ...input.here,
     } as Partial<SessionInfo>),
     session("ses_desktop", "DESKTOP"),
     session("ses_old", "OLD", { time: { created: 1, updated: 1, archived: 2 } }),
@@ -95,6 +98,7 @@ function setup(
       },
     },
     data: {
+      location: { agent: { list: () => input.agents } },
       session: {
         prompt: async (request: { sessionID: string; text: string }) => calls.prompts.push(request),
       },
@@ -213,6 +217,57 @@ describe("search_sessions", () => {
 })
 
 describe("models", () => {
+  test("voice choices use catalog profile effort, preserve same-model native default and refuse unsupported defaults before selection", async () => {
+    const agent: AgentInfo = {
+      id: "build",
+      name: "Build",
+      mode: "primary",
+      hidden: false,
+      permissions: [],
+      request: { settings: {}, headers: {}, body: {} },
+      roleProfiles: true,
+      modelProfiles: [
+        { alias: "gpt", model: { providerID: "openai", id: "gpt-5", variant: "xhigh" } },
+        { alias: "claude", model: { providerID: "anthropic", id: "claude-opus-4", variant: "high" } },
+      ],
+    }
+    const voice = setup({ agents: [agent], here: { agent: "build" } })
+    expect(await voice.run("switch_model", { model: "openai/gpt-5" })).toMatchObject({ variant: "xhigh" })
+    expect(await voice.run("switch_model", { model: "openai/gpt-5", variant: "high" })).toMatchObject({
+      variant: "high",
+    })
+    const same = setup({
+      agents: [agent],
+      here: { agent: "build", model: { providerID: "anthropic", id: "claude-opus-4" } },
+    })
+    await same.run("switch_model", { model: "anthropic/claude-opus-4" })
+    expect(same.calls.switched).toEqual([
+      { sessionID: "ses_here", model: { providerID: "anthropic", id: "claude-opus-4", variant: undefined } },
+    ])
+    const unsupported = setup({
+      agents: [
+        {
+          ...agent,
+          modelProfiles: [{ alias: "gpt", model: { providerID: "openai", id: "gpt-5", variant: "unsupported" } }],
+        },
+      ],
+      here: { agent: "build" },
+    })
+    expect((await unsupported.run("switch_model", { model: "openai/gpt-5" })).error).toContain(
+      "does not support effort",
+    )
+    expect(unsupported.calls.switched).toEqual([])
+    const unknown = setup({ agents: [agent] })
+    expect((await unknown.run("switch_model", { model: "openai/gpt-5" })).variant).toBe("high")
+    const retired = setup({
+      agents: [agent],
+      here: { model: { providerID: "anthropic", id: "claude-opus-4", variant: "retired-effort" } },
+    })
+    await retired.run("switch_model", { model: "anthropic/claude-opus-4" })
+    expect(retired.calls.switched).toEqual([
+      { sessionID: "ses_here", model: { providerID: "anthropic", id: "claude-opus-4", variant: "retired-effort" } },
+    ])
+  })
   test("list_models matches enabled models and marks the current one", async () => {
     const voice = setup()
 

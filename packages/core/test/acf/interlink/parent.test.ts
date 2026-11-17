@@ -589,6 +589,16 @@ describe("CP-ocp-111 P2: the send", () => {
     Effect.gen(function* () {
       yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config(input))))
       yield* configReload(scoped)
+      // The reload reaches the agent catalog asynchronously (and later with CP-ocp-102's profile scope); the case is
+      // about a default already changed when the ask is answered, so wait until the catalog shows it.
+      const next = input?.defaultAgent
+      if (next !== undefined)
+        yield* eventually(
+          Agent.Service.use((agents) => agents.select()).pipe(
+            Effect.map((selected) => selected.info?.id === next),
+            Effect.provide(scoped),
+          ),
+        )
     })
 
   // Associate-GPT's CP-111 audit (ISC 747): the default changes while an ask waits; the stored agent stays unset.

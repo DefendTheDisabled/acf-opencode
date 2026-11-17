@@ -73,6 +73,7 @@ import { directoryRecentValue } from "../../prompt/directory-completion"
 import { useWorkingDirectoryActions } from "../../ui/working-directory-actions"
 import { truncateFilePath } from "../../ui/file-path"
 import { PromptMetadataRow } from "./metadata"
+import { agentIdentityLabel } from "@opencode/client/profile-selection"
 import { limitLabel, useUsageLimits } from "../usage"
 
 export type PromptProps = {
@@ -1181,6 +1182,11 @@ export function Prompt(props: PromptProps) {
       toast.show({ message: "Editor context cannot be queued", variant: "warning" })
       return false
     }
+    const problem = local.selectionProblem()
+    if (problem) {
+      toast.show({ variant: "warning", message: problem })
+      return false
+    }
     const agent = local.agent.current()
     if (!agent) return false
     const selection = local.model.selection()
@@ -1574,6 +1580,7 @@ export function Prompt(props: PromptProps) {
   // availability and submission still use the live location-scoped catalog.
   const promptDisplay = createMemo<{
     agentLabel: string | undefined
+    identity?: string
     agentColor: RGBA | undefined
     modelLabel: string
     providerLabel: string
@@ -1585,14 +1592,44 @@ export function Prompt(props: PromptProps) {
       if (!sessionLocation || locationKey(sessionLocation) !== locationKey(location)) return previous
 
       const loading = data.location.agent.list(location) === undefined || !local.model.catalogReady
+      const resolution = local.agent.resolution()
+      if (resolution.state === "blocked") {
+        const saved = props.sessionID ? data.session.get(props.sessionID)?.model : undefined
+        return {
+          agentLabel: `${resolution.id} (not found)`,
+          identity: `${resolution.id} · not found`,
+          agentColor: local.agent.color(resolution.id),
+          modelLabel: saved?.id ?? "Model unavailable",
+          providerLabel: saved?.providerID ?? "",
+          variant: saved?.variant,
+        }
+      }
       const error = currentLocation.error
       const failed = error && locationKey(error.location) === locationKey(location)
-      if (loading && !failed) return previous
+      if (loading && !failed && !local.agent.roleProfiles()) return previous
 
       const agent = local.agent.current()
       const model = local.model.parsed()
+      const selection = local.model.selection()
+      const session = props.sessionID ? data.session.get(props.sessionID) : undefined
       return {
         agentLabel: agent ? Locale.titlecase(agent.id) : undefined,
+        identity:
+          agent && local.agent.roleProfiles()
+            ? agentIdentityLabel(
+                {
+                  agent: agent.id,
+                  model: selection && {
+                    providerID: selection.providerID,
+                    id: selection.modelID,
+                    variant: selection.variant,
+                  },
+                  sessionID: props.sessionID ?? "",
+                  projectID: session?.projectID ?? "",
+                },
+                !props.sessionID,
+              )
+            : undefined,
         agentColor: agent ? local.agent.color(agent.id) : undefined,
         modelLabel: model.model,
         providerLabel: model.provider,
@@ -1902,6 +1939,7 @@ export function Prompt(props: PromptProps) {
               <PromptMetadataRow
                 mode={store.mode}
                 agent={agentLabel()}
+                identity={promptDisplay().identity}
                 project={projectLabel()}
                 auto={local.permission.mode === "autoaccept"}
                 model={promptDisplay().modelLabel}
@@ -2036,6 +2074,13 @@ export function Prompt(props: PromptProps) {
         </box>
       </box>
       <Autocomplete
+        beforeCommand={(command) => {
+          if (command.id !== "session.compact") return true
+          const problem = local.selectionProblem()
+          if (!problem) return true
+          toast.show({ variant: "warning", message: problem })
+          return false
+        }}
         sessionID={props.sessionID}
         argumentAutocomplete={(command) => (command.id === "session.cd" ? "directory" : undefined)}
         directoryOptions={(query): AutocompleteOption[] => {

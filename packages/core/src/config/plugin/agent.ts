@@ -20,6 +20,11 @@ import { AbsolutePath } from "../../schema.js"
 import { AcfDelegationConfig } from "../../acf/delegation/config.js"
 import { PluginHost } from "../../plugin/host.js"
 import { Wildcard } from "../../util/wildcard.js"
+import { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import { ProfileAgent } from "../../acf/profiles/agent.js"
+import { ProfileConfig } from "../../acf/profiles/config.js"
+import { ProfileSystem } from "../../acf/profiles/system.js"
+import { Model } from "../../model.js"
 
 const legacySources = [
   { pattern: "{agent,agents}/**/*.md", primary: false },
@@ -32,35 +37,95 @@ const decodeLegacyAgent = Schema.decodeUnknownOption(ConfigAgentV1.Info)
 type PathAction = FileAccess.ExternalDirectoryAuthorization["action"] | typeof ReadTool.name | typeof EditTool.name
 const pathActions = ["external_directory", "read", "edit"] as const satisfies readonly PathAction[]
 const agentKeys = new Set(["variant", ...Object.keys(ConfigAgent.Info.fields)])
+const nativeOffKeys = new Set([...agentKeys].filter((key) => key !== "model_permissions"))
 // Fields only V2 understands. A file that uses any of them is read as V2, whatever else it contains.
 const nativeKeys = ["permissions", "request", "system", "disabled"]
+
+type Source = {
+  readonly documents: Document[]
+  readonly lost: readonly ProfileAgent.Loss[]
+  readonly declarations: readonly ProfileAgent.Loss[]
+}
 
 export const Plugin = define({
   id: "opencode.config.agent",
   effect: Effect.fn(function* (ctx) {
     const config = yield* Config.Service
+    const agents = yield* Agent.Service
     const fs = yield* FSUtil.Service
     const global = yield* Global.Service
-    const loadEntry = Effect.fnUntraced(function* (entry: Entry) {
-      if (entry.type === "document") return [entry]
-      if (entry.type !== "directory") return []
+    const loadEntry = Effect.fnUntraced(function* (entry: Entry, enabled: boolean) {
+      if (entry.type === "document") return { documents: [entry], lost: [], declarations: [] } satisfies Source
+      if (entry.type !== "directory") return { documents: [], lost: [], declarations: [] } satisfies Source
       const files = yield* discover(fs, entry.path)
-      return yield* Effect.forEach(files, (file) =>
+      const loaded = yield* Effect.forEach(files, (file) =>
         fs.readFileStringSafe(file.filepath).pipe(
-          Effect.flatMap((content) => (content ? decode(file, content) : Effect.succeed(undefined))),
+          Effect.flatMap((content) => (content ? decode(file, content, enabled) : Effect.succeed(undefined))),
           Effect.orElseSucceed(() => undefined),
         ),
-      ).pipe(Effect.map((documents) => documents.filter((document): document is Document => document !== undefined)))
+      )
+      return {
+        documents: loaded.flatMap((item) => item?.documents ?? []),
+        lost: loaded.flatMap((item) => item?.lost ?? []),
+        declarations: loaded.flatMap((item) => item?.declarations ?? []),
+      } satisfies Source
     })
     const load = Effect.fn("ConfigAgentPlugin.load")(function* () {
-      return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(
-        Effect.map((documents) => documents.flat()),
-        Effect.tap(AcfDelegationConfig.diagnose),
+      const entries = yield* config.entries()
+      const enabled = entries.findLast(
+        (entry) => entry.type === "document" && entry.info.experimental?.acf_role_profiles !== undefined,
       )
+      const active = enabled?.type === "document" && enabled.info.experimental?.acf_role_profiles === true
+      const sources = yield* Effect.forEach(entries, (entry) => loadEntry(entry, active))
+      const documents = sources.flatMap((source) => source.documents)
+      yield* AcfDelegationConfig.diagnose(documents)
+      const models = active ? Option.getOrUndefined(yield* Effect.serviceOption(Model.Service)) : undefined
+      const catalog =
+        active && models ? new Set((yield* models.all()).map((model) => `${model.providerID}/${model.id}`)) : undefined
+      for (const document of documents)
+        for (const [provider, value] of Object.entries(document.info.providers ?? {}))
+          for (const model of Object.keys(value.models ?? {})) catalog?.add(`${provider}/${model}`)
+      const fields = new Map<string, { system?: string; modelPermissions?: string }>()
+      for (const document of documents) {
+        for (const [id, item] of Object.entries(document.info.agents ?? {})) {
+          const current = fields.get(id) ?? {}
+          const source = document.path ?? "configuration"
+          if (item.system !== undefined) current.system = `${source}:agents.${id}.system`
+          if (item.model_permissions !== undefined)
+            current.modelPermissions = `${source}:agents.${id}.model_permissions`
+          fields.set(id, current)
+          if (!active || !ProfileSystem.tagged(item.system)) continue
+          const checked = Effect.try(() =>
+            ProfileSystem.compile(item.system, undefined, { source: current.system, models: catalog }),
+          )
+          const rendered = yield* checked.pipe(Effect.option)
+          if (Option.isNone(rendered)) continue // The final Agent generation retains and refuses the invalid definition.
+          for (const diagnostic of rendered.value.diagnostics)
+            if (diagnostic.type === "unknown-selector")
+              yield* Effect.logWarning("unknown configured model selector", diagnostic)
+        }
+      }
+      return {
+        documents,
+        scope: {
+          enabled: active,
+          lost: [...(config.profileLosses?.(entries) ?? []), ...sources.flatMap((source) => source.lost)],
+          declarations: [
+            ...sources.flatMap((source) => source.declarations),
+            ...documents.flatMap((document) =>
+              Object.entries(document.info.agents ?? {}).flatMap(([id, item]) =>
+                ProfileConfig.declaration(id, item, document.path),
+              ),
+            ),
+          ],
+          sources: fields,
+          models: catalog,
+        } satisfies ProfileAgent.Scope,
+      }
     })
-    const loaded = { documents: [] as Document[] }
+    const loaded = { documents: [] as Document[], scope: { enabled: false } as ProfileAgent.Scope }
     const reload = load().pipe(
-      Effect.tap((documents) => Effect.sync(() => (loaded.documents = documents))),
+      Effect.tap((next) => Effect.sync(() => Object.assign(loaded, next))),
       Effect.andThen(ctx.agent.reload()),
     )
     // One trigger feed serializes reloads and shares one debounce window;
@@ -84,8 +149,15 @@ export const Plugin = define({
       Stream.runForEach(() => reload),
       Effect.forkScoped({ startImmediately: true }),
     )
-    loaded.documents = yield* load()
-    yield* ctx.agent.transform((editor) => {
+    Object.assign(loaded, yield* load())
+    // Core-only scope shares this transform's generation; the public plugin editor remains unchanged.
+    yield* agents.transform((editor) => {
+      Agent.profiles(editor, loaded.scope)
+      for (const loss of loaded.scope.enabled ? (loaded.scope.lost ?? []) : [])
+        editor.update(Agent.ID.make(loss.agent), (agent) => {
+          if (loss.mode !== undefined) agent.mode = loss.mode
+          if (loss.hidden !== undefined) agent.hidden = loss.hidden
+        })
       const user = expandPermissions(
         loaded.documents.flatMap((document) => document.info.permissions ?? []),
         global.home,
@@ -139,10 +211,24 @@ export const Plugin = define({
             if (item.permissions !== undefined) {
               agent.permissions.push(...expandPermissions(item.permissions, global.home))
             }
+            // Never feed model literals into `user` or the S12 literal-suppression scan. Resolution appends
+            // this model-only contribution AFTER the complete native global/S12/agent prefix and before session rules.
+            if (loaded.scope.enabled && item.model_permissions !== undefined) {
+              agent.modelPermissions ??= {}
+              for (const [model, rules] of Object.entries(item.model_permissions))
+                agent.modelPermissions[model] = [
+                  ...(agent.modelPermissions[model] ?? []),
+                  ...expandPermissions(rules, global.home).map((rule) => ({ ...rule })),
+                ]
+            }
           })
         }
       }
     })
+    if (loaded.scope.enabled)
+      for (const agent of yield* agents.list())
+        for (const collision of AcfAgentIdentity.collisions(agent.modelProfiles))
+          yield* Effect.logWarning("ambiguous model-profile membership", { agent: agent.id, ...collision })
   }),
 })
 
@@ -195,17 +281,29 @@ function discover(fs: FSUtil.Interface, directory: string) {
 const decode = Effect.fnUntraced(function* (
   file: { directory: string; filepath: string; primary: boolean },
   content: string,
+  enabled: boolean,
 ) {
-  const markdown = ConfigMarkdown.parseOption(content)
-  if (!markdown) return
   const name = path
     .relative(file.directory, file.filepath)
     .replaceAll("\\", "/")
     .replace(/^(agent|agents|mode|modes)\//, "")
     .replace(/\.md$/, "")
+  const markdown = ConfigMarkdown.parseOption(content)
+  if (!markdown) {
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1]
+    const lost = ProfileConfig.declaration(
+      name,
+      {
+        ...(frontmatter && /^[ \t]*model_permissions[ \t]*:/m.test(frontmatter) ? { model_permissions: {} } : {}),
+        system: content,
+      },
+      file.filepath,
+    )
+    return { documents: [], lost, declarations: [] } satisfies Source
+  }
   const body = markdown.content.trim()
   const keys = Object.keys(markdown.data)
-  const unsupported = keys.filter((key) => !agentKeys.has(key))
+  const unsupported = keys.filter((key) => !(enabled ? agentKeys : nativeOffKeys).has(key))
   const legacy = unsupported.length > 0 && !keys.some((key) => nativeKeys.includes(key))
   if (!legacy && unsupported.length > 0)
     yield* Effect.logWarning("ignored unsupported agent fields", { path: file.filepath, fields: unsupported })
@@ -218,6 +316,8 @@ const decode = Effect.fnUntraced(function* (
     /^[^#]+$/.test(markdown.data.variant)
       ? { ...markdown.data, model: `${markdown.data.model}#${markdown.data.variant}` }
       : markdown.data
+  const parsed = !enabled && !legacy ? { ...data } : data
+  if (!enabled && !legacy) delete parsed.model_permissions
   const agent = legacy
     ? Option.getOrUndefined(
         Option.map(
@@ -225,10 +325,22 @@ const decode = Effect.fnUntraced(function* (
           ConfigMigrateV1.migrateAgent,
         ),
       )
-    : Option.getOrUndefined(decodeAgent({ ...data, system: body }, { errors: "all" }))
-  if (!agent) return
+    : Option.getOrUndefined(decodeAgent({ ...parsed, system: body }, { errors: "all" }))
+  const declarations = ProfileConfig.declaration(name, { ...markdown.data, system: body }, file.filepath)
+  if (!agent) return { documents: [], lost: declarations, declarations: [] } satisfies Source
+  const lost =
+    legacy && Object.hasOwn(markdown.data, "model_permissions")
+      ? declarations.map((loss) => ({
+          ...loss,
+          reason: "model_permissions requires native permissions syntax; it is not a provider request option",
+        }))
+      : []
   const info = Info.make({
     agents: { [name]: file.primary ? ConfigAgent.Info.make({ ...agent, mode: "primary" }) : agent },
   })
-  return new Document({ type: "document", path: AbsolutePath.make(file.filepath), info })
+  return {
+    documents: [new Document({ type: "document", path: AbsolutePath.make(file.filepath), info })],
+    lost,
+    declarations,
+  } satisfies Source
 })

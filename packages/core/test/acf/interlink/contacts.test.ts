@@ -26,6 +26,7 @@ import {
   location,
   metadata,
   party,
+  ref,
   spied,
   withDir,
 } from "./harness"
@@ -418,6 +419,220 @@ enabled.live(
           (yield* InterlinkContacts.list(db, root)).map((item) => item.sessionID),
         )
         expect((yield* InterlinkContacts.list(db, root)).map((item) => item.sessionID)).toEqual([b.session.id])
+      }),
+    ),
+)
+
+// CP-ocp-102 x B5: a role-profile root's contact map also publishes each counterpart's STORED model selection. It is
+// read in the same statement and from the same native row as the rest of the display (never a served model, a catalog
+// or a per-contact read); any other root reads the c72 wire, with no `model` key at all.
+const profiled = {
+  ...configuration,
+  experimental: { acf_role_profiles: true },
+  providers: { test: { models: { parent: {}, other: { variants: [{ id: "fast" }] }, third: {} } } },
+}
+
+/** `session_v2.model` as a source writer could leave it: raw text, so malformed or wrong-shaped JSON is possible too. */
+const forge = (id: Session.ID, value: string | null) =>
+  Database.Service.use(({ db }) =>
+    db
+      .run(
+        value === null
+          ? sql`UPDATE session_v2 SET model = NULL WHERE id = ${id}`
+          : sql`UPDATE session_v2 SET model = ${value} WHERE id = ${id}`,
+      )
+      .pipe(Effect.orDie),
+  )
+
+spied.live(
+  "contacts: a role-profile root reads each peer's stored model in the one statement; the same peers carry none for a root without the flag",
+  () =>
+    withDir((dir) =>
+      withDir((unset) =>
+        withDir((cleared) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const where = yield* location(dir, profiled)
+            const on = yield* party(where, "principal")
+            // Two roots whose Locations do not turn role profiles on: the flag absent, and explicitly false.
+            const absent = yield* party(yield* location(unset), "principal")
+            const explicit = yield* party(
+              yield* location(cleared, { ...configuration, experimental: { acf_role_profiles: false } }),
+              "principal",
+            )
+            const create = (model: string) => sessions.create({ location: where, agent: principal, model: ref(model) })
+            const parent = yield* create("test/parent")
+            const other = yield* create("test/other#fast")
+            const none = yield* create("test/parent")
+            const garbled = yield* create("test/parent")
+            const shaped = yield* create("test/parent")
+            for (const [row, root] of [on, absent, explicit].entries()) {
+              for (const healthy of [parent, other]) {
+                const sent = yield* call(root, "interlink", { sessionID: healthy.id, kind: "message", prompt: "hi" })
+                expect(sent.status).toBe("completed")
+              }
+              // Admitted history from the three peers corrupted below: seeded, not sent, so no background work ever
+              // reads those rows through the native decoder.
+              for (const [index, peer] of [none, garbled, shaped].entries())
+                yield* seed({
+                  kind: "message",
+                  sender_session: peer.id,
+                  recipient_session: root.session.id,
+                  admitted: "read",
+                  read_seq: 100 + row * 10 + index,
+                })
+            }
+            // The three corrupted selections: NULL, malformed JSON and JSON of the wrong shape.
+            yield* forge(none.id, null)
+            yield* forge(garbled.id, "{not json")
+            yield* forge(shaped.id, JSON.stringify({ id: "orphan" }))
+            const peers = [parent, other, none, garbled, shaped].map((peer) => peer.id).toSorted()
+
+            gotten.length = 0
+            listed.length = 0
+            const read = yield* InterlinkWindow.contacts(on.session.id)
+            // One journal statement with native primary-key joins: the models cost no session read and no list.
+            expect(new Set(gotten)).toEqual(new Set([on.session.id]))
+            expect(listed).toEqual([])
+            expect(read.contacts.map((item) => item.sessionID).toSorted()).toEqual(peers)
+            const contact = (id: Session.ID) => read.contacts.find((item) => item.sessionID === id)!
+            // Session.Info adds the presentation sentinel variant="default" (session/info.ts:30); this projection
+            // preserves the stored ref instead. A real stored variant still survives below.
+            expect(contact(parent.id)).toMatchObject({
+              sessionID: parent.id,
+              agent: "principal",
+              model: { providerID: "test", id: "parent" },
+            })
+            expect(contact(parent.id).model).toMatchObject({ providerID: "test", id: "parent" })
+            expect(contact(other.id)).toMatchObject({
+              sessionID: other.id,
+              agent: "principal",
+              model: { providerID: "test", id: "other", variant: "fast" },
+            })
+            expect(contact(other.id).model).toMatchObject({ providerID: "test", id: "other" })
+            // A NULL, malformed or wrong-shaped selection omits only the model: the rest of its row is intact, the
+            // other peers are unaffected, and nothing fills it from a default.
+            for (const bad of [none, garbled, shaped]) {
+              expect(contact(bad.id)).toMatchObject({ sessionID: bad.id, projectID: bad.projectID, agent: "principal" })
+              expect(Object.hasOwn(contact(bad.id), "model")).toBe(false)
+            }
+            // The same peers, read by a root whose Location does not turn role profiles on, carry no model key at all.
+            for (const root of [absent, explicit]) {
+              const wire = (yield* InterlinkWindow.contacts(root.session.id)).contacts
+              expect(wire.map((item) => item.sessionID).toSorted()).toEqual(peers)
+              expect(wire.some((item) => Object.hasOwn(item, "model"))).toBe(false)
+            }
+          }),
+        ),
+      ),
+    ),
+)
+
+enabled.live("a role-profile root's map carries a cold counterpart's stored model without loading its project", () =>
+  withDir((dir) =>
+    withDir((other) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const a = yield* party(yield* location(dir, profiled), "principal")
+        const elsewhere = yield* location(other)
+        const b = yield* party(elsewhere, "principal")
+        yield* call(a, "interlink", { sessionID: b.session.id, kind: "message", prompt: "hello" })
+        const locations = yield* LocationServiceMap.Service
+        const interlink = yield* AcfInterlink.Service
+        yield* locations.invalidate(elsewhere)
+        expect(yield* interlink.live(b.session)).toBe(false)
+        const map = yield* InterlinkWindow.contacts(a.session.id)
+        const native = yield* sessions.get(b.session.id)
+        expect(map.contacts).toEqual([
+          { ...display(native), model: { providerID: native.model!.providerID, id: native.model!.id } },
+        ])
+        expect(map.contacts[0]?.model).toMatchObject({ providerID: "test", id: "parent" })
+        // Neither the read nor the model it carries activated the peer's project or its catalog.
+        expect(yield* interlink.live(b.session)).toBe(false)
+      }),
+    ),
+  ),
+)
+
+enabled.live(
+  "query plans: the model-bearing statement binds the same parameters and plans the same as the c72 statement",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, profiled)
+        const sessions = yield* Session.Service
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        yield* call(a, "interlink", { sessionID: b.session.id, kind: "task", prompt: "work" })
+        // The same many top-level sessions and foreign rows as the c72 plan test, so `parent_id IS NULL` is still a
+        // tempting outer loop once analyzed.
+        const others = yield* Effect.forEach(Array.from({ length: 40 }), () =>
+          sessions.create({ location: where, agent: principal }),
+        )
+        for (const [index, session] of others.entries())
+          yield* seed({
+            kind: "message",
+            sender_session: session.id,
+            recipient_session: others[(index + 1) % others.length]!.id,
+            admitted: "read",
+            read_seq: index,
+          })
+        const db = (yield* Database.Service).db
+        const root = a.session.id
+        const dialect = new SQLiteDialect()
+        const off = dialect.sqlToQuery(InterlinkContacts.query(root))
+        const on = dialect.sqlToQuery(InterlinkContacts.query(root, true))
+        // The flag selects one more column and binds nothing more.
+        expect(on.params).toEqual([root, root, root])
+        expect(off.params).toEqual([root, root, root])
+        expect(on.sql).toContain("AS model")
+        expect(off.sql).not.toContain("AS model")
+        const literal = (statement: { readonly sql: string }) => statement.sql.replaceAll("?", `'${root}'`)
+        const detail = (rows: readonly { detail: string }[]) => rows.map((row) => row.detail).join("\n")
+        const plan = (statement: string) =>
+          db.all<{ detail: string }>(sql.raw(`EXPLAIN QUERY PLAN ${statement}`)).pipe(Effect.orDie, Effect.map(detail))
+        const bound = (model: boolean) =>
+          db
+            .all<{ detail: string }>(sql`EXPLAIN QUERY PLAN ${InterlinkContacts.query(root, model)}`)
+            .pipe(Effect.orDie, Effect.map(detail))
+        // The c72 plan test's own check: both journal indexes, counterparts outermost, native rows by primary key.
+        const indexed = (found: string) =>
+          /SEARCH _acf_interlink USING (COVERING )?INDEX _acf_interlink_sender_\w+ \(sender_session=\?/.test(found) &&
+          /SEARCH _acf_interlink USING (COVERING )?INDEX _acf_interlink_recipient_\w+ \(recipient_session=\?/.test(
+            found,
+          ) &&
+          !/SCAN _acf_interlink\b/.test(found) &&
+          /SEARCH session_v2 USING INDEX sqlite_autoindex_session_v2_1 \(id=\?\)/.test(found) &&
+          found.indexOf("SCAN other") !== -1 &&
+          found.indexOf("SCAN other") < found.indexOf("SEARCH session_v2")
+        // Confusable controls built from the model-bearing statement: the journal without its indexes, and the join
+        // reversed so the session table is the outer loop. Each must fail the same check.
+        const shown = literal(on)
+        const unindexed = shown.replaceAll('FROM "_acf_interlink"', 'FROM "_acf_interlink" NOT INDEXED')
+        const reversed = shown.replace('FROM other CROSS JOIN "session_v2" ON', 'FROM "session_v2" CROSS JOIN other ON')
+        expect(unindexed).not.toBe(shown)
+        expect(reversed).not.toBe(shown)
+        for (const analyzed of [false, true]) {
+          if (analyzed) yield* db.run(sql`ANALYZE`).pipe(Effect.orDie)
+          expect(yield* bound(true)).toBe(yield* bound(false))
+          expect(indexed(yield* bound(true))).toBe(true)
+          expect(yield* plan(literal(on))).toBe(yield* plan(literal(off)))
+          expect(indexed(yield* plan(shown))).toBe(true)
+          const scan = yield* plan(unindexed)
+          expect(scan).toMatch(/SCAN _acf_interlink\b/)
+          expect(indexed(scan)).toBe(false)
+          expect(indexed(yield* plan(reversed))).toBe(false)
+        }
+        // The rendered statement selects the model column the reader decodes; the c72 statement has no such column.
+        const rows = yield* db.all<{ id: string; model?: string | null }>(sql.raw(shown)).pipe(Effect.orDie)
+        expect(rows.map((row) => row.id)).toEqual(
+          (yield* InterlinkContacts.list(db, root, true)).map((item) => item.sessionID),
+        )
+        expect(rows).toHaveLength(1)
+        expect(JSON.parse(rows[0]!.model!)).toMatchObject({ providerID: "test", id: "parent" })
+        const bare = yield* db.all<Record<string, unknown>>(sql.raw(literal(off))).pipe(Effect.orDie)
+        expect(bare).toHaveLength(1)
+        expect(Object.hasOwn(bare[0]!, "model")).toBe(false)
       }),
     ),
 )

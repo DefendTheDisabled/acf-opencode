@@ -421,6 +421,41 @@ describe("ClaudeAgentPlugin session hooks", () => {
     }),
   )
 
+  it.live("resolves tagged role options on the event model, never the agent default, for every request kind", () =>
+    Effect.gen(function* () {
+      yield* addPlugin(FakeIO.make({ claude: FakeClaude.make([]) }))
+      yield* addAgents
+      const agents = yield* Agent.Service
+      const actual = `${haiku.providerID}/${haiku.id}`
+      const raw = [
+        "COMMON CLAUDE ROLE.",
+        "\\</acf-model>",
+        `<acf-model ids="${actual}">`,
+        "ACTUAL CLAUDE ROLE.",
+        "</acf-model>",
+        `<acf-model ids="${haiku.providerID}/not-current">`,
+        "WRONG DEFAULT ROLE.",
+        "</acf-model>",
+      ].join("\n")
+      yield* agents.transform((editor) => {
+        Agent.profiles(editor, { enabled: true })
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
+          agent.system = raw
+          agent.model = { ...haiku, id: Model.ID.make("not-current") }
+        })
+      })
+      const hooks = yield* PluginHooks.Service
+      const session = yield* newSession
+      for (const kind of ["context", "generate", "compaction"] as const) {
+        const event = yield* hooks.trigger("session", kind, hookEvent(session.id, "reviewer"))
+        expect(event.options[ClaudeSystemPrompt.AGENT_OPTION]).toBe(
+          "COMMON CLAUDE ROLE.\n</acf-model>\nACTUAL CLAUDE ROLE.\n",
+        )
+      }
+      expect((yield* agents.resolve("reviewer", { unfiltered: true }))?.system).toBe(raw)
+    }),
+  )
+
   it.live("passes opencode's instructions to Claude, except the date and environment Claude Code writes itself", () =>
     Effect.gen(function* () {
       yield* addPlugin(FakeIO.make({ claude: FakeClaude.make([]) }))

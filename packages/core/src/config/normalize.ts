@@ -26,6 +26,9 @@ import { ConfigPluginV1 } from "../v1/config/plugin.js"
 import { ConfigProviderV1 } from "../v1/config/provider.js"
 import { ConfigMigrateV1 } from "../v1/config/migrate.js"
 import { PositiveInt } from "../schema.js"
+import { ProfileConfig } from "../acf/profiles/config.js"
+import type { ProfileAgent } from "../acf/profiles/agent.js"
+import { Agent as AgentSchema } from "@opencode/schema/agent"
 
 export interface Diagnostic {
   readonly kind: "conflict" | "invalid" | "unsupported"
@@ -43,6 +46,8 @@ export type Result =
        * so a single document cannot resolve them; `Config` applies them across documents (ACF).
        */
       readonly mcpEnabled?: Readonly<Record<string, boolean>>
+      /** Recognized model-role declarations lost by an entry decoder; belongs to this normalization only. */
+      readonly profileLosses?: readonly ProfileAgent.Loss[]
     }
   | { readonly type: "rejected"; readonly diagnostics: readonly Diagnostic[] }
 
@@ -152,7 +157,23 @@ export function normalize(input: unknown): Result {
     canonical(ConfigAgent.Info, ConfigMigrateV1.migrateAgent({ ...value, mode: "primary" })),
   )
   const migratedAgents = mergeMaps(legacyAgents, modeAgents, ["agents"], diagnostics)
-  const nativeAgents = decodeMap(input.agents, ConfigAgent.Info, ["agents"], diagnostics, decodeEncoded)
+  const nativeAgents = decodeMap(
+    ProfileConfig.withoutPermissions(input.agents),
+    ConfigAgent.Info,
+    ["agents"],
+    diagnostics,
+    decodeEncoded,
+  )
+  for (const [id, item] of Object.entries(isRecord(input.agents) ? input.agents : {})) {
+    if (!isRecord(item) || !Object.hasOwn(item, "model_permissions")) continue
+    const rules = decodeEncoded(
+      AgentSchema.ModelPermissions,
+      item.model_permissions,
+      ["agents", id, "model_permissions"],
+      diagnostics,
+    )
+    if (rules !== undefined && nativeAgents[id]) nativeAgents[id] = { ...nativeAgents[id], model_permissions: rules }
+  }
   diagnoseAgentUnsupported(input.agent, ["agent"], diagnostics)
   diagnoseAgentUnsupported(input.mode, ["mode"], diagnostics)
   mergeMap(
@@ -229,7 +250,14 @@ export function normalize(input: unknown): Result {
   const instructions = decodeList(input.instructions, Schema.String, ["instructions"], diagnostics, decodeEncoded)
   if (instructions.length || Array.isArray(input.instructions)) encoded.instructions = instructions
 
-  return { type: "normalized", encoded, diagnostics, ...(Object.keys(mcpEnabled).length ? { mcpEnabled } : {}) }
+  const profileLosses = ProfileConfig.losses(input)
+  return {
+    type: "normalized",
+    encoded,
+    diagnostics,
+    ...(Object.keys(mcpEnabled).length ? { mcpEnabled } : {}),
+    ...(profileLosses.length ? { profileLosses } : {}),
+  }
 }
 
 function normalizeSkills(input: Record<string, unknown>, encoded: Record<string, unknown>, diagnostics: Diagnostic[]) {
@@ -468,6 +496,15 @@ function normalizeExperimental(
     if (!isRecord(input.experimental)) invalid(["experimental"], diagnostics)
     if (isRecord(input.experimental)) {
       const experimental = input.experimental
+      if (own(experimental, "acf_role_profiles")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.acf_role_profiles,
+          experimental.acf_role_profiles,
+          ["experimental", "acf_role_profiles"],
+          diagnostics,
+        )
+        if (value !== undefined) result.acf_role_profiles = value
+      }
       // Lenient by design: the cache-hold owner validates and reports invalid values without losing this config.
       if (own(experimental, "cache_hold")) result.cache_hold = experimental.cache_hold
       unsupportedExperimental.forEach((key) =>
