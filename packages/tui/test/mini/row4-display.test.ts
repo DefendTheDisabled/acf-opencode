@@ -86,7 +86,13 @@ async function footer(profiles: boolean, width: number) {
     bufferedOutput: "memory",
   })
   const agents: RunAgent[] = [
-    { id: "build", name: "build", mode: "primary", hidden: false, ...(profiles ? { roleProfiles: true as const } : {}) },
+    {
+      id: "build",
+      name: "build",
+      mode: "primary",
+      hidden: false,
+      ...(profiles ? { roleProfiles: true as const } : {}),
+    },
   ]
   const footer = new RunFooter(app.renderer, {
     directory: () => "/project",

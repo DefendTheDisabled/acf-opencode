@@ -40,7 +40,13 @@ for (const profiles of [true, false]) {
             return json({
               location,
               data: [
-                { id: "build", mode: "primary", hidden: false, permissions: [], ...(profiles ? { roleProfiles: true } : {}) },
+                {
+                  id: "build",
+                  mode: "primary",
+                  hidden: false,
+                  permissions: [],
+                  ...(profiles ? { roleProfiles: true } : {}),
+                },
               ],
             })
           if (url.pathname === "/api/model")
@@ -178,18 +184,27 @@ async function transcript(input: { profiles: boolean; width?: number }) {
         // Only the cached child is in the store; the others are calls whose child this client has not loaded.
         const parent = url.searchParams.get("parentID")
         if (parent === root)
-          return json({ data: [info(cachedChild, "Cached child", cwd, { parentID: root, agent: "associate" })], cursor: {} })
-        return json({ data: [info(root, "Root work", cwd, { agent: "build", model: { providerID: "demo", id: "first" } })], cursor: {} })
+          return json({
+            data: [info(cachedChild, "Cached child", cwd, { parentID: root, agent: "associate" })],
+            cursor: {},
+          })
+        return json({
+          data: [info(root, "Root work", cwd, { agent: "build", model: { providerID: "demo", id: "first" } })],
+          cursor: {},
+        })
       }
       if (url.pathname === "/api/session/active") return json({ data: {} })
       if (url.pathname === `/api/session/${root}`)
-        return json({ data: info(root, "Root work", cwd, { agent: "build", model: { providerID: "demo", id: "first" } }) })
+        return json({
+          data: info(root, "Root work", cwd, { agent: "build", model: { providerID: "demo", id: "first" } }),
+        })
       if (url.pathname === `/api/session/${cachedChild}`)
         return json({ data: info(cachedChild, "Cached child", cwd, { parentID: root, agent: "associate" }) })
       if (url.pathname === `/api/session/${root}/message`) return json({ data: [...messages].reverse(), cursor: {} })
       if (/^\/api\/session\/ses_child/.test(url.pathname))
         return json({ name: "NotFound", message: "Session not found" }, { status: 404 })
-      if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname)) return json({ data: [], cursor: {} })
+      if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+        return json({ data: [], cursor: {} })
       return undefined
     },
   })

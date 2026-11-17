@@ -7,5 +7,6 @@ import { taskSelection } from "@opencode/client/profile-selection"
  */
 export function taskSelectionTitle(metadata: unknown) {
   const selection = taskSelection(metadata)
+
   return selection && `${selection.agent}:${selection.model.id}`
 }
