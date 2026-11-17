@@ -466,7 +466,7 @@ export function DialogSessionTree(
           sessionID: other.sessionID,
           projectID,
           updated: task.created,
-          agent: other.identity?.scope === "selection" ? other.identity.agentID : undefined,
+          agent: profiled() && other.identity?.scope === "selection" ? other.identity.agentID : undefined,
           // An incoming attempt's served model is frozen sender history, not its current selection.
           model: other.identity?.scope === "selection" ? other.identity.selectedModel : undefined,
         })
