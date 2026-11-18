@@ -100,3 +100,17 @@ test("B5 own-work titles are quoted on one line and bounded by terminal cells", 
   }
   expect(openTaskLine(view, undefined, { title, width: 102 })).toContain(JSON.stringify('Review "one" now\u0000界界'))
 })
+
+// Row 4 (a6fee87a §6.1): the line names the caller's agent ID, as the sender's formatter does; a configured friendly
+// name on the frozen identity never stands in for it.
+test("row 4: B5 own work names the caller's agent ID, never its configured name", () => {
+  const fake = interlinkWindowFixture()
+  const raw = fake.view(interlinkIDs.root)
+  const held = raw.tasks.find((task) => task.holder === interlinkIDs.root)!
+  const view = Schema.decodeUnknownSync(AcfInterlinkView.Info)({
+    ...raw,
+    tasks: [{ ...held, other: { ...held.other, identity: { ...held.other.identity, agentLabel: "Principal Opus" } } }],
+  })
+  expect(openTaskLine(view)).toBe("Open tasks: 1 from principal-opus:model (3m)")
+  expect(openTaskLine(view)).not.toContain("Principal Opus")
+})

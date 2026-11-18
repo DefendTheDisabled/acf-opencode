@@ -33,8 +33,11 @@ export function openTaskLine(
   const groups = new Map<string, { id?: string; label: string; count: number; age: number }>()
   for (const task of tasks) {
     const identity = task.other?.identity
+    // The agent's ID, never a configured name, as the sender's formatter writes it (row 4, a6fee87a §6.1).
     const label =
-      (identity ? AcfAgentIdentity.format(identity, identity.scope, { compact: true }) : undefined) ??
+      (identity
+        ? AcfAgentIdentity.format({ ...identity, agentLabel: undefined }, identity.scope, { compact: true })
+        : undefined) ??
       task.sender ??
       "unknown caller"
     const id = task.other?.sessionID ?? task.sender
