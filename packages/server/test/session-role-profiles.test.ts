@@ -54,10 +54,68 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
         }),
       ),
     )
+  const get = (id: string) =>
+    Effect.promise(() =>
+      handler(
+        new Request(`http://opencode.local/api/agent/${encodeURIComponent(id)}`, {
+          headers: { "x-opencode-directory": encodeURIComponent(directory.path) },
+        }),
+      ),
+    )
   const warm = Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(instances.provide(info))
-  return { info, sessions, instances, locations, location, post, warm, exits }
+  return { info, sessions, instances, locations, location, post, get, warm, exits }
 })
 const tagged = 'Common role.\n<acf-model ids="test/m">\nModel text.\n</acf-model>\n'
+
+it.live("HTTP agent lookup returns the exact retirement reason without hiding the real role", () =>
+  Effect.gen(function* () {
+    const reason = "Cannot resume this session: its Gemini model is no longer available. Start a new session."
+    const value = yield* fixture({
+      experimental: { acf_role_profiles: true },
+      agents: { held: { system: "Real role" }, "principal-gemini": { unavailable: reason } },
+    })
+    yield* value.warm
+    const retired = yield* value.get("principal-gemini")
+    expect(retired.status).toBe(404)
+    expect(yield* Effect.promise(() => retired.json())).toMatchObject({
+      _tag: "AgentNotFoundError",
+      agentID: "principal-gemini",
+      message: reason,
+    })
+    const real = yield* value.get("held")
+    expect(real.status).toBe(200)
+    expect(yield* Effect.promise(() => real.json())).toMatchObject({ data: { id: "held", system: "Real role" } })
+  }),
+)
+
+it.live("HTTP missing-agent lookup keeps its native 404 even when the generation refuses execution", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({
+      experimental: { acf_role_profiles: true },
+      agents: { held: { system: tagged.replace("</acf-model>", "") } },
+    })
+    yield* value.warm
+    const missing = yield* value.get("missing")
+    expect(missing.status).toBe(404)
+    expect(yield* Effect.promise(() => missing.json())).toMatchObject({
+      _tag: "AgentNotFoundError",
+      agentID: "missing",
+      message: "Agent not found: missing",
+    })
+  }),
+)
+
+it.live("HTTP missing-agent lookup does not turn an unrelated defect into a 404", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({ agents: { held: { system: "Ordinary role" } } })
+    yield* value.warm
+    const agents = yield* Agent.Service.pipe(value.instances.provide(value.info))
+    const select = spyOn(agents, "select").mockImplementation(() => Effect.die(new Error("unrelated lookup defect")))
+    yield* Effect.addFinalizer(() => Effect.sync(() => select.mockRestore()))
+    expect((yield* value.get("missing")).status).toBe(500)
+    expect(select.mock.calls).toHaveLength(1)
+  }),
+)
 
 it.live("only a warm ON declared alias for the already stored role is a no-op; broken saved IDs can escape", () =>
   Effect.gen(function* () {
