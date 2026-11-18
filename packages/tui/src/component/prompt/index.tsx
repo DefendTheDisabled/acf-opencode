@@ -43,7 +43,7 @@ import { useExit } from "../../context/exit"
 import { expandPromptInputPastedText, realignPromptInputMentions } from "../../prompt/mention"
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
-import { appendPrompt, emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
+import { emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
 import {
   appendToSessionPrompt,
   draftChanged,
@@ -312,6 +312,7 @@ export function Prompt(props: PromptProps) {
             expanded,
           )
           if (!sessionID) {
+            const from = draftTab()
             setPendingDirectory(directory)
             const location = await client.api.location.get({ location: { directory } }).catch((error) => {
               toast.show({ title: "Failed to change directory", message: errorMessage(error), variant: "error" })
@@ -322,10 +323,11 @@ export function Prompt(props: PromptProps) {
               return
             }
             if (sourceProjectID) directoryRecents.touch(sourceProjectID, location.directory)
-            currentLocation.set(location)
-            // ACF: the new-session tab now shows that folder; its drafts are that folder's.
-            setHomeTab(homeDraftKey(location))
             setPendingDirectory(undefined)
+            // ACF: a reply for a tab that has closed or changed folder since is dropped. The route records the folder,
+            // so the tab's drafts, its new session and a return to it (as from /stats) all use the same one.
+            if (disposed || route.data.type !== "home" || draftTab() !== from) return
+            route.navigate({ type: "home", location: { directory: location.directory } })
             return
           }
           const error = await client.api.session.move({ sessionID, directory: input }).then(
@@ -756,20 +758,28 @@ export function Prompt(props: PromptProps) {
   // instance belongs to exactly one tab. Reading props.sessionID lazily would
   // observe the *next* route during onCleanup and stash under the wrong tab.
   const stashSessionID = props.sessionID
-  // ACF: the new-session tab keeps its draft under the folder it shows: the route's, or the one /cd moved it to. Read
-  // from the route, not the location, which opening another folder's session changes before this tab closes.
-  const [homeTab, setHomeTab] = createSignal(homeDraftKey(data.location.default()))
+  // ACF: the new-session tab keeps its draft under the folder its route shows, which /cd sets too. It is read from the
+  // route, not the location, which opening another folder's session changes before this tab closes. `bare` marks a
+  // route that follows the launch folder, whose reported path can settle after startup without the tab moving.
+  const [home, setHome] = createSignal(
+    { key: homeDraftKey(data.location.default()), bare: true },
+    { equals: (a, b) => a.key === b.key },
+  )
   // The route store is reconciled in place, so read its fields rather than its identity.
   createComputed(() => {
-    if (route.data.type === "home") setHomeTab(homeDraftKey(route.data.location ?? data.location.default()))
+    if (route.data.type !== "home") return
+    setHome({ key: homeDraftKey(route.data.location ?? data.location.default()), bare: !route.data.location })
   })
-  const draftTab = () => stashSessionID ?? homeTab()
+  const draftTab = () => stashSessionID ?? home().key
   // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if the
   // composer still shows the tab, empty, then.
   const requestStored = (tab: string) =>
     requestDraft(tab, renderer.widthMethod, {
       current: () => (disposed || input.isDestroyed || draftTab() !== tab ? undefined : store.prompt),
-      set: (prompt) => ref.set(prompt),
+      set: (prompt) => {
+        setStore("mode", "normal")
+        ref.set(prompt)
+      },
     })
 
   onMount(() => {
@@ -786,23 +796,30 @@ export function Prompt(props: PromptProps) {
     requestStored(draftTab())
   })
 
-  // ACF: the open new-session tab moved to another folder. Its text stays, as upstream. A draft stashed for that folder
-  // comes back into the composer, after any text, since closing the tab would otherwise overwrite it; with neither,
-  // the folder's stored drafts are asked for.
+  // ACF: the open new-session tab moved to another folder. Its text stays with the folder it was typed for, as when the
+  // tab closes (upstream let it go with the tab), and the composer shows the new folder's draft or asks for its stored
+  // ones. When only the launch folder's reported path settled, the folder is the same and the text stays.
   createEffect(
     on(
-      draftTab,
-      (tab) => {
-        const saved = takeDraft(tab)
+      () => (stashSessionID === undefined ? home() : undefined),
+      (next, previous) => {
+        // The first run only records the folder the tab opened in.
+        if (!next || !previous) return
+        if (store.prompt.text && !(next.bare && previous.bare)) {
+          saveDraft(previous.key, { prompt: { ...unwrap(store.prompt) }, cursor: input.cursorOffset })
+          resetComposer()
+        }
+        if (store.prompt.text) return
+        const saved = takeDraft(next.key)
         if (saved?.prompt.text) {
-          ref.set(
-            store.prompt.text ? appendPrompt(unwrap(store.prompt), saved.prompt, renderer.widthMethod) : saved.prompt,
-          )
+          // Shown as typed text, never as a shell command.
+          setStore("mode", "normal")
+          ref.set(saved.prompt)
           return
         }
-        if (!store.prompt.text) requestStored(tab)
+        // After the cleared composer's own change is counted, so that change does not void the request.
+        queueMicrotask(() => requestStored(next.key))
       },
-      { defer: true },
     ),
   )
 
@@ -1361,14 +1378,14 @@ export function Prompt(props: PromptProps) {
           const draft = current?.text
             ? { prompt: { ...unwrap(current) }, cursor: Infinity }
             : (takeDraft(created.id) ?? { prompt: entry, cursor: Infinity })
-          // ACF: back to the new-session tab of the folder it was typed for, after anything typed there since.
+          // ACF: back to the new-session tab of the folder it was typed for, after anything typed there since. While the
+          // failed session is shown the window returns to that tab, before its session tab closes; otherwise the user
+          // stays where they are.
           appendToSessionPrompt(homeDraftKey(location), draft.prompt, renderer.widthMethod)
           active?.reset()
-          if (sessionTabs.enabled()) {
-            sessionTabs.close(created.id)
-          } else if (route.data.type === "session" && route.data.sessionID === created.id) {
+          if (route.data.type === "session" && route.data.sessionID === created.id)
             route.navigate({ type: "home", location })
-          }
+          if (sessionTabs.enabled()) sessionTabs.close(created.id)
         },
       }
     }

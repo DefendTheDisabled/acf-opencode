@@ -328,10 +328,8 @@ test.each(["open", "list"] as const)(
   },
 )
 
-test("an open new-session tab that moves to a folder with a stashed draft keeps its text and adds that draft after it", async () => {
+test("an open new-session tab that changes folder keeps its text for its own folder and shows the new folder's draft", async () => {
   await using state = await tmpdir()
-  takeDraft(launchHome)
-  takeDraft(session.id)
   const target = path.join(path.parse(process.cwd()).root, "opencode-drafts-project-b")
   const other = { ...session, location: { directory: target } }
   try {
@@ -362,33 +360,100 @@ test("an open new-session tab that moves to a folder with a stashed draft keeps 
     setup.mockInput.pressKey("F6")
     await setup.waitForFrame((frame) => frame.includes("commands") && !frame.includes("Earlier message"))
     await setup.mockInput.typeText("typed in project B")
-    // From a new-session tab, a new session starts in the launch folder; the open composer goes with it.
+    // From a new-session tab, a new session starts in the launch folder: the open tab changes folder.
     setup.mockInput.pressKey("F6")
     await setup.waitForFrame((frame) => frame.includes("stashed for the launch folder"))
-    const text = setup.renderer.currentFocusedEditor?.plainText ?? ""
-    expect(text.indexOf("typed in project B")).toBe(0)
-    expect(text).toContain("stashed for the launch folder")
+    expect(setup.renderer.currentFocusedEditor?.plainText).toBe("stashed for the launch folder")
+    await Bun.sleep(700)
+    expect(
+      (await slots(state.path))
+        .map((slot) => [slot.key, slot.prompt.text])
+        .toSorted((a, b) => a[1].localeCompare(b[1])),
+    ).toEqual([
+      [launchHome, "stashed for the launch folder"],
+      [`home:${target}`, "typed in project B"],
+    ])
+    // Kept for project B's new-session tab.
+    expect(takeDraft(`home:${target}`)?.prompt.text).toBe("typed in project B")
   } finally {
     takeDraft(launchHome)
     takeDraft(session.id)
+    takeDraft(homeDraftKey({ directory: target }))
   }
 })
 
-test("drafts asked for one folder never fill the new-session tab once it shows another folder", async () => {
+// The negative needs its positive: without the move, the same held answer must fill the tab.
+test.each(["moves", "stays"] as const)(
+  "drafts asked for one folder fill the new-session tab only while it still shows that folder (tab %s)",
+  async (mode) => {
+    await using state = await tmpdir()
+    const target = path.join(path.parse(process.cwd()).root, "opencode-drafts-project-b")
+    const other = { ...session, location: { directory: target } }
+    const file = path.join(state.path, "test", "prompt-drafts.json")
+    const prompt = { text: "left for project B", files: [], agents: [], skills: [], pasted: [] }
+    await Bun.write(
+      file,
+      JSON.stringify({
+        version: 1,
+        drafts: [{ window: "closed-window", key: `home:${target}`, time: 1, rev: "r1", prompt }],
+      }),
+    )
+    try {
+      await using setup = await createAppFixture({
+        state: state.path,
+        width: 112,
+        height: 34,
+        config: {
+          animations: false,
+          tabs: { enabled: false },
+          session: { new_location: "inherit" },
+          keybinds: { "session.new": "f6" },
+        },
+        args: { sessionID: session.id },
+        fetch: (url) => {
+          if (url.pathname === "/api/session") return json({ data: [other], cursor: {} })
+          if (url.pathname === `/api/session/${session.id}`) return json({ data: other })
+          return sessionRoutes(url)
+        },
+      })
+      await setup.ready
+      await setup.waitForFrame((frame) => frame.includes("Earlier message"))
+      // Another window holds the file, so project B's new-session tab waits for its answer.
+      const lease = await Flock.acquire(file, { dir: path.join(state.path, "test", "locks") })
+      setup.mockInput.pressKey("F6")
+      await setup.waitForFrame((frame) => frame.includes("commands") && !frame.includes("Earlier message"))
+      // The tab moves to the launch folder before the answer comes.
+      if (mode === "moves") setup.mockInput.pressKey("F6")
+      await setup.renderOnce()
+      await lease.release()
+      if (mode === "stays") {
+        await setup.waitForFrame((frame) => frame.includes("left for project B"))
+        expect(setup.renderer.currentFocusedEditor?.plainText).toBe("left for project B")
+        return
+      }
+      await Bun.sleep(700)
+      await setup.renderOnce()
+      expect(setup.renderer.currentFocusedEditor?.plainText).toBe("")
+      expect((await slots(state.path)).map((slot) => [slot.window, slot.key, slot.prompt.text])).toEqual([
+        ["closed-window", `home:${target}`, "left for project B"],
+      ])
+    } finally {
+      takeDraft(launchHome)
+      takeDraft(session.id)
+      takeDraft(homeDraftKey({ directory: target }))
+    }
+  },
+)
+
+// A /cd answer that arrives after the tab changed folder is dropped: it would move the folder the next session is
+// created in without moving the tab's drafts.
+test("a /cd answer that comes after the new-session tab moved on changes nothing", async () => {
   await using state = await tmpdir()
-  takeDraft(launchHome)
-  takeDraft(session.id)
-  const target = path.join(path.parse(process.cwd()).root, "opencode-drafts-project-b")
+  const source = process.cwd()
+  const late = path.join(path.parse(source).root, "opencode-drafts-late-cd")
+  const target = path.join(path.parse(source).root, "opencode-drafts-project-b")
   const other = { ...session, location: { directory: target } }
-  const file = path.join(state.path, "test", "prompt-drafts.json")
-  const prompt = { text: "left for project B", files: [], agents: [], skills: [], pasted: [] }
-  await Bun.write(
-    file,
-    JSON.stringify({
-      version: 1,
-      drafts: [{ window: "closed-window", key: `home:${target}`, time: 1, rev: "r1", prompt }],
-    }),
-  )
+  const answer = Promise.withResolvers<void>()
   try {
     await using setup = await createAppFixture({
       state: state.path,
@@ -398,34 +463,47 @@ test("drafts asked for one folder never fill the new-session tab once it shows a
         animations: false,
         tabs: { enabled: false },
         session: { new_location: "inherit" },
-        keybinds: { "session.new": "f6" },
+        keybinds: { "session.new": "f6", "session.list": "f7" },
       },
-      args: { sessionID: session.id },
-      fetch: (url) => {
+      fetch: async (url) => {
+        if (url.pathname === "/api/location" && url.searchParams.get("location[directory]") === late) {
+          await answer.promise
+          return json({ directory: late, project: { id: "late", directory: late, canonical: late } })
+        }
         if (url.pathname === "/api/session") return json({ data: [other], cursor: {} })
         if (url.pathname === `/api/session/${session.id}`) return json({ data: other })
         return sessionRoutes(url)
       },
     })
     await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("commands"))
+    await setup.mockInput.typeText(`/cd ${late}`)
+    await setup.renderOnce()
+    setup.mockInput.pressEscape()
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes(late) && !frame.includes("/cd "))
+    // Meanwhile: a session in project B, then its new-session tab.
+    setup.mockInput.pressKey("F7")
+    await setup.waitForFrame((frame) => frame.includes("Drafted session"))
+    await setup.renderOnce()
+    setup.mockInput.pressEnter()
     await setup.waitForFrame((frame) => frame.includes("Earlier message"))
-    // Another window holds the file, so project B's new-session tab waits for its answer.
-    const lease = await Flock.acquire(file, { dir: path.join(state.path, "test", "locks") })
     setup.mockInput.pressKey("F6")
     await setup.waitForFrame((frame) => frame.includes("commands") && !frame.includes("Earlier message"))
-    // The tab moves to the launch folder before the answer comes.
-    setup.mockInput.pressKey("F6")
-    await setup.renderOnce()
-    await lease.release()
-    await Bun.sleep(700)
-    await setup.renderOnce()
-    expect(setup.renderer.currentFocusedEditor?.plainText).toBe("")
-    expect((await slots(state.path)).map((slot) => [slot.window, slot.key, slot.prompt.text])).toEqual([
-      ["closed-window", `home:${target}`, "left for project B"],
+    answer.resolve()
+    await Bun.sleep(100)
+    await setup.mockInput.typeText("typed on project B's tab")
+    await waitForSlots(state.path, (texts) => texts.includes("typed on project B's tab"))
+    expect((await slots(state.path)).map((slot) => [slot.key, slot.prompt.text])).toEqual([
+      [`home:${target}`, "typed on project B's tab"],
     ])
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).not.toContain(late)
   } finally {
+    answer.resolve()
     takeDraft(launchHome)
     takeDraft(session.id)
+    takeDraft(homeDraftKey({ directory: target }))
   }
 })
 
@@ -474,37 +552,75 @@ test("a home draft comes back on its own folder's new-session tab after a visit 
   }
 })
 
-test("a prompt whose new session could not be created, typed after /cd, comes back into the window's new-session tab", async () => {
+// The location fixture of the /cd tests, where the session list is empty and creating a session fails.
+function folders(source: string, target: string) {
+  return async (url: URL, request: Request) => {
+    const requested = url.searchParams.get("location[directory]") ?? source
+    const location = {
+      directory: requested,
+      project: { id: requested === target ? "target" : "source", directory: requested, canonical: requested },
+    }
+    if (url.pathname === "/api/location") return json(location)
+    if (url.pathname === "/api/agent")
+      return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+    if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
+    if (url.pathname === "/api/model")
+      return json({ location, data: [{ id: "model", providerID: "provider", name: "Model", variants: [] }] })
+    if (url.pathname === "/api/session" && request.method === "POST")
+      return json({ message: "create failed" }, { status: 500 })
+    if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname)) return json({ data: [], cursor: {} })
+    if (url.pathname === "/api/experimental/session/stats") return json({ message: "no stats" }, { status: 500 })
+    return undefined
+  }
+}
+
+test.each(["tabs", "no tabs"] as const)(
+  "a prompt whose new session could not be created comes back on the new-session tab of the folder it was typed for (%s)",
+  async (mode) => {
+    await using state = await tmpdir()
+    const source = process.cwd()
+    const target = path.join(path.parse(source).root, "opencode-drafts-failed-create")
+    try {
+      await using setup = await createAppFixture({
+        state: state.path,
+        config: { animations: false, tabs: { enabled: mode === "tabs" } },
+        fetch: folders(source, target),
+      })
+      await setup.ready
+      await setup.waitForFrame((frame) => frame.includes("commands"))
+      await setup.mockInput.typeText(`/cd ${target}`)
+      await setup.renderOnce()
+      setup.mockInput.pressEscape()
+      setup.mockInput.pressEnter()
+      await setup.waitForFrame((frame) => frame.includes(target) && !frame.includes("/cd "))
+      await setup.mockInput.typeText("send to the target folder")
+      setup.mockInput.pressEnter()
+      await setup.waitForFrame((frame) => frame.includes("Creating a session failed"))
+      await setup.waitForFrame(() => setup.renderer.currentFocusedEditor?.plainText === "send to the target folder")
+      // The session view's own "not found" check comes later and must not move the window on.
+      await Bun.sleep(700)
+      await setup.renderOnce()
+      expect(setup.renderer.currentFocusedEditor?.plainText).toBe("send to the target folder")
+      expect(setup.captureCharFrame()).toContain(target)
+      expect((await slots(state.path)).map((slot) => [slot.key, slot.prompt.text])).toEqual([
+        [`home:${target}`, "send to the target folder"],
+      ])
+    } finally {
+      takeDraft(launchHome)
+      takeDraft(homeDraftKey({ directory: target }))
+    }
+  },
+)
+
+test("a new-session tab moved by /cd is still in that folder after a visit to /stats, with its draft", async () => {
   await using state = await tmpdir()
   const source = process.cwd()
-  const target = path.join(path.parse(source).root, "opencode-drafts-failed-create")
-  takeDraft(launchHome)
-  takeDraft(homeDraftKey({ directory: target }))
+  const target = path.join(path.parse(source).root, "opencode-drafts-stats")
   try {
     await using setup = await createAppFixture({
       state: state.path,
       config: { animations: false, tabs: { enabled: false } },
-      fetch: async (url, request) => {
-        const requested = url.searchParams.get("location[directory]") ?? source
-        const location = {
-          directory: requested,
-          project: { id: requested === target ? "target" : "source", directory: requested, canonical: requested },
-        }
-        if (url.pathname === "/api/location") return json(location)
-        if (url.pathname === "/api/agent")
-          return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
-        if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
-        if (url.pathname === "/api/model")
-          return json({ location, data: [{ id: "model", providerID: "provider", name: "Model", variants: [] }] })
-        if (url.pathname === "/api/session" && request.method === "POST")
-          return json({ message: "create failed" }, { status: 500 })
-        // The session view finds the session, so only the prompt's recovery navigates.
-        const id = /^\/api\/session\/(ses_[^/]+)$/.exec(url.pathname)?.[1]
-        if (id) return json({ data: { ...session, id, location: { directory: target } } })
-        if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
-          return json({ data: [], cursor: {} })
-        return undefined
-      },
+      fetch: folders(source, target),
     })
     await setup.ready
     await setup.waitForFrame((frame) => frame.includes("commands"))
@@ -513,16 +629,17 @@ test("a prompt whose new session could not be created, typed after /cd, comes ba
     setup.mockInput.pressEscape()
     setup.mockInput.pressEnter()
     await setup.waitForFrame((frame) => frame.includes(target) && !frame.includes("/cd "))
-    await setup.mockInput.typeText("send to the target folder")
+    await setup.mockInput.typeText("draft after cd")
+    setup.mockInput.pressKey("p", { ctrl: true })
+    await setup.waitForFrame((frame) => frame.includes("Commands"))
+    await setup.mockInput.typeText("Usage statistics")
+    await setup.waitForFrame((frame) => frame.includes("Usage statistics"))
     setup.mockInput.pressEnter()
-    await setup.waitForFrame(
-      (frame) => frame.includes("Failed to set up session") || frame.includes("Creating a session failed"),
-    )
-    await setup.waitForFrame(() => setup.renderer.currentFocusedEditor?.plainText === "send to the target folder")
-    // Recorded once. Which folder's tab shows it last is upstream's: its session view sends a session it cannot find
-    // to the launch folder's new-session tab, and the open composer's text goes with it.
-    await Bun.sleep(700)
-    expect((await slots(state.path)).filter((slot) => slot.prompt.text === "send to the target folder")).toHaveLength(1)
+    await setup.waitForFrame((frame) => frame.includes("your stats") || frame.includes("Reopen /stats"))
+    setup.mockInput.pressEscape()
+    await setup.waitForFrame((frame) => frame.includes("draft after cd"))
+    expect(setup.renderer.currentFocusedEditor?.plainText).toBe("draft after cd")
+    expect(setup.captureCharFrame()).toContain(target)
   } finally {
     takeDraft(launchHome)
     takeDraft(homeDraftKey({ directory: target }))
