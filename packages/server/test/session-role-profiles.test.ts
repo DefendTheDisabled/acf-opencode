@@ -70,6 +70,22 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
 })
 const tagged = 'Common role.\n<acf-model ids="test/m">\nModel text.\n</acf-model>\n'
 
+for (const flag of [false, true])
+  it.live(`cold first HTTP lookup returns the configured real agent (profiles=${flag})`, () =>
+    Effect.gen(function* () {
+      const value = yield* fixture({
+        experimental: { acf_role_profiles: flag },
+        agents: { held: { system: "Real role" } },
+      })
+      expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+      const first = yield* value.get("held")
+      expect({ status: first.status, body: yield* Effect.promise(() => first.json()) }).toMatchObject({
+        status: 200,
+        body: { data: { id: "held", system: "Real role" } },
+      })
+    }),
+  )
+
 for (const id of ["principal-gemini", "associate-gemini"])
   it.live(`cold first HTTP agent lookup waits for the exact Gemini retirement reason (${id})`, () =>
     Effect.gen(function* () {
