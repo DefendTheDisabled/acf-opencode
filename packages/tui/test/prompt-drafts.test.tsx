@@ -646,6 +646,116 @@ test("a new-session tab moved by /cd is still in that folder after a visit to /s
   }
 })
 
+test("a second /cd loads the new folder and creates the session there, with the draft under that folder", async () => {
+  await using state = await tmpdir()
+  const source = process.cwd()
+  const first = path.join(path.parse(source).root, "opencode-drafts-cd-first")
+  const second = path.join(path.parse(source).root, "opencode-drafts-cd-second")
+  const models: string[] = []
+  const created: unknown[] = []
+  const serve = folders(source, second)
+  try {
+    await using setup = await createAppFixture({
+      state: state.path,
+      config: { animations: false, tabs: { enabled: false } },
+      fetch: async (url, request) => {
+        if (url.pathname === "/api/model") models.push(url.searchParams.get("location[directory]") ?? source)
+        if (url.pathname === "/api/session" && request.method === "POST") created.push(await request.clone().json())
+        return serve(url, request)
+      },
+    })
+    const changeFolder = async (folder: string) => {
+      await setup.mockInput.typeText(`/cd ${folder}`)
+      await setup.renderOnce()
+      setup.mockInput.pressEscape()
+      setup.mockInput.pressEnter()
+      await setup.waitForFrame((frame) => frame.includes(folder) && !frame.includes("/cd "))
+    }
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("commands"))
+    await changeFolder(first)
+    await changeFolder(second)
+    // The second folder's catalogs load: the window's location follows the route, not only the first change.
+    await setup.waitForFrame(() => models.includes(second))
+    await setup.mockInput.typeText("for the second folder")
+    await waitForSlots(state.path, (texts) => texts.includes("for the second folder"))
+    expect((await slots(state.path)).map((slot) => [slot.key, slot.prompt.text])).toEqual([
+      [`home:${second}`, "for the second folder"],
+    ])
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame(() => created.length === 1)
+    expect(created[0]).toMatchObject({ location: { directory: second } })
+  } finally {
+    takeDraft(launchHome)
+    takeDraft(homeDraftKey({ directory: first }))
+    takeDraft(homeDraftKey({ directory: second }))
+  }
+})
+
+test("a /cd answer that comes after the open tab went to another folder and back changes nothing", async () => {
+  await using state = await tmpdir()
+  const source = process.cwd()
+  const late = path.join(path.parse(source).root, "opencode-drafts-late-cd")
+  const other = path.join(path.parse(source).root, "opencode-drafts-project-b")
+  const answer = Promise.withResolvers<void>()
+  const serve = folders(source, other)
+  const project = (id: string, canonical: string, name: string) => ({
+    id,
+    canonical,
+    name,
+    time: { created: 1, updated: 2 },
+    sandboxes: [],
+  })
+  try {
+    await using setup = await createAppFixture({
+      state: state.path,
+      config: { animations: false, tabs: { enabled: false } },
+      fetch: async (url, request) => {
+        if (url.pathname === "/api/location" && url.searchParams.get("location[directory]") === late) {
+          await answer.promise
+          return json({ directory: late, project: { id: "late", directory: late, canonical: late } })
+        }
+        if (url.pathname === "/api/project")
+          return json([project("proj_a", source, "Alpha Project"), project("proj_b", other, "Beta Project")])
+        return serve(url, request)
+      },
+    })
+    // The footer shows the pending /cd folder meanwhile, so wait for the dialog to close.
+    const openProject = async (name: string) => {
+      setup.mockInput.pressKey("o", { ctrl: true })
+      await setup.waitForFrame((frame) => frame.includes(name))
+      await setup.mockInput.typeText(name)
+      await setup.renderOnce()
+      setup.mockInput.pressEnter()
+      await setup.waitForFrame((frame) => !frame.includes(name))
+    }
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("commands"))
+    await setup.mockInput.typeText(`/cd ${late}`)
+    await setup.renderOnce()
+    setup.mockInput.pressEscape()
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes(late) && !frame.includes("/cd "))
+    // The open tab goes to project B and back to the launch folder before the answer comes.
+    await openProject("Beta Project")
+    await openProject("Alpha Project")
+    answer.resolve()
+    await Bun.sleep(100)
+    await setup.mockInput.typeText("typed back in the launch folder")
+    await waitForSlots(state.path, (texts) => texts.includes("typed back in the launch folder"))
+    expect((await slots(state.path)).map((slot) => [slot.key, slot.prompt.text])).toEqual([
+      [homeDraftKey({ directory: source }), "typed back in the launch folder"],
+    ])
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).not.toContain(late)
+  } finally {
+    answer.resolve()
+    takeDraft(launchHome)
+    takeDraft(homeDraftKey({ directory: source }))
+    takeDraft(homeDraftKey({ directory: other }))
+  }
+})
+
 test("submitting a draft removes it from disk, so a restart cannot bring the sent text back", async () => {
   await using state = await tmpdir()
   takeDraft(launchHome)

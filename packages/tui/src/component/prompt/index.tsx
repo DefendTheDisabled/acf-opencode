@@ -312,7 +312,7 @@ export function Prompt(props: PromptProps) {
             expanded,
           )
           if (!sessionID) {
-            const from = draftTab()
+            const moves = folder.moves
             setPendingDirectory(directory)
             const location = await client.api.location.get({ location: { directory } }).catch((error) => {
               toast.show({ title: "Failed to change directory", message: errorMessage(error), variant: "error" })
@@ -326,7 +326,7 @@ export function Prompt(props: PromptProps) {
             setPendingDirectory(undefined)
             // ACF: a reply for a tab that has closed or changed folder since is dropped. The route records the folder,
             // so the tab's drafts, its new session and a return to it (as from /stats) all use the same one.
-            if (disposed || route.data.type !== "home" || draftTab() !== from) return
+            if (disposed || route.data.type !== "home" || folder.moves !== moves) return
             route.navigate({ type: "home", location: { directory: location.directory } })
             return
           }
@@ -405,15 +405,18 @@ export function Prompt(props: PromptProps) {
   let pasteQueue = Promise.resolve()
 
   function enqueuePaste(run: (changed: () => boolean) => Promise<void>) {
+    // ACF: a paste begun on one folder's new-session tab never lands on another folder's.
+    const moves = folder.moves
     pasteQueue = pasteQueue
       .then(async () => {
-        if (disposed || input.isDestroyed || disabled()) return
+        if (disposed || input.isDestroyed || disabled() || folder.moves !== moves) return
         const before = { sessionID: props.sessionID, mode: store.mode, text: input.plainText }
         await run(
           () =>
             disposed ||
             input.isDestroyed ||
             disabled() ||
+            folder.moves !== moves ||
             props.sessionID !== before.sessionID ||
             store.mode !== before.mode ||
             input.plainText !== before.text,
@@ -763,7 +766,7 @@ export function Prompt(props: PromptProps) {
   // route that follows the launch folder, whose reported path can settle after startup without the tab moving.
   const [home, setHome] = createSignal(
     { key: homeDraftKey(data.location.default()), bare: true },
-    { equals: (a, b) => a.key === b.key },
+    { equals: (a, b) => a.key === b.key && a.bare === b.bare },
   )
   // The route store is reconciled in place, so read its fields rather than its identity.
   createComputed(() => {
@@ -771,6 +774,8 @@ export function Prompt(props: PromptProps) {
     setHome({ key: homeDraftKey(route.data.location ?? data.location.default()), bare: !route.data.location })
   })
   const draftTab = () => stashSessionID ?? home().key
+  // Folder changes of the open tab so far: an action begun before one (a /cd answer, a paste) no longer applies.
+  const folder = { moves: 0 }
   // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if the
   // composer still shows the tab, empty, then.
   const requestStored = (tab: string) =>
@@ -803,8 +808,9 @@ export function Prompt(props: PromptProps) {
     on(
       () => (stashSessionID === undefined ? home() : undefined),
       (next, previous) => {
-        // The first run only records the folder the tab opened in.
-        if (!next || !previous) return
+        // The first run only records the folder the tab opened in; only a new key moves drafts.
+        if (!next || !previous || next.key === previous.key) return
+        folder.moves++
         if (store.prompt.text && !(next.bare && previous.bare)) {
           saveDraft(previous.key, { prompt: { ...unwrap(store.prompt) }, cursor: input.cursorOffset })
           resetComposer()
