@@ -32,7 +32,7 @@ import { expandPromptInputPastedText, realignPromptInputMentions } from "../../p
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
-import { draftChanged, registerComposer, restoreDraft, saveDraft, takeDraft } from "./draft-stash"
+import { draftChanged, registerComposer, requestDraft, saveDraft, takeDraft } from "./draft-stash"
 import { Skill } from "@opencode/schema/skill"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
@@ -739,14 +739,20 @@ export function Prompt(props: PromptProps) {
     onCleanup(registerComposer(stashSessionID, ref))
     const saved = takeDraft(stashSessionID)
     if (store.prompt.text) return
-    // ACF: also takes back what closed windows left on disk for this tab, such as a window a restart killed.
-    const draft = restoreDraft(stashSessionID, saved, renderer.widthMethod)
-    if (draft && draft.prompt.text) {
-      input.setText(draft.prompt.text)
-      setStore("prompt", draft.prompt)
-      restoreExtmarksFromPrompt(draft.prompt)
-      input.cursorOffset = Math.min(draft.cursor, measure(draft.prompt.text))
+    if (saved && saved.prompt.text) {
+      input.setText(saved.prompt.text)
+      setStore("prompt", saved.prompt)
+      restoreExtmarksFromPrompt(saved.prompt)
+      input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
+      return
     }
+    // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if
+    // the composer is still empty then.
+    requestDraft(stashSessionID, renderer.widthMethod, (prompt) => {
+      if (disposed || input.isDestroyed || store.prompt.text) return false
+      ref.set(prompt)
+      return true
+    })
   })
 
   onCleanup(() => {

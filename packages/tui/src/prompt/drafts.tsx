@@ -1,13 +1,12 @@
 import path from "path"
-import os from "os"
 import net from "net"
 import { readFileSync } from "fs"
-import { copyFile, readFile, rename, rm } from "fs/promises"
+import { copyFile, mkdir, readFile, rename, rm } from "fs/promises"
 import { createComputed, createEffect, createSignal, on, onCleanup } from "solid-js"
 import { useRenderer } from "@opentui/solid"
 import type { LocationRef } from "@opencode/client"
 import { Flock } from "@opencode/util/flock"
-import { attachDraftDisk, recoverMounted, windowDrafts, type DraftEntry } from "../component/prompt/draft-stash"
+import { attachDraftDisk, requestMounted, windowDrafts, type DraftEntry } from "../component/prompt/draft-stash"
 import { useData } from "../context/data"
 import { useEvent } from "../context/event"
 import { useLocation } from "../context/location"
@@ -19,11 +18,12 @@ import { parsePromptInfo, type PromptInfo } from "./history"
 
 // ACF: unsent composer text survives a restart that kills the window. Every window keeps its tabs' drafts in one shared
 // file, `<state>/<channel>/prompt-drafts.json`, as slots only it rewrites, so two windows never overwrite each other's
-// text. Each window also holds a presence pipe (a Unix socket outside Windows), which the operating system removes when
-// the process ends, however it ends. A starting window checks which windows in the file are gone; a tab's composer,
-// when it shows with nothing typed, takes those windows' drafts for that tab, and the next write removes them. A window
-// still open keeps its drafts. This is best effort around a send: a kill while a prompt is being admitted can lose its
-// text or bring it back.
+// text. Each window also holds a presence endpoint, a named pipe (a socket in `<state>/<channel>/presence` outside
+// Windows), which disappears or refuses once the process ends, however it ends. When a tab's composer shows with nothing
+// typed, the drafts that ended windows left for that tab move to it: under the file lock, only into a composer still
+// empty, and in the same write that records them as this window's, so a draft is never shown twice or held nowhere.
+// An open window's drafts are never taken. Around a send this is best effort: a kill while a prompt is being admitted
+// can lose its text or bring it back.
 
 /** One window's unsent text for one tab: a session ID, or `home:<folder>` for the new-session tab. */
 export type DraftSlot = {
@@ -39,6 +39,8 @@ export type DraftSlot = {
 export const DRAFT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 // Typing writes at most this often; the last moment of typing before a kill can be this old.
 const WRITE_DELAY_MS = 500
+// A transfer that waited longer than this for the lock is dropped: the composer may be in use by then.
+const TRANSFER_WINDOW_MS = 2_000
 const VERSION = 1
 
 export function PromptDrafts() {
@@ -69,6 +71,7 @@ export function PromptDrafts() {
   const file = createDraftFile({
     file: path.join(paths.state, app.channel, "prompt-drafts.json"),
     locks: path.join(paths.state, app.channel, "locks"),
+    presence: path.join(paths.state, app.channel, "presence"),
     home,
     drafts: windowDrafts,
     restored: (count) =>
@@ -81,9 +84,8 @@ export function PromptDrafts() {
       }),
   })
   const detach = attachDraftDisk(file)
-  // Composers that showed before the closed windows were known, or a tab that moved to another folder.
-  void file.ready().then(() => recoverMounted(renderer.widthMethod))
-  createEffect(on(home, () => recoverMounted(renderer.widthMethod), { defer: true }))
+  // The new-session tab moved to another folder: that folder's drafts, if its composer is empty.
+  createEffect(on(home, () => requestMounted(undefined, renderer.widthMethod), { defer: true }))
   // A graceful exit writes once more; whichever of the lifecycle finalizer and this cleanup comes first does it.
   const close = () => file.close().finally(detach)
   useTuiLifecycle().add(close)
@@ -96,22 +98,29 @@ function homeKey(location: LocationRef) {
   return `home:${location.directory}${location.workspaceID ? `#${location.workspaceID}` : ""}`
 }
 
+type Transfer = { key: string; asked: number; apply: (entries: DraftEntry[]) => boolean }
+
 export function createDraftFile(input: {
   file: string
   locks: string
+  /** Directory for the presence socket outside Windows. */
+  presence: string
   home: () => string
   drafts: () => { sessionID: string | undefined; entry: DraftEntry }[]
   restored?: (count: number) => void
   window?: string
   now?: () => number
   delay?: number
+  /** How long after a request its answer may still fill a composer. */
+  answerWithin?: number
 }) {
   const window = input.window ?? crypto.randomUUID()
   const now = input.now ?? Date.now
   const key = (sessionID: string | undefined) => sessionID ?? input.home()
-  // Taken slots await their removal by the next write; `restored` tabs have already looked at the file.
-  const claimed: DraftSlot[] = []
-  const restored = new Set<string>()
+  const where = (owner: string) => presencePath(input.presence, owner)
+  const transfers: Transfer[] = []
+  // Slots moved into this window's composers; removed from the file by the next successful write.
+  const released: DraftSlot[] = []
   // Deleted sessions, never written again; `deleting` holds those whose slots the file may still hold.
   const forgotten = new Set<string>()
   const deleting = new Set<string>()
@@ -121,46 +130,25 @@ export function createDraftFile(input: {
     running: undefined as Promise<void> | undefined,
     failures: 0,
     closing: undefined as Promise<void> | undefined,
-    // Windows in the file that had ended when this one started; undefined until checked.
-    closed: undefined as Set<string> | undefined,
   }
-  // Nothing is written before this window's presence exists, so no other window can take its drafts as a closed one's.
-  const presence = listen(window)
-  const checked = readText(input.file)
-    .then((text) => [...new Set(decode(text).drafts.map((slot) => slot.window))].filter((item) => item !== window))
-    .then((windows) => Promise.all(windows.map(async (item) => ({ window: item, open: await isOpen(item) }))))
-    .then((results) => {
-      state.closed = new Set(results.filter((item) => !item.open).map((item) => item.window))
-    })
-    .catch((error: unknown) => {
-      state.closed = new Set()
-      console.error("Could not read prompt drafts left by closed windows", error)
-    })
+  // Nothing is written before this window's presence exists, so no window can take its drafts as an ended one's.
+  const presence = listen(where(window), input.presence)
 
   const file = {
     window,
-    /** Resolves once the closed windows are known. */
-    ready() {
-      return checked
-    },
-    /** Takes the drafts closed windows left for this tab, oldest first; once per tab, and none until `ready`. */
-    restore(sessionID: string | undefined): DraftEntry[] {
+    /**
+     * Asks for the drafts ended windows left for this tab. `apply` runs under the file lock and says whether the
+     * composer took them; if it did, that write records them as this window's and removes the originals.
+     */
+    request(sessionID: string | undefined, apply: (entries: DraftEntry[]) => boolean) {
       const target = key(sessionID)
-      const closed = state.closed
-      if (!closed || restored.has(target) || forgotten.has(target)) return []
+      if (state.closing || forgotten.has(target)) return
       const text = readNow(input.file)
-      // Unreadable now: leave the drafts for a later mount rather than treat the file as empty.
-      if (text instanceof Error) return []
-      restored.add(target)
-      // Read again now: another new window may already have taken some.
-      const taken = decode(text)
-        .drafts.filter((slot) => slot.key === target && closed.has(slot.window))
-        .toSorted((a, b) => a.time - b.time)
-      if (taken.length === 0) return []
-      claimed.push(...taken)
-      file.changed(false)
-      input.restored?.(taken.length)
-      return taken.map((slot) => ({ prompt: slot.prompt, cursor: slot.cursor ?? Infinity }))
+      // Unreadable now: a later mount asks again.
+      if (text instanceof Error) return
+      if (!decode(text).drafts.some((slot) => slot.key === target && slot.window !== window)) return
+      transfers.push({ key: target, asked: performance.now(), apply })
+      void file.flush()
     },
     /** Schedules a write; `cleared` (a submit or a cleared composer) writes at once. */
     changed(cleared: boolean) {
@@ -242,13 +230,60 @@ export function createDraftFile(input: {
   }
 
   async function write() {
-    if (!(await presence)) throw new Error("Prompt drafts are not saved: this window's presence pipe did not open")
-    const released = [...claimed]
+    if (!(await presence)) throw new Error("Prompt drafts are not saved: this window's presence did not open")
+    const asked = transfers.splice(0)
     const deleted = [...deleting]
-    await Flock.withLock(
+    // A failed write leaves its unanswered requests for the retry.
+    await locked(asked, deleted).catch((error: unknown) => {
+      transfers.unshift(...asked)
+      throw error
+    })
+    released.splice(0)
+    deleted.forEach((sessionID) => deleting.delete(sessionID))
+  }
+
+  function locked(asked: Transfer[], deleted: string[]) {
+    return Flock.withLock(
       input.file,
       async () => {
-        // One immutable copy: the composers keep changing while the file is read and written.
+        const current = decode(await readText(input.file))
+        if (current.status === "unsupported")
+          throw new Error(`Leaving ${input.file} unchanged: it is not a version ${VERSION} prompt draft file`)
+        // Bytes this window cannot read are kept beside the file rather than overwritten.
+        if (current.status === "corrupt") await rename(input.file, `${input.file}.corrupt-${now()}`)
+        const gone = (slot: DraftSlot) =>
+          released.some((taken) => taken.window === slot.window && taken.key === slot.key && taken.rev === slot.rev)
+        const live = asked.filter(
+          (transfer) => performance.now() - transfer.asked <= (input.answerWithin ?? TRANSFER_WINDOW_MS),
+        )
+        const candidates = current.drafts.filter(
+          (slot) =>
+            slot.window !== window &&
+            live.some((transfer) => transfer.key === slot.key) &&
+            !forgotten.has(slot.key) &&
+            !gone(slot),
+        )
+        const ended = new Set(
+          (
+            await Promise.all(
+              [...new Set(candidates.map((slot) => slot.window))].map(async (owner) =>
+                (await isOpen(where(owner))) ? [] : [owner],
+              ),
+            )
+          ).flat(),
+        )
+        // Under the lock, so no other window can move the same slots; applied before the snapshot below, so the
+        // composer's new text is written in this same write.
+        live.forEach((transfer) => {
+          const slots = candidates
+            .filter((slot) => slot.key === transfer.key && ended.has(slot.window) && !gone(slot))
+            .toSorted((a, b) => a.time - b.time)
+          if (slots.length === 0) return
+          if (!transfer.apply(slots.map((slot) => ({ prompt: slot.prompt, cursor: slot.cursor ?? Infinity })))) return
+          released.push(...slots)
+          input.restored?.(slots.length)
+        })
+        // One immutable copy: the composers keep changing while the file is written.
         const mine: { key: string; cursor?: number; prompt: PromptInfo }[] = JSON.parse(
           JSON.stringify(
             input
@@ -261,25 +296,15 @@ export function createDraftFile(input: {
               .filter((slot) => !forgotten.has(slot.key)),
           ),
         )
-        const text = await readText(input.file)
-        const current = decode(text)
-        if (current.status === "unsupported")
-          throw new Error(`Leaving ${input.file} unchanged: it is not a version ${VERSION} prompt draft file`)
-        // Bytes this window cannot read are kept beside the file rather than overwritten.
-        if (current.status === "corrupt") await rename(input.file, `${input.file}.corrupt-${now()}`)
         // Compare with the file, not a remembered write.
         const own = current.drafts
           .filter((slot) => slot.window === window)
           .map((slot) => ({ key: slot.key, cursor: slot.cursor, prompt: slot.prompt }))
-        if (released.length === 0 && deleted.length === 0 && JSON.stringify(own) === JSON.stringify(mine)) return
+        if (!current.drafts.some(gone) && deleted.length === 0 && JSON.stringify(own) === JSON.stringify(mine)) return
         if (current.invalid) await copyFile(input.file, `${input.file}.invalid-${now()}`)
         const cutoff = now() - DRAFT_RETENTION_MS
         const others = current.drafts.filter(
-          (slot) =>
-            slot.window !== window &&
-            slot.time >= cutoff &&
-            !forgotten.has(slot.key) &&
-            !released.some((taken) => taken.window === slot.window && taken.key === slot.key && taken.rev === slot.rev),
+          (slot) => slot.window !== window && slot.time >= cutoff && !forgotten.has(slot.key) && !gone(slot),
         )
         const stamp = { window, time: now(), rev: crypto.randomUUID() }
         const drafts = [...others, ...mine.map((slot) => ({ ...stamp, ...slot }))]
@@ -289,8 +314,6 @@ export function createDraftFile(input: {
       },
       { dir: input.locks },
     )
-    claimed.splice(0, released.length)
-    deleted.forEach((sessionID) => deleting.delete(sessionID))
   }
 }
 
@@ -353,8 +376,8 @@ function readText(file: string) {
   })
 }
 
-// A composer mounts synchronously, so its restore reads synchronously; a file held open by a scanner gets two short
-// retries.
+// A composer mounts synchronously, so its request checks the file synchronously; a file held open by a scanner gets
+// two short retries.
 function readNow(file: string, attempt = 0): string | undefined | Error {
   try {
     return readFileSync(file, "utf8")
@@ -367,33 +390,35 @@ function readNow(file: string, attempt = 0): string | undefined | Error {
   }
 }
 
-function presencePath(window: string) {
+// Under this home's state folder rather than the temp folder, so every window of the home finds the same endpoint.
+function presencePath(directory: string, window: string) {
   if (process.platform === "win32") return `\\\\.\\pipe\\opencode-drafts-${window}`
-  return path.join(os.tmpdir(), `opencode-drafts-${window.slice(0, 16)}.sock`)
+  return path.join(directory, `${window.slice(0, 12)}.sock`)
 }
 
-// Resolves to a stop function, or undefined when the presence could not open.
-function listen(window: string) {
+// Resolves to a stop function, or undefined when the presence could not open (then this window writes nothing).
+async function listen(endpoint: string, directory: string) {
+  if (process.platform !== "win32") await mkdir(directory, { recursive: true }).catch(() => undefined)
   return new Promise<(() => Promise<void>) | undefined>((resolve) => {
     const server = net.createServer((socket) => socket.end())
     server.once("error", (error) => {
-      console.error("Could not open the prompt-draft presence pipe", error)
+      console.error("Could not open the prompt-draft presence endpoint", error)
       resolve(undefined)
     })
-    server.listen(presencePath(window), () =>
+    server.listen(endpoint, () =>
       resolve(async () => {
         await new Promise<void>((done) => server.close(() => done()))
-        if (process.platform !== "win32") await rm(presencePath(window), { force: true }).catch(() => undefined)
+        if (process.platform !== "win32") await rm(endpoint, { force: true }).catch(() => undefined)
       }),
     )
   })
 }
 
-// A window is gone when its presence refuses or is missing. Anything else, a timeout included, counts as open:
-// its drafts stay for a later window.
-function isOpen(window: string) {
+// An owner has ended when its endpoint is missing or refuses. Anything else, a timeout included, counts as open: its
+// drafts stay for later.
+function isOpen(endpoint: string) {
   return new Promise<boolean>((resolve) => {
-    const socket = net.connect(presencePath(window))
+    const socket = net.connect(endpoint)
     const timer = setTimeout(() => {
       socket.destroy()
       resolve(true)
@@ -405,9 +430,10 @@ function isOpen(window: string) {
     })
     socket.once("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer)
-      if (error.code === "ECONNREFUSED" && process.platform !== "win32")
-        void rm(presencePath(window), { force: true }).catch(() => undefined)
-      resolve(!(error.code === "ENOENT" || error.code === "ECONNREFUSED"))
+      const ended = error.code === "ENOENT" || error.code === "ECONNREFUSED"
+      // A socket file left by an abrupt exit.
+      if (ended && process.platform !== "win32") void rm(endpoint, { force: true }).catch(() => undefined)
+      resolve(!ended)
     })
   })
 }

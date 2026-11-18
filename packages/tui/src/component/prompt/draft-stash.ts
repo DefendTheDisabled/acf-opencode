@@ -15,7 +15,7 @@ const byTab = new Map<string | undefined, DraftEntry>()
  */
 export type DraftDisk = {
   changed(cleared: boolean): void
-  restore(sessionID: string | undefined): DraftEntry[]
+  request(sessionID: string | undefined, apply: (entries: DraftEntry[]) => boolean): void
 }
 
 let disk: DraftDisk | undefined
@@ -45,30 +45,35 @@ export function draftChanged(cleared: boolean) {
 }
 
 /**
- * What a composer showing with nothing typed gets back: the drafts closed windows left on disk for this tab, oldest
- * first, then `draft`, this window's own stashed draft, one after another in the composer (the draft file announces
- * what it restored). Exact copies appear once. With nothing on disk it returns `draft` unchanged, cursor included.
+ * Asks the draft file for what ended windows left for this tab. `apply` gets them a moment later, one after another
+ * (oldest first, exact copies once), and must return false unless the composer is still empty and takes them.
  */
-export function restoreDraft(sessionID: string | undefined, draft: DraftEntry | undefined, widthMethod: WidthMethod) {
-  const entries = [...(disk?.restore(sessionID) ?? []), ...(draft?.prompt.text ? [draft] : [])].filter(
-    (entry, index, all) =>
-      all.findLastIndex((other) => JSON.stringify(other.prompt) === JSON.stringify(entry.prompt)) === index,
+export function requestDraft(
+  sessionID: string | undefined,
+  widthMethod: WidthMethod,
+  apply: (prompt: PromptInfo) => boolean,
+) {
+  disk?.request(sessionID, (entries) =>
+    apply(
+      entries
+        .map((entry) => entry.prompt)
+        .filter(
+          (prompt, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(prompt)) === index,
+        )
+        .reduce((merged, next) => appendPrompt(merged, next, widthMethod)),
+    ),
   )
-  if (entries.length <= 1) return entries[0] ?? draft
-  return {
-    prompt: entries.map((entry) => entry.prompt).reduce((merged, next) => appendPrompt(merged, next, widthMethod)),
-    cursor: Infinity,
-  }
 }
 
-/** Fills each mounted, empty composer with what its tab can restore from disk now; see {@link restoreDraft}. */
-export function recoverMounted(widthMethod: WidthMethod) {
-  ;[...composers]
-    .filter((item) => !item[1].current.text)
-    .forEach((item) => {
-      const draft = restoreDraft(item[0], undefined, widthMethod)
-      if (draft?.prompt.text) item[1].set(draft.prompt)
-    })
+/** {@link requestDraft} for the tab's mounted composer, if it is empty. */
+export function requestMounted(sessionID: string | undefined, widthMethod: WidthMethod) {
+  const composer = composers.get(sessionID)
+  if (!composer || composer.current.text) return
+  requestDraft(sessionID, widthMethod, (prompt) => {
+    if (composers.get(sessionID) !== composer || composer.current.text) return false
+    composer.set(prompt)
+    return true
+  })
 }
 
 /** This window's unsent drafts: the text in each mounted composer, then each stashed draft of an unmounted tab. */
