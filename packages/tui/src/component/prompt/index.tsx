@@ -739,19 +739,8 @@ export function Prompt(props: PromptProps) {
     onCleanup(registerComposer(stashSessionID, ref))
     const saved = takeDraft(stashSessionID)
     if (store.prompt.text) return
-    // ACF: also takes back drafts other windows left on disk for this tab, such as one a restart killed. More than one
-    // distinct draft: the rest go to the prompt stash, not into one sendable message.
-    const restored = restoreDraft(stashSessionID, saved)
-    restored.stashed.forEach((entry) => stash.push({ prompt: entry.prompt }))
-    if (restored.recovered)
-      toast.show({
-        message:
-          restored.stashed.length > 0
-            ? `Restored unsent text from an earlier window; ${restored.stashed.length} more in the prompt stash`
-            : "Restored unsent text from an earlier window",
-        variant: "info",
-      })
-    const draft = restored.draft
+    // ACF: also takes back what closed windows left on disk for this tab, such as a window a restart killed.
+    const draft = restoreDraft(stashSessionID, saved, renderer.widthMethod)
     if (draft && draft.prompt.text) {
       input.setText(draft.prompt.text)
       setStore("prompt", draft.prompt)

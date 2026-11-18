@@ -6,8 +6,9 @@ import { createDraftFile, DRAFT_RETENTION_MS, parseDraftFile } from "../../src/p
 import { emptyPrompt, type PromptInfo } from "../../src/prompt/history"
 import { tmpdir } from "../fixture/fixture"
 
-// Each createDraftFile is one TUI window: its own window ID and its own view of its tabs' unsent text, sharing one
-// file with the other windows, as separate processes do. Writes happen only on an explicit flush here.
+// Each createDraftFile is one TUI window: its own window ID, presence pipe and view of its tabs' unsent text, sharing
+// one file with the other windows, as separate processes do. close() is a window ending: its last write, then its
+// presence goes. Writes happen only on an explicit flush here.
 
 function entry(text: string, cursor = text.length): DraftEntry {
   return { prompt: { ...emptyPrompt(), text }, cursor }
@@ -19,7 +20,7 @@ async function windows() {
   const file = path.join(directory, "prompt-drafts.json")
   const clock = { now: 1_000 }
   const opened: ReturnType<typeof createDraftFile>[] = []
-  return {
+  const run = {
     file,
     directory,
     clock,
@@ -31,10 +32,15 @@ async function windows() {
       )
     },
     async table() {
-      return (await this.slots()).map((slot) => [slot.window, slot.key, slot.prompt.text])
+      return (await run.slots()).map((slot) => [slot.window, slot.key, slot.prompt.text])
     },
     open(name: string, drafts: Record<string, string>, home = "home:/work/project") {
-      const view = { drafts, prompts: {} as Record<string, PromptInfo>, onRead: () => {} }
+      const view = {
+        drafts,
+        prompts: {} as Record<string, PromptInfo>,
+        onRead: () => {},
+        restored: [] as number[],
+      }
       const draftFile = createDraftFile({
         file,
         locks: path.join(directory, "locks"),
@@ -42,6 +48,7 @@ async function windows() {
         window: name,
         now: () => clock.now,
         delay: 60_000,
+        restored: (count) => view.restored.push(count),
         drafts: () => {
           view.onRead()
           return Object.entries(view.drafts).map((item) => ({
@@ -53,18 +60,28 @@ async function windows() {
       opened.push(draftFile)
       return { file: draftFile, view }
     },
+    async start(name: string, drafts: Record<string, string>, home?: string) {
+      const window = run.open(name, drafts, home)
+      await window.file.ready()
+      return window
+    },
     async [Symbol.asyncDispose]() {
-      await Promise.all(opened.map((item) => item.close()))
+      await Promise.all(opened.map((item) => item.close().catch(() => undefined)))
       await root[Symbol.asyncDispose]()
     },
   }
+  return run
+}
+
+function texts(drafts: DraftEntry[]) {
+  return drafts.map((draft) => draft.prompt.text)
 }
 
 describe("prompt draft file", () => {
-  test("two windows holding the same session keep both drafts; a window started later takes both, oldest first", async () => {
+  test("two windows holding the same session keep both drafts; a window started after both ended takes both once", async () => {
     await using run = await windows()
-    const one = run.open("one", { ses_shared: "typed in window one" })
-    const two = run.open("two", { ses_shared: "typed in window two" })
+    const one = await run.start("one", { ses_shared: "typed in window one" })
+    const two = await run.start("two", { ses_shared: "typed in window two" })
     await one.file.flush()
     run.clock.now = 2_000
     await two.file.flush()
@@ -74,84 +91,71 @@ describe("prompt draft file", () => {
       ["two", "ses_shared", "typed in window two"],
     ])
 
-    // A restart kills both; the reopened window takes both drafts for the tab, once.
-    run.clock.now = 3_000
-    const reopened = run.open("three", {})
-    expect(reopened.file.restore("ses_shared").map((draft) => draft.prompt.text)).toEqual([
-      "typed in window one",
-      "typed in window two",
-    ])
+    // A restart ends both; the reopened window takes both drafts for the tab, oldest first, once.
+    await one.file.close()
+    await two.file.close()
+    const reopened = await run.start("three", {})
+    expect(texts(reopened.file.restore("ses_shared"))).toEqual(["typed in window one", "typed in window two"])
+    expect(reopened.view.restored).toEqual([2])
     expect(reopened.file.restore("ses_shared")).toEqual([])
-    reopened.view.drafts = { ses_shared: "typed in window two" }
+    reopened.view.drafts = { ses_shared: "typed in window one\n\ntyped in window two" }
     await reopened.file.flush()
     // The taken slots leave the file in the same write that records the reopened window's own copy.
-    expect(await run.table()).toEqual([["three", "ses_shared", "typed in window two"]])
-    // A further window finds the reopened window's copy, never the originals again.
-    run.clock.now = 4_000
-    expect(
-      run
-        .open("four", {})
-        .file.restore("ses_shared")
-        .map((draft) => draft.prompt.text),
-    ).toEqual(["typed in window two"])
+    expect(await run.table()).toEqual([["three", "ses_shared", "typed in window one\n\ntyped in window two"]])
+    // A window started after that one ended finds its copy, never the originals again.
+    await reopened.file.close()
+    const later = await run.start("four", {})
+    expect(texts(later.file.restore("ses_shared"))).toEqual(["typed in window one\n\ntyped in window two"])
   })
 
-  test("a window takes no draft an open window wrote or cleared after it started, and an open window writes back a taken draft", async () => {
+  test("a window still open keeps its drafts; they go to a window started after it ends", async () => {
     await using run = await windows()
-    const open = run.open("open", { ses_a: "left untouched", ses_b: "cleared later" })
+    const open = await run.start("open", { ses_a: "still being written" })
     await open.file.flush()
-
-    run.clock.now = 2_000
-    const later = run.open("later", {})
-    // An untouched draft is copied, and the next write of the later window takes it out of the file.
-    expect(later.file.restore("ses_a").map((draft) => draft.prompt.text)).toEqual(["left untouched"])
-    later.view.drafts = { ses_a: "left untouched" }
-    await later.file.flush()
+    const other = await run.start("other", {})
+    expect(other.file.restore("ses_a")).toEqual([])
+    other.view.drafts = { ses_b: "the other window's own" }
+    await other.file.flush()
     expect(await run.table()).toEqual([
-      ["open", "ses_b", "cleared later"],
-      ["later", "ses_a", "left untouched"],
+      ["open", "ses_a", "still being written"],
+      ["other", "ses_b", "the other window's own"],
     ])
 
-    // The open window still holds that text: its next write, even with nothing changed, puts it back.
-    run.clock.now = 3_000
+    // Clearing it in its own window is final: no other window brings it back.
+    open.view.drafts = {}
     await open.file.flush()
-    expect(await run.table()).toEqual([
-      ["later", "ses_a", "left untouched"],
-      ["open", "ses_a", "left untouched"],
-      ["open", "ses_b", "cleared later"],
-    ])
-
-    // The open window sends ses_b and starts ses_c; the later window gets neither the sent text nor the new draft.
-    open.view.drafts = { ses_a: "left untouched", ses_c: "started after" }
-    await open.file.flush()
-    expect(later.file.restore("ses_b")).toEqual([])
-    expect(later.file.restore("ses_c")).toEqual([])
+    await open.file.close()
+    expect(await run.table()).toEqual([["other", "ses_b", "the other window's own"]])
+    expect(texts((await run.start("third", {})).file.restore("ses_a"))).toEqual([])
   })
 
-  test("a slot its open owner rewrote after it was taken stays in the file", async () => {
+  test("a draft left by a window that ends after this one started waits for a later window", async () => {
     await using run = await windows()
-    const open = run.open("open", { ses_a: "first words" })
-    await open.file.flush()
-    run.clock.now = 2_000
-    const later = run.open("later", {})
-    expect(later.file.restore("ses_a").map((draft) => draft.prompt.text)).toEqual(["first words"])
-    // The owner keeps typing before the taker's write removes the slot it read.
-    open.view.drafts = { ses_a: "first words and more" }
-    await open.file.flush()
-    later.view.drafts = { ses_a: "first words" }
-    await later.file.flush()
-    expect(await run.table()).toEqual([
-      ["open", "ses_a", "first words and more"],
-      ["later", "ses_a", "first words"],
-    ])
+    const ending = await run.start("ending", { ses_a: "left on close" })
+    await ending.file.flush()
+    const running = await run.start("running", {})
+    await ending.file.close()
+    expect(running.file.restore("ses_a")).toEqual([])
+    expect(texts((await run.start("next", {})).file.restore("ses_a"))).toEqual(["left on close"])
+  })
+
+  test("a tab that shows before the ended windows are known gets nothing then, and its draft after", async () => {
+    await using run = await windows()
+    const ended = await run.start("ended", { ses_a: "recover me" })
+    await ended.file.flush()
+    await ended.file.close()
+    const starting = run.open("starting", {})
+    expect(starting.file.restore("ses_a")).toEqual([])
+    await starting.file.ready()
+    expect(texts(starting.file.restore("ses_a"))).toEqual(["recover me"])
   })
 
   test("a submitted or cleared draft leaves the file, and a window with no drafts never writes", async () => {
     await using run = await windows()
-    await run.open("idle", {}).file.flush()
+    await (await run.start("idle", {})).file.flush()
     expect(await Bun.file(run.file).exists()).toBe(false)
 
-    const busy = run.open("busy", { ses_a: "about to send", home: "home note" })
+    const busy = await run.start("busy", { ses_a: "about to send", home: "home note" })
     await busy.file.flush()
     expect((await run.slots()).map((slot) => slot.key)).toEqual(["ses_a", "home:/work/project"])
     busy.view.drafts = { home: "home note" }
@@ -164,11 +168,11 @@ describe("prompt draft file", () => {
 
   test("prunes slots older than the retention period and every window's draft for a deleted session", async () => {
     await using run = await windows()
-    await run.open("old", { ses_old: "stale" }).file.flush()
+    await (await run.start("old", { ses_old: "stale" })).file.flush()
     run.clock.now = 1_000 + DRAFT_RETENTION_MS - 1
-    await run.open("other", { ses_deleted: "other window's draft" }).file.flush()
+    await (await run.start("other", { ses_deleted: "other window's draft" })).file.flush()
 
-    const current = run.open("current", { ses_deleted: "mine", ses_kept: "kept" })
+    const current = await run.start("current", { ses_deleted: "mine", ses_kept: "kept" })
     run.clock.now = 1_000 + DRAFT_RETENTION_MS + 1
     current.file.forget("ses_deleted")
     await current.file.flush()
@@ -182,16 +186,19 @@ describe("prompt draft file", () => {
 
   test("the new-session tab restores only the home draft left for its own folder", async () => {
     await using run = await windows()
-    await run.open("a", { home: "for project A" }, "home:/work/a").file.flush()
-    await run.open("b", { home: "for project B" }, "home:/work/b").file.flush()
-    run.clock.now = 2_000
-    const reopened = run.open("c", {}, "home:/work/b")
-    expect(reopened.file.restore(undefined).map((draft) => draft.prompt.text)).toEqual(["for project B"])
+    const a = await run.start("a", { home: "for project A" }, "home:/work/a")
+    const b = await run.start("b", { home: "for project B" }, "home:/work/b")
+    await a.file.flush()
+    await b.file.flush()
+    await a.file.close()
+    await b.file.close()
+    const reopened = await run.start("c", {}, "home:/work/b")
+    expect(texts(reopened.file.restore(undefined))).toEqual(["for project B"])
   })
 
   test("writes the draft as it was when the write began, and corrects the file at the next write", async () => {
     await using run = await windows()
-    const window = run.open("window", { ses_a: "alpha" })
+    const window = await run.start("window", { ses_a: "alpha" })
     const prompt = { ...emptyPrompt(), text: "alpha" }
     window.view.prompts = { ses_a: prompt }
     const views = { calls: 0 }
@@ -207,39 +214,50 @@ describe("prompt draft file", () => {
     expect(await run.table()).toEqual([["window", "ses_a", "alpha"]])
   })
 
-  test("keeps a corrupt file beside the new one and leaves a file of another version unchanged", async () => {
+  test("keeps bytes it cannot read: a corrupt file or invalid slots beside the file, another version unchanged", async () => {
     await using run = await windows()
     await Bun.write(run.file, "{ not json")
-    const window = run.open("window", { ses_a: "after corruption" })
+    const window = await run.start("window", { ses_a: "after corruption" })
     await window.file.flush()
     expect(await run.table()).toEqual([["window", "ses_a", "after corruption"]])
-    expect((await readdir(run.directory)).some((name) => name.startsWith("prompt-drafts.json.corrupt-"))).toBe(true)
+
+    const valid = { window: "gone", key: "ses_b", time: 1_000, rev: "r1", prompt: entry("kept").prompt }
+    await Bun.write(run.file, JSON.stringify({ version: 1, drafts: [valid, { window: "gone", key: 7 }] }))
+    window.view.drafts = { ses_a: "after invalid slot" }
+    await window.file.flush()
+    expect(await run.table()).toEqual([
+      ["gone", "ses_b", "kept"],
+      ["window", "ses_a", "after invalid slot"],
+    ])
+    const names = await readdir(run.directory)
+    expect(names.some((name) => name.startsWith("prompt-drafts.json.corrupt-"))).toBe(true)
+    expect(names.some((name) => name.startsWith("prompt-drafts.json.invalid-"))).toBe(true)
 
     const future = JSON.stringify({ version: 2, drafts: [{ anything: true }] })
     await Bun.write(run.file, future)
-    window.view.drafts = { ses_a: "after corruption, edited" }
+    window.view.drafts = { ses_a: "after a newer version" }
     await window.file.flush()
     expect(await Bun.file(run.file).text()).toBe(future)
   })
 
-  test("restoreDraft keeps this window's own draft and sends other distinct drafts to the stash", async () => {
+  test("restoreDraft puts drafts from ended windows before this window's own draft and drops exact copies", async () => {
     await using run = await windows()
-    await run.open("dead", { ses_a: "from the killed window", ses_b: "same text", ses_c: "only on disk" }).file.flush()
-    run.clock.now = 2_000
-    const reopened = run.open("reopened", {})
+    const dead = await run.start("dead", { ses_a: "from the killed window", ses_b: "same text" })
+    await dead.file.flush()
+    await dead.file.close()
+    const reopened = await run.start("reopened", {})
     const detach = attachDraftDisk(reopened.file)
     try {
-      const own = entry("typed here", 3)
-      const restored = restoreDraft("ses_a", own)
-      expect(restored.draft).toBe(own)
-      expect(restored.stashed.map((item) => item.prompt.text)).toEqual(["from the killed window"])
-      expect(restored.recovered).toBe(true)
+      const merged = restoreDraft("ses_a", entry("typed here", 3), "unicode")
+      expect(merged?.prompt.text).toBe("from the killed window\n\ntyped here")
+      expect(merged?.cursor).toBe(Infinity)
       // Nothing is left on disk for the tab: this window's own draft comes back unchanged, cursor included.
-      expect(restoreDraft("ses_a", own)).toEqual({ draft: own, stashed: [], recovered: false })
+      const own = entry("typed here", 3)
+      expect(restoreDraft("ses_a", own, "unicode")).toBe(own)
       // An identical copy on disk collapses into this window's draft, keeping its cursor.
       const same = entry("same text", 2)
-      expect(restoreDraft("ses_b", same)).toEqual({ draft: same, stashed: [], recovered: true })
-      expect(restoreDraft("ses_c", undefined).draft?.prompt.text).toBe("only on disk")
+      expect(restoreDraft("ses_b", same, "unicode")).toBe(same)
+      expect(reopened.view.restored).toEqual([1, 1])
     } finally {
       detach()
     }

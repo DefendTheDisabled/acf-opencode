@@ -53,6 +53,8 @@ test("an unsent home draft is on disk while typed and comes back in the next win
   const first = await createAppFixture({ state: state.path })
   await first.ready
   await first.waitForFrame((frame) => frame.includes("commands"))
+  // Past any write the mount itself scheduled, so only typing can write what follows.
+  await Bun.sleep(700)
   await first.mockInput.typeText("unsent before restart")
   // Written while the window runs: a kill from here on, with no graceful exit, keeps it.
   await waitForSlots(state.path, (texts) => texts.includes("unsent before restart"))
@@ -134,43 +136,118 @@ test("deleting a session removes its draft from disk and keeps it out", async ()
   }
 })
 
-test("a home draft typed after /cd is kept for that folder, not the launch folder", async () => {
+test("a home draft typed after /cd stays with that folder and comes back when the next window changes to it", async () => {
   await using state = await tmpdir()
   takeDraft(undefined)
   const source = process.cwd()
   const target = path.join(path.parse(source).root, "opencode-drafts-target")
-  await using setup = await createAppFixture({
-    state: state.path,
-    fetch: async (url) => {
-      const requested = url.searchParams.get("location[directory]") ?? source
-      const location = {
-        directory: requested,
-        project: { id: requested === target ? "target" : "source", directory: requested, canonical: requested },
-      }
-      if (url.pathname === "/api/location") return json(location)
-      if (url.pathname === "/api/agent")
-        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
-      if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
-      if (url.pathname === "/api/model")
-        return json({ location, data: [{ id: "model", providerID: "provider", name: "Model", variants: [] }] })
-      return undefined
-    },
-  })
-  await setup.ready
-  await setup.waitForFrame((frame) => frame.includes("commands"))
-  await setup.mockInput.typeText(`/cd ${target}`)
-  await setup.renderOnce()
-  setup.mockInput.pressEscape()
-  setup.mockInput.pressEnter()
-  await setup.waitForFrame((frame) => frame.includes(target) && !frame.includes("/cd "))
-  await setup.mockInput.typeText("draft for the target folder")
+  const launch = () =>
+    createAppFixture({
+      state: state.path,
+      fetch: async (url) => {
+        const requested = url.searchParams.get("location[directory]") ?? source
+        const location = {
+          directory: requested,
+          project: { id: requested === target ? "target" : "source", directory: requested, canonical: requested },
+        }
+        if (url.pathname === "/api/location") return json(location)
+        if (url.pathname === "/api/agent")
+          return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+        if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
+        if (url.pathname === "/api/model")
+          return json({ location, data: [{ id: "model", providerID: "provider", name: "Model", variants: [] }] })
+        return undefined
+      },
+    })
+  const changeFolder = async (setup: Awaited<ReturnType<typeof launch>>) => {
+    await setup.mockInput.typeText(`/cd ${target}`)
+    await setup.renderOnce()
+    setup.mockInput.pressEscape()
+    setup.mockInput.pressEnter()
+  }
+
+  const first = await launch()
+  await first.ready
+  await first.waitForFrame((frame) => frame.includes("commands"))
+  await changeFolder(first)
+  await first.waitForFrame((frame) => frame.includes(target) && !frame.includes("/cd "))
+  await first.mockInput.typeText("draft for the target folder")
   await waitForSlots(state.path, (texts) => texts.includes("draft for the target folder"))
   expect((await slots(state.path)).find((slot) => slot.prompt.text === "draft for the target folder")?.key).toBe(
     `home:${target}`,
   )
-  setup.mockInput.pressKey("c", { ctrl: true })
+  await first[Symbol.asyncDispose]()
+
+  // The next window opens in the launch folder: the target folder's draft is not restored there.
+  takeDraft(undefined)
+  await using second = await launch()
+  await second.ready
+  await second.waitForFrame((frame) => frame.includes("commands"))
+  await Bun.sleep(100)
+  expect(second.renderer.currentFocusedEditor?.plainText).toBe("")
+  await changeFolder(second)
+  await second.waitForFrame((frame) => frame.includes("draft for the target folder"))
+  expect(second.renderer.currentFocusedEditor?.plainText).toBe("draft for the target folder")
+
+  second.mockInput.pressKey("c", { ctrl: true })
   await waitForSlots(state.path, (texts) => !texts.includes("draft for the target folder"))
 })
+
+test.each(["launch", "inherit"] as const)(
+  "a new-session tab opened from a session in another folder restores only its own folder's draft (%s)",
+  async (mode) => {
+    await using state = await tmpdir()
+    takeDraft(undefined)
+    takeDraft(session.id)
+    const target = path.join(path.parse(process.cwd()).root, "opencode-drafts-session-folder")
+    const moved = { ...session, location: { directory: target } }
+    // A draft a closed window left for the session's folder.
+    const prompt = { text: "draft for the session's folder", files: [], agents: [], skills: [], pasted: [] }
+    await Bun.write(
+      path.join(state.path, "test", "prompt-drafts.json"),
+      JSON.stringify({
+        version: 1,
+        drafts: [{ window: "closed-window", key: `home:${target}`, time: 1, rev: "r1", prompt }],
+      }),
+    )
+    try {
+      await using setup = await createAppFixture({
+        state: state.path,
+        width: 112,
+        height: 34,
+        config: {
+          animations: false,
+          tabs: { enabled: false },
+          session: { new_location: mode },
+          keybinds: { "session.new": "f6" },
+        },
+        args: { sessionID: session.id },
+        fetch: (url) => {
+          if (url.pathname === "/api/session") return json({ data: [moved], cursor: {} })
+          if (url.pathname === `/api/session/${session.id}`) return json({ data: moved })
+          return sessionRoutes(url)
+        },
+      })
+      await setup.ready
+      await setup.waitForFrame((frame) => frame.includes("Earlier message"))
+      setup.mockInput.pressKey("F6")
+      await setup.waitForFrame((frame) => frame.includes("commands") && !frame.includes("Earlier message"))
+      await Bun.sleep(100)
+      await setup.renderOnce()
+      if (mode === "inherit") {
+        await setup.waitForFrame((frame) => frame.includes("draft for the session's folder"))
+        return
+      }
+      expect(setup.renderer.currentFocusedEditor?.plainText).toBe("")
+      expect(await slots(state.path)).toEqual([
+        expect.objectContaining({ key: `home:${target}`, window: "closed-window" }),
+      ])
+    } finally {
+      takeDraft(session.id)
+      takeDraft(undefined)
+    }
+  },
+)
 
 test("submitting a draft removes it from disk, so a restart cannot bring the sent text back", async () => {
   await using state = await tmpdir()
