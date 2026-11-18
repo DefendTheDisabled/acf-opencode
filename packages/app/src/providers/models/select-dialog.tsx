@@ -45,6 +45,7 @@ import {
   ProviderModelSections,
 } from "@/providers/models/provider-group"
 import { consoleProviderName } from "@/providers/catalog/console"
+import { profileAnnotation } from "@opencode/client/profile-selection"
 import "@/settings/settings.css"
 import "@/shell/commands/dialog.css"
 import "./select-dialog.css"
@@ -86,6 +87,7 @@ const ModelList: Component<{
   model?: ModelState
 }> = (props) => {
   const language = useLanguage()
+  const local = useLocal()
   const usage = createModelUsage({ refresh: true })
 
   const controller = createModelSelectorController({
@@ -191,6 +193,11 @@ const ModelList: Component<{
                     value={<ModelTooltip model={item} latest={item.latest} free={isFreeModel(item)} v2 />}
                   >
                     <span class="min-w-0 truncate">{item.name}</span>
+                    <Show
+                      when={profileAnnotation(local.agent.current(), { providerID: item.provider.id, id: item.id })}
+                    >
+                      {(label) => <span class="shrink-0 text-v2-text-text-faint">{label()}</span>}
+                    </Show>
                   </Tooltip>
                   <Show when={isFreeModel(item)}>
                     <Badge class="shrink-0">{language.t("model.tag.free")}</Badge>

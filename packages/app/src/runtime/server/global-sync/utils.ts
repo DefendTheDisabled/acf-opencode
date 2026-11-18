@@ -34,6 +34,9 @@ export function normalizeAgentList(input: AgentListOutput["data"] | Agent[]): Ag
     })),
     model: agent.model && { providerID: agent.model.providerID, modelID: agent.model.id },
     variant: agent.model?.variant,
+    ...(agent.modelProfiles === undefined ? {} : { modelProfiles: agent.modelProfiles }),
+    ...(agent.roleProfiles === undefined ? {} : { roleProfiles: agent.roleProfiles }),
+    ...(agent.agentResolution === undefined ? undefined : { agentResolution: agent.agentResolution }),
     prompt: agent.system,
     options: agent.request.settings,
     steps: agent.steps,
@@ -87,8 +90,7 @@ export function normalizeProviderList(
         // Always-on reasoning models may expose no selectable variants yet still stream reasoning via reasoningField;
         // a disabled-only `none` variant does not count as reasoning support.
         reasoning:
-          model.compatibility?.reasoningField !== undefined ||
-          model.variants.some((variant) => variant.id !== "none"),
+          model.compatibility?.reasoningField !== undefined || model.variants.some((variant) => variant.id !== "none"),
         attachment: model.capabilities.input.some((item) => item !== "text"),
         toolcall: model.capabilities.tools,
         input: {

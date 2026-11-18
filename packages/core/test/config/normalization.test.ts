@@ -119,7 +119,7 @@ describe("ConfigNormalize", () => {
   test("keeps unrelated native fields when a legacy field is present", () => {
     const result = decoded({ snapshot: false, agents: { reviewer: { system: "Use V2" } } })
     expect(result.snapshots).toBe(false)
-    expect(result.agents?.reviewer?.system).toBe("Use V2")
+    expect(result.agents?.reviewer).toMatchObject({ system: "Use V2" })
   })
 
   test("canonicalizes transformed native values through decode then encode", () => {

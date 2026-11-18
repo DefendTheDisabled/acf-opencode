@@ -1,9 +1,10 @@
 export * as InterlinkContacts from "./contacts.js"
 
 import { sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Option, Schema } from "effect"
 import type { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
 import type { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
 import type { Project } from "@opencode/schema/project"
 import { SessionTable } from "../../session/sql.js"
 import { Table, type DB, type SessionID } from "./contract.js"
@@ -20,6 +21,7 @@ import { Table, type DB, type SessionID } from "./contract.js"
  */
 const admitted = sql`${Table.kind} IN ('task', 'message', 'return')
   AND (${Table.enqueued_seq} IS NOT NULL OR ${Table.read_seq} IS NOT NULL)`
+const selection = Schema.decodeUnknownOption(Schema.fromJsonString(Model.Ref))
 
 /**
  * One statement: the root's sent rows by the sender indexes, its received rows by the recipient indexes, their
@@ -28,7 +30,7 @@ const admitted = sql`${Table.kind} IN ('task', 'message', 'return')
  * outer scan of every top-level session in the home. Deleted sessions drop out at the join; children (a subagent's
  * message to its own parent stays in its native family) at `parent_id`. Archived sessions remain, as in the native list.
  */
-export const query = (root: SessionID) => sql`WITH other(id) AS (
+export const query = (root: SessionID, model = false) => sql`WITH other(id) AS (
     SELECT ${Table.recipient_session} FROM ${Table}
     WHERE ${Table.sender_session} = ${root} AND ${admitted}
     UNION
@@ -38,12 +40,13 @@ export const query = (root: SessionID) => sql`WITH other(id) AS (
   SELECT ${SessionTable.id} AS id, ${SessionTable.project_id} AS project_id,
     ${SessionTable.title} AS title, ${SessionTable.agent} AS agent,
     ${SessionTable.time_created} AS created, ${SessionTable.time_updated} AS updated
+    ${model ? sql`, ${SessionTable.model} AS model` : sql``}
   FROM other CROSS JOIN ${SessionTable} ON ${SessionTable.id} = other.id
   WHERE ${SessionTable.parent_id} IS NULL AND ${SessionTable.id} <> ${root}
   ORDER BY ${SessionTable.time_updated} DESC, ${SessionTable.id}`
 
 /** Every contact of `root`, newest activity first. The caller has established that the journal table exists. */
-export const list = (db: DB, root: SessionID) =>
+export const list = (db: DB, root: SessionID, model = false) =>
   db
     .all<{
       id: SessionID
@@ -52,19 +55,22 @@ export const list = (db: DB, root: SessionID) =>
       agent: Agent.ID | null
       created: number
       updated: number
-    }>(query(root))
+      model?: string | null
+    }>(query(root, model))
     .pipe(
       Effect.orDie,
       Effect.map((rows) =>
-        rows.map(
-          (row): AcfInterlinkView.Contact => ({
+        rows.map((row): AcfInterlinkView.Contact => {
+          const ref = model && row.model != null ? Option.getOrUndefined(selection(row.model)) : undefined
+          return {
             sessionID: row.id,
             projectID: row.project_id,
             ...(row.title === null ? {} : { title: row.title }),
             ...(row.agent === null ? {} : { agent: row.agent }),
+            ...(ref === undefined ? {} : { model: ref }),
             created: row.created,
             updated: row.updated,
-          }),
-        ),
+          }
+        }),
       ),
     )

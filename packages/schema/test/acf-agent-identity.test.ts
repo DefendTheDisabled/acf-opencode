@@ -102,6 +102,16 @@ describe("AcfAgentIdentity.Info", () => {
 })
 
 describe("AcfAgentIdentity.format", () => {
+  test("compact formatting uses the same native form without any session or project identifier", () => {
+    expect(AcfAgentIdentity.compact("partner", profiles[1].model)).toBe("partner:gpt-6.1-sol")
+    expect(AcfAgentIdentity.compact("partner")).toBe("partner")
+    expect(AcfAgentIdentity.compact("partner", profiles[1].model, { provider: true })).toBe(
+      "partner:openai/gpt-6.1-sol",
+    )
+    expect(AcfAgentIdentity.format(identity, "selection", { compact: true })).toBe(
+      AcfAgentIdentity.compact("partner", profiles[1].model),
+    )
+  })
   test("current selection and frozen authorship are separate, without alias/effort abbreviations", () => {
     const value: AcfAgentIdentity.Info = {
       ...identity,

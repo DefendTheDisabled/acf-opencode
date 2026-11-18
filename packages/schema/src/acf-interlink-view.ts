@@ -3,6 +3,7 @@ export * as AcfInterlinkView from "./acf-interlink-view.js"
 import { Schema } from "effect"
 import { AcfAgentIdentity } from "./acf-agent-identity.js"
 import { Agent } from "./agent.js"
+import { Model } from "./model.js"
 import { Project } from "./project.js"
 import { NonNegativeInt, optional } from "./schema.js"
 import { SessionID } from "./session-id.js"
@@ -45,6 +46,8 @@ export const Contact = Schema.Struct({
   projectID: Project.ID,
   title: Schema.String.pipe(optional),
   agent: Agent.ID.pipe(optional),
+  // Stored selection only, published for the root's role-profile display. Never served-model or membership proof.
+  model: Model.Ref.pipe(optional),
   created: NonNegativeInt,
   updated: NonNegativeInt,
 }).annotate({ identifier: "AcfInterlinkView.Contact" })

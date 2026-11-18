@@ -19,6 +19,8 @@ import type { SessionRevert } from "@/session/revert"
 import { usePluginClaims, usePluginScoped } from "@/runtime/plugin/commands"
 import type { Region } from "@/runtime/plugin/panels"
 import { sideTabShortcuts } from "@/runtime/plugin/closed-tabs"
+import { useLocal } from "@/providers/models/selection"
+import { savedAgentMessage } from "@opencode/client/saved-agent"
 
 type SessionCommandSource = {
   identity: SessionModel["identity"]
@@ -57,6 +59,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
   const prompt = useComposerState()
   const serverSDK = useServerSDK()
   const data = useData()
+  const local = useLocal()
   const settings = useSettings()
   const platform = usePlatform()
   const pluginScoped = usePluginScoped()
@@ -350,6 +353,12 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
 
     if (!sessionID) return
 
+    const resolution = local.agent.resolution()
+    const problem = resolution.state === "blocked" ? savedAgentMessage(resolution) : local.model.error()
+    if (problem) {
+      showToast({ title: language.t("common.requestFailed"), description: problem })
+      return
+    }
     await data.session.compact({ sessionID, model: actions.model() }).catch((cause: unknown) => {
       showToast({ title: formatServerError(cause, language.t, language.t("common.requestFailed")) })
     })

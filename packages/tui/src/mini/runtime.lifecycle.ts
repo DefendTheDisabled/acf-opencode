@@ -76,6 +76,7 @@ export type LifecycleInput = {
   onAgentSelect?: (agent: string) => void
   onModelSelect?: (model: NonNullable<RunInput["model"]>) => CycleResult | void | Promise<CycleResult | void>
   onVariantSelect?: (variant: string | undefined) => CycleResult | void | Promise<CycleResult | void>
+  selectionProblem?: () => string | undefined
   onInterrupt?: () => void
   onBackground?: () => void
   onQueuedPromptAction?: (action: QueuedPromptAction, inboxID: string) => Promise<void>
@@ -222,6 +223,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     modelLabel: input.model ? formatModelLabel(input.model, input.variant) : "Default model",
     model: input.model,
     variant: input.variant,
+    selectionProblem: input.selectionProblem,
     first: input.first,
     history: input.history,
     theme,

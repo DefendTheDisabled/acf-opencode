@@ -4,6 +4,8 @@ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { useBindings } from "@opentui/keymap/solid"
 import type { SessionInfo } from "@opencode/client"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
+import { agentIdentityLabel, sessionAgentLabel } from "@opencode/client/profile-selection"
+import { roleProfiles } from "@opencode/client/saved-agent"
 import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../../ui/dialog"
 import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
 import { useRoute, useRouteData } from "../../context/route"
@@ -48,6 +50,8 @@ export type SessionTreeInfo = {
   parentID?: string
   title?: string
   agent?: string
+  projectID?: string
+  model?: SessionInfo["model"]
   time: { created: number; updated: number }
 }
 
@@ -215,8 +219,9 @@ export function pendingAttention(data: Pick<ReturnType<typeof useData>["session"
 }
 
 /** Root rows keep their title; descendants read `Agent: title`, as v2's subagent panel names them. */
-export function sessionTreeTitle(session: SessionTreeInfo, depth: number) {
+export function sessionTreeTitle(session: SessionTreeInfo, depth: number, identity?: string) {
   const title = withTimestampedFallback(session)
+  if (identity) return `${identity} — ${title}`
   if (depth === 0) return title
   const match = title.match(/@(\w+) subagent/)
   const agent = session.agent ?? match?.[1]
@@ -439,20 +444,32 @@ export function DialogSessionTree(
   }
   const contactRanks = new Map<string, number>()
   const contactActive = new Map<string, boolean>()
+  const profiled = createMemo(() => {
+    const root = data.session.get(rootID())
+    return roleProfiles(root ? data.location.agent.list(root.location) : undefined) === true
+  })
   const partnerRows = createMemo(() => {
     if (!contacts.enabled()) return []
     const family = new Set(sessionTreeRows(data.session.list(), rootID()).map((row) => row.session.id))
     const open = new Set<string>(partners())
-    const members = new Map<string, { sessionID: string; projectID: string; updated: number }>(
-      contacts.members().map((item) => [item.sessionID, item]),
-    )
+    const members = new Map<
+      string,
+      { sessionID: string; projectID: string; updated: number; agent?: string; model?: SessionInfo["model"] }
+    >(contacts.members().map((item) => [item.sessionID, item]))
     // Pending open work already appeared in B5; it need not yet have a journal admission position.
     for (const task of interlink()?.tasks ?? []) {
       const other = task.other
       const cached = other ? data.session.get(other.sessionID) : undefined
       const projectID = other?.projectID ?? cached?.projectID
       if (other && projectID && !members.has(other.sessionID))
-        members.set(other.sessionID, { sessionID: other.sessionID, projectID, updated: task.created })
+        members.set(other.sessionID, {
+          sessionID: other.sessionID,
+          projectID,
+          updated: task.created,
+          agent: profiled() && other.identity?.scope === "selection" ? other.identity.agentID : undefined,
+          // An incoming attempt's served model is frozen sender history, not its current selection.
+          model: other.identity?.scope === "selection" ? other.identity.selectedModel : undefined,
+        })
     }
     const sessions = [...members.values()].flatMap((item) => {
       const cached = data.session.get(item.sessionID)
@@ -466,7 +483,8 @@ export function DialogSessionTree(
             cached?.title ??
             header?.title ??
             (!header && !cached ? `Session ${formatSessionIdShort(item.sessionID)}` : undefined),
-          agent: cached?.agent ?? header?.agent,
+          agent: cached?.agent ?? header?.agent ?? item.agent,
+          model: cached ? cached.model : (header?.model ?? item.model),
           time: cached?.time ?? { created: header?.created ?? item.updated, updated: header?.updated ?? item.updated },
         },
       ]
@@ -552,17 +570,35 @@ export function DialogSessionTree(
       interlink() ? 1 : 16,
       Math.min(dialogWidth("xlarge"), dimensions().width - 2) - 12 - 1 - 13 - stampWidth() - badgeWidth,
     )
-    const titles = rows.map(
-      (row) =>
+    const titles = rows.map((row) => {
+      if (row.more) return row.prefix + `${row.more.count} more inactive contacts`
+      if (row.fold) return row.prefix + foldTitle(row.fold)
+      if (row.category) {
+        const identity =
+          profiled() && row.session.projectID
+            ? agentIdentityLabel(
+                {
+                  agent: row.session.agent,
+                  model: row.session.model,
+                  sessionID: row.session.id,
+                  projectID: row.session.projectID,
+                },
+                true,
+              )
+            : undefined
+        const agent = identity ?? (row.session.agent ? Locale.titlecase(row.session.agent) : undefined)
+        return row.prefix + sessionTreeTitle(row.session, 0) + (agent ? ` · ${agent}` : "")
+      }
+      const cached = data.session.get(row.session.id)
+      return (
         row.prefix +
-        (row.more
-          ? `${row.more.count} more inactive contacts`
-          : row.fold
-            ? foldTitle(row.fold)
-            : row.category
-              ? `${sessionTreeTitle(row.session, 0)}${row.session.agent ? ` · ${Locale.titlecase(row.session.agent)}` : ""}`
-              : sessionTreeTitle(row.session, row.depth)),
-    )
+        sessionTreeTitle(
+          row.session,
+          row.depth,
+          cached ? sessionAgentLabel(data.location.agent.list(cached.location), cached, true) : undefined,
+        )
+      )
+    })
     const key = [
       titleWidth,
       badgeWidth,
@@ -816,7 +852,13 @@ export function DialogSessionTree(
   )
   const label = (sessionID: string) => {
     const session = data.session.get(sessionID)
-    return session ? sessionTreeTitle(session, depths().get(sessionID) ?? 1) : sessionID
+    return session
+      ? sessionTreeTitle(
+          session,
+          depths().get(sessionID) ?? 1,
+          sessionAgentLabel(data.location.agent.list(session.location), session, true),
+        )
+      : sessionID
   }
 
   const treeView = () => {

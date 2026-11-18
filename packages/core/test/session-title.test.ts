@@ -416,6 +416,47 @@ const primaryRef = (variant?: string) =>
     id: Model.ID.make("title-model"),
     ...(variant ? { variant: Model.VariantID.make(variant) } : {}),
   })
+it.effect("tagged title text is resolved afresh for the small attempt and primary retry", () =>
+  Effect.gen(function* () {
+    titleStream = () =>
+      requests.length === 1
+        ? Stream.make(LLMEvent.providerError({ message: "Small model unavailable" }))
+        : successfulTitle()
+    selectedSmall = lowSmall
+    yield* enableTitleAgent
+    const raw = [
+      "COMMON TITLE.",
+      "\\</acf-model>",
+      '<acf-model ids="test/title-small">',
+      "SMALL TITLE ONLY.",
+      "</acf-model>",
+      '<acf-model ids="test/title-model">',
+      "PRIMARY TITLE ONLY.",
+      "</acf-model>",
+    ].join("\n")
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) => {
+      Agent.profiles(editor, { enabled: true })
+      editor.update(Agent.ID.make("title"), (agent) => {
+        agent.system = raw
+      })
+    })
+    const id = Session.ID.make("ses_title_tagged_retry")
+    yield* insertSession(id, undefined, undefined, primaryRef("high"))
+    yield* prompt(id, "Name this conversation")
+    yield* (yield* SessionTitle.Service).generate(id)
+    expect(requests).toHaveLength(2)
+    for (const [index, branch] of ["SMALL", "PRIMARY"].entries()) {
+      const text = requests[index]!.system.map((part) => part.text).join("\n")
+      expect(text).toContain(`COMMON TITLE.\n</acf-model>\n${branch} TITLE ONLY.`)
+      expect(text).not.toContain(branch === "SMALL" ? "PRIMARY TITLE ONLY." : "SMALL TITLE ONLY.")
+      expect(text).not.toContain('<acf-model ids="test/')
+      expect(text).not.toContain("\\</acf-model>")
+    }
+    expect((yield* agents.resolve("title", { unfiltered: true }))?.system).toBe(raw)
+  }),
+)
+
 const primaryInfo = (variants: string[]) =>
   Model.Info.make({
     ...Model.Info.default(Provider.ID.make("test"), Model.ID.make("title-model")),

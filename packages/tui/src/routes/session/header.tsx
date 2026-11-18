@@ -14,6 +14,7 @@ import { stringWidth } from "../../util/string-width"
 import { contextUsage, formatContextUsage } from "../../util/session"
 import { BREADCRUMB_ELISION, BREADCRUMB_SEPARATOR, fitBreadcrumb, formatSessionIdShort } from "../../util/session-id"
 import { useSpeedLabel } from "../../feature-plugins/acf/speed"
+import { sessionAgentLabel } from "@opencode/client/profile-selection"
 
 // ACF CP-ocp-070 C8: the navigation header inside a subagent — where you are. v1's two lines (Group 1b), with titles
 // instead of agent names in the path. Moving from here is by key and the Session Tree, not by buttons on line 2.
@@ -128,6 +129,8 @@ export function SubagentHeader(props: { sessionID: string; width?: number }) {
   const agent = createMemo(() => {
     const value = session()
     if (!value) return "Subagent"
+    const identity = sessionAgentLabel(data.location.agent.list(value.location), value, true)
+    if (identity) return identity
     const match = withTimestampedFallback(value).match(/@(\w+) subagent/)
     const name = value.agent ?? match?.[1]
     return name ? Locale.titlecase(name) : "Subagent"

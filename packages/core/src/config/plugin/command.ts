@@ -76,9 +76,10 @@ export const Plugin = define({
               Effect.gen(function* () {
                 const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
                 const commandAgent = agent === undefined ? undefined : (yield* ctx.agent.get({ agentID: agent })).data
+                const selection = agent === undefined ? undefined : yield* agents.select(agent)
                 const model =
                   command.model === undefined
-                    ? commandAgent?.model
+                    ? (selection?.profile?.model ?? commandAgent?.model)
                     : {
                         id: command.model.model,
                         providerID: command.model.providerID,
@@ -98,7 +99,7 @@ export const Plugin = define({
                     parentID: parent.id,
                     title: command.description ?? name,
                     agent: selected.id,
-                    model: model ?? selected.info?.model ?? parent.model,
+                    model: model ?? selected.profile?.model ?? selected.info?.model ?? parent.model,
                   })
                   const recovery = {
                     kind: "subagent" as const,

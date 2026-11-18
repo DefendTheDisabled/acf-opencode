@@ -3,7 +3,8 @@ import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import type { Catalog } from "../../src/acp/catalog"
-import { configOptions, parseModelSelection } from "../../src/acp/config-option"
+import { configOptions, parseModelSelection, resolveChange } from "../../src/acp/config-option"
+import { Effect } from "effect"
 
 const model = (providerID: string, id: string, name: string, variants: string[] = []) => ({
   ...Model.Info.default(Provider.ID.make(providerID), Model.ID.make(id)),
@@ -34,6 +35,49 @@ const effortOption = (providerID: string, id: string) =>
   }).find((option) => option.id === "effort")
 
 describe("acp config options", () => {
+  test("a catalog fallback is not a durable selection for colliding implicit effort", async () => {
+    const reference = {
+      providerID: Provider.ID.make("test"),
+      id: Model.ID.make("effort"),
+      variant: Model.VariantID.make("high"),
+    }
+    const definition: Agent.Info = {
+      id: Agent.ID.make("build"),
+      name: Agent.Name.make("Build"),
+      mode: "primary",
+      hidden: false,
+      permissions: [],
+      request: { settings: {}, headers: {}, body: {} },
+      roleProfiles: true,
+      model: reference,
+      modelProfiles: [
+        { alias: "one", model: reference },
+        { alias: "two", model: { ...reference, variant: Model.VariantID.make("low") } },
+      ],
+    }
+    const flagged: Catalog = { ...catalog, defaultModel: reference, agents: [definition] }
+    await expect(
+      Effect.runPromise(resolveChange(flagged, { modeID: definition.id }, "model", "test/effort")),
+    ).rejects.toThrow("Ambiguous model profile")
+    expect(
+      await Effect.runPromise(
+        resolveChange(flagged, { modeID: definition.id, model: reference }, "model", "test/effort"),
+      ),
+    ).toEqual({ model: reference })
+    expect(
+      await Effect.runPromise(resolveChange(flagged, { modeID: definition.id }, "model", "test/effort/low")),
+    ).toMatchObject({ model: { variant: "low" } })
+    expect(
+      await Effect.runPromise(
+        resolveChange(
+          { ...flagged, agents: [{ ...definition, roleProfiles: undefined }] },
+          { modeID: definition.id },
+          "model",
+          "test/effort",
+        ),
+      ),
+    ).toMatchObject({ model: { variant: "high" } })
+  })
   test("builds effort option from variants and falls back to default when current variant is invalid", () => {
     expect(effortOption("test", "effort")).toEqual({
       id: "effort",

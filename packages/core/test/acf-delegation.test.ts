@@ -1,7 +1,7 @@
 // ACF delegation governance (CP-ocp-055) through the real host: Core's registered plugin set, the real hook pipeline
 // (InputGuard → input repair → upstream normalizer → decode) and upstream's own subagent execution. Only the child's
 // model run is faked, as in tool-subagent.test.ts.
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import path from "path"
 import { Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { ai } from "@opencode/ai/effect"
@@ -30,6 +30,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStore } from "@opencode/core/session/store"
+import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { storage } from "@opencode/core/plugin/host"
@@ -112,6 +113,7 @@ const it = testEffect(
       KV.node,
       Session.node,
       SessionExecution.node,
+      SubagentJob.node,
       LocationServiceMap.node,
     ]),
     [SessionExecution.node.replace(executionNode), Global.node.replace(tempGlobalLayer), offlineModels],
@@ -237,6 +239,191 @@ const withDir = <A, E, R>(body: (dir: string) => Effect.Effect<A, E, R>) =>
   ).pipe(Effect.flatMap((dir) => body(dir.path)))
 
 describe("ACF delegation governance", () => {
+  for (const enabled of [false, true])
+    for (const branch of ["joined-sync", "joined-async", "released"] as const)
+      it.live(`launch metadata is ${enabled ? "ON" : "absent OFF"} on the native ${branch} result branch`, () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const setup = yield* project(dir, {
+              ...configuration,
+              experimental: {
+                ...configuration.experimental,
+                acf_role_profiles: enabled,
+                subagent_attached_return: true,
+              },
+            })
+            const coordinator = yield* SubagentJob.Service
+            const jobs = yield* Job.Service
+            // Isolate the result branch only. Session creation, governance, selected full ref, progress and producer are real;
+            // the original Job/coordinator still runs. Native join/release lifecycle is covered by its own suites.
+            if (branch === "released") {
+              const block = jobs.block
+              const changed = spyOn(jobs, "block").mockImplementation((input) =>
+                block(input).pipe(
+                  Effect.map((result) =>
+                    result === undefined ? undefined : { type: "backgrounded" as const, info: result.info },
+                  ),
+                ),
+              )
+              yield* Effect.addFinalizer(() => Effect.sync(() => changed.mockRestore()))
+            } else {
+              const launch = coordinator.launch
+              const changed = spyOn(coordinator, "launch").mockImplementation((input) =>
+                launch(input).pipe(
+                  Effect.map((accepted) => ({
+                    ...accepted,
+                    type: "joined" as const,
+                    background: branch === "joined-async",
+                  })),
+                ),
+              )
+              yield* Effect.addFinalizer(() => Effect.sync(() => changed.mockRestore()))
+            }
+            const caller = {
+              sessionID: setup.root.id,
+              agent: "build",
+              messageID: SessionMessage.ID.make("msg_metadata_branch"),
+            }
+            const result = yield* call(setup.registry, caller, { agent: "profiled", model_profile: "two" }, branch)
+            expect(result).toMatchObject({ status: "completed", metadata: { status: "running", receipt: branch } })
+            if (enabled) expect(result.metadata).toMatchObject({ agent: "profiled", model: ref("test/override#fast") })
+            else {
+              expect(Object.hasOwn(result.metadata ?? {}, "agent")).toBe(false)
+              expect(Object.hasOwn(result.metadata ?? {}, "model")).toBe(false)
+            }
+          }),
+        ),
+      )
+  it.live(
+    "supersession keeps native full-reference custody and emits launch selection in progress and final metadata",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const setup = yield* project(dir, {
+            ...configuration,
+            experimental: { ...configuration.experimental, acf_role_profiles: true },
+            agents: { ...configuration.agents, legacy: { superseded_by: "profiled#two" } },
+          })
+          const sessions = yield* Session.Service
+          const caller = {
+            sessionID: setup.root.id,
+            agent: "build",
+            messageID: SessionMessage.ID.make("msg_supersession"),
+          }
+          const progress: Tool.Metadata[] = []
+          const fresh = yield* call(setup.registry, caller, { agent: "legacy" }, "fresh-alias", (update) =>
+            Effect.sync(() => {
+              progress.push(update)
+            }),
+          )
+          const freshID = outputSessionID(fresh.metadata)
+          expect(yield* sessions.get(freshID)).toMatchObject({ agent: "profiled", model: ref("test/override#fast") })
+          expect(fresh.metadata).toMatchObject({
+            agent: "profiled",
+            model: ref("test/override#fast"),
+            status: "completed",
+          })
+          expect(progress).toContainEqual(
+            expect.objectContaining({ agent: "profiled", model: ref("test/override#fast") }),
+          )
+          expect(yield* DelegationProfile.read(setup.records, freshID)).toMatchObject({
+            record: { agent: "profiled", alias: "two" },
+          })
+          const created = yield* DelegationProfile.read(setup.records, freshID)
+          expect(created.type === "record" ? created.record.lastExplicitAt : "missing").toBeUndefined()
+
+          const child = yield* sessions.create({
+            parentID: setup.root.id,
+            agent: Agent.ID.make("legacy"),
+            model: ref("test/override#fast"),
+          })
+          // Native constructors store the provided input even in a fully loaded alias scope.
+          expect(child.agent).toBe(Agent.ID.make("legacy"))
+          const original = {
+            version: 1 as const,
+            alias: "two",
+            model: ref("test/override#fast"),
+            agent: "legacy",
+            parentID: setup.root.id,
+            selectedAt: 20,
+            lastExplicitAt: 10,
+          }
+          yield* DelegationProfile.write(setup.records, child.id, original)
+          const resumed = yield* call(setup.registry, caller, { agent: "profiled", sessionID: child.id }, "old-record")
+          expect(resumed.metadata).toMatchObject({ agent: "profiled", model: ref("test/override#fast") })
+          expect(yield* sessions.get(child.id)).toMatchObject({ agent: "profiled", model: ref("test/override#fast") })
+          expect(yield* DelegationProfile.read(setup.records, child.id)).toMatchObject({
+            record: { version: 1, alias: "two", agent: "profiled", lastExplicitAt: 10 },
+          })
+
+          // If primary preparation already changed the session ID, the old record still owns custody. Do not drop it
+          // and let P7 silently adopt `one`, even though the model happens to be in that list entry.
+          yield* sessions.switchModel({ sessionID: child.id, model: ref("test/child") })
+          yield* DelegationProfile.write(setup.records, child.id, {
+            ...original,
+            alias: "gone",
+            model: ref("test/child"),
+          })
+          expect(
+            yield* call(setup.registry, caller, { agent: "legacy", sessionID: child.id }, "retained-record"),
+          ).toEqual(refused(DelegationText.refusal.removed("profiled", "gone", ["one", "two"])))
+          expect(yield* DelegationProfile.read(setup.records, child.id)).toMatchObject({
+            record: { agent: "legacy", alias: "gone", lastExplicitAt: 10 },
+          })
+          expect(yield* call(setup.registry, caller, { agent: "legacy", model: "test/child" }, "raw-alias")).toEqual(
+            refused(DelegationText.refusal.rawModel("profiled", ["one", "two", "far"])),
+          )
+          const scalar = yield* sessions.create({
+            parentID: setup.root.id,
+            agent: Agent.ID.make("legacy"),
+            model: ref("test/override"),
+          })
+          expect(
+            yield* call(setup.registry, caller, { agent: "legacy", sessionID: scalar.id }, "wrong-effort"),
+          ).toEqual(refused(DelegationText.refusal.unrecorded("profiled", ["one", "two", "far"])))
+          const background = yield* call(setup.registry, caller, { agent: "legacy", async: true }, "background-alias")
+          expect(background.metadata).toMatchObject({
+            agent: "profiled",
+            model: ref("test/override#fast"),
+            status: "running",
+          })
+        }),
+      ),
+  )
+  it.live("the caller catalog uses each actual context/compaction/generate event model, not the agent default", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const setup = yield* project(dir)
+        const agents = yield* Agent.Service.pipe(Effect.provide(setup.scoped))
+        yield* agents.transform((editor) => {
+          Agent.profiles(editor, { enabled: true })
+          editor.update(Agent.defaultID, (agent) => {
+            agent.model = ref("test/parent")
+            agent.modelPermissions = { "test/override": [{ action: "subagent", resource: "profiled", effect: "deny" }] }
+          })
+        })
+        const hooks = yield* PluginHooks.Service.pipe(Effect.provide(setup.scoped))
+        for (const kind of ["context", "compaction", "generate"] as const) {
+          for (const [model, visible] of [
+            ["test/parent", true],
+            ["test/override", false],
+          ] as const) {
+            const event = yield* hooks.trigger("session", kind, {
+              sessionID: setup.root.id,
+              agent: Agent.defaultID,
+              model: ref(model),
+              system: [],
+              messages: [],
+              options: {},
+              tools: { [SubagentTool.name]: { description: "native", input: {} } },
+            })
+            expect(event.tools[SubagentTool.name]?.description.includes("- profiled:")).toBe(visible)
+          }
+        }
+      }),
+    ),
+  )
+
   it.live("adapts the subagent tool: schema, description and per-request catalog (T-12, T-15)", () =>
     withDir((dir) =>
       Effect.gen(function* () {

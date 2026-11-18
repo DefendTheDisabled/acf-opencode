@@ -32,7 +32,7 @@ import { expandPromptInputPastedText, realignPromptInputMentions } from "../../p
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
-import { registerComposer, saveDraft, takeDraft } from "./draft-stash"
+import { draftChanged, registerComposer, requestDraft, saveDraft, takeDraft } from "./draft-stash"
 import { Skill } from "@opencode/schema/skill"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
@@ -744,7 +744,14 @@ export function Prompt(props: PromptProps) {
       setStore("prompt", saved.prompt)
       restoreExtmarksFromPrompt(saved.prompt)
       input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
+      return
     }
+    // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if
+    // the composer is still empty then.
+    requestDraft(stashSessionID, renderer.widthMethod, {
+      current: () => (disposed || input.isDestroyed ? undefined : store.prompt),
+      set: (prompt) => ref.set(prompt),
+    })
   })
 
   onCleanup(() => {
@@ -755,6 +762,15 @@ export function Prompt(props: PromptProps) {
     setInputTarget(undefined)
     props.ref?.(undefined)
   })
+
+  // ACF: keeps this tab's unsent text in the window's draft file; an emptied composer is written at once.
+  createEffect(
+    on(
+      () => store.prompt.text,
+      (text) => draftChanged(stashSessionID, text === ""),
+      { defer: true },
+    ),
+  )
 
   createEffect(() => {
     if (!input || input.isDestroyed) return
@@ -1163,6 +1179,8 @@ export function Prompt(props: PromptProps) {
       return false
     }
     if (exitWord) {
+      // ACF: the exit word is not a draft to restore at the next start.
+      resetComposer()
       void exit()
       return true
     }
@@ -1179,6 +1197,11 @@ export function Prompt(props: PromptProps) {
     const pendingEditorSelection = editorSelection && editor.labelState() === "pending" ? editorSelection : undefined
     if (delivery === "queue" && pendingEditorSelection) {
       toast.show({ message: "Editor context cannot be queued", variant: "warning" })
+      return false
+    }
+    const problem = local.selectionProblem()
+    if (problem) {
+      toast.show({ variant: "warning", message: problem })
       return false
     }
     const agent = local.agent.current()
@@ -1298,16 +1321,18 @@ export function Prompt(props: PromptProps) {
     }
 
     const target = sessionID
+    const decision = local.model.commitPlan(target, selection, agent.id)
     const prepareAgent = async () => {
       if (!session) {
         await data.session.sync(target)
         session = data.session.get(target)
       }
-      if (session?.agent !== agent.id) {
+      if (decision.commit.agent && session?.agent !== agent.id) {
         await client.api.session.switchAgent({ sessionID: target, agent: agent.id })
       }
     }
     const commitModel = () => {
+      if (!decision.commit.model) return Promise.resolve()
       const model = { providerID: selection.providerID, id: selection.modelID, variant }
       const cancelCommit = local.model.trackSessionCommit(target, model, agent.id)
       return client.api.session.switchModel({ sessionID: target, model }).catch((error) => {
@@ -1574,6 +1599,7 @@ export function Prompt(props: PromptProps) {
   // availability and submission still use the live location-scoped catalog.
   const promptDisplay = createMemo<{
     agentLabel: string | undefined
+    identity?: string
     agentColor: RGBA | undefined
     modelLabel: string
     providerLabel: string
@@ -1585,12 +1611,26 @@ export function Prompt(props: PromptProps) {
       if (!sessionLocation || locationKey(sessionLocation) !== locationKey(location)) return previous
 
       const loading = data.location.agent.list(location) === undefined || !local.model.catalogReady
+      const resolution = local.agent.resolution()
+      if (resolution.state === "blocked") {
+        const saved = props.sessionID ? data.session.get(props.sessionID)?.model : undefined
+        return {
+          agentLabel: `${resolution.id} (not found)`,
+          identity: `${resolution.id} · not found`,
+          agentColor: local.agent.color(resolution.id),
+          modelLabel: saved?.id ?? "Model unavailable",
+          providerLabel: saved?.providerID ?? "",
+          variant: saved?.variant,
+        }
+      }
       const error = currentLocation.error
       const failed = error && locationKey(error.location) === locationKey(location)
-      if (loading && !failed) return previous
+      if (loading && !failed && !local.agent.roleProfiles()) return previous
 
       const agent = local.agent.current()
       const model = local.model.parsed()
+      // Row 4 (a6fee87a §6.1): a ready selection keeps the native cells, `Agent@project` then the model, which reads
+      // its short ID with role profiles on. Only a blocked agent above gives a diagnostic identity.
       return {
         agentLabel: agent ? Locale.titlecase(agent.id) : undefined,
         agentColor: agent ? local.agent.color(agent.id) : undefined,
@@ -1902,6 +1942,7 @@ export function Prompt(props: PromptProps) {
               <PromptMetadataRow
                 mode={store.mode}
                 agent={agentLabel()}
+                identity={promptDisplay().identity}
                 project={projectLabel()}
                 auto={local.permission.mode === "autoaccept"}
                 model={promptDisplay().modelLabel}
@@ -2036,6 +2077,13 @@ export function Prompt(props: PromptProps) {
         </box>
       </box>
       <Autocomplete
+        beforeCommand={(command) => {
+          if (command.id !== "session.compact") return true
+          const problem = local.selectionProblem()
+          if (!problem) return true
+          toast.show({ variant: "warning", message: problem })
+          return false
+        }}
         sessionID={props.sessionID}
         argumentAutocomplete={(command) => (command.id === "session.cd" ? "directory" : undefined)}
         directoryOptions={(query): AutocompleteOption[] => {

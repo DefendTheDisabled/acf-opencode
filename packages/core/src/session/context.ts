@@ -27,12 +27,18 @@ import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
 import type { ContextLoad } from "../acf/context/load.js"
+import { ProfileAgent } from "../acf/profiles/agent.js"
+import { ProfileIdentity } from "../acf/profiles/identity.js"
 
 export interface Selection {
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly instructions: Instructions.List
   readonly tools: Tool.Snapshot
+  /** Read-only baseline for the primary runner's ordinary transition; never applied by select or auxiliaries. */
+  readonly transition?: { readonly agent: SessionSchema.Info["agent"]; readonly model: SessionSchema.Info["model"] }
+  /** Selected-model key for the feature's initial callables, without resolving serving or constructing an SDK. */
+  readonly profileModel?: Model.Ref
 }
 
 /** A configured content-filter plan whose fallback, if any, has resolved (CP-ocp-053 §3.3). */
@@ -176,7 +182,7 @@ const layer = Layer.effect(
     const resolveServing = (session: SessionSchema.Info) => serving(session).pipe(Effect.map((result) => result.served))
 
     const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (session: SessionSchema.Info) {
-      const agent = yield* agents.get(Agent.ID.make("title"))
+      const agent = yield* agents.resolve("title", { unfiltered: true })
       if (!agent) return
       const primary = yield* resolveModel(session).pipe(Effect.orElseSucceed(() => undefined))
       const candidate = yield* Effect.gen(function* () {
@@ -204,6 +210,7 @@ const layer = Layer.effect(
         }).pipe(Effect.orElseSucceed(() => undefined)))
       const selected = preferred ?? primary
       if (!selected) return
+      // Title may retry on primary. Keep the definition unfiltered until each attempt knows its actual model.
       return { agent, primary, selected }
     })
 
@@ -215,12 +222,31 @@ const layer = Layer.effect(
 
       yield* mcpTools.flush
       const agent = yield* agents.select(session.agent)
-      if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
+      if (!agent.info)
+        return yield* new AgentNotFoundError({
+          sessionID: session.id,
+          agent: session.agent ?? agent.id,
+          ...(agent.reason === undefined ? {} : { reason: agent.reason }),
+        })
+      const selected = session.model ?? agent.profile?.model
+      const transition =
+        agent.requested !== undefined &&
+        (session.agent !== agent.id || (session.model === undefined && selected !== undefined))
+      const effective = transition ? { ...session, agent: agent.id, ...(selected ? { model: selected } : {}) } : session
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const permissions = Permission.merge(agent.info.permissions, session.permissions ?? [])
+      const profiled =
+        agent.info.roleProfiles === true &&
+        Object.values(agent.info.modelPermissions ?? {}).some((rules) => rules.length > 0)
+      const profileModel = profiled
+        ? (effective.model ?? (yield* ProfileIdentity.selected(agent.info, model)))
+        : undefined
+      const callables = profileModel
+        ? ProfileAgent.permissions(agent.info, profileModel, session.permissions)
+        : permissions
       const loaded = yield* Effect.all(
         {
-          tools: registry.snapshot(permissions),
+          tools: registry.snapshot(callables),
           builtins: builtins.load(),
           discovery: discovery.load(),
           skills: skillInstructions.load(permissions),
@@ -231,7 +257,7 @@ const layer = Layer.effect(
         { concurrency: "unbounded" },
       )
       return {
-        session,
+        session: effective,
         agent: { ...agent, info: agent.info },
         // Ordered from most to least shared across sessions so the baseline stays a reusable
         // prompt-cache prefix: user-level catalog and guidance, then project instructions, then
@@ -246,11 +272,25 @@ const layer = Layer.effect(
           loaded.entries,
         ]),
         tools: loaded.tools,
+        ...(profileModel ? { profileModel } : {}),
+        ...(transition ? { transition: { agent: session.agent, model: session.model } } : {}),
       }
     })
 
     const load = Effect.fn("SessionContext.load")(function* (selection: Selection, prepared?: Serving) {
       const resolved = prepared ?? (yield* serving(selection.session))
+      const definition = selection.agent.info
+      const effective =
+        definition.roleProfiles === true ? ProfileAgent.resolve(definition, resolved.served.ref).agent : definition
+      const relevant =
+        definition.roleProfiles === true &&
+        ProfileAgent.refresh(definition, selection.profileModel, resolved.served.ref)
+      // Skill/MCP/catalog instruction text stays selection-independent. Only callable definitions refresh here.
+      const tools = relevant
+        ? yield* registry.snapshot(
+            ProfileAgent.permissions(definition, resolved.served.ref, selection.session.permissions),
+          )
+        : selection.tools
       const history = yield* SessionHistory.entriesForRunner(
         db,
         selection.session.id,
@@ -259,7 +299,7 @@ const layer = Layer.effect(
       )
       return {
         session: selection.session,
-        agent: selection.agent,
+        agent: effective === definition ? selection.agent : { ...selection.agent, info: effective },
         model: resolved.served,
         selected: resolved.selected,
         plan: resolved.plan,
@@ -268,7 +308,7 @@ const layer = Layer.effect(
         initial: history.initial,
         messages: history.entries.map((entry) => entry.message),
         ...(history.presentation ? { presentation: history.presentation } : {}),
-        tools: selection.tools,
+        tools,
       }
     })
 

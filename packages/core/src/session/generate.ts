@@ -14,6 +14,8 @@ import { SessionModelRequest } from "./model-request.js"
 import { ModelRetry } from "../model-retry.js"
 import type { SessionRunnerModel } from "./runner/model.js"
 import type { SessionSchema } from "./schema.js"
+import { ProfileAgent } from "../acf/profiles/agent.js"
+import { Tool } from "../tool.js"
 
 export type Error =
   | AgentNotFoundError
@@ -36,11 +38,19 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
     const context = yield* SessionContext.Service
     const selection = yield* context.select(input.session.id)
     const model = yield* context.resolveModel(selection.session)
+    const definition = selection.agent.info
+    const agent = definition.roleProfiles === true ? ProfileAgent.resolve(definition, model.ref).agent : definition
+    const tools =
+      definition.roleProfiles === true && ProfileAgent.refresh(definition, selection.profileModel, model.ref)
+        ? yield* Tool.Service.use((registry) =>
+            registry.snapshot(ProfileAgent.permissions(definition, model.ref, selection.session.permissions)),
+          )
+        : selection.tools
     const history = yield* SessionHistory.preview(database.db, selection.session.id, selection.instructions, model.ref)
     const transcript = SessionModelRequest.baseTranscript({
-      agent: selection.agent.info,
+      agent,
       model,
-      tools: selection.tools,
+      tools,
       initial: history.initial,
       messages: history.messages,
       identities: history.presentation !== undefined,
@@ -51,7 +61,7 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       session: selection.session,
       agent: selection.agent.id,
       model,
-      tools: selection.tools,
+      tools,
       system: transcript.system,
       sources: transcript.sources,
       identities: transcript.identities,

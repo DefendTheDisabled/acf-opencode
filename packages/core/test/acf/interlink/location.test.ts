@@ -33,6 +33,7 @@ import {
   location,
   metadata,
   party,
+  ref,
   reply,
   step,
   text,
@@ -615,6 +616,8 @@ describe("a Location with the switch off, once the table exists (2.1, ISC 308)",
         resume: false,
       })
       yield* sessions.cancelInbox({ sessionID: subject.session.id, inboxID: queued })
+      // A model switch reaches the same reply-tool read as an agent switch (C-3, ISC 548).
+      yield* sessions.switchModel({ sessionID: subject.session.id, model: ref("test/other") })
       yield* sessions.switchAgent({ sessionID: subject.session.id, agent: Agent.ID.make("plain") })
       yield* sessions.remove(subject.session.id)
       yield* Effect.sleep("100 millis")

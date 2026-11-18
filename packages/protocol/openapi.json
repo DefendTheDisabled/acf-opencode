@@ -18388,6 +18388,9 @@
           "agent": {
             "$ref": "#/components/schemas/Agent.ID"
           },
+          "model": {
+            "$ref": "#/components/schemas/Model.Ref"
+          },
           "created": {
             "type": "integer",
             "minimum": 0,
@@ -18506,6 +18509,16 @@
               "$ref": "#/components/schemas/Agent.ModelProfile"
             }
           },
+          "modelPermissions": {
+            "$ref": "#/components/schemas/Agent.ModelPermissions"
+          },
+          "roleProfiles": {
+            "type": "boolean",
+            "enum": [true]
+          },
+          "agentResolution": {
+            "$ref": "#/components/schemas/Agent.ResolutionMap"
+          },
           "taskBudget": {
             "type": "integer",
             "minimum": 0,
@@ -18520,6 +18533,12 @@
         "required": ["id", "name", "request", "mode", "hidden", "permissions"],
         "additionalProperties": false
       },
+      "Agent.ModelPermissions": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/components/schemas/Permission.Ruleset"
+        }
+      },
       "Agent.ModelProfile": {
         "type": "object",
         "properties": {
@@ -18532,6 +18551,39 @@
         },
         "required": ["alias", "model"],
         "additionalProperties": false
+      },
+      "Agent.Resolution": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/Agent.ID"
+              },
+              "profile": {
+                "type": "string"
+              }
+            },
+            "required": ["agent", "profile"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": ["reason"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Agent.ResolutionMap": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/components/schemas/Agent.Resolution"
+        }
       },
       "AgentNotFoundErrorEncoded": {
         "type": "object",
@@ -18824,6 +18876,9 @@
           "permissions": {
             "$ref": "#/components/schemas/Permission.Ruleset"
           },
+          "model_permissions": {
+            "$ref": "#/components/schemas/Agent.ModelPermissions"
+          },
           "model_profiles": {
             "type": "array",
             "prefixItems": [
@@ -18857,7 +18912,7 @@
               "required": ["alias", "model"],
               "additionalProperties": false
             },
-            "description": "Ordered model profiles a caller selects by alias through the subagent tool's model_profile; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored."
+            "description": "Ordered target-owned model profiles selected by exact alias; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored. The subagent tool uses model_profile. With experimental.acf_role_profiles enabled, current identity matches provider and model ID, not variant. Repeated model keys are diagnosed without dropping the agent; their membership is unknown. A matching profile supplies the default effort when no explicit or saved effort wins. Existing child resume and variant governance is unchanged."
           },
           "task_budget": {
             "type": "integer",
@@ -18870,6 +18925,45 @@
             "exclusiveMinimum": 0
           }
         },
+        "additionalProperties": false
+      },
+      "Config.AgentEntry": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Config.AgentSuperseded"
+          },
+          {
+            "$ref": "#/components/schemas/Config.AgentUnavailable"
+          },
+          {
+            "$ref": "#/components/schemas/Config.AgentEncoded"
+          }
+        ]
+      },
+      "Config.AgentSuperseded": {
+        "type": "object",
+        "properties": {
+          "superseded_by": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
+            "description": "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Requires experimental.acf_role_profiles. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default."
+          }
+        },
+        "required": ["superseded_by"],
+        "additionalProperties": false
+      },
+      "Config.AgentUnavailable": {
+        "type": "object",
+        "properties": {
+          "unavailable": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
+            "description": "Visible refusal for this retired ID; no runtime agent is created."
+          }
+        },
+        "required": ["unavailable"],
         "additionalProperties": false
       },
       "Config.CommandEncoded": {
@@ -19091,7 +19185,7 @@
           "agents": {
             "type": "object",
             "additionalProperties": {
-              "$ref": "#/components/schemas/Config.AgentEncoded"
+              "$ref": "#/components/schemas/Config.AgentEntry"
             }
           },
           "snapshots": {
@@ -19370,6 +19464,9 @@
           "experimental": {
             "type": "object",
             "properties": {
+              "acf_role_profiles": {
+                "type": "boolean"
+              },
               "cache_hold": {},
               "fast_models": {
                 "type": "array",

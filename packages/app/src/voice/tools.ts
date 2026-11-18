@@ -6,6 +6,8 @@ import { ReplyWatch } from "./replies"
 import { messageExcerpts } from "./messages"
 import { formatHandoff, headerLapse } from "./handoff"
 import { folder, matchModels, SessionSearch } from "./search"
+import { roleProfiles } from "@opencode/client/saved-agent"
+import { preferredModel, ProfileSelectionError } from "@opencode/client/profile-selection"
 
 type Request = { id: string; sessionID: string; transcript: string[] }
 
@@ -33,8 +35,13 @@ export class VoiceTools {
 
     const result = this.execute(call, request, signal)
       .then(JSON.stringify)
-      .catch(() =>
-        JSON.stringify({ error: "Tool request failed. Do not claim it succeeded or resend an uncertain admission." }),
+      .catch((error) =>
+        JSON.stringify({
+          error:
+            error instanceof ProfileSelectionError
+              ? error.message
+              : "Tool request failed. Do not claim it succeeded or resend an uncertain admission.",
+        }),
       )
 
     this.calls.set(call.call_id, result)
@@ -287,9 +294,26 @@ export class VoiceTools {
         }
 
       // Keep the reasoning variant when the new model offers it too, as the picker does.
-      const variant =
+      const entries = this.ctx.data.location.agent.list(session.location)
+      const agent = entries?.find((agent) => agent.id === session.agent)
+      const nativeVariant =
         args.variant ??
         (session.model?.variant && offered.includes(session.model.variant) ? session.model.variant : undefined)
+      const variant = roleProfiles(entries)
+        ? args.variant === undefined && session.model?.providerID === model.providerID && session.model.id === model.id
+          ? session.model.variant
+          : agent
+            ? preferredModel(
+                agent,
+                {
+                  providerID: model.providerID,
+                  id: model.id,
+                  variant: args.variant,
+                },
+                { fallback: nativeVariant, variants: offered },
+              ).variant
+            : nativeVariant
+        : nativeVariant
 
       await api.session.switchModel(
         { sessionID, model: { id: model.id, providerID: model.providerID, variant } },
@@ -301,7 +325,10 @@ export class VoiceTools {
 
     if (call.name === "read_session" || call.name === "wait_for_session") {
       if (call.name === "wait_for_session") {
-        await api.experimental.session.wait({ sessionID }, { signal: AbortSignal.any([signal, AbortSignal.timeout(90_000)]) })
+        await api.experimental.session.wait(
+          { sessionID },
+          { signal: AbortSignal.any([signal, AbortSignal.timeout(90_000)]) },
+        )
       }
 
       const [session, messages] = await Promise.all([

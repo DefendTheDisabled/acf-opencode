@@ -3,11 +3,12 @@ export * as AcfInterlinkPlugin from "./plugin.js"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Tool as ToolSchema } from "@opencode/schema/tool"
-import { Effect, Schema, Scope } from "effect"
+import { Cause, Effect, Schema, Scope, Stream } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../agent.js"
+import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { FileAccess } from "../../file-access.js"
@@ -15,13 +16,16 @@ import { Location } from "../../location.js"
 import { Model } from "../../model.js"
 import { AbsolutePath } from "../../schema.js"
 import { Permission } from "../../permission.js"
+import { SessionEvent } from "../../session/event.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
 import { Wildcard } from "../../util/wildcard.js"
+import { ProfileAgent } from "../profiles/agent.js"
 import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { InterlinkLimits } from "./limits.js"
 import { InterlinkMarker } from "./marker.js"
+import { InterlinkReads } from "./reads.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
@@ -443,7 +447,7 @@ export const Plugin = {
       const where = Location.Ref.make({ directory: AbsolutePath.make(path.resolve(match.directory)) })
       const agentID = Agent.ID.make(input.agent)
       const read = yield* service
-        .catalog(where, agentID, input.model_profile)
+        .catalog(where, agentID, input.model_profile, input.model)
         .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       // 2.1: no session is started in a project where Interlink is off, read before any ask (as for a recipient).
       if (!read.on) return yield* fail(InterlinkText.refusal.projectOff(match.project.name ?? match.project.id))
@@ -458,15 +462,17 @@ export const Plugin = {
         return yield* fail(InterlinkText.refusal.rawModel(input.agent, aliases))
       if (profiles.length === 0 && input.model_profile !== undefined)
         return yield* fail(InterlinkText.refusal.unprofiled(input.agent))
-      const choose = (list: typeof profiles) =>
+      const choose = (list: typeof profiles, selected: Model.Ref | undefined) =>
         list.length === 0
           ? undefined
           : input.model_profile === undefined
-            ? list[0]
+            ? (list.find(
+                (profile) => profile.model.providerID === selected?.providerID && profile.model.id === selected.id,
+              ) ?? list[0])
             : list.find((profile) => profile.alias === input.model_profile)
       const profileOf = (picked: ReturnType<typeof choose>): AcfAgentIdentity.Profile =>
         picked === undefined ? { state: "none" } : { state: "known", alias: picked.alias }
-      const chosen = choose(profiles)
+      const chosen = choose(profiles, read.read.default)
       if (profiles.length > 0 && chosen === undefined)
         return yield* fail(InterlinkText.refusal.noProfile(input.agent, input.model_profile ?? "", aliases))
       const agent = read.agent.id
@@ -483,7 +489,7 @@ export const Plugin = {
       })
       const now = asked
         ? yield* service
-            .catalog(where, agentID, input.model_profile)
+            .catalog(where, agentID, input.model_profile, input.model)
             .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         : read
       if (asked) {
@@ -494,9 +500,11 @@ export const Plugin = {
         // authorized is refused without a second ask, as an existing session's recheck refuses one; a new model behind
         // the same alias goes on, on the fresh selection.
         const fresh = now.read?.state === "ready" ? now.read.profiles : undefined
-        const again = fresh === undefined ? undefined : choose(fresh)
+        const again =
+          fresh === undefined ? undefined : choose(fresh, now.read?.state === "ready" ? now.read.default : undefined)
         if (
           fresh === undefined ||
+          now.agent?.id !== agent ||
           (fresh.length > 0 && again === undefined) ||
           InterlinkIdentity.resources(agent, profileOf(again)).join("\n") !== resources.join("\n")
         )
@@ -743,17 +751,20 @@ export const Plugin = {
       // A backstop for a stale tool list: the request hook keeps the tool out of top-level sessions.
       const parentID = caller.parentID
       if (parentID === undefined) return yield* fail(InterlinkText.parent.refusal.noParent)
-      // Delegation at entry, as the switches are read (GPT M03): a request's tool snapshot keeps its executors, so a
-      // callback from one taken before delegation was denied reaches here.
-      const issuing = yield* agents.resolve(context.agent)
-      if (
-        issuing === undefined ||
-        whollyDenied(delegation, Permission.merge(issuing.permissions, caller.permissions ?? []))
-      )
-        return yield* fail(InterlinkText.parent.refusal.notDelegating)
-      if (input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
-      // P-1: frozen now, before any ask or wait.
+      const definition = yield* agents.resolve(context.agent, { unfiltered: true })
+      if (definition === undefined) return yield* fail(InterlinkText.parent.refusal.notDelegating)
+      // P-1: frozen now, before any ask or wait. It also names the model this call was issued on.
       const identity = yield* service.sender(context).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      // Delegation at entry, as the switches are read (GPT M03): a request's tool snapshot keeps its executors, so a
+      // callback from one taken before delegation was denied reaches here. Judged as the snapshot judges presence:
+      // CP-ocp-102's central rules for the model the call was issued on (its model rules, if any, between the
+      // agent's and the session's); natively, the agent's and the session's rules.
+      const rules =
+        definition.roleProfiles === true && identity.served.state === "known"
+          ? ProfileAgent.permissions(definition, identity.served.model, caller.permissions)
+          : Permission.merge(definition.permissions, caller.permissions ?? [])
+      if (whollyDenied(delegation, rules)) return yield* fail(InterlinkText.parent.refusal.notDelegating)
+      if (input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
       const sender = { ...ref, identity }
       yield* senderOn(caller)
       const parent = yield* service.session(parentID)
@@ -884,19 +895,20 @@ export const Plugin = {
     })
 
     // §2.2 catalog: non-hidden agents of any mode the caller is not denied, with their profile aliases. The caller's
-    // rules come from native agent resolution until CP-ocp-102's C-3 integration (identical while no agent has
-    // model_permissions).
+    // rules are its agent's for this request's model (CP-ocp-102 C-3: with role profiles on, that model's rules follow
+    // the agent's; otherwise the native rules).
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
         // Off, the hook does nothing at all, whatever tools the request carries (LC-M01; T-17's byte equality).
         if (!state.on) return
         // CP-ocp-111 §2.1: kept only in a subagent session whose merged rules leave `interlink_parent` open. One
-        // session read through the host, only when the request carries the tool.
+        // session read through the host, only when the request carries the tool. The rules are this request's model's,
+        // as for the catalog below and the call-time permission check.
         if (event.tools[InterlinkText.parentName]) {
           const session = yield* ctx.session
             .get({ sessionID: event.sessionID })
             .pipe(Effect.orElseSucceed(() => undefined))
-          const own = yield* agents.resolve(event.agent)
+          const own = yield* agents.resolve(event.agent, { model: event.model, permissionsOnly: true })
           if (
             session?.parentID === undefined ||
             own === undefined ||
@@ -906,7 +918,7 @@ export const Plugin = {
         }
         const tool = event.tools[InterlinkText.name]
         if (!tool) return
-        const selected = yield* agents.resolve(event.agent)
+        const selected = yield* agents.resolve(event.agent, { model: event.model, permissionsOnly: true })
         if (!selected) return
         const entries = (yield* agents.list())
           .filter(
@@ -927,5 +939,32 @@ export const Plugin = {
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)
     yield* ctx.session.hook("generate", hook)
+
+    /**
+     * 2.7 for a model switch (C-3; ISC 548 condition 6, ISC 551 C1): a holder's switch can take away the tool its next
+     * turn is offered, so the tasks it holds close as after an agent switch. Watched in this Location's own scope: the
+     * native Bus delivers a session event to this subscription only when this Location owns the session at
+     * publication, and only while this Location is loaded, so nothing is loaded or looked up for it and the event needs
+     * no location of its own. Before anything is read, it stops unless Interlink is on here and an agent here has a
+     * model rule concerning Interlink, both in memory; only then does the reply-tool check read anything.
+     */
+    yield* (yield* Bus.Service).subscribe(SessionEvent.ModelSelected).pipe(
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          if (!state.on) return
+          if (!(yield* agents.list()).some((agent) => InterlinkReads.modelRuled(agent))) return
+          yield* service.replyTool(event.data.sessionID)
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.logError("Interlink model-switch check failed", { sessionID: event.data.sessionID }).pipe(
+                  Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                ),
+          ),
+        ),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
   }),
 }

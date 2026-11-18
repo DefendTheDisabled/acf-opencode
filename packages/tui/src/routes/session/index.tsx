@@ -82,6 +82,8 @@ import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { useSessionWindow } from "./dialog-session-tree"
 import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
+import { sessionAgentLabel, taskSelectionLabel } from "@opencode/client/profile-selection"
+import { roleProfiles } from "@opencode/client/saved-agent"
 import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
@@ -1232,6 +1234,8 @@ export function Session(props: {
         name: "compact",
       },
       run: () => {
+        const problem = local.selectionProblem()
+        if (problem) return toast.show({ message: problem, variant: "warning" })
         const selection = local.model.current()
         void data.session
           .compact({
@@ -2283,13 +2287,17 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
   const data = useData()
   const local = useLocal()
   const theme = useTheme()
-  const model = createMemo(
-    () =>
+  // Row 4 (a6fee87a §6.1): with role profiles on, the turn's own short model ID, as the identity forms write it.
+  const model = createMemo(() => {
+    const location = data.session.get(ctx.sessionID)?.location
+    if (location && roleProfiles(data.location.agent.list(location))) return props.message.model.id
+    return (
       ctx
         .models()
         .find((model) => model.providerID === props.message.model.providerID && model.id === props.message.model.id)
-        ?.name ?? `${props.message.model.providerID}/${props.message.model.id}`,
-  )
+        ?.name ?? `${props.message.model.providerID}/${props.message.model.id}`
+    )
+  })
   const messages = createMemo(() => data.session.message.list(ctx.sessionID))
   const turn = () => ({ index: ctx.messageIndex(props.message.id), legacy: ctx.legacyTurns() })
   const duration = createMemo(() => SessionTurn.duration(messages(), props.message, turn()))
@@ -3701,6 +3709,14 @@ function Subagent(props: ToolProps) {
     return props.part.state.status === "running" || Boolean(id && data.session.status(id) === "running")
   })
   const status = useSubagentStatus({ sessionID, description, running: isRunning, part: () => props.part })
+  // The cached child names its current selection, even with no model of its own. Only with no cached child does the
+  // call's launch selection stand in (row 4, a6fee87a §6.3): it is what the call chose, not what served it.
+  const identity = createMemo(() => {
+    const id = sessionID()
+    const session = id && data.session.get(id)
+    if (session) return sessionAgentLabel(data.location.agent.list(session.location), session, true)
+    return taskSelectionLabel(props.metadata)
+  })
 
   return (
     <InlineTool
@@ -3727,7 +3743,9 @@ function Subagent(props: ToolProps) {
         ) : undefined
       }
     >
-      {`${Locale.titlecase(agent() ?? "General")} Subagent — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
+      {identity()
+        ? `${identity()} Subagent — ${description() ?? "Subagent"}`
+        : `${Locale.titlecase(agent() ?? "General")} Subagent — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
     </InlineTool>
   )
 }

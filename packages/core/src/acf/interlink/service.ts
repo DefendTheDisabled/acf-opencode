@@ -226,7 +226,8 @@ const make = (settings: Settings) =>
       view: open,
       finished,
       // Until the table exists no reader issues SQL against it (§2.3).
-      contacts: (sessionID) => (state.ready ? InterlinkContacts.list(base.db, sessionID) : Effect.succeed([])),
+      contacts: (sessionID, options) =>
+        state.ready ? InterlinkContacts.list(base.db, sessionID, options?.model) : Effect.succeed([]),
       measurements,
       text,
       retrying,

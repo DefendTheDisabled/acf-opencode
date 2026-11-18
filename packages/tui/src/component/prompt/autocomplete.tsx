@@ -57,6 +57,7 @@ export type AutocompleteOption = {
   description?: string
   isDirectory?: boolean
   onSelect?: () => void
+  beforeSelect?: () => boolean
   path?: string
   absolute?: string
   destructive?: { id: string; confirm: string; run: () => void }
@@ -76,6 +77,7 @@ export function Autocomplete(props: {
   value: string
   sessionID?: string
   argumentAutocomplete?: (command: KeymapCommand) => "directory" | undefined
+  beforeCommand?: (command: KeymapCommand) => boolean
   directoryOptions?: (query: string) => AutocompleteOption[]
   setPrompt: (input: (prompt: PromptInfo) => void) => void
   setExtmark: (part: PromptPartRef, extmarkId: number) => void
@@ -495,6 +497,7 @@ export function Autocomplete(props: {
       return [slash.name, ...(slash.aliases ?? [])].map((name) => ({
         display: `/${name}`,
         description: command.description ?? command.title,
+        beforeSelect: slash.arguments ? undefined : () => props.beforeCommand?.(command) !== false,
         onSelect: slash.arguments ? () => insertSlash(name) : command.run,
       }))
     })
@@ -632,6 +635,7 @@ export function Autocomplete(props: {
   function select() {
     const selected = options()[store.selected]
     if (!selected) return
+    if (selected.beforeSelect?.() === false) return
     if (store.visible !== "directory") {
       hide(true)
       selected.onSelect?.()

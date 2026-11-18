@@ -1,4 +1,5 @@
 import type { ProjectListOutput, WorktreeDirectory } from "@opencode/client/promise"
+import type { ProfileAgent } from "@opencode/client/profile-selection"
 
 export type Project = Omit<ProjectListOutput[number], "canonical"> & {
   worktree: string
@@ -37,6 +38,9 @@ export type Agent = {
   permission: Array<{ permission: string; pattern: string; action: "allow" | "deny" | "ask" }>
   model?: { modelID: string; providerID: string }
   variant?: string
+  modelProfiles?: ProfileAgent["modelProfiles"]
+  roleProfiles?: true
+  agentResolution?: ProfileAgent["agentResolution"]
   prompt?: string
   options: Record<string, unknown>
   steps?: number

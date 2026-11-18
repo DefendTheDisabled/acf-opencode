@@ -113,7 +113,8 @@ export const Plugin = {
         ...(input.async === undefined ? {} : { background: input.async }),
       }
       const passthrough = { upstream, slot: undefined, cap: undefined, record: undefined }
-      const target = yield* agents.resolve(input.agent)
+      const selected = yield* agents.select(Agent.ID.make(input.agent))
+      const target = selected.info
       // Unknown and primary targets, and children the caller does not own, are upstream's to refuse.
       if (target === undefined || target.mode === "primary") return passthrough
       const existing =
@@ -145,8 +146,39 @@ export const Plugin = {
       }
 
       const stored = existing === undefined ? undefined : yield* DelegationProfile.read(ctx.storage, existing.id)
+      const active =
+        existing?.agent === undefined
+          ? undefined
+          : existing.agent === target.id
+            ? selected
+            : yield* agents.select(existing.agent)
+      const sameTarget = existing?.agent === target.id || (active?.info !== undefined && active.id === target.id)
+      const recorded =
+        stored?.type !== "record"
+          ? undefined
+          : stored.record.agent === existing?.agent
+            ? active
+            : stored.record.agent === target.id
+              ? selected
+              : yield* agents.select(Agent.ID.make(stored.record.agent))
+      // A declared-but-broken retirement is not evidence that an existing record is absent and P7 may guess anew.
+      const unresolved = recorded?.reason ?? active?.reason
+      if (
+        existing !== undefined &&
+        stored?.type === "record" &&
+        stored.record.agent !== existing.agent &&
+        stored.record.parentID === existing.parentID &&
+        unresolved !== undefined
+      )
+        return yield* fail(unresolved)
+      // Compare only prospective target identity. Keep the ORIGINAL record/full model/parent/explicitness as custody.
       const bound =
-        existing !== undefined && stored?.type === "record" && DelegationProfile.bound(stored.record, existing)
+        existing !== undefined &&
+        stored?.type === "record" &&
+        DelegationProfile.bound(
+          recorded?.info === undefined ? stored.record : { ...stored.record, agent: recorded.id },
+          { agent: active?.info === undefined ? existing.agent : active.id, parentID: existing.parentID },
+        )
       // A child with a profile history stays governed even if its target's profile list has since been removed: the
       // resolver refuses an idle one, and a running one only takes an omitted-profile prompt on its recorded model
       // (P6), so a raw model never unlocks ungoverned execution.
@@ -155,7 +187,11 @@ export const Plugin = {
       const decision = !governed
         ? undefined
         : DelegationProfile.resolve({
-            target: { id: target.id, profiles },
+            target: {
+              id: target.id,
+              profiles,
+              ...(selected.profile === undefined ? {} : { default: selected.profile }),
+            },
             named: input.model_profile,
             existing:
               existing === undefined || stored === undefined
@@ -170,7 +206,7 @@ export const Plugin = {
           })
 
       // P8: a profile-governed child keeps its target agent.
-      if (existing !== undefined && existing.agent !== target.id) {
+      if (existing !== undefined && !sameTarget) {
         const keeps =
           governed ||
           (existing.agent !== undefined && ((yield* agents.get(existing.agent))?.modelProfiles?.length ?? 0) > 0)
@@ -184,11 +220,12 @@ export const Plugin = {
       // Preflight the profile the child will run on, whether or not upstream must switch to it (v1 preflightProfile).
       if (decision?.type === "select" && !(yield* available(decision.model)))
         return yield* fail(DelegationText.refusal.unavailable(target.id, decision.alias))
+      const pass = decision?.pass ?? (existing?.agent !== target.id && sameTarget ? existing?.model : undefined)
 
       return {
         upstream: {
           ...upstream,
-          ...(decision?.pass === undefined ? {} : { model: DelegationProfile.format(decision.pass) }),
+          ...(pass === undefined ? {} : { model: DelegationProfile.format(pass) }),
         },
         slot,
         cap,
@@ -282,7 +319,7 @@ export const Plugin = {
       Effect.gen(function* () {
         const tool = event.tools[name]
         if (!tool) return
-        const selected = yield* agents.resolve(event.agent)
+        const selected = yield* agents.resolve(event.agent, { model: event.model, permissionsOnly: true })
         if (!selected) return
         const entries = (yield* agents.list())
           .filter(

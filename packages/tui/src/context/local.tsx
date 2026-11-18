@@ -28,7 +28,14 @@ import { usePermission } from "./permission"
 import { useLocation } from "./location"
 import { parse } from "../util/model"
 import { interlinkOn } from "../util/interlink"
-import type { SessionInfo } from "@opencode/client"
+import {
+  resolveSavedAgent,
+  roleProfiles,
+  sameSavedAgent,
+  savedAgentCommit,
+  savedAgentMessage,
+} from "@opencode/client/saved-agent"
+import { preferredModel, ProfileSelectionError, profileSelectionUnavailable } from "@opencode/client/profile-selection"
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   name: "Local",
@@ -59,9 +66,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     }
 
     function createAgent() {
-      const agents = createMemo(() =>
-        (data.location.agent.list(location.ref) ?? []).filter((agent) => agent.mode !== "subagent" && !agent.hidden),
-      )
+      const catalog = () => data.location.agent.list(location.ref)
+      const agents = createMemo(() => (catalog() ?? []).filter((agent) => agent.mode !== "subagent" && !agent.hidden))
       const visibleAgents = createMemo(() =>
         (data.location.agent.list(location.ref) ?? []).filter((agent) => !agent.hidden),
       )
@@ -77,16 +83,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             setAgentStore("draftBySession", evt.data.sessionID, { agent: undefined })
         }),
       )
-      // ACF CP-ocp-104 §2.3 (audit M-3): Interlink may start a top-level session with an agent the picker does not
-      // list (a subagent-mode one). Where Interlink is on in the viewed session's Location, that session keeps its
-      // saved agent instead of the first listed one, so the first Enter does not switch it. A launch or picker choice,
-      // a child session, a hidden agent and every Location with Interlink off resolve as upstream does. While that
-      // Location's configuration is not yet known (loading, or its read failed), the saved agent is kept too: guessing
-      // "off" would let Enter send upstream's fallback and silently retarget the session (B3-01).
-      const kept = (session: SessionInfo | undefined, chosen: string | undefined) => {
-        if (chosen !== undefined || session?.agent === undefined || session.parentID !== undefined) return undefined
-        if (interlinkOn(data.location.config.list(location.ref)) === false) return undefined
-        return visibleAgents().find((agent) => agent.id === session.agent)
+      // One CP-102/104 rule: the catalog's derived signal wins over launch defaults; no config fetch or flag cache.
+      const resolution = () => {
+        const draft = route.data.type === "session" ? agentStore.draftBySession[route.data.sessionID] : undefined
+        return resolveSavedAgent({
+          catalog: catalog(),
+          session: route.data.type === "session" ? data.session.get(route.data.sessionID) : undefined,
+          choice: draft?.agent,
+          launchDefault: draft ? undefined : args.agent,
+          interlink: interlinkOn(data.location.config.list(location.ref)),
+        })
       }
       const colors = createMemo(() => {
         // The new designs palette keeps its vivid accent at 400; 200 there is a muted tint.
@@ -97,16 +103,22 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         )
       })
       return {
+        resolution,
+        roleProfiles: () => roleProfiles(catalog()),
+        catalog,
         list() {
           return agents()
         },
         current() {
+          const saved = resolution()
+          if (saved.state === "ready") return saved.agent
+          if (saved.state === "blocked") return
           const draft = route.data.type === "session" ? agentStore.draftBySession[route.data.sessionID] : undefined
           const session = route.data.type === "session" ? data.session.get(route.data.sessionID) : undefined
           const chosen = draft?.agent ?? (draft ? undefined : args.agent)
           const selected =
             route.data.type === "session" ? (chosen ?? session?.agent ?? agentStore.current) : agentStore.current
-          return agents().find((agent) => agent.id === selected) ?? kept(session, chosen) ?? agents().at(0)
+          return agents().find((agent) => agent.id === selected) ?? agents().at(0)
         },
         set(id: string) {
           if (!agents().some((agent) => agent.id === id))
@@ -229,12 +241,18 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         )
       })
 
-      const currentSelection = createMemo<ModelSelection | undefined>(() => {
-        if (route.data.type === "session") return sessionSelection(route.data.sessionID)
-        const model = newSessionModel()
-        if (!model) return
-        return preferredSelection(model)
+      const selectionResult = createMemo<{ selection?: ModelSelection; error?: string }>(() => {
+        try {
+          if (route.data.type === "session") return { selection: sessionSelection(route.data.sessionID) }
+          const model = newSessionModel()
+          return { selection: model && preferredSelection(model) }
+        } catch (error) {
+          if (!(error instanceof ProfileSelectionError)) throw error
+          // The key remains usable by native effort controls; this is not a resolved implicit effort.
+          return { selection: newSessionModel(), error: error.message }
+        }
       })
+      const currentSelection = () => selectionResult().selection
 
       const currentModel = createMemo(() => {
         const selection = currentSelection()
@@ -251,6 +269,26 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         const configured = agent.current()?.model
         const fallback = configuredModel()
         const preferred = preferences.variant[modelPreferenceKey(model)]
+        const info = models()?.find((item) => item.providerID === model.providerID && item.id === model.modelID)
+        if (agent.roleProfiles()) {
+          const selection = preferredModel(
+            agent.current(),
+            { providerID: model.providerID, id: model.modelID },
+            {
+              saved: preferred,
+              fallback:
+                (configured?.providerID === model.providerID && configured.id === model.modelID
+                  ? configured.variant
+                  : undefined) ??
+                (fallback?.providerID === model.providerID && fallback.modelID === model.modelID
+                  ? fallback.variant
+                  : undefined),
+              variants: info?.variants.map((variant) => variant.id),
+            },
+          )
+          // The existing preference's "default" sentinel wins before native UI normalization, not after it.
+          return { ...model, variant: normalizeModelVariant(selection.variant) }
+        }
         const variant = normalizeModelVariant(
           preferred ??
             (configured?.providerID === model.providerID && configured.id === model.modelID
@@ -260,7 +298,6 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               ? fallback.variant
               : undefined),
         )
-        const info = models()?.find((item) => item.providerID === model.providerID && item.id === model.modelID)
         return { ...model, variant: info?.variants.some((item) => item.id === variant) ? variant : undefined }
       }
 
@@ -270,7 +307,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         return {
           providerID: model.providerID,
           modelID: model.id,
-          variant: normalizeModelVariant(model.variant),
+          variant: agent.roleProfiles() ? model.variant : normalizeModelVariant(model.variant),
         }
       }
 
@@ -278,10 +315,21 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         const current = agent.current()
         if (!current) return
         const session = data.session.get(sessionID)
-        const selected =
-          selectionState.selectionBySessionAgent[sessionID]?.[current.id] ??
-          (!session?.agent || session.agent === current.id ? durableSelection(sessionID) : undefined)
+        const draft = selectionState.selectionBySessionAgent[sessionID]?.[current.id]
+        const plan = savedAgentCommit({
+          catalog: agent.catalog(),
+          session,
+          agent: current.id,
+          model: draft && { providerID: draft.providerID, id: draft.modelID, variant: draft.variant },
+          modelChoice: draft !== undefined,
+        })
+        const selected = plan.model && {
+          providerID: plan.model.providerID,
+          modelID: plan.model.id,
+          variant: agent.roleProfiles() ? plan.model.variant : normalizeModelVariant(plan.model.variant),
+        }
         if (selected) {
+          if (agent.roleProfiles()) return selected
           const info = models()?.find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
           return {
             ...selected,
@@ -308,7 +356,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         setSessionSelection(
           sessionID,
           current.id,
-          (!session?.agent || session.agent === current.id) &&
+          (!session?.agent || sameSavedAgent(agent.catalog(), session.agent, current.id)) &&
             durable &&
             selectionKey(durable) === selectionKey(selection)
             ? undefined
@@ -317,14 +365,26 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       }
 
       function selectModel(model: ModelPreferenceModel) {
+        const selected = selectionResult().error ? undefined : currentSelection()
+        // Validate an implicit profile effort before changing the native draft, not after a switch request.
+        const preferred = (() => {
+          try {
+            return selected?.providerID === model.providerID && selected.modelID === model.modelID
+              ? selected
+              : preferredSelection(model)
+          } catch (error) {
+            if (!(error instanceof ProfileSelectionError)) throw error
+            toast.show({ variant: "warning", message: error.message })
+            return undefined
+          }
+        })()
+        if (!preferred) return false
         if (route.data.type === "session") {
           const sessionID = route.data.sessionID
-          const current = sessionSelection(sessionID)
+          const current = selected
           setSessionDraft(
             sessionID,
-            current?.providerID === model.providerID && current.modelID === model.modelID
-              ? current
-              : preferredSelection(model),
+            current?.providerID === model.providerID && current.modelID === model.modelID ? current : preferred,
           )
           return true
         }
@@ -394,6 +454,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       return {
         current: currentModel,
         selection: currentSelection,
+        error: () => selectionResult().error,
+        commitPlan(sessionID: string, selection: ModelSelection, agentID: string) {
+          return savedAgentCommit({
+            catalog: agent.catalog(),
+            session: data.session.get(sessionID),
+            agent: agentID,
+            model: { providerID: selection.providerID, id: selection.modelID, variant: selection.variant },
+            modelChoice: selectionState.selectionBySessionAgent[sessionID]?.[agentID] !== undefined,
+          })
+        },
         remember() {
           const current = agent.current()
           const selection = currentSelection()
@@ -448,7 +518,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           const info = models()?.find((item) => item.providerID === value.providerID && item.id === value.modelID)
           return {
             provider: provider?.name ?? value.providerID,
-            model: info?.name ?? `${value.modelID} (unavailable)`,
+            model: agent.roleProfiles() ? value.modelID : (info?.name ?? `${value.modelID} (unavailable)`),
             reasoning: (info?.variants?.length ?? 0) !== 0,
           }
         }),
@@ -555,7 +625,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             const m = currentSelection()
             if (!m) return
             if (route.data.type === "session") {
-              setSessionDraft(route.data.sessionID, { ...m, variant: normalizeModelVariant(value) })
+              setSessionDraft(route.data.sessionID, {
+                ...m,
+                variant: normalizeModelVariant(value),
+              })
             }
             setPreferences("variant", modelPreferenceKey(m), value ?? "default")
             void repository.saveVariant(m, value).catch(() => undefined)
@@ -675,6 +748,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       agent,
       session,
       permission,
+      selectionProblem() {
+        const saved = agent.resolution()
+        if (saved.state === "blocked") return savedAgentMessage(saved)
+        const error = model.error()
+        if (error) return error
+        if (agent.roleProfiles() && !model.catalogReady)
+          return profileSelectionUnavailable(agent.current()?.id ?? "").message
+      },
     }
     return result
   },

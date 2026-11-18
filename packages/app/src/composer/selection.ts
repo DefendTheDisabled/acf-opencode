@@ -12,6 +12,8 @@ import { useComposerState } from "./persistence"
 import { useConfiguredModel } from "@/providers/models/configured"
 import { useGlobal } from "@/runtime/server/runtime"
 import { composerModelLabelKey, composerModelLabels, composerProviderName } from "./model-label"
+import { preferredModel, ProfileSelectionError, type ProfileAgent } from "@opencode/client/profile-selection"
+import { roleProfiles } from "@opencode/client/saved-agent"
 
 export function createComposerControls(input: { model?: ModelSelection } = {}) {
   const local = useLocal()
@@ -93,12 +95,14 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
   return createMemo<ComposerControls>(() => {
     const selection = input.model ?? local.model
     const key = selection.key()
+    const resolution = local.agent.resolution()
 
     return {
       agents: {
         available: normalizeAgentList(data.location.agent.list({ directory: sdk().directory }) ?? []),
         options: local.agent.list().map((agent) => agent.name),
-        current: local.agent.current()?.name ?? "",
+        current: local.agent.current()?.name ?? (resolution.state === "blocked" ? resolution.id : ""),
+        resolution,
         visible: local.agent.visible(),
         select: local.agent.set,
       },
@@ -111,6 +115,7 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
             providers.all(),
             providers.connected().map((provider) => provider.id),
           ),
+        // Row 4 (a6fee87a §6.1): the agent and model keep their own native controls; no combined identity chip.
         label: key && modelLabels().get(composerModelLabelKey(key.providerID, key.modelID)),
         paid: providers.paid().length > 0,
         // The session's model applies only to its agent, so resolve agents before showing a model.
@@ -122,7 +127,7 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
 }
 
 export function createComposerModelSelection(input: {
-  agent: () => { name: string; model?: ModelKey; variant?: string } | undefined
+  agent: () => (ProfileAgent & { name: string; model?: ModelKey; variant?: string }) | undefined
 }) {
   const sdk = useWorkspaceLocation()
   const models = useModels()
@@ -163,8 +168,11 @@ export function createComposerModelSelection(input: {
 
   const key = () => {
     if (!configuredModel.ready()) return
+    const chosen = prompt.model.current()
+    const agent = input.agent()
+    if (agent && roleProfiles([agent]) && chosen) return { providerID: chosen.providerID, modelID: chosen.modelID }
 
-    return [prompt.model.current(), input.agent()?.model, configuredModel(), recent(), fallback()].find(
+    return [chosen, agent?.model, configuredModel(), recent(), fallback()].find(
       (item): item is ModelKey => !!item && valid(item),
     )
   }
@@ -195,6 +203,14 @@ export function createComposerModelSelection(input: {
     ready: Object.assign(() => models.ready() && configuredModel.ready(), { promise: models.ready.promise }),
     key,
     current,
+    error() {
+      try {
+        resolveVariant()
+      } catch (error) {
+        if (!(error instanceof ProfileSelectionError)) throw error
+        return error.message
+      }
+    },
     recent: recentModels,
     favorite: { list: favoriteModels, toggle: models.favorite.toggle },
     list: models.list,
@@ -217,8 +233,11 @@ export function createComposerModelSelection(input: {
         if (item && !valid(item)) return
         const previous = current()
         const same = item && previous?.provider.id === item.providerID && previous.id === item.modelID
+        // A failed implicit default is not an explicit native default (null).
         prompt.model.set(
-          item ? { ...item, variant: same ? (selection.variant.current() ?? null) : undefined } : undefined,
+          item
+            ? { ...item, variant: same && !selection.error() ? (selection.variant.current() ?? null) : undefined }
+            : undefined,
         )
 
         if (!item) return
@@ -249,19 +268,16 @@ export function createComposerModelSelection(input: {
       },
       selected() {
         const model = prompt.model.current()
+        const agent = input.agent()
 
-        return model && valid(model) ? model.variant : undefined
+        return model && ((agent && roleProfiles([agent])) || valid(model)) ? model.variant : undefined
       },
       current(item?: ModelKey) {
-        const model = item ? models.find(item) : current()
-        const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
-
-        return resolveModelVariant({
-          variants: Object.keys(model?.variants ?? {}),
-          selected: same ? this.selected() : undefined,
-          configured: this.configured(model),
-          preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
-        })
+        try {
+          return resolveVariant(item)
+        } catch (error) {
+          if (!(error instanceof ProfileSelectionError)) throw error
+        }
       },
       list() {
         return Object.keys(current()?.variants ?? {})
@@ -288,6 +304,36 @@ export function createComposerModelSelection(input: {
         )
       },
     },
+  }
+
+  function resolveVariant(item?: ModelKey) {
+    const model = item ? models.find(item) : current()
+    const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
+    const explicit = same ? selection.variant.selected() : undefined
+    const preferred = model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined
+    const agent = input.agent()
+    if (agent && roleProfiles([agent])) {
+      if (explicit === null) return
+      if (explicit !== undefined) return explicit
+    }
+    if (agent && roleProfiles([agent]) && model) {
+      const value = preferredModel(
+        agent,
+        { providerID: model.provider.id, id: model.id },
+        {
+          saved: preferred,
+          fallback: selection.variant.configured(model),
+          variants: Object.keys(model.variants ?? {}),
+        },
+      ).variant
+      return value === "default" ? undefined : value
+    }
+    return resolveModelVariant({
+      variants: Object.keys(model?.variants ?? {}),
+      selected: explicit,
+      configured: selection.variant.configured(model),
+      preferred,
+    })
   }
 
   return selection satisfies ModelSelection

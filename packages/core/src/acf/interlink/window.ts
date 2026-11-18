@@ -81,10 +81,13 @@ export const read = Effect.fn("InterlinkWindow.read")(function* (sessionID: Sess
  * Window-only; one journal statement with native primary-key joins, never a Location or service read per contact.
  */
 export const contacts = Effect.fn("InterlinkWindow.contacts")(function* (sessionID: Session.ID) {
-  const open = yield* gate(sessionID)
+  const open = yield* gate(sessionID, true)
   const root = open.root.id
   if (!open.on) return { root, contacts: [] } satisfies AcfInterlinkView.Contacts
-  return { root, contacts: yield* open.interlink.contacts(root) } satisfies AcfInterlinkView.Contacts
+  return {
+    root,
+    contacts: yield* open.interlink.contacts(root, { model: open.model }),
+  } satisfies AcfInterlinkView.Contacts
 }, Effect.scoped)
 
 /**
@@ -92,7 +95,7 @@ export const contacts = Effect.fn("InterlinkWindow.contacts")(function* (session
  * not built or booting, or its configuration turns Interlink off there. Runs in the caller's scope, which holds the
  * Location borrow until the read ends.
  */
-const gate = Effect.fnUntraced(function* (sessionID: Session.ID) {
+const gate = Effect.fnUntraced(function* (sessionID: Session.ID, model = false) {
   const sessions = yield* Session.Service
   const get = (id: Session.ID) =>
     sessions.get(id).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)))
@@ -108,7 +111,7 @@ const gate = Effect.fnUntraced(function* (sessionID: Session.ID) {
     })
   const root = yield* ancestor(session)
   const interlink = yield* AcfInterlink.Service
-  if (!interlink.enabled) return { root, interlink, get, on: false }
+  if (!interlink.enabled) return { root, interlink, get, on: false, model: false }
   const locations = yield* LocationServiceMap.Service
   // The native passive-borrow operation never constructs a cold Location. It may await an already-started boot.
   // A removed directory can fail an already-booting graph. Like a cold graph it supplies no readable setting here;
@@ -116,10 +119,21 @@ const gate = Effect.fnUntraced(function* (sessionID: Session.ID) {
   const context = yield* locations
     .contextEffectOption(LocationServiceMap.canonical(root.location))
     .pipe(Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())))
-  if (Option.isNone(context)) return { root, interlink, get, on: false }
-  const on = yield* Effect.gen(function* () {
+  if (Option.isNone(context)) return { root, interlink, get, on: false, model: false }
+  const flags = yield* Effect.gen(function* () {
     const config = yield* Config.Service
-    return InterlinkConfig.read(yield* config.entries()).on
+    const entries = yield* config.entries()
+    // Match the native Agent generation's last explicit flag, in this root's already-borrowed Location.
+    // The unchanged open-task read does not request this display projection; OFF keeps the c72 wire shape/query.
+    const enabled = model
+      ? entries.findLast(
+          (entry) => entry.type === "document" && entry.info.experimental?.acf_role_profiles !== undefined,
+        )
+      : undefined
+    return {
+      on: InterlinkConfig.read(entries).on,
+      model: enabled?.type === "document" && enabled.info.experimental?.acf_role_profiles === true,
+    }
   }).pipe(Effect.provideContext(context.value))
-  return { root, interlink, get, on }
+  return { root, interlink, get, ...flags }
 })

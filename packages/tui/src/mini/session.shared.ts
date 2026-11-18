@@ -16,6 +16,7 @@ type Turn = {
 }
 
 export type RunSession = {
+  agent?: string
   first: boolean
   turns: Turn[]
   model?: NonNullable<RunInput["model"]>
@@ -83,6 +84,7 @@ export async function resolveCurrentSession(
   const current = createSession(response.data.toReversed())
   return {
     ...current,
+    agent: session.agent,
     turns: current.turns.map((turn) => ({
       ...turn,
       provider: session.model?.providerID,

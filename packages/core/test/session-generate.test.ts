@@ -53,6 +53,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Tool } from "@opencode/core/tool"
+import { Permission } from "@opencode/core/permission"
 import { asc, eq } from "drizzle-orm"
 import { Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
@@ -119,19 +120,25 @@ const skills = Layer.mock(SkillInstructions.Service, { load: () => Effect.succee
 const references = Layer.mock(ReferenceInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
 const mcp = Layer.mock(McpInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
 const tools = Layer.mock(Tool.Service, {
-  snapshot: () =>
+  snapshot: (permissions = []) =>
     Effect.succeed({
       codeModeCatalog: {
-        tools: [
-          {
-            type: "tool",
-            name: "captured.lookup",
-            description: "Captured Code Mode catalog",
-            signature: "tools.captured.lookup(): Promise<string>",
-          },
-        ],
+        tools:
+          Permission.evaluate("lookup", "*", permissions).effect === "deny"
+            ? []
+            : [
+                {
+                  type: "tool",
+                  name: "captured.lookup",
+                  description: "Captured Code Mode catalog",
+                  signature: "tools.captured.lookup(): Promise<string>",
+                },
+              ],
       },
-      definitions: [ToolDefinition.make({ name: "lookup", description: "Lookup", inputSchema: { type: "object" } })],
+      definitions:
+        Permission.evaluate("lookup", "*", permissions).effect === "deny"
+          ? []
+          : [ToolDefinition.make({ name: "lookup", description: "Lookup", inputSchema: { type: "object" } })],
       execute: () => Effect.die(new Error("unused")),
     }),
   transform: () => Effect.die(new Error("unused")),
@@ -146,6 +153,7 @@ const it = testEffect(
       SessionProjector.node,
       SessionStore.node,
       Agent.node,
+      Tool.node,
       InstructionBuiltIns.node,
       SessionContext.node,
       PluginHooks.node,
@@ -216,6 +224,7 @@ const setup = Effect.gen(function* () {
   const instructionBuiltIns = yield* InstructionBuiltIns.Service
   const context = yield* SessionContext.Service
   const store = yield* SessionStore.Service
+  const registry = yield* Tool.Service
   yield* agents.transform((editor) =>
     editor.update(Agent.ID.make("build"), (agent) => {
       agent.mode = "primary"
@@ -247,12 +256,56 @@ const setup = Effect.gen(function* () {
         Effect.provide(
           Layer.mergeAll(
             Layer.succeed(SessionContext.Service, context),
+            Layer.succeed(Tool.Service, registry),
             Layer.mock(Plugin.Service, { awaitActivation: Effect.void }),
           ) as Layer.Layer<Instance.Services>,
         ),
     }),
   }
 })
+
+it.effect("generate compiles the actual operation model and rebuilds only its restricted callables", () =>
+  Effect.gen(function* () {
+    requests.length = 0
+    const { db, session, instances } = yield* setup
+    const agents = yield* Agent.Service
+    const raw = [
+      "COMMON GENERATE.",
+      "\\</acf-model>",
+      '<acf-model ids="test/selected">',
+      "SELECTED ONLY.",
+      "</acf-model>",
+      '<acf-model ids="test/generate-model">',
+      "GENERATE ONLY.",
+      "</acf-model>",
+    ].join("\n")
+    yield* agents.transform((editor) => {
+      Agent.profiles(editor, { enabled: true })
+      editor.update(Agent.defaultID, (agent) => {
+        agent.system = raw
+        agent.modelPermissions = { "test/generate-model": [{ action: "lookup", resource: "*", effect: "deny" }] }
+      })
+    })
+    yield* db
+      .update(SessionTable)
+      .set({ model: { providerID: Provider.ID.make("test"), id: ID.make("selected") } })
+      .where(eq(SessionTable.id, session.id))
+      .run()
+      .pipe(Effect.orDie)
+    const before = yield* durableState(db, session.id)
+    yield* SessionGenerate.generate({ session, prompt: "Temporary generation" }).pipe(
+      Effect.provideService(Instance.Service, instances),
+    )
+    expect(requests).toHaveLength(1)
+    const text = requests[0]!.system.map((part) => part.text).join("\n")
+    expect(text).toContain("COMMON GENERATE.\n</acf-model>\nGENERATE ONLY.")
+    expect(text).not.toContain("SELECTED ONLY.")
+    expect(text).not.toContain('<acf-model ids="test/')
+    expect(requests[0]!.tools).toEqual([])
+    expect((yield* agents.resolve(Agent.defaultID, { unfiltered: true }))?.system).toBe(raw)
+    expect(yield* durableState(db, session.id)).toEqual(before)
+  }),
+)
 
 it.effect(
   "generates from fresh settled Session context without durable mutation",

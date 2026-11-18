@@ -44,6 +44,7 @@ import { ACPError } from "./error"
 import { ACPReplay } from "./replay"
 import type { ACPSessions, Attached, SupportedMcpServer } from "./sessions"
 import type { ACPTurn } from "./turn"
+import { roleProfiles, savedAgentCommit } from "@opencode/client/saved-agent"
 
 const AuthMethodID = "opencode-login"
 
@@ -85,12 +86,18 @@ export function make(input: {
   }
 
   const select = Effect.fnUntraced(function* (attached: Attached, configId: string, value: string) {
-    const change = yield* resolveChange(
-      yield* input.catalog.get(attached.cwd),
-      yield* Ref.get(attached.selection),
-      configId,
-      value,
-    )
+    const catalog = yield* input.catalog.get(attached.cwd)
+    const current = yield* Ref.get(attached.selection)
+    const change = yield* resolveChange(catalog, current, configId, value)
+    if ("modeID" in change && roleProfiles(catalog.agents)) {
+      const plan = savedAgentCommit({
+        catalog: catalog.agents,
+        session: { agent: current.modeID, model: current.model },
+        agent: change.modeID,
+      })
+      // Re-picking the effective role is not a native agent switch/model reset. Use the already-read generation.
+      if (!plan.commit.agent) return
+    }
     yield* input.sessions.select(attached, change)
   })
 

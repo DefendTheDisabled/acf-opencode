@@ -5,6 +5,8 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Clock, Effect, Exit, FiberMap, Layer, Option } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
+import { Agent } from "../../agent.js"
+import { Model } from "../../model.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
 import { InstructionState } from "../instruction-state.js"
 import { SessionCompaction } from "../compaction.js"
@@ -28,7 +30,8 @@ import { DrainResult, Service, type Interface } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { llmClient } from "../../effect/app-node-platform.js"
-import { StepFailedError } from "../error.js"
+import { AgentNotFoundError, StepFailedError } from "../error.js"
+import { SessionRunnerModel } from "./model.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionRetrySettings } from "../retry-settings.js"
 import { SessionStep } from "./step.js"
@@ -67,6 +70,8 @@ const layer = Layer.effect(
     const lifecycle = yield* LocationLifecycle.Service
     const store = yield* SessionStore.Service
     const context = yield* SessionContext.Service
+    const agents = yield* Agent.Service
+    const models = yield* Model.Service
     const modelTransport = yield* SessionModelTransport.Service
     const database = yield* Database.Service
     const db = database.db
@@ -312,10 +317,72 @@ const layer = Layer.effect(
       }
     })
 
+    /** A native writer, not part of pure selection. A raced selector/map/move never receives this stale batch. */
+    const applyTransition = Effect.fn("SessionRunner.applyAgentTransition")(function* (
+      selected: SessionContext.Selection,
+    ) {
+      const previous = selected.transition
+      if (!previous) return true
+      const current = yield* store.get(selected.session.id)
+      if (
+        !current ||
+        current.agent !== previous.agent ||
+        current.model?.providerID !== previous.model?.providerID ||
+        current.model?.id !== previous.model?.id ||
+        current.model?.variant !== previous.model?.variant ||
+        current.location.directory !== selected.session.location.directory ||
+        current.location.workspaceID !== selected.session.location.workspaceID
+      )
+        return false
+      const latest = yield* agents.select(current.agent)
+      if (latest.id !== selected.agent.id || latest.info?.agentResolution !== selected.agent.info.agentResolution)
+        return false
+      const agent = [
+        SessionEvent.AgentSelected,
+        { sessionID: current.id, agent: selected.agent.id, previous: current.agent },
+      ] as const
+      if (current.model === undefined && selected.session.model !== undefined)
+        yield* bus.publishAll([
+          agent,
+          [
+            SessionEvent.ModelSelected,
+            { sessionID: current.id, model: selected.session.model, previous: current.model },
+          ],
+        ])
+      else yield* bus.publishAll([agent])
+      return true
+    })
+
+    const selectPrimary = Effect.fn("SessionRunner.selectPrimary")(function* (
+      sessionID: SessionSchema.ID,
+      repeated = false,
+    ): Effect.fn.Return<
+      SessionContext.Selection,
+      AgentNotFoundError | SessionRunnerModel.ModelUnavailableError | SessionRunnerModel.ModelNotSelectedError
+    > {
+      const selected = yield* context.select(sessionID)
+      if (!selected.transition) return selected
+      const ref = selected.session.model
+      if (!ref) return yield* new SessionRunnerModel.ModelNotSelectedError({ sessionID })
+      // Catalog metadata only: no serving resolution or SDK construction before the ordinary batch.
+      const available = yield* models.available()
+      if (!available.some((model) => model.providerID === ref.providerID && model.id === ref.id))
+        return yield* new SessionRunnerModel.ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id })
+      if (yield* applyTransition(selected)) return selected
+      if (repeated) {
+        yield* Effect.logWarning(
+          "Agent transition could not settle; deferring the stored selection until the next write-allowed preparation.",
+        ).pipe(Effect.annotateLogs({ sessionID }))
+        return selected
+      }
+      yield* plugins.awaitActivation
+      return yield* selectPrimary(sessionID, true)
+    })
+
     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (sessionID: SessionSchema.ID) {
       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
       yield* plugins.awaitActivation
-      const selected = yield* context.select(sessionID)
+      const selected = yield* selectPrimary(sessionID)
       // A blocked initial instruction baseline must leave admitted input pending.
       yield* InstructionState.prepare(db, bus, selected.instructions, sessionID)
       return selected
@@ -391,6 +458,9 @@ const layer = Layer.effect(
                   .pipe(Effect.orDie)) !== undefined
               // CP-ocp-075: resolve ONCE before any write. A reused response cannot acquire later rows ahead of it.
               if (!(reused && SessionNotice.policy(serving.served).requestOnly === "refuse")) {
+                // The new writer stays INSIDE the native barrier; a refused reused retry keeps stored identity behind.
+                // Serving is already validated once. Skip a raced plan without constructing another SDK.
+                yield* applyTransition(selection)
                 yield* SessionInbox.promoteNotices(db, bus, sessionID)
                 yield* InstructionState.prepare(db, bus, selection.instructions, sessionID)
               }
@@ -816,6 +886,8 @@ export const node = makeLocationNode({
   layer,
   deps: [
     Bus.node,
+    Agent.node,
+    Model.node,
     LocationLifecycle.node,
     llmClient,
     SessionContext.node,

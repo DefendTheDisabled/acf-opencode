@@ -25,6 +25,7 @@ export type QueueInput = {
   onAdmissionError?: (prompt: RunPrompt, error: unknown) => void | Promise<void>
   onNewSession?: () => void | Promise<void>
   onCompact?: () => void | Promise<void>
+  selectionProblem?: () => string | undefined
   admit: (prompt: RunPrompt, delivery: RunDelivery, signal: AbortSignal) => Promise<void>
   settle: () => Promise<void>
   run: (prompt: RunPrompt, signal: AbortSignal, admitted: () => void) => Promise<void>
@@ -250,6 +251,12 @@ export async function runPromptQueue(input: QueueInput): Promise<void> {
 
     if (prompt.mode !== "shell" && isExitCommand(prompt.text)) {
       input.footer.close()
+      return
+    }
+
+    const problem = !isNewCommand(prompt.text) && input.selectionProblem?.()
+    if (problem) {
+      emit({ type: "stream.patch", patch: { status: problem } }, { status: problem })
       return
     }
 

@@ -4,6 +4,7 @@ import path from "node:path"
 import { eq, sql } from "drizzle-orm"
 import { Effect, Option, Schema } from "effect"
 import { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import { ProfileAgent } from "./agent.js"
 import type { Tool } from "@opencode/schema/tool"
 import { Agent } from "../../agent.js"
 import { Database } from "../../database/database.js"
@@ -77,7 +78,7 @@ const stored = Effect.fn("ProfileIdentity.stored")(function* (sessionID: Session
 })
 
 /** Native catalog selection only: no provider construction, serving resolution, credential or package loading. */
-const selected = Effect.fn("ProfileIdentity.selected")(function* (agent: Agent.Info, models: Model.Interface) {
+export const selected = Effect.fn("ProfileIdentity.selected")(function* (agent: Agent.Info, models: Model.Interface) {
   const available = yield* models.available()
   const preferred =
     agent.model &&
@@ -103,9 +104,15 @@ export const read = Effect.fn("ProfileIdentity.read")(function* (sessionID: Sess
   const plugins = Option.getOrUndefined(yield* Effect.serviceOption(Plugin.Service))
   if (!agents || !plugins?.contextInventory?.().complete) return value.identity
   const agent = yield* agents.select(value.session.agent)
-  if (!agent.info) return yield* new SessionErrors.AgentNotFoundError({ sessionID, agent: agent.id })
+  if (!agent.info)
+    return yield* new SessionErrors.AgentNotFoundError({
+      sessionID,
+      agent: agent.id,
+      ...(agent.reason === undefined ? {} : { reason: agent.reason }),
+    })
   const models = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
-  const model = value.session.model ?? (models ? yield* selected(agent.info, models) : undefined)
+  const model =
+    value.session.model ?? agent.profile?.model ?? (models ? yield* selected(agent.info, models) : undefined)
   return {
     ...value.identity,
     agentID: agent.id,
@@ -115,9 +122,10 @@ export const read = Effect.fn("ProfileIdentity.read")(function* (sessionID: Sess
   } satisfies AcfAgentIdentity.Info
 })
 
-/** Native tool execute entry, before any ask/wait. Streamed is NOT completed: tools are still settling. */
-export const forCall = Effect.fn("ProfileIdentity.forCall")(function* (context: Tool.Context) {
-  const value = yield* stored(context.sessionID)
+/** Header only. Native accepted tool execution is the precondition; streamed alone is not authentication. */
+export const issuing = Effect.fn("ProfileIdentity.issuing")(function* (
+  context: Pick<Tool.Context, "sessionID" | "messageID" | "agent">,
+) {
   const database = yield* Database.Service
   const row = yield* database.db
     .select({
@@ -157,6 +165,13 @@ export const forCall = Effect.fn("ProfileIdentity.forCall")(function* (context: 
       sessionID: context.sessionID,
       message: "Missing or conflicting accepted issuing-assistant evidence",
     })
+  return { agent: evidence.agent, model: copy(evidence.model) }
+})
+
+/** Native tool execute entry, before any ask/wait. Streamed is NOT completed: tools are still settling. */
+export const forCall = Effect.fn("ProfileIdentity.forCall")(function* (context: Tool.Context) {
+  const value = yield* stored(context.sessionID)
+  const evidence = yield* issuing(context)
   const location = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
   const agents = Option.getOrUndefined(yield* Effect.serviceOption(Agent.Service))
   const agent =
@@ -181,10 +196,26 @@ const inspect = Effect.fn("ProfileIdentity.inspect")(function* (
   if (!plugins || !agents) return unavailable
   if (options.activate) yield* plugins.awaitActivation
   if (!plugins.contextInventory?.().complete) return unavailable
+  // Keep the native guarded read view: selecting an incompatible generation is an execution defect, not a read.
   const agent = yield* agents.get(agentID)
-  if (!agent) return yield* new CatalogError({ agent: agentID, message: `Agent not found: "${agentID}"` })
+  if (!agent) {
+    const selected = yield* agents
+      .select(agentID)
+      .pipe(
+        Effect.catchDefect((error) =>
+          error instanceof ProfileAgent.ConfigurationError ? Effect.succeed(undefined) : Effect.die(error),
+        ),
+      )
+    return yield* new CatalogError({ agent: agentID, message: selected?.reason ?? `Agent not found: "${agentID}"` })
+  }
+  // View, published map and pointer default are one get snapshot; never borrow a second generation's selection.
+  const resolution = Object.hasOwn(agent.agentResolution ?? {}, agentID) ? agent.agentResolution?.[agentID] : undefined
+  const profile =
+    resolution && "agent" in resolution
+      ? agent.modelProfiles?.find((entry) => entry.alias === resolution.profile)
+      : undefined
   const profiles = agent.modelProfiles ?? []
-  const declared = profiles[0]?.model ?? agent.model
+  const declared = profile?.model ?? profiles[0]?.model ?? agent.model
   const result: Extract<Catalog, { state: "ready" }> = {
     state: "ready",
     agent,
@@ -203,7 +234,7 @@ const inspect = Effect.fn("ProfileIdentity.inspect")(function* (
     })
   const models = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
   if (!models) return yield* new CatalogError({ agent: agentID, message: `Model catalog unavailable for ${agentID}` })
-  const choice = named?.model ?? profiles[0]?.model ?? (yield* selected(agent, models))
+  const choice = named?.model ?? profile?.model ?? profiles[0]?.model ?? (yield* selected(agent, models))
   if (!choice) return yield* new CatalogError({ agent: agentID, message: `No model is available for ${agentID}` })
   if (profiles.length && AcfAgentIdentity.profile(profiles, choice).state !== "known")
     return yield* new CatalogError({

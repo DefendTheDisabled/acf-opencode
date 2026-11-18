@@ -5,6 +5,8 @@ import { Provider } from "@opencode/schema/provider"
 import { Effect, Order } from "effect"
 import { builtinCommands, findModel, type Catalog } from "./catalog"
 import { ACPError } from "./error"
+import { resolveSavedAgent, roleProfiles } from "@opencode/client/saved-agent"
+import { preferredModel } from "@opencode/client/profile-selection"
 
 const DEFAULT_VARIANT_VALUE = "default"
 
@@ -16,12 +18,22 @@ export type Selection = {
 export type Change = { readonly model: Model.Ref } | { readonly modeID: Agent.ID }
 
 export function currentModel(catalog: Catalog, selection: Selection) {
-  return selection.model ?? catalog.defaultModel
+  if (selection.model) return selection.model
+  const saved = resolveSavedAgent({ catalog: catalog.agents, session: { agent: selection.modeID }, interlink: false })
+  const model = saved.state === "ready" ? saved.profile?.model : undefined
+  return model
+    ? {
+        providerID: Provider.ID.make(model.providerID),
+        id: Model.ID.make(model.id),
+        ...(model.variant === undefined ? {} : { variant: Model.VariantID.make(model.variant) }),
+      }
+    : catalog.defaultModel
 }
 
 export function configOptions(catalog: Catalog, selection: Selection): SessionConfigOption[] {
   const model = currentModel(catalog, selection)
   const variants = findModel(catalog.models, model)?.variants.map((variant) => variant.id) ?? []
+  const saved = resolveSavedAgent({ catalog: catalog.agents, session: { agent: selection.modeID }, interlink: false })
   return [
     {
       id: "model",
@@ -41,7 +53,9 @@ export function configOptions(catalog: Catalog, selection: Selection): SessionCo
             description: "Available effort levels for this model",
             category: "thought_level",
             type: "select",
-            currentValue: selectVariant(model.variant, variants),
+            currentValue: roleProfiles(catalog.agents)
+              ? (model.variant ?? DEFAULT_VARIANT_VALUE)
+              : selectVariant(model.variant, variants),
             options: [...new Set([...variants, DEFAULT_VARIANT_VALUE])].map((variant) => ({
               value: variant,
               name: variant
@@ -57,7 +71,7 @@ export function configOptions(catalog: Catalog, selection: Selection): SessionCo
       name: "Session Mode",
       category: "mode",
       type: "select",
-      currentValue: selection.modeID ?? catalog.defaultModeID,
+      currentValue: saved.state === "ready" ? saved.id : (selection.modeID ?? catalog.defaultModeID),
       options: catalog.modes.map((mode) => ({
         value: mode.id,
         name: mode.name,
@@ -83,7 +97,7 @@ export const resolveChange = Effect.fnUntraced(function* (
   const current = currentModel(catalog, selection)
   switch (configId) {
     case "model":
-      return { model: yield* requireModel(catalog, value, current) }
+      return { model: yield* requireModel(catalog, value, selection.model, selection.modeID) }
     case "effort": {
       const model = findModel(catalog.models, current)
       if (!model || (value !== DEFAULT_VARIANT_VALUE && !model.variants.some((variant) => variant.id === value)))
@@ -115,18 +129,55 @@ export function parseModelSelection(value: string, models: ReadonlyArray<Model.I
   return { providerID: Provider.ID.make(value.slice(0, providerEnd)), id: Model.ID.make(value.slice(providerEnd + 1)) }
 }
 
-const requireModel = Effect.fnUntraced(function* (catalog: Catalog, value: string, current: Model.Ref) {
+const requireModel = Effect.fnUntraced(function* (
+  catalog: Catalog,
+  value: string,
+  current: Model.Ref | undefined,
+  agentID?: Agent.ID,
+) {
   const selected = parseModelSelection(value, catalog.models)
+  const fallback = current ?? catalog.defaultModel
   const model = findModel(catalog.models, selected)
   if (!model) return yield* new ACPError.InvalidModelError({ providerId: selected.providerID, modelId: value })
   const selectedVariant = model.variants.find((variant) => variant.id === selected.variant)
   if (selected.variant && !selectedVariant) return yield* new ACPError.InvalidEffortError({ effort: selected.variant })
+  if (roleProfiles(catalog.agents)) {
+    if (selected.variant === undefined && current?.providerID === model.providerID && current.id === model.id)
+      return current
+    const saved = resolveSavedAgent({
+      catalog: catalog.agents,
+      session: { agent: agentID ?? catalog.defaultModeID },
+      interlink: false,
+    })
+    const agent =
+      saved.state === "ready"
+        ? saved.agent
+        : catalog.agents?.find((agent) => agent.id === (agentID ?? catalog.defaultModeID))
+    const preferred = yield* Effect.try({
+      try: () =>
+        preferredModel(agent, selected, {
+          fallback: fallback.providerID === model.providerID && fallback.id === model.id ? fallback.variant : undefined,
+          variants: model.variants.map((variant) => variant.id),
+        }),
+      catch: (cause) =>
+        new ACPError.InvalidRequestError({
+          message: cause instanceof Error ? cause.message : "Profile default unavailable",
+        }),
+    })
+    return {
+      providerID: model.providerID,
+      id: model.id,
+      ...(preferred.variant === undefined || (selected.variant === undefined && preferred.variant === "default")
+        ? {}
+        : { variant: Model.VariantID.make(preferred.variant) }),
+    } satisfies Model.Ref
+  }
   const variant =
     selectedVariant?.id ??
-    (current.providerID === model.providerID &&
-    current.id === model.id &&
-    (current.variant === DEFAULT_VARIANT_VALUE || model.variants.some((variant) => variant.id === current.variant))
-      ? current.variant
+    (fallback.providerID === model.providerID &&
+    fallback.id === model.id &&
+    (fallback.variant === DEFAULT_VARIANT_VALUE || model.variants.some((variant) => variant.id === fallback.variant))
+      ? fallback.variant
       : undefined)
   return { providerID: model.providerID, id: model.id, variant } satisfies Model.Ref
 })

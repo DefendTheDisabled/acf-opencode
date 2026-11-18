@@ -103,7 +103,7 @@ const refuse = (message: string): Decision => ({ type: "refuse", message })
 
 /** Resolve a call to a profiled target (§3.3 P1, P3–P7a). `existing` is an owned child already on this target. */
 export function resolve(input: {
-  readonly target: { readonly id: string; readonly profiles: ReadonlyArray<Profile> }
+  readonly target: { readonly id: string; readonly profiles: ReadonlyArray<Profile>; readonly default?: Profile }
   readonly named?: string
   readonly existing?: {
     readonly id: string
@@ -140,7 +140,7 @@ export function resolve(input: {
   const existing = input.existing
   // P1: a new child runs on the named profile or the first listed one.
   if (existing === undefined) {
-    const profile = named ?? profiles[0]
+    const profile = named ?? input.target.default ?? profiles[0]
     return {
       type: "select",
       alias: profile.alias,

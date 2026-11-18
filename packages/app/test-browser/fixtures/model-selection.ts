@@ -3,7 +3,14 @@ import { createRequire } from "node:module"
 import { createComponent, createRoot } from "solid-js"
 import { createStore } from "solid-js/store"
 import type { Agent } from "@/runtime/server/types"
+import type { AgentInfo } from "@opencode/client/promise"
 import type { ModelKey } from "@/providers/models/selection"
+import type {
+  ActiveComposerAdapter,
+  ComposerControls,
+  ComposerSession,
+  NewSessionComposerAdapter,
+} from "@/composer/adapter"
 import { ServerScope } from "@/runtime/server/scope"
 
 // Bun does not compile Solid JSX. Compile the real context provider with the
@@ -87,7 +94,8 @@ const { Persist } = await import("@/runtime/persistence/storage")
 
 const { createMemoryComposerState } = await import("@/composer/state")
 
-const { createComposerModelSelection } = await import("@/composer/selection")
+const { createComposerControls, createComposerModelSelection } = await import("@/composer/selection")
+const { createComposerSubmit } = await import("@/composer/submit")
 
 const cleanups: Array<() => void> = []
 
@@ -98,7 +106,9 @@ afterEach(() =>
     .forEach((dispose) => dispose()),
 )
 
-function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigModel; preferred?: string } = {}) {
+function fixture(
+  input: { session?: Commit; agents?: Array<Agent | AgentInfo>; config?: ConfigModel; preferred?: string } = {},
+) {
   const directory = `/selection-test/${crypto.randomUUID()}`
 
   // SAFETY: fixture transitions clear the route as well as selecting session IDs.
@@ -107,7 +117,7 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
     configLoaded: true,
     connection: "connected",
     route: { id: "ses_a" as string | undefined },
-    agents: input.agents ?? [agent("build"), agent("plan")],
+    agents: (input.agents ?? [agent("build"), agent("plan")]) as Array<Agent | AgentInfo> | undefined,
     config: input.config,
     sessions: Object.fromEntries([["ses_a", input.session]]),
     providers: [{ id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" }],
@@ -184,10 +194,11 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
       events.get(type)?.forEach((handler) => handler({ data: { sessionID } }))
     },
     configLoads,
-    mount(draft = false) {
+    mount(draft = false, controls = false) {
       active = result
       let local!: ReturnType<typeof useLocal>
       let composer: ReturnType<typeof createComposerModelSelection> | undefined
+      let ctl: ReturnType<typeof createComposerControls> | undefined
 
       const dispose = createRoot((dispose) => {
         createComponent(ModelsProvider, {
@@ -198,6 +209,7 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
                 local = useLocal()
 
                 if (draft) composer = createComposerModelSelection({ agent: local.agent.current })
+                if (controls) ctl = createComposerControls()
 
                 return null
               },
@@ -210,7 +222,7 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
 
       cleanups.push(dispose)
 
-      return { local, composer, dispose }
+      return { local, composer, controls: ctl, dispose }
     },
   }
 
@@ -228,6 +240,170 @@ function selection(local: ReturnType<typeof useLocal>) {
   }
 }
 
+function submission(f: ReturnType<typeof fixture>, controls: () => ComposerControls, text: string) {
+  const id = f.state.route.id
+  if (!id) throw new Error("This control requires a recorded saved session, not a new-session route")
+  const state = createMemoryComposerState({ prompt: text }).capture()
+  const calls: string[] = []
+  const notices: string[] = []
+  const sent = Promise.withResolvers<void>()
+  const session: ComposerSession = {
+    id,
+    directory: f.directory,
+    current: () => f.data.session.get(id),
+    admitted: () => false,
+    handoff: { set() {}, clear() {} },
+    api: {
+      switchAgent: async (value) => {
+        expect(value.agent).not.toBe("")
+        calls.push(`agent:${value.agent}`)
+      },
+      switchModel: async (value) => void calls.push(`model:${value.model.id}/${value.model.variant ?? "default"}`),
+      command: async () => {
+        calls.push("command")
+        sent.resolve()
+      },
+      shell: async () => void calls.push("shell"),
+      revert: { commit: async () => {} },
+    },
+    data: {
+      location: { command: { list: () => [{ name: "review" }] } },
+      session: {
+        setStatus() {},
+        prompt: async (value) => {
+          calls.push("admit")
+          await value.prepare?.()
+          calls.push(`prompt:${value.metadata?.agent}`)
+          sent.resolve()
+          return {
+            id: value.id ?? "msg_admitted",
+            sessionID: value.sessionID,
+            type: "user",
+            time: { created: 0 },
+            payload: { text: value.text },
+            delivery: value.delivery ?? "steer",
+          }
+        },
+      },
+    },
+  }
+  const adapter: ActiveComposerAdapter = {
+    kind: "active-session",
+    state,
+    controls,
+    ready: () => true,
+    working: () => false,
+    session: () => session,
+    interrupt: async () => void calls.push("interrupt"),
+    submitted() {},
+    setEditor() {},
+  }
+  const submit = createRoot((dispose) => {
+    cleanups.push(dispose)
+    return createComposerSubmit({
+      adapter,
+      mode: () => "normal",
+      commands: () => [{ name: "review" }],
+      editor: () => undefined,
+      queueScroll() {},
+      addToHistory() {},
+      removeFromHistory() {},
+      resetHistory() {},
+      setMode() {},
+      closePopover() {},
+      notify: {
+        missingSelection: () => void notices.push("missing"),
+        unqueueable: () => void notices.push("unqueueable"),
+        failed: (_kind, error) => void notices.push(String(error)),
+      },
+      comments: { capture: () => [], clear() {}, restore() {} },
+      clientCommand: (value) => (value.startsWith("/btw ") ? () => void calls.push("client-command") : undefined),
+    })
+  })
+  return { state, calls, notices, submit, sent: sent.promise }
+}
+
+for (const profiles of [false, true]) {
+  test.each(["ordinary draft", "/review saved draft"])(
+    `unknown catalog uses the native send hold, then profiles=${profiles}: %s`,
+    async (text) => {
+      const saved = durable("a", "high", "old")
+      const f = fixture({ session: saved })
+      const id = `ses_${crypto.randomUUID()}`
+      f.set("sessions", id, saved)
+      f.set("route", "id", id)
+      f.set("agents", undefined)
+      const mounted = f.mount(false, true)
+      if (!mounted.controls) throw new Error("Missing native composer controls")
+      expect(mounted.local.agent.resolution()).toEqual({ state: "native" })
+      expect(mounted.controls().agents.current).toBe("")
+      expect(mounted.controls().model.loading).toBe(true)
+      const value = submission(f, mounted.controls, text)
+      const pending = value.submit.submit(new Event("submit"))
+      expect(value.submit.held()).toBe(true)
+      expect(value.calls).toEqual([])
+      expect(value.notices).toEqual([])
+      expect(
+        value.state
+          .current()
+          .map((part) => ("content" in part ? part.content : ""))
+          .join(""),
+      ).toBe(text)
+      f.set("agents", [
+        { ...agent("build"), ...(profiles ? { roleProfiles: true } : {}) },
+        { ...agent("old"), mode: "subagent", hidden: true, ...(profiles ? { roleProfiles: true } : {}) },
+      ])
+      await pending
+      await value.sent
+      expect(value.submit.held()).toBe(false)
+      expect(value.notices).toEqual([])
+      expect(value.calls.filter((call) => call.startsWith("agent:"))).toEqual(profiles ? [] : ["agent:build"])
+      expect(value.calls.filter((call) => call === "command" || call.startsWith("prompt:"))).toEqual([
+        text.startsWith("/") ? "command" : `prompt:${profiles ? "old" : "build"}`,
+      ])
+      if (profiles) expect(value.calls.some((call) => call.startsWith("model:"))).toBe(false)
+    },
+  )
+}
+
+test.each(["blank", "client-command", "quote"] as const)(
+  "unknown catalog keeps native %s behavior without an empty-agent selection or a later replay",
+  async (kind) => {
+    const saved = durable("a", "high", "old")
+    const f = fixture({ session: saved })
+    const id = `ses_${crypto.randomUUID()}`
+    f.set("sessions", id, saved)
+    f.set("route", "id", id)
+    f.set("agents", undefined)
+    const mounted = f.mount(false, true)
+    if (!mounted.controls) throw new Error("Missing native composer controls")
+    const text = kind === "blank" ? "" : kind === "client-command" ? "/btw side question" : "keep this draft"
+    const value = submission(f, mounted.controls, text)
+    if (kind === "quote") {
+      value.state.context.add({ type: "quote", text: "Selected text", commentID: "quote", comment: "typed comment" })
+      const quote = value.state.context.items()[0]
+      expect(await value.submit.submitQuote(quote.key, "typed comment")).toBe(false)
+      expect(value.state.context.items()).toContainEqual(quote)
+      expect(
+        value.state
+          .current()
+          .map((part) => ("content" in part ? part.content : ""))
+          .join(""),
+      ).toBe(text)
+    } else await value.submit.submit(new Event("submit"))
+    expect(value.submit.held()).toBe(false)
+    expect(value.calls).toEqual(kind === "client-command" ? ["client-command"] : [])
+    // The quote's existing native missing-selection notice leaves its editor/context intact; it is not a new C5 toast.
+    expect(value.notices).toEqual(kind === "quote" ? ["missing"] : [])
+    f.set("agents", [
+      { ...agent("build"), roleProfiles: true },
+      { ...agent("old"), hidden: true, roleProfiles: true },
+    ])
+    await Promise.resolve()
+    expect(value.calls).toEqual(kind === "client-command" ? ["client-command"] : [])
+  },
+)
+
 test("restores durable agents even when the agent selector is hidden", () => {
   const f = fixture({ session: durable("b", "high", "plan") })
   f.set("visible", false)
@@ -235,6 +411,283 @@ test("restores durable agents even when the agent selector is hidden", () => {
   expect(local.agent.visible()).toBe(false)
   expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
 })
+
+test.each(["a", "c"])(
+  "web supersession keeps durable listed/off-list ref before display and skips implicit selection commits: %s",
+  async (id) => {
+    const pointer = { providerID: "provider", id: "b", variant: "high" }
+
+    const f = fixture({
+      session: durable(id, "low", "old"),
+      agents: [
+        {
+          id: "partner",
+          name: "Partner",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          request: { settings: {}, headers: {}, body: {} },
+          roleProfiles: true,
+          model: pointer,
+          modelProfiles: [
+            { alias: "preferred", model: pointer },
+            { alias: "older", model: { providerID: "provider", id: "a", variant: "high" } },
+          ],
+          agentResolution: { old: { agent: "partner", profile: "preferred" } },
+        },
+      ],
+    })
+
+    const sessionID = `ses_${crypto.randomUUID()}`
+    f.set("sessions", sessionID, durable(id, "low", "old"))
+    f.set("route", "id", sessionID)
+    const { local, controls } = f.mount(false, true)
+
+    if (!controls) throw new Error("Missing native composer controls")
+    expect(selection(local)).toEqual({ agent: "partner", model: id, variant: "low" })
+    local.agent.set("partner")
+    expect(selection(local)).toEqual({ agent: "partner", model: id, variant: "low" })
+    const implicit = submission(f, controls, "keep the draft and model")
+    await implicit.submit.submit(new Event("submit"))
+    await implicit.sent
+    expect(implicit.calls).toEqual(["admit", "prompt:partner"])
+    expect(implicit.notices).toEqual([])
+    local.model.set(key("b"))
+    expect(local.model.variant.current()).toBe("high")
+    const explicit = submission(f, controls, "commit a real model choice")
+    await explicit.submit.submit(new Event("submit"))
+    await explicit.sent
+    expect(explicit.calls).toEqual(["admit", "model:b/high", "prompt:partner"])
+  },
+)
+
+test("web pointer default fills only an absent model and retirement text stays the whole error body", async () => {
+  const reason = "Cannot resume this session: its Gemini model is no longer available. Start a new session."
+  const pointer = { providerID: "provider", id: "b", variant: "high" }
+
+  const f = fixture({
+    session: { agent: "old" },
+    agents: [
+      {
+        id: "partner",
+        name: "Partner",
+        mode: "primary",
+        hidden: false,
+        permissions: [],
+        request: { settings: {}, headers: {}, body: {} },
+        roleProfiles: true,
+        model: { providerID: "provider", id: "a", variant: "low" },
+        modelProfiles: [
+          { alias: "first", model: { providerID: "provider", id: "a", variant: "low" } },
+          { alias: "preferred", model: pointer },
+        ],
+        agentResolution: { old: { agent: "partner", profile: "preferred" }, gemini: { reason } },
+      },
+    ],
+  })
+
+  const { local, controls } = f.mount(false, true)
+
+  if (!controls) throw new Error("Missing native composer controls")
+  expect(selection(local)).toEqual({ agent: "partner", model: "b", variant: "high" })
+  f.set("sessions", "ses_a", { agent: "gemini" })
+  const failed = submission(f, controls, "do not lose this draft")
+  await failed.submit.submit(new Event("submit"))
+  expect(failed.calls).toEqual([])
+  expect(failed.notices).toEqual([`Error: ${reason}`])
+  expect(
+    failed.state
+      .current()
+      .map((part) => ("content" in part ? part.content : ""))
+      .join(""),
+  ).toBe("do not lose this draft")
+  local.agent.set("partner")
+  expect(local.agent.current()?.name).toBe("partner")
+})
+
+test("role catalog keeps hidden saved IDs; model writes are not agent choices and explicit agent.set still wins", () => {
+  const f = fixture({
+    session: durable("a", "retired-effort", "old"),
+    agents: [
+      { ...agent("build"), roleProfiles: true },
+      { ...agent("old"), roleProfiles: true, hidden: true, mode: "subagent" },
+    ],
+  })
+  const { local } = f.mount()
+  expect(selection(local)).toEqual({ agent: "old", model: "a", variant: "retired-effort" })
+  expect(local.agent.list().map((agent) => agent.name)).toEqual(["build"])
+  local.model.set(key("b"))
+  expect(local.agent.current()?.name).toBe("old")
+  local.agent.set("build")
+  expect(local.agent.current()?.name).toBe("build")
+})
+
+test("role catalog defaults non-first model effort in both native web choice adapters", () => {
+  const definition: Agent = {
+    ...agent("build", key("a")),
+    roleProfiles: true,
+    modelProfiles: [{ alias: "second", model: { providerID: "provider", id: "b", variant: "high" } }],
+  }
+  const f = fixture({ session: durable("a"), agents: [definition] })
+  const { local } = f.mount()
+  local.model.set(key("b"))
+  expect(local.model.variant.current()).toBe("high")
+  local.model.variant.set(undefined)
+  expect(local.model.variant.current()).toBeUndefined()
+  f.set("route", "id", undefined)
+  const draft = f.mount(true).composer!
+  draft.set(key("b"))
+  expect(draft.variant.current()).toBeUndefined() // saved explicit default beats the profile
+})
+
+test("profile-on unavailable durable model keeps its full retired effort reference", () => {
+  const f = fixture({
+    session: durable("removed", "retired-effort", "old"),
+    agents: [{ ...agent("old"), roleProfiles: true, hidden: true }],
+  })
+  const { local } = f.mount()
+  expect(local.model.key()).toEqual(key("removed"))
+  expect(local.model.current()).toBeUndefined()
+  expect(local.model.variant.current()).toBe("retired-effort")
+})
+
+test("profile-on native draft reference is not rewritten when its model leaves the catalog", () => {
+  const f = fixture({ agents: [{ ...agent("build"), roleProfiles: true }] })
+  f.set("route", "id", undefined)
+  f.prompt.model.set({ ...key("removed"), variant: "retired-effort" })
+  const selected = f.mount(true).composer!
+  expect(selected.key()).toEqual(key("removed"))
+  expect(selected.current()).toBeUndefined()
+  expect(selected.variant.current()).toBe("retired-effort")
+  expect(f.prompt.model.current()).toEqual({ ...key("removed"), variant: "retired-effort" })
+})
+
+test.each([false, true])(
+  "a colliding derived scalar is not explicit effort in the native default choice; draft adapter %p",
+  (draft) => {
+    const f = fixture({
+      agents: [
+        {
+          id: "build",
+          name: "Build",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          request: { settings: {}, headers: {}, body: {} },
+          roleProfiles: true,
+          model: { providerID: "provider", id: "a" },
+        },
+        {
+          id: "plan",
+          name: "Plan",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          request: { settings: {}, headers: {}, body: {} },
+          roleProfiles: true,
+          model: { providerID: "provider", id: "a", variant: "high" },
+          modelProfiles: [
+            { alias: "one", model: { providerID: "provider", id: "a", variant: "high" } },
+            { alias: "two", model: { providerID: "provider", id: "a", variant: "low" } },
+          ],
+        },
+      ],
+    })
+    f.set("route", "id", undefined)
+    const mounted = f.mount(draft)
+    mounted.local.agent.set("plan")
+    const selected = draft ? mounted.composer! : mounted.local.model
+    if (draft) selected.set(key("a"))
+    expect(mounted.local.agent.current()?.modelProfiles).toHaveLength(2)
+    expect(selected.error?.()).toContain("Ambiguous model profile")
+    selected.variant.set("low")
+    expect(selected.error?.()).toBeUndefined()
+    expect(selected.variant.current()).toBe("low")
+    selected.variant.set(undefined)
+    expect(selected.error?.()).toBeUndefined()
+    expect(selected.variant.current()).toBeUndefined()
+    f.set("sessions", "ses_a", durable("a", "high", "plan"))
+    f.set("route", "id", "ses_a")
+    expect(mounted.local.model.variant.current()).toBe("high")
+  },
+)
+
+test("native Agent.Info survives web projection with both the role signal and model profiles", () => {
+  const f = fixture({
+    session: durable("a", "high", "old"),
+    agents: [
+      {
+        id: "build",
+        name: "Build",
+        mode: "primary",
+        hidden: false,
+        permissions: [],
+        request: { settings: {}, headers: {}, body: {} },
+        roleProfiles: true,
+      },
+      {
+        id: "old",
+        name: "Old retained definition",
+        mode: "subagent",
+        hidden: true,
+        permissions: [],
+        request: { settings: {}, headers: {}, body: {} },
+        roleProfiles: true,
+        modelProfiles: [{ alias: "second", model: { providerID: "provider", id: "b", variant: "high" } }],
+      },
+    ],
+  })
+  const { local } = f.mount()
+  expect(local.agent.current()?.name).toBe("old")
+  local.model.set(key("b"))
+  expect(local.model.variant.current()).toBe("high")
+})
+
+test("missing/disabled role IDs remain recorded and do not resolve to build", () => {
+  const f = fixture({ session: durable("a", "high", "retired"), agents: [{ ...agent("build"), roleProfiles: true }] })
+  const { local } = f.mount()
+  expect(local.agent.current()).toBeUndefined()
+  expect(local.agent.resolution()).toEqual({ state: "blocked", id: "retired", reason: "agent-not-found" })
+  local.agent.set("build")
+  expect(local.agent.current()?.name).toBe("build")
+})
+
+test.each([false, true])(
+  "a persisted model-write actor snapshot is not explicit agent choice; native choices marker %p",
+  async (explicit) => {
+    const f = fixture({
+      session: durable("a", "high", "old"),
+      agents: [
+        { ...agent("build"), roleProfiles: true },
+        { ...agent("old"), roleProfiles: true, hidden: true },
+      ],
+    })
+    const target = Persist.serverWorkspace(ServerScope.local, f.directory, "model-selection")
+    localStorage.setItem(
+      `${target.storage}:${target.key}`,
+      JSON.stringify({
+        session: {
+          ses_a: {
+            agent: "build",
+            model: key("b"),
+            variant: "low",
+            ...(explicit ? { choices: { old: { model: key("a"), variant: "high" } } } : {}),
+          },
+        },
+      }),
+    )
+    const { local } = f.mount()
+    await local.model.ready.promise
+    expect(local.agent.current()?.name).toBe(explicit ? "build" : "old")
+    if (!explicit) {
+      local.model.trackSessionCommit("ses_a", { agent: "old", model: key("b"), variant: "low" })
+      f.set("sessions", "ses_a", durable("b", "low", "old"))
+      f.emit("session.model.selected")
+      f.set("sessions", "ses_a", durable("c", "high", "old"))
+      expect(local.model.current()?.id).toBe("c")
+    }
+  },
+)
 
 test("waits for initial configuration and reloads it after reconnecting", () => {
   const f = fixture({ config: "provider/b" })
@@ -505,3 +958,81 @@ test.each([1, -1] as const)("cycles %p from outside recents to the correct end a
   local.model.cycle(direction)
   expect(local.model.current()?.id).toBe(direction === 1 ? "b" : "c")
 })
+
+// Row 4 stage 3a (a6fee87a §6.2): at 12ad, with role profiles on, a new session's composer built its identity from an
+// empty session ID, which the Session ID schema refuses, so the controls threw and the first send never started. The
+// controls are built as the new-session adapter builds them (new-session/composer-adapter.ts:37-38).
+test.each([true, false])(
+  "a brand-new session's web composer keeps native labels and sends; profiles %p",
+  async (on) => {
+    const build = agent("build", key("a"))
+    const f = fixture({ agents: [on ? { ...build, roleProfiles: true } : build] })
+
+    f.set("route", "id", undefined)
+    active = f
+    let controls!: () => ComposerControls
+
+    const dispose = createRoot((dispose) => {
+      createComponent(ModelsProvider, {
+        directory: f.directory,
+        get children() {
+          return createComponent(LocalProvider, {
+            get children() {
+              const local = useLocal()
+              const model = createComposerModelSelection({ agent: () => local.agent.current() })
+              controls = createComposerControls({ model })
+
+              return null
+            },
+          })
+        },
+      })
+
+      return dispose
+    })
+
+    cleanups.push(dispose)
+    // The model control is the catalog's own label; no combined `agent:model` identity.
+    expect(controls().model.label).toMatchObject({ model: "Model a", provider: "Provider" })
+    expect(JSON.stringify(controls())).not.toContain("build:a")
+    expect(controls().agents.current).toBe("build")
+
+    const started: Parameters<NewSessionComposerAdapter["start"]>[0][] = []
+
+    const adapter: NewSessionComposerAdapter = {
+      kind: "new-session",
+      state: createMemoryComposerState({ prompt: "FIRST_SEND" }).capture(),
+      ready: () => true,
+      controls,
+      working: () => false,
+      submitted() {},
+      start: async (selection) => {
+        started.push(selection)
+
+        return undefined
+      },
+    }
+
+    const submit = createRoot((dispose) => {
+      cleanups.push(dispose)
+
+      return createComposerSubmit({
+        adapter,
+        mode: () => "normal",
+        commands: () => [],
+        editor: () => undefined,
+        queueScroll() {},
+        addToHistory() {},
+        removeFromHistory() {},
+        resetHistory() {},
+        setMode() {},
+        closePopover() {},
+        notify: { missingSelection() {}, unqueueable() {}, failed() {} },
+        comments: { capture: () => [], clear() {}, restore() {} },
+      })
+    })
+
+    await submit.submit(new Event("submit"))
+    expect(started).toMatchObject([{ agent: "build", model: key("a") }])
+  },
+)

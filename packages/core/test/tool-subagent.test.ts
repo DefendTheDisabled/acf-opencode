@@ -488,6 +488,67 @@ describe("SubagentTool", () => {
     ),
   )
 
+  it.live("the native subagent backstop preserves a stored full model across an equivalent legacy ID switch", () =>
+    Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+    ).pipe(
+      Effect.flatMap((dir) =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({
+            location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+            model: parentModel,
+          })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          const agents = yield* Agent.Service.pipe(Effect.provide(locations.get(parent.location)))
+          yield* agents.transform((editor) => {
+            editor.update(Agent.ID.make("reviewer"), (agent) => {
+              agent.modelProfiles = [
+                { alias: "first", model: childModel },
+                { alias: "next", model: parentModel },
+              ]
+            })
+            Agent.profiles(editor, { enabled: true, resolutions: { legacy: { superseded_by: "reviewer#next" } } })
+          })
+          expect((yield* agents.select(Agent.ID.make("legacy"))).profile?.model).toEqual(parentModel)
+          const child = yield* sessions.create({
+            parentID: parent.id,
+            agent: Agent.ID.make("legacy"),
+            model: overrideModel,
+          })
+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+          const progress: Tool.Metadata[] = []
+          // This fixture registers only SubagentTool, not the ACF delegation interceptor.
+          // In particular no model override can mask the native equivalent-ID backstop.
+          const settled = yield* executeTool(registry, {
+            sessionID: parent.id,
+            ...toolIdentity,
+            progress: (update) => Effect.sync(() => progress.push(update)),
+            call: {
+              type: "tool-call",
+              id: "call-native-legacy-resume",
+              name: SubagentTool.name,
+              input: {
+                agent: "legacy",
+                description: "resume",
+                prompt: "keep the stored selection",
+                sessionID: child.id,
+              },
+            },
+          })
+          expect(settled.status).toBe("completed")
+          expect(outputSessionID(settled.metadata)).toBe(child.id)
+          expect((yield* sessions.get(child.id)).agent).toBe(Agent.ID.make("reviewer"))
+          expect((yield* sessions.get(child.id)).model).toEqual(overrideModel)
+          expect(progress[0]).toMatchObject({ agent: "reviewer", model: overrideModel })
+          expect(settled.metadata).toMatchObject({ agent: "reviewer", model: overrideModel })
+        }),
+      ),
+    ),
+  )
+
   it.live("continues an existing child session", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),

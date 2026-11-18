@@ -2,6 +2,7 @@ export * as ConfigAgent from "./agent.js"
 
 import { Effect, Schema } from "effect"
 import { Permission } from "../permission.js"
+import { Agent } from "../agent.js"
 import { NonNegativeInt, optional, PositiveInt } from "../schema.js"
 import { ConfigModel } from "./model.js"
 import { ConfigProvider } from "./provider.js"
@@ -15,7 +16,7 @@ export const ModelProfile = Schema.Struct({ alias: ModelProfileAlias, model: Con
 // portable to the generated client contract.
 export const ModelProfiles = Schema.NonEmptyArray(ModelProfile).annotate({
   description:
-    "Ordered model profiles a caller selects by alias through the subagent tool's model_profile; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored.",
+    "Ordered target-owned model profiles selected by exact alias; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored. The subagent tool uses model_profile. With experimental.acf_role_profiles enabled, current identity matches provider and model ID, not variant. Repeated model keys are diagnosed without dropping the agent; their membership is unknown. A matching profile supplies the default effort when no explicit or saved effort wins. Existing child resume and variant governance is unchanged.",
 })
 
 export class Info extends Schema.Class<Info>("Config.Agent")({
@@ -33,6 +34,10 @@ export class Info extends Schema.Class<Info>("Config.Agent")({
   steps: PositiveInt.pipe(optional),
   disabled: Schema.Boolean.pipe(optional),
   permissions: Permission.Ruleset.pipe(optional),
+  model_permissions: Agent.ModelPermissions.pipe(optional).annotate({
+    description:
+      "Permission rules for exact configured providerID/modelID keys, without variant suffixes. Most rules remain per agent. Shared effective-agent resolution appends the actual operation model's rules after native plugin defaults and the agent's own rules, then native session rules; model rules never enter the user-global set. Final callable discovery and execution checks use the same model-resolved configured list. select stages callables with selected-model rules; a relevant different served model refreshes only that callable list. Skill/MCP guidance stays model-independent and may mention a tool the served model cannot call. Model-issued permission calls must forward their native tool source; its issuing model is validated before any ask, never inferred from later selection. Only a check whose action matches one of this agent's model rules (any model key/resource) requires executing-model context; without it the check refuses visibly. Otherwise use native evaluation. No programmatic model binding is supplied. Agents without model_permissions retain the native permission path with no extra issuing-row read. Entries do not make models selectable. Configuration refuses visibly when these declarations are present with experimental.acf_role_profiles off.",
+  }),
   model_profiles: ModelProfiles.pipe(optional),
   task_budget: NonNegativeInt.pipe(optional).annotate({
     description:
@@ -43,3 +48,27 @@ export class Info extends Schema.Class<Info>("Config.Agent")({
       "Interlink tasks and messages this agent may send per turn, overriding experimental.interlink.per_turn.",
   }),
 }) {}
+
+const text = Schema.String.check(Schema.isNonEmpty(), Schema.isTrimmed())
+
+export const Superseded = Schema.Struct({
+  superseded_by: text.annotate({
+    description:
+      "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Requires experimental.acf_role_profiles. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default.",
+  }),
+}).annotate({ identifier: "Config.AgentSuperseded" })
+
+export const Unavailable = Schema.Struct({
+  unavailable: text.annotate({
+    description: "Visible refusal for this retired ID; no runtime agent is created.",
+  }),
+}).annotate({ identifier: "Config.AgentUnavailable" })
+
+export const Retirement = Schema.Union([Superseded, Unavailable])
+export type Retirement = typeof Retirement.Type
+export const Entry = Schema.Union([Superseded, Unavailable, Info]).annotate({ identifier: "Config.AgentEntry" })
+export type Entry = typeof Entry.Type
+
+export function retired(entry: Entry): entry is Retirement {
+  return "superseded_by" in entry || "unavailable" in entry
+}

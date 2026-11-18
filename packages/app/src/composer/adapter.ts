@@ -7,14 +7,19 @@ import type { SessionMessageHandoff } from "@/session/handoff"
 import type { ComposerStateTarget } from "./submission-state"
 import type { createComposerSubmission } from "./submission-state"
 import type { ComposerModelLabel } from "./model-label"
+import type { SavedAgentEntry, SavedAgentResult, savedAgentCommit } from "@opencode/client/saved-agent"
 
 export type ComposerControls = {
   agents: {
-    available: { name: string; hidden?: boolean; mode: string }[]
+    available: ({ name: string; hidden?: boolean; mode: string; roleProfiles?: true } & Pick<
+      SavedAgentEntry,
+      "modelProfiles" | "agentResolution"
+    >)[]
     options: string[]
     current: string
     visible: boolean
     select: (name: string | undefined) => void
+    resolution?: SavedAgentResult<unknown>
   }
   model: {
     selection: ModelSelection
@@ -31,6 +36,8 @@ export type ComposerSelection = {
   agent: string
   model: { providerID: string; modelID: string }
   variant?: string
+  /** Captured pure decision, not a persisted model/agent intent or another catalog. */
+  commit?: ReturnType<typeof savedAgentCommit>["commit"]
 }
 
 export type ComposerDelivery = "steer" | "queue"
