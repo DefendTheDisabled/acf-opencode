@@ -485,6 +485,7 @@ test("web pointer default fills only an absent model and retirement text stays t
       },
     ],
   })
+
   const { local, controls } = f.mount(false, true)
 
   if (!controls) throw new Error("Missing native composer controls")
