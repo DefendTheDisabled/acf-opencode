@@ -102,6 +102,76 @@ test("an unsent draft in a session tab comes back when the next window opens tha
   }
 })
 
+test("deleting a session removes its draft from disk and keeps it out", async () => {
+  await using state = await tmpdir()
+  takeDraft(session.id)
+  try {
+    await using setup = await createAppFixture({
+      state: state.path,
+      width: 112,
+      height: 34,
+      config: { animations: false, tabs: { enabled: false } },
+      args: { sessionID: session.id },
+      fetch: sessionRoutes,
+    })
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("Earlier message"))
+    await setup.mockInput.typeText("about a deleted session")
+    await waitForSlots(state.path, (texts) => texts.includes("about a deleted session"))
+    setup.events.emit({
+      id: "evt_drafted_deleted",
+      created: 2,
+      type: "session.deleted",
+      durable: { aggregateID: session.id, seq: 1, version: 2 },
+      data: { sessionID: session.id },
+    })
+    await waitForSlots(state.path, (texts) => !texts.includes("about a deleted session"))
+    await setup.mockInput.typeText(" still typing")
+    await Bun.sleep(700)
+    expect((await slots(state.path)).map((slot) => slot.key)).not.toContain(session.id)
+  } finally {
+    takeDraft(session.id)
+  }
+})
+
+test("a home draft typed after /cd is kept for that folder, not the launch folder", async () => {
+  await using state = await tmpdir()
+  takeDraft(undefined)
+  const source = process.cwd()
+  const target = path.join(path.parse(source).root, "opencode-drafts-target")
+  await using setup = await createAppFixture({
+    state: state.path,
+    fetch: async (url) => {
+      const requested = url.searchParams.get("location[directory]") ?? source
+      const location = {
+        directory: requested,
+        project: { id: requested === target ? "target" : "source", directory: requested, canonical: requested },
+      }
+      if (url.pathname === "/api/location") return json(location)
+      if (url.pathname === "/api/agent")
+        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
+      if (url.pathname === "/api/model")
+        return json({ location, data: [{ id: "model", providerID: "provider", name: "Model", variants: [] }] })
+      return undefined
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("commands"))
+  await setup.mockInput.typeText(`/cd ${target}`)
+  await setup.renderOnce()
+  setup.mockInput.pressEscape()
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame((frame) => frame.includes(target) && !frame.includes("/cd "))
+  await setup.mockInput.typeText("draft for the target folder")
+  await waitForSlots(state.path, (texts) => texts.includes("draft for the target folder"))
+  expect((await slots(state.path)).find((slot) => slot.prompt.text === "draft for the target folder")?.key).toBe(
+    `home:${target}`,
+  )
+  setup.mockInput.pressKey("c", { ctrl: true })
+  await waitForSlots(state.path, (texts) => !texts.includes("draft for the target folder"))
+})
+
 test("submitting a draft removes it from disk, so a restart cannot bring the sent text back", async () => {
   await using state = await tmpdir()
   takeDraft(undefined)

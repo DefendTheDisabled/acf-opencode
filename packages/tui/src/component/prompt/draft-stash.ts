@@ -45,31 +45,32 @@ export function draftChanged(cleared: boolean) {
 }
 
 /**
- * Merges what a remounting composer gets back: the drafts other windows left on disk for this tab before this window
- * started (oldest first), then `draft`, this window's own stashed draft. Identical drafts appear once, as the latest
- * copy. With nothing on disk it returns `draft` unchanged, cursor included.
+ * What a mounting composer gets back: `draft`, this window's own stashed draft, else the newest draft other windows
+ * left on disk for this tab. Any other distinct drafts are returned as `stashed`, for the prompt stash rather than
+ * merged into one sendable message; exact copies collapse. `recovered` says something came from disk.
  */
-export function restoreDraft(sessionID: string | undefined, draft: DraftEntry | undefined, widthMethod: WidthMethod) {
-  const entries = [...(disk?.restore(sessionID) ?? []), ...(draft?.prompt.text ? [draft] : [])].filter(
+export function restoreDraft(sessionID: string | undefined, draft: DraftEntry | undefined) {
+  const recovered = disk?.restore(sessionID) ?? []
+  const entries = [...recovered, ...(draft?.prompt.text ? [draft] : [])].filter(
     (entry, index, all) =>
       all.findLastIndex((other) => JSON.stringify(other.prompt) === JSON.stringify(entry.prompt)) === index,
   )
-  if (entries.length <= 1) return entries[0] ?? draft
   return {
-    prompt: entries.map((entry) => entry.prompt).reduce((merged, next) => appendPrompt(merged, next, widthMethod)),
-    cursor: Infinity,
+    draft: entries.at(-1) ?? draft,
+    stashed: entries.slice(0, -1),
+    recovered: recovered.length > 0,
   }
 }
 
 /** This window's unsent drafts: the text in each mounted composer, then each stashed draft of an unmounted tab. */
 export function windowDrafts() {
-  const mounted = [...composers].map(([sessionID, composer]) => ({
-    sessionID,
-    entry: { prompt: composer.current, cursor: Infinity },
+  const mounted = [...composers].map((item) => ({
+    sessionID: item[0],
+    entry: { prompt: item[1].current, cursor: Infinity },
   }))
   const stashed = [...byTab]
-    .filter(([sessionID]) => !composers.has(sessionID))
-    .map(([sessionID, entry]) => ({ sessionID, entry }))
+    .filter((item) => !composers.has(item[0]))
+    .map((item) => ({ sessionID: item[0], entry: item[1] }))
   return [...mounted, ...stashed].filter((item) => item.entry.prompt.text)
 }
 
