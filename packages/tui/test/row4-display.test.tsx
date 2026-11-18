@@ -1,10 +1,16 @@
-import { expect, test } from "bun:test"
+import { beforeEach, expect, test } from "bun:test"
+import { takeDraft } from "../src/component/prompt/draft-stash"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
 import { json } from "./fixture/tui-client"
 
 // Row 4 stage 3a (a6fee87a §6): concise identity displays with role profiles on; without them every surface is native.
 // Model-free: the catalog and the transcript are injected over HTTP, as Core would publish them.
+
+beforeEach(() => {
+  // Each fixture is a fresh window, but test files share the native module's in-memory home slot.
+  takeDraft(undefined)
+})
 
 const located = (directory: string) => ({ directory, project: { id: "project", directory, canonical: directory } })
 
