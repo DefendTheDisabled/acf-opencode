@@ -5,7 +5,7 @@ import { Provider } from "@opencode/schema/provider"
 import { Effect, Order } from "effect"
 import { builtinCommands, findModel, type Catalog } from "./catalog"
 import { ACPError } from "./error"
-import { roleProfiles } from "@opencode/client/saved-agent"
+import { resolveSavedAgent, roleProfiles } from "@opencode/client/saved-agent"
 import { preferredModel } from "@opencode/client/profile-selection"
 
 const DEFAULT_VARIANT_VALUE = "default"
@@ -18,12 +18,22 @@ export type Selection = {
 export type Change = { readonly model: Model.Ref } | { readonly modeID: Agent.ID }
 
 export function currentModel(catalog: Catalog, selection: Selection) {
-  return selection.model ?? catalog.defaultModel
+  if (selection.model) return selection.model
+  const saved = resolveSavedAgent({ catalog: catalog.agents, session: { agent: selection.modeID }, interlink: false })
+  const model = saved.state === "ready" ? saved.profile?.model : undefined
+  return model
+    ? {
+        providerID: Provider.ID.make(model.providerID),
+        id: Model.ID.make(model.id),
+        ...(model.variant === undefined ? {} : { variant: Model.VariantID.make(model.variant) }),
+      }
+    : catalog.defaultModel
 }
 
 export function configOptions(catalog: Catalog, selection: Selection): SessionConfigOption[] {
   const model = currentModel(catalog, selection)
   const variants = findModel(catalog.models, model)?.variants.map((variant) => variant.id) ?? []
+  const saved = resolveSavedAgent({ catalog: catalog.agents, session: { agent: selection.modeID }, interlink: false })
   return [
     {
       id: "model",
@@ -61,7 +71,7 @@ export function configOptions(catalog: Catalog, selection: Selection): SessionCo
       name: "Session Mode",
       category: "mode",
       type: "select",
-      currentValue: selection.modeID ?? catalog.defaultModeID,
+      currentValue: saved.state === "ready" ? saved.id : (selection.modeID ?? catalog.defaultModeID),
       options: catalog.modes.map((mode) => ({
         value: mode.id,
         name: mode.name,
@@ -134,7 +144,15 @@ const requireModel = Effect.fnUntraced(function* (
   if (roleProfiles(catalog.agents)) {
     if (selected.variant === undefined && current?.providerID === model.providerID && current.id === model.id)
       return current
-    const agent = catalog.agents?.find((agent) => agent.id === (agentID ?? catalog.defaultModeID))
+    const saved = resolveSavedAgent({
+      catalog: catalog.agents,
+      session: { agent: agentID ?? catalog.defaultModeID },
+      interlink: false,
+    })
+    const agent =
+      saved.state === "ready"
+        ? saved.agent
+        : catalog.agents?.find((agent) => agent.id === (agentID ?? catalog.defaultModeID))
     const preferred = yield* Effect.try({
       try: () =>
         preferredModel(agent, selected, {

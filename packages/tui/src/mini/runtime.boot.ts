@@ -16,6 +16,7 @@ export type ModelInfo = {
 }
 
 export type SessionInfo = {
+  agent?: string
   first: boolean
   history: RunPrompt[]
   model?: NonNullable<RunInput["model"]>
@@ -66,6 +67,7 @@ export async function resolveSessionInfo(
 ): Promise<SessionInfo> {
   return resolveCurrentSession(sdk, sessionID, signal)
     .then((session) => ({
+      agent: session.agent,
       first: session.first,
       history: sessionHistory(session),
       model: session.model,

@@ -17,7 +17,13 @@ import { normalizeAgentList } from "@/runtime/server/global-sync/utils"
 import { useServerSDK } from "@/runtime/server/client"
 import { ScopedKey, type ServerScope } from "@/runtime/server/scope"
 import { useConfiguredModel } from "./configured"
-import { resolveSavedAgent, roleProfiles } from "@opencode/client/saved-agent"
+import {
+  resolveSavedAgent,
+  roleProfiles,
+  sameSavedAgent,
+  savedAgentCommit,
+  type SavedAgentModel,
+} from "@opencode/client/saved-agent"
 import { preferredModel, ProfileSelectionError } from "@opencode/client/profile-selection"
 
 const ModelKeySchema = Schema.Struct({
@@ -299,14 +305,24 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       const session = durable()
 
-      // Catalog availability must not replace a user's choice with a default on the next submission.
-      return (
-        scope()?.model ??
-        (session?.model && (!session.agent || session.agent === agent.current()?.name)
-          ? { providerID: session.model.providerID, modelID: session.model.id }
-          : undefined) ??
-        firstModel(() => agent.current()?.model, fallback)
-      )
+      const draft = scope()
+
+      const plan = savedAgentCommit({
+        catalog: catalog(),
+        session,
+        agent: agent.current()?.name,
+        model: draft?.model && {
+          providerID: draft.model.providerID,
+          id: draft.model.modelID,
+          variant: draft.variant ?? undefined,
+        },
+        modelChoice: draft?.model !== undefined,
+      })
+      // Canonical projection is not an agent choice; keep any durable full ref before consulting role defaults.
+
+      return plan.model
+        ? { providerID: plan.model.providerID, modelID: plan.model.id }
+        : firstModel(() => agent.current()?.model, fallback)
     })
 
     const current = createMemo(() => {
@@ -326,7 +342,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       if (draft?.model) return { model: draft.model, selected: draft.variant }
       const session = durable()
 
-      if (!session?.model || (draft?.agent && draft.agent !== session.agent)) return
+      if (!session?.model || (agentChoice(draft) && !sameSavedAgent(catalog(), agentChoice(draft), session.agent)))
+        return
 
       return {
         model: { providerID: session.model.providerID, modelID: session.model.id },
@@ -339,6 +356,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       if (!item || !model) return
       const global = configuredModel()
+      const resolved = agentResolution()
+      const pointer = resolved.state === "ready" ? resolved.profile?.model : undefined
+
+      if (pointer?.providerID === model.provider.id && pointer.id === model.id) return pointer.variant
 
       return (
         getConfiguredAgentVariant({
@@ -358,7 +379,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       if (draft?.model && (agent.roleProfiles() || validModel(draft.model))) return draft.variant
       const session = durable()
 
-      if (session?.agent && session.agent !== agent.current()?.name) return
+      if (session?.agent && !sameSavedAgent(catalog(), session.agent, agent.current()?.name)) return
       const value = session?.model
 
       if (value && (agent.roleProfiles() || validModel({ providerID: value.providerID, modelID: value.id })))
@@ -407,7 +428,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const pending = new Map<string, State>()
 
     const sameSelection = (a: State, b: State) =>
-      a.agent === b.agent &&
+      sameSavedAgent(catalog(), a.agent, b.agent) &&
       a.model?.providerID === b.model?.providerID &&
       a.model?.modelID === b.model?.modelID &&
       (a.variant ?? "default") === (b.variant ?? "default")
@@ -452,6 +473,15 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       key,
       preview,
       current,
+      commitPlan(agent: string, model: SavedAgentModel) {
+        return savedAgentCommit({
+          catalog: catalog(),
+          session: durable(),
+          agent,
+          model,
+          modelChoice: scope()?.model !== undefined,
+        })
+      },
       error() {
         try {
           resolveVariant()
@@ -647,5 +677,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   },
 })
 
-export type ModelSelection = Omit<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview" | "error"> &
-  Partial<Pick<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview" | "error">>
+export type ModelSelection = Omit<
+  ReturnType<typeof useLocal>["model"],
+  "trackSessionCommit" | "preview" | "error" | "commitPlan"
+> &
+  Partial<Pick<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview" | "error" | "commitPlan">>

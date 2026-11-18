@@ -162,6 +162,70 @@ test("same-model agent switches clear drafts without a model acknowledgment", as
   expect(setup.local.model.current()?.modelID).toBe("second")
 })
 
+test.each(["gpt-6.1-sol", "available-unlisted"])(
+  "supersession preserves the durable model before display or commits: %s",
+  async (id) => {
+    const preferred = { providerID: "provider", id: "gpt-6.2-sol", variant: "high" }
+    const role = {
+      ...agent("partner", preferred),
+      roleProfiles: true as const,
+      modelProfiles: [
+        { alias: "preferred", model: preferred },
+        { alias: "older", model: { providerID: "provider", id: "gpt-6.1-sol", variant: "high" } },
+      ],
+      agentResolution: { "partner-gpt": { agent: "partner", profile: "preferred" } },
+    }
+    await using setup = await renderLocal({
+      agents: [role],
+      models: [model(id, ["low", "high"]), model("gpt-6.2-sol", ["low", "high"])],
+      sessions: [session("ses_first", { providerID: "provider", id, variant: "low" }, "partner-gpt")],
+    })
+    await setup.data.session.sync("ses_first")
+    setup.route.navigate({ type: "session", sessionID: "ses_first" })
+    expect(setup.local.agent.current()?.id).toBe("partner")
+    expect(setup.local.model.selection()).toEqual({ providerID: "provider", modelID: id, variant: "low" })
+    setup.local.agent.set("partner")
+    const displayed = setup.local.model.selection()!
+    expect(displayed).toEqual({ providerID: "provider", modelID: id, variant: "low" })
+    expect(setup.local.model.commitPlan("ses_first", displayed, "partner").commit).toEqual({
+      agent: false,
+      model: false,
+    })
+    setup.local.model.select({ providerID: "provider", modelID: "gpt-6.2-sol" })
+    expect(setup.local.model.commitPlan("ses_first", setup.local.model.selection()!, "partner").commit).toEqual({
+      agent: false,
+      model: true,
+    })
+  },
+)
+
+test("TUI uses the pointer alias, not role first profile, only for an absent stored model", async () => {
+  const first = { providerID: "provider", id: "first", variant: "low" }
+  const pointer = { providerID: "provider", id: "second", variant: "high" }
+  await using setup = await renderLocal({
+    agents: [
+      {
+        ...agent("partner", first),
+        roleProfiles: true,
+        modelProfiles: [
+          { alias: "first", model: first },
+          { alias: "chosen", model: pointer },
+        ],
+        agentResolution: { old: { agent: "partner", profile: "chosen" } },
+      },
+    ],
+    models: [model("first", ["low", "high"]), model("second", ["low", "high"])],
+    sessions: [session("ses_first", undefined, "old")],
+  })
+  await setup.data.session.sync("ses_first")
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  expect(setup.local.model.selection()).toEqual({ providerID: "provider", modelID: "second", variant: "high" })
+  expect(setup.local.model.commitPlan("ses_first", setup.local.model.selection()!, "partner").commit).toEqual({
+    agent: false,
+    model: false,
+  })
+})
+
 async function publishSelection(
   setup: Awaited<ReturnType<typeof renderLocal>>,
   agent: string,

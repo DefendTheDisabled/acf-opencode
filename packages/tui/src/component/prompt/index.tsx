@@ -1303,16 +1303,18 @@ export function Prompt(props: PromptProps) {
     }
 
     const target = sessionID
+    const decision = local.model.commitPlan(target, selection, agent.id)
     const prepareAgent = async () => {
       if (!session) {
         await data.session.sync(target)
         session = data.session.get(target)
       }
-      if (session?.agent !== agent.id) {
+      if (decision.commit.agent && session?.agent !== agent.id) {
         await client.api.session.switchAgent({ sessionID: target, agent: agent.id })
       }
     }
     const commitModel = () => {
+      if (!decision.commit.model) return Promise.resolve()
       const model = { providerID: selection.providerID, id: selection.modelID, variant }
       const cancelCommit = local.model.trackSessionCommit(target, model, agent.id)
       return client.api.session.switchModel({ sessionID: target, model }).catch((error) => {

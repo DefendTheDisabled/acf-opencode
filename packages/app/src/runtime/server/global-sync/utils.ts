@@ -36,6 +36,7 @@ export function normalizeAgentList(input: AgentListOutput["data"] | Agent[]): Ag
     variant: agent.model?.variant,
     ...(agent.modelProfiles === undefined ? {} : { modelProfiles: agent.modelProfiles }),
     ...(agent.roleProfiles === undefined ? {} : { roleProfiles: agent.roleProfiles }),
+    ...(agent.agentResolution === undefined ? undefined : { agentResolution: agent.agentResolution }),
     prompt: agent.system,
     options: agent.request.settings,
     steps: agent.steps,

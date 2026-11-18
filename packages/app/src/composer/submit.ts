@@ -415,11 +415,14 @@ function currentSelection(input: ComposerSubmitInput): ComposerSelection | undef
   const agent = controls.agents.current
 
   if (!model || !agent) return
+  const variant = controls.model.selection.variant.current()
+  const plan = controls.model.selection.commitPlan?.(agent, { providerID: model.provider.id, id: model.id, variant })
 
   return {
-    agent,
+    agent: plan?.agent ?? agent,
     model: { modelID: model.id, providerID: model.provider.id },
-    variant: controls.model.selection.variant.current(),
+    variant,
+    ...(plan === undefined ? undefined : { commit: plan.commit }),
   }
 }
 
@@ -620,16 +623,18 @@ async function applySelection(
   track?: ModelSelection["trackSessionCommit"],
   beforeModel?: () => Promise<void>,
 ) {
-  const cancel = track?.(session.id, selection)
+  const cancel = selection.commit?.model === false ? undefined : track?.(session.id, selection)
 
   try {
     const current = session.current()
 
-    if (current?.agent !== selection.agent) {
+    if (selection.commit?.agent !== false && current?.agent !== selection.agent) {
       await session.api.switchAgent({ sessionID: session.id, agent: selection.agent })
     }
 
     await beforeModel?.()
+
+    if (selection.commit?.model === false) return
 
     // Skip an unchanged model so a send never waits on that request. An agent switch or a revert can move the
     // model, and cached SSE state may lag this client's earlier switch, which must also match.

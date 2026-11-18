@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { OpenCode } from "@opencode/client/promise"
 import { runInteractiveDeferredMode } from "../../src/mini/runtime"
 import type { LifecycleInput } from "../../src/mini/runtime.lifecycle"
+import type { createSessionTransport, SessionTransport, SessionTurnInput } from "../../src/mini/stream-v2.transport"
 import type { FooterEvent, MiniHost } from "../../src/mini/types"
 import { catalogModel, catalogProvider, stubCatalogLists } from "./fixture/catalog"
 import { createFooterApiFixture } from "./fixture/footer-api"
@@ -50,6 +51,269 @@ afterEach(() => {
 })
 
 describe("run interactive runtime", () => {
+  test.each(["agents-first", "agents-late"] as const)(
+    "an absent model shows the non-first pointer's full default, without native effort fill: %s",
+    async (order) => {
+      const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
+      const ui = createFooterApiFixture()
+      const history = defer<void>()
+      const catalog = defer<void>()
+      const models = defer<void>()
+      const sent = defer<void>()
+      const calls: SessionTurnInput[] = []
+      const first = { providerID: "test", id: "first", variant: "low" }
+      const pointer = { providerID: "test", id: "second", variant: "max" }
+      const rows = [
+        catalogModel({ id: "first", providerID: "test", variants: ["low", "max"] }),
+        catalogModel({ id: "second", providerID: "test", variants: ["low", "max"] }),
+      ]
+      const lists = stubCatalogLists(sdk, { providers: [catalogProvider("test", "Provider")], models: rows })
+      lists.model.mockImplementation(async () => {
+        await history.promise
+        if (order === "agents-first") await catalog.promise
+        return { location: { directory: "/tmp" }, data: rows } as never
+      })
+      lists.agent.mockImplementation(async () => {
+        if (order === "agents-late") await models.promise
+        return {
+          location: { directory: "/tmp" },
+          data: [
+            {
+              id: "partner",
+              mode: "primary",
+              hidden: false,
+              roleProfiles: true,
+              model: first,
+              modelProfiles: [
+                { alias: "first", model: first },
+                { alias: "preferred", model: pointer },
+              ],
+              agentResolution: { old: { agent: "partner", profile: "preferred" } },
+            },
+          ],
+        } as never
+      })
+      spyOn(sdk.session, "get").mockResolvedValue({ agent: "old" } as never)
+      spyOn(sdk.message, "list").mockResolvedValue({ data: [], cursor: {} } as never)
+      const event = ui.api.event.bind(ui.api)
+      ui.api.event = (next) => {
+        event(next)
+        if (next.type === "history") history.resolve()
+        if (next.type === "catalog") catalog.resolve()
+        if (next.type === "models") models.resolve()
+      }
+      const record = async (next: SessionTurnInput) => {
+        calls.push(next)
+        sent.resolve()
+      }
+      const transport: SessionTransport = {
+        runPromptTurn: record,
+        admitPromptTurn: record,
+        waitForIdle: async () => {},
+        interruptActiveTurn: async () => {},
+        selectSubagent() {},
+        replayOnResize: async () => false,
+        close: async () => {},
+      }
+      const task = runInteractiveDeferredMode(
+        {
+          host: host(),
+          sdk,
+          directory: "/tmp",
+          agent: undefined,
+          model: undefined,
+          variant: undefined,
+          files: [],
+          target: async () => ({
+            sessionID: "ses_pointer",
+            agent: "old",
+            model: undefined,
+            variant: undefined,
+            resume: true,
+            location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
+          }),
+        },
+        {
+          createRuntimeLifecycle: async () => ({
+            footer: ui.api,
+            onResize: () => () => {},
+            refreshTheme() {},
+            setTitle() {},
+            resetForReplay: async () => {},
+            close: async () => {},
+          }),
+          streamTransport: Promise.resolve({
+            createSessionTransport: async () => transport,
+            formatUnknownError: String,
+          }),
+        },
+      )
+      try {
+        await Promise.all([history.promise, catalog.promise, models.promise, ui.promptReady])
+        expect(ui.events.filter((item) => item.type === "model").at(-1)).toMatchObject({
+          selection: { providerID: "test", modelID: "second" },
+        })
+        expect(ui.events.filter((item) => item.type === "variants").at(-1)).toMatchObject({ current: "max" })
+        ui.submit("first pointer send")
+        await sent.promise
+        expect(calls[0]).toMatchObject({ agent: undefined, model: undefined, variant: undefined })
+      } finally {
+        ui.api.close()
+        await task
+      }
+    },
+  )
+  test.each([
+    { launch: false, read: true },
+    { launch: true, read: true },
+    { launch: true, read: false },
+  ])(
+    "Mini canonical acknowledgment keeps drafts and does not reassert a legacy ID; launch=$launch, native read=$read",
+    async (arm) => {
+      const launch = arm.launch
+      const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+      const ui = createFooterApiFixture()
+      const ready = defer<void>()
+      const turns = [defer<void>(), defer<void>(), defer<void>()]
+      const calls: SessionTurnInput[] = []
+      const selected = { providerID: "test", id: "gpt-6.1-sol", variant: "low" }
+      const preferred = { providerID: "test", id: "gpt-6.2-sol", variant: "high" }
+      const lists = stubCatalogLists(client, {
+        providers: [catalogProvider("test", "Provider")],
+        models: [
+          catalogModel({ id: selected.id, providerID: "test", variants: ["low", "high"] }),
+          catalogModel({ id: preferred.id, providerID: "test", variants: ["low", "high"] }),
+        ],
+      })
+      lists.model.mockImplementation(async () => {
+        await ready.promise
+        return {
+          location: { directory: "/tmp" },
+          data: [
+            catalogModel({ id: selected.id, providerID: "test", variants: ["low", "high"] }),
+            catalogModel({ id: preferred.id, providerID: "test", variants: ["low", "high"] }),
+          ],
+        } as never
+      })
+      const map = { old: { agent: "partner", profile: "preferred" } }
+      spyOn(client.agent, "list").mockResolvedValue({
+        location: { directory: "/tmp" },
+        data: ["partner", "other"].map((id) => ({
+          id,
+          name: id,
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          roleProfiles: true,
+          modelProfiles: [{ alias: "preferred", model: preferred }],
+          agentResolution: map,
+        })),
+      } as never)
+      const read = spyOn(client.session, "get")
+      if (arm.read) read.mockResolvedValue({ agent: "old", model: selected } as never)
+      if (!arm.read) read.mockRejectedValue(new Error("native session read unavailable"))
+      spyOn(client.message, "list").mockResolvedValue({ data: [], cursor: {} } as never)
+      const event = ui.api.event.bind(ui.api)
+      ui.api.event = (next) => {
+        event(next)
+        if (next.type === "catalog") ready.resolve()
+      }
+      let lifecycle!: LifecycleInput
+      let acknowledgment: Parameters<typeof createSessionTransport>[0]["onSelection"]
+      const transport: SessionTransport = {
+        runPromptTurn: async (next, admitted) => {
+          calls.push(next)
+          admitted?.()
+          turns[calls.length - 1]!.resolve()
+        },
+        admitPromptTurn: async (next) => {
+          calls.push(next)
+          turns[calls.length - 1]!.resolve()
+        },
+        waitForIdle: async () => {},
+        interruptActiveTurn: async () => {},
+        selectSubagent() {},
+        replayOnResize: async () => false,
+        close: async () => {},
+      }
+      const task = runInteractiveDeferredMode(
+        {
+          host: host(),
+          sdk: client,
+          directory: "/tmp",
+          agent: launch ? "other" : undefined,
+          model: launch ? { providerID: selected.providerID, modelID: selected.id } : undefined,
+          variant: launch ? selected.variant : undefined,
+          files: [],
+          target: async () => ({
+            sessionID: "ses_alias",
+            agent: launch ? "other" : "old",
+            model: { providerID: selected.providerID, modelID: selected.id },
+            variant: selected.variant,
+            resume: true,
+            location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
+          }),
+        },
+        {
+          createRuntimeLifecycle: async (input) => {
+            lifecycle = input
+            return {
+              footer: ui.api,
+              onResize: () => () => {},
+              refreshTheme() {},
+              setTitle() {},
+              resetForReplay: async () => {},
+              close: async () => {},
+            }
+          },
+          streamTransport: Promise.resolve({
+            createSessionTransport: async (input: Parameters<typeof createSessionTransport>[0]) => {
+              acknowledgment = input.onSelection
+              return transport
+            },
+            formatUnknownError: String,
+          }),
+        },
+      )
+      try {
+        await ready.promise
+        await ui.promptReady
+        ui.submit("first")
+        await turns[0]!.promise
+        expect(calls[0]).toMatchObject(
+          launch
+            ? { agent: "other", model: { providerID: "test", modelID: "gpt-6.1-sol" }, variant: "low" }
+            : { agent: undefined, model: undefined, variant: undefined },
+        )
+        expect(ui.events.filter((item) => item.type === "model").at(-1)).toMatchObject({
+          selection: { providerID: "test", modelID: "gpt-6.1-sol" },
+        })
+        if (launch) {
+          // The explicit other-agent draft has not been acknowledged; an unrelated model update must not replace it.
+          acknowledgment?.({ model: preferred })
+          lifecycle.onAgentSelect?.("partner")
+        }
+        acknowledgment?.({ agent: "partner" })
+        expect(ui.events.filter((item) => item.type === "agent").at(-1)).toEqual({ type: "agent", agent: "partner" })
+        ui.submit("second")
+        await turns[1]!.promise
+        expect(calls[1]).toMatchObject({
+          agent: "partner",
+          model: { providerID: "test", modelID: "gpt-6.1-sol" },
+          variant: "low",
+        })
+        lifecycle.onAgentSelect?.("other")
+        acknowledgment?.({ agent: "partner" })
+        expect(ui.events.filter((item) => item.type === "agent").at(-1)).toEqual({ type: "agent", agent: "other" })
+        ui.submit("third")
+        await turns[2]!.promise
+        expect(calls[2]?.agent).toBe("other")
+      } finally {
+        ui.api.close()
+        await task
+      }
+    },
+  )
   test.each([
     { variant: undefined, choice: false, saved: "high", explicit: undefined, expected: "high" },
     { variant: "retired-effort", choice: false, saved: "high", explicit: undefined, expected: "retired-effort" },

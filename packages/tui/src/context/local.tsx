@@ -28,7 +28,13 @@ import { usePermission } from "./permission"
 import { useLocation } from "./location"
 import { parse } from "../util/model"
 import { interlinkOn } from "../util/interlink"
-import { resolveSavedAgent, roleProfiles, savedAgentMessage } from "@opencode/client/saved-agent"
+import {
+  resolveSavedAgent,
+  roleProfiles,
+  sameSavedAgent,
+  savedAgentCommit,
+  savedAgentMessage,
+} from "@opencode/client/saved-agent"
 import { preferredModel, ProfileSelectionError, profileSelectionUnavailable } from "@opencode/client/profile-selection"
 
 export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
@@ -99,6 +105,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       return {
         resolution,
         roleProfiles: () => roleProfiles(catalog()),
+        catalog,
         list() {
           return agents()
         },
@@ -308,9 +315,19 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         const current = agent.current()
         if (!current) return
         const session = data.session.get(sessionID)
-        const selected =
-          selectionState.selectionBySessionAgent[sessionID]?.[current.id] ??
-          (!session?.agent || session.agent === current.id ? durableSelection(sessionID) : undefined)
+        const draft = selectionState.selectionBySessionAgent[sessionID]?.[current.id]
+        const plan = savedAgentCommit({
+          catalog: agent.catalog(),
+          session,
+          agent: current.id,
+          model: draft && { providerID: draft.providerID, id: draft.modelID, variant: draft.variant },
+          modelChoice: draft !== undefined,
+        })
+        const selected = plan.model && {
+          providerID: plan.model.providerID,
+          modelID: plan.model.id,
+          variant: agent.roleProfiles() ? plan.model.variant : normalizeModelVariant(plan.model.variant),
+        }
         if (selected) {
           if (agent.roleProfiles()) return selected
           const info = models()?.find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
@@ -339,7 +356,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         setSessionSelection(
           sessionID,
           current.id,
-          (!session?.agent || session.agent === current.id) &&
+          (!session?.agent || sameSavedAgent(agent.catalog(), session.agent, current.id)) &&
             durable &&
             selectionKey(durable) === selectionKey(selection)
             ? undefined
@@ -438,6 +455,15 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         current: currentModel,
         selection: currentSelection,
         error: () => selectionResult().error,
+        commitPlan(sessionID: string, selection: ModelSelection, agentID: string) {
+          return savedAgentCommit({
+            catalog: agent.catalog(),
+            session: data.session.get(sessionID),
+            agent: agentID,
+            model: { providerID: selection.providerID, id: selection.modelID, variant: selection.variant },
+            modelChoice: selectionState.selectionBySessionAgent[sessionID]?.[agentID] !== undefined,
+          })
+        },
         remember() {
           const current = agent.current()
           const selection = currentSelection()

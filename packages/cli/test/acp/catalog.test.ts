@@ -3,6 +3,67 @@ import { currentValue } from "./select-options"
 import { makeSession, rpcError, secondModel, startWire } from "./wire-fixture"
 
 describe("acp catalog and config options over the wire", () => {
+  test("ACP resolves the published alias without an eager commit; re-picking canonical mode is not a model reset", async () => {
+    await using acp = await startWire()
+    const pointer = { providerID: "test", id: secondModel.id, variant: "medium" }
+    const map = { old: { agent: "plan", profile: "preferred" } }
+    acp.server.catalog.agents = acp.server.catalog.agents.map((agent) => ({
+      ...agent,
+      roleProfiles: true as const,
+      agentResolution: map,
+    }))
+    Object.assign(acp.server.catalog.agents[1]!, { modelProfiles: [{ alias: "preferred", model: pointer }] })
+    acp.server.sessions.set(
+      "ses_alias",
+      makeSession("ses_alias", { agent: "old", model: { providerID: "test", id: "test-model", variant: "high" } }),
+    )
+    acp.server.sessions.set("ses_absent", makeSession("ses_absent", { agent: "old" }))
+    await acp.initialize()
+    const loaded = await acp.request("session/resume", { sessionId: "ses_alias", cwd: "/workspace", mcpServers: [] })
+    const absent = await acp.request("session/resume", { sessionId: "ses_absent", cwd: "/workspace", mcpServers: [] })
+    expect(currentValue(loaded, "mode")).toBe("plan")
+    expect(currentValue(loaded, "model")).toBe("test/test-model")
+    expect(currentValue(loaded, "effort")).toBe("high")
+    expect(currentValue(absent, "model")).toBe("test/second-model")
+    expect(currentValue(absent, "effort")).toBe("medium")
+    const paths = ["/api/plugin", "/api/model", "/api/model/default", "/api/agent", "/api/command"]
+    const count = () =>
+      paths.map(
+        (path) => acp.server.requests.filter((request) => request.method === "GET" && request.path === path).length,
+      )
+    // Non-vacuous baseline: both resumes already consumed this one complete cached catalog generation.
+    const before = count()
+    expect(before).toEqual([1, 1, 1, 1, 1])
+    await acp.request("session/set_mode", { sessionId: "ses_alias", modeId: "plan" })
+    expect(acp.server.selections).toEqual([])
+    expect(count()).toEqual(before)
+    const changed = await acp.request("session/set_config_option", {
+      sessionId: "ses_alias",
+      configId: "model",
+      value: "test/second-model",
+    })
+    expect(currentValue(changed, "effort")).toBe("medium")
+    expect(acp.server.selections).toEqual([{ sessionID: "ses_alias", model: pointer }])
+  })
+
+  test("ACP retirement map gives the exact clear reason, without selection or admission", async () => {
+    await using acp = await startWire()
+    const reason = "Cannot resume this session: its Gemini model is no longer available. Start a new session."
+    acp.server.catalog.agents = acp.server.catalog.agents.map((agent) => ({
+      ...agent,
+      roleProfiles: true as const,
+      agentResolution: { gemini: { reason } },
+    }))
+    acp.server.sessions.set("ses_gemini", makeSession("ses_gemini", { agent: "gemini" }))
+    await acp.initialize()
+    await acp.request("session/resume", { sessionId: "ses_gemini", cwd: "/workspace", mcpServers: [] })
+    const error = await rpcError(
+      acp.request("session/prompt", { sessionId: "ses_gemini", prompt: [{ type: "text", text: "retained input" }] }),
+    )
+    expect(error).toMatchObject({ code: -32602, message: `Invalid params: ${reason}` })
+    expect(acp.server.selections).toEqual([])
+    expect(acp.server.submissions).toEqual([])
+  })
   test("catalog signal preserves a hidden saved mode and supplies omitted effort over the existing ACP transport", async () => {
     await using acp = await startWire()
     acp.server.catalog.agents.forEach((agent) => Object.assign(agent, { roleProfiles: true }))

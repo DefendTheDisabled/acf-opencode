@@ -109,6 +109,7 @@ export type RunAgent = {
   hidden: boolean
   modelProfiles?: ProfileAgent["modelProfiles"]
   roleProfiles?: true
+  agentResolution?: ProfileAgent["agentResolution"]
 }
 
 export type RunReference = ReferenceListOutput["data"][number]

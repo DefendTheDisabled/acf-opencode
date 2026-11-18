@@ -102,6 +102,56 @@ function footer() {
   return createFooterApiFixture()
 }
 
+test("only native current-session selection events acknowledge Mini's remembered agent/model", async () => {
+  const events = feed()
+  const client = sdk({ streams: [events] })
+  const selected = defer<void>()
+  const patches: Array<{ agent?: string; model?: { providerID: string; id: string; variant?: string } }> = []
+  const task = createSessionTransport({
+    sdk: client,
+    sessionID: "ses_1",
+    thinking: false,
+    footer: footer().api,
+    onSelection: (patch) => {
+      patches.push(patch)
+      if (patch.model) selected.resolve()
+    },
+  })
+  events.push(connected())
+  const transport = await task
+  try {
+    events.push({
+      id: "evt_foreign_agent",
+      type: "session.agent.selected",
+      created: 1,
+      durable: durable("ses_other"),
+      data: { sessionID: "ses_other", agent: "foreign" },
+    })
+    events.push({
+      id: "evt_agent",
+      type: "session.agent.selected",
+      created: 2,
+      durable: durable("ses_1"),
+      data: { sessionID: "ses_1", agent: "partner" },
+    })
+    events.push({
+      id: "evt_model",
+      type: "session.model.selected",
+      created: 3,
+      durable: durable("ses_1"),
+      data: { sessionID: "ses_1", model: { providerID: "openai", id: "gpt-6.1-sol", variant: "max" } },
+    })
+    await selected.promise
+    expect(patches).toEqual([
+      { agent: "partner" },
+      { model: { providerID: "openai", id: "gpt-6.1-sol", variant: "max" } },
+    ])
+  } finally {
+    events.close()
+    await transport.close()
+  }
+})
+
 type SessionMessages = MessageListOutput["data"]
 
 const image = {

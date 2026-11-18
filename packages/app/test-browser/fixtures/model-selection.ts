@@ -412,6 +412,98 @@ test("restores durable agents even when the agent selector is hidden", () => {
   expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
 })
 
+test.each(["a", "c"])(
+  "web supersession keeps durable listed/off-list ref before display and skips implicit selection commits: %s",
+  async (id) => {
+    const pointer = { providerID: "provider", id: "b", variant: "high" }
+
+    const f = fixture({
+      session: durable(id, "low", "old"),
+      agents: [
+        {
+          id: "partner",
+          name: "Partner",
+          mode: "primary",
+          hidden: false,
+          permissions: [],
+          request: { settings: {}, headers: {}, body: {} },
+          roleProfiles: true,
+          model: pointer,
+          modelProfiles: [
+            { alias: "preferred", model: pointer },
+            { alias: "older", model: { providerID: "provider", id: "a", variant: "high" } },
+          ],
+          agentResolution: { old: { agent: "partner", profile: "preferred" } },
+        },
+      ],
+    })
+
+    const sessionID = `ses_${crypto.randomUUID()}`
+    f.set("sessions", sessionID, durable(id, "low", "old"))
+    f.set("route", "id", sessionID)
+    const { local, controls } = f.mount(false, true)
+
+    if (!controls) throw new Error("Missing native composer controls")
+    expect(selection(local)).toEqual({ agent: "partner", model: id, variant: "low" })
+    local.agent.set("partner")
+    expect(selection(local)).toEqual({ agent: "partner", model: id, variant: "low" })
+    const implicit = submission(f, controls, "keep the draft and model")
+    await implicit.submit.submit(new Event("submit"))
+    await implicit.sent
+    expect(implicit.calls).toEqual(["admit", "prompt:partner"])
+    expect(implicit.notices).toEqual([])
+    local.model.set(key("b"))
+    expect(local.model.variant.current()).toBe("high")
+    const explicit = submission(f, controls, "commit a real model choice")
+    await explicit.submit.submit(new Event("submit"))
+    await explicit.sent
+    expect(explicit.calls).toEqual(["admit", "model:b/high", "prompt:partner"])
+  },
+)
+
+test("web pointer default fills only an absent model and retirement text stays the whole error body", async () => {
+  const reason = "Cannot resume this session: its Gemini model is no longer available. Start a new session."
+  const pointer = { providerID: "provider", id: "b", variant: "high" }
+
+  const f = fixture({
+    session: { agent: "old" },
+    agents: [
+      {
+        id: "partner",
+        name: "Partner",
+        mode: "primary",
+        hidden: false,
+        permissions: [],
+        request: { settings: {}, headers: {}, body: {} },
+        roleProfiles: true,
+        model: { providerID: "provider", id: "a", variant: "low" },
+        modelProfiles: [
+          { alias: "first", model: { providerID: "provider", id: "a", variant: "low" } },
+          { alias: "preferred", model: pointer },
+        ],
+        agentResolution: { old: { agent: "partner", profile: "preferred" }, gemini: { reason } },
+      },
+    ],
+  })
+  const { local, controls } = f.mount(false, true)
+
+  if (!controls) throw new Error("Missing native composer controls")
+  expect(selection(local)).toEqual({ agent: "partner", model: "b", variant: "high" })
+  f.set("sessions", "ses_a", { agent: "gemini" })
+  const failed = submission(f, controls, "do not lose this draft")
+  await failed.submit.submit(new Event("submit"))
+  expect(failed.calls).toEqual([])
+  expect(failed.notices).toEqual([`Error: ${reason}`])
+  expect(
+    failed.state
+      .current()
+      .map((part) => ("content" in part ? part.content : ""))
+      .join(""),
+  ).toBe("do not lose this draft")
+  local.agent.set("partner")
+  expect(local.agent.current()?.name).toBe("partner")
+})
+
 test("role catalog keeps hidden saved IDs; model writes are not agent choices and explicit agent.set still wins", () => {
   const f = fixture({
     session: durable("a", "retired-effort", "old"),

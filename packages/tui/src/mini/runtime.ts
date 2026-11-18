@@ -23,7 +23,13 @@ import {
 } from "./runtime.boot"
 import { createRuntimeLifecycle } from "./runtime.lifecycle"
 import { cycleVariant, formatModelLabel, resolveVariant } from "./variant.shared"
-import { resolveSavedAgent, roleProfiles, savedAgentMessage } from "@opencode/client/saved-agent"
+import {
+  resolveSavedAgent,
+  roleProfiles,
+  sameSavedAgent,
+  savedAgentCommit,
+  savedAgentMessage,
+} from "@opencode/client/saved-agent"
 import { preferredModel, ProfileSelectionError } from "@opencode/client/profile-selection"
 import { verbosityPreset } from "./verbosity"
 import type {
@@ -131,6 +137,7 @@ type RuntimeState = {
   location: LocationRef
   switching?: Promise<void>
   selectionError?: string
+  modelChoice?: true
   demo?: RunDemo
   selectSubagent?: (sessionID: string | undefined) => void
   session?: Promise<void>
@@ -210,6 +217,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     history: [] as RunPrompt[],
     model: undefined as RunInput["model"],
     variant: undefined as string | undefined,
+    agent: undefined as string | undefined,
     preference: undefined as string | undefined,
     resume: undefined as boolean | undefined,
   }
@@ -227,6 +235,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     history: [...session.history],
     localRows: [],
     agent: ctx.agent,
+    modelChoice: ctx.model !== undefined || ctx.variant !== undefined ? true : undefined,
     location: ctx.location,
   }
   const selectionProblem = () => {
@@ -322,6 +331,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
       if (!state.model) state.model = model
       state.activeVariant = cycleVariant(state.activeVariant, state.variants)
+      state.modelChoice = true
       session.preference = state.activeVariant ?? "default"
       state.selectionError = undefined
       if (roleProfiles(state.agents)) state.switching = undefined
@@ -343,6 +353,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
 
       state.model = model
+      state.modelChoice = true
       state.selectionError = undefined
       state.activeVariant = undefined
       state.variants = variantsFor(state.providers, model)
@@ -357,7 +368,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
             return
           }
 
-          const agent = state.agents?.find((agent) => agent.id === state.agent)
+          const resolved = resolveSavedAgent({
+            catalog: state.agents,
+            session: { agent: state.agent },
+            interlink: false,
+          })
+          const agent =
+            resolved.state === "ready" ? resolved.agent : state.agents?.find((agent) => agent.id === state.agent)
           state.activeVariant =
             roleProfiles(state.agents) && agent
               ? resolveVariant(
@@ -411,6 +428,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
       if (!state.model) state.model = model
       state.activeVariant = variant
+      state.modelChoice = true
       session.preference = variant ?? "default"
       state.selectionError = undefined
       if (roleProfiles(state.agents)) state.switching = undefined
@@ -524,6 +542,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         state.agent = next.agent
         state.location = next.location
         state.model = next.model
+        // A resume launch override is a view/intent, never evidence that the durable selection already matches it.
+        Object.assign(
+          session,
+          next.resume && (ctx.agent !== undefined || ctx.model !== undefined || ctx.variant !== undefined)
+            ? { agent: undefined, model: undefined, variant: undefined }
+            : { agent: next.agent, model: next.model, variant: next.variant },
+        )
         state.activeVariant =
           ctx.variant === undefined ? next.variant : resolveVariant(ctx.variant, undefined, undefined, [])
         footer.event({ type: "agent", agent: state.agent })
@@ -532,8 +557,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         if (footer.isClosed || runtimeController.signal.aborted) return
         session.first = resumed.first
         session.history = resumed.history
-        session.model = resumed.model
-        session.variant = resumed.variant
+        // The existing session read, not the launch-prepared selection, is the durable comparison baseline.
+        // Failed reads have no agent property; they never promote an explicit launch override into durable facts.
+        if (Object.hasOwn(resumed, "agent")) {
+          session.agent = resumed.agent
+          session.model = resumed.model
+          session.variant = resumed.variant
+        }
         state.shown = !resumed.first
         state.history = [...resumed.history]
         state.model = next.model ?? resumed.model
@@ -685,6 +715,30 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   ) {
     if (!currentClient(attempt)) return
     state.providers = info.providers
+    const projection = savedAgentCommit({
+      catalog: state.agents,
+      session: {
+        agent: session.agent,
+        model: session.model && {
+          providerID: session.model.providerID,
+          id: session.model.modelID,
+          variant: session.variant,
+        },
+      },
+      agent: state.agent,
+      modelChoice: state.modelChoice,
+      model: state.model && {
+        providerID: state.model.providerID,
+        id: state.model.modelID,
+        variant: state.activeVariant,
+      },
+    })
+    // An alias default is a view, never a caller-explicit model. Keep the durable absent-model fact for preparation.
+    const pointer = projection.implicit && !session.model && !state.modelChoice ? projection.model : undefined
+    if (pointer) {
+      state.model = { providerID: pointer.providerID, modelID: pointer.id }
+      state.activeVariant = pointer.variant
+    }
     const model = state.model ?? state.defaultModel
     state.variants = variantsFor(state.providers, model)
     const profiles = roleProfiles(state.agents)
@@ -697,7 +751,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         : session.resume !== undefined && session.model === undefined && state.model === undefined)
     // Native active effort already came from an explicit/saved choice, not Agent.Info's derived scalar.
     if (choice && model && state.activeVariant === undefined) {
-      const agent = state.agents?.find((agent) => agent.id === state.agent)
+      const resolved = resolveSavedAgent({ catalog: state.agents, session: { agent: state.agent }, interlink: false })
+      const agent =
+        resolved.state === "ready" ? resolved.agent : state.agents?.find((agent) => agent.id === state.agent)
       try {
         state.selectionError = undefined
         state.activeVariant = agent
@@ -719,7 +775,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
     }
     // A resumed selection with no stored/current effort uses native fill even if its profile catalog won the race.
-    if (!profiles || (boot && session.resume && !choice && current === undefined))
+    if (!profiles || (boot && session.resume && !choice && current === undefined && !pointer))
       state.activeVariant = boot
         ? resolveVariant(ctx.variant, current, saved, state.variants)
         : current && !state.variants.includes(current)
@@ -909,6 +965,30 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         replayLimit: input.replayLimit,
         footer,
         onCommit: rememberLocal,
+        onSelection: (patch) => {
+          if (!roleProfiles(state.agents)) return
+          if (patch.agent !== undefined) {
+            // An acknowledgment replaces remembered native identity, not a different, still-uncommitted picker draft.
+            if (state.agent === session.agent || sameSavedAgent(state.agents, state.agent, patch.agent))
+              state.agent = patch.agent
+            session.agent = patch.agent
+            footer.event({ type: "agent", agent: state.agent })
+          }
+          if (patch.model !== undefined) {
+            const matches =
+              state.model?.providerID === patch.model.providerID &&
+              state.model.modelID === patch.model.id &&
+              (state.activeVariant ?? "default") === (patch.model.variant ?? "default")
+            session.model = { providerID: patch.model.providerID, modelID: patch.model.id }
+            session.variant = patch.model.variant
+            if (!state.modelChoice || matches) {
+              state.model = session.model
+              state.activeVariant = patch.model.variant
+              state.modelChoice = undefined
+              applyModelInfo({ providers: state.providers }, state.activeVariant, clientAttempt())
+            }
+          }
+        },
         onSessionTitle: (title) => {
           state.sessionTitle = title
           shell.setTitle(title)
@@ -978,6 +1058,56 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     footer.append(commit)
   }
 
+  const turnSelection = () => {
+    const native = { agent: state.agent, model: state.model, variant: state.activeVariant }
+    if (!roleProfiles(state.agents)) return native
+    const model = state.model && {
+      providerID: state.model.providerID,
+      id: state.model.modelID,
+      variant: state.activeVariant,
+    }
+    // On the durable-model resume arm, only native saved preference can fill an absent effort without picker intent:
+    // profile defaults require an absent model or an explicit choice; pointer projection also requires absent model.
+    const nativeFill =
+      session.resume &&
+      ctx.model === undefined &&
+      ctx.variant === undefined &&
+      !state.modelChoice &&
+      session.model &&
+      session.variant === undefined &&
+      session.preference !== undefined &&
+      state.activeVariant !== undefined &&
+      state.activeVariant === resolveVariant(undefined, undefined, session.preference, state.variants)
+        ? model
+        : undefined
+    const plan = savedAgentCommit({
+      catalog: state.agents,
+      session: {
+        agent: session.agent,
+        model: session.model && {
+          providerID: session.model.providerID,
+          id: session.model.modelID,
+          variant: session.variant,
+        },
+      },
+      agent: state.agent,
+      model,
+      modelChoice: state.modelChoice,
+      nativeFill,
+    })
+    // Same full-ref native switches emit no acknowledgment. End already-satisfied intent here as well as on ACK.
+    state.modelChoice = plan.modelChoice ? true : undefined
+    // Preserve non-implicit Mini behavior, including native effort fill and exact canonical no-op requests.
+    if (!plan.implicit) return { ...native, agent: plan.agent }
+    return {
+      agent: undefined,
+      // Consume the checked full ref, not an independently derived role default or the unchecked view.
+      model:
+        plan.commit.model && plan.model ? { providerID: plan.model.providerID, modelID: plan.model.id } : undefined,
+      variant: plan.commit.model ? plan.model?.variant : undefined,
+    }
+  }
+
   const runQueue = async () => {
     await firstPaint
     if (footer.isClosed) return
@@ -1019,9 +1149,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         const next = await ensureStream()
         await next.handle.admitPromptTurn(
           {
-            agent: state.agent,
-            model: state.model,
-            variant: state.activeVariant,
+            ...turnSelection(),
             prompt,
             files: input.files,
             includeFiles: false,
@@ -1070,9 +1198,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
               state.sessionTitle = created.sessionTitle
               shell.setTitle(state.sessionTitle)
               state.agent = created.agent ?? state.agent
+              session.agent = state.agent
               state.location = created.location
               state.model = created.model
+              session.model = created.model
               state.activeVariant = created.variant
+              session.variant = created.variant
+              state.modelChoice = undefined
               footer.event({ type: "agent", agent: state.agent })
               state.history = []
               state.localRows = []
@@ -1141,9 +1273,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
           const next = await ensureStream()
           await next.handle.runPromptTurn(
             {
-              agent: state.agent,
-              model: state.model,
-              variant: state.activeVariant,
+              ...turnSelection(),
               prompt,
               files: input.files,
               includeFiles,

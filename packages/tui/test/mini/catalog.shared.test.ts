@@ -43,6 +43,28 @@ describe("run catalog shared", () => {
       expect(agents[1].modelProfiles?.[0].model.variant).toBe("high")
     }
   })
+  test("one Mini list projection retains the same resolution snapshot with the profile rows", async () => {
+    const map = { old: { agent: "partner", profile: "preferred" } }
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const list = spyOn(client.agent, "list").mockResolvedValue({
+      location: { directory: "/tmp" },
+      data: [
+        {
+          id: "partner",
+          name: "Partner",
+          mode: "primary",
+          hidden: false,
+          roleProfiles: true,
+          modelProfiles: [{ alias: "preferred", model: { providerID: "openai", id: "gpt-6.2-sol", variant: "max" } }],
+          agentResolution: map,
+        },
+      ],
+    } as never)
+    const agents = await loadRunAgents(client, { directory: "/tmp" })
+    expect(list).toHaveBeenCalledTimes(1)
+    expect(agents[0]?.agentResolution).toBe(map)
+    expect(resolveRunAgent(agents, "old")?.id).toBe("partner")
+  })
   test("loads visible project references from the current reference catalog", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
     const list = spyOn(client.reference, "list").mockImplementation(

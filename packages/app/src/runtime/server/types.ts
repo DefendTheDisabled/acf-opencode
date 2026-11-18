@@ -40,6 +40,7 @@ export type Agent = {
   variant?: string
   modelProfiles?: ProfileAgent["modelProfiles"]
   roleProfiles?: true
+  agentResolution?: ProfileAgent["agentResolution"]
   prompt?: string
   options: Record<string, unknown>
   steps?: number

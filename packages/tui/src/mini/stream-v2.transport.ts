@@ -58,6 +58,7 @@ type StreamInput = {
   footer: FooterApi
   onCommit?: (commit: StreamCommit) => void
   onSessionTitle?: (title: string) => void
+  onSelection?: (patch: { agent?: string; model?: { providerID: string; id: string; variant?: string } }) => void
   trace?: Trace
   signal?: AbortSignal
   onCatalogRefresh?: (signal?: AbortSignal) => unknown | Promise<unknown>
@@ -1108,6 +1109,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     input.trace?.write("recv.event", event)
     subagents.main(client, event, attempt.signal)
+    if (event.type === "session.agent.selected") {
+      input.onSelection?.({ agent: event.data.agent })
+      return
+    }
+    if (event.type === "session.model.selected") {
+      input.onSelection?.({ model: event.data.model })
+      return
+    }
     if (event.type === "session.renamed") {
       input.onSessionTitle?.(event.data.title)
       return
