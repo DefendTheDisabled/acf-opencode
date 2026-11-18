@@ -32,7 +32,7 @@ import { expandPromptInputPastedText, realignPromptInputMentions } from "../../p
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
-import { registerComposer, saveDraft, takeDraft } from "./draft-stash"
+import { draftChanged, registerComposer, restoreDraft, saveDraft, takeDraft } from "./draft-stash"
 import { Skill } from "@opencode/schema/skill"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
@@ -739,11 +739,13 @@ export function Prompt(props: PromptProps) {
     onCleanup(registerComposer(stashSessionID, ref))
     const saved = takeDraft(stashSessionID)
     if (store.prompt.text) return
-    if (saved && saved.prompt.text) {
-      input.setText(saved.prompt.text)
-      setStore("prompt", saved.prompt)
-      restoreExtmarksFromPrompt(saved.prompt)
-      input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
+    // ACF: also takes back what another window left on disk for this tab, such as a window a restart killed.
+    const draft = restoreDraft(stashSessionID, saved, renderer.widthMethod)
+    if (draft && draft.prompt.text) {
+      input.setText(draft.prompt.text)
+      setStore("prompt", draft.prompt)
+      restoreExtmarksFromPrompt(draft.prompt)
+      input.cursorOffset = Math.min(draft.cursor, measure(draft.prompt.text))
     }
   })
 
@@ -755,6 +757,15 @@ export function Prompt(props: PromptProps) {
     setInputTarget(undefined)
     props.ref?.(undefined)
   })
+
+  // ACF: keeps this tab's unsent text in the window's draft file; an emptied composer is written at once.
+  createEffect(
+    on(
+      () => store.prompt.text,
+      (text) => draftChanged(text === ""),
+      { defer: true },
+    ),
+  )
 
   createEffect(() => {
     if (!input || input.isDestroyed) return
@@ -1163,6 +1174,8 @@ export function Prompt(props: PromptProps) {
       return false
     }
     if (exitWord) {
+      // ACF: the exit word is not a draft to restore at the next start.
+      resetComposer()
       void exit()
       return true
     }
