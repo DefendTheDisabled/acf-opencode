@@ -456,8 +456,10 @@ describe("prompt draft file", () => {
       await reopened.flush()
       await reopened.flush()
       expect(shown).toEqual([])
-      // Every draft stays with its ended window, no longer reserved, for a later request.
-      const slots = await run.slots()
+      // Every draft stays with its ended window, no longer reserved, for a later request. (windowDrafts also lists
+      // drafts other tests left in this process's stash; only these three tabs matter here.)
+      const tabs = ["ses_typed", "ses_closed", "home:/work/a"]
+      const slots = (await run.slots()).filter((slot) => tabs.includes(slot.key))
       expect(slots.map((slot) => [slot.window, slot.key, slot.prompt.text, slot.reserved])).toEqual([
         ["ended", "ses_typed", "not over new typing", undefined],
         ["ended", "ses_closed", "for a closed tab", undefined],
