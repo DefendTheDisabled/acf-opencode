@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test"
 import { TextAttributes, type CapturedFrame } from "@opentui/core"
-import { takeDraft } from "../src/component/prompt/draft-stash"
+import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
 import { json } from "./fixture/tui-client"
@@ -10,7 +10,7 @@ import { json } from "./fixture/tui-client"
 
 beforeEach(() => {
   // Each fixture is a fresh window, but test files share the native module's in-memory home slot.
-  takeDraft(undefined)
+  takeDraft(homeDraftKey({ directory: process.cwd() }))
 })
 
 const located = (directory: string) => ({ directory, project: { id: "project", directory, canonical: directory } })

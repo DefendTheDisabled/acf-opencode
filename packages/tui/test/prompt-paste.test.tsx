@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
-import { takeDraft } from "../src/component/prompt/draft-stash"
+import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
+import { directory } from "./fixture/tui-client"
 import { createAppFixture } from "./fixture/app"
 
 test("the prompt keeps pasted control characters and drops escape sequences", async () => {
   // Other app tests can leave a home draft in the process-wide stash.
-  takeDraft(undefined)
+  takeDraft(homeDraftKey({ directory }))
   await using setup = await createAppFixture()
   await setup.ready
   await setup.waitForFrame((frame) => frame.includes("commands"))

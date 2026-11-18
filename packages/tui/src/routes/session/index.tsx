@@ -406,6 +406,8 @@ export function Session(props: {
       const info = data.session.get(sessionID)
       // A plugin step abandoned this creation: the prompt's recovery shows the step's reason.
       if (!info && data.session.steps.abandoned(sessionID)) return
+      // ACF: the window has left this session meanwhile, as a failed creation's recovery does: it stays where it is.
+      if (!info && route.sessionID !== sessionID) return
       if (!info) {
         toast.show({
           message: `Session not found: ${sessionID}`,

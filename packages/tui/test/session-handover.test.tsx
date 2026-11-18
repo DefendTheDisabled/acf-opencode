@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { ScrollBoxRenderable, type Renderable } from "@opentui/core"
 import type { SessionMessageInfo } from "@opencode/client"
 import { mkdir } from "node:fs/promises"
-import { takeDraft } from "../src/component/prompt/draft-stash"
+import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
 import { answer, boundary, handoverHistory, ids, ordinaryHistory, prompt } from "./fixture/handover"
@@ -41,7 +41,7 @@ async function open(input: {
   paged?: boolean
 }) {
   // Drafts are stashed per tab for the whole process, so an earlier test would prefill this composer.
-  for (const id of [undefined, session.id, forked.id]) takeDraft(id)
+  for (const id of [homeDraftKey({ directory }), session.id, forked.id]) takeDraft(id)
   const forks: unknown[] = []
   const reverts: unknown[] = []
   const reads: string[] = []

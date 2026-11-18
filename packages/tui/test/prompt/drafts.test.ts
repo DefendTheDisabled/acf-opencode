@@ -41,10 +41,10 @@ async function windows() {
     async table() {
       return (await run.slots()).map((slot) => [slot.window, slot.key, slot.prompt.text])
     },
-    open(name: string, drafts: Record<string, string>, home = "home:/work/project") {
+    // Tabs by draft key: a session ID, or `home:<folder>` for a new-session tab.
+    open(name: string, drafts: Record<string, string>) {
       const view = {
         drafts,
-        home,
         prompts: {} as Record<string, PromptInfo>,
         onRead: () => {},
         restored: [] as number[],
@@ -53,7 +53,6 @@ async function windows() {
         file,
         locks: path.join(directory, "locks"),
         presence: path.join(directory, "presence"),
-        home: () => view.home,
         window: name,
         now: () => clock.now,
         delay: 60_000,
@@ -61,7 +60,7 @@ async function windows() {
         drafts: () => {
           view.onRead()
           return Object.entries(view.drafts).map((item) => ({
-            sessionID: item[0] === "home" ? undefined : item[0],
+            key: item[0],
             entry: { prompt: view.prompts[item[0]] ?? entry(item[1]).prompt, cursor: item[1].length },
           }))
         },
@@ -82,7 +81,7 @@ async function windows() {
       // Asks for a tab's drafts as a mounting composer does and waits for the answer.
       const take = async (tab: string, accept = true) => {
         const got: string[] = []
-        draftFile.request(tab === "home" ? undefined : tab, transfer(tab, got, accept))
+        draftFile.request(tab, transfer(tab, got, accept))
         await draftFile.flush()
         return got
       }
@@ -213,7 +212,6 @@ describe("prompt draft file", () => {
       file: run.file,
       locks: path.join(run.directory, "locks"),
       presence: path.join(run.directory, "presence"),
-      home: () => "home:/work/project",
       drafts: () => [],
       answerWithin: 50,
       delay: 60_000,
@@ -261,29 +259,15 @@ describe("prompt draft file", () => {
     expect(await run.table()).toEqual([["window", "ses_a", "move me once"]])
   })
 
-  test("a request for the new-session tab is dropped once the tab has changed folder", async () => {
-    await using run = await windows()
-    const ended = run.open("ended", { home: "for folder A" }, "home:/work/a")
-    await ended.file.flush()
-    await ended.file.close()
-    const window = run.open("window", {}, "home:/work/a")
-    const got: string[] = []
-    window.file.request(undefined, window.transfer("home", got))
-    window.view.home = "home:/work/b"
-    await window.file.flush()
-    expect(got).toEqual([])
-    expect(await run.table()).toEqual([["ended", "home:/work/a", "for folder A"]])
-  })
-
   test("a submitted or cleared draft leaves the file, and a window with no drafts never writes", async () => {
     await using run = await windows()
     await run.open("idle", {}).file.flush()
     expect(await Bun.file(run.file).exists()).toBe(false)
 
-    const busy = run.open("busy", { ses_a: "about to send", home: "home note" })
+    const busy = run.open("busy", { ses_a: "about to send", "home:/work/project": "home note" })
     await busy.file.flush()
     expect((await run.slots()).map((slot) => slot.key)).toEqual(["ses_a", "home:/work/project"])
-    busy.view.drafts = { home: "home note" }
+    busy.view.drafts = { "home:/work/project": "home note" }
     await busy.file.flush()
     expect((await run.slots()).map((slot) => slot.key)).toEqual(["home:/work/project"])
     busy.view.drafts = {}
@@ -329,13 +313,13 @@ describe("prompt draft file", () => {
 
   test("the new-session tab takes only the home draft left for its own folder", async () => {
     await using run = await windows()
-    const a = run.open("a", { home: "for project A" }, "home:/work/a")
-    const b = run.open("b", { home: "for project B" }, "home:/work/b")
+    const a = run.open("a", { "home:/work/a": "for project A" })
+    const b = run.open("b", { "home:/work/b": "for project B" })
     await a.file.flush()
     await b.file.flush()
     await a.file.close()
     await b.file.close()
-    expect(await run.open("c", {}, "home:/work/b").take("home")).toEqual(["for project B"])
+    expect(await run.open("c", {}).take("home:/work/b")).toEqual(["for project B"])
   })
 
   test("writes the draft as it was when the write began, and corrects the file at the next write", async () => {
@@ -417,7 +401,7 @@ describe("prompt draft file", () => {
     await using run = await windows()
     const ended = run.open("ended", { ses_typed: "not over new typing", ses_closed: "for a closed tab" })
     await ended.file.flush()
-    const home = run.open("ended-home", { home: "for folder A" }, "home:/work/a")
+    const home = run.open("ended-home", { "home:/work/a": "for folder A" })
     await home.file.flush()
     await ended.file.close()
     await home.file.close()
@@ -426,13 +410,11 @@ describe("prompt draft file", () => {
       file: run.file,
       locks: path.join(run.directory, "locks"),
       presence: path.join(run.directory, "presence"),
-      home: () => folder.now,
       drafts: windowDrafts,
       window: "reopened",
       now: () => run.clock.now,
       delay: 60_000,
     })
-    const folder = { now: "home:/work/a" }
     const detach = attachDraftDisk(reopened)
     try {
       const shown: string[] = []
@@ -445,10 +427,13 @@ describe("prompt draft file", () => {
         current: () => (closing.calls++ === 0 ? emptyPrompt() : undefined),
         set: (prompt) => shown.push(prompt.text),
       })
-      // The new-session tab moves to another folder while the reservation is written (just after its check passed).
-      requestDraft(undefined, "unicode", {
+      // The new-session tab moves to another folder while the reservation is written (just after its check passed):
+      // its composer then shows another tab.
+      const folder = { moved: false }
+      requestDraft("home:/work/a", "unicode", {
         current: () => {
-          queueMicrotask(() => (folder.now = "home:/work/b"))
+          if (folder.moved) return undefined
+          queueMicrotask(() => (folder.moved = true))
           return emptyPrompt()
         },
         set: (prompt) => shown.push(prompt.text),
