@@ -4,6 +4,7 @@ import path from "node:path"
 import { eq, sql } from "drizzle-orm"
 import { Effect, Option, Schema } from "effect"
 import { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import { ProfileAgent } from "./agent.js"
 import type { Tool } from "@opencode/schema/tool"
 import { Agent } from "../../agent.js"
 import { Database } from "../../database/database.js"
@@ -196,7 +197,10 @@ const inspect = Effect.fn("ProfileIdentity.inspect")(function* (
   if (options.activate) yield* plugins.awaitActivation
   if (!plugins.contextInventory?.().complete) return unavailable
   const resolution = yield* agents.select(agentID)
-  const agent = yield* agents.get(agentID)
+  // The view, pointer default and published map must come from this ONE selection snapshot.
+  const agent = resolution.info?.roleProfiles
+    ? ProfileAgent.resolve(resolution.info, resolution.profile?.model ?? resolution.info.model).agent
+    : resolution.info
   if (!agent)
     return yield* new CatalogError({ agent: agentID, message: resolution.reason ?? `Agent not found: "${agentID}"` })
   const profiles = agent.modelProfiles ?? []
