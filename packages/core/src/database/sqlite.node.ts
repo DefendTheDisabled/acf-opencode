@@ -1,5 +1,5 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite"
-import { Context, Effect, Layer } from "effect"
+import { Clock, Context, Effect, Layer } from "effect"
 import { Reactivity } from "effect/reactivity"
 import { SqlClient } from "effect/sql"
 import { classifySqliteError, SqlError } from "effect/sql/SqlError"
@@ -28,35 +28,27 @@ const make = (options: Config) =>
 
     const run = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
+        const clock = fiber.getRef(Clock.Clock)
+        const started = clock.monotonicTimeNanosUnsafe()
         const statement = native.prepare(query)
         statement.setReadBigInts(Context.get(fiber.context, SqlClient.SafeIntegers))
-        try {
-          return Effect.succeed(statement.all(...(params as SQLInputValue[])) as Array<Record<string, unknown>>)
-        } catch (cause) {
-          return Effect.fail(
-            new SqlError({
-              reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),
-            }),
-          )
-        }
+        const outcome = Sqlite.step(
+          () => statement.all(...(params as SQLInputValue[])) as Array<Record<string, unknown>>,
+        )
+        return Sqlite.settle(options.filename, clock, started, query, outcome)
       })
 
     const runValues = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<ReadonlyArray<ReadonlyArray<unknown>>, SqlError>((fiber) => {
+        const clock = fiber.getRef(Clock.Clock)
+        const started = clock.monotonicTimeNanosUnsafe()
         const statement = native.prepare(query)
         statement.setReadBigInts(Context.get(fiber.context, SqlClient.SafeIntegers))
         statement.setReturnArrays(true)
-        try {
-          return Effect.succeed(
-            statement.all(...(params as SQLInputValue[])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>,
-          )
-        } catch (cause) {
-          return Effect.fail(
-            new SqlError({
-              reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),
-            }),
-          )
-        }
+        const outcome = Sqlite.step(
+          () => statement.all(...(params as SQLInputValue[])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>,
+        )
+        return Sqlite.settle(options.filename, clock, started, query, outcome)
       })
 
     const connection = Sqlite.makeConnection(run, runValues, {
