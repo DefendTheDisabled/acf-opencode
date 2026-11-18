@@ -50,18 +50,17 @@ export function draftChanged(sessionID: string | undefined, cleared: boolean) {
 
 /** A request for the drafts ended windows left for a tab, answered under the draft file's lock. */
 export type DraftTransfer = {
-  /** Still wanted: the composer is empty and untouched since the request. */
+  /** Still wanted: the composer is there, empty and untouched since the request. Checked again just before show. */
   eligible(): boolean
   /** The drafts as one prompt: one after another, oldest first, exact copies once. */
   merge(entries: DraftEntry[]): PromptInfo
-  /** Called once the file records the prompt as this window's. */
+  /** Fills the composer; called only once the file holds the drafts reserved for this window, and if still eligible. */
   show(prompt: PromptInfo): void
 }
 
 /**
- * Asks the draft file for what ended windows left for this tab. Only if the composer is still empty and untouched
- * when the file is locked are the drafts moved; once that write is done they fill the composer, follow anything typed
- * in the meantime, or wait in the stash if the composer has gone.
+ * Asks the draft file for what ended windows left for this tab. They fill the composer a moment later only if it is
+ * still there, empty and untouched; otherwise they stay on disk where they were.
  */
 export function requestDraft(
   sessionID: string | undefined,
@@ -78,11 +77,7 @@ export function requestDraft(
           (prompt, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(prompt)) === index,
         )
         .reduce((merged, next) => appendPrompt(merged, next, widthMethod)),
-    show: (prompt) => {
-      const current = composer.current()
-      if (!current) return saveDraft(sessionID, { prompt, cursor: Infinity })
-      composer.set(current.text ? appendPrompt(current, prompt, widthMethod) : prompt)
-    },
+    show: (prompt) => composer.set(prompt),
   })
 }
 

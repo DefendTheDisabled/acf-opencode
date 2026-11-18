@@ -38,7 +38,13 @@ export type DraftSlot = {
   time: number
   rev: string
   cursor?: number
+  /** A window that is showing this slot's text: no other window takes it while that window is open. */
+  reserved?: string
   prompt: PromptInfo
+}
+
+function same(a: DraftSlot, b: DraftSlot) {
+  return a.window === b.window && a.key === b.key && a.rev === b.rev
 }
 
 /** A slot no window has rewritten for this long is pruned at the next write. */
@@ -125,6 +131,8 @@ export function createDraftFile(input: {
   const key = (sessionID: string | undefined) => sessionID ?? input.home()
   const where = (owner: string) => presencePath(input.presence, owner)
   const transfers: Transfer[] = []
+  // Slots this window reserved and showed; the next write removes them, with the composer's text in the same file.
+  const delivered: DraftSlot[] = []
   // Deleted sessions, never written again; `deleting` holds those whose slots the file may still hold.
   const forgotten = new Set<string>()
   const deleting = new Set<string>()
@@ -238,20 +246,27 @@ export function createDraftFile(input: {
     if (!(await presence)) throw new Error("Prompt drafts are not saved: this window's presence did not open")
     const asked = transfers.splice(0)
     const deleted = [...deleting]
-    // A failed write moved and showed nothing: its requests wait for the retry.
-    const moved = await locked(asked, deleted).catch((error: unknown) => {
+    const shown = [...delivered]
+    // A failed write showed nothing: its requests wait for the retry, and any reservation it made is this window's.
+    const offers = await locked(asked, deleted, shown).catch((error: unknown) => {
       transfers.unshift(...asked)
       throw error
     })
     deleted.forEach((sessionID) => deleting.delete(sessionID))
-    // Shown only once the file records them as this window's.
-    moved.forEach((item) => {
-      item.transfer.show(item.prompt)
-      input.restored?.(item.count)
-    })
+    delivered.splice(0, shown.length)
+    // Shown only to a composer still empty, untouched and in the same folder; otherwise the reservation lapses at the
+    // next write and the drafts stay where they were.
+    offers
+      .filter((offer) => key(offer.transfer.sessionID) === offer.transfer.key && offer.transfer.eligible())
+      .forEach((offer) => {
+        offer.transfer.show(offer.prompt)
+        delivered.push(...offer.slots)
+        input.restored?.(offer.slots.length)
+        file.changed(true)
+      })
   }
 
-  function locked(asked: Transfer[], deleted: string[]) {
+  function locked(asked: Transfer[], deleted: string[], shown: DraftSlot[]) {
     return Flock.withLock(
       input.file,
       async () => {
@@ -271,60 +286,77 @@ export function createDraftFile(input: {
         const live = wanted.filter(
           (transfer, index) => wanted.findIndex((other) => other.key === transfer.key) === index,
         )
+        // Slots this window showed: their text is in its composers now, so this write removes them.
+        const gone = (slot: DraftSlot) => shown.some((taken) => same(taken, slot))
         const candidates = current.drafts.filter(
           (slot) =>
-            slot.window !== window && live.some((transfer) => transfer.key === slot.key) && !forgotten.has(slot.key),
+            slot.window !== window &&
+            live.some((transfer) => transfer.key === slot.key) &&
+            !forgotten.has(slot.key) &&
+            !gone(slot),
+        )
+        const owners = new Set(
+          candidates.flatMap((slot) => [
+            slot.window,
+            ...(slot.reserved && slot.reserved !== window ? [slot.reserved] : []),
+          ]),
         )
         const ended = new Set(
-          (
-            await Promise.all(
-              [...new Set(candidates.map((slot) => slot.window))].map(async (owner) =>
-                (await isOpen(where(owner))) ? [] : [owner],
-              ),
-            )
-          ).flat(),
+          (await Promise.all([...owners].map(async (owner) => ((await isOpen(where(owner))) ? [] : [owner])))).flat(),
         )
-        // Under the lock, so no other window can move the same slots.
-        const moved = live.flatMap((transfer) => {
+        // Free: its window has ended and no open window other than this one holds it reserved.
+        const free = (slot: DraftSlot) =>
+          ended.has(slot.window) && (!slot.reserved || slot.reserved === window || ended.has(slot.reserved))
+        // Under the lock, so no other window can reserve the same slots.
+        const offers = live.flatMap((transfer) => {
           const slots = candidates
-            .filter((slot) => slot.key === transfer.key && ended.has(slot.window))
+            .filter((slot) => slot.key === transfer.key && free(slot))
             .toSorted((a, b) => a.time - b.time)
           if (slots.length === 0) return []
           const prompt = transfer.merge(slots.map((slot) => ({ prompt: slot.prompt, cursor: slot.cursor ?? Infinity })))
-          return [{ transfer, slots, prompt, count: slots.length }]
+          return [{ transfer, slots, prompt }]
         })
-        const gone = (slot: DraftSlot) => moved.some((item) => item.slots.includes(slot))
+        const offered = (slot: DraftSlot) => offers.some((offer) => offer.slots.includes(slot))
         // One immutable copy: the composers keep changing while the file is written.
-        // The moved drafts are this window's from this write on, under the key they were asked for.
         const mine: { key: string; cursor?: number; prompt: PromptInfo }[] = JSON.parse(
-          JSON.stringify([
-            ...input
+          JSON.stringify(
+            input
               .drafts()
               .map((item) => ({
                 key: key(item.sessionID),
                 cursor: Number.isFinite(item.entry.cursor) ? item.entry.cursor : undefined,
                 prompt: item.entry.prompt,
               }))
-              .filter((slot) => !forgotten.has(slot.key) && !moved.some((item) => item.transfer.key === slot.key)),
-            ...moved.map((item) => ({ key: item.transfer.key, prompt: item.prompt })),
-          ]),
+              .filter((slot) => !forgotten.has(slot.key)),
+          ),
         )
         // Compare with the file, not a remembered write.
         const own = current.drafts
           .filter((slot) => slot.window === window)
           .map((slot) => ({ key: slot.key, cursor: slot.cursor, prompt: slot.prompt }))
-        if (moved.length === 0 && deleted.length === 0 && JSON.stringify(own) === JSON.stringify(mine)) return []
+        if (
+          offers.length === 0 &&
+          deleted.length === 0 &&
+          !current.drafts.some((slot) => gone(slot) || slot.reserved === window) &&
+          JSON.stringify(own) === JSON.stringify(mine)
+        )
+          return []
         if (current.invalid) await copyFile(input.file, `${input.file}.invalid-${now()}`)
         const cutoff = now() - DRAFT_RETENTION_MS
-        const others = current.drafts.filter(
-          (slot) => slot.window !== window && slot.time >= cutoff && !forgotten.has(slot.key) && !gone(slot),
-        )
+        // Reservations this window made and did not use lapse here; new offers are reserved.
+        const others = current.drafts
+          .filter((slot) => slot.window !== window && slot.time >= cutoff && !forgotten.has(slot.key) && !gone(slot))
+          .map((slot) => {
+            if (offered(slot)) return { ...slot, reserved: window }
+            if (slot.reserved === window) return { ...slot, reserved: undefined }
+            return slot
+          })
         const stamp = { window, time: now(), rev: crypto.randomUUID() }
         const drafts = [...others, ...mine.map((slot) => ({ ...stamp, ...slot }))]
         await (drafts.length === 0
           ? rm(input.file, { force: true })
           : writeJsonAtomic(input.file, { version: VERSION, drafts }))
-        return moved
+        return offers
       },
       { dir: input.locks },
     )
@@ -369,6 +401,7 @@ function parseSlot(item: unknown): DraftSlot[] {
       time: slot.time,
       rev: slot.rev,
       ...(typeof slot.cursor === "number" ? { cursor: slot.cursor } : {}),
+      ...(typeof slot.reserved === "string" ? { reserved: slot.reserved } : {}),
       prompt,
     },
   ]

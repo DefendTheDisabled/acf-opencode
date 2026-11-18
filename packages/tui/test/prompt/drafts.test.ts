@@ -6,7 +6,6 @@ import {
   attachDraftDisk,
   draftChanged,
   requestDraft,
-  takeDraft,
   windowDrafts,
   type DraftEntry,
 } from "../../src/component/prompt/draft-stash"
@@ -169,6 +168,27 @@ describe("prompt draft file", () => {
     await b.file.flush()
     expect(taken).toEqual(["only once"])
     expect((await run.slots()).map((slot) => slot.prompt.text)).toEqual(["only once"])
+  })
+
+  test("a draft reserved by an open window is not taken; once that window ends the reservation lapses", async () => {
+    await using run = await windows()
+    // An open window has reserved an ended window's draft and is showing it, before its next write records it.
+    const holder = run.open("holder", {})
+    await holder.file.flush()
+    const reserved = {
+      window: "ended",
+      key: "ses_a",
+      time: 1,
+      rev: "r1",
+      reserved: "holder",
+      prompt: entry("being shown").prompt,
+    }
+    await Bun.write(run.file, JSON.stringify({ version: 1, drafts: [reserved] }))
+    const other = run.open("other", {})
+    expect(await other.take("ses_a")).toEqual([])
+    await holder.file.close()
+    expect(await other.take("ses_a")).toEqual(["being shown"])
+    expect(await run.table()).toEqual([["other", "ses_a", "being shown"]])
   })
 
   test("a composer that is no longer empty leaves the drafts in the file", async () => {
@@ -374,52 +394,59 @@ describe("prompt draft file", () => {
     }
   })
 
-  test("requestDraft drops its request once the tab is typed in, and stashes the move if the composer has gone", async () => {
+  test("a request whose tab was typed in, closed or moved to another folder by delivery shows nothing and leaves the drafts", async () => {
     await using run = await windows()
     const ended = run.open("ended", { ses_typed: "not over new typing", ses_closed: "for a closed tab" })
     await ended.file.flush()
+    const home = run.open("ended-home", { home: "for folder A" }, "home:/work/a")
+    await home.file.flush()
     await ended.file.close()
-    takeDraft("ses_closed")
-    // This window's drafts as production reads them, stash included.
-    const reopened = {
-      file: createDraftFile({
-        file: run.file,
-        locks: path.join(run.directory, "locks"),
-        presence: path.join(run.directory, "presence"),
-        home: () => "home:/work/project",
-        drafts: windowDrafts,
-        window: "reopened",
-        now: () => run.clock.now,
-        delay: 60_000,
-      }),
-    }
-    const detach = attachDraftDisk(reopened.file)
+    await home.file.close()
+    // This window's drafts as production reads them.
+    const reopened = createDraftFile({
+      file: run.file,
+      locks: path.join(run.directory, "locks"),
+      presence: path.join(run.directory, "presence"),
+      home: () => folder.now,
+      drafts: windowDrafts,
+      window: "reopened",
+      now: () => run.clock.now,
+      delay: 60_000,
+    })
+    const folder = { now: "home:/work/a" }
+    const detach = attachDraftDisk(reopened)
     try {
       const shown: string[] = []
-      requestDraft("ses_typed", "unicode", {
-        current: () => emptyPrompt(),
-        set: (prompt) => shown.push(prompt.text),
-      })
-      // The user types (and perhaps sends) before the answer comes.
+      // Typed in before the answer comes: the request is dropped before the lock is used.
+      requestDraft("ses_typed", "unicode", { current: () => emptyPrompt(), set: (prompt) => shown.push(prompt.text) })
       draftChanged("ses_typed", false)
-      // This tab's composer is still empty when the file is locked, and gone when the move is written.
-      const asked = { calls: 0 }
+      // Still empty when the file is locked, gone when the reservation is written.
+      const closing = { calls: 0 }
       requestDraft("ses_closed", "unicode", {
-        current: () => (asked.calls++ === 0 ? emptyPrompt() : undefined),
+        current: () => (closing.calls++ === 0 ? emptyPrompt() : undefined),
         set: (prompt) => shown.push(prompt.text),
       })
-      await reopened.file.flush()
-      await reopened.file.flush()
+      // The new-session tab moves to another folder while the reservation is written (just after its check passed).
+      requestDraft(undefined, "unicode", {
+        current: () => {
+          queueMicrotask(() => (folder.now = "home:/work/b"))
+          return emptyPrompt()
+        },
+        set: (prompt) => shown.push(prompt.text),
+      })
+      await reopened.flush()
+      await reopened.flush()
       expect(shown).toEqual([])
-      // Moved, held by this window on disk and in its stash for when the tab opens again.
-      const slots = (await run.slots()).map((slot) => [slot.window, slot.key, slot.prompt.text])
-      expect(slots).toContainEqual(["ended", "ses_typed", "not over new typing"])
-      expect(slots).toContainEqual(["reopened", "ses_closed", "for a closed tab"])
-      expect(takeDraft("ses_closed")?.prompt.text).toBe("for a closed tab")
+      // Every draft stays with its ended window, no longer reserved, for a later request.
+      const slots = await run.slots()
+      expect(slots.map((slot) => [slot.window, slot.key, slot.prompt.text, slot.reserved])).toEqual([
+        ["ended", "ses_typed", "not over new typing", undefined],
+        ["ended", "ses_closed", "for a closed tab", undefined],
+        ["ended-home", "home:/work/a", "for folder A", undefined],
+      ])
     } finally {
       detach()
-      takeDraft("ses_closed")
-      await reopened.file.close()
+      await reopened.close()
     }
   })
 })
