@@ -17,6 +17,7 @@ export const AgentHandler = HttpApiBuilder.group(Api, "server.agent", (handlers)
     .handle(
       "agent.get",
       Effect.fn(function* (ctx) {
+        yield* awaitPlugins
         const agents = yield* Agent.Service
         const agent = yield* agents.get(ctx.params.agentID)
         if (!agent) {
