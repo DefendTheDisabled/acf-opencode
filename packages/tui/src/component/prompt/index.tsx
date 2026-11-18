@@ -1952,9 +1952,18 @@ export function Prompt(props: PromptProps) {
               }}
               onSubmit={() => {
                 if (disabled()) return
+                // ACF: an Enter pressed before the new-session tab changed folder does not send the draft it then shows.
+                const moves = folder.moves
                 // IME: double-defer so the last composed character (e.g. Korean
                 // hangul) is flushed to plainText before we read it for submission.
-                setTimeout(() => setTimeout(() => submit(), 0), 0)
+                setTimeout(
+                  () =>
+                    setTimeout(() => {
+                      if (folder.moves !== moves) return
+                      void submit()
+                    }, 0),
+                  0,
+                )
               }}
               onPaste={(event: PasteEvent) => {
                 if (disabled()) {

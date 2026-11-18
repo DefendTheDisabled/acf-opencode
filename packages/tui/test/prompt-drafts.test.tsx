@@ -756,6 +756,67 @@ test("a /cd answer that comes after the open tab went to another folder and back
   }
 })
 
+test("an Enter pressed just before the new-session tab changes folder sends neither folder's draft", async () => {
+  await using state = await tmpdir()
+  const target = path.join(path.parse(process.cwd()).root, "opencode-drafts-project-b")
+  const other = { ...session, location: { directory: target } }
+  const sent: string[] = []
+  try {
+    await using setup = await createAppFixture({
+      state: state.path,
+      width: 112,
+      height: 34,
+      config: {
+        animations: false,
+        tabs: { enabled: false },
+        session: { new_location: "inherit" },
+        keybinds: { "session.new": "f6", "session.list": "f7" },
+      },
+      fetch: (url, request) => {
+        if (request.method === "POST" && /^\/api\/session(\/[^/]+\/(prompt|shell|command))?$/.test(url.pathname)) {
+          sent.push(url.pathname)
+          return json({ message: "not expected" }, { status: 500 })
+        }
+        // A model in every folder, so a send would get as far as the server.
+        const folder = url.searchParams.get("location[directory]") ?? directory
+        const location = { directory: folder, project: { id: "proj_test", directory: folder, canonical: folder } }
+        if (url.pathname === "/api/agent")
+          return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+        if (url.pathname === "/api/provider") return json({ location, data: [{ id: "demo", name: "Demo" }] })
+        if (url.pathname === "/api/model")
+          return json({ location, data: [{ id: "model", providerID: "demo", name: "Demo Model", variants: [] }] })
+        if (url.pathname === "/api/session") return json({ data: [other], cursor: {} })
+        if (url.pathname === `/api/session/${session.id}`) return json({ data: other })
+        return sessionRoutes(url)
+      },
+    })
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("commands"))
+    await setup.mockInput.typeText("parked in the launch folder")
+    setup.mockInput.pressKey("F7")
+    await setup.waitForFrame((frame) => frame.includes("Drafted session"))
+    await setup.renderOnce()
+    setup.mockInput.pressEnter()
+    await setup.waitForFrame((frame) => frame.includes("Earlier message"))
+    setup.mockInput.pressKey("F6")
+    await setup.waitForFrame((frame) => frame.includes("commands") && !frame.includes("Earlier message"))
+    await setup.waitForFrame((frame) => frame.includes("Demo Model"))
+    await setup.mockInput.typeText("typed in project B")
+    // Enter sends a moment later; the tab moves to the launch folder first.
+    setup.mockInput.pressEnter()
+    setup.mockInput.pressKey("F6")
+    await setup.waitForFrame((frame) => frame.includes("parked in the launch folder"))
+    await Bun.sleep(300)
+    expect(sent).toEqual([])
+    expect(setup.renderer.currentFocusedEditor?.plainText).toBe("parked in the launch folder")
+    expect(takeDraft(`home:${target}`)?.prompt.text).toBe("typed in project B")
+  } finally {
+    takeDraft(launchHome)
+    takeDraft(session.id)
+    takeDraft(homeDraftKey({ directory: target }))
+  }
+})
+
 test("submitting a draft removes it from disk, so a restart cannot bring the sent text back", async () => {
   await using state = await tmpdir()
   takeDraft(launchHome)
