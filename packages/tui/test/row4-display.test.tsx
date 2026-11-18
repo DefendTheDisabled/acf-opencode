@@ -138,7 +138,13 @@ function call(
   }
 }
 
-async function transcript(input: { profiles: boolean; width?: number; directory?: string; extra?: boolean }) {
+async function transcript(input: {
+  profiles: boolean
+  width?: number
+  directory?: string
+  extra?: boolean
+  streaming?: boolean
+}) {
   const state = await tmpdir()
   const cwd = input.directory ?? process.cwd()
   const location = located(cwd)
@@ -164,6 +170,17 @@ async function transcript(input: { profiles: boolean; width?: number; directory?
               call("call_unnamed", undefined, "ses_child500HHHHHHHH", { agent: "partner", model: opus }),
               call("call_legacy", "Legacy fallback", "ses_child600IIIIIIII", {}, "assistant-sonnet"),
               call("call_legacy_unnamed", undefined, "ses_child700JJJJJJJJ", {}, "assistant-flash"),
+            ]
+          : []),
+        ...(input.streaming
+          ? [
+              {
+                type: "tool",
+                id: "call_streaming",
+                name: "subagent",
+                time: { created: 3 },
+                state: { status: "streaming", input: '{"description":"Streaming card","agent":"partner"' },
+              },
             ]
           : []),
       ],
@@ -265,6 +282,22 @@ test("without role profiles: launch metadata still names an unloaded call; a cac
   expect(line(frame, "No metadata")).toContain("Associate-Opus Subagent — No metadata")
   expect(line(frame, "Cached child")).toContain("Associate-Opus Subagent — Cached child")
 })
+
+// Associate-Opus S-1: raw streaming input is not parsed yet, so no agent name is known.
+for (const profiles of [false, true])
+  test(`S1: a streaming task card keeps its native pending title (profiles=${profiles})`, async () => {
+    await using fixture = await transcript({ profiles, streaming: true })
+    const frame = await fixture.app.waitForFrame(
+      (frame) =>
+        frame.includes("Cached child") &&
+        frame.includes("No metadata") &&
+        frame.includes(profiles ? "Build · second" : "Build · Second Model"),
+    )
+    if (process.env.ROW4_F3_CAPTURE_ROOT)
+      await Bun.write(`${process.env.ROW4_F3_CAPTURE_ROOT}/s1-streaming-${profiles}.txt`, frame)
+    expect(frame).toContain("Delegating…")
+    expect(frame).not.toMatch(/\bGeneral\b/)
+  })
 
 const attributes = [
   [TextAttributes.BOLD, 1],

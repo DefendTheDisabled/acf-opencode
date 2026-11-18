@@ -3740,7 +3740,7 @@ function Subagent(props: ToolProps) {
       icon={isRunning() ? "│" : continuation() ? "↳" : props.part.state.status === "completed" ? "✓" : "│"}
       spinner={isRunning()}
       running={isRunning()}
-      complete={description() || (profiles() ? title() : undefined)}
+      complete={description() || (profiles() && props.part.state.status !== "streaming" ? title() : undefined)}
       pending="Delegating…"
       part={props.part}
       detail={status.detail()}
