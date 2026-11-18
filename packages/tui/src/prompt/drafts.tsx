@@ -344,10 +344,17 @@ export function createDraftFile(input: {
         if (current.invalid) await copyFile(input.file, `${input.file}.invalid-${now()}`)
         const cutoff = now() - DRAFT_RETENTION_MS
         // Reservations this window made and did not use lapse here; new offers are reserved.
+        // A reserved slot starts a new retention period: an offer declined later must not leave it already expired.
         const others = current.drafts
-          .filter((slot) => slot.window !== window && slot.time >= cutoff && !forgotten.has(slot.key) && !gone(slot))
+          .filter(
+            (slot) =>
+              slot.window !== window &&
+              (slot.time >= cutoff || offered(slot)) &&
+              !forgotten.has(slot.key) &&
+              !gone(slot),
+          )
           .map((slot) => {
-            if (offered(slot)) return { ...slot, reserved: window }
+            if (offered(slot)) return { ...slot, reserved: window, time: now() }
             if (slot.reserved === window) return { ...slot, reserved: undefined }
             return slot
           })

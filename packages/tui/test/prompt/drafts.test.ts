@@ -308,6 +308,25 @@ describe("prompt draft file", () => {
     expect((await run.slots()).map((slot) => slot.key)).toEqual(["ses_kept"])
   })
 
+  test("an expired draft selected for a request that is then declined stays on disk with a new retention period", async () => {
+    await using run = await windows()
+    const ended = run.open("ended", { ses_a: "old but wanted" })
+    await ended.file.flush()
+    await ended.file.close()
+    run.clock.now = 1_000 + DRAFT_RETENTION_MS + 10
+    const window = run.open("window", {})
+    const got: string[] = []
+    // Eligible when the file is locked, declined (the tab was typed in) when it would be shown.
+    const checks = { count: 0 }
+    window.file.request("ses_a", { ...window.transfer("ses_a", got), eligible: () => checks.count++ === 0 })
+    await window.file.flush()
+    await window.file.flush()
+    expect(got).toEqual([])
+    expect((await run.slots()).map((slot) => [slot.window, slot.prompt.text, slot.time, slot.reserved])).toEqual([
+      ["ended", "old but wanted", run.clock.now, undefined],
+    ])
+  })
+
   test("the new-session tab takes only the home draft left for its own folder", async () => {
     await using run = await windows()
     const a = run.open("a", { home: "for project A" }, "home:/work/a")
