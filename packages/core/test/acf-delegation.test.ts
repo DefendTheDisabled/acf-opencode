@@ -237,6 +237,102 @@ const withDir = <A, E, R>(body: (dir: string) => Effect.Effect<A, E, R>) =>
   ).pipe(Effect.flatMap((dir) => body(dir.path)))
 
 describe("ACF delegation governance", () => {
+  it.live(
+    "supersession keeps native full-reference custody and emits launch selection in progress and final metadata",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const setup = yield* project(dir, {
+            ...configuration,
+            experimental: { ...configuration.experimental, acf_role_profiles: true },
+            agents: { ...configuration.agents, legacy: { superseded_by: "profiled#two" } },
+          })
+          const sessions = yield* Session.Service
+          const caller = {
+            sessionID: setup.root.id,
+            agent: "build",
+            messageID: SessionMessage.ID.make("msg_supersession"),
+          }
+          const progress: Tool.Metadata[] = []
+          const fresh = yield* call(setup.registry, caller, { agent: "legacy" }, "fresh-alias", (update) =>
+            Effect.sync(() => {
+              progress.push(update)
+            }),
+          )
+          const freshID = outputSessionID(fresh.metadata)
+          expect(yield* sessions.get(freshID)).toMatchObject({ agent: "profiled", model: ref("test/override#fast") })
+          expect(fresh.metadata).toMatchObject({
+            agent: "profiled",
+            model: ref("test/override#fast"),
+            status: "completed",
+          })
+          expect(progress).toContainEqual(
+            expect.objectContaining({ agent: "profiled", model: ref("test/override#fast") }),
+          )
+          expect(yield* DelegationProfile.read(setup.records, freshID)).toMatchObject({
+            record: { agent: "profiled", alias: "two" },
+          })
+          const created = yield* DelegationProfile.read(setup.records, freshID)
+          expect(created.type === "record" ? created.record.lastExplicitAt : "missing").toBeUndefined()
+
+          const child = yield* sessions.create({
+            parentID: setup.root.id,
+            agent: Agent.ID.make("legacy"),
+            model: ref("test/override#fast"),
+          })
+          // Native constructors store the provided input even in a fully loaded alias scope.
+        expect(child.agent).toBe(Agent.ID.make("legacy"))
+          const original = {
+            version: 1 as const,
+            alias: "two",
+            model: ref("test/override#fast"),
+            agent: "legacy",
+            parentID: setup.root.id,
+            selectedAt: 20,
+            lastExplicitAt: 10,
+          }
+          yield* DelegationProfile.write(setup.records, child.id, original)
+          const resumed = yield* call(setup.registry, caller, { agent: "profiled", sessionID: child.id }, "old-record")
+          expect(resumed.metadata).toMatchObject({ agent: "profiled", model: ref("test/override#fast") })
+          expect(yield* sessions.get(child.id)).toMatchObject({ agent: "profiled", model: ref("test/override#fast") })
+          expect(yield* DelegationProfile.read(setup.records, child.id)).toMatchObject({
+            record: { version: 1, alias: "two", agent: "profiled", lastExplicitAt: 10 },
+          })
+
+          // If primary preparation already changed the session ID, the old record still owns custody. Do not drop it
+          // and let P7 silently adopt `one`, even though the model happens to be in that list entry.
+          yield* sessions.switchModel({ sessionID: child.id, model: ref("test/child") })
+          yield* DelegationProfile.write(setup.records, child.id, {
+            ...original,
+            alias: "gone",
+            model: ref("test/child"),
+          })
+          expect(
+            yield* call(setup.registry, caller, { agent: "legacy", sessionID: child.id }, "retained-record"),
+          ).toEqual(refused(DelegationText.refusal.removed("profiled", "gone", ["one", "two"])))
+          expect(yield* DelegationProfile.read(setup.records, child.id)).toMatchObject({
+            record: { agent: "legacy", alias: "gone", lastExplicitAt: 10 },
+          })
+          expect(yield* call(setup.registry, caller, { agent: "legacy", model: "test/child" }, "raw-alias")).toEqual(
+            refused(DelegationText.refusal.rawModel("profiled", ["one", "two", "far"])),
+          )
+          const scalar = yield* sessions.create({
+            parentID: setup.root.id,
+            agent: Agent.ID.make("legacy"),
+            model: ref("test/override"),
+          })
+          expect(
+            yield* call(setup.registry, caller, { agent: "legacy", sessionID: scalar.id }, "wrong-effort"),
+          ).toEqual(refused(DelegationText.refusal.unrecorded("profiled", ["one", "two", "far"])))
+          const background = yield* call(setup.registry, caller, { agent: "legacy", async: true }, "background-alias")
+          expect(background.metadata).toMatchObject({
+            agent: "profiled",
+            model: ref("test/override#fast"),
+            status: "running",
+          })
+        }),
+      ),
+  )
   it.live("the caller catalog uses each actual context/compaction/generate event model, not the agent default", () =>
     withDir((dir) =>
       Effect.gen(function* () {

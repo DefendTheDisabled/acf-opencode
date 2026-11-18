@@ -147,8 +147,10 @@ export const Plugin = {
                 return yield* new ToolFailure({
                   message: `Subagent depth limit reached (${limit}). Increase "experimental.subagent_depth" to allow nested subagents.`,
                 })
-              const agent = yield* agents.resolve(input.agent)
-              if (agent === undefined) return yield* new ToolFailure({ message: `Unknown agent: ${input.agent}` })
+              const selected = yield* agents.select(Agent.ID.make(input.agent))
+              const agent = selected.info
+              if (agent === undefined)
+                return yield* new ToolFailure({ message: selected.reason ?? `Unknown agent: ${input.agent}` })
               if (agent.mode === "primary")
                 return yield* new ToolFailure({ message: `Agent ${input.agent} cannot run as a subagent` })
               yield* permission
@@ -182,11 +184,27 @@ export const Plugin = {
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
+              const active =
+                existing?.agent === undefined
+                  ? undefined
+                  : existing.agent === agent.id
+                    ? selected
+                    : yield* agents.select(existing.agent)
+              const equivalent = existing?.agent === agent.id || (active?.info !== undefined && active.id === agent.id)
+              const changed = existing !== undefined && existing.agent !== agent.id
+              const continued =
+                existing === undefined
+                  ? undefined
+                  : (override ??
+                    (changed
+                      ? ((equivalent ? existing.model : undefined) ?? selected.profile?.model ?? agent.model)
+                      : undefined) ??
+                    existing.model)
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
               if (existing !== undefined) {
-                const switched = existing.agent !== agent.id
-                const model = override ?? (switched ? agent.model : undefined)
+                const switched = changed
+                const model = override ?? (switched ? continued : undefined)
                 yield* Effect.all([
                   switched ? sessions.switchAgent({ sessionID: existing.id, agent: agent.id }) : Effect.void,
                   model === undefined ? Effect.void : sessions.switchModel({ sessionID: existing.id, model }),
@@ -197,7 +215,7 @@ export const Plugin = {
                 )
               }
 
-              const model = override ?? agent.model ?? parent.model
+              const model = override ?? selected.profile?.model ?? agent.model ?? parent.model
               const child =
                 existing ??
                 (yield* sessions
@@ -208,7 +226,10 @@ export const Plugin = {
                     model,
                     // CP-ocp-065 C-6: the creating call, durable so a crash can still name this child. Children
                     // inherit metadata, so this call's own values replace an inherited marker.
-                    metadata: { ...parent.metadata, subagent_call: { messageID: context.messageID, callID: context.id } },
+                    metadata: {
+                      ...parent.metadata,
+                      subagent_call: { messageID: context.messageID, callID: context.id },
+                    },
                   })
                   .pipe(
                     Effect.mapError(
@@ -217,7 +238,9 @@ export const Plugin = {
                   ))
 
               const background = input.background === true
-              yield* context.progress({ sessionID: child.id, status: "running" })
+              const launch = existing === undefined ? model : continued
+              const metadata = agent.roleProfiles && launch ? { agent: agent.id, model: launch } : {}
+              yield* context.progress({ sessionID: child.id, status: "running", ...metadata })
 
               const recovery = {
                 kind: "subagent" as const,
@@ -260,6 +283,7 @@ export const Plugin = {
                 ({
                   output: backgroundResult(child.id),
                   extra: {
+                    ...metadata,
                     receipt: kind,
                     ...(info.notificationID === undefined ? {} : { notificationID: info.notificationID }),
                   },
@@ -270,7 +294,7 @@ export const Plugin = {
               if (accepted.type === "joined" && attachedReturn)
                 return {
                   output: joinedResult(child.id, accepted.background),
-                  extra: { receipt: accepted.background ? "joined-async" : "joined-sync" },
+                  extra: { ...metadata, receipt: accepted.background ? "joined-async" : "joined-sync" },
                 } as const
 
               if (background) {
@@ -283,19 +307,17 @@ export const Plugin = {
                 return receipt(info, accepted.type === "joined" ? "joined-async" : "started")
               }
 
-              const blocked = yield* jobs
-                .block({ id: child.id, sessionID: context.sessionID, generation })
-                .pipe(
-                  // Bound to this call's generation: a slot already holding newer work is left running (audit F1).
-                  Effect.onInterrupt(() =>
-                    Effect.gen(function* () {
-                      const current = yield* jobs.get(child.id)
-                      if (current?.status === "running" && current.generation === generation)
-                        yield* sessions.interrupt(child.id)
-                      yield* jobs.cancel(child.id, { generation })
-                    }),
-                  ),
-                )
+              const blocked = yield* jobs.block({ id: child.id, sessionID: context.sessionID, generation }).pipe(
+                // Bound to this call's generation: a slot already holding newer work is left running (audit F1).
+                Effect.onInterrupt(() =>
+                  Effect.gen(function* () {
+                    const current = yield* jobs.get(child.id)
+                    if (current?.status === "running" && current.generation === generation)
+                      yield* sessions.interrupt(child.id)
+                    yield* jobs.cancel(child.id, { generation })
+                  }),
+                ),
+              )
               if (blocked?.type === "backgrounded") {
                 yield* subagents.observe(recovery, accepted)
                 // The person released the call (Ctrl+B): it runs asynchronously from here (CP-ocp-066 receipt kind).
@@ -316,7 +338,7 @@ export const Plugin = {
                   status: "completed" as const,
                   output: info.output ?? SubagentCompletion.NO_TEXT,
                 },
-                extra: {},
+                extra: metadata,
               } as const
             }).pipe(
               Effect.map((result) => ({
