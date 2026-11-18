@@ -43,7 +43,10 @@ export function Home() {
   // after the user overrides it with /cd.
   createEffect(() => {
     const target = currentLocation()
-    untrack(() => location.set(target))
+    // ACF: read the fields, as a copy: the route store updates a location in place (one /cd after another), which
+    // reading the object alone would miss.
+    const fields = { directory: target.directory, workspaceID: target.workspaceID }
+    untrack(() => location.set(fields))
   })
 
   onMount(() => {

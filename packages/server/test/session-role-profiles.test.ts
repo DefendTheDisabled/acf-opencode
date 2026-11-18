@@ -14,14 +14,16 @@ import { Model } from "@opencode/schema/model"
 import { Location } from "@opencode/schema/location"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Global } from "@opencode/util/global"
-import { Cause, Context, Effect, Exit, Layer, RcMap } from "effect"
+import { Cause, Clock, Context, Effect, Exit, Fiber, Layer, RcMap } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
+import { advance } from "../../core/test/lib/clock"
 import { it } from "../../core/test/lib/effect"
 import { createEmbeddedRoutes } from "../src/routes"
 
 const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: unknown) {
+  const caller = yield* Effect.context()
   const directory = yield* tmpdirScoped()
   yield* Effect.promise(() => fs.writeFile(path.join(directory.path, "opencode.json"), JSON.stringify(config)))
   const location = Location.Ref.make({ directory: AbsolutePath.make(directory.path) })
@@ -42,7 +44,8 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
     .asHttpEffect()
     .pipe(
       Effect.onExit((exit) => Effect.sync(() => exits.push(exit))),
-      HttpEffect.toWebHandlerWith(context),
+      // HTTP owns a separate fiber; retain the test clock for the activation deadline.
+      HttpEffect.toWebHandlerWith(Context.merge(caller, context)),
     )
   const post = (kind: "agent" | "model", body: unknown) =>
     Effect.promise(() =>
@@ -66,6 +69,155 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
   return { info, sessions, instances, locations, location, post, get, warm, exits }
 })
 const tagged = 'Common role.\n<acf-model ids="test/m">\nModel text.\n</acf-model>\n'
+
+for (const flag of [false, true])
+  it.live(`cold first HTTP lookup returns the configured real agent (profiles=${flag})`, () =>
+    Effect.gen(function* () {
+      const value = yield* fixture({
+        experimental: { acf_role_profiles: flag },
+        agents: { held: { system: "Real role" } },
+      })
+      expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+      const first = yield* value.get("held")
+      expect({ status: first.status, body: yield* Effect.promise(() => first.json()) }).toMatchObject({
+        status: 200,
+        body: { data: { id: "held", system: "Real role" } },
+      })
+    }),
+  )
+
+for (const id of ["principal-gemini", "associate-gemini"])
+  it.live(`cold first HTTP agent lookup waits for the exact Gemini retirement reason (${id})`, () =>
+    Effect.gen(function* () {
+      const reason = "Cannot resume this session: its Gemini model is no longer available. Start a new session."
+      const value = yield* fixture({
+        experimental: { acf_role_profiles: true },
+        agents: {
+          held: { system: "Real role" },
+          "principal-gemini": { unavailable: reason },
+          "associate-gemini": { unavailable: reason },
+        },
+      })
+      expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+      const first = yield* value.get(id)
+      expect(first.status).toBe(404)
+      expect(yield* Effect.promise(() => first.json())).toEqual({
+        _tag: "AgentNotFoundError",
+        agentID: id,
+        message: reason,
+      })
+      const warm = yield* value.get(id)
+      expect(warm.status).toBe(404)
+      expect(yield* Effect.promise(() => warm.json())).toEqual({
+        _tag: "AgentNotFoundError",
+        agentID: id,
+        message: reason,
+      })
+      const real = yield* value.get("held")
+      expect(real.status).toBe(200)
+      expect(yield* Effect.promise(() => real.json())).toMatchObject({ data: { id: "held", system: "Real role" } })
+    }),
+  )
+
+for (const flag of [false, true])
+  it.effect(`warm HTTP agent lookup neither waits nor rereads or reactivates plugins (profiles=${flag})`, () =>
+    Effect.gen(function* () {
+      const value = yield* fixture({
+        experimental: { acf_role_profiles: flag },
+        agents: { held: { system: "Real role" } },
+      })
+      yield* value.warm
+      const agents = yield* Agent.Service.pipe(value.instances.provide(value.info))
+      const plugins = yield* Plugin.Service.pipe(value.instances.provide(value.info))
+      const get = spyOn(agents, "get")
+      const select = spyOn(agents, "select")
+      const activate = spyOn(plugins, "activate")
+      const hold = spyOn(plugins, "hold")
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          get.mockRestore()
+          select.mockRestore()
+          activate.mockRestore()
+          hold.mockRestore()
+        }),
+      )
+      const before = yield* Clock.currentTimeMillis
+      for (const count of [1, 2]) {
+        const real = yield* value.get("held")
+        expect(real.status).toBe(200)
+        expect(yield* Effect.promise(() => real.json())).toMatchObject({ data: { id: "held", system: "Real role" } })
+        expect(get.mock.calls).toHaveLength(count)
+        expect(select.mock.calls).toHaveLength(0)
+        expect(activate.mock.calls).toHaveLength(0)
+        expect(hold.mock.calls).toHaveLength(0)
+        expect(yield* Clock.currentTimeMillis).toBe(before)
+      }
+    }),
+  )
+
+it.effect("HTTP agent lookup bounds pending activation with the existing 503 and recovers after release", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({ agents: { held: { system: "Real role" } } })
+    yield* value.warm
+    const plugins = yield* Plugin.Service.pipe(value.instances.provide(value.info))
+    const release = yield* plugins.hold()
+    yield* Effect.addFinalizer(() => release)
+    const completed: Response[] = []
+    const request = yield* value.get("held").pipe(
+      Effect.tap((response) => Effect.sync(() => completed.push(response))),
+      Effect.forkChild({ startImmediately: true }),
+    )
+    yield* advance(() => completed.length > 0)
+    const response = yield* Fiber.join(request)
+    expect(response.status).toBe(503)
+    expect(yield* Effect.promise(() => response.json())).toEqual({
+      _tag: "ServiceUnavailableError",
+      message: "Location plugins did not finish activating",
+      service: "plugin",
+    })
+    yield* release
+    const warm = yield* value.get("held")
+    expect(warm.status).toBe(200)
+    expect(yield* Effect.promise(() => warm.json())).toMatchObject({ data: { id: "held", system: "Real role" } })
+  }),
+)
+
+it.effect("HTTP agent lookup during a plugin's own activation fails boundedly while native host get stays usable", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({ agents: { held: { system: "Real role" } } })
+    yield* value.warm
+    const plugins = yield* Plugin.Service.pipe(value.instances.provide(value.info))
+    const native: boolean[] = []
+    const completed: Response[] = []
+    const source: Plugin.Generation = {
+      id: "self-http-reader",
+      revision: "1",
+      effect: (host) =>
+        Effect.gen(function* () {
+          const direct = yield* host.agent.get({ agentID: Agent.ID.make("missing-self-role") }).pipe(Effect.exit)
+          native.push(Exit.isFailure(direct))
+          completed.push(yield* value.get("held"))
+        }),
+    }
+    const activating = yield* plugins.activate([source]).pipe(Effect.forkChild({ startImmediately: true }))
+    yield* advance(() => completed.length > 0)
+    yield* Fiber.join(activating)
+    expect(native).toEqual([true])
+    expect(completed[0].status).toBe(503)
+    expect(yield* Effect.promise(() => completed[0].json())).toEqual({
+      _tag: "ServiceUnavailableError",
+      message: "Location plugins did not finish activating",
+      service: "plugin",
+    })
+    const warm = yield* value.get("missing-self-role")
+    expect(warm.status).toBe(404)
+    expect(yield* Effect.promise(() => warm.json())).toEqual({
+      _tag: "AgentNotFoundError",
+      agentID: "missing-self-role",
+      message: "Agent not found: missing-self-role",
+    })
+  }),
+)
 
 it.live("HTTP agent lookup returns the exact retirement reason without hiding the real role", () =>
   Effect.gen(function* () {

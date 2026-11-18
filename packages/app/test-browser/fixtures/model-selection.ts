@@ -813,24 +813,34 @@ test("uses historical message selection only when durable and local selection ar
   expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
 })
 
-test("sessions without a selection fall through agent, global, recent, and connected defaults", () => {
-  const f = fixture({
-    agents: [agent("build", key("b"), "low")],
-    config: "provider/c",
-  })
+for (const profiles of [false, true])
+  test(`new sessions and sessions without a selection prefer the agent before native defaults (profiles=${profiles})`, () => {
+    const configured = { providerID: "provider", id: "b", variant: "low" }
 
-  const { local } = f.mount()
-  expect(selection(local)).toEqual({ agent: "build", model: "b", variant: "low" })
-  f.set("agents", [agent("build", key("removed"))])
-  expect(local.model.current()?.id).toBe("c")
-  f.setPreferences("recent", [key("removed"), key("b")])
-  f.set("config", "provider/removed")
-  expect(local.model.current()?.id).toBe("b")
-  f.setPreferences("recent", [key("removed")])
-  expect(local.model.current()?.id).toBe("a")
-  f.set("providers", [])
-  expect(local.model.current()).toBeUndefined()
-})
+    const definition = agent("build", key("b"), "low")
+
+    if (profiles)
+      Object.assign(definition, { roleProfiles: true, modelProfiles: [{ alias: "first", model: configured }] })
+
+    const f = fixture({
+      agents: [definition],
+      config: "provider/c",
+    })
+
+    const { local } = f.mount()
+    expect(selection(local)).toEqual({ agent: "build", model: "b", variant: "low" })
+    f.set("route", "id", undefined)
+    expect(selection(local)).toEqual({ agent: "build", model: "b", variant: "low" })
+    f.set("agents", [agent("build", key("removed"))])
+    expect(local.model.current()?.id).toBe("c")
+    f.setPreferences("recent", [key("removed"), key("b")])
+    f.set("config", "provider/removed")
+    expect(local.model.current()?.id).toBe("b")
+    f.setPreferences("recent", [key("removed")])
+    expect(local.model.current()?.id).toBe("a")
+    f.set("providers", [])
+    expect(local.model.current()).toBeUndefined()
+  })
 
 test("global and agent model/variant defaults react to configuration replacement", () => {
   const f = fixture({ config: { providerID: "provider", model: "a", variant: "low" } })

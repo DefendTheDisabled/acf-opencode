@@ -1,5 +1,6 @@
 import { beforeEach, expect, test } from "bun:test"
-import { takeDraft } from "../src/component/prompt/draft-stash"
+import { TextAttributes, type CapturedFrame } from "@opentui/core"
+import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
 import { json } from "./fixture/tui-client"
@@ -9,7 +10,7 @@ import { json } from "./fixture/tui-client"
 
 beforeEach(() => {
   // Each fixture is a fresh window, but test files share the native module's in-memory home slot.
-  takeDraft(undefined)
+  takeDraft(homeDraftKey({ directory: process.cwd() }))
 })
 
 const located = (directory: string) => ({ directory, project: { id: "project", directory, canonical: directory } })
@@ -116,7 +117,13 @@ function info(id: string, title: string, directory: string, extra: Record<string
 }
 
 /** A finished subagent call naming the superseded `associate-opus`, carrying the given extra metadata. */
-function call(id: string, description: string, sessionID: string, metadata: Record<string, unknown>) {
+function call(
+  id: string,
+  description: string | undefined,
+  sessionID: string,
+  metadata: Record<string, unknown>,
+  agent = "associate-opus",
+) {
   return {
     type: "tool",
     id,
@@ -124,16 +131,22 @@ function call(id: string, description: string, sessionID: string, metadata: Reco
     time: { created: 2 },
     state: {
       status: "completed",
-      input: { description, agent: "associate-opus", prompt: "Look" },
+      input: { description, agent, prompt: "Look" },
       content: [{ type: "text", text: "done" }],
       metadata: { sessionID, status: "completed", ...metadata },
     },
   }
 }
 
-async function transcript(input: { profiles: boolean; width?: number }) {
+async function transcript(input: {
+  profiles: boolean
+  width?: number
+  directory?: string
+  extra?: boolean
+  streaming?: boolean
+}) {
   const state = await tmpdir()
-  const cwd = process.cwd()
+  const cwd = input.directory ?? process.cwd()
   const location = located(cwd)
   const messages = [
     { id: "msg_root_u", type: "user", text: "Look", time: { created: 1 } },
@@ -152,6 +165,24 @@ async function transcript(input: { profiles: boolean; width?: number }) {
         }),
         call("call_none", "No metadata", "ses_child400GGGGGGGG", {}),
         call("call_cached", "Cached child", cachedChild, { agent: "associate", model: opus }),
+        ...(input.extra
+          ? [
+              call("call_unnamed", undefined, "ses_child500HHHHHHHH", { agent: "partner", model: opus }),
+              call("call_legacy", "Legacy fallback", "ses_child600IIIIIIII", {}, "assistant-sonnet"),
+              call("call_legacy_unnamed", undefined, "ses_child700JJJJJJJJ", {}, "assistant-flash"),
+            ]
+          : []),
+        ...(input.streaming
+          ? [
+              {
+                type: "tool",
+                id: "call_streaming",
+                name: "subagent",
+                time: { created: 3 },
+                state: { status: "streaming", input: '{"description":"Streaming card","agent":"partner"' },
+              },
+            ]
+          : []),
       ],
       time: { created: 2, completed: 4_002 },
       // A finished turn: only a terminal finish draws the footer.
@@ -160,7 +191,7 @@ async function transcript(input: { profiles: boolean; width?: number }) {
   ]
   const app = await createAppFixture({
     width: input.width ?? 120,
-    height: 30,
+    height: input.extra ? 44 : 30,
     state: state.path,
     config: { animations: false, tabs: { mode: "off" } },
     args: { sessionID: root },
@@ -231,13 +262,13 @@ test("Task cards: the cached child names itself; otherwise a complete launch sel
   const frame = await fixture.app.waitForFrame(
     (frame) => frame.includes("Cached child") && frame.includes("No metadata") && frame.includes("· second"),
   )
-  expect(line(frame, "Full metadata")).toContain("associate:opus-5-5 Subagent — Full metadata")
-  // Old, partial or malformed metadata keeps the native title: the call's own agent, titlecased.
-  expect(line(frame, "Partial metadata")).toContain("Associate-Opus Subagent — Partial metadata")
-  expect(line(frame, "Malformed metadata")).toContain("Associate-Opus Subagent — Malformed metadata")
-  expect(line(frame, "No metadata")).toContain("Associate-Opus Subagent — No metadata")
+  expect(line(frame, "Full metadata")).toContain("associate:opus-5-5 — Full metadata")
+  // Old, partial or malformed metadata keeps the call's own titlecased agent, without the ON-only suffix.
+  expect(line(frame, "Partial metadata")).toContain("Associate-Opus — Partial metadata")
+  expect(line(frame, "Malformed metadata")).toContain("Associate-Opus — Malformed metadata")
+  expect(line(frame, "No metadata")).toContain("Associate-Opus — No metadata")
   // The cached child wins even with no model of its own: its current selection, not the call's launch facts.
-  expect(line(frame, "Cached child")).toContain("associate Subagent — Cached child")
+  expect(line(frame, "Cached child")).toContain("associate — Cached child")
   expect(line(frame, "Cached child")).not.toContain("opus-5-5")
 })
 
@@ -250,6 +281,83 @@ test("without role profiles: launch metadata still names an unloaded call; a cac
   expect(line(frame, "Full metadata")).toContain("associate:opus-5-5 Subagent — Full metadata")
   expect(line(frame, "No metadata")).toContain("Associate-Opus Subagent — No metadata")
   expect(line(frame, "Cached child")).toContain("Associate-Opus Subagent — Cached child")
+})
+
+// Associate-Opus S-1: raw streaming input is not parsed yet, so no agent name is known.
+for (const profiles of [false, true])
+  test(`S1: a streaming task card keeps its native pending title (profiles=${profiles})`, async () => {
+    await using fixture = await transcript({ profiles, streaming: true })
+    const frame = await fixture.app.waitForFrame(
+      (frame) =>
+        frame.includes("Cached child") &&
+        frame.includes("No metadata") &&
+        frame.includes(profiles ? "Build · second" : "Build · Second Model"),
+    )
+    if (process.env.ROW4_F3_CAPTURE_ROOT)
+      await Bun.write(`${process.env.ROW4_F3_CAPTURE_ROOT}/s1-streaming-${profiles}.txt`, frame)
+    expect(frame).toContain("Delegating…")
+    expect(frame).not.toMatch(/\bGeneral\b/)
+  })
+
+const attributes = [
+  [TextAttributes.BOLD, 1],
+  [TextAttributes.DIM, 2],
+  [TextAttributes.ITALIC, 3],
+  [TextAttributes.UNDERLINE, 4],
+  [TextAttributes.BLINK, 5],
+  [TextAttributes.INVERSE, 7],
+  [TextAttributes.HIDDEN, 8],
+  [TextAttributes.STRIKETHROUGH, 9],
+] as const
+
+function ansi(frame: CapturedFrame) {
+  return frame.lines
+    .map(
+      (row) =>
+        row.spans
+          .map((span) => {
+            const foreground = span.fg.toInts()
+            const background = span.bg.toInts()
+            const codes = attributes.filter((item) => span.attributes & item[0]).map((item) => item[1])
+            return `\x1b[0;${[...codes, `38;2;${foreground.slice(0, 3).join(";")}`, ...(background[3] > 0 ? [`48;2;${background.slice(0, 3).join(";")}`] : [])].join(";")}m${span.text}`
+          })
+          .join("") + "\x1b[0m",
+    )
+    .join("\r\n")
+}
+
+test("F3 ON cards omit the suffix for missing descriptions and legacy metadata", async () => {
+  await using fixture = await transcript({ profiles: true, extra: true, directory: "C:/row4-card-fixture" })
+  const frame = await fixture.app.waitForFrame(
+    (frame) =>
+      frame.includes("Assistant-Flash") &&
+      frame.includes("Legacy fallback") &&
+      frame.includes("· second") &&
+      frame.includes("↳ 0ms"),
+  )
+  expect(line(frame, "partner:opus-5-5")).not.toContain("Subagent")
+  expect(line(frame, "partner:opus-5-5")).not.toContain(" —")
+  expect(line(frame, "Legacy fallback")).toContain("Assistant-Sonnet — Legacy fallback")
+  expect(line(frame, "Assistant-Flash")).not.toContain("Subagent")
+  expect(line(frame, "Assistant-Flash")).not.toContain(" —")
+  if (process.env.ROW4_F3_CAPTURE_ROOT) {
+    await Bun.write(`${process.env.ROW4_F3_CAPTURE_ROOT}/tui-on.txt`, frame)
+    await Bun.write(`${process.env.ROW4_F3_CAPTURE_ROOT}/tui-on.ans`, ansi(fixture.app.captureSpans()))
+  }
+})
+
+test.each([120, 60])("F3 OFF capture keeps native task-card text (%i columns)", async (width) => {
+  await using fixture = await transcript({ profiles: false, width, extra: true, directory: "C:/row4-card-fixture" })
+  const frame = await fixture.app.waitForFrame(
+    (frame) => frame.includes("Legacy fallback") && frame.includes("Second Model") && frame.includes("↳ 0ms"),
+  )
+  expect(line(frame, "Full metadata")).toContain("associate:opus-5-5 Subagent")
+  expect(line(frame, "Legacy fallback")).toContain("Assistant-Sonnet Subagent")
+  // Native OFF cards with no description still show their original pending fallback, not a new title.
+  expect(frame).not.toContain("Assistant-Flash")
+  expect(frame.match(/Delegating…/g)).toHaveLength(2)
+  if (process.env.ROW4_F3_CAPTURE_ROOT)
+    await Bun.write(`${process.env.ROW4_F3_CAPTURE_ROOT}/tui-off-${width}.txt`, frame)
 })
 
 test("the turn-end footer names the turn's short model ID with role profiles on, its catalog name without", async () => {

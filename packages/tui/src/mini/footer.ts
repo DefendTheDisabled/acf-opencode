@@ -238,6 +238,7 @@ export class RunFooter implements FooterApi {
           .finally(() => this.destroyTheme(theme))
       },
       shellOutput: () => this.miniSettings().shell_output === "show",
+      roleProfiles: () => roleProfiles(this.agents()),
       mono: this.miniSettings().mono,
       imagePreview: this.options.tuiConfig.session?.image_preview,
     })

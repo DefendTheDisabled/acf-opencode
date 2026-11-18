@@ -93,6 +93,7 @@ export class RunScrollbackStream {
   private treeSitterClient: TreeSitterClient | undefined
   private wrote: boolean
   private shellOutput: () => boolean
+  private roleProfiles: () => boolean
   private mono: boolean
   private imagePreview: boolean
   private destroyed = false
@@ -107,6 +108,7 @@ export class RunScrollbackStream {
       treeSitterClient?: TreeSitterClient
       onThemeRelease?: (theme: RunTheme) => void
       shellOutput?: () => boolean
+      roleProfiles?: () => boolean
       mono?: boolean
       imagePreview?: boolean
     } = {},
@@ -114,6 +116,7 @@ export class RunScrollbackStream {
     this.treeSitterClient = options.treeSitterClient
     this.wrote = options.wrote ?? false
     this.shellOutput = options.shellOutput ?? (() => true)
+    this.roleProfiles = options.roleProfiles ?? (() => false)
     this.mono = options.mono ?? false
     this.imagePreview = options.imagePreview ?? false
     this.onThemeRelease = options.onThemeRelease
@@ -465,7 +468,11 @@ export class RunScrollbackStream {
       return
     }
 
-    const body = entryBody(commit, { shellOutput: this.shellOutput(), mono: this.mono })
+    const body = entryBody(commit, {
+      shellOutput: this.shellOutput(),
+      mono: this.mono,
+      roleProfiles: this.roleProfiles(),
+    })
     if (body.type === "none") {
       if (entryDone(commit)) {
         this.markRendered(await this.finishActive(false))

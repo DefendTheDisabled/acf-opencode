@@ -2,21 +2,10 @@ import path from "path"
 import net from "net"
 import { readFileSync } from "fs"
 import { copyFile, mkdir, readFile, rename, rm } from "fs/promises"
-import { createComputed, createEffect, createSignal, on, onCleanup } from "solid-js"
-import { useRenderer } from "@opentui/solid"
-import type { LocationRef } from "@opencode/client"
+import { onCleanup } from "solid-js"
 import { Flock } from "@opencode/util/flock"
-import {
-  attachDraftDisk,
-  requestMounted,
-  windowDrafts,
-  type DraftEntry,
-  type DraftTransfer,
-} from "../component/prompt/draft-stash"
-import { useData } from "../context/data"
+import { attachDraftDisk, windowDrafts, type DraftEntry, type DraftTransfer } from "../component/prompt/draft-stash"
 import { useEvent } from "../context/event"
-import { useLocation } from "../context/location"
-import { useRoute } from "../context/route"
 import { useTuiApp, useTuiLifecycle, useTuiPaths } from "../context/runtime"
 import { useToast } from "../ui/toast"
 import { writeJsonAtomic } from "../util/persistence"
@@ -59,32 +48,11 @@ export function PromptDrafts() {
   const paths = useTuiPaths()
   const app = useTuiApp()
   const event = useEvent()
-  const route = useRoute()
-  const location = useLocation()
-  const data = useData()
   const toast = useToast()
-  const renderer = useRenderer()
-  // The new-session tab's folder: the route's when the tab opens (before Home applies it), then any change of folder
-  // on the tab, such as /cd. A stashed home draft keeps the folder it was typed for.
-  const [home, setHome] = createSignal(homeKey(data.location.default()))
-  // The route store is reconciled in place, so read its fields rather than its identity.
-  createComputed(() => {
-    if (route.data.type === "home") setHome(homeKey(route.data.location ?? data.location.default()))
-  })
-  createEffect(
-    on(
-      () => location.ref,
-      (ref) => {
-        if (ref && route.data.type === "home") setHome(homeKey(ref))
-      },
-      { defer: true },
-    ),
-  )
   const file = createDraftFile({
     file: path.join(paths.state, app.channel, "prompt-drafts.json"),
     locks: path.join(paths.state, app.channel, "locks"),
     presence: path.join(paths.state, app.channel, "presence"),
-    home,
     drafts: windowDrafts,
     restored: (count) =>
       toast.show({
@@ -96,8 +64,6 @@ export function PromptDrafts() {
       }),
   })
   const detach = attachDraftDisk(file)
-  // The new-session tab moved to another folder: that folder's drafts, if its composer is empty.
-  createEffect(on(home, () => requestMounted(undefined, renderer.widthMethod), { defer: true }))
   // A graceful exit writes once more; whichever of the lifecycle finalizer and this cleanup comes first does it.
   const close = () => file.close().finally(detach)
   useTuiLifecycle().add(close)
@@ -106,19 +72,15 @@ export function PromptDrafts() {
   return null
 }
 
-function homeKey(location: LocationRef) {
-  return `home:${location.directory}${location.workspaceID ? `#${location.workspaceID}` : ""}`
-}
-
-type Transfer = DraftTransfer & { sessionID: string | undefined; key: string; asked: number }
+type Transfer = DraftTransfer & { key: string; asked: number }
 
 export function createDraftFile(input: {
   file: string
   locks: string
   /** Directory for the presence socket outside Windows. */
   presence: string
-  home: () => string
-  drafts: () => { sessionID: string | undefined; entry: DraftEntry }[]
+  /** Each tab's unsent text, by its draft key: a session ID or a new-session tab's `home:<folder>`. */
+  drafts: () => { key: string; entry: DraftEntry }[]
   restored?: (count: number) => void
   window?: string
   now?: () => number
@@ -128,7 +90,6 @@ export function createDraftFile(input: {
 }) {
   const window = input.window ?? crypto.randomUUID()
   const now = input.now ?? Date.now
-  const key = (sessionID: string | undefined) => sessionID ?? input.home()
   const where = (owner: string) => presencePath(input.presence, owner)
   const transfers: Transfer[] = []
   // Slots this window reserved and showed; the next write removes them, with the composer's text in the same file.
@@ -149,18 +110,16 @@ export function createDraftFile(input: {
   const file = {
     window,
     /**
-     * Asks for the drafts ended windows left for this tab. Under the file lock, if the tab's key is unchanged and the
-     * transfer is still eligible, one write records them as this window's and removes the originals; only then are
-     * they shown.
+     * Asks for the drafts ended windows left for this tab. Under the file lock, if the transfer is still eligible, one
+     * write records them as this window's and removes the originals; only then are they shown.
      */
-    request(sessionID: string | undefined, transfer: DraftTransfer) {
-      const target = key(sessionID)
-      if (state.closing || forgotten.has(target)) return
+    request(tab: string, transfer: DraftTransfer) {
+      if (state.closing || forgotten.has(tab)) return
       const text = readNow(input.file)
       // Unreadable now: a later mount asks again.
       if (text instanceof Error) return
-      if (!decode(text).drafts.some((slot) => slot.key === target && slot.window !== window)) return
-      transfers.push({ ...transfer, sessionID, key: target, asked: performance.now() })
+      if (!decode(text).drafts.some((slot) => slot.key === tab && slot.window !== window)) return
+      transfers.push({ ...transfer, key: tab, asked: performance.now() })
       void file.flush()
     },
     /** Schedules a write; `cleared` (a submit or a cleared composer) writes at once. */
@@ -254,10 +213,10 @@ export function createDraftFile(input: {
     })
     deleted.forEach((sessionID) => deleting.delete(sessionID))
     delivered.splice(0, shown.length)
-    // Shown only to a composer still empty, untouched and in the same folder; otherwise the reservation lapses at the
-    // next write and the drafts stay where they were.
+    // Shown only to a composer still on the tab, empty and untouched; otherwise the reservation lapses at the next write
+    // and the drafts stay where they were.
     offers
-      .filter((offer) => key(offer.transfer.sessionID) === offer.transfer.key && offer.transfer.eligible())
+      .filter((offer) => offer.transfer.eligible())
       .forEach((offer) => {
         offer.transfer.show(offer.prompt)
         delivered.push(...offer.slots)
@@ -275,13 +234,11 @@ export function createDraftFile(input: {
           throw new Error(`Leaving ${input.file} unchanged: it is not a version ${VERSION} prompt draft file`)
         // Bytes this window cannot read are kept beside the file rather than overwritten.
         if (current.status === "corrupt") await rename(input.file, `${input.file}.corrupt-${now()}`)
-        // Still wanted: answered in time, for the same tab key (a new-session tab may have changed folder), by a
-        // composer still empty and untouched since it asked; one request per key.
+        // Still wanted: answered in time, by a composer still on the tab (a new-session tab may have changed folder),
+        // empty and untouched since it asked; one request per key.
         const wanted = asked.filter(
           (transfer) =>
-            performance.now() - transfer.asked <= (input.answerWithin ?? TRANSFER_WINDOW_MS) &&
-            key(transfer.sessionID) === transfer.key &&
-            transfer.eligible(),
+            performance.now() - transfer.asked <= (input.answerWithin ?? TRANSFER_WINDOW_MS) && transfer.eligible(),
         )
         const live = wanted.filter(
           (transfer, index) => wanted.findIndex((other) => other.key === transfer.key) === index,
@@ -323,7 +280,7 @@ export function createDraftFile(input: {
             input
               .drafts()
               .map((item) => ({
-                key: key(item.sessionID),
+                key: item.key,
                 cursor: Number.isFinite(item.entry.cursor) ? item.entry.cursor : undefined,
                 prompt: item.entry.prompt,
               }))

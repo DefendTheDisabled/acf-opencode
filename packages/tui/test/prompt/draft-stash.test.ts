@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { saveDraft, takeDraft } from "../../src/component/prompt/draft-stash"
+import { homeDraftKey, saveDraft, takeDraft } from "../../src/component/prompt/draft-stash"
 import { emptyPrompt } from "../../src/prompt/history"
 
 // The Prompt component stashes an unsent draft in onCleanup and takes it back
-// in onMount across route remounts, keyed by sessionID or undefined for home.
+// in onMount across route remounts, keyed by sessionID or, for home, the folder
+// it shows (ACF).
 
 function draft(text: string, cursor = text.length) {
   return { prompt: { ...emptyPrompt(), text }, cursor }
@@ -27,10 +28,20 @@ describe("prompt draft stash", () => {
     const one = draft("DRAFT-ONE")
     const home = draft("draft on home")
     saveDraft("ses_one", one)
-    saveDraft(undefined, home)
+    saveDraft(homeDraftKey({ directory: "/work/a" }), home)
 
-    expect(takeDraft(undefined)).toBe(home)
+    expect(takeDraft(homeDraftKey({ directory: "/work/a" }))).toBe(home)
     expect(takeDraft("ses_one")).toBe(one)
+  })
+
+  // ACF: upstream kept one home draft, which came back on the next new-session tab in any folder.
+  test("each folder's new-session tab keeps its own draft, by folder and workspace", () => {
+    const a = draft("for folder A")
+    saveDraft(homeDraftKey({ directory: "/work/a" }), a)
+
+    expect(takeDraft(homeDraftKey({ directory: "/work/b" }))).toBeUndefined()
+    expect(takeDraft(homeDraftKey({ directory: "/work/a", workspaceID: "wrk_1" }))).toBeUndefined()
+    expect(takeDraft(homeDraftKey({ directory: "/work/a" }))).toBe(a)
   })
 
   test("a newer draft for the same slot replaces the older one", () => {

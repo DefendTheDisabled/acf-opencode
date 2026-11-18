@@ -2,6 +2,25 @@ import { expect, test } from "bun:test"
 import { agent, model, renderLocal, session } from "../fixture/local"
 import { json } from "../fixture/tui-client"
 
+for (const profiles of [false, true])
+  test(`a new TUI session prefers the agent's model over the first available model (profiles=${profiles})`, async () => {
+    const configured = { providerID: "provider", id: "second", variant: "high" }
+    await using setup = await renderLocal({
+      models: [model("first", ["low", "high"]), model("second", ["low", "high"])],
+      agents: [
+        {
+          ...agent("build", configured),
+          ...(profiles ? { roleProfiles: true, modelProfiles: [{ alias: "first", model: configured }] } : {}),
+        },
+      ],
+    })
+    expect(setup.local.model.selection()).toEqual({
+      providerID: configured.providerID,
+      modelID: configured.id,
+      variant: configured.variant,
+    })
+  })
+
 test("cycles all recent models in a stable order in both directions", async () => {
   await using setup = await renderLocal({
     models: [model("first"), model("second"), model("third")],

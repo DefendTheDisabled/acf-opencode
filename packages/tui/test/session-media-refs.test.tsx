@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { createAppFixture } from "./fixture/app"
 import { directory, json } from "./fixture/tui-client"
-import { takeDraft } from "../src/component/prompt/draft-stash"
+import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
 import type { PromptInfo } from "../src/prompt/history"
 import { copyPlugin } from "./fixture/fixture"
 
@@ -79,7 +79,7 @@ const unavailable: Respond = () => new Response("unavailable", { status: 503 })
 async function openSession(server: { inbox?: unknown[]; plugins?: string[]; respond?: Record<string, Respond> }) {
   // Drafts are stashed per tab for the whole process, so an earlier test or test file would prefill a composer. A home
   // draft would also turn the slash command typed there by `leaveAndReturn` into more text.
-  for (const id of [undefined, session.id, forked.id]) takeDraft(id)
+  for (const id of [homeDraftKey({ directory }), session.id, forked.id]) takeDraft(id)
   const calls: string[] = []
   const capabilities = new Map<string, string | null>()
   const logged: Partial<Record<string, Respond>> = {
