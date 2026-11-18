@@ -19,6 +19,12 @@ export function taskSelection(metadata: unknown) {
   return Option.getOrUndefined(task(metadata))
 }
 
+/** Compact launch selection; old, partial or malformed task metadata stays on the native path. */
+export function taskSelectionLabel(metadata: unknown) {
+  const selection = taskSelection(metadata)
+  return selection && AcfAgentIdentity.compact(selection.agent, selection.model)
+}
+
 function reference(model: ProfileModel): Model.Ref {
   return {
     providerID: Provider.ID.make(model.providerID),

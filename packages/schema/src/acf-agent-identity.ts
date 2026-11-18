@@ -88,6 +88,11 @@ export function preferred(
   return variant === undefined ? model : { ...model, variant }
 }
 
+/** The compact form needs only the natural label/model fields, not a fabricated session address. */
+export function compact(agent: string, model?: Model.Ref, options?: { readonly provider?: boolean }) {
+  return model ? `${agent}:${options?.provider ? `${model.providerID}/` : ""}${model.id}` : agent
+}
+
 /** Model IDs remain verbatim; aliases and variants are details, never model-label abbreviations. */
 export function format(
   identity: Info,
@@ -102,7 +107,7 @@ export function format(
       : identity.served.state === "known"
         ? identity.served.model
         : undefined
-  const label = model ? `${agent}:${options?.provider ? `${model.providerID}/` : ""}${model.id}` : agent
+  const label = compact(agent, model, options)
   if (options?.compact) return label
   return `${label}@${identity.projectLabel ?? identity.projectID}:${identity.sessionID}`
 }
