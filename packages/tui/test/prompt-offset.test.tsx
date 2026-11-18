@@ -1,12 +1,12 @@
 import { beforeEach, expect, test } from "bun:test"
 import path from "node:path"
-import { takeDraft } from "../src/component/prompt/draft-stash"
+import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
 import { directory, json } from "./fixture/tui-client"
 
 // Earlier app tests in this process can leave a home draft that the prompt would restore.
-beforeEach(() => takeDraft(undefined))
+beforeEach(() => takeDraft(homeDraftKey({ directory })))
 
 test("an agent mention after a tab replaces only the mention", async () => {
   const location = { directory, project: { id: "proj_test", directory, canonical: directory } }

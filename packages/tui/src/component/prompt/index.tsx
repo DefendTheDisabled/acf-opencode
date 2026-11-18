@@ -10,7 +10,19 @@ import {
   stripAnsiSequences,
   type KeyEvent,
 } from "@opentui/core"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match, For } from "solid-js"
+import {
+  createComputed,
+  createEffect,
+  createMemo,
+  onMount,
+  createSignal,
+  onCleanup,
+  on,
+  Show,
+  Switch,
+  Match,
+  For,
+} from "solid-js"
 import path from "path"
 import { useLocal } from "../../context/local"
 import { useTheme, useThemes } from "../../context/theme"
@@ -31,8 +43,16 @@ import { useExit } from "../../context/exit"
 import { expandPromptInputPastedText, realignPromptInputMentions } from "../../prompt/mention"
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
-import { emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
-import { draftChanged, registerComposer, requestDraft, saveDraft, takeDraft } from "./draft-stash"
+import { appendPrompt, emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
+import {
+  appendToSessionPrompt,
+  draftChanged,
+  homeDraftKey,
+  registerComposer,
+  requestDraft,
+  saveDraft,
+  takeDraft,
+} from "./draft-stash"
 import { Skill } from "@opencode/schema/skill"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
@@ -303,6 +323,8 @@ export function Prompt(props: PromptProps) {
             }
             if (sourceProjectID) directoryRecents.touch(sourceProjectID, location.directory)
             currentLocation.set(location)
+            // ACF: the new-session tab now shows that folder; its drafts are that folder's.
+            setHomeTab(homeDraftKey(location))
             setPendingDirectory(undefined)
             return
           }
@@ -734,10 +756,25 @@ export function Prompt(props: PromptProps) {
   // instance belongs to exactly one tab. Reading props.sessionID lazily would
   // observe the *next* route during onCleanup and stash under the wrong tab.
   const stashSessionID = props.sessionID
+  // ACF: the new-session tab keeps its draft under the folder it shows: the route's, or the one /cd moved it to. Read
+  // from the route, not the location, which opening another folder's session changes before this tab closes.
+  const [homeTab, setHomeTab] = createSignal(homeDraftKey(data.location.default()))
+  // The route store is reconciled in place, so read its fields rather than its identity.
+  createComputed(() => {
+    if (route.data.type === "home") setHomeTab(homeDraftKey(route.data.location ?? data.location.default()))
+  })
+  const draftTab = () => stashSessionID ?? homeTab()
+  // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if the
+  // composer still shows the tab, empty, then.
+  const requestStored = (tab: string) =>
+    requestDraft(tab, renderer.widthMethod, {
+      current: () => (disposed || input.isDestroyed || draftTab() !== tab ? undefined : store.prompt),
+      set: (prompt) => ref.set(prompt),
+    })
 
   onMount(() => {
-    onCleanup(registerComposer(stashSessionID, ref))
-    const saved = takeDraft(stashSessionID)
+    createComputed(() => onCleanup(registerComposer(draftTab(), ref)))
+    const saved = takeDraft(draftTab())
     if (store.prompt.text) return
     if (saved && saved.prompt.text) {
       input.setText(saved.prompt.text)
@@ -746,18 +783,33 @@ export function Prompt(props: PromptProps) {
       input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
       return
     }
-    // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if
-    // the composer is still empty then.
-    requestDraft(stashSessionID, renderer.widthMethod, {
-      current: () => (disposed || input.isDestroyed ? undefined : store.prompt),
-      set: (prompt) => ref.set(prompt),
-    })
+    requestStored(draftTab())
   })
+
+  // ACF: the open new-session tab moved to another folder. Its text stays, as upstream. A draft stashed for that folder
+  // comes back into the composer, after any text, since closing the tab would otherwise overwrite it; with neither,
+  // the folder's stored drafts are asked for.
+  createEffect(
+    on(
+      draftTab,
+      (tab) => {
+        const saved = takeDraft(tab)
+        if (saved?.prompt.text) {
+          ref.set(
+            store.prompt.text ? appendPrompt(unwrap(store.prompt), saved.prompt, renderer.widthMethod) : saved.prompt,
+          )
+          return
+        }
+        if (!store.prompt.text) requestStored(tab)
+      },
+      { defer: true },
+    ),
+  )
 
   onCleanup(() => {
     disposed = true
     if (store.prompt.text) {
-      saveDraft(stashSessionID, { prompt: unwrap(store.prompt), cursor: input.cursorOffset })
+      saveDraft(draftTab(), { prompt: unwrap(store.prompt), cursor: input.cursorOffset })
     }
     setInputTarget(undefined)
     props.ref?.(undefined)
@@ -767,7 +819,7 @@ export function Prompt(props: PromptProps) {
   createEffect(
     on(
       () => store.prompt.text,
-      (text) => draftChanged(stashSessionID, text === ""),
+      (text) => draftChanged(draftTab(), text === ""),
       { defer: true },
     ),
   )
@@ -1309,12 +1361,13 @@ export function Prompt(props: PromptProps) {
           const draft = current?.text
             ? { prompt: { ...unwrap(current) }, cursor: Infinity }
             : (takeDraft(created.id) ?? { prompt: entry, cursor: Infinity })
-          saveDraft(undefined, draft)
+          // ACF: back to the new-session tab of the folder it was typed for, after anything typed there since.
+          appendToSessionPrompt(homeDraftKey(location), draft.prompt, renderer.widthMethod)
           active?.reset()
           if (sessionTabs.enabled()) {
             sessionTabs.close(created.id)
           } else if (route.data.type === "session" && route.data.sessionID === created.id) {
-            route.navigate({ type: "home" })
+            route.navigate({ type: "home", location })
           }
         },
       }

@@ -1,13 +1,14 @@
 import { InputRenderable } from "@opentui/core"
 import { beforeEach, expect, test } from "bun:test"
-import { takeDraft } from "../src/component/prompt/draft-stash"
+import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
+import { directory } from "./fixture/tui-client"
 import { createAppFixture } from "./fixture/app"
 import { copyPlugin } from "./fixture/fixture"
 
 type Fixture = Awaited<ReturnType<typeof createAppFixture>>
 
 beforeEach(() => {
-  takeDraft(undefined)
+  takeDraft(homeDraftKey({ directory }))
 })
 
 test("setup layers before and after await reach keyboard, palette, and slash across disable and enable", async () => {
