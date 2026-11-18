@@ -73,7 +73,6 @@ import { directoryRecentValue } from "../../prompt/directory-completion"
 import { useWorkingDirectoryActions } from "../../ui/working-directory-actions"
 import { truncateFilePath } from "../../ui/file-path"
 import { PromptMetadataRow } from "./metadata"
-import { agentIdentityLabel } from "@opencode/client/profile-selection"
 import { limitLabel, useUsageLimits } from "../usage"
 
 export type PromptProps = {
@@ -1610,26 +1609,10 @@ export function Prompt(props: PromptProps) {
 
       const agent = local.agent.current()
       const model = local.model.parsed()
-      const selection = local.model.selection()
-      const session = props.sessionID ? data.session.get(props.sessionID) : undefined
+      // Row 4 (a6fee87a §6.1): a ready selection keeps the native cells, `Agent@project` then the model, which reads
+      // its short ID with role profiles on. Only a blocked agent above gives a diagnostic identity.
       return {
         agentLabel: agent ? Locale.titlecase(agent.id) : undefined,
-        identity:
-          agent && local.agent.roleProfiles()
-            ? agentIdentityLabel(
-                {
-                  agent: agent.id,
-                  model: selection && {
-                    providerID: selection.providerID,
-                    id: selection.modelID,
-                    variant: selection.variant,
-                  },
-                  sessionID: props.sessionID ?? "",
-                  projectID: session?.projectID ?? "",
-                },
-                !props.sessionID,
-              )
-            : undefined,
         agentColor: agent ? local.agent.color(agent.id) : undefined,
         modelLabel: model.model,
         providerLabel: model.provider,

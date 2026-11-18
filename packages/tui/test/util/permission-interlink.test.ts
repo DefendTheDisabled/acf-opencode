@@ -27,14 +27,34 @@ describe("a question whose tool call is not loaded", () => {
       title: "Subagent",
       incomplete: DETAILS_NOT_LOADED,
     })
-    // Controls: a loaded call renders as today, and a loaded call that gave no agent keeps today's fallback.
+    // Controls: a loaded call renders as today (native Core asks on the agent the call names, so the two agree), and a
+    // loaded call that gave no agent keeps today's fallback.
     const loaded = permissionPresentation({
       action: "subagent",
-      resources: ["worker"],
+      resources: ["explore"],
       input: { agent: "explore", description: "Find the seam" },
     })
     expect(loaded).toEqual({ icon: "#", title: "Explore Subagent", lines: ["◉ Find the seam"] })
     expect(permissionPresentation({ action: "subagent", resources: ["worker"] }).title).toBe("General Subagent")
+  })
+
+  // Row 4 (a6fee87a §6.1): with role profiles on, a call naming an old agent ID is asked about as its role. The title
+  // names the agent the ask is for, the request's resource, not the literal ID the call typed.
+  test("row 4: a superseded agent ID's subagent ask names its role", () => {
+    const superseded = permissionPresentation({
+      action: "subagent",
+      resources: ["associate"],
+      input: { agent: "associate-opus", description: "Review the diff" },
+    })
+    expect(superseded).toEqual({ icon: "#", title: "Associate Subagent", lines: ["◉ Review the diff"] })
+    // Confusable negative: the same call with the old ID as its resource keeps the old ID.
+    expect(
+      permissionPresentation({
+        action: "subagent",
+        resources: ["associate-opus"],
+        input: { agent: "associate-opus", description: "Review the diff" },
+      }).title,
+    ).toBe("Associate-Opus Subagent")
   })
 
   test("an lsp ask invents no operation; a shell ask lists what the request names", () => {
@@ -188,14 +208,14 @@ describe("a question whose tool call is not loaded", () => {
       id: "per_1",
       sessionID: "ses_1",
       action: "subagent",
-      resources: ["worker"],
+      resources: ["explore"],
       metadata: {},
       save: [],
       ...input,
     })
     const source = { type: "tool" as const, messageID: "msg_1", id: "call_1" }
     expect(permissionInfo(request({ source })).lines).toEqual([DETAILS_NOT_LOADED])
-    expect(permissionInfo(request({ source })).title).toBe("Worker Subagent")
+    expect(permissionInfo(request({ source })).title).toBe("Explore Subagent")
     const tool = canonicalToolPart(
       "subagent",
       { status: "running", input: { agent: "explore" }, metadata: {} },

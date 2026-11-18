@@ -168,7 +168,7 @@ for (const profiles of [false, true]) {
         expect(state.setup.captureCharFrame()).not.toContain("old · not found")
         expect(state.setup.captureCharFrame()).not.toContain("loading/unavailable")
         state.release()
-        await state.setup.waitForFrame((frame) => frame.includes(profiles ? "old:first" : "Build"))
+        await state.setup.waitForFrame((frame) => frame.includes(profiles ? "Old · first" : "Build"))
         expect(state.changes).toEqual([])
         expect((state.setup.renderer.currentFocusedRenderable as TextareaRenderable).plainText).toBe(text)
       } finally {
@@ -189,7 +189,7 @@ for (const profiles of [false, true]) {
       expect(state.changes.filter((change) => change.type === "agent" || change.type === "prompt")).toEqual([])
       expect(state.setup.captureCharFrame()).not.toContain("Agent catalog loading")
       state.release()
-      await state.setup.waitForFrame((frame) => frame.includes(profiles ? "old:first" : "Build"))
+      await state.setup.waitForFrame((frame) => frame.includes(profiles ? "Old · first" : "Build"))
       expect(state.changes.filter((change) => change.type === "compact")).toHaveLength(1)
     } finally {
       state.release()

@@ -14,8 +14,6 @@ import { useGlobal } from "@/runtime/server/runtime"
 import { composerModelLabelKey, composerModelLabels, composerProviderName } from "./model-label"
 import { preferredModel, ProfileSelectionError, type ProfileAgent } from "@opencode/client/profile-selection"
 import { roleProfiles } from "@opencode/client/saved-agent"
-import { agentIdentityLabel } from "@opencode/client/profile-selection"
-import { useParams } from "@solidjs/router"
 
 export function createComposerControls(input: { model?: ModelSelection } = {}) {
   const local = useLocal()
@@ -23,7 +21,6 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
   const data = useData()
   const providers = useProviders(() => sdk().directory)
   const models = useGlobal().models
-  const params = useParams<{ id?: string }>()
 
   const modelLabels = createMemo(() =>
     composerModelLabels(
@@ -99,21 +96,6 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
     const selection = input.model ?? local.model
     const key = selection.key()
     const resolution = local.agent.resolution()
-    const catalog = data.location.agent.list({ directory: sdk().directory })
-    const session = params.id ? data.session.get(params.id) : undefined
-    const identity = roleProfiles(catalog)
-      ? agentIdentityLabel(
-          {
-            agent: local.agent.current()?.name ?? session?.agent,
-            model: key
-              ? { providerID: key.providerID, id: key.modelID, variant: selection.variant.current() }
-              : session?.model,
-            sessionID: params.id ?? "",
-            projectID: session?.projectID ?? "",
-          },
-          !params.id,
-        )
-      : undefined
 
     return {
       agents: {
@@ -133,9 +115,8 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
             providers.all(),
             providers.connected().map((provider) => provider.id),
           ),
-        label: identity
-          ? { model: identity }
-          : key && modelLabels().get(composerModelLabelKey(key.providerID, key.modelID)),
+        // Row 4 (a6fee87a §6.1): the agent and model keep their own native controls; no combined identity chip.
+        label: key && modelLabels().get(composerModelLabelKey(key.providerID, key.modelID)),
         paid: providers.paid().length > 0,
         // The session's model applies only to its agent, so resolve agents before showing a model.
         loading: loading(),
