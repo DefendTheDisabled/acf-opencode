@@ -748,10 +748,9 @@ export function Prompt(props: PromptProps) {
     }
     // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if
     // the composer is still empty then.
-    requestDraft(stashSessionID, renderer.widthMethod, (prompt) => {
-      if (disposed || input.isDestroyed || store.prompt.text) return false
-      ref.set(prompt)
-      return true
+    requestDraft(stashSessionID, renderer.widthMethod, {
+      current: () => (disposed || input.isDestroyed ? undefined : store.prompt),
+      set: (prompt) => ref.set(prompt),
     })
   })
 
@@ -768,7 +767,7 @@ export function Prompt(props: PromptProps) {
   createEffect(
     on(
       () => store.prompt.text,
-      (text) => draftChanged(text === ""),
+      (text) => draftChanged(stashSessionID, text === ""),
       { defer: true },
     ),
   )

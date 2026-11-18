@@ -1,8 +1,15 @@
 import { describe, expect, test } from "bun:test"
-import { readdir } from "node:fs/promises"
+import { mkdir, readdir, rm } from "node:fs/promises"
 import path from "node:path"
 import { Flock } from "@opencode/util/flock"
-import { attachDraftDisk, requestDraft, type DraftEntry } from "../../src/component/prompt/draft-stash"
+import {
+  attachDraftDisk,
+  draftChanged,
+  requestDraft,
+  takeDraft,
+  windowDrafts,
+  type DraftEntry,
+} from "../../src/component/prompt/draft-stash"
 import { createDraftFile, DRAFT_RETENTION_MS, parseDraftFile } from "../../src/prompt/drafts"
 import { emptyPrompt, type PromptInfo } from "../../src/prompt/history"
 import { tmpdir } from "../fixture/fixture"
@@ -38,6 +45,7 @@ async function windows() {
     open(name: string, drafts: Record<string, string>, home = "home:/work/project") {
       const view = {
         drafts,
+        home,
         prompts: {} as Record<string, PromptInfo>,
         onRead: () => {},
         restored: [] as number[],
@@ -46,7 +54,7 @@ async function windows() {
         file,
         locks: path.join(directory, "locks"),
         presence: path.join(directory, "presence"),
-        home: () => home,
+        home: () => view.home,
         window: name,
         now: () => clock.now,
         delay: 60_000,
@@ -60,20 +68,26 @@ async function windows() {
         },
       })
       opened.push(draftFile)
-      // Asks for a tab's drafts as a mounting composer does; an accepting composer shows them, so this window's view
-      // holds them for the same write.
+      // A tab's composer as a request sees it: eligible while it holds nothing, shown into once the move is written.
+      const transfer = (tab: string, got: string[], accept = true) => ({
+        eligible: () => accept && !view.drafts[tab],
+        merge: (entries: DraftEntry[]) => ({
+          ...emptyPrompt(),
+          text: entries.map((item) => item.prompt.text).join("\n\n"),
+        }),
+        show: (prompt: PromptInfo) => {
+          got.push(prompt.text)
+          view.drafts = { ...view.drafts, [tab]: prompt.text }
+        },
+      })
+      // Asks for a tab's drafts as a mounting composer does and waits for the answer.
       const take = async (tab: string, accept = true) => {
         const got: string[] = []
-        draftFile.request(tab === "home" ? undefined : tab, (entries) => {
-          if (!accept) return false
-          got.push(...entries.map((item) => item.prompt.text))
-          view.drafts = { ...view.drafts, [tab]: got.join("\n\n") }
-          return true
-        })
+        draftFile.request(tab === "home" ? undefined : tab, transfer(tab, got, accept))
         await draftFile.flush()
         return got
       }
-      return { file: draftFile, view, take }
+      return { file: draftFile, view, take, transfer }
     },
     async [Symbol.asyncDispose]() {
       await Promise.all(opened.map((item) => item.close().catch(() => undefined)))
@@ -101,7 +115,7 @@ describe("prompt draft file", () => {
     await one.file.close()
     await two.file.close()
     const reopened = run.open("three", {})
-    expect(await reopened.take("ses_shared")).toEqual(["typed in window one", "typed in window two"])
+    expect(await reopened.take("ses_shared")).toEqual(["typed in window one\n\ntyped in window two"])
     expect(reopened.view.restored).toEqual([2])
     // The same write recorded the reopened window's copy and removed the originals.
     expect(await run.table()).toEqual([["three", "ses_shared", "typed in window one\n\ntyped in window two"]])
@@ -147,13 +161,8 @@ describe("prompt draft file", () => {
     const a = run.open("a", {})
     const b = run.open("b", {})
     const taken: string[] = []
-    const accept = (window: typeof a, tab: string) => (entries: DraftEntry[]) => {
-      taken.push(...entries.map((item) => item.prompt.text))
-      window.view.drafts = { [tab]: entries.map((item) => item.prompt.text).join("\n\n") }
-      return true
-    }
-    a.file.request("ses_a", accept(a, "ses_a"))
-    b.file.request("ses_a", accept(b, "ses_a"))
+    a.file.request("ses_a", a.transfer("ses_a", taken))
+    b.file.request("ses_a", b.transfer("ses_a", taken))
     await Promise.all([a.file.flush(), b.file.flush()])
     // A write that lost a lock race keeps its request for the retry.
     await a.file.flush()
@@ -193,9 +202,10 @@ describe("prompt draft file", () => {
       // Another window holds the file lock past the answer window.
       const lease = await Flock.acquire(run.file, { dir: path.join(run.directory, "locks") })
       const applied: string[] = []
-      slow.request("ses_a", (entries) => {
-        applied.push(...entries.map((item) => item.prompt.text))
-        return true
+      slow.request("ses_a", {
+        eligible: () => true,
+        merge: (entries) => entries[0]?.prompt ?? emptyPrompt(),
+        show: (prompt) => applied.push(prompt.text),
       })
       const writing = slow.flush()
       await Bun.sleep(150)
@@ -206,6 +216,43 @@ describe("prompt draft file", () => {
     } finally {
       await slow.close()
     }
+  })
+
+  test("a move whose write fails shows nothing and keeps the originals; the retry moves them once", async () => {
+    await using run = await windows()
+    // A file with a slot this version cannot read: the write first copies it aside, which is made to fail.
+    const original = { window: "ended", key: "ses_a", time: 1, rev: "r1", prompt: entry("move me once").prompt }
+    await Bun.write(run.file, JSON.stringify({ version: 1, drafts: [original, { window: "ended", key: 7 }] }))
+    const blocker = path.join(run.directory, `prompt-drafts.json.invalid-${run.clock.now}`)
+    await mkdir(blocker, { recursive: true })
+    const window = run.open("window", {})
+    const got: string[] = []
+    window.file.request("ses_a", window.transfer("ses_a", got))
+    await window.file.flush()
+    expect(got).toEqual([])
+    expect(window.view.restored).toEqual([])
+    expect((await run.slots()).map((slot) => [slot.window, slot.prompt.text])).toEqual([["ended", "move me once"]])
+
+    await rm(blocker, { recursive: true })
+    // The failed request is still waiting and is answered by the retry.
+    await window.file.flush()
+    expect(got).toEqual(["move me once"])
+    expect(window.view.restored).toEqual([1])
+    expect(await run.table()).toEqual([["window", "ses_a", "move me once"]])
+  })
+
+  test("a request for the new-session tab is dropped once the tab has changed folder", async () => {
+    await using run = await windows()
+    const ended = run.open("ended", { home: "for folder A" }, "home:/work/a")
+    await ended.file.flush()
+    await ended.file.close()
+    const window = run.open("window", {}, "home:/work/a")
+    const got: string[] = []
+    window.file.request(undefined, window.transfer("home", got))
+    window.view.home = "home:/work/b"
+    await window.file.flush()
+    expect(got).toEqual([])
+    expect(await run.table()).toEqual([["ended", "home:/work/a", "for folder A"]])
   })
 
   test("a submitted or cleared draft leaves the file, and a window with no drafts never writes", async () => {
@@ -309,18 +356,70 @@ describe("prompt draft file", () => {
     const detach = attachDraftDisk(reopened.file)
     try {
       const shown: string[] = []
-      const show = (tab: string) => (prompt: PromptInfo) => {
-        shown.push(prompt.text)
-        reopened.view.drafts = { ...reopened.view.drafts, [tab]: prompt.text }
-        return true
-      }
-      requestDraft("ses_a", "unicode", show("ses_a"))
-      requestDraft("ses_b", "unicode", show("ses_b"))
+      // A composer for the tab as index.tsx passes it: its current prompt, and set.
+      const composer = (tab: string) => ({
+        current: () => ({ ...emptyPrompt(), text: reopened.view.drafts[tab] ?? "" }),
+        set: (prompt: PromptInfo) => {
+          shown.push(prompt.text)
+          reopened.view.drafts = { ...reopened.view.drafts, [tab]: prompt.text }
+        },
+      })
+      requestDraft("ses_a", "unicode", composer("ses_a"))
+      requestDraft("ses_b", "unicode", composer("ses_b"))
       await reopened.file.flush()
       expect(shown).toEqual(["from window one\n\nfrom window two", "same text"])
       expect(reopened.view.restored).toEqual([2, 2])
     } finally {
       detach()
+    }
+  })
+
+  test("requestDraft drops its request once the tab is typed in, and stashes the move if the composer has gone", async () => {
+    await using run = await windows()
+    const ended = run.open("ended", { ses_typed: "not over new typing", ses_closed: "for a closed tab" })
+    await ended.file.flush()
+    await ended.file.close()
+    takeDraft("ses_closed")
+    // This window's drafts as production reads them, stash included.
+    const reopened = {
+      file: createDraftFile({
+        file: run.file,
+        locks: path.join(run.directory, "locks"),
+        presence: path.join(run.directory, "presence"),
+        home: () => "home:/work/project",
+        drafts: windowDrafts,
+        window: "reopened",
+        now: () => run.clock.now,
+        delay: 60_000,
+      }),
+    }
+    const detach = attachDraftDisk(reopened.file)
+    try {
+      const shown: string[] = []
+      requestDraft("ses_typed", "unicode", {
+        current: () => emptyPrompt(),
+        set: (prompt) => shown.push(prompt.text),
+      })
+      // The user types (and perhaps sends) before the answer comes.
+      draftChanged("ses_typed", false)
+      // This tab's composer is still empty when the file is locked, and gone when the move is written.
+      const asked = { calls: 0 }
+      requestDraft("ses_closed", "unicode", {
+        current: () => (asked.calls++ === 0 ? emptyPrompt() : undefined),
+        set: (prompt) => shown.push(prompt.text),
+      })
+      await reopened.file.flush()
+      await reopened.file.flush()
+      expect(shown).toEqual([])
+      // Moved, held by this window on disk and in its stash for when the tab opens again.
+      const slots = (await run.slots()).map((slot) => [slot.window, slot.key, slot.prompt.text])
+      expect(slots).toContainEqual(["ended", "ses_typed", "not over new typing"])
+      expect(slots).toContainEqual(["reopened", "ses_closed", "for a closed tab"])
+      expect(takeDraft("ses_closed")?.prompt.text).toBe("for a closed tab")
+    } finally {
+      detach()
+      takeDraft("ses_closed")
+      await reopened.file.close()
     }
   })
 })

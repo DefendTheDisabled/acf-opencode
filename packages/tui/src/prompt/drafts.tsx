@@ -6,7 +6,13 @@ import { createComputed, createEffect, createSignal, on, onCleanup } from "solid
 import { useRenderer } from "@opentui/solid"
 import type { LocationRef } from "@opencode/client"
 import { Flock } from "@opencode/util/flock"
-import { attachDraftDisk, requestMounted, windowDrafts, type DraftEntry } from "../component/prompt/draft-stash"
+import {
+  attachDraftDisk,
+  requestMounted,
+  windowDrafts,
+  type DraftEntry,
+  type DraftTransfer,
+} from "../component/prompt/draft-stash"
 import { useData } from "../context/data"
 import { useEvent } from "../context/event"
 import { useLocation } from "../context/location"
@@ -98,7 +104,7 @@ function homeKey(location: LocationRef) {
   return `home:${location.directory}${location.workspaceID ? `#${location.workspaceID}` : ""}`
 }
 
-type Transfer = { key: string; asked: number; apply: (entries: DraftEntry[]) => boolean }
+type Transfer = DraftTransfer & { sessionID: string | undefined; key: string; asked: number }
 
 export function createDraftFile(input: {
   file: string
@@ -119,8 +125,6 @@ export function createDraftFile(input: {
   const key = (sessionID: string | undefined) => sessionID ?? input.home()
   const where = (owner: string) => presencePath(input.presence, owner)
   const transfers: Transfer[] = []
-  // Slots moved into this window's composers; removed from the file by the next successful write.
-  const released: DraftSlot[] = []
   // Deleted sessions, never written again; `deleting` holds those whose slots the file may still hold.
   const forgotten = new Set<string>()
   const deleting = new Set<string>()
@@ -137,17 +141,18 @@ export function createDraftFile(input: {
   const file = {
     window,
     /**
-     * Asks for the drafts ended windows left for this tab. `apply` runs under the file lock and says whether the
-     * composer took them; if it did, that write records them as this window's and removes the originals.
+     * Asks for the drafts ended windows left for this tab. Under the file lock, if the tab's key is unchanged and the
+     * transfer is still eligible, one write records them as this window's and removes the originals; only then are
+     * they shown.
      */
-    request(sessionID: string | undefined, apply: (entries: DraftEntry[]) => boolean) {
+    request(sessionID: string | undefined, transfer: DraftTransfer) {
       const target = key(sessionID)
       if (state.closing || forgotten.has(target)) return
       const text = readNow(input.file)
       // Unreadable now: a later mount asks again.
       if (text instanceof Error) return
       if (!decode(text).drafts.some((slot) => slot.key === target && slot.window !== window)) return
-      transfers.push({ key: target, asked: performance.now(), apply })
+      transfers.push({ ...transfer, sessionID, key: target, asked: performance.now() })
       void file.flush()
     },
     /** Schedules a write; `cleared` (a submit or a cleared composer) writes at once. */
@@ -233,13 +238,17 @@ export function createDraftFile(input: {
     if (!(await presence)) throw new Error("Prompt drafts are not saved: this window's presence did not open")
     const asked = transfers.splice(0)
     const deleted = [...deleting]
-    // A failed write leaves its unanswered requests for the retry.
-    await locked(asked, deleted).catch((error: unknown) => {
+    // A failed write moved and showed nothing: its requests wait for the retry.
+    const moved = await locked(asked, deleted).catch((error: unknown) => {
       transfers.unshift(...asked)
       throw error
     })
-    released.splice(0)
     deleted.forEach((sessionID) => deleting.delete(sessionID))
+    // Shown only once the file records them as this window's.
+    moved.forEach((item) => {
+      item.transfer.show(item.prompt)
+      input.restored?.(item.count)
+    })
   }
 
   function locked(asked: Transfer[], deleted: string[]) {
@@ -251,17 +260,20 @@ export function createDraftFile(input: {
           throw new Error(`Leaving ${input.file} unchanged: it is not a version ${VERSION} prompt draft file`)
         // Bytes this window cannot read are kept beside the file rather than overwritten.
         if (current.status === "corrupt") await rename(input.file, `${input.file}.corrupt-${now()}`)
-        const gone = (slot: DraftSlot) =>
-          released.some((taken) => taken.window === slot.window && taken.key === slot.key && taken.rev === slot.rev)
-        const live = asked.filter(
-          (transfer) => performance.now() - transfer.asked <= (input.answerWithin ?? TRANSFER_WINDOW_MS),
+        // Still wanted: answered in time, for the same tab key (a new-session tab may have changed folder), by a
+        // composer still empty and untouched since it asked; one request per key.
+        const wanted = asked.filter(
+          (transfer) =>
+            performance.now() - transfer.asked <= (input.answerWithin ?? TRANSFER_WINDOW_MS) &&
+            key(transfer.sessionID) === transfer.key &&
+            transfer.eligible(),
+        )
+        const live = wanted.filter(
+          (transfer, index) => wanted.findIndex((other) => other.key === transfer.key) === index,
         )
         const candidates = current.drafts.filter(
           (slot) =>
-            slot.window !== window &&
-            live.some((transfer) => transfer.key === slot.key) &&
-            !forgotten.has(slot.key) &&
-            !gone(slot),
+            slot.window !== window && live.some((transfer) => transfer.key === slot.key) && !forgotten.has(slot.key),
         )
         const ended = new Set(
           (
@@ -272,35 +284,36 @@ export function createDraftFile(input: {
             )
           ).flat(),
         )
-        // Under the lock, so no other window can move the same slots; applied before the snapshot below, so the
-        // composer's new text is written in this same write.
-        live.forEach((transfer) => {
+        // Under the lock, so no other window can move the same slots.
+        const moved = live.flatMap((transfer) => {
           const slots = candidates
-            .filter((slot) => slot.key === transfer.key && ended.has(slot.window) && !gone(slot))
+            .filter((slot) => slot.key === transfer.key && ended.has(slot.window))
             .toSorted((a, b) => a.time - b.time)
-          if (slots.length === 0) return
-          if (!transfer.apply(slots.map((slot) => ({ prompt: slot.prompt, cursor: slot.cursor ?? Infinity })))) return
-          released.push(...slots)
-          input.restored?.(slots.length)
+          if (slots.length === 0) return []
+          const prompt = transfer.merge(slots.map((slot) => ({ prompt: slot.prompt, cursor: slot.cursor ?? Infinity })))
+          return [{ transfer, slots, prompt, count: slots.length }]
         })
+        const gone = (slot: DraftSlot) => moved.some((item) => item.slots.includes(slot))
         // One immutable copy: the composers keep changing while the file is written.
+        // The moved drafts are this window's from this write on, under the key they were asked for.
         const mine: { key: string; cursor?: number; prompt: PromptInfo }[] = JSON.parse(
-          JSON.stringify(
-            input
+          JSON.stringify([
+            ...input
               .drafts()
               .map((item) => ({
                 key: key(item.sessionID),
                 cursor: Number.isFinite(item.entry.cursor) ? item.entry.cursor : undefined,
                 prompt: item.entry.prompt,
               }))
-              .filter((slot) => !forgotten.has(slot.key)),
-          ),
+              .filter((slot) => !forgotten.has(slot.key) && !moved.some((item) => item.transfer.key === slot.key)),
+            ...moved.map((item) => ({ key: item.transfer.key, prompt: item.prompt })),
+          ]),
         )
         // Compare with the file, not a remembered write.
         const own = current.drafts
           .filter((slot) => slot.window === window)
           .map((slot) => ({ key: slot.key, cursor: slot.cursor, prompt: slot.prompt }))
-        if (!current.drafts.some(gone) && deleted.length === 0 && JSON.stringify(own) === JSON.stringify(mine)) return
+        if (moved.length === 0 && deleted.length === 0 && JSON.stringify(own) === JSON.stringify(mine)) return []
         if (current.invalid) await copyFile(input.file, `${input.file}.invalid-${now()}`)
         const cutoff = now() - DRAFT_RETENTION_MS
         const others = current.drafts.filter(
@@ -311,6 +324,7 @@ export function createDraftFile(input: {
         await (drafts.length === 0
           ? rm(input.file, { force: true })
           : writeJsonAtomic(input.file, { version: VERSION, drafts }))
+        return moved
       },
       { dir: input.locks },
     )

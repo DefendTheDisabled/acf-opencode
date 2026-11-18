@@ -15,7 +15,7 @@ const byTab = new Map<string | undefined, DraftEntry>()
  */
 export type DraftDisk = {
   changed(cleared: boolean): void
-  request(sessionID: string | undefined, apply: (entries: DraftEntry[]) => boolean): void
+  request(sessionID: string | undefined, transfer: DraftTransfer): void
 }
 
 let disk: DraftDisk | undefined
@@ -39,40 +39,60 @@ export function saveDraft(sessionID: string | undefined, entry: DraftEntry) {
   disk?.changed(false)
 }
 
+// Edits per tab, so a queued request can tell that the composer was typed in or submitted since it asked.
+const edits = new Map<string | undefined, number>()
+
 /** Tells the attached draft file that a mounted composer's text changed; an emptied composer is written at once. */
-export function draftChanged(cleared: boolean) {
+export function draftChanged(sessionID: string | undefined, cleared: boolean) {
+  edits.set(sessionID, (edits.get(sessionID) ?? 0) + 1)
   disk?.changed(cleared)
 }
 
+/** A request for the drafts ended windows left for a tab, answered under the draft file's lock. */
+export type DraftTransfer = {
+  /** Still wanted: the composer is empty and untouched since the request. */
+  eligible(): boolean
+  /** The drafts as one prompt: one after another, oldest first, exact copies once. */
+  merge(entries: DraftEntry[]): PromptInfo
+  /** Called once the file records the prompt as this window's. */
+  show(prompt: PromptInfo): void
+}
+
 /**
- * Asks the draft file for what ended windows left for this tab. `apply` gets them a moment later, one after another
- * (oldest first, exact copies once), and must return false unless the composer is still empty and takes them.
+ * Asks the draft file for what ended windows left for this tab. Only if the composer is still empty and untouched
+ * when the file is locked are the drafts moved; once that write is done they fill the composer, follow anything typed
+ * in the meantime, or wait in the stash if the composer has gone.
  */
 export function requestDraft(
   sessionID: string | undefined,
   widthMethod: WidthMethod,
-  apply: (prompt: PromptInfo) => boolean,
+  composer: { current(): PromptInfo | undefined; set(prompt: PromptInfo): void },
 ) {
-  disk?.request(sessionID, (entries) =>
-    apply(
+  const edit = edits.get(sessionID) ?? 0
+  disk?.request(sessionID, {
+    eligible: () => (edits.get(sessionID) ?? 0) === edit && composer.current()?.text === "",
+    merge: (entries) =>
       entries
         .map((entry) => entry.prompt)
         .filter(
           (prompt, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(prompt)) === index,
         )
         .reduce((merged, next) => appendPrompt(merged, next, widthMethod)),
-    ),
-  )
+    show: (prompt) => {
+      const current = composer.current()
+      if (!current) return saveDraft(sessionID, { prompt, cursor: Infinity })
+      composer.set(current.text ? appendPrompt(current, prompt, widthMethod) : prompt)
+    },
+  })
 }
 
 /** {@link requestDraft} for the tab's mounted composer, if it is empty. */
 export function requestMounted(sessionID: string | undefined, widthMethod: WidthMethod) {
   const composer = composers.get(sessionID)
   if (!composer || composer.current.text) return
-  requestDraft(sessionID, widthMethod, (prompt) => {
-    if (composers.get(sessionID) !== composer || composer.current.text) return false
-    composer.set(prompt)
-    return true
+  requestDraft(sessionID, widthMethod, {
+    current: () => (composers.get(sessionID) === composer ? composer.current : undefined),
+    set: (prompt) => composer.set(prompt),
   })
 }
 
