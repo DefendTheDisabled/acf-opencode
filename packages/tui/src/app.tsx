@@ -93,6 +93,7 @@ import { Home } from "./routes/home"
 import { PromptHistoryProvider } from "./prompt/history"
 import { FrecencyProvider } from "./prompt/frecency"
 import { PromptStashProvider } from "./prompt/stash"
+import { PromptDrafts } from "./prompt/drafts"
 import { Toast, ToastProvider, useToast } from "./ui/toast"
 import { isFallbackTitle } from "@opencode/util/session-title-fallback"
 import * as Model from "./util/model"
@@ -441,6 +442,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                         >
                                                           <ThemeErrorToast />
                                                           <ClientMcp />
+                                                          <PromptDrafts />
                                                           <LocalProvider>
                                                             <PromptStashProvider>
                                                               <DialogProvider>

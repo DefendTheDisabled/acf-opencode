@@ -32,7 +32,7 @@ import { expandPromptInputPastedText, realignPromptInputMentions } from "../../p
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
-import { registerComposer, saveDraft, takeDraft } from "./draft-stash"
+import { draftChanged, registerComposer, requestDraft, saveDraft, takeDraft } from "./draft-stash"
 import { Skill } from "@opencode/schema/skill"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
@@ -744,7 +744,14 @@ export function Prompt(props: PromptProps) {
       setStore("prompt", saved.prompt)
       restoreExtmarksFromPrompt(saved.prompt)
       input.cursorOffset = Math.min(saved.cursor, measure(saved.prompt.text))
+      return
     }
+    // ACF: what ended windows, such as ones a restart killed, left on disk for this tab arrives a moment later, if
+    // the composer is still empty then.
+    requestDraft(stashSessionID, renderer.widthMethod, {
+      current: () => (disposed || input.isDestroyed ? undefined : store.prompt),
+      set: (prompt) => ref.set(prompt),
+    })
   })
 
   onCleanup(() => {
@@ -755,6 +762,15 @@ export function Prompt(props: PromptProps) {
     setInputTarget(undefined)
     props.ref?.(undefined)
   })
+
+  // ACF: keeps this tab's unsent text in the window's draft file; an emptied composer is written at once.
+  createEffect(
+    on(
+      () => store.prompt.text,
+      (text) => draftChanged(stashSessionID, text === ""),
+      { defer: true },
+    ),
+  )
 
   createEffect(() => {
     if (!input || input.isDestroyed) return
@@ -1163,6 +1179,8 @@ export function Prompt(props: PromptProps) {
       return false
     }
     if (exitWord) {
+      // ACF: the exit word is not a draft to restore at the next start.
+      resetComposer()
       void exit()
       return true
     }
