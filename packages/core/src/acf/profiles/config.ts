@@ -25,6 +25,7 @@ export function retirement(agent: string, input: unknown): ConfigAgent.Retiremen
   const value = input[field]
   if (typeof value !== "string" || !value.trim())
     return { unavailable: `Cannot resolve agent ${agent}: ${field} must be nonempty text.` }
+  if (value !== value.trim()) return { unavailable: `Cannot resolve agent ${agent}: ${field} must be trimmed text.` }
   return pointer ? { superseded_by: value } : { unavailable: value }
 }
 

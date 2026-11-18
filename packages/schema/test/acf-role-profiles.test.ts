@@ -5,6 +5,19 @@ import { ConfigAgent } from "../src/config/agent.js"
 import { ConfigExperimental } from "../src/config/experimental.js"
 
 describe("CP-ocp-102 configuration schema", () => {
+  test("supersession field schemas accept only nonempty trimmed text without transforming it", () => {
+    const pointer = Schema.decodeUnknownSync(ConfigAgent.Superseded)
+    const retired = Schema.decodeUnknownSync(ConfigAgent.Unavailable)
+    for (const value of ["", " ", "\t\n", " padded "]) {
+      expect(() => pointer({ superseded_by: value })).toThrow()
+      expect(() => retired({ unavailable: value })).toThrow()
+    }
+    const target = { superseded_by: "principal#opus-5-5" }
+    const reason = { unavailable: "This model is no longer available." }
+    expect(pointer(target)).toEqual(target)
+    expect(retired(reason)).toEqual(reason)
+  })
+
   test("keeps model permissions separate from the agent rules and preserves array order", () => {
     const base = [{ action: "*", resource: "*", effect: "allow" as const }]
     const rules = [

@@ -49,15 +49,17 @@ export class Info extends Schema.Class<Info>("Config.Agent")({
   }),
 }) {}
 
+const text = Schema.String.check(Schema.isNonEmpty(), Schema.isTrimmed())
+
 export const Superseded = Schema.Struct({
-  superseded_by: Schema.String.annotate({
+  superseded_by: text.annotate({
     description:
       "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Requires experimental.acf_role_profiles. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default.",
   }),
 }).annotate({ identifier: "Config.AgentSuperseded" })
 
 export const Unavailable = Schema.Struct({
-  unavailable: Schema.String.annotate({
+  unavailable: text.annotate({
     description: "Visible refusal for this retired ID; no runtime agent is created.",
   }),
 }).annotate({ identifier: "Config.AgentUnavailable" })

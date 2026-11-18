@@ -18945,6 +18945,8 @@
         "properties": {
           "superseded_by": {
             "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
             "description": "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Requires experimental.acf_role_profiles. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default."
           }
         },
@@ -18956,6 +18958,8 @@
         "properties": {
           "unavailable": {
             "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
             "description": "Visible refusal for this retired ID; no runtime agent is created."
           }
         },

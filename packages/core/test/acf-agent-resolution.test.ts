@@ -55,7 +55,10 @@ describe("supersession input preservation", () => {
     for (const entry of [
       { superseded_by: false },
       { superseded_by: "" },
+      { superseded_by: " principal#opus-5-5 " },
       { unavailable: 42 },
+      { unavailable: "\t\n" },
+      { unavailable: " Retired " },
       { superseded_by: "principal#opus-5-5", system: "Old prompt" },
       { superseded_by: "principal#opus-5-5", unavailable: "Retired" },
     ]) {
@@ -78,6 +81,25 @@ describe("supersession input preservation", () => {
     }
   })
 })
+
+it.effect("a raw blank retirement refuses only its ID while real agents load and remain selectable", () =>
+  Effect.gen(function* () {
+    const failures: State.Failure[] = []
+    const agents = yield* install([document({ principal: role, old: { unavailable: " " } })]).pipe(
+      State.group((failure) => failures.push(failure)),
+    )
+    const selected = yield* agents.select(Agent.ID.make("old"))
+    expect(selected.info).toBeUndefined()
+    expect(selected.reason).toBe("Cannot resolve agent old: unavailable must be nonempty text.")
+    expect(yield* agents.get(Agent.ID.make("old"))).toBeUndefined()
+    expect((yield* agents.list()).map((entry) => entry.id)).not.toContain(Agent.ID.make("old"))
+    const real = yield* agents.select(Agent.ID.make("principal"))
+    expect(real.info?.id).toBe(Agent.ID.make("principal"))
+    expect(real.info?.system).toBe(role.system)
+    expect((yield* agents.resolve("principal"))?.id).toBe(Agent.ID.make("principal"))
+    expect(failures).toEqual([])
+  }),
+)
 
 it.effect(
   "one catalog publishes real roles only and one shared map; the pointer default is not the role first profile",
