@@ -196,15 +196,26 @@ const inspect = Effect.fn("ProfileIdentity.inspect")(function* (
   if (!plugins || !agents) return unavailable
   if (options.activate) yield* plugins.awaitActivation
   if (!plugins.contextInventory?.().complete) return unavailable
-  const resolution = yield* agents.select(agentID)
-  // The view, pointer default and published map must come from this ONE selection snapshot.
-  const agent = resolution.info?.roleProfiles
-    ? ProfileAgent.resolve(resolution.info, resolution.profile?.model ?? resolution.info.model).agent
-    : resolution.info
-  if (!agent)
-    return yield* new CatalogError({ agent: agentID, message: resolution.reason ?? `Agent not found: "${agentID}"` })
+  // Keep the native guarded read view: selecting an incompatible generation is an execution defect, not a read.
+  const agent = yield* agents.get(agentID)
+  if (!agent) {
+    const selected = yield* agents
+      .select(agentID)
+      .pipe(
+        Effect.catchDefect((error) =>
+          error instanceof ProfileAgent.ConfigurationError ? Effect.succeed(undefined) : Effect.die(error),
+        ),
+      )
+    return yield* new CatalogError({ agent: agentID, message: selected?.reason ?? `Agent not found: "${agentID}"` })
+  }
+  // View, published map and pointer default are one get snapshot; never borrow a second generation's selection.
+  const resolution = Object.hasOwn(agent.agentResolution ?? {}, agentID) ? agent.agentResolution?.[agentID] : undefined
+  const profile =
+    resolution && "agent" in resolution
+      ? agent.modelProfiles?.find((entry) => entry.alias === resolution.profile)
+      : undefined
   const profiles = agent.modelProfiles ?? []
-  const declared = resolution.profile?.model ?? profiles[0]?.model ?? agent.model
+  const declared = profile?.model ?? profiles[0]?.model ?? agent.model
   const result: Extract<Catalog, { state: "ready" }> = {
     state: "ready",
     agent,
@@ -223,7 +234,7 @@ const inspect = Effect.fn("ProfileIdentity.inspect")(function* (
     })
   const models = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
   if (!models) return yield* new CatalogError({ agent: agentID, message: `Model catalog unavailable for ${agentID}` })
-  const choice = named?.model ?? resolution.profile?.model ?? profiles[0]?.model ?? (yield* selected(agent, models))
+  const choice = named?.model ?? profile?.model ?? profiles[0]?.model ?? (yield* selected(agent, models))
   if (!choice) return yield* new CatalogError({ agent: agentID, message: `No model is available for ${agentID}` })
   if (profiles.length && AcfAgentIdentity.profile(profiles, choice).state !== "known")
     return yield* new CatalogError({
