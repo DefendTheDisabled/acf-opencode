@@ -15,12 +15,16 @@ import { canonicalToolPart } from "./fixture/tool-part"
 const opus = { providerID: "anthropic", id: "opus-5-5", variant: "xhigh" }
 
 /** A subagent call naming the superseded `associate-opus`, with the given extra metadata. */
-function task(status: "completed" | "running", metadata: Record<string, unknown>) {
+function task(
+  status: "completed" | "running",
+  metadata: Record<string, unknown>,
+  description: string | null = "Review the diff",
+) {
   return canonicalToolPart(
     "subagent",
     {
       status,
-      input: { description: "Review the diff", agent: "associate-opus", prompt: "Look" },
+      input: { ...(description === null ? {} : { description }), agent: "associate-opus", prompt: "Look" },
       ...(status === "completed" ? { content: [{ type: "text", text: "" }] } : {}),
       metadata: { sessionID: "ses_child100DDDDDDDD", status, ...metadata },
     } as SessionMessageAssistantTool["state"],
@@ -75,6 +79,35 @@ test("the scrollback snapshot and final text use the same title", () => {
   }
 })
 
+for (const profiles of [true, false]) {
+  test(`F3 ${profiles ? "ON" : "OFF"} Mini card formatters retain the existing gate`, () => {
+    for (const [kind, value] of Object.entries(metadata)) {
+      const name = kind === "full" ? "associate:opus-5-5" : "Associate-Opus"
+      const title = `# ${name}${profiles ? "" : " Subagent"}`
+      const part = task("completed", value, null)
+      const commit: StreamCommit = { kind: "tool", text: "", phase: "final", source: "tool", tool: "subagent", part }
+      expect(entryBody(commit, { roleProfiles: profiles })).toMatchObject({
+        type: "structured",
+        snapshot: { kind: "task", title, rows: [] },
+      })
+      expect(
+        toolScroll("final", {
+          raw: "",
+          name: "subagent",
+          input: { agent: "associate-opus" },
+          meta: value,
+          state: {},
+          status: "completed",
+          error: "",
+          output: "",
+          time: {},
+          roleProfiles: profiles,
+        }),
+      ).toBe(title)
+    }
+  })
+}
+
 async function footer(profiles: boolean, width: number) {
   const app = await createTestRenderer({
     width,
@@ -108,7 +141,7 @@ async function footer(profiles: boolean, width: number) {
     wrote: false,
     theme: RUN_THEME_MONO,
     tuiConfig: createTuiResolvedConfig({}),
-    miniSettings: { current: { ...resolveMiniSettings(), mono: true } },
+    miniSettings: { current: { ...resolveMiniSettings(), mono: true, tools: "show" } },
     onPermissionReply: () => {},
     onFormReply: () => {},
     onFormCancel: () => {},
@@ -116,6 +149,36 @@ async function footer(profiles: boolean, width: number) {
     subscribeThemeSignal: () => () => {},
   })
   return { ...app, footer }
+}
+
+for (const profiles of [true, false]) {
+  test(`F3 ${profiles ? "ON" : "OFF"} Mini footer passes its current catalog to task cards`, async () => {
+    const app = await footer(!profiles, 120)
+    try {
+      await app.renderOnce()
+      app.footer.event({
+        type: "catalog",
+        agents: [
+          { id: "build", name: "build", mode: "primary", hidden: false, ...(profiles ? { roleProfiles: true } : {}) },
+        ],
+        references: [],
+      })
+      for (const value of [metadata.full, metadata.none]) {
+        const part = task("completed", value, null)
+        app.footer.append({ kind: "tool", text: "", phase: "final", source: "tool", tool: "subagent", part })
+      }
+      await app.footer.idle()
+      const text = app.externalOutput.takeText()
+      expect(text).toContain(`# associate:opus-5-5${profiles ? "" : " Subagent"}`)
+      expect(text).toContain(`# Associate-Opus${profiles ? "" : " Subagent"}`)
+      if (profiles) expect(text).not.toContain("Subagent")
+      if (!profiles && process.env.ROW4_F3_CAPTURE_ROOT)
+        await Bun.write(`${process.env.ROW4_F3_CAPTURE_ROOT}/mini-off.txt`, text)
+    } finally {
+      app.footer.destroy()
+      app.renderer.destroy()
+    }
+  })
 }
 
 // Defect at 12ad: with role profiles on, the footer built an identity from an empty session ID, which the Session ID

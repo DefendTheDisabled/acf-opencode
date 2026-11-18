@@ -204,6 +204,7 @@ export type ScrollbackOptions = {
   suppressBackgrounds?: boolean
   shellOutput?: boolean
   mono?: boolean
+  roleProfiles?: boolean
 }
 
 type ToolCodeSnapshot = {

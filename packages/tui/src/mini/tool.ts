@@ -83,6 +83,7 @@ type ToolMetadata = ToolDict & {
 
 type ToolFrame = {
   directory?: string
+  roleProfiles?: boolean
   raw: string
   name: string
   input: ToolDict
@@ -432,6 +433,10 @@ function taskKind(p: ToolProps, fallback: string) {
   return taskSelectionLabel(p.metadata) ?? Locale.titlecase(p.input.agent || fallback)
 }
 
+function taskTitle(p: ToolProps) {
+  return `# ${taskKind(p, "general")}${p.frame.roleProfiles === true ? "" : " Subagent"}`
+}
+
 function runTask(p: ToolProps): ToolInline {
   const kind = taskKind(p, "unknown")
   const desc = p.input.description
@@ -619,13 +624,12 @@ function snapPatch(p: ToolProps): ToolSnapshot | undefined {
 }
 
 function snapTask(p: ToolProps): ToolSnapshot {
-  const kind = taskKind(p, "general")
   const desc = p.input.description
   const rows = [desc].filter((item): item is string => Boolean(item))
 
   return {
     kind: "task",
-    title: `# ${kind} Subagent`,
+    title: taskTitle(p),
     rows,
     tail: "",
   }
@@ -812,13 +816,13 @@ function scrollTaskFinal(p: ToolProps): string {
     return fail(p.frame)
   }
 
-  const kind = taskKind(p, "general")
+  const title = taskTitle(p)
   const row = p.input.description
   if (!row) {
-    return `# ${kind} Subagent`
+    return title
   }
 
-  return `# ${kind} Subagent\n${row}`
+  return `${title}\n${row}`
 }
 
 function scrollTodoStart(_: ToolProps): string {
@@ -1154,10 +1158,11 @@ function frame(part: SessionMessageAssistantTool, directory?: string): ToolFrame
   }
 }
 
-function toolFrame(commit: StreamCommit, raw: string): ToolFrame {
+function toolFrame(commit: StreamCommit, raw: string, roleProfiles?: boolean): ToolFrame {
   const current = commit.part ? frame(commit.part, commit.directory) : undefined
   return {
     directory: commit.directory,
+    roleProfiles,
     raw,
     name: canonicalToolName(commit.tool || current?.name || "tool"),
     input: current?.input ?? {},
@@ -1239,8 +1244,8 @@ export function toolScroll(phase: ToolPhase, ctx: ToolFrame): string {
   return fallbackFinal(ctx)
 }
 
-function toolSnapshot(commit: StreamCommit, raw: string): ToolSnapshot | undefined {
-  const ctx = toolFrame(commit, raw)
+function toolSnapshot(commit: StreamCommit, raw: string, roleProfiles?: boolean): ToolSnapshot | undefined {
+  const ctx = toolFrame(commit, raw, roleProfiles)
   const draw = rule(ctx.name)?.snap
   if (!draw) {
     return undefined
@@ -1275,8 +1280,8 @@ function markdownBody(content: string): RunEntryBody | undefined {
   }
 }
 
-function structuredBody(commit: StreamCommit, raw: string): RunEntryBody | undefined {
-  const snap = toolSnapshot(commit, raw)
+function structuredBody(commit: StreamCommit, raw: string, roleProfiles?: boolean): RunEntryBody | undefined {
+  const snap = toolSnapshot(commit, raw, roleProfiles)
   if (!snap) {
     return undefined
   }
@@ -1320,7 +1325,7 @@ function shellOutput(command: string, raw: string): string | undefined {
 export function toolEntryBody(
   commit: StreamCommit,
   raw: string,
-  options?: { shellOutput?: boolean },
+  options?: { shellOutput?: boolean; roleProfiles?: boolean },
 ): RunEntryBody | undefined {
   if (commit.shell) {
     if (commit.phase === "start") {
@@ -1339,7 +1344,7 @@ export function toolEntryBody(
     return undefined
   }
 
-  const ctx = toolFrame(commit, raw)
+  const ctx = toolFrame(commit, raw, options?.roleProfiles)
   const view = toolView(ctx.name)
 
   if (ctx.name === "shell" && commit.phase === "progress" && options?.shellOutput === false) return undefined
@@ -1375,7 +1380,7 @@ export function toolEntryBody(
     }
 
     if (toolStructuredFinal(commit)) {
-      return structuredBody(commit, raw) ?? textBody(toolScroll("final", ctx))
+      return structuredBody(commit, raw, options?.roleProfiles) ?? textBody(toolScroll("final", ctx))
     }
 
     if (!rule(ctx.name) && !ctx.output.trim()) {

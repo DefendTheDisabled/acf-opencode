@@ -3681,6 +3681,7 @@ function WebSearch(props: ToolProps) {
 }
 
 function Subagent(props: ToolProps) {
+  const ctx = use()
   const { navigate } = useRoute()
   const data = useData()
   const theme = useTheme()
@@ -3717,13 +3718,27 @@ function Subagent(props: ToolProps) {
     if (session) return sessionAgentLabel(data.location.agent.list(session.location), session, true)
     return taskSelectionLabel(props.metadata)
   })
+  const profiles = createMemo(() => {
+    const location = data.session.get(ctx.sessionID)?.location
+    return Boolean(location && roleProfiles(data.location.agent.list(location)))
+  })
+  const title = createMemo(() => {
+    const current = identity()
+    if (!profiles())
+      return current
+        ? `${current} Subagent — ${description() ?? "Subagent"}`
+        : `${Locale.titlecase(agent() ?? "General")} Subagent — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`
+    const name = current ?? Locale.titlecase(agent() ?? "General")
+    const detail = description()
+    return `${name}${detail?.trim() ? ` — ${detail}` : ""}${!current && model() ? ` · ${model()}` : ""}`
+  })
 
   return (
     <InlineTool
       icon={isRunning() ? "│" : continuation() ? "↳" : props.part.state.status === "completed" ? "✓" : "│"}
       spinner={isRunning()}
       running={isRunning()}
-      complete={description()}
+      complete={description() || (profiles() ? title() : undefined)}
       pending="Delegating…"
       part={props.part}
       detail={status.detail()}
@@ -3743,9 +3758,7 @@ function Subagent(props: ToolProps) {
         ) : undefined
       }
     >
-      {identity()
-        ? `${identity()} Subagent — ${description() ?? "Subagent"}`
-        : `${Locale.titlecase(agent() ?? "General")} Subagent — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
+      {title()}
     </InlineTool>
   )
 }
