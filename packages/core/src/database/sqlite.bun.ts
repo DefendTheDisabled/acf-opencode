@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite"
-import { Context, Effect, Layer } from "effect"
+import { Clock, Context, Effect, Layer } from "effect"
 import { Reactivity } from "effect/reactivity"
 import { SqlClient } from "effect/sql"
 import { classifySqliteError, SqlError } from "effect/sql/SqlError"
@@ -26,34 +26,24 @@ const make = (options: Config) =>
 
     const run = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
+        const clock = fiber.getRef(Clock.Clock)
+        const started = clock.monotonicTimeNanosUnsafe()
         const statement = native.query<Record<string, unknown>, SQLQueryBindings[]>(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, SqlClient.SafeIntegers))
-        try {
-          return Effect.succeed(statement.all(...(params as SQLQueryBindings[])) ?? [])
-        } catch (cause) {
-          return Effect.fail(
-            new SqlError({
-              reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),
-            }),
-          )
-        }
+        const outcome = Sqlite.step(() => statement.all(...(params as SQLQueryBindings[])) ?? [])
+        return Sqlite.settle(options.filename, clock, started, query, outcome)
       })
 
     const runValues = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<unknown[]>, SqlError>((fiber) => {
+        const clock = fiber.getRef(Clock.Clock)
+        const started = clock.monotonicTimeNanosUnsafe()
         const statement = native.query<unknown, SQLQueryBindings[]>(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, SqlClient.SafeIntegers))
-        try {
-          return Effect.succeed(statement.values(...(params as SQLQueryBindings[])) ?? [])
-        } catch (cause) {
-          return Effect.fail(
-            new SqlError({
-              reason: classifySqliteError(cause, { message: "Failed to execute statement", operation: "execute" }),
-            }),
-          )
-        }
+        const outcome = Sqlite.step(() => statement.values(...(params as SQLQueryBindings[])) ?? [])
+        return Sqlite.settle(options.filename, clock, started, query, outcome)
       })
 
     const connection = Sqlite.makeConnection(run, runValues, {
