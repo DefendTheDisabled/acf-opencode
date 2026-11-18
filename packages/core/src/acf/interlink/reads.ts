@@ -200,24 +200,32 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     }, Effect.scoped)
 
     /**
-     * The agent a session runs as (`Interface.agentOf`): the stored one, else native `Agent.select`'s default in the
-     * session's own Location, which the runner also uses (`session/context.ts:213-218`). A default that resolves to no
-     * agent gives undefined, so no caller ever authorizes the empty resource.
+     * The stored ID, except a successful declared pointer in its already loaded target scope. Missing, disabled and
+     * unavailable IDs stay raw. Only an unset ID uses the native project default; never authorize an empty resource.
      */
     const agentOf: Interface["agentOf"] = Effect.fn("AcfInterlink.agentOf")(function* (session) {
-      if (session.agent !== undefined) {
+      const id = session.agent
+      if (id !== undefined) {
+        if (id === "") return undefined
         const context = yield* locations
           .contextEffectOption(LocationServiceMap.canonical(session.location))
           .pipe(Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())))
-        if (Option.isNone(context)) return session.agent
+        if (Option.isNone(context)) return id
         return yield* Effect.gen(function* () {
           const plugins = yield* Plugin.Service
-          if (!plugins.contextInventory?.().complete) return session.agent
-          const selected = yield* (yield* Agent.Service).select(session.agent)
-          return selected.info?.id
+          if (!plugins.contextInventory?.().complete) return id
+          const agent = yield* (yield* Agent.Service).get(id)
+          return agent?.id ?? id
         }).pipe(Effect.provideContext(context.value))
       }
-      return yield* located(session, (agent) => Effect.succeed(agent?.id))
+      return yield* located(session, (agent) => Effect.succeed(agent?.id)).pipe(
+        Effect.catchCause((cause) => {
+          const error = Cause.squash(cause)
+          return error instanceof ProfileAgent.ConfigurationError
+            ? Effect.fail(new Refused({ message: error.message }))
+            : Effect.failCause(cause)
+        }),
+      )
     }, Effect.scoped)
 
     /**
