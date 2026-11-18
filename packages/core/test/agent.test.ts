@@ -2,6 +2,7 @@ import path from "path"
 import { describe, expect } from "bun:test"
 import { Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import { Agent } from "@opencode/core/agent"
+import { Model } from "@opencode/schema/model"
 import { Bus } from "@opencode/core/bus"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -83,9 +84,43 @@ describe("Agent", () => {
         editor.default(Agent.ID.make("reviewer"))
       })
 
-      expect((yield* agent.list()).map((info) => String(info.id))).toEqual(["reviewer", "build", "explore"])
+      const catalog = yield* agent.list()
+      expect(catalog.map((info) => String(info.id))).toEqual(["reviewer", "build", "explore"])
+      expect(catalog[0]?.id).toBe((yield* agent.select()).id)
     }),
   )
+
+  for (const target of [
+    { mode: "primary", hidden: true },
+    { mode: "subagent", hidden: false },
+  ] as const)
+    it.effect(`lists the server's default first even through a ${target.mode}/hidden=${target.hidden} alias`, () =>
+      Effect.gen(function* () {
+        const agent = yield* Agent.Service
+        const model = Model.Ref.parse("anthropic/opus-5-5#xhigh")
+        yield* agent.transform((editor) => {
+          editor.update(Agent.ID.make("build"), (info) => {
+            info.mode = "primary"
+          })
+          editor.update(Agent.ID.make("principal"), (info) => {
+            info.mode = target.mode
+            info.hidden = target.hidden
+            info.model = model
+            info.modelProfiles = [{ alias: "opus", model }]
+          })
+          Agent.profiles(editor, {
+            enabled: true,
+            resolutions: { legacy: { superseded_by: "principal#opus" } },
+          })
+          editor.default(Agent.ID.make("legacy"))
+        })
+        const selected = yield* agent.select()
+        const catalog = yield* agent.list()
+        expect(selected).toMatchObject({ id: "principal", requested: "legacy", profile: { model } })
+        expect(catalog[0]).toMatchObject({ id: selected.info?.id, mode: target.mode, hidden: target.hidden, model })
+        expect(catalog.map((info) => String(info.id))).toEqual(["principal", "build"])
+      }),
+    )
 
   it.effect("rebuilds state when a transform is replaced", () =>
     Effect.gen(function* () {
