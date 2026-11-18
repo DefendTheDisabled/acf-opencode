@@ -1571,7 +1571,7 @@ describe("Config", () => {
     })
 
     expect(migrated.model).toEqual({ providerID: "azure", model: "deployment" })
-    expect(migrated.agents?.reviewer?.model).toEqual({ providerID: "google-vertex", model: "claude-sonnet" })
+    expect(migrated.agents?.reviewer).toMatchObject({ model: { providerID: "google-vertex", model: "claude-sonnet" } })
     expect(migrated.commands?.review?.model).toEqual({ providerID: "azure", model: "deployment" })
     expect(migrated.policies).toEqual([
       { action: "provider.use", resource: "*", effect: "deny" },
@@ -2065,6 +2065,8 @@ describe("Config", () => {
               { action: "bash", resource: "git status", effect: "allow" },
             ])
             const reviewer = documents[0]?.info.agents?.reviewer
+            if (!reviewer || "superseded_by" in reviewer || "unavailable" in reviewer)
+              throw new Error("Expected a complete reviewer definition")
             expect(reviewer?.model).toEqual(selection("openrouter/openai/gpt-5#high"))
             expect(reviewer?.request).toEqual({
               headers: { "x-agent": "reviewer" },

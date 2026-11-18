@@ -157,9 +157,17 @@ export function normalize(input: unknown): Result {
     canonical(ConfigAgent.Info, ConfigMigrateV1.migrateAgent({ ...value, mode: "primary" })),
   )
   const migratedAgents = mergeMaps(legacyAgents, modeAgents, ["agents"], diagnostics)
+  for (const entries of [input.agent, input.mode]) {
+    if (!isRecord(entries)) continue
+    for (const [id, item] of Object.entries(entries))
+      if (ProfileConfig.retirement(id, item))
+        migratedAgents[id] = {
+          unavailable: `Cannot resolve agent ${id}: superseded_by and unavailable require native agents syntax.`,
+        }
+  }
   const nativeAgents = decodeMap(
-    ProfileConfig.withoutPermissions(input.agents),
-    ConfigAgent.Info,
+    ProfileConfig.withoutPermissions(ProfileConfig.entries(input.agents)),
+    ConfigAgent.Entry,
     ["agents"],
     diagnostics,
     decodeEncoded,
@@ -172,7 +180,8 @@ export function normalize(input: unknown): Result {
       ["agents", id, "model_permissions"],
       diagnostics,
     )
-    if (rules !== undefined && nativeAgents[id]) nativeAgents[id] = { ...nativeAgents[id], model_permissions: rules }
+    if (rules !== undefined && nativeAgents[id] && !ConfigAgent.retired(nativeAgents[id]))
+      nativeAgents[id] = { ...nativeAgents[id], model_permissions: rules }
   }
   diagnoseAgentUnsupported(input.agent, ["agent"], diagnostics)
   diagnoseAgentUnsupported(input.mode, ["mode"], diagnostics)

@@ -2,7 +2,7 @@ export * as AcfDelegationConfig from "./config.js"
 
 import type { Agent } from "@opencode/schema/agent"
 import type { Document } from "@opencode/schema/config"
-import type { ConfigAgent } from "@opencode/schema/config/agent"
+import { ConfigAgent } from "@opencode/schema/config/agent"
 import type { ConfigModel } from "@opencode/schema/config/model"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -41,7 +41,9 @@ export type Conflict =
 /** Each scalar `model` ignored because the agent has profiles in any source (either order), and each repeated alias. */
 export const conflicts = (documents: ReadonlyArray<Document>): Conflict[] => {
   const entries = documents.flatMap((document) =>
-    Object.entries(document.info.agents ?? {}).map(([agent, item]) => ({ source: document.path, agent, item })),
+    Object.entries(document.info.agents ?? {}).flatMap(([agent, item]) =>
+      ConfigAgent.retired(item) ? [] : [{ source: document.path, agent, item }],
+    ),
   )
   const profiled = new Set(entries.flatMap((entry) => (entry.item.model_profiles ? [entry.agent] : [])))
   return entries.flatMap((entry): Conflict[] => [

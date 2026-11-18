@@ -1,6 +1,8 @@
 export * as ProfileAgent from "./agent.js"
 
-import type { Agent } from "@opencode/schema/agent"
+import { Agent } from "@opencode/schema/agent"
+import { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import { ConfigAgent } from "@opencode/schema/config/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Permission } from "@opencode/schema/permission"
 import { Wildcard } from "../../util/wildcard.js"
@@ -26,6 +28,7 @@ export interface Scope {
   readonly declarations?: readonly Loss[]
   readonly sources?: ReadonlyMap<string, { readonly system?: string; readonly modelPermissions?: string }>
   readonly models?: ReadonlySet<string>
+  readonly resolutions?: Readonly<Record<string, ConfigAgent.Retirement>>
 }
 
 export class ConfigurationError extends Error {
@@ -71,12 +74,59 @@ export function refusal(definition: Definition, scope?: Scope): ConfigurationErr
   }
 }
 
-/** Only derived catalog state is published; a plugin-written value is never authority for the feature. */
-export function publish(definition: Definition, enabled: boolean): Definition {
-  if (enabled) return definition.roleProfiles === true ? definition : { ...definition, roleProfiles: true }
-  if (!Object.hasOwn(definition, "roleProfiles")) return definition
+/** Compile the one current-generation map. A broken entry refuses that ID, never the entire generation. */
+export function resolutions(agents: ReadonlyMap<Agent.ID, Definition>, scope?: Scope): Agent.ResolutionMap | undefined {
+  const declarations = scope?.resolutions
+  if (!declarations || !Object.keys(declarations).length) return
+  return Object.fromEntries(
+    Object.entries(declarations).map(([id, entry]): [string, Agent.Resolution] => {
+      const refuse = (detail: string): [string, Agent.Resolution] => [
+        id,
+        { reason: `Cannot resolve agent ${id}: ${detail}` },
+      ]
+      if (!scope?.enabled) return refuse("this declaration requires experimental.acf_role_profiles: true.")
+      if ("unavailable" in entry) return [id, { reason: entry.unavailable }]
+      const parts = entry.superseded_by.split("#")
+      if (parts.length !== 2 || !parts[0] || !parts[1])
+        return refuse("superseded_by must be an encoded role#profile-alias.")
+      // URI decoding is the only throwing operation; malformed input is an ordinary per-ID refusal.
+      const parsed = (() => {
+        try {
+          const agent = Agent.ID.make(decodeURIComponent(parts[0]))
+          const profile = ConfigAgent.ModelProfileAlias.make(decodeURIComponent(parts[1]))
+          return AcfAgentIdentity.resource(agent, profile) === entry.superseded_by ? { agent, profile } : undefined
+        } catch {
+          return undefined
+        }
+      })()
+      if (!parsed) return refuse("superseded_by must use exact encoded role#profile-alias segments.")
+      if (Object.hasOwn(declarations, parsed.agent)) return refuse("supersession chains and cycles are not supported.")
+      const target = agents.get(parsed.agent)
+      if (!target) return refuse(`target agent ${parsed.agent} is not available.`)
+      const profiles = target.modelProfiles?.filter((profile) => profile.alias === parsed.profile) ?? []
+      if (profiles.length !== 1) return refuse(`profile ${parsed.profile} is missing or ambiguous on ${parsed.agent}.`)
+      return [id, parsed]
+    }),
+  )
+}
+
+/** Only derived catalog state is published; a plugin-written field is never authority for either snapshot. */
+export function publish(definition: Definition, enabled: boolean, resolutions?: Agent.ResolutionMap): Definition {
+  if (
+    enabled &&
+    definition.roleProfiles === true &&
+    (resolutions ? definition.agentResolution === resolutions : !Object.hasOwn(definition, "agentResolution"))
+  )
+    return definition
+  if (!enabled && !Object.hasOwn(definition, "roleProfiles") && !Object.hasOwn(definition, "agentResolution"))
+    return definition
   const result = { ...definition }
   delete result.roleProfiles
+  delete result.agentResolution
+  if (enabled) {
+    result.roleProfiles = true
+    if (resolutions) result.agentResolution = resolutions
+  }
   return result
 }
 

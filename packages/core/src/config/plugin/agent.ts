@@ -36,10 +36,10 @@ const decodeAgent = Schema.decodeUnknownOption(ConfigAgent.Info)
 const decodeLegacyAgent = Schema.decodeUnknownOption(ConfigAgentV1.Info)
 type PathAction = FileAccess.ExternalDirectoryAuthorization["action"] | typeof ReadTool.name | typeof EditTool.name
 const pathActions = ["external_directory", "read", "edit"] as const satisfies readonly PathAction[]
-const agentKeys = new Set(["variant", ...Object.keys(ConfigAgent.Info.fields)])
+const agentKeys = new Set(["variant", "superseded_by", "unavailable", ...Object.keys(ConfigAgent.Info.fields)])
 const nativeOffKeys = new Set([...agentKeys].filter((key) => key !== "model_permissions"))
 // Fields only V2 understands. A file that uses any of them is read as V2, whatever else it contains.
-const nativeKeys = ["permissions", "request", "system", "disabled"]
+const nativeKeys = ["permissions", "request", "system", "disabled", "superseded_by", "unavailable"]
 
 type Source = {
   readonly documents: Document[]
@@ -86,8 +86,24 @@ export const Plugin = define({
         for (const [provider, value] of Object.entries(document.info.providers ?? {}))
           for (const model of Object.keys(value.models ?? {})) catalog?.add(`${provider}/${model}`)
       const fields = new Map<string, { system?: string; modelPermissions?: string }>()
+      const resolutions: Record<string, ConfigAgent.Retirement> = Object.create(null)
       for (const document of documents) {
         for (const [id, item] of Object.entries(document.info.agents ?? {})) {
+          if (ConfigAgent.retired(item)) {
+            resolutions[id] = item
+            fields.delete(id)
+            continue
+          }
+          if (Object.hasOwn(resolutions, id)) {
+            if (!ProfileConfig.replacement(item)) {
+              resolutions[id] = {
+                unavailable: `Cannot resolve agent ${id}: a partial definition cannot override its supersession or retirement.`,
+              }
+              continue
+            }
+            delete resolutions[id]
+            fields.delete(id)
+          }
           const current = fields.get(id) ?? {}
           const source = document.path ?? "configuration"
           if (item.system !== undefined) current.system = `${source}:agents.${id}.system`
@@ -120,6 +136,7 @@ export const Plugin = define({
           ],
           sources: fields,
           models: catalog,
+          ...(Object.keys(resolutions).length ? { resolutions } : {}),
         } satisfies ProfileAgent.Scope,
       }
     })
@@ -179,9 +196,20 @@ export const Plugin = define({
         editor.update(current.id, (agent) => agent.permissions.push(...permissions))
       }
 
+      const retired = new Set<string>()
       for (const document of loaded.documents) {
         for (const [id, item] of Object.entries(document.info.agents ?? {})) {
           const agentID = Agent.ID.make(id)
+          if (ConfigAgent.retired(item)) {
+            retired.add(id)
+            editor.remove(agentID)
+            continue
+          }
+          if (retired.has(id)) {
+            editor.remove(agentID)
+            if (!ProfileConfig.replacement(item)) continue
+            retired.delete(id)
+          }
           if (item.disabled) {
             editor.remove(agentID)
             continue
@@ -302,6 +330,19 @@ const decode = Effect.fnUntraced(function* (
     return { documents: [], lost, declarations: [] } satisfies Source
   }
   const body = markdown.content.trim()
+  const retirement = ProfileConfig.retirement(name, { ...markdown.data, ...(body ? { system: body } : {}) })
+  if (retirement)
+    return {
+      documents: [
+        new Document({
+          type: "document",
+          path: AbsolutePath.make(file.filepath),
+          info: Info.make({ agents: { [name]: retirement } }),
+        }),
+      ],
+      lost: ProfileConfig.losses({ agents: { [name]: { ...markdown.data, ...(body ? { system: body } : {}) } } }),
+      declarations: [],
+    } satisfies Source
   const keys = Object.keys(markdown.data)
   const unsupported = keys.filter((key) => !(enabled ? agentKeys : nativeOffKeys).has(key))
   const legacy = unsupported.length > 0 && !keys.some((key) => nativeKeys.includes(key))

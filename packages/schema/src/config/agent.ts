@@ -48,3 +48,25 @@ export class Info extends Schema.Class<Info>("Config.Agent")({
       "Interlink tasks and messages this agent may send per turn, overriding experimental.interlink.per_turn.",
   }),
 }) {}
+
+export const Superseded = Schema.Struct({
+  superseded_by: Schema.String.annotate({
+    description:
+      "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Requires experimental.acf_role_profiles. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default.",
+  }),
+}).annotate({ identifier: "Config.AgentSuperseded" })
+
+export const Unavailable = Schema.Struct({
+  unavailable: Schema.String.annotate({
+    description: "Visible refusal for this retired ID; no runtime agent is created.",
+  }),
+}).annotate({ identifier: "Config.AgentUnavailable" })
+
+export const Retirement = Schema.Union([Superseded, Unavailable])
+export type Retirement = typeof Retirement.Type
+export const Entry = Schema.Union([Superseded, Unavailable, Info]).annotate({ identifier: "Config.AgentEntry" })
+export type Entry = typeof Entry.Type
+
+export function retired(entry: Entry): entry is Retirement {
+  return "superseded_by" in entry || "unavailable" in entry
+}

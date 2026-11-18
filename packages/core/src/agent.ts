@@ -37,7 +37,7 @@ type Data = {
   agents: Map<ID, Types.DeepMutable<Info>>
   default?: ID
   profiles?: ProfileAgent.Scope
-  checked?: { readonly failure?: ProfileAgent.ConfigurationError }
+  checked?: { readonly failure?: ProfileAgent.ConfigurationError; readonly resolutions?: Agent.ResolutionMap }
 }
 
 /** Core-only operation view. Public plugin AgentApi retains its existing get/list contract. */
@@ -78,11 +78,12 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     // One check per rebuilt native value. Incompatible generations retain every registered ID, but cannot select
     // or run a model. A transform must not throw: State.group would detach the entire config plugin and lose denies.
-    const failure = (data: Data) => {
-      if (data.checked) return data.checked.failure
+    const checked = (data: Data) => {
+      if (data.checked) return data.checked
       const loss = data.profiles?.lost?.[0]
       const disabled = !data.profiles?.enabled && data.profiles?.declarations?.[0]
       data.checked = {
+        resolutions: ProfileAgent.resolutions(data.agents, data.profiles),
         failure: loss
           ? new ProfileAgent.ConfigurationError(loss.agent, loss.field, loss.reason, loss.source)
           : disabled
@@ -96,14 +97,15 @@ const layer = Layer.effect(
                 .map((item) => ProfileAgent.refusal(item, data.profiles))
                 .find((item) => item !== undefined),
       }
-      return data.checked.failure
+      return data.checked
     }
+    const failure = (data: Data) => checked(data).failure
     const check = (data: Data) => {
       const error = failure(data)
       if (error) throw error
     }
     const view = (data: Data, agent: Info, options?: Resolve) => {
-      const published = ProfileAgent.publish(agent, data.profiles?.enabled === true)
+      const published = ProfileAgent.publish(agent, data.profiles?.enabled === true, checked(data).resolutions)
       // Even incompatible OFF sources retain 8b36's catalog definitions. The generation guard, not a changed
       // default persona/permission view, refuses selection/model operations before effects or requests.
       if (!data.profiles?.enabled) return published
@@ -123,18 +125,49 @@ const layer = Layer.effect(
     const selectable = (agent: Info | undefined) =>
       agent && agent.mode !== "subagent" && !agent.hidden ? agent : undefined
     const selectedDefault = (data: Data) => {
-      const configured = data.default ? selectable(data.agents.get(data.default)) : undefined
+      const resolutions = checked(data).resolutions
+      const available = (id: ID) =>
+        !Object.hasOwn(resolutions ?? {}, id) ? selectable(data.agents.get(id)) : undefined
+      const configured = data.default ? available(data.default) : undefined
       if (configured) return configured
-      const build = selectable(data.agents.get(defaultID))
+      const build = available(defaultID)
       if (build) return build
       for (const agent of data.agents.values()) {
-        const fallback = selectable(agent)
+        const fallback = Object.hasOwn(resolutions ?? {}, agent.id) ? undefined : selectable(agent)
         if (fallback) return fallback
       }
     }
+    const selection = (data: Data, id?: ID): Selection => {
+      const resolutions = checked(data).resolutions
+      if (!resolutions) {
+        const info = id !== undefined ? data.agents.get(id) : selectedDefault(data)
+        return { id: id ?? info?.id ?? defaultID, info }
+      }
+      const configured =
+        data.default !== undefined &&
+        (Object.hasOwn(resolutions ?? {}, data.default) || selectable(data.agents.get(data.default)))
+          ? data.default
+          : undefined
+      const requested =
+        id ??
+        configured ??
+        (Object.hasOwn(resolutions ?? {}, defaultID) ? defaultID : selectedDefault(data)?.id) ??
+        defaultID
+      const resolution = resolutions?.[requested]
+      if (resolution && "reason" in resolution)
+        return { id: requested, info: undefined, requested, reason: resolution.reason }
+      if (resolution) {
+        const info = data.agents.get(resolution.agent)
+        const profile = info?.modelProfiles?.find((entry) => entry.alias === resolution.profile)
+        return { id: resolution.agent, info, requested, profile }
+      }
+      return { id: requested, info: data.agents.get(requested) }
+    }
     const list = (data: Data) => {
-      const agents = Array.fromIterable(data.agents.values())
-      const selected = selectedDefault(data)
+      const agents = Array.fromIterable(data.agents.values()).filter(
+        (agent) => !Object.hasOwn(checked(data).resolutions ?? {}, agent.id),
+      )
+      const selected = selection(data).info
       const ordered = selected ? [selected, ...agents.filter((agent) => agent.id !== selected.id)] : agents
       return ordered.map((agent) => view(data, agent))
     }
@@ -168,22 +201,26 @@ const layer = Layer.effect(
       reload: state.reload,
       get: Effect.fn("Agent.get")(function* (id) {
         const data = state.get()
-        const agent = data.agents.get(id)
-        return agent && view(data, agent)
+        const selected = selection(data, id)
+        return selected.info && view(data, selected.info, { model: selected.profile?.model })
       }),
       resolve: Effect.fnUntraced(function* (id, options) {
         const data = state.get()
         check(data)
-        const agent = id !== undefined ? data.agents.get(ID.make(id)) : selectedDefault(data)
-        return agent && view(data, agent, options)
+        const selected = selection(data, id === undefined ? undefined : ID.make(id))
+        return (
+          selected.info && view(data, selected.info, { ...options, model: options?.model ?? selected.profile?.model })
+        )
       }),
       select: Effect.fn("Agent.select")(function* (id) {
         const data = state.get()
         check(data)
-        const info = id !== undefined ? data.agents.get(id) : selectedDefault(data)
+        const selected = selection(data, id)
         return {
-          id: id ?? info?.id ?? defaultID,
-          info: info && ProfileAgent.publish(info, data.profiles?.enabled === true),
+          ...selected,
+          info:
+            selected.info &&
+            ProfileAgent.publish(selected.info, data.profiles?.enabled === true, checked(data).resolutions),
         }
       }),
       list: Effect.fn("Agent.list")(function* () {

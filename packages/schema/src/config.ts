@@ -62,8 +62,8 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   policies: ConfigPolicy.Info.pipe(Schema.Array, optional).annotate({
     description: "Ordered policies controlling access to providers, tools, and integrations",
   }),
-  agents: Schema.Record(Schema.String, ConfigAgent.Info).pipe(optional).annotate({
-    description: "Named built-in agent overrides and custom agent definitions",
+  agents: Schema.Record(Schema.String, ConfigAgent.Entry).pipe(optional).annotate({
+    description: "Named agent definitions, explicit supersession pointers or visible retirement refusals",
   }),
   snapshots: Schema.Boolean.pipe(optional).annotate({
     description: "Enable snapshots used for undo and revert behavior",
