@@ -5,7 +5,14 @@ import { createAppFixture } from "./fixture/app"
 
 // Injected HTTP catalog proof, not proof that Core emits roleProfiles. The director owns that integrated mutant.
 async function fixture(
-  input: { profiles?: boolean; missing?: boolean; held?: boolean; launch?: string; width?: number } = {},
+  input: {
+    profiles?: boolean
+    missing?: boolean
+    held?: boolean
+    launch?: string
+    width?: number
+    pointer?: boolean
+  } = {},
 ) {
   const changes: Array<{ type: string; body: unknown }> = []
   const pending = Promise.withResolvers<Response>()
@@ -18,7 +25,7 @@ async function fixture(
     projectID: "project",
     title: "Profile selection fixture",
     agent: "old",
-    model: { providerID: "demo", id: "first", variant: "high" },
+    model: input.pointer ? undefined : { providerID: "demo", id: "first", variant: "high" },
     location: { directory },
     cost: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -33,8 +40,18 @@ async function fixture(
         hidden: false,
         permissions: [],
         ...(input.profiles ? { roleProfiles: true } : {}),
+        ...(input.pointer
+          ? {
+              model: { providerID: "demo", id: "first", variant: "high" },
+              modelProfiles: [
+                { alias: "first", model: { providerID: "demo", id: "first", variant: "high" } },
+                { alias: "second-max", model: { providerID: "demo", id: "second", variant: "max" } },
+              ],
+              agentResolution: { old: { agent: "build", profile: "second-max" } },
+            }
+          : undefined),
       },
-      ...(!input.missing
+      ...(!input.missing && !input.pointer
         ? [
             {
               id: "old",
@@ -71,6 +88,18 @@ async function fixture(
               cost: [],
               time: { released: 0 },
             },
+            ...(input.pointer
+              ? [
+                  {
+                    id: "second",
+                    providerID: "demo",
+                    name: "Second",
+                    variants: [{ id: "max" }],
+                    cost: [],
+                    time: { released: 0 },
+                  },
+                ]
+              : []),
           ],
         })
       if (url.pathname === "/api/command") return json({ location, data: [{ name: "review" }] })
@@ -100,6 +129,22 @@ async function fixture(
     release: () => pending.resolve(json(entries())),
   }
 }
+
+test("an implicit legacy session with no stored model sends only its prompt, preserving the non-first pointer default", async () => {
+  const state = await fixture({ profiles: true, pointer: true })
+  try {
+    await state.setup.waitForFrame((frame) => frame.includes("second") && frame.includes("max"))
+    expect(state.changes).toEqual([])
+    await state.setup.mockInput.typeText("let Core apply the pointer")
+    state.setup.mockInput.pressEnter()
+    await state.sent
+    expect(state.changes.filter((change) => change.type === "agent" || change.type === "model")).toEqual([])
+    expect(state.changes.at(-1)).toMatchObject({ type: "prompt", body: { text: "let Core apply the pointer" } })
+  } finally {
+    state.release()
+    await state.setup[Symbol.asyncDispose]()
+  }
+})
 
 test("hidden saved ID beats --agent; absent signal retains the native launch/default path", async () => {
   for (const profiles of [true, false]) {

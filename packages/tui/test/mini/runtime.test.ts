@@ -51,6 +51,103 @@ afterEach(() => {
 })
 
 describe("run interactive runtime", () => {
+  test("Mini with role profiles off ignores selection acknowledgments instead of changing its native state", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const ui = createFooterApiFixture()
+    const catalog = defer<void>()
+    const loaded = defer<void>()
+    const registered = defer<Parameters<typeof createSessionTransport>[0]>()
+    const sent = defer<void>()
+    const calls: SessionTurnInput[] = []
+    const stored = { providerID: "test", id: "first", variant: "low" }
+    const rows = [
+      catalogModel({ id: "first", providerID: "test", variants: ["low", "high"] }),
+      catalogModel({ id: "second", providerID: "test", variants: ["low", "high"] }),
+    ]
+    const lists = stubCatalogLists(client, { providers: [catalogProvider("test", "Provider")], models: rows })
+    lists.model.mockImplementation(async () => {
+      await catalog.promise
+      return { location: { directory: "/tmp" }, data: rows } as never
+    })
+    lists.agent.mockResolvedValue({
+      location: { directory: "/tmp" },
+      data: ["old", "other"].map((id) => ({ id, name: id, mode: "primary", hidden: false, permissions: [] })),
+    } as never)
+    spyOn(client.session, "get").mockResolvedValue({ agent: "old", model: stored } as never)
+    spyOn(client.message, "list").mockResolvedValue({ data: [], cursor: {} } as never)
+    const event = ui.api.event.bind(ui.api)
+    ui.api.event = (next) => {
+      event(next)
+      if (next.type === "catalog") catalog.resolve()
+      if (next.type === "model") loaded.resolve()
+    }
+    const record = async (next: SessionTurnInput) => {
+      calls.push(next)
+      sent.resolve()
+    }
+    const transport: SessionTransport = {
+      runPromptTurn: record,
+      admitPromptTurn: record,
+      waitForIdle: async () => {},
+      interruptActiveTurn: async () => {},
+      selectSubagent() {},
+      replayOnResize: async () => false,
+      close: async () => {},
+    }
+    const task = runInteractiveDeferredMode(
+      {
+        host: host(),
+        sdk: client,
+        directory: "/tmp",
+        agent: undefined,
+        model: undefined,
+        variant: undefined,
+        files: [],
+        target: async () => ({
+          sessionID: "ses_off_ack",
+          agent: "old",
+          model: { providerID: stored.providerID, modelID: stored.id },
+          variant: stored.variant,
+          resume: true,
+          location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
+        }),
+      },
+      {
+        createRuntimeLifecycle: async () => ({
+          footer: ui.api,
+          onResize: () => () => {},
+          refreshTheme() {},
+          setTitle() {},
+          resetForReplay: async () => {},
+          close: async () => {},
+        }),
+        streamTransport: Promise.resolve({
+          createSessionTransport: async (input: Parameters<typeof createSessionTransport>[0]) => {
+            registered.resolve(input)
+            return transport
+          },
+          formatUnknownError: String,
+        }),
+      },
+    )
+    try {
+      const input = await registered.promise
+      await Promise.all([catalog.promise, loaded.promise, ui.promptReady])
+      input.onSelection?.({ agent: "other", model: { providerID: "test", id: "second", variant: "high" } })
+      expect(ui.events.filter((next) => next.type === "agent").at(-1)).toEqual({ type: "agent", agent: "old" })
+      expect(ui.events.filter((next) => next.type === "model").at(-1)).toMatchObject({
+        selection: { providerID: "test", modelID: "first" },
+      })
+      expect(ui.events.filter((next) => next.type === "variants").at(-1)).toMatchObject({ current: "low" })
+      ui.submit("native off selection")
+      await sent.promise
+      expect(calls[0]).toMatchObject({ agent: "old", model: { providerID: "test", modelID: "first" }, variant: "low" })
+    } finally {
+      ui.api.close()
+      await task
+    }
+  })
+
   test.each(["agents-first", "agents-late"] as const)(
     "an absent model shows the non-first pointer's full default, without native effort fill: %s",
     async (order) => {
