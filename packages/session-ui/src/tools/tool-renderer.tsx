@@ -44,7 +44,7 @@ import { AnimatedNumber } from "@opencode/ui/animated-number"
 import { changedFileDiff, patchFileGroups } from "../components/apply-patch-file"
 import { animate } from "@kitlangton/solid-motion"
 import { SessionProgressIndicatorV2 } from "../v2/components/session-progress-indicator-v2"
-import { taskSelectionTitle } from "./task-selection"
+import { taskSelectionLabel } from "@opencode/client/profile-selection"
 import type {
   FileDiffInfo,
   SessionMessageAssistantReasoning,
@@ -1749,7 +1749,8 @@ ToolRegistry.register({
 
     const title = createMemo(
       () =>
-        taskSelectionTitle(props.metadata) ??
+        // Row 4 (a6fee87a §6.3): the call's launch selection, `agent:model`, when Core recorded one.
+        taskSelectionLabel(props.metadata) ??
         taskAgentName(input().agent, data.store.agent) ??
         i18n.t("ui.tool.agent.default"),
     )

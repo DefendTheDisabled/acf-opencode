@@ -28,7 +28,7 @@ import {
 import { formatPath } from "../util/path-format"
 import { isRecord } from "../util/record"
 import { parseTodos, todoMarker } from "../util/todo"
-import { taskSelectionLabel } from "../util/task-selection"
+import { taskSelectionLabel } from "@opencode/client/profile-selection"
 import type { RunEntryBody, StreamCommit, ToolSnapshot } from "./types"
 
 export { canonicalToolName } from "../util/tool-display"

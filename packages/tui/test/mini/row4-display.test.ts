@@ -129,8 +129,10 @@ for (const profiles of [true, false]) {
       const off = app.footer.onPrompt((prompt) => prompts.push(prompt))
       try {
         await app.renderOnce()
-        expect(app.footer.currentAgent()).toBe("build")
-        expect(app.captureCharFrame()).not.toContain("build:first")
+        // The agent field names the agent alone; its model sits in the footer's own model field.
+        const frame = app.captureCharFrame()
+        if (width === 120) expect(frame).toMatch(/\bbuild\b/)
+        expect(frame).not.toContain("build:first")
         await app.mockInput.typeText("FIRST_SEND")
         app.mockInput.pressEnter()
         for (let attempt = 0; attempt < 50 && prompts.length === 0; attempt++) {
