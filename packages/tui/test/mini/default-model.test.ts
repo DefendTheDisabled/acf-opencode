@@ -38,6 +38,7 @@ describe("Mini fresh-session model display", () => {
     saved?: boolean
     pick?: boolean
     native?: boolean
+    action?: "cycle" | "switch" | "refresh" | "failure"
     expected: string
   }[] = [
     { profiles: true, configured: true, expected: "agent-model" },
@@ -52,6 +53,14 @@ describe("Mini fresh-session model display", () => {
     { profiles: false, configured: true, saved: true, expected: "saved-model" },
     { profiles: true, configured: true, pick: true, expected: "agent-model" },
     { profiles: false, configured: true, pick: true, expected: "agent-model" },
+    { profiles: true, configured: true, action: "cycle", expected: "agent-model" },
+    { profiles: false, configured: true, action: "cycle", expected: "agent-model" },
+    { profiles: true, configured: true, action: "switch", expected: "agent-model" },
+    { profiles: false, configured: true, action: "switch", expected: "agent-model" },
+    { profiles: true, configured: true, action: "refresh", expected: "agent-model" },
+    { profiles: false, configured: true, action: "refresh", expected: "agent-model" },
+    { profiles: true, configured: true, action: "failure", expected: "agent-model" },
+    { profiles: false, configured: true, action: "failure", expected: "agent-model" },
   ]
   test.each(cases)("uses the server's agent default before its native default: %j", async (input) => {
     const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
@@ -59,11 +68,13 @@ describe("Mini fresh-session model display", () => {
     const catalog = deferred()
     const shown = deferred()
     const lifecycle = Promise.withResolvers<LifecycleInput>()
+    const refresh = Promise.withResolvers<() => Promise<void>>()
     const sent = Promise.withResolvers<SessionTurnInput>()
     const result = Promise.withResolvers<Awaited<ReturnType<typeof sdk.model.default>>>()
     const location = { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } }
     const native = catalogModel({ id: "native-model", providerID: "native", name: "Native Model", variants: ["high"] })
     const configured = { providerID: "agent", id: "agent-model", variant: "max" }
+    const alternate = { providerID: "saved", id: "saved-model", variant: "high" }
     const saved = input.saved ? { providerID: "saved", id: "saved-model", variant: "high" } : undefined
     const lists = stubCatalogLists(sdk, {
       providers: [
@@ -91,20 +102,27 @@ describe("Mini fresh-session model display", () => {
       time: { created: 1, updated: 1 },
     })
     spyOn(sdk.message, "list").mockResolvedValue({ data: [], cursor: {} })
+    const primary = {
+      id: "principal",
+      name: "Principal",
+      mode: "primary" as const,
+      hidden: false,
+      permissions: [],
+      request: { settings: {}, headers: {}, body: {} },
+      ...(input.configured ? { model: configured } : {}),
+      ...(input.profiles
+        ? { roleProfiles: true as const, modelProfiles: [{ alias: "first", model: configured }] }
+        : {}),
+    }
+    const secondary = {
+      ...primary,
+      id: "alternate",
+      model: alternate,
+      ...(input.profiles ? { modelProfiles: [{ alias: "first", model: alternate }] } : {}),
+    }
     lists.agent.mockResolvedValue({
       location: { directory: "/tmp" },
-      data: [
-        {
-          id: "principal",
-          name: "Principal",
-          mode: "primary",
-          hidden: false,
-          permissions: [],
-          request: { settings: {}, headers: {}, body: {} },
-          ...(input.configured ? { model: configured } : {}),
-          ...(input.profiles ? { roleProfiles: true, modelProfiles: [{ alias: "first", model: configured }] } : {}),
-        },
-      ],
+      data: input.action === "switch" ? [primary, secondary] : [primary],
     })
     const fallback = spyOn(sdk.model, "default").mockImplementation(() => result.promise)
     const emit = ui.api.event.bind(ui.api)
@@ -144,7 +162,11 @@ describe("Mini fresh-session model display", () => {
         },
         streamTransport: Promise.resolve({
           createSessionTransport: async (transport) => {
-            await transport.onCatalogRefresh?.()
+            const reload = async () => {
+              await transport.onCatalogRefresh?.()
+            }
+            refresh.resolve(reload)
+            await reload()
             catalog.resolve()
             return {
               runPromptTurn: async (turn) => {
@@ -162,11 +184,22 @@ describe("Mini fresh-session model display", () => {
         }),
       },
     )
+    const submit = async () => {
+      await ui.promptReady
+      expect(ui.submit("display or choose the agent model")).toBe(true)
+      return sent.promise
+    }
     try {
       await catalog.promise
       expect(fallback).toHaveBeenCalledTimes(saved ? 0 : 1)
-      result.resolve({ location: { directory: "/tmp" }, data: input.native === false ? null : native })
-      await shown.promise
+      if (input.action === "failure") {
+        result.reject(new Error("native default unavailable"))
+        // Completing a turn also lets the failed lookup settle; absence of a repaint fails an assertion, not a poll.
+        expect((await submit()).model).toBeUndefined()
+      } else {
+        result.resolve({ location: { directory: "/tmp" }, data: input.native === false ? null : native })
+        await shown.promise
+      }
       const model = ui.events.findLast((event) => event.type === "model")
       expect(model).toMatchObject({
         type: "model",
@@ -180,11 +213,40 @@ describe("Mini fresh-session model display", () => {
       })
       if (input.pick) {
         expect(await (await lifecycle.promise).onVariantSelect?.("low")).toMatchObject({ variant: "low" })
-        await ui.promptReady
-        expect(ui.submit("picked effort, not just displayed it")).toBe(true)
-        expect(await sent.promise).toMatchObject({
+        expect(await submit()).toMatchObject({
           model: { providerID: configured.providerID, modelID: configured.id },
           variant: "low",
+        })
+      }
+      if (input.action === "cycle") {
+        const choice = (await lifecycle.promise).onCycleVariant?.()
+        expect(await submit()).toMatchObject({
+          model: { providerID: configured.providerID, modelID: configured.id },
+          variant: undefined,
+        })
+        expect(choice).toMatchObject({
+          modelLabel: expect.stringContaining(input.profiles ? configured.id : "Agent Model"),
+          variant: undefined,
+        })
+      }
+      if (input.action === "switch") (await lifecycle.promise).onAgentSelect?.(secondary.id)
+      if (input.action === "refresh") {
+        lists.agent.mockResolvedValue({
+          location: { directory: "/tmp" },
+          data: [{ ...secondary, id: primary.id }],
+        })
+        await (
+          await refresh.promise
+        )()
+      }
+      if (input.action === "switch" || input.action === "refresh") {
+        expect(ui.events.findLast((event) => event.type === "model")).toMatchObject({
+          selection: { providerID: alternate.providerID, modelID: alternate.id },
+        })
+        expect(ui.events.findLast((event) => event.type === "variants")).toMatchObject({ current: alternate.variant })
+        expect(await submit()).toMatchObject({
+          agent: input.action === "switch" ? secondary.id : primary.id,
+          model: undefined,
         })
       }
     } finally {

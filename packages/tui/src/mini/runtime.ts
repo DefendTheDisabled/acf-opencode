@@ -245,7 +245,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     if (state.selectionError) return { model: state.defaultModel, variant: state.activeVariant }
     const resolved = resolveSavedAgent({ catalog: state.agents, session: { agent: state.agent }, interlink: false })
     const agent = resolved.state === "ready" ? resolved.agent : state.agents?.find((agent) => agent.id === state.agent)
-    const configured = agent?.model
+    const configured = (resolved.state === "ready" ? resolved.profile?.model : undefined) ?? agent?.model
     const available =
       configured && state.providers.find((provider) => provider.id === configured.providerID)?.models[configured.id]
     return available
@@ -691,7 +691,6 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     attempt: ClientAttempt,
   ) => {
     if (!currentClient(attempt)) return
-    const previous = displaySelection()
     const first = state.agents === undefined
     state.agents = catalog.agents
     footer.event({
@@ -700,14 +699,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       references: catalog.references,
       commands: catalog.commands,
     })
-    // Only profile initialization replays native effort resolution. Other arrivals can repaint an agent default
-    // without changing the send state or adding a premature/duplicate model event to ordinary resumes.
-    if (first && roleProfiles(catalog.agents) && state.providers.length > 0) {
+    // Only profile initialization replays native effort resolution. Refreshes repaint through their model-info path.
+    if (first && roleProfiles(catalog.agents) && state.providers.length > 0)
       applyModelInfo({ providers: state.providers }, state.activeVariant, attempt, true)
-      return
-    }
-    const current = displaySelection()
-    if (!state.model && (current.model !== previous.model || current.variant !== previous.variant)) showModel()
   }
 
   const fetchCatalog = async (attempt: ClientAttempt) => {
