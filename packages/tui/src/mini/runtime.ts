@@ -238,6 +238,20 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     modelChoice: ctx.model !== undefined || ctx.variant !== undefined ? true : undefined,
     location: ctx.location,
   }
+  // Agent.Info.model is the server's own configured default (already role-first with profiles).
+  // This projection never seeds send state or picker intent; the server still chooses an unpicked model.
+  const displaySelection = () => {
+    if (state.model) return { model: state.model, variant: state.activeVariant }
+    if (state.selectionError) return { model: state.defaultModel, variant: state.activeVariant }
+    const resolved = resolveSavedAgent({ catalog: state.agents, session: { agent: state.agent }, interlink: false })
+    const agent = resolved.state === "ready" ? resolved.agent : state.agents?.find((agent) => agent.id === state.agent)
+    const configured = agent?.model
+    const available =
+      configured && state.providers.find((provider) => provider.id === configured.providerID)?.models[configured.id]
+    return available
+      ? { model: { providerID: configured.providerID, modelID: configured.id }, variant: configured.variant }
+      : { model: state.defaultModel, variant: state.activeVariant }
+  }
   const selectionProblem = () => {
     if (state.selectionError) return state.selectionError
     // Only a known saved root needs C5 resolution. Unknown catalogs stay native: state.agent already carries the
@@ -322,15 +336,18 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       await settleForm(next.sessionID, next.formID)
     },
     onCycleVariant: () => {
-      const model = state.model ?? state.defaultModel
-      if (!model || state.variants.length === 0) {
+      const current = displaySelection()
+      const model = current.model
+      const variants = variantsFor(state.providers, model)
+      if (!model || variants.length === 0) {
         return {
           status: "no variants available",
         }
       }
 
       if (!state.model) state.model = model
-      state.activeVariant = cycleVariant(state.activeVariant, state.variants)
+      state.variants = variants
+      state.activeVariant = cycleVariant(current.variant, variants)
       state.modelChoice = true
       session.preference = state.activeVariant ?? "default"
       state.selectionError = undefined
@@ -346,6 +363,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       state.agent = agent
       state.selectionError = undefined
       if (roleProfiles(state.agents)) state.switching = undefined
+      showModel()
     },
     onModelSelect: async (model) => {
       if (state.model?.providerID === model.providerID && state.model.modelID === model.modelID) {
@@ -413,20 +431,22 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
     },
     onVariantSelect: async (variant) => {
-      const model = state.model ?? state.defaultModel
-      if (!model || state.variants.length === 0) {
+      const model = displaySelection().model
+      const variants = variantsFor(state.providers, model)
+      if (!model || variants.length === 0) {
         return {
           status: "no variants available",
         }
       }
 
-      if (variant && !state.variants.includes(variant)) {
+      if (variant && !variants.includes(variant)) {
         return {
           status: `variant ${variant} unavailable`,
         }
       }
 
       if (!state.model) state.model = model
+      state.variants = variants
       state.activeVariant = variant
       state.modelChoice = true
       session.preference = variant ?? "default"
@@ -671,6 +691,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     attempt: ClientAttempt,
   ) => {
     if (!currentClient(attempt)) return
+    const previous = displaySelection()
     const first = state.agents === undefined
     state.agents = catalog.agents
     footer.event({
@@ -679,10 +700,14 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       references: catalog.references,
       commands: catalog.commands,
     })
-    // A newly known profile generation can update its configured-ID display/defaults using loaded metadata.
-    // Unknown/off generations already used native model resolution; replaying it adds a spurious model event.
-    if (first && roleProfiles(catalog.agents) && state.providers.length > 0)
+    // Only profile initialization replays native effort resolution. Other arrivals can repaint an agent default
+    // without changing the send state or adding a premature/duplicate model event to ordinary resumes.
+    if (first && roleProfiles(catalog.agents) && state.providers.length > 0) {
       applyModelInfo({ providers: state.providers }, state.activeVariant, attempt, true)
+      return
+    }
+    const current = displaySelection()
+    if (!state.model && (current.model !== previous.model || current.variant !== previous.variant)) showModel()
   }
 
   const fetchCatalog = async (attempt: ClientAttempt) => {
@@ -783,12 +808,18 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
           : current
     if (footer.isClosed) return
     footer.event({ type: "models", providers: info.providers })
-    footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
-    if (model)
+    showModel()
+  }
+
+  function showModel(fallbackSettled = false) {
+    if (footer.isClosed || (!fallbackSettled && !(state.model ?? state.defaultModel))) return
+    const current = displaySelection()
+    footer.event({ type: "variants", variants: variantsFor(state.providers, current.model), current: current.variant })
+    if (current.model)
       footer.event({
         type: "model",
-        model: formatModelLabel(model, state.activeVariant, state.providers, roleProfiles(state.agents)),
-        selection: model,
+        model: formatModelLabel(current.model, current.variant, state.providers, roleProfiles(state.agents)),
+        selection: current.model,
       })
   }
 
@@ -819,7 +850,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         { signal: attempt.signal },
       )
       .then(async (result) => {
-        if (!result.data || state.model || !currentClient(attempt)) return
+        if (state.model || !currentClient(attempt)) return
+        if (!result.data) return showModel(true)
         const model = { providerID: result.data.providerID, modelID: result.data.id }
         const changed =
           state.defaultModel?.providerID !== model.providerID || state.defaultModel.modelID !== model.modelID
@@ -834,14 +866,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
             applyModelInfo({ providers: state.providers }, state.activeVariant, attempt, true, saved)
         }
         if (state.activeVariant) state.model = model
-        footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
-        footer.event({
-          type: "model",
-          model: formatModelLabel(model, state.activeVariant, state.providers, roleProfiles(state.agents)),
-          selection: model,
-        })
+        showModel()
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!state.model && currentClient(attempt)) showModel(true)
+      })
       .finally(() => {
         defaultModelLoad = undefined
         if (defaultModelQueued) loadDefaultModel(clientAttempt())
