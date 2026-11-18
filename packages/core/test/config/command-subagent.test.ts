@@ -74,10 +74,18 @@ describe("command subagents", () => {
       agent: "reviewer",
       model: "child",
     },
+    {
+      name: "explicit superseded command target",
+      format: "json",
+      command: { agent: "old" },
+      agent: "reviewer",
+      model: "override",
+      supersession: true,
+    },
   ] as const) {
     it.live(`runs ${fixture.name} in the background without switching the parent`, () =>
       Effect.gen(function* () {
-        const parent = yield* project(fixture.command, fixture.format)
+        const parent = yield* project(fixture.command, fixture.format, "supersession" in fixture)
         const sessions = yield* Session.Service
         const llm = yield* TestLLM.Test
         const gate = yield* llm.gate()
@@ -127,6 +135,7 @@ describe("command subagents", () => {
 function project(
   command: { agent?: string; model?: string; subagent?: boolean; subtask?: boolean },
   format: "json" | "markdown",
+  supersession = false,
 ) {
   return Effect.gen(function* () {
     const tmp = yield* tmpdirScoped()
@@ -135,7 +144,21 @@ function project(
       Bun.write(
         path.join(tmp.path, "opencode.json"),
         JSON.stringify({
-          agents: { reviewer: { mode: "subagent", model: "test/child" } },
+          ...(supersession ? { experimental: { acf_role_profiles: true } } : {}),
+          agents: {
+            reviewer: {
+              mode: "subagent",
+              ...(supersession
+                ? {
+                    model_profiles: [
+                      { alias: "first", model: "test/child" },
+                      { alias: "next", model: "test/override" },
+                    ],
+                  }
+                : { model: "test/child" }),
+            },
+            ...(supersession ? { old: { superseded_by: "reviewer#next" } } : {}),
+          },
           ...(format === "markdown" ? {} : { commands: { review: definition } }),
         }),
       ),

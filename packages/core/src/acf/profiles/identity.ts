@@ -103,9 +103,15 @@ export const read = Effect.fn("ProfileIdentity.read")(function* (sessionID: Sess
   const plugins = Option.getOrUndefined(yield* Effect.serviceOption(Plugin.Service))
   if (!agents || !plugins?.contextInventory?.().complete) return value.identity
   const agent = yield* agents.select(value.session.agent)
-  if (!agent.info) return yield* new SessionErrors.AgentNotFoundError({ sessionID, agent: agent.id })
+  if (!agent.info)
+    return yield* new SessionErrors.AgentNotFoundError({
+      sessionID,
+      agent: agent.id,
+      ...(agent.reason === undefined ? {} : { reason: agent.reason }),
+    })
   const models = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
-  const model = value.session.model ?? (models ? yield* selected(agent.info, models) : undefined)
+  const model =
+    value.session.model ?? agent.profile?.model ?? (models ? yield* selected(agent.info, models) : undefined)
   return {
     ...value.identity,
     agentID: agent.id,
@@ -189,10 +195,12 @@ const inspect = Effect.fn("ProfileIdentity.inspect")(function* (
   if (!plugins || !agents) return unavailable
   if (options.activate) yield* plugins.awaitActivation
   if (!plugins.contextInventory?.().complete) return unavailable
+  const resolution = yield* agents.select(agentID)
   const agent = yield* agents.get(agentID)
-  if (!agent) return yield* new CatalogError({ agent: agentID, message: `Agent not found: "${agentID}"` })
+  if (!agent)
+    return yield* new CatalogError({ agent: agentID, message: resolution.reason ?? `Agent not found: "${agentID}"` })
   const profiles = agent.modelProfiles ?? []
-  const declared = profiles[0]?.model ?? agent.model
+  const declared = resolution.profile?.model ?? profiles[0]?.model ?? agent.model
   const result: Extract<Catalog, { state: "ready" }> = {
     state: "ready",
     agent,
@@ -211,7 +219,7 @@ const inspect = Effect.fn("ProfileIdentity.inspect")(function* (
     })
   const models = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
   if (!models) return yield* new CatalogError({ agent: agentID, message: `Model catalog unavailable for ${agentID}` })
-  const choice = named?.model ?? profiles[0]?.model ?? (yield* selected(agent, models))
+  const choice = named?.model ?? resolution.profile?.model ?? profiles[0]?.model ?? (yield* selected(agent, models))
   if (!choice) return yield* new CatalogError({ agent: agentID, message: `No model is available for ${agentID}` })
   if (profiles.length && AcfAgentIdentity.profile(profiles, choice).state !== "known")
     return yield* new CatalogError({

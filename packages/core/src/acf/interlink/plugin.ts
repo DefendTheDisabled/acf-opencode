@@ -462,15 +462,17 @@ export const Plugin = {
         return yield* fail(InterlinkText.refusal.rawModel(input.agent, aliases))
       if (profiles.length === 0 && input.model_profile !== undefined)
         return yield* fail(InterlinkText.refusal.unprofiled(input.agent))
-      const choose = (list: typeof profiles) =>
+      const choose = (list: typeof profiles, selected: Model.Ref | undefined) =>
         list.length === 0
           ? undefined
           : input.model_profile === undefined
-            ? list[0]
+            ? (list.find(
+                (profile) => profile.model.providerID === selected?.providerID && profile.model.id === selected.id,
+              ) ?? list[0])
             : list.find((profile) => profile.alias === input.model_profile)
       const profileOf = (picked: ReturnType<typeof choose>): AcfAgentIdentity.Profile =>
         picked === undefined ? { state: "none" } : { state: "known", alias: picked.alias }
-      const chosen = choose(profiles)
+      const chosen = choose(profiles, read.read.default)
       if (profiles.length > 0 && chosen === undefined)
         return yield* fail(InterlinkText.refusal.noProfile(input.agent, input.model_profile ?? "", aliases))
       const agent = read.agent.id
@@ -498,9 +500,11 @@ export const Plugin = {
         // authorized is refused without a second ask, as an existing session's recheck refuses one; a new model behind
         // the same alias goes on, on the fresh selection.
         const fresh = now.read?.state === "ready" ? now.read.profiles : undefined
-        const again = fresh === undefined ? undefined : choose(fresh)
+        const again =
+          fresh === undefined ? undefined : choose(fresh, now.read?.state === "ready" ? now.read.default : undefined)
         if (
           fresh === undefined ||
+          now.agent?.id !== agent ||
           (fresh.length > 0 && again === undefined) ||
           InterlinkIdentity.resources(agent, profileOf(again)).join("\n") !== resources.join("\n")
         )

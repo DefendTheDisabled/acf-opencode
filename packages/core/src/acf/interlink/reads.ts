@@ -154,6 +154,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      */
     const selectedOf = Effect.fnUntraced(function* (session: SessionSchema.Info, definition: Agent.Info) {
       if (session.model !== undefined) return session.model
+      const selected = yield* (yield* Agent.Service).select(session.agent)
+      if (selected.profile) return selected.profile.model
       return yield* ProfileIdentity.selected(definition, yield* Model.Service)
     })
 
@@ -203,9 +205,20 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      * agent gives undefined, so no caller ever authorizes the empty resource.
      */
     const agentOf: Interface["agentOf"] = Effect.fn("AcfInterlink.agentOf")(function* (session) {
-      if (session.agent !== undefined) return session.agent
+      if (session.agent !== undefined) {
+        const context = yield* locations
+          .contextEffectOption(LocationServiceMap.canonical(session.location))
+          .pipe(Effect.catchTag("FileSystem.DirectoryNotFoundError", () => Effect.succeed(Option.none())))
+        if (Option.isNone(context)) return session.agent
+        return yield* Effect.gen(function* () {
+          const plugins = yield* Plugin.Service
+          if (!plugins.contextInventory?.().complete) return session.agent
+          const selected = yield* (yield* Agent.Service).select(session.agent)
+          return selected.info?.id
+        }).pipe(Effect.provideContext(context.value))
+      }
       return yield* located(session, (agent) => Effect.succeed(agent?.id))
-    })
+    }, Effect.scoped)
 
     /**
      * 2.1: whether a Location's configuration turns Interlink on, read without waiting on its plugins: the

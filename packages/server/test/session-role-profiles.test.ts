@@ -59,6 +59,39 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
 })
 const tagged = 'Common role.\n<acf-model ids="test/m">\nModel text.\n</acf-model>\n'
 
+it.live("only a warm ON declared alias for the already stored role is a no-op; broken saved IDs can escape", () =>
+  Effect.gen(function* () {
+    const value = yield* fixture({
+      experimental: { acf_role_profiles: true },
+      agents: {
+        held: { system: "Role", model_profiles: [{ alias: "first", model: "test/m" }] },
+        old: { superseded_by: "held#first" },
+        broken: { superseded_by: "missing#first" },
+      },
+    })
+    const rows = () =>
+      value.sessions
+        .context(value.info.id)
+        .pipe(Effect.map((all) => all.filter((row) => row.type === "agent-switched")))
+    // Cold stays raw and does not load even when the supplied ID is declared in the on-disk config.
+    expect((yield* value.post("agent", { agent: "old" })).status).toBe(204)
+    expect((yield* value.sessions.get(value.info.id)).agent).toBe(Agent.ID.make("old"))
+    expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+    yield* value.sessions.switchAgent({ sessionID: value.info.id, agent: Agent.ID.make("held") })
+    yield* value.warm
+    const before = (yield* rows()).length
+    expect((yield* value.post("agent", { agent: "old" })).status).toBe(204)
+    expect((yield* value.sessions.get(value.info.id)).agent).toBe(Agent.ID.make("held"))
+    expect((yield* rows()).length).toBe(before)
+    // Native same-ID writes remain native, even ON.
+    expect((yield* value.post("agent", { agent: "held" })).status).toBe(204)
+    expect((yield* rows()).length).toBe(before + 1)
+    yield* value.sessions.switchAgent({ sessionID: value.info.id, agent: Agent.ID.make("broken") })
+    expect((yield* value.post("agent", { agent: "held" })).status).toBe(204)
+    expect((yield* value.sessions.get(value.info.id)).agent).toBe(Agent.ID.make("held"))
+  }),
+)
+
 it.live(
   "live incompatible generation refuses both selection endpoints before mutation with existing InvalidRequestError",
   () =>

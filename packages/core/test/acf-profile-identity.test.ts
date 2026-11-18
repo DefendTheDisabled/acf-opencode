@@ -96,6 +96,44 @@ const issuer = Effect.fn("ProfileIdentityTest.issuer")(function* (
 })
 
 describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder graph", () => {
+  it.live(
+    "actual target catalogs and stored reads use the pointer default without caller borrowing",
+    () =>
+      Effect.gen(function* () {
+        const target = yield* project({
+          ...config,
+          experimental: { acf_role_profiles: true },
+          agents: { ...config.agents, old: { superseded_by: "profiled#two" } },
+        })
+        const caller = yield* project({
+          ...config,
+          experimental: { acf_role_profiles: true },
+          agents: { ...config.agents, old: { superseded_by: "profiled#one" } },
+        })
+        const locations = yield* LocationServiceMap.Service
+        const sessions = yield* Session.Service
+        const scoped = locations.get(target.location)
+        yield* populate().pipe(Effect.provide(scoped))
+        const empty = yield* sessions.create({ location: target.location, agent: Agent.ID.make("old") })
+        const identity = yield* ProfileIdentity.read(empty.id).pipe(Effect.provide(scoped))
+        expect(identity.agentID).toBe(id)
+        expect(identity.selectedModel).toEqual(ref("test/two#max"))
+        for (const activate of [false, true]) {
+          const catalog = yield* ProfileIdentity.catalog(Agent.ID.make("old"), {
+            location: target.location,
+            activate,
+          }).pipe(Effect.provide(locations.get(caller.location)))
+          expect(catalog).toMatchObject({
+            state: "ready",
+            agent: { id },
+            default: ref("test/two#max"),
+            ...(activate ? { selection: ref("test/two#max") } : {}),
+          })
+        }
+        expect((yield* sessions.get(empty.id)).agent).toBe(Agent.ID.make("old"))
+        expect((yield* sessions.get(empty.id)).model).toBeUndefined()
+      }),
+  )
   it.live("flag-on config loading receives a non-empty model catalog through the actual plugin graph", () =>
     Effect.gen(function* () {
       const directory = yield* tmpdirScoped()

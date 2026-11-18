@@ -1,6 +1,7 @@
 import { Instance } from "@opencode/core/instance/service"
 import { Agent } from "@opencode/core/agent"
 import { ProfileAgent } from "@opencode/core/acf/profiles/agent"
+import { Plugin } from "@opencode/core/plugin"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
 import { SessionStats } from "@opencode/core/session/stats"
@@ -78,15 +79,22 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       session.get(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
     // CP-ocp-102 C4: this advisory check never acquires a cold Location. Only a positively enabled existing
     // target generation can refuse configuration; an off/unknown generation or unrelated boot failure stays native.
-    const selectionPreflight = Effect.fnUntraced(function* (sessionID: Session.ID) {
+    const selectionPreflight = Effect.fnUntraced(function* (sessionID: Session.ID, requested?: Agent.ID) {
       const info = yield* requireSession(sessionID)
-      yield* Effect.gen(function* () {
+      return yield* Effect.gen(function* () {
         const context = yield* locations.contextEffectOption(LocationServiceMap.canonical(info.location))
         if (Option.isNone(context)) return
-        yield* Agent.Service.use((agents) =>
+        return yield* Agent.Service.use((agents) =>
           Effect.gen(function* () {
             if (!(yield* agents.list()).some((agent) => agent.roleProfiles === true)) return
             yield* agents.resolve(info.agent, { unfiltered: true })
+            // Only a settled actual target can recognize a repeated legacy request for its ALREADY stored role.
+            // OFF/same-ID/unknown/cold selectors stay native; this is not an implicit transition or a cold load.
+            if (requested === undefined || requested === info.agent) return
+            const plugins = yield* Plugin.Service
+            if (!plugins.contextInventory?.().complete) return
+            const selected = yield* agents.select(requested)
+            return selected.requested !== undefined && selected.info !== undefined && selected.id === info.agent
           }),
         ).pipe(Effect.provideContext(context.value))
       }).pipe(
@@ -295,7 +303,8 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.switchAgent",
         Effect.fn(function* (ctx) {
-          yield* selectionPreflight(ctx.params.sessionID)
+          if ((yield* selectionPreflight(ctx.params.sessionID, ctx.payload.agent)) === true)
+            return HttpApiSchema.NoContent.make()
           yield* session
             .switchAgent({ sessionID: ctx.params.sessionID, agent: ctx.payload.agent })
             .pipe(Effect.catchTag("Session.NotFoundError", missingSession))

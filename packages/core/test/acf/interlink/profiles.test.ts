@@ -80,53 +80,90 @@ const complete = (scoped: Effect.Success<ReturnType<typeof party>>["scoped"]) =>
   Plugin.Service.use((plugins) => Effect.succeed(plugins.contextInventory?.().complete)).pipe(Effect.provide(scoped))
 
 describe("native Interlink, CP-ocp-102 identity consumption (slice P)", () => {
-  enabled.live("the sender snapshot is the streamed issuing header; an unstreamed one refuses and writes nothing", () =>
-    withDir((dir) =>
-      Effect.gen(function* () {
-        const where = yield* location(dir, starting)
-        const a = yield* party(where, "principal")
-        const b = yield* party(where, "principal")
-        const sessions = yield* Session.Service
-        // A later selection change must not reach the frozen snapshot.
-        const sent = yield* call(a, "interlink", { kind: "message", sessionID: b.session.id, prompt: "hello" })
-        expect(sent.status).toBe("completed")
-        yield* sessions.switchModel({ sessionID: a.session.id, model: ref("test/other") })
+  ;(enabled.live(
+    "a fresh legacy target uses its declared non-first profile and agentOf resolves only warm target scope",
+    () =>
+      withDir((home) =>
+        withDir((other) =>
+          Effect.gen(function* () {
+            const config = {
+              ...starting,
+              experimental: { acf_role_profiles: true },
+              agents: { ...starting.agents, old: { superseded_by: "profiled#two" } },
+            }
+            const a = yield* party(yield* location(home, config), "principal")
+            const where = yield* location(other, config)
+            const sessions = yield* Session.Service
+            const link = yield* AcfInterlink.Service
+            const idle = yield* sessions.create({ location: where, agent: Agent.ID.make("old") })
+            expect(yield* link.agentOf(idle)).toBe(Agent.ID.make("old"))
+            expect(yield* built(where)).toBe(false)
+            yield* party(where, "principal")
+            expect(yield* link.agentOf(idle)).toBe(Agent.ID.make("profiled"))
+            const result = yield* call(a, "interlink", {
+              kind: "task",
+              target_project: other,
+              agent: "old",
+              prompt: "non-first pointer default",
+            })
+            expect(result.status).toBe("completed")
+            const created = yield* sessions.get(Session.ID.make(metadata(result).recipient))
+            expect(created.agent).toBe(Agent.ID.make("profiled"))
+            expect(created.model).toEqual(ref("test/other#fast"))
+            expect((yield* sessions.get(idle.id)).agent).toBe(Agent.ID.make("old"))
+          }),
+        ),
+      ),
+  ),
+    enabled.live(
+      "the sender snapshot is the streamed issuing header; an unstreamed one refuses and writes nothing",
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const where = yield* location(dir, starting)
+            const a = yield* party(where, "principal")
+            const b = yield* party(where, "principal")
+            const sessions = yield* Session.Service
+            // A later selection change must not reach the frozen snapshot.
+            const sent = yield* call(a, "interlink", { kind: "message", sessionID: b.session.id, prompt: "hello" })
+            expect(sent.status).toBe("completed")
+            yield* sessions.switchModel({ sessionID: a.session.id, model: ref("test/other") })
 
-        const [row] = (yield* rows()).filter((item) => item.id === metadata(sent).id)
-        expect(row.sender_identity).toMatchObject({
-          sessionID: a.session.id,
-          agentID: "principal",
-          profile: { state: "unknown", reason: "selection-unavailable" },
-          served: { state: "known", model: ref("test/parent"), assistantMessageID: row.sender_message },
-          scope: "attempt",
-        })
-        expect(row.sender_identity?.selectedModel).toBeUndefined()
-        // The admitted input's origin carries the same snapshot, by value.
-        expect(row.payload).toBeTruthy()
-        expect(AcfOrigin.read(row.payload?.metadata)?.sender?.identity).toEqual(row.sender_identity ?? undefined)
-        // Negative control: an issuing response that never streamed is not accepted evidence (CP-102 P-1).
-        const bus = yield* Bus.Service
-        const unstreamed = SessionMessage.ID.create()
-        yield* bus.publish(SessionEvent.Step.Started, {
-          sessionID: a.session.id,
-          assistantMessageID: unstreamed,
-          agent: Agent.ID.make("principal"),
-          model: ref("test/parent"),
-          started: 0,
-        })
-        const before = (yield* rows()).length
-        const refused = yield* call(
-          a,
-          "interlink",
-          { kind: "message", sessionID: b.session.id, prompt: "again" },
-          { messageID: unstreamed },
-        )
-        expect(refused.status).toBe("error")
-        expect(text(refused)).toContain("cannot be identified")
-        expect((yield* rows()).length).toBe(before)
-      }),
-    ),
-  )
+            const [row] = (yield* rows()).filter((item) => item.id === metadata(sent).id)
+            expect(row.sender_identity).toMatchObject({
+              sessionID: a.session.id,
+              agentID: "principal",
+              profile: { state: "unknown", reason: "selection-unavailable" },
+              served: { state: "known", model: ref("test/parent"), assistantMessageID: row.sender_message },
+              scope: "attempt",
+            })
+            expect(row.sender_identity?.selectedModel).toBeUndefined()
+            // The admitted input's origin carries the same snapshot, by value.
+            expect(row.payload).toBeTruthy()
+            expect(AcfOrigin.read(row.payload?.metadata)?.sender?.identity).toEqual(row.sender_identity ?? undefined)
+            // Negative control: an issuing response that never streamed is not accepted evidence (CP-102 P-1).
+            const bus = yield* Bus.Service
+            const unstreamed = SessionMessage.ID.create()
+            yield* bus.publish(SessionEvent.Step.Started, {
+              sessionID: a.session.id,
+              assistantMessageID: unstreamed,
+              agent: Agent.ID.make("principal"),
+              model: ref("test/parent"),
+              started: 0,
+            })
+            const before = (yield* rows()).length
+            const refused = yield* call(
+              a,
+              "interlink",
+              { kind: "message", sessionID: b.session.id, prompt: "again" },
+              { messageID: unstreamed },
+            )
+            expect(refused.status).toBe("error")
+            expect(text(refused)).toContain("cannot be identified")
+            expect((yield* rows()).length).toBe(before)
+          }),
+        ),
+    ))
 
   enabled.live("an unverified target generation refuses as catalog-unavailable; a verified one admits", () =>
     withDir((home) =>
