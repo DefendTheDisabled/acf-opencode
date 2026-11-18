@@ -237,6 +237,30 @@ it.effect("an editor writes the raw key, never redirects its mutation into the c
   }),
 )
 
+it.effect("a raw builder cannot make a retired intermediate into a one-hop supersession target", () =>
+  Effect.gen(function* () {
+    const agents = yield* install([
+      document({
+        principal: role,
+        intermediate: { superseded_by: "principal#opus-5-5" },
+        outer: { superseded_by: "intermediate#opus-5-5" },
+      }),
+    ])
+    yield* agents.transform((editor) => {
+      editor.update(Agent.ID.make("intermediate"), (agent) => {
+        agent.system = "A later plugin wrote this raw slot"
+        agent.modelProfiles = [{ alias: "opus-5-5", model: opus }]
+      })
+      expect(editor.get(Agent.ID.make("intermediate"))?.system).toBe("A later plugin wrote this raw slot")
+    })
+    const outer = yield* agents.select(Agent.ID.make("outer"))
+    expect(outer.info).toBeUndefined()
+    expect(outer.reason).toBe("Cannot resolve agent outer: supersession chains and cycles are not supported.")
+    expect((yield* agents.get(Agent.ID.make("intermediate")))?.id).toBe(Agent.ID.make("principal"))
+    expect((yield* agents.list()).map((agent) => agent.id)).not.toContain(Agent.ID.make("intermediate"))
+  }),
+)
+
 it.effect("OFF new declarations refuse locally without publishing either snapshot", () =>
   Effect.gen(function* () {
     const agents = yield* install([document({ principal: role, old: { superseded_by: "principal#opus-5-5" } }, false)])

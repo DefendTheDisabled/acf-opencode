@@ -100,6 +100,7 @@ export function resolutions(agents: ReadonlyMap<Agent.ID, Definition>, scope?: S
         }
       })()
       if (!parsed) return refuse("superseded_by must use exact encoded role#profile-alias segments.")
+      // A later raw Agent.Editor transform can repopulate a retired slot after config removed its definition.
       if (Object.hasOwn(declarations, parsed.agent)) return refuse("supersession chains and cycles are not supported.")
       const target = agents.get(parsed.agent)
       if (!target) return refuse(`target agent ${parsed.agent} is not available.`)
