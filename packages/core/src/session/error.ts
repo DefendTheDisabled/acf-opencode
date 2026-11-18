@@ -50,9 +50,10 @@ export class MessageDecodeError extends Schema.TaggedError<MessageDecodeError>()
 export class AgentNotFoundError extends Schema.TaggedError<AgentNotFoundError>()("Session.AgentNotFoundError", {
   sessionID: SessionSchema.ID,
   agent: Agent.ID,
+  reason: Schema.optional(Schema.String),
 }) {
   override get message() {
-    return `Agent not found: "${this.agent}"`
+    return this.reason ?? `Agent not found: "${this.agent}"`
   }
 }
 

@@ -18927,6 +18927,41 @@
         },
         "additionalProperties": false
       },
+      "Config.AgentEntry": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Config.AgentSuperseded"
+          },
+          {
+            "$ref": "#/components/schemas/Config.AgentUnavailable"
+          },
+          {
+            "$ref": "#/components/schemas/Config.AgentEncoded"
+          }
+        ]
+      },
+      "Config.AgentSuperseded": {
+        "type": "object",
+        "properties": {
+          "superseded_by": {
+            "type": "string",
+            "description": "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Requires experimental.acf_role_profiles. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default."
+          }
+        },
+        "required": ["superseded_by"],
+        "additionalProperties": false
+      },
+      "Config.AgentUnavailable": {
+        "type": "object",
+        "properties": {
+          "unavailable": {
+            "type": "string",
+            "description": "Visible refusal for this retired ID; no runtime agent is created."
+          }
+        },
+        "required": ["unavailable"],
+        "additionalProperties": false
+      },
       "Config.CommandEncoded": {
         "type": "object",
         "properties": {
@@ -19146,7 +19181,7 @@
           "agents": {
             "type": "object",
             "additionalProperties": {
-              "$ref": "#/components/schemas/Config.AgentEncoded"
+              "$ref": "#/components/schemas/Config.AgentEntry"
             }
           },
           "snapshots": {

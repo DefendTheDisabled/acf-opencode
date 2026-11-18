@@ -403,6 +403,10 @@ export type UsageLimitsMeter = { percent: number; limited: boolean; resetsAt: nu
 
 export type UsageLimitsSubscriptionWindow = { key: "5h" | "7d"; usedPercent: number; resetAt: number }
 
+export type ConfigAgentSuperseded = { superseded_by: string }
+
+export type ConfigAgentUnavailable = { unavailable: string }
+
 export type McpProtocol = "legacy" | "auto" | "2026-07-28"
 
 export type ConfigCompactionPercent = string
@@ -2748,6 +2752,111 @@ export type AgentInfo = {
   interlinkPerTurn?: number
 }
 
+export type ConfigAgentEntry =
+  | ConfigAgentSuperseded
+  | ConfigAgentUnavailable
+  | {
+      model?: string | { providerID: string; model: string; variant?: string }
+      request?: { headers?: { [x: string]: string }; body?: { [x: string]: JsonValue } }
+      system?: string
+      description?: string
+      mode?: "subagent" | "primary" | "all"
+      hidden?: boolean
+      color?: string
+      steps?: number
+      disabled?: boolean
+      permissions?: PermissionRuleset
+      model_permissions?: AgentModelPermissions
+      model_profiles?: [
+        { alias: string; model: string | { providerID: string; model: string; variant?: string } },
+        ...Array<{ alias: string; model: string | { providerID: string; model: string; variant?: string } }>,
+      ]
+      task_budget?: number
+      interlink_per_turn?: number
+    }
+
+export type SessionsResponse = {
+  data: Array<SessionInfo>
+  cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
+}
+
+export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
+
+export type SessionMessageAssistant = {
+  id: SessionMessageID
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number; streamed?: number; completed?: number }
+  type: "assistant"
+  agent: AgentID
+  model: ModelRef
+  content: Array<SessionMessageAssistantText | SessionMessageAssistantReasoning | SessionMessageAssistantTool>
+  snapshot?: { start?: SnapshotID; end?: SnapshotID; files?: Array<RelativePath> }
+  snapshotCoverage?: SnapshotCoverage
+  snapshotNotice?: SnapshotPresentation
+  finish?: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
+  rawFinish?: string
+  native?: SessionMessageNative
+  cost?: MoneyUSD
+  tokens?: TokenUsageInfo
+  error?: SessionStructuredError
+  retry?: SessionMessageAssistantRetry
+}
+
+export type FormInfo = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata; fields: FormFields }
+
+export type FormDetail = {
+  id: FormID
+  sessionID: string
+  title: string
+  metadata?: FormMetadata
+  fields: FormFields
+  state: FormState
+}
+
+export type IntegrationOAuthMethod = {
+  id: IntegrationMethodID
+  type: "oauth"
+  label: string
+  form?: FormFields
+  group?: IntegrationMethodGroup
+}
+
+export type IntegrationKeyMethod = { type: "key"; label?: string; form?: FormFields }
+
+export type IntegrationExternalMethod = { id: IntegrationMethodID; type: "external"; label: string; form?: FormFields }
+
+export type IntegrationAction = { id: IntegrationActionID; label: string; form?: FormFields }
+
+export type SessionInboxEnqueued = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "session.inbox.enqueued"
+  durable: { aggregateID: string; seq: EventSeq; version: 1 }
+  location?: LocationRef
+  data: { sessionID: SessionID; inboxID: SessionMessageID; item: SessionInboxItem }
+}
+
+export type SessionMessageAssistantContentEncoded =
+  | SessionMessageAssistantText1
+  | SessionMessageAssistantReasoning1
+  | SessionMessageAssistantTool1
+
+export type GenerateDecisionsResponse = { data: GenerateDecisionResult }
+
+export type FormInfo1 = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields1 }
+
+export type AcfInterlinkViewTask = {
+  id: SessionMessageID
+  state: "open"
+  admitted: "pending" | "admitted" | "read" | "withdrawn" | "undeliverable"
+  holder: SessionID
+  sender?: SessionID
+  other?: AcfInterlinkViewParty
+  created: number
+  age: number
+}
+
 export type ConfigEntry =
   | {
       type: "document"
@@ -2775,27 +2884,7 @@ export type ConfigEntry =
           resource: string
           effect: "allow" | "deny"
         }>
-        agents?: {
-          [x: string]: {
-            model?: string | { providerID: string; model: string; variant?: string }
-            request?: { headers?: { [x: string]: string }; body?: { [x: string]: JsonValue } }
-            system?: string
-            description?: string
-            mode?: "subagent" | "primary" | "all"
-            hidden?: boolean
-            color?: string
-            steps?: number
-            disabled?: boolean
-            permissions?: PermissionRuleset
-            model_permissions?: AgentModelPermissions
-            model_profiles?: [
-              { alias: string; model: string | { providerID: string; model: string; variant?: string } },
-              ...Array<{ alias: string; model: string | { providerID: string; model: string; variant?: string } }>,
-            ]
-            task_budget?: number
-            interlink_per_turn?: number
-          }
-        }
+        agents?: { [x: string]: ConfigAgentEntry }
         snapshots?: boolean
         watcher?: { ignore?: Array<string> }
         formatter?:
@@ -2967,88 +3056,6 @@ export type ConfigEntry =
       }
     }
   | { type: "directory"; path: AbsolutePath }
-
-export type SessionsResponse = {
-  data: Array<SessionInfo>
-  cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
-}
-
-export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
-
-export type SessionMessageAssistant = {
-  id: SessionMessageID
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number; streamed?: number; completed?: number }
-  type: "assistant"
-  agent: AgentID
-  model: ModelRef
-  content: Array<SessionMessageAssistantText | SessionMessageAssistantReasoning | SessionMessageAssistantTool>
-  snapshot?: { start?: SnapshotID; end?: SnapshotID; files?: Array<RelativePath> }
-  snapshotCoverage?: SnapshotCoverage
-  snapshotNotice?: SnapshotPresentation
-  finish?: "stop" | "length" | "tool-calls" | "content-filter" | "error" | "unknown"
-  rawFinish?: string
-  native?: SessionMessageNative
-  cost?: MoneyUSD
-  tokens?: TokenUsageInfo
-  error?: SessionStructuredError
-  retry?: SessionMessageAssistantRetry
-}
-
-export type FormInfo = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata; fields: FormFields }
-
-export type FormDetail = {
-  id: FormID
-  sessionID: string
-  title: string
-  metadata?: FormMetadata
-  fields: FormFields
-  state: FormState
-}
-
-export type IntegrationOAuthMethod = {
-  id: IntegrationMethodID
-  type: "oauth"
-  label: string
-  form?: FormFields
-  group?: IntegrationMethodGroup
-}
-
-export type IntegrationKeyMethod = { type: "key"; label?: string; form?: FormFields }
-
-export type IntegrationExternalMethod = { id: IntegrationMethodID; type: "external"; label: string; form?: FormFields }
-
-export type IntegrationAction = { id: IntegrationActionID; label: string; form?: FormFields }
-
-export type SessionInboxEnqueued = {
-  id: EventID
-  created: number
-  metadata?: { [x: string]: any }
-  type: "session.inbox.enqueued"
-  durable: { aggregateID: string; seq: EventSeq; version: 1 }
-  location?: LocationRef
-  data: { sessionID: SessionID; inboxID: SessionMessageID; item: SessionInboxItem }
-}
-
-export type SessionMessageAssistantContentEncoded =
-  | SessionMessageAssistantText1
-  | SessionMessageAssistantReasoning1
-  | SessionMessageAssistantTool1
-
-export type GenerateDecisionsResponse = { data: GenerateDecisionResult }
-
-export type FormInfo1 = { id: FormID; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields1 }
-
-export type AcfInterlinkViewTask = {
-  id: SessionMessageID
-  state: "open"
-  admitted: "pending" | "admitted" | "read" | "withdrawn" | "undeliverable"
-  holder: SessionID
-  sender?: SessionID
-  other?: AcfInterlinkViewParty
-  created: number
-  age: number
-}
 
 export type SessionMessageInfo =
   | SessionMessageAgentSelected

@@ -35,6 +35,8 @@ export interface Selection {
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
   readonly instructions: Instructions.List
   readonly tools: Tool.Snapshot
+  /** Read-only baseline for the primary runner's ordinary transition; never applied by select or auxiliaries. */
+  readonly transition?: { readonly agent: SessionSchema.Info["agent"]; readonly model: SessionSchema.Info["model"] }
   /** Selected-model key for the feature's initial callables, without resolving serving or constructing an SDK. */
   readonly profileModel?: Model.Ref
 }
@@ -220,14 +222,24 @@ const layer = Layer.effect(
 
       yield* mcpTools.flush
       const agent = yield* agents.select(session.agent)
-      if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
+      if (!agent.info)
+        return yield* new AgentNotFoundError({
+          sessionID: session.id,
+          agent: session.agent ?? agent.id,
+          ...(agent.reason === undefined ? {} : { reason: agent.reason }),
+        })
+      const selected = session.model ?? agent.profile?.model
+      const transition =
+        agent.requested !== undefined &&
+        (session.agent !== agent.id || (session.model === undefined && selected !== undefined))
+      const effective = transition ? { ...session, agent: agent.id, ...(selected ? { model: selected } : {}) } : session
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const permissions = Permission.merge(agent.info.permissions, session.permissions ?? [])
       const profiled =
         agent.info.roleProfiles === true &&
         Object.values(agent.info.modelPermissions ?? {}).some((rules) => rules.length > 0)
       const profileModel = profiled
-        ? (session.model ?? (yield* ProfileIdentity.selected(agent.info, model)))
+        ? (effective.model ?? (yield* ProfileIdentity.selected(agent.info, model)))
         : undefined
       const callables = profileModel
         ? ProfileAgent.permissions(agent.info, profileModel, session.permissions)
@@ -245,7 +257,7 @@ const layer = Layer.effect(
         { concurrency: "unbounded" },
       )
       return {
-        session,
+        session: effective,
         agent: { ...agent, info: agent.info },
         // Ordered from most to least shared across sessions so the baseline stays a reusable
         // prompt-cache prefix: user-level catalog and guidance, then project instructions, then
@@ -261,6 +273,7 @@ const layer = Layer.effect(
         ]),
         tools: loaded.tools,
         ...(profileModel ? { profileModel } : {}),
+        ...(transition ? { transition: { agent: session.agent, model: session.model } } : {}),
       }
     })
 

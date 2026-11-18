@@ -16,12 +16,15 @@ export const AgentHandler = HttpApiBuilder.group(Api, "server.agent", (handlers)
     .handle(
       "agent.get",
       Effect.fn(function* (ctx) {
-        const agent = yield* Agent.Service.use((service) => service.get(ctx.params.agentID))
-        if (!agent)
+        const agents = yield* Agent.Service
+        const agent = yield* agents.get(ctx.params.agentID)
+        if (!agent) {
+          const selected = yield* agents.select(ctx.params.agentID)
           return yield* new AgentNotFoundError({
             agentID: ctx.params.agentID,
-            message: `Agent not found: ${ctx.params.agentID}`,
+            message: selected.reason ?? `Agent not found: ${ctx.params.agentID}`,
           })
+        }
         return yield* response(Effect.succeed(agent))
       }),
     ),

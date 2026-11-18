@@ -79,10 +79,16 @@ const layer = Layer.effect(
       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session, available) {
         // Location plugins populate and filter the catalog asynchronously during layer startup.
         if (!session.model) {
-          const agent = (yield* agents.select(session.agent)).info?.model
+          const selected = yield* agents.select(session.agent)
+          const agent = selected.profile?.model ?? selected.info?.model
           const preferred =
             agent &&
             (yield* available()).find((model) => model.providerID === agent.providerID && model.id === agent.id)
+          if (selected.profile && !preferred)
+            return yield* new ModelUnavailableError({
+              providerID: selected.profile.model.providerID,
+              modelID: selected.profile.model.id,
+            })
           const resolved = preferred
             ? yield* resolver.resolveModel(preferred, agent.variant)
             : yield* resolver.resolve()

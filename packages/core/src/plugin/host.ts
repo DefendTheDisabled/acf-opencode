@@ -180,6 +180,21 @@ export const make = Effect.fn("PluginHost.make")(function* (
     }).pipe(Effect.provide(locations.get(ref)), Effect.orDie),
   )
 
+  const getAgent = Effect.fn("PluginHost.getAgent")((ref: Location.Ref, id: Agent.ID) =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const agents = yield* Agent.Service
+      return {
+        location: new Location.Info({
+          directory: location.directory,
+          workspaceID: location.workspaceID,
+          project: location.project,
+        }),
+        data: yield* agents.get(id),
+      }
+    }).pipe(Effect.provide(locations.get(ref)), Effect.orDie),
+  )
+
   // Keep the instance graph's inferred types independent of Session handles.
   const context: Plugin.Context = {
     app,
@@ -190,14 +205,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
       get: (input) => {
         const ref = locationRef(input)
         const output =
-          ref && !isCurrentLocation(ref)
-            ? listAgents(ref).pipe(
-                Effect.map((result) => ({
-                  ...result,
-                  data: result.data.find((agent) => agent.id === input.agentID),
-                })),
-              )
-            : response(agents.get(input.agentID))
+          ref && !isCurrentLocation(ref) ? getAgent(ref, input.agentID) : response(agents.get(input.agentID))
         return output.pipe(
           Effect.flatMap((result) =>
             result.data
