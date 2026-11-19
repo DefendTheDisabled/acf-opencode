@@ -365,14 +365,14 @@
       ]
     },
     {
-      "name": "completed-then-errored-local-tools-get-no-label",
+      "name": "completed-then-errored-local-tools-label-the-error",
       "slice": "M1b",
       "rows": ["msg_completed_error"],
       "steps": [
         {
           "op": "present",
           "expect": {
-            "labels": [],
+            "labels": [{ "messageID": "msg_completed_error", "kind": "tool", "callID": "failed", "format": "error" }],
             "rows": [
               {
                 "id": "msg_completed_error",

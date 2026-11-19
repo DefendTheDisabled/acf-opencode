@@ -200,6 +200,7 @@ export async function runControls() {
       ["msg_compaction", "trailing", undefined],
       ["msg_reasoning", "trailing", undefined],
       ["msg_hosted", "trailing", undefined],
+      ["msg_error", "tool", "bad"],
       ["msg_mixed", "tool", "local"],
       ["msg_goal_first", "trailing", undefined],
       ["msg_goal_old", "trailing", undefined],
