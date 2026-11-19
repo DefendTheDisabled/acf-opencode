@@ -59,9 +59,9 @@ This is a working fork maintained with limited capacity. Expect rough edges, and
 ## Requirements
 
 - [Git](https://git-scm.com).
-- [Bun](https://bun.sh). ACF runs and is tested with Bun 1.4.2. The repository declares Bun 1.4.4 (`packageManager`
-  in `package.json`): the build and release scripts in `packages/script` require `^1.4.4` and refuse 1.4.2, and
-  `bun run typecheck` uses `bun check`, which Bun 1.4.2 lacks. Running from source, as below, needs neither.
+- [Bun](https://bun.sh) 1.4.4, the version the repository declares (`packageManager` in `package.json`). The build
+  and release scripts in `packages/script` require `^1.4.4`, and `bun run typecheck` uses `bun check`, which earlier
+  versions lack. Running from source, as below, also works with Bun 1.4.2; see *Platform status*.
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
 
 ## Get the source
@@ -130,6 +130,7 @@ it from loading a project's `.env` file or installing packages. They do not stop
 `opencode.json`, `opencode.jsonc` or `.opencode` folders in the project and the folders above it, so start in a
 project you trust. To check without the background service, add `--standalone`, which runs a private server for
 that one command; Interlink needs the background service.
+
 ## Tests
 
 From the repository root, each package runs its own tests, for example:
@@ -155,32 +156,40 @@ OpenCode's own documentation applies to everything ACF does not change:
 
 ## Platform status
 
-The test suites of all 14 packages ran on this release's code with Bun 1.4.2 and Node.js 24.12, on Windows 10 and
-on Ubuntu 24.04 under WSL 2 (ext4 file system), before the release's last documentation, comment and test-fixture
-edits; the test files changed by those edits were rerun on Windows and pass. Failures are compared by test name. A
-failing test that also exists upstream was run on upstream OpenCode v2.2.5 on Linux.
+This release's code was tested with Bun 1.4.4, the version the repository declares, and Node.js 24.12: the test
+suites of all 14 packages on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), and the repository's
+type check (`bun run typecheck`). Failures are compared by test name. A failing test that also exists upstream was
+run on upstream OpenCode v2.2.5.
 
-**On both platforms:**
+| Platform |   Pass | Fail |  Skip |
+| -------- | -----: | ---: | ----: |
+| Windows  | 15,446 |   13 | 1,185 |
+| Linux    | 16,213 |    3 |   427 |
 
-- 3 tests in `packages/sdk/test/instances.test.ts` fail on ACF and pass on upstream v2.2.5: a prompt to a session
-  whose instance failed to configure returns a different error than upstream's. Not yet diagnosed.
-- 1 test in `packages/script/test/git-environment.test.ts` fails because Bun 1.4.2 is older than the repository's
-  declared 1.4.4.
+**Windows:**
 
-**Windows only:** 11 tests that create symbolic links fail when Windows does not grant the symlink privilege (for
-example with Developer Mode off): 3 in `packages/core`, 8 in `packages/tui`.
+- 11 tests that create symbolic links fail with a permission error (EPERM): 3 in `packages/core`, 8 in
+  `packages/tui`. By default Windows lets a program create symbolic links only with Developer Mode on or with
+  administrator rights; these runs had neither.
+- 2 tests can time out while the machine is busy and pass when it is not: one in
+  `packages/tui/test/acf-client-header.test.tsx` (seen with Bun 1.4.2 as well) and one in
+  `packages/script/test/git-environment.test.ts` (seen with Bun 1.4.4 only; its work takes about 1.5 seconds against
+  a 5-second limit). The cause is not established.
+- The type check fails in `packages/app` and `packages/desktop` on `packages/app/src/custom-elements.d.ts`, which
+  upstream stores as a symbolic link. Git for Windows checks such links out as small text files unless
+  `core.symlinks` is enabled. Every other package passes.
 
-**Linux only:**
+**Linux:**
 
-- 9 ACF tests fail on Linux and are not yet diagnosed: restoring a case-only rename (`git-restore.test.ts`), two link
-  cases in the v1 attachment importer (`v1-attachment.test.ts`), two cases where a context plugin's folder is
-  deleted (`acf/context/part2-joint.test.ts`), and four `cmd.exe` path-parsing cases that are only meaningful on
-  Windows (`shell-temp-parse.test.ts`).
-- 1 schema check (`database-migration.test.ts`, run only on Linux): ACF declares its own context tables to the
-  schema tool but creates them itself, so `bun script/migration.ts --check` reports them as ungenerated. Running the
-  migration generator on this fork would produce an unwanted migration.
-- 1 timing test (`plugin-session-steps.test.tsx`) misses its lower bound by about 30 ms.
-- 3 upstream tests fail only when the suites run as root and pass as an ordinary user.
+- 3 upstream tests fail only when the suites run as root, and pass as an ordinary user. Upstream v2.2.5 fails them
+  as root too.
+- The type check passes in every package.
+
+**Bun 1.4.2:** running from source works. The suites also ran with Bun 1.4.2 on both platforms, before this
+release's last code changes. Apart from the timeouts above, the only differences were 4 tests in `packages/script`
+that check for Bun 1.4.4 and fail on 1.4.2.
+
+In a shallow clone, 2 tests that compare a file with an earlier ACF commit are skipped.
 
 macOS has not been tested.
 
