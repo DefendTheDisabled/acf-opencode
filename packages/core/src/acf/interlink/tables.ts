@@ -1,4 +1,6 @@
-export * as InterlinkSql from "./sql.js"
+// Private, lazily created tables outside upstream's migration chain. Not named sql.ts: drizzle-kit's schema glob
+// (packages/core/drizzle.config.ts) would add them to that chain (test/acf/private-tables.test.ts).
+export * as InterlinkSql from "./tables.js"
 
 import { sql } from "drizzle-orm"
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"

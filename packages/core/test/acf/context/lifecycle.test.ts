@@ -24,7 +24,7 @@ import {
   ContextLabelTable,
   ContextRecordTable,
   ContextSessionTable,
-} from "@opencode/core/acf/context/sql"
+} from "@opencode/core/acf/context/tables"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { SessionHistory } from "@opencode/core/session/history"
 import { ContextFixture } from "./fixture"

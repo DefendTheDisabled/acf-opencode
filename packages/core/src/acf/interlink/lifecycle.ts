@@ -6,7 +6,7 @@ import type { SessionError } from "@opencode/schema/session-error"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionNotice } from "../../session/notice.js"
 import { SessionMessageTable } from "../../session/sql.js"
-import { InterlinkSql } from "./sql.js"
+import { InterlinkSql } from "./tables.js"
 import { InterlinkText } from "./text.js"
 import {
   Table,

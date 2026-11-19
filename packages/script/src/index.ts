@@ -21,15 +21,25 @@ const env = {
   OPENCODE_CHANNEL: process.env["OPENCODE_CHANNEL"],
   OPENCODE_VERSION: process.env["OPENCODE_VERSION"],
 }
+// ACF: the "acf" channel belongs to ACF release versions such as 2.2.5-acf.1. Its binaries never ask OpenCode's
+// update service (packages/cli/src/services/updater.ts) and keep their own database and service files.
+const ACF_RELEASE = /^v?\d+\.\d+\.\d+-acf\.\d+$/
 const CHANNEL = await (async () => {
   if (env.OPENCODE_CHANNEL) return env.OPENCODE_CHANNEL
+  if (env.OPENCODE_VERSION && ACF_RELEASE.test(env.OPENCODE_VERSION)) return "acf"
   if (env.OPENCODE_VERSION && !env.OPENCODE_VERSION.startsWith("0.0.0-")) return "latest"
   const branch = await git`git branch --show-current`.text().then((x) => x.trim())
   if (!branch) return "detached"
   const channel = branch.replace(/[^a-zA-Z0-9._-]/g, "-")
+  // A preview branch named like the release channel, in any case, keeps neither its identity nor its state files.
+  if (channel.toLowerCase() === "acf") return `branch-${channel}`
   if (/^[a-zA-Z0-9]/.test(channel)) return channel
   return `branch-${channel}`
 })()
+if (CHANNEL.toLowerCase() === "acf" && (CHANNEL !== "acf" || !ACF_RELEASE.test(env.OPENCODE_VERSION ?? "")))
+  throw new Error(
+    `The acf channel needs an ACF release version such as OPENCODE_VERSION=2.2.5-acf.1, not ${CHANNEL}@${env.OPENCODE_VERSION ?? "(none)"}`,
+  )
 const IS_PREVIEW = CHANNEL !== "latest"
 
 // The release workflow's plan job owns release versions; builds only read them.

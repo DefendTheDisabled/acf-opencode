@@ -3,7 +3,7 @@
 // can hold it, so the order of capture, interrupt, closure and notices is observable (proofs 7, 9, 25 at the seam).
 import { beforeEach, describe, expect } from "bun:test"
 import { Deferred, Effect, Exit, Fiber } from "effect"
-import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
 import { Database } from "@opencode/core/database/database"
 import { Session } from "@opencode/core/session"
 import { SubagentJob } from "@opencode/core/session/subagent-job"

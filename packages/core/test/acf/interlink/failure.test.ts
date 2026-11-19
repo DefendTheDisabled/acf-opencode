@@ -6,7 +6,7 @@
 import { beforeEach, describe, expect } from "bun:test"
 import { Effect } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
-import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"

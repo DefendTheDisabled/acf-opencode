@@ -166,14 +166,14 @@ describe("createSessionSteps", () => {
       warn: (message) => warned.push(message),
     })
     steps.register("beforeCreate", "present", () => {})
-    const first = Date.now()
+    const first = performance.now()
     await steps.beforeCreate("ses_a")
     steps.created("ses_a")
-    expect(Date.now() - first).toBeGreaterThanOrEqual(250)
-    const second = Date.now()
+    expect(performance.now() - first).toBeGreaterThanOrEqual(250)
+    const second = performance.now()
     await steps.beforeCreate("ses_b")
     steps.created("ses_b")
-    expect(Date.now() - second).toBeLessThan(150)
+    expect(performance.now() - second).toBeLessThan(150)
     expect(warned).toEqual([STARTUP_WARNING, STARTUP_WARNING])
     // Startup over: nothing waits or warns.
     loading = undefined
@@ -667,10 +667,10 @@ describe("beforeCreate while plugins are still starting", () => {
       await setup.waitForFrame((frame) => frame.includes("Demo Model"))
       await setup.mockInput.typeText("hello")
       setup.mockInput.pressEnter()
-      const sent = Date.now()
+      const sent = performance.now()
       await setup.waitForFrame(() => run.prompts.length === 1)
       // No wait for a list that cannot be read, and no abandoned creation: a warning once it exists.
-      expect(Date.now() - sent).toBeLessThan(SESSION_STEP_WAIT_MS / 3)
+      expect(performance.now() - sent).toBeLessThan(SESSION_STEP_WAIT_MS / 3)
       await setup.waitForFrame((frame) => frame.includes("OpenCode could not list its plugins"))
       expect(run.attempts).toEqual(["ses_chosen"])
       expect(steps.calls).toEqual([])
@@ -743,20 +743,21 @@ describe("beforeCreate while plugins are still starting", () => {
     await setup.waitForFrame((frame) => frame.includes("Demo Model"))
     await setup.mockInput.typeText("hello")
     setup.mockInput.pressEnter()
-    const sent = Date.now()
+    // Durations here use the monotonic clock: a host can step the wall clock mid-wait (seen on WSL2 under load).
+    const sent = performance.now()
     // The fixture plugin loaded with the first reconcile, so its step starts at once.
     await setup.waitForFrame(() => steps.calls.length === 1)
     await Bun.sleep(1_000)
     expect(run.attempts).toEqual([])
     let warned = false
-    while (Date.now() - sent < SESSION_STEP_WAIT_MS + 5_000 && !(run.attempts.length && warned)) {
+    while (performance.now() - sent < SESSION_STEP_WAIT_MS + 5_000 && !(run.attempts.length && warned)) {
       await Bun.sleep(100)
       await setup.renderOnce()
       warned ||= setup.captureCharFrame().includes("Plugins were still starting")
     }
     expect(run.attempts).toEqual(["ses_chosen"])
     expect(warned).toBe(true)
-    expect(Date.now() - sent).toBeGreaterThanOrEqual(SESSION_STEP_WAIT_MS - 500)
+    expect(performance.now() - sent).toBeGreaterThanOrEqual(SESSION_STEP_WAIT_MS - 500)
     await setup.waitForFrame(() => run.prompts.length === 1)
     expect(run.prompts).toEqual(["ses_chosen"])
   }, 40_000)

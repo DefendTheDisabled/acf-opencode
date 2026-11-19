@@ -14,7 +14,7 @@ import type {
 } from "@opencode/plugin/effect/acf-context"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Database } from "../../database/database.js"
-import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable, type Omission } from "./sql.js"
+import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable, type Omission } from "./tables.js"
 import { decodable, type RecordEntry } from "./validate.js"
 
 type DB = Database.Interface["db"]

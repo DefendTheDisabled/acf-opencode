@@ -15,7 +15,7 @@ import { SessionInboxTable, SessionMessageTable, SessionTable } from "../../sess
 import { ContextContent } from "./content.js"
 import { ContextStore } from "./store.js"
 import { ContextSnapshot } from "./snapshot.js"
-import { ContextReadingTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
+import { ContextReadingTable, ContextRecordTable, ContextSessionTable } from "./tables.js"
 import { closure } from "./validate.js"
 
 type DB = Database.Interface["db"]

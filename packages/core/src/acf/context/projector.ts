@@ -9,7 +9,7 @@ import type { Database } from "../../database/database.js"
 import { ContextStore } from "./store.js"
 import { ContextLabelMap } from "./label-map.js"
 import { ContextHandoverProjector } from "./handover-projector.js"
-import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable } from "./sql.js"
+import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable } from "./tables.js"
 
 export class ContextStaleBase extends Schema.TaggedError<ContextStaleBase>()("ContextStaleBase", {
   base: Schema.Int,

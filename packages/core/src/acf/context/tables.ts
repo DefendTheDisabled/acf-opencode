@@ -1,3 +1,5 @@
+// Private, lazily created tables outside upstream's migration chain. Not named sql.ts: drizzle-kit's schema glob
+// (packages/core/drizzle.config.ts) would add them to that chain (test/acf/private-tables.test.ts).
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"

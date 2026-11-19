@@ -4,7 +4,7 @@ import { and, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect } from "effect"
 import { Bus } from "../../bus.js"
 import { SessionEvent } from "../../session/event.js"
-import { InterlinkSql } from "./sql.js"
+import { InterlinkSql } from "./tables.js"
 import { Table, live, type DB } from "./contract.js"
 
 /** The SQLite result code a failure carries, found through its cause chain (bun:sqlite and node:sqlite set `code`). */

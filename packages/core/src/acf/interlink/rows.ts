@@ -10,7 +10,7 @@ import { SessionNotice } from "../../session/notice.js"
 import type { SessionSchema } from "../../session/schema.js"
 import { SessionInboxTable, SessionMessageTable } from "../../session/sql.js"
 import { InterlinkIdentity } from "./identity.js"
-import { InterlinkSql } from "./sql.js"
+import { InterlinkSql } from "./tables.js"
 import { InterlinkText } from "./text.js"
 import {
   Table,
