@@ -12,6 +12,8 @@ export default Runtime.handler(
   Effect.fn("cli.upgrade")(
     function* (input) {
       intro("Upgrade")
+      // ACF builds refuse before detecting an install method, so the refusal names ACF's releases.
+      if (Updater.acfBuild) return yield* Effect.fail(Updater.acfRefusal())
       const updater = yield* Updater.Service
       const method = Option.getOrUndefined(input.method) ?? (yield* updater.method())
       if (!method)
