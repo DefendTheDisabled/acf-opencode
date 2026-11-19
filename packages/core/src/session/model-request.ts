@@ -494,8 +494,7 @@ export const layer = Layer.effect(
       // their discarded replies never enter history. WebSocket-bound sessions and requests whose model.request hook
       // moved the endpoint are not held.
       const bound = input.webSocket === "session" && model.transport === "websocket"
-      const cacheHold =
-        kind === "primary" && !bound && route === base.model.route ? input.cacheHold : undefined
+      const cacheHold = kind === "primary" && !bound && route === base.model.route ? input.cacheHold : undefined
       const observed: { post?: CacheHoldCaches.Post } = {}
       const http: StreamOptions["http"] = hasHttpHooks
         ? hookChain(
@@ -541,31 +540,30 @@ export const layer = Layer.effect(
         : undefined
       // HTTP hooks wrap every HTTP request, including the WebSocket fallback path. The route decides
       // which transport actually carries the request, so both hook families are always offered.
-      const webSocket =
-        bound
-          ? transport.bind(
-              session.id,
-              {
-                handshake: (connect) =>
-                  hooks
-                    .trigger("session", "experimental.ws.handshake", {
-                      ...scope,
-                      url: connect.url,
-                      headers: connect.headers,
-                    })
-                    .pipe(Effect.map((event) => ({ url: event.url, headers: event.headers }))),
-                send: (frame) =>
-                  hooks
-                    .trigger("session", "experimental.ws.send", { ...scope, frame })
-                    .pipe(Effect.map((event) => event.frame)),
-                receive: (frame) =>
-                  hooks
-                    .trigger("session", "experimental.ws.receive", { ...scope, frame })
-                    .pipe(Effect.map((event) => event.frame)),
-              },
-              model.chunkTimeout,
-            )
-          : undefined
+      const webSocket = bound
+        ? transport.bind(
+            session.id,
+            {
+              handshake: (connect) =>
+                hooks
+                  .trigger("session", "experimental.ws.handshake", {
+                    ...scope,
+                    url: connect.url,
+                    headers: connect.headers,
+                  })
+                  .pipe(Effect.map((event) => ({ url: event.url, headers: event.headers }))),
+              send: (frame) =>
+                hooks
+                  .trigger("session", "experimental.ws.send", { ...scope, frame })
+                  .pipe(Effect.map((event) => event.frame)),
+              receive: (frame) =>
+                hooks
+                  .trigger("session", "experimental.ws.receive", { ...scope, frame })
+                  .pipe(Effect.map((event) => event.frame)),
+            },
+            model.chunkTimeout,
+          )
+        : undefined
 
       return {
         event: shaped,

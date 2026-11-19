@@ -120,7 +120,9 @@ describe("holds through the real catalog and resolver", () => {
       const before = real.calls.length
       yield* TestClock.adjust("50 minutes")
       expect(
-        yield* until(TestConsole.logLines.pipe(Effect.map((lines) => JSON.stringify(lines).includes('"event":"read"')))),
+        yield* until(
+          TestConsole.logLines.pipe(Effect.map((lines) => JSON.stringify(lines).includes('"event":"read"'))),
+        ),
       ).toBe(true)
       // The hold went out with the route's own authentication, applied when it was sent.
       expect(current.sent).toHaveLength(2)
@@ -131,24 +133,26 @@ describe("holds through the real catalog and resolver", () => {
     }),
   )
 
-  it.effect("no-install resolution of a package that is not loadable fails without installing (control: it would)", () =>
-    Effect.gen(function* () {
-      yield* install({
-        external: {
-          package: "@example/not-installed-provider",
-          settings: { apiKey: "invented", baseURL: "https://external.test/v1/" },
-          models: { m: model },
-        },
-      })
-      const real = yield* resolver
-      const info = yield* get("external", "m")
-      const held = yield* real.service.resolveModel(info, undefined, { noInstall: true }).pipe(Effect.flip)
-      expect(held).toBeDefined()
-      // It may look the package up where it would be installed; it never installs or updates it.
-      expect(real.calls).toEqual(["resolve:@example/not-installed-provider"])
-      // Ordinary resolution of the same model does call the installer, so the recorder sees such calls.
-      yield* real.service.resolveModel(info).pipe(Effect.ignore)
-      expect(real.calls.some((call) => call.startsWith("add:") || call.startsWith("update:"))).toBe(true)
-    }),
+  it.effect(
+    "no-install resolution of a package that is not loadable fails without installing (control: it would)",
+    () =>
+      Effect.gen(function* () {
+        yield* install({
+          external: {
+            package: "@example/not-installed-provider",
+            settings: { apiKey: "invented", baseURL: "https://external.test/v1/" },
+            models: { m: model },
+          },
+        })
+        const real = yield* resolver
+        const info = yield* get("external", "m")
+        const held = yield* real.service.resolveModel(info, undefined, { noInstall: true }).pipe(Effect.flip)
+        expect(held).toBeDefined()
+        // It may look the package up where it would be installed; it never installs or updates it.
+        expect(real.calls).toEqual(["resolve:@example/not-installed-provider"])
+        // Ordinary resolution of the same model does call the installer, so the recorder sees such calls.
+        yield* real.service.resolveModel(info).pipe(Effect.ignore)
+        expect(real.calls.some((call) => call.startsWith("add:") || call.startsWith("update:"))).toBe(true)
+      }),
   )
 })

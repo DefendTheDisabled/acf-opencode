@@ -11,7 +11,8 @@ import { CacheHoldCaches } from "./caches.js"
 import type { Capture, Check } from "./service.js"
 
 export const Replay = Context.Reference<boolean>("@opencode/CacheHold/Replay", { defaultValue: () => false })
-export const text = "This message is a ping meant to keepalive session cache — request you supply an immediate trivial response."
+export const text =
+  "This message is a ping meant to keepalive session cache — request you supply an immediate trivial response."
 /** The Anthropic Messages ping, as CP-ocp-082 sent it. */
 export const ping = { role: "user", content: [{ type: "text", text }] } as const
 
@@ -173,7 +174,8 @@ export const send = (capture: Capture, context: Dependencies) => {
     if (dispatched === undefined) return declined("fence")
     if (seen.error) return { type: "miss", reason: "provider-error" } satisfies Outcome
     // A refusal or guardrail finish is a miss whatever its counters say.
-    if (seen.finish === undefined || !finishes.has(seen.finish)) return { type: "miss", reason: "finish" } satisfies Outcome
+    if (seen.finish === undefined || !finishes.has(seen.finish))
+      return { type: "miss", reason: "finish" } satisfies Outcome
     return classify(seen.usage, true, capture.expected, dispatched)
   }).pipe(
     Effect.scoped,

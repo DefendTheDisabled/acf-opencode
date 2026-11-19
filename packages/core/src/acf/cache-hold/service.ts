@@ -307,7 +307,10 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
             if (lower(Object.keys(http?.query ?? {}), CacheHoldCaches.credentialQuery)) return
             if (!CacheHoldCaches.safeURL(compiled.url)) return
             const overlay = http?.body
-            if (overlay && Object.keys(overlay).some((key) => overlay[key] !== undefined && CacheHoldCaches.protectedKeys.has(key)))
+            if (
+              overlay &&
+              Object.keys(overlay).some((key) => overlay[key] !== undefined && CacheHoldCaches.protectedKeys.has(key))
+            )
               return
             if (!CacheHoldCaches.record(compiled.body)) return
             const wire = CacheHoldCaches.wire(compiled.body, overlay)
@@ -451,9 +454,7 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
         if (owner.circuits.has(capture.provider)) return "fence"
         const running = live.some(
           (job) =>
-            job.status === "running" &&
-            job.recovery.kind === "subagent" &&
-            job.recovery.parentSessionID === sessionID,
+            job.status === "running" && job.recovery.kind === "subagent" && job.recovery.parentSessionID === sessionID,
         )
         if (!running || waits.get(sessionID) !== flight.wait || registry.waits.get(sessionID) !== flight.wait)
           return "wait"
@@ -638,7 +639,8 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 }
                 if (result.type === "miss") {
                   owner.circuits.add(capture.provider)
-                  for (const [attempt, value] of pending) if (value.provider === capture.provider) pending.delete(attempt)
+                  for (const [attempt, value] of pending)
+                    if (value.provider === capture.provider) pending.delete(attempt)
                 }
                 yield* Effect.logInfo("prompt-cache-hold", {
                   event: result.type === "full" ? "read" : "miss",

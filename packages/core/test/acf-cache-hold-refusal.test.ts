@@ -24,9 +24,7 @@ describe("refuse-policy delegation cache holds (CP-ocp-082 M1)", () => {
     it.effect(`${requestOnly}: three holds leave history, hooks and the next real request unchanged`, () =>
       Effect.gen(function* () {
         const current = yield* setup
-        const holds = yield* current.make().pipe(
-          Effect.provide(current.response("end_turn", full)),
-        )
+        const holds = yield* current.make().pipe(Effect.provide(current.response("end_turn", full)))
         const sessions = yield* Session.Service
         const bus = yield* Bus.Service
         const jobs = yield* Job.Service
@@ -172,8 +170,7 @@ describe("refuse-policy delegation cache holds (CP-ocp-082 M1)", () => {
       expect(yield* attempt.accept(true, result.usage)).toBe(true)
       const capture = current.holds.get(current.root.id)
       expect(capture).toBeDefined()
-      if (capture)
-        expect(new TextDecoder().decode(capture.body)).not.toContain("undeclared request-only addition")
+      if (capture) expect(new TextDecoder().decode(capture.body)).not.toContain("undeclared request-only addition")
       yield* TestClock.adjust(0)
       expect(toasts).toContainEqual(expect.objectContaining({ title: "Request-only content" }))
       expect(JSON.stringify(yield* TestConsole.logLines)).toContain("request-only changes undone")

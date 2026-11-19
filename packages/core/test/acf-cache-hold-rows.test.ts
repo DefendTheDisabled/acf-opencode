@@ -114,24 +114,32 @@ describe("table rows over encoder-produced requests", () => {
     )
   }
 
-  it.effect("bedrock-converse: a separate ping turn after an assistant tail; the automatic field and unknown keys decline", () =>
-    Effect.gen(function* () {
-      const body = strip(yield* compile("bedrock-converse", { messages: [Message.user("first"), Message.assistant("reply")] }))
-      const pinged = row("bedrock-converse").ping(body, CacheHoldReplay.text)!
-      const messages = pinged.messages as unknown[]
-      expect(messages.at(-1)).toEqual({ role: "user", content: [{ text: CacheHoldReplay.text }] })
-      expect<unknown>({ ...pinged, messages: messages.slice(0, -1) }).toEqual(body)
-      const declined = (fields: unknown) => row("bedrock-converse").declined({ ...body, additionalModelRequestFields: fields })
-      expect(declined({ cache_control: { type: "ephemeral" } })).toBe(true)
-      expect(declined({ unknown_field: 1 })).toBe(true)
-      expect(declined("text")).toBe(true)
-      expect(declined({ thinking: { type: "enabled", budget_tokens: 1024 }, top_k: 5 })).toBe(false)
-      expect(declined({ unknown_field: undefined })).toBe(false)
-      const toolConfig = body.toolConfig as { tools: unknown[] }
-      expect(
-        row("bedrock-converse").declined({ ...body, toolConfig: { tools: [...toolConfig.tools, { systemTool: { name: "web" } }] } }),
-      ).toBe(true)
-    }),
+  it.effect(
+    "bedrock-converse: a separate ping turn after an assistant tail; the automatic field and unknown keys decline",
+    () =>
+      Effect.gen(function* () {
+        const body = strip(
+          yield* compile("bedrock-converse", { messages: [Message.user("first"), Message.assistant("reply")] }),
+        )
+        const pinged = row("bedrock-converse").ping(body, CacheHoldReplay.text)!
+        const messages = pinged.messages as unknown[]
+        expect(messages.at(-1)).toEqual({ role: "user", content: [{ text: CacheHoldReplay.text }] })
+        expect<unknown>({ ...pinged, messages: messages.slice(0, -1) }).toEqual(body)
+        const declined = (fields: unknown) =>
+          row("bedrock-converse").declined({ ...body, additionalModelRequestFields: fields })
+        expect(declined({ cache_control: { type: "ephemeral" } })).toBe(true)
+        expect(declined({ unknown_field: 1 })).toBe(true)
+        expect(declined("text")).toBe(true)
+        expect(declined({ thinking: { type: "enabled", budget_tokens: 1024 }, top_k: 5 })).toBe(false)
+        expect(declined({ unknown_field: undefined })).toBe(false)
+        const toolConfig = body.toolConfig as { tools: unknown[] }
+        expect(
+          row("bedrock-converse").declined({
+            ...body,
+            toolConfig: { tools: [...toolConfig.tools, { systemTool: { name: "web" } }] },
+          }),
+        ).toBe(true)
+      }),
   )
 
   it.effect("openrouter-chat: remote-work fields, routed models and non-function tools decline", () =>
@@ -140,7 +148,8 @@ describe("table rows over encoder-produced requests", () => {
       const declined = (patch: Record<string, unknown>) => row("openrouter-chat").declined({ ...body, ...patch })
       expect(declined({ store: true })).toBe(true)
       expect(declined({ store: false })).toBe(false)
-      for (const key of ["models", "plugins", "preset", "web_search_options"]) expect(declined({ [key]: [] })).toBe(true)
+      for (const key of ["models", "plugins", "preset", "web_search_options"])
+        expect(declined({ [key]: [] })).toBe(true)
       for (const model of ["anthropic/claude@preset/x", "anthropic/claude-opus-4.5:online", "openrouter/auto"])
         expect(declined({ model })).toBe(true)
       expect(declined({ model: "anthropic/claude-opus-4.5" })).toBe(false)
@@ -148,7 +157,10 @@ describe("table rows over encoder-produced requests", () => {
       const model = models["openrouter-chat"]
       expect(row("openrouter-chat").model?.(model)).toBe(true)
       expect(
-        row("openrouter-chat").model?.({ ...model, compatibility: { ...model.compatibility, requireFinishReason: false } } as never),
+        row("openrouter-chat").model?.({
+          ...model,
+          compatibility: { ...model.compatibility, requireFinishReason: false },
+        } as never),
       ).toBe(false)
     }),
   )
@@ -187,7 +199,9 @@ describe("table rows over encoder-produced requests", () => {
         const enabled = { ...CacheHold.defaults, enabled: true }
         expect(CacheHoldSettings.provider(enabled, provider, protocol(name)) !== undefined).toBe(qualifies)
         expect(yield* arm(enabled, `ses_row_default_${name}`)).toBe(qualifies)
-        expect(yield* arm({ ...enabled, providers: { [provider]: { enabled: true } } }, `ses_row_on_${name}`)).toBe(true)
+        expect(yield* arm({ ...enabled, providers: { [provider]: { enabled: true } } }, `ses_row_on_${name}`)).toBe(
+          true,
+        )
       }),
     )
 })

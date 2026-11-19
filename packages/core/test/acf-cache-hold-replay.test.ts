@@ -51,7 +51,9 @@ const armed = (route: Route = "plugin", auth?: Auth.Definition) =>
   })
 
 const signature = Auth.custom((input) =>
-  Effect.succeed(HttpHeaders.setAll(input.headers, { "x-signature": "invented-signature", "x-signed-date": "20261119" })),
+  Effect.succeed(
+    HttpHeaders.setAll(input.headers, { "x-signature": "invented-signature", "x-signed-date": "20261119" }),
+  ),
 )
 
 describe("cache-hold replay (CP-ocp-116)", () => {
@@ -104,13 +106,21 @@ describe("cache-hold replay (CP-ocp-116)", () => {
             location: "global",
             project: "fixture",
           }).model("claude-opus-4-5@20251101"),
-          { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 500_000, output: 10_000 } },
+          {
+            capabilities: { tools: true, input: ["text"], output: ["text"] },
+            cost: [],
+            limit: { context: 500_000, output: 10_000 },
+          },
         ),
         package: pkg,
       }
       current.catalog.entries = catalog(vertex).entries
       const provider = vertex.ref.providerID
-      const service = yield* current.make({ ...CacheHold.defaults, enabled: true, providers: { [provider]: { enabled: true } } })
+      const service = yield* current.make({
+        ...CacheHold.defaults,
+        enabled: true,
+        providers: { [provider]: { enabled: true } },
+      })
       const attempt = yield* service.acquire(current.root.id)
       if (!attempt) return yield* Effect.die("missing attempt")
       const prepared = yield* current.prepare(attempt, vertex)
@@ -205,7 +215,9 @@ describe("cache-hold replay (CP-ocp-116)", () => {
       if (!attempt) return yield* Effect.die("missing attempt")
       attempt.observe(observation({ resolved: api }))
       // The catalog moves to another package before the reply is accepted.
-      state.entries = [{ info: info(api, "@opencode/other-package"), resolved: { ...api, package: "@opencode/other-package" } }]
+      state.entries = [
+        { info: info(api, "@opencode/other-package"), resolved: { ...api, package: "@opencode/other-package" } },
+      ]
       expect(yield* attempt.accept(true, measured)).toBe(true)
       const capture = service.get(Session.ID.make("ses_paused_package"))
       if (!capture) return yield* Effect.die("missing capture")
@@ -301,9 +313,7 @@ describe("cache-hold replay (CP-ocp-116)", () => {
           120,
           10,
         )
-        expect(result.type === "full" ? "full" : result.reason).toBe(
-          fixture.expected,
-        )
+        expect(result.type === "full" ? "full" : result.reason).toBe(fixture.expected)
       }),
     )
 
@@ -458,7 +468,9 @@ describe("cache-hold replay (CP-ocp-116)", () => {
             return Effect.succeed(response)
           }),
         )
-        expect(yield* CacheHoldReplay.send(current.capture, current.dependencies()).pipe(Effect.provide(http))).toMatchObject({
+        expect(
+          yield* CacheHoldReplay.send(current.capture, current.dependencies()).pipe(Effect.provide(http)),
+        ).toMatchObject({
           type: status === 204 ? "miss" : "full",
         })
         expect(signals).toHaveLength(1)

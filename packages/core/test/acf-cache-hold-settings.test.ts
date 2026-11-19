@@ -18,7 +18,19 @@ import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Deferred, Effect, Layer, Schema, Scope } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
 import { handlerLayer, runtimeLayer } from "../../ai/test/lib/http"
-import { body, catalog, catalogLayer, enroll, frames, holds, info, measured, model, observation, setup } from "./fixture/cache-hold"
+import {
+  body,
+  catalog,
+  catalogLayer,
+  enroll,
+  frames,
+  holds,
+  info,
+  measured,
+  model,
+  observation,
+  setup,
+} from "./fixture/cache-hold"
 import { testEffect } from "./lib/effect"
 import { agentHost, host } from "./plugin/host"
 import { PluginTestLayer } from "./plugin/fixture"
@@ -124,7 +136,11 @@ describe("provider axis (CP-ocp-116 §3.5)", () => {
       interval: undefined,
     },
     { block: { enabled: true, providers: { "amazon-bedrock": {} } }, at: bedrock, interval: undefined },
-    { block: { enabled: true, providers: { "google-vertex-anthropic": { enabled: true } } }, at: vertex, interval: 3_000_000 },
+    {
+      block: { enabled: true, providers: { "google-vertex-anthropic": { enabled: true } } },
+      at: vertex,
+      interval: 3_000_000,
+    },
     { block: { enabled: true, providers: { "amazon-bedrock": { enabled: true } } }, at: bedrock, interval: 3_000_000 },
     {
       block: { enabled: true, providers: { openrouter: { enabled: true, interval_seconds: 1800 } } },
@@ -132,10 +148,22 @@ describe("provider axis (CP-ocp-116 §3.5)", () => {
       interval: 1_800_000,
     },
     // A format without a table row is not held, and enabling it is no warning.
-    { block: { enabled: true, providers: { openai: { enabled: true } } }, at: ["openai", "openai-responses"] as const, interval: undefined },
-    { block: { enabled: true, providers: { openai: { enabled: true } } }, at: ["openai", "openai-chat"] as const, interval: undefined },
+    {
+      block: { enabled: true, providers: { openai: { enabled: true } } },
+      at: ["openai", "openai-responses"] as const,
+      interval: undefined,
+    },
+    {
+      block: { enabled: true, providers: { openai: { enabled: true } } },
+      at: ["openai", "openai-chat"] as const,
+      interval: undefined,
+    },
     { block: { enabled: true, providers: { anthropic: { enabled: false } } }, at: anthropic, interval: undefined },
-    { block: { enabled: true, providers: { "not-configured": { enabled: true } } }, at: anthropic, interval: 3_000_000 },
+    {
+      block: { enabled: true, providers: { "not-configured": { enabled: true } } },
+      at: anthropic,
+      interval: 3_000_000,
+    },
     {
       block: { enabled: true, providers: { anthropic: { enabled: "yes" } } },
       at: anthropic,
@@ -200,7 +228,12 @@ describe("provider axis (CP-ocp-116 §3.5)", () => {
     { block: { enabled: true }, foreign: false, anthropic: true },
     { block: { enabled: true, providers: { foreign: {} } }, foreign: false, anthropic: true },
     { block: { enabled: true, providers: { foreign: { interval_seconds: 240 } } }, foreign: false, anthropic: true },
-    { block: { enabled: true, providers: { foreign: { enabled: true } } }, foreign: true, anthropic: true, interval: 3_000_000 },
+    {
+      block: { enabled: true, providers: { foreign: { enabled: true } } },
+      foreign: true,
+      anthropic: true,
+      interval: 3_000_000,
+    },
     {
       block: { enabled: true, providers: { foreign: { enabled: true, interval_seconds: 240 } } },
       foreign: true,
@@ -209,7 +242,11 @@ describe("provider axis (CP-ocp-116 §3.5)", () => {
     },
     { block: { enabled: true, providers: { anthropic: { enabled: false } } }, foreign: false, anthropic: false },
     // The strict lifetime rule applies to a provider's own interval: one hour is not longer than 3600 s.
-    { block: { enabled: true, providers: { anthropic: { interval_seconds: 3600 } } }, foreign: false, anthropic: false },
+    {
+      block: { enabled: true, providers: { anthropic: { interval_seconds: 3600 } } },
+      foreign: false,
+      anthropic: false,
+    },
     { block: { enabled: true, providers: { anthropic: "bad" } }, foreign: false, anthropic: false },
     { block: { enabled: true, providers: [] }, foreign: false, anthropic: true },
   ])
@@ -288,26 +325,28 @@ describe("agent axis (CP-ocp-116 §3.5)", () => {
       )
     })
 
-  it.effect("real selection: a role keeps its setting; refused and superseded IDs are not held under their own ID", () =>
-    Effect.gen(function* () {
-      yield* install({
-        principal: role,
-        old: { unavailable: "Retired" },
-        "principal-gpt": { superseded_by: "principal#gpt-6.2-sol" },
-      })
-      const service = yield* CacheHold.make(off).pipe(Effect.provide(catalogLayer(catalog(model("api")))))
-      const held = (agent: string, session: string) =>
-        Effect.gen(function* () {
-          const attempt = yield* service.acquire(Session.ID.make(session))
-          if (!attempt) return false
-          attempt.observe(observation({ agent }))
-          return yield* attempt.accept(true, measured)
+  it.effect(
+    "real selection: a role keeps its setting; refused and superseded IDs are not held under their own ID",
+    () =>
+      Effect.gen(function* () {
+        yield* install({
+          principal: role,
+          old: { unavailable: "Retired" },
+          "principal-gpt": { superseded_by: "principal#gpt-6.2-sol" },
         })
-      // The runner hands Core the canonical ID; an alias or refused ID never stands for it.
-      expect(yield* held("principal", "ses_role_principal")).toBe(true)
-      expect(yield* held("principal-gpt", "ses_role_alias")).toBe(false)
-      expect(yield* held("old", "ses_role_old")).toBe(false)
-    }),
+        const service = yield* CacheHold.make(off).pipe(Effect.provide(catalogLayer(catalog(model("api")))))
+        const held = (agent: string, session: string) =>
+          Effect.gen(function* () {
+            const attempt = yield* service.acquire(Session.ID.make(session))
+            if (!attempt) return false
+            attempt.observe(observation({ agent }))
+            return yield* attempt.accept(true, measured)
+          })
+        // The runner hands Core the canonical ID; an alias or refused ID never stands for it.
+        expect(yield* held("principal", "ses_role_principal")).toBe(true)
+        expect(yield* held("principal-gpt", "ses_role_alias")).toBe(false)
+        expect(yield* held("old", "ses_role_old")).toBe(false)
+      }),
   )
 
   it.effect("an agent superseded at acceptance is not held", () =>

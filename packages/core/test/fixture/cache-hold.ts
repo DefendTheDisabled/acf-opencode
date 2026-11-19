@@ -91,8 +91,7 @@ export const catalog = (...models: ModelResolver.Resolved[]): Catalog => ({
   calls: [],
 })
 const resolve =
-  (state: Catalog) =>
-  (selected: Model.Info, _variant?: Model.VariantID, options?: ModelResolver.ResolveOptions) => {
+  (state: Catalog) => (selected: Model.Info, _variant?: Model.VariantID, options?: ModelResolver.ResolveOptions) => {
     state.calls.push(options)
     const found = state.entries.find(
       (entry) => entry.info.providerID === selected.providerID && entry.info.id === selected.id,
@@ -131,7 +130,10 @@ export const agentsLayer = (settings: Readonly<Record<string, boolean | undefine
   return Layer.mock(AgentService.Service, {
     list: () => Effect.succeed(Object.keys(settings).map(entry)),
     select: (id) =>
-      Effect.succeed({ id: id ?? Agent.ID.make("build"), info: id !== undefined && id in settings ? entry(id) : undefined }),
+      Effect.succeed({
+        id: id ?? Agent.ID.make("build"),
+        info: id !== undefined && id in settings ? entry(id) : undefined,
+      }),
   })
 }
 

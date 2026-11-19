@@ -40,11 +40,7 @@ const functions = (value: unknown, path = "capture", seen = new Set<unknown>()):
 }
 
 /** Observe once and accept with measured usage: whether the request was installed. */
-const held = (
-  service: CacheHold.Interface,
-  input: CacheHold.Observation = observation(),
-  id: Session.ID = session,
-) =>
+const held = (service: CacheHold.Interface, input: CacheHold.Observation = observation(), id: Session.ID = session) =>
   Effect.gen(function* () {
     const attempt = yield* service.acquire(id)
     if (!attempt) return yield* Effect.die("missing attempt")
@@ -156,9 +152,9 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
           http: new HttpOptions({ query: { [query]: "invented" } }),
         })
         expect(yield* held(service, observation({ request }))).toBe(false)
-        expect(
-          yield* held(service, observation({ url: `https://anthropic.test/v1/messages?${query}=invented` })),
-        ).toBe(false)
+        expect(yield* held(service, observation({ url: `https://anthropic.test/v1/messages?${query}=invented` }))).toBe(
+          false,
+        )
       }
       expect(yield* held(service, observation({ url: "https://user:invented@anthropic.test/v1/messages" }))).toBe(false)
       expect(yield* held(service, observation({ url: "https://anthropic.test/v1/messages?keyword=1&beta=true" }))).toBe(
@@ -208,7 +204,12 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
     { name: "five minutes at 300 s", markers: [{ type: "ephemeral", ttl: "5m" }], interval: 300, held: false },
     { name: "absent TTL at 240 s", markers: [{ type: "ephemeral" }], interval: 240, held: true },
     { name: "five minutes at 240 s", markers: [{ type: "ephemeral", ttl: "5m" }], interval: 240, held: true },
-    { name: "mixed hour and five minutes at 3000 s", markers: [hour, { type: "ephemeral", ttl: "5m" }], interval: 3_000, held: false },
+    {
+      name: "mixed hour and five minutes at 3000 s",
+      markers: [hour, { type: "ephemeral", ttl: "5m" }],
+      interval: 3_000,
+      held: false,
+    },
     { name: "no marker", markers: [undefined], interval: 3_000, held: false },
     { name: "unparseable lifetime", markers: [{ type: "ephemeral", ttl: "an hour" }], interval: 3_000, held: false },
     { name: "wrong marker type", markers: [{ type: "persistent", ttl: "1h" }], interval: 3_000, held: false },
@@ -221,9 +222,9 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
           text: `block ${index}`,
           ...(control === undefined ? {} : { cache_control: control }),
         }))
-        expect(
-          yield* held(service, observation({ body: { ...body(), messages: [{ role: "user", content }] } })),
-        ).toBe(fixture.held)
+        expect(yield* held(service, observation({ body: { ...body(), messages: [{ role: "user", content }] } }))).toBe(
+          fixture.held,
+        )
       }),
     )
 
@@ -232,7 +233,13 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
       const service = yield* holds()
       const decoy = {
         ...body(undefined),
-        messages: [{ role: "user", cache_control: hour, content: [{ type: "text", text: "x", metadata: { cache_control: hour } }] }],
+        messages: [
+          {
+            role: "user",
+            cache_control: hour,
+            content: [{ type: "text", text: "x", metadata: { cache_control: hour } }],
+          },
+        ],
       }
       expect(yield* held(service, observation({ body: decoy }))).toBe(false)
       // System and tool slots are real ones.
@@ -266,24 +273,26 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
       }),
     )
 
-  it.effect("an overlay is judged merged: mcp_servers or an unknown key declines, a protected key is never overlaid", () =>
-    Effect.gen(function* () {
-      const service = yield* holds()
-      const overlaid = (overlay: Record<string, unknown>) =>
-        new LLMRequest({
-          model: model("api").model,
-          system: [],
-          messages: [],
-          tools: [],
-          http: new HttpOptions({ body: overlay }),
-        })
-      expect(yield* held(service, observation({ request: overlaid({ mcp_servers: [] }) }))).toBe(false)
-      expect(yield* held(service, observation({ request: overlaid({ unknown_flag: true }) }))).toBe(false)
-      expect(yield* held(service, observation({ request: overlaid({ system: "replaced" }) }))).toBe(false)
-      expect(yield* held(service, observation({ request: overlaid({ temperature: 0.2 }) }))).toBe(true)
-      // An overlay key whose value is undefined is not sent, so it is not judged.
-      expect(yield* held(service, observation({ request: overlaid({ mcp_servers: undefined }) }))).toBe(true)
-    }),
+  it.effect(
+    "an overlay is judged merged: mcp_servers or an unknown key declines, a protected key is never overlaid",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* holds()
+        const overlaid = (overlay: Record<string, unknown>) =>
+          new LLMRequest({
+            model: model("api").model,
+            system: [],
+            messages: [],
+            tools: [],
+            http: new HttpOptions({ body: overlay }),
+          })
+        expect(yield* held(service, observation({ request: overlaid({ mcp_servers: [] }) }))).toBe(false)
+        expect(yield* held(service, observation({ request: overlaid({ unknown_flag: true }) }))).toBe(false)
+        expect(yield* held(service, observation({ request: overlaid({ system: "replaced" }) }))).toBe(false)
+        expect(yield* held(service, observation({ request: overlaid({ temperature: 0.2 }) }))).toBe(true)
+        // An overlay key whose value is undefined is not sent, so it is not judged.
+        expect(yield* held(service, observation({ request: overlaid({ mcp_servers: undefined }) }))).toBe(true)
+      }),
   )
 
   // Test 10: exclusions.
@@ -418,14 +427,45 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
 
   // Kept from CP-ocp-082: the accepted-response gate, ordering, tokens and scopes.
   for (const fixture of [
-    { name: "accepted", finish: "end_turn", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: true },
-    { name: "refused", finish: "refusal", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: false },
-    { name: "unknown finish", finish: "future-stop", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: false },
-    { name: "missing finish", finish: null, usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: false },
+    {
+      name: "accepted",
+      finish: "end_turn",
+      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+      accepted: true,
+    },
+    {
+      name: "refused",
+      finish: "refusal",
+      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+      accepted: false,
+    },
+    {
+      name: "unknown finish",
+      finish: "future-stop",
+      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+      accepted: false,
+    },
+    {
+      name: "missing finish",
+      finish: null,
+      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+      accepted: false,
+    },
     { name: "absent cache usage", finish: "end_turn", usage: {}, accepted: false },
     { name: "one absent counter", finish: "end_turn", usage: { cache_read_input_tokens: 100 }, accepted: false },
-    { name: "measured zero", finish: "end_turn", usage: { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, accepted: false },
-    { name: "HTTP failure", finish: "end_turn", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, status: 503, accepted: false },
+    {
+      name: "measured zero",
+      finish: "end_turn",
+      usage: { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      accepted: false,
+    },
+    {
+      name: "HTTP failure",
+      finish: "end_turn",
+      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+      status: 503,
+      accepted: false,
+    },
   ])
     it.effect(`accepted-response boundary: ${fixture.name}`, () =>
       Effect.gen(function* () {

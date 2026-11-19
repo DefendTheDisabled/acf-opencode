@@ -16,11 +16,14 @@ import { PluginTestLayer } from "./plugin/fixture"
 const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
 const ID = "anthropic/claude-opus-4.5"
 const selected = {
-  ...SessionRunnerModel.resolved(OpenRouter.model(ID, { apiKey: "invented-router-key", baseURL: "https://openrouter.test/api/v1" } as never), {
-    capabilities: { tools: true, input: ["text"], output: ["text"] },
-    cost: [],
-    limit: { context: 500_000, output: 10_000 },
-  }),
+  ...SessionRunnerModel.resolved(
+    OpenRouter.model(ID, { apiKey: "invented-router-key", baseURL: "https://openrouter.test/api/v1" } as never),
+    {
+      capabilities: { tools: true, input: ["text"], output: ["text"] },
+      cost: [],
+      limit: { context: 500_000, output: 10_000 },
+    },
+  ),
   package: pkg,
   cache: { ttl: "1h" as const },
 }
@@ -36,7 +39,9 @@ const usage = (cached: number, write: number | undefined) => ({
 const stream = (answer: Answer) =>
   [
     chunk({ choices: [{ index: 0, delta: { role: "assistant", content: answer.text ?? "ok" }, finish_reason: null }] }),
-    ...(answer.finish === null ? [] : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: answer.finish ?? "stop" }] })]),
+    ...(answer.finish === null
+      ? []
+      : [chunk({ choices: [{ index: 0, delta: {}, finish_reason: answer.finish ?? "stop" }] })]),
     ...(answer.usage === undefined ? [] : [chunk({ choices: [], usage: answer.usage })]),
     "data: [DONE]\n\n",
   ].join("")
@@ -77,21 +82,23 @@ const arm = (original: Answer, ping?: Answer) =>
   })
 
 describe("OpenRouter Chat row", () => {
-  it.effect("an observed request with both counters arms; its hold is a full read with the ping as the last message", () =>
-    Effect.gen(function* () {
-      const armed = yield* arm({ usage: usage(120, 0) })
-      expect(armed.accepted).toBe(true)
-      if (!armed.capture) return yield* Effect.die("missing capture")
-      expect(armed.capture.protocol).toBe("openrouter-chat")
-      const result = yield* CacheHoldReplay.send(armed.capture, armed.current.dependencies()).pipe(
-        Effect.provide(armed.remote.layer),
-      )
-      expect(result).toMatchObject({ type: "full", read: 120, creation: 0 })
-      const held = JSON.parse(armed.remote.sent[1]!)
-      const original = JSON.parse(armed.remote.sent[0]!)
-      expect(held.messages.at(-1)).toEqual({ role: "user", content: CacheHoldReplay.text })
-      expect({ ...held, messages: held.messages.slice(0, -1) }).toEqual(original)
-    }),
+  it.effect(
+    "an observed request with both counters arms; its hold is a full read with the ping as the last message",
+    () =>
+      Effect.gen(function* () {
+        const armed = yield* arm({ usage: usage(120, 0) })
+        expect(armed.accepted).toBe(true)
+        if (!armed.capture) return yield* Effect.die("missing capture")
+        expect(armed.capture.protocol).toBe("openrouter-chat")
+        const result = yield* CacheHoldReplay.send(armed.capture, armed.current.dependencies()).pipe(
+          Effect.provide(armed.remote.layer),
+        )
+        expect(result).toMatchObject({ type: "full", read: 120, creation: 0 })
+        const held = JSON.parse(armed.remote.sent[1]!)
+        const original = JSON.parse(armed.remote.sent[0]!)
+        expect(held.messages.at(-1)).toEqual({ role: "user", content: CacheHoldReplay.text })
+        expect({ ...held, messages: held.messages.slice(0, -1) }).toEqual(original)
+      }),
   )
 
   it.effect("an original reply without a cache-write counter is not installed", () =>

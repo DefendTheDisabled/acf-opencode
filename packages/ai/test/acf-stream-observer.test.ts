@@ -72,7 +72,9 @@ describe("stream-options observer", () => {
       expect(compiled.request.http?.body).toEqual({ temperature: 0.5 })
       expect(JSON.parse(remote.sent[0]!.body).temperature).toBe(0.5)
       // The authenticated request is never passed: the key is in no observed field but the route's own definition.
-      expect(JSON.stringify({ body: compiled.body, url: compiled.url, http: compiled.request.http })).not.toContain(secret)
+      expect(JSON.stringify({ body: compiled.body, url: compiled.url, http: compiled.request.http })).not.toContain(
+        secret,
+      )
     }),
   )
 

@@ -69,7 +69,9 @@ it.effect(
       const capture = Effect.gen(function* () {
         const attempt = yield* holds.acquire(fixture.root.id)
         if (!attempt) throw new Error("Missing capture attempt")
-        attempt.observe(observation({ body: { system: [{ type: "text", text: "prefix", cache_control: hour }], messages: [] } }))
+        attempt.observe(
+          observation({ body: { system: [{ type: "text", text: "prefix", cache_control: hour }], messages: [] } }),
+        )
         expect(yield* attempt.accept(true, measured)).toBe(true)
       })
       const author = yield* bus.publish(SessionEvent.Synthetic, { sessionID: fixture.root.id, text: "author" })

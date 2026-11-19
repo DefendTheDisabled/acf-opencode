@@ -68,7 +68,14 @@ export interface Row {
 }
 
 /** Overlay keys that would change what the cached prefix is made of. */
-export const protectedKeys: ReadonlySet<string> = new Set(["messages", "system", "tools", "toolConfig", "model", "modelId"])
+export const protectedKeys: ReadonlySet<string> = new Set([
+  "messages",
+  "system",
+  "tools",
+  "toolConfig",
+  "model",
+  "modelId",
+])
 
 const anthropic: Row = {
   allowed: new Set([
@@ -142,7 +149,8 @@ const bedrock: Row = {
     const tools = record(body.toolConfig) ? items(body.toolConfig.tools) : []
     return tools.some(
       (tool) =>
-        !record(tool) || Object.keys(tool).some((key) => tool[key] !== undefined && key !== "toolSpec" && key !== "cachePoint"),
+        !record(tool) ||
+        Object.keys(tool).some((key) => tool[key] !== undefined && key !== "toolSpec" && key !== "cachePoint"),
     )
   },
   lifetimes: (body) =>
@@ -204,7 +212,9 @@ const openrouter: Row = {
       ...content(body).map((part) => (record(part) ? control(part.cache_control, "ephemeral") : undefined)),
     ]),
   ping: (body, text) =>
-    Array.isArray(body.messages) ? { ...body, messages: [...body.messages, { role: "user", content: text }] } : undefined,
+    Array.isArray(body.messages)
+      ? { ...body, messages: [...body.messages, { role: "user", content: text }] }
+      : undefined,
   // Without a required finish reason the parser can report a finish the wire never sent.
   model: (model) => model.compatibility?.requireFinishReason !== false,
 }
@@ -228,7 +238,14 @@ export const credentialHeaders: ReadonlySet<string> = new Set([
 ])
 
 /** Query names that carry credentials. */
-export const credentialQuery: ReadonlySet<string> = new Set(["key", "api_key", "apikey", "token", "access_token", "sig"])
+export const credentialQuery: ReadonlySet<string> = new Set([
+  "key",
+  "api_key",
+  "apikey",
+  "token",
+  "access_token",
+  "sig",
+])
 
 /** A URL a hold may keep and send to: parseable, with no user information and no credential-named query field. */
 export const safeURL = (value: string) => {
