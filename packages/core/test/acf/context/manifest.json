@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 v0.83 at72634e24be3092984d15ffb6bd90632f6061b9aa, §17.42 Q-AX: one optional readonly Projection.outputBudget:separate claim, shared by both SDK forms. Direct child ofaa223788c53c5ce05c0256664d7b8aac903f76a6 without rebasing. No fake fitting, runtime hook/owns/status change or stored-row/JSON fixture change. CONTEXT_API_VERSION remains1/features[] and21 export paths. Census185 JSON cases/927 steps/75 stored rows/17 codes/54 private control groups; one project pass-through/JSON roundtrip group added",
+  "contract": "CP-ocp-097 §17.44: errored local tools can carry a row label. Last-local nonterminal still blocks earlier placement; only a provider-executed last tool scans back for a local terminal tool. An errored target plans format:error; echo stripping edits only its local error.message before records. This test-only pin adds cases for global echo stripping, backward search, final streaming, and emit:false stripping. Census 191 JSON cases/944 steps/84 stored rows/17 codes/54 private control groups. Runtime, API version and export paths are unchanged; provider request application is Core-only.",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -127,11 +127,11 @@
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
-      "sha256": "c381ff3ed593a42106887ea42dc1f4c4ccbdaf7e2c54c81ab4af9f44b5d3eaa0"
+      "sha256": "950cdc311e92e2804a213e5fb65b3482c372dd1def2967fe00b9824b1c2f83cd"
     },
     {
       "path": "packages/core/src/acf/context/labels.ts",
-      "sha256": "bc5a3d2604bdde56e1dc173f29674ddf7bb2488e4789af5960798acbf9eb843e"
+      "sha256": "3a2be801a9920ec17729a5a0d7d891c3b7bb78894799acb8c978b20daccc090e"
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
@@ -163,15 +163,15 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "eca0188cdd872ced352b7839812bc018780f9a8770c782a0123e08e7e7c3e108"
+      "sha256": "8d0ef07229ffa6e16c4c3ae64943da26821e718a090e46fe31a9c037ed091463"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
-      "sha256": "293efc3eb41a135c15a1a4f1158139b73aab188c78f3f0bd62c1d48f45a9b70b"
+      "sha256": "36afabdce2ed6402f4efc2139c7cca438a01fb05237f3b91589dec4c82162bb9"
     },
     {
       "path": "packages/core/test/acf/context/audit-fixtures.json",
-      "sha256": "145db5a1a6d352bac2a1413cd490ea2a7ed08301b84411b74d528042002dff03"
+      "sha256": "77214f9f260446f03fd0548542645c512bfd2bdeac54530ca973a4efdb106ef0"
     },
     {
       "path": "packages/core/test/acf/context/consumer-fixtures.json",

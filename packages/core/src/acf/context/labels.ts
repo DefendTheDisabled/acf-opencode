@@ -85,7 +85,7 @@ export type LabelPlan =
       readonly messageID: SessionMessage.ID
       readonly kind: "tool"
       readonly callID: string
-      readonly format: "text" | "content"
+      readonly format: "text" | "content" | "error"
       readonly text: string
     }
 
@@ -119,9 +119,13 @@ export function plan(
       const last = tools.at(-1)!
       const local =
         last.executed === true
-          ? tools.findLast((item) => item.executed !== true && item.state.status === "completed")
+          ? tools.findLast(
+              (item) => item.executed !== true && (item.state.status === "completed" || item.state.status === "error"),
+            )
           : last
       if (!local) return tools.some((item) => item.executed !== true) ? [] : [{ messageID: id, kind: "trailing", text }]
+      if (local.state.status === "error")
+        return [{ messageID: id, kind: "tool", callID: local.id, format: "error", text }]
       if (local.state.status !== "completed") return []
       const single = local.state.content.length === 1 && local.state.content[0]?.type === "text"
       return [{ messageID: id, kind: "tool", callID: local.id, format: single ? "text" : "content", text }]

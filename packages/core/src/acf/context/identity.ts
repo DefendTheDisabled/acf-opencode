@@ -49,13 +49,19 @@ export const source = (row: PresentedMessage, message: Message, positions?: Item
   return { row: row.id, ...(item < 0 ? {} : { item }) }
 }
 
+const plainRecord = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
 /** Apply only to surviving object identities. A hook-created replacement is deliberately not guessed by ID. */
 export function apply(messages: Message[], plan: readonly LabelPlan[], sources: Map<Message, Source>): Message[] {
   if (!plan.length) return messages
   const trailing = new Map<string, LabelPlan>(
     plan.filter((item) => item.kind === "trailing").map((item) => [item.messageID, item]),
   )
-  const tools = new Map<string, LabelPlan>(
+  const tools = new Map<string, Extract<LabelPlan, { kind: "tool" }>>(
     plan.flatMap((item) => (item.kind === "tool" ? [[`${item.messageID}\0${item.callID}`, item] as const] : [])),
   )
   const last = new Map(
@@ -86,6 +92,19 @@ export function apply(messages: Message[], plan: readonly LabelPlan[], sources: 
             if (part.type !== "tool-result") return part
             const label = tools.get(`${source.row}\0${part.id}`)
             if (!label || part.providerExecuted) return part
+            if (label.format === "error") {
+              if (part.result.type !== "error") return part
+              const value = part.result.value
+              if (!plainRecord(value) || !plainRecord(value.error) || typeof value.error.message !== "string")
+                return part
+              return {
+                ...part,
+                result: {
+                  ...part.result,
+                  value: { ...value, error: { ...value.error, message: value.error.message + label.text } },
+                },
+              }
+            }
             if (part.result.type === "text")
               return { ...part, result: { ...part.result, value: part.result.value + label.text } }
             if (part.result.type !== "content") return part

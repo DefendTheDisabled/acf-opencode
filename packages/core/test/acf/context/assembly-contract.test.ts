@@ -75,7 +75,7 @@ for (const mode of ["prepare", "late"] as const)
       }).pipe(Effect.ensuring(Effect.sync(() => clock.mockRestore())))
     }),
   )
-test("Part 2 assembly inventory includes all 185 frozen cases, 927 steps and 17 refusal codes", () => {
+test("Part 2 assembly inventory includes all 191 frozen cases, 944 steps and 17 refusal codes", () => {
   expect(new Set(contracts.map((fixture) => fixture.name)).size).toBe(contracts.length)
   const report = {
     files: M1cAdapter.sources.map((source) => ({
@@ -87,12 +87,12 @@ test("Part 2 assembly inventory includes all 185 frozen cases, 927 steps and 17 
     steps: contracts.reduce((count, fixture) => count + fixture.steps.length, 0),
     imports: contracts.filter((fixture) => fixture.slice === "M3").length,
   }
-  expect(report.cases).toBe(185)
-  expect(report.steps).toBe(927)
+  expect(report.cases).toBe(191)
+  expect(report.steps).toBe(944)
   expect(report.imports).toBe(23)
   for (const [slice, count] of Object.entries({
     M1a: 43,
-    M1b: 46,
+    M1b: 52,
     M1c: 35,
     M2a: 5,
     M3: 23,
