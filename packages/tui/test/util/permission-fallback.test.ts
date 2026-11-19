@@ -3,8 +3,8 @@
 import { describe, expect, test } from "bun:test"
 import { permissionPresentation } from "../../src/util/permission"
 
-// The keys and value types SAMS's maintenance gate sends (state-model/sams/src/plugin/tools.ts: every
-// value a string; params, write_tables and affected_entry_ids already JSON text).
+// The keys and value types a state plugin's maintenance gate sends (every value a string; params,
+// write_tables and affected_entry_ids already JSON text).
 const sams = {
   reason: "Remove the duplicate entry left by the failed merge",
   operation: "DELETE",

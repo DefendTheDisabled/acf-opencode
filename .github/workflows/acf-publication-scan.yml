@@ -1,12 +1,19 @@
-# ACF: secret and private-material scan of what ACF adds to OpenCode.
-# - gitleaks over every ACF commit since the upstream base (ACF_UPSTREAM_BASE; update it at each base move).
-# - .github/acf/scan-private.py over lines added since that base and over the messages of the pushed commits.
-#   Project-specific patterns come from the repository secret ACF_PRIVATE_PATTERNS (one regex per line).
+# ACF: secret and private-material scan of the commits ACF adds to OpenCode.
+#
+# Which commits: a push scans the pushed commits; a first push, a push whose previous commit is unknown, and a manual
+# run scan every commit since the upstream base (ACF_UPSTREAM_BASE; update it at each upstream move); a pull request
+# scans the commits it adds. A deleted branch is skipped. The base must be an ancestor of what is scanned.
+#
+# What: gitleaks for secrets, and .github/acf/scan-private.py for private material (messages, path names, added
+# lines). Project-specific patterns come from the repository secret ACF_PRIVATE_PATTERNS (one regex per line).
+# Pull requests from forks never receive that secret, so their check covers the generic patterns only; the job
+# summary says which. This job runs after commits reach GitHub: scan the exact refs locally before the first push.
 # Turn on GitHub secret scanning and push protection as well; this job does not replace them.
 name: acf-publication-scan
 
 on:
   push:
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
 
@@ -20,13 +27,38 @@ env:
 
 jobs:
   scan:
+    if: github.event_name != 'push' || github.event.deleted != true
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Choose the commits to scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          has() { git cat-file -e "$1^{commit}" 2>/dev/null; }
+          if [ "$EVENT" = "pull_request" ]; then
+            has "$PR_BASE" && has "$PR_HEAD" || { echo "::error::pull request commits are not available"; exit 1; }
+            head="$PR_HEAD"; range="${PR_BASE}..${PR_HEAD}"; scope="commits this pull request adds"
+          elif [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && ! [[ "$BEFORE" =~ ^0+$ ]] && has "$BEFORE"; then
+            head="$AFTER"; range="${BEFORE}..${AFTER}"; scope="pushed commits"
+          else
+            head="$AFTER"; range="${ACF_UPSTREAM_BASE}..${AFTER}"; scope="every commit since the upstream base"
+          fi
+          has "$ACF_UPSTREAM_BASE" || { echo "::error::upstream base $ACF_UPSTREAM_BASE is not in this repository"; exit 1; }
+          git merge-base --is-ancestor "$ACF_UPSTREAM_BASE" "$head" || { echo "::error::$head does not descend from the upstream base"; exit 1; }
+          echo "ACF_RANGE=$range" >> "$GITHUB_ENV"
+          echo "ACF_SCOPE=$scope" >> "$GITHUB_ENV"
+          echo "Scanning $scope: $range ($(git rev-list --count "$range") commits)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install gitleaks
         run: |
@@ -35,19 +67,10 @@ jobs:
           tar -xzf gitleaks.tgz gitleaks
           ./gitleaks version
 
-      - name: Secret scan of ACF commits
-        run: ./gitleaks git . --log-opts="${ACF_UPSTREAM_BASE}..HEAD" --redact --no-banner --exit-code 1
+      - name: Secret scan
+        run: ./gitleaks git . --log-opts="${ACF_RANGE}" --redact --no-banner --exit-code 1
 
       - name: Private-material scan
         env:
           ACF_PRIVATE_PATTERNS: ${{ secrets.ACF_PRIVATE_PATTERNS }}
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          range=""
-          if [ "$EVENT" = "pull_request" ]; then range="${PR_BASE}..HEAD"
-          elif [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && ! [[ "$BEFORE" =~ ^0+$ ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then range="${BEFORE}..HEAD"
-          fi
-          if [ -z "$ACF_PRIVATE_PATTERNS" ]; then echo "::warning::ACF_PRIVATE_PATTERNS is not set; only generic patterns are checked"; fi
-          python3 .github/acf/scan-private.py --base "$ACF_UPSTREAM_BASE" ${range:+--messages "$range"}
+        run: python3 .github/acf/scan-private.py --range "$ACF_RANGE" --label "($ACF_SCOPE)"

@@ -6,12 +6,11 @@ import { createEventStream, createFetch, directory, json } from "./fixture/tui-c
 import { tmpdir } from "./fixture/fixture"
 
 // CP-ocp-093: a described synthetic notice is one line that opens to its full text.
-const description =
-  "ISC notice · NEED from partner-opus@opencode-pr · stm-search-coord#12883 · Core request for the TUI"
+const description = "ISC notice · NEED from partner@example-project · example-job#1201 · Core request for the TUI"
 const body = [
-  "  ISC: NEED [13041] from principal-opus@inter-coordination on state-model/stm-search-coord.",
+  "  ISC: NEED [13041] from principal@example-project on example-team/example-job.",
   "Read it with:",
-  "  isc read --job state-model/stm-search-coord --seq 13041-13041",
+  "  isc read --job example-team/example-job --seq 13041-13041",
   "",
   "Then answer on the job, or dismiss it if it is not yours.",
   "Last line of the notice text.",

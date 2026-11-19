@@ -247,7 +247,7 @@ describe("CP-ocp-061 C-6: experimental permission configuration", () => {
       expect(content).toContain("stated reason")
       expect(content).toContain("waits indefinitely without a time limit")
 
-      // Native Always project persistence check (per SAMS :1912)
+      // Native Always project persistence check
       expect(content).toContain("saved per project across restarts until removed")
       expect(content).not.toContain("saved until OpenCode restarts")
       expect(content).not.toContain("session-only")

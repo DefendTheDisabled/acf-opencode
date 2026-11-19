@@ -3,9 +3,12 @@ Agentic Collaboration Framework for OpenCode (ACF)
 This is an independent fork of OpenCode (https://github.com/anomalyco/opencode). It is not affiliated with or
 endorsed by Anomaly, the maker of OpenCode.
 
-OpenCode is licensed under the MIT License, Copyright (c) 2025 opencode. That notice is kept in LICENSE and
-covers the OpenCode code in this repository.
+LICENSE holds the MIT License with two copyright notices:
 
-ACF's changes are licensed under the same MIT License, Copyright (c) 2026 ACF-COPYRIGHT-HOLDER-PLACEHOLDER.
+- Copyright (c) 2025 opencode, for the OpenCode code in this repository.
+- Copyright (c) 2026 ACF-COPYRIGHT-HOLDER-PLACEHOLDER, for ACF's changes and additions.
+
+Third-party material that came with OpenCode keeps its own notices, for example
+packages/process-daemon/src/ghostty/LICENSE and the test-suite licenses under packages/codemode/test/.
 
 OpenCode and the OpenCode logo are trademarks of Anomaly.

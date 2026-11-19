@@ -14,7 +14,7 @@ import { PluginTestLayer } from "./fixture"
 const it = testEffect(PluginTestLayer)
 
 const secret = {
-  token: "tok-SECRET-1a2b",
+  token: "tok-SECRET-1a2b", // gitleaks:allow (a fake credential this test checks is never exposed)
   refresh: "rt-SECRET-3c4d",
   account: "acct-SECRET-5e6f",
   user: "user-SECRET-7a8b",

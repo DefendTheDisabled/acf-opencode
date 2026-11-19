@@ -1,7 +1,8 @@
 // Author: Partner-GPT 2026-10-31T17:03:55-05:00
 // CP v0.23 S-4: production resolver, not a substitute count-query spike. Measure only after ISC timing admission.
 import assert from "node:assert/strict"
-import { isAbsolute } from "node:path"
+import { existsSync, realpathSync } from "node:fs"
+import { isAbsolute, relative, resolve } from "node:path"
 import { sql, type SQL } from "drizzle-orm"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
@@ -14,9 +15,14 @@ import { graph, observe, seed } from "../test/acf/context/real-fixture"
 import { fixtureRows } from "../test/acf/context/suite"
 
 const verify = Bun.argv.includes("--verify")
-// CP097_ROOT names an owned, disposable run root outside any repository; the script writes only below it.
+// CP097_ROOT names an existing, disposable run root outside this repository. The script writes one file there,
+// ordinal-timing.json, and refuses to replace an existing one. It does not check who owns the folder.
 const root = process.env.CP097_ROOT
-if (!root || !isAbsolute(root)) throw new Error("Set CP097_ROOT to an owned, absolute M1b run root")
+if (!root || !isAbsolute(root) || !existsSync(root)) throw new Error("Set CP097_ROOT to an existing, absolute run root")
+const inside = relative(realpathSync(resolve(import.meta.dir, "../../..")), realpathSync(root))
+if (!inside.startsWith("..") && !isAbsolute(inside)) throw new Error("CP097_ROOT must be outside this repository")
+if (!verify && existsSync(`${root}/ordinal-timing.json`))
+  throw new Error("CP097_ROOT already holds ordinal-timing.json; use a fresh run root")
 globalThis.fetch = Object.assign(() => Promise.reject(new Error("Networking is forbidden in ordinal timing")), {
   preconnect: fetch.preconnect,
 })
