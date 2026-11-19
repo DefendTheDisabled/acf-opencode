@@ -13,8 +13,8 @@ variable when it is set. Patterns match within one line. Without ACF_PRIVATE_PAT
 patterns only and says so; such a run is advisory, not the private screen a publication needs.
 
 Author, committer and tagger identities listed one per line, as "Name <email>", in ACF_APPROVED_IDENTITIES are
-accepted; any other identity is scanned like text. --no-metadata skips identities, for pull requests whose authors
-publish their own.
+accepted, and so are their addresses wherever they appear; any other identity is scanned like text. --no-metadata
+skips identities, for pull requests whose authors publish their own.
 
 Binary files and submodule pointers are not read; the summary counts them so a reviewer can check them separately.
 A changed file that cannot be read fails the scan.
@@ -135,12 +135,15 @@ def main():
     private = private_patterns()
     patterns.update(private)
     approved = set(lines_of("ACF_APPROVED_IDENTITIES"))
+    # An approved identity is public, so its address is accepted wherever it appears.
+    addresses = {m.group(1).lower() for m in (re.search(r"<([^<>\s]+)>$", line) for line in approved) if m}
 
     def matches(text):
         for label, pattern in patterns.items():
             for match in pattern.finditer(text):
-                if not allowed(label, match):
-                    yield label
+                if allowed(label, match) or (label == "email" and match.group(0).lower() in addresses):
+                    continue
+                yield label
 
     def identity(text, where):
         if args.no_metadata or text in approved:

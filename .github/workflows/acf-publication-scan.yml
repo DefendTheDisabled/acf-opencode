@@ -10,7 +10,7 @@
 #
 # What: gitleaks for secrets, and .github/acf/scan-private.py for private material (messages, identities, path
 # names, added lines). Project-specific patterns come from the repository secret ACF_PRIVATE_PATTERNS (one regex per
-# line) and approved commit identities from the repository variable ACF_APPROVED_IDENTITIES. Pull requests from
+# line) and approved commit identities from ACF_APPROVED_IDENTITIES (the owner's, below). Pull requests from
 # forks never receive the secret, so their check covers the generic patterns only and is advisory; the job summary
 # says which. This job runs after commits reach GitHub and does not see tags: scan the exact commits and the release
 # tag locally before any push (scan-private.py --range ... --tag ...).
@@ -89,7 +89,9 @@ jobs:
       - name: Private-material scan
         env:
           ACF_PRIVATE_PATTERNS: ${{ secrets.ACF_PRIVATE_PATTERNS }}
-          ACF_APPROVED_IDENTITIES: ${{ vars.ACF_APPROVED_IDENTITIES }}
+          # The owner's identity, which ACF's published history uses (decided 2026-11-18); a repository variable of the
+          # same name replaces it.
+          ACF_APPROVED_IDENTITIES: ${{ vars.ACF_APPROVED_IDENTITIES || 'Sean Smith <DefendTheDisabled@gmail.com>' }}
           EVENT: ${{ github.event_name }}
         run: |
           # Pull request authors publish their own identities; pushes and manual runs check them.
