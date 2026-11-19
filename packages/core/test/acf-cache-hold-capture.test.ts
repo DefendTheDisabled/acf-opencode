@@ -31,6 +31,13 @@ import { PluginTestLayer } from "./plugin/fixture"
 const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
 const enabled = { ...CacheHold.defaults, enabled: true }
 const session = Session.ID.make("ses_hold_observe")
+/** Paths of every function reachable through own properties: plain data has none. */
+const functions = (value: unknown, path = "capture", seen = new Set<unknown>()): string[] => {
+  if (typeof value === "function") return [path]
+  if (value === null || typeof value !== "object" || value instanceof Uint8Array || seen.has(value)) return []
+  seen.add(value)
+  return Object.entries(value).flatMap(([key, item]) => functions(item, `${path}.${key}`, seen))
+}
 
 /** Observe once and accept with measured usage: whether the request was installed. */
 const held = (
@@ -102,9 +109,9 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
             transport: "http-json",
             baseURL: "https://anthropic.test/v1/",
           })
-          // Plain data: no model, route, transport or authentication object; the only function is the hook chain.
-          for (const [key, value] of Object.entries(capture))
-            expect(typeof value === "function" ? key : "data").toBe(key === "chain" ? "chain" : "data")
+          // Plain data: no model, route, transport or authentication object anywhere in the capture (each carries
+          // functions); the only function reachable is the hook chain.
+          expect(functions(capture).filter((path) => path !== "capture.chain")).toEqual([])
           expect(Object.keys(capture.settings)).not.toContain("model")
           const text = JSON.stringify(capture, (_key, value) => (value instanceof Uint8Array ? "bytes" : value))
           for (const secret of [credential, "invented-api-key", "invented-configured-bearer"])

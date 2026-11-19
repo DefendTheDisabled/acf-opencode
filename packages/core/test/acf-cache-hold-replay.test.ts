@@ -15,6 +15,7 @@ import { sseEvents } from "../../ai/test/lib/sse"
 import {
   catalog,
   credential,
+  dependencies,
   holds,
   info,
   measured,
@@ -178,6 +179,40 @@ describe("cache-hold replay (CP-ocp-116)", () => {
         reason: "credential-removed",
       })
       expect(current.sent).toHaveLength(2)
+    }),
+  )
+
+  it.effect("a model disabled but still resolvable is unavailable: resolution reads only available models", () =>
+    Effect.gen(function* () {
+      const current = yield* armed("api")
+      const calls = current.catalog.calls.length
+      const result = yield* CacheHoldReplay.send(current.capture, {
+        ...current.dependencies(),
+        models: { available: () => Effect.succeed([]) },
+      }).pipe(Effect.provide(current.response("end_turn", full)))
+      expect(result).toEqual({ type: "declined", reason: "unavailable" })
+      expect(current.catalog.calls).toHaveLength(calls)
+      expect(current.sent).toHaveLength(1)
+    }),
+  )
+
+  it.effect("a package change while the original reply is paused declines: the stamp is the serving resolution's", () =>
+    Effect.gen(function* () {
+      const api = model("api")
+      const state = catalog(api)
+      const service = yield* holds({ ...CacheHold.defaults, enabled: true }, state)
+      const attempt = yield* service.acquire(Session.ID.make("ses_paused_package"))
+      if (!attempt) return yield* Effect.die("missing attempt")
+      attempt.observe(observation({ resolved: api }))
+      // The catalog moves to another package before the reply is accepted.
+      state.entries = [{ info: info(api, "@opencode/other-package"), resolved: { ...api, package: "@opencode/other-package" } }]
+      expect(yield* attempt.accept(true, measured)).toBe(true)
+      const capture = service.get(Session.ID.make("ses_paused_package"))
+      if (!capture) return yield* Effect.die("missing capture")
+      expect(capture.stamp.package).toBe(pkg)
+      const calls = state.calls.length
+      expect(yield* CacheHoldReplay.send(capture, dependencies(state))).toEqual({ type: "declined", reason: "binding" })
+      expect(state.calls).toHaveLength(calls)
     }),
   )
 
