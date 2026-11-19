@@ -23,7 +23,7 @@
     // { "action": "external_directory", "resource": "<path to an agent work folder>/**", "effect": "allow" },
   ],
 
-  // Retry provider failures on a doubling ladder (2 to 256 seconds). Retrying stops after eight retries in one outage,
+  // Retry provider outage failures after nominal waits doubling from 2 to 256 seconds. Retrying stops after eight retries in one outage,
   // or at the next failure once 15 minutes (900000 milliseconds) of failing time have passed. It is not a wall-clock
   // limit, and usage-limit waits that a provider plugin vouches for are not counted.
   "retry": { "persistent": true, "give_up_after": 900000 },
@@ -39,12 +39,13 @@
     "permission_timeout": 10,
     // A top-level Reject asks for a reason, and the agent continues with it.
     "continue_loop_on_deny": true,
-    // Top-level sessions on the same background service can message and task each other.
+    // Top-level sessions on the same background service can message and task each other. marker: label input that
+    // reaches a session over HTTP (your terminal, a script, another program) with where it came from.
     "interlink": { "enabled": true, "marker": true },
     // Optional:
     // A separate folder for agents' working files.
     // "work_dir": "<path to an agent work folder>",
-    // Keeps an Anthropic one-hour prompt cache warm while a parent waits on a subagent. It only engages when a
+    // Attempts to keep an Anthropic one-hour prompt cache warm while a parent waits on a subagent. It only engages when a
     // sign-in plugin supplies the request's credential as a bearer token; ACF publishes no such plugin.
     // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
     // Replaces the built-in list of OpenAI model IDs eligible for per-conversation Fast requests; [] turns Fast off.

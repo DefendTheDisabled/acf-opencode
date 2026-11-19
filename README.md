@@ -60,8 +60,8 @@ This is a working fork maintained with limited capacity. Expect rough edges, and
 
 - [Git](https://git-scm.com).
 - [Bun](https://bun.sh). ACF runs and is tested with Bun 1.4.2. The repository declares Bun 1.4.4 (`packageManager`
-  in `package.json`): the build and release scripts in `packages/script` refuse older versions, but running from
-  source, as below, does not use them.
+  in `package.json`): the build and release scripts in `packages/script` require `^1.4.4` and refuse 1.4.2, and
+  `bun run typecheck` uses `bun check`, which Bun 1.4.2 lacks. Running from source, as below, needs neither.
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
 
 ## Get the source
@@ -69,7 +69,8 @@ This is a working fork maintained with limited capacity. Expect rough edges, and
 ```bash
 git clone https://github.com/DefendTheDisabled/acf-opencode.git
 cd acf-opencode
-git checkout <release tag>      # the release your plugins name, for example v2.2.5-acf.1
+git tag --list '*-acf.*'        # ACF's releases
+git checkout v2.2.5-acf.1       # use the release your plugins name
 bun install --frozen-lockfile
 ```
 
@@ -77,56 +78,58 @@ bun install --frozen-lockfile
 
 Running from source uses OpenCode's `local` channel. That gives it its own database file (`opencode-local.db`) and
 its own background-service registration, but it still uses OpenCode's usual config, data, state and cache folders,
-where another OpenCode installation may keep its settings, plugins and sign-ins. For a first try, give ACF folders
-of its own. Set these variables in the shell you start it from: the background service starts from that shell and
-keeps its settings until it stops.
+where another OpenCode installation may keep its settings, plugins and sign-ins. For a first try, give ACF folders,
+a database and a service port of its own, in this order: `auth login` and `models` start the background service,
+which keeps the settings of the shell that started it until it stops.
 
-Linux (bash):
+Linux (bash), from the folder you cloned:
 
 ```bash
-export ACF_SRC="$HOME/acf-opencode"     # where you cloned this repository
+export ACF_SRC="$PWD"                   # this repository
 export ACF_HOME="$HOME/acf-oc-home"     # a new, empty folder for ACF's settings and data
+unset OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT   # settings another OpenCode may have left
 export XDG_CONFIG_HOME="$ACF_HOME/config" XDG_DATA_HOME="$ACF_HOME/data"
 export XDG_STATE_HOME="$ACF_HOME/state" XDG_CACHE_HOME="$ACF_HOME/cache"
 export OPENCODE_DB="$ACF_HOME/data/acf.db"
 acf() { bun --cwd "$ACF_SRC/packages/cli" --no-env-file --no-install "$ACF_SRC/packages/cli/src/index.ts" "$@"; }
 
-acf debug paths     # the config, data, state, cache and db lines should be under $ACF_HOME
-acf auth login      # connect a model provider
-acf models          # list the models it can use
-acf ~/path/to/project
-acf service stop    # stop the background service when you are done
+acf debug paths              # stop here unless the config, data, state, cache and db lines are under $ACF_HOME
+acf service set port 28911   # any free port, so ACF's service never meets another OpenCode's
+acf service status           # should say "stopped"
+acf auth login               # connect a model provider (starts ACF's service)
+acf models                   # list the models it can use
+acf "$HOME/path/to/project"  # a full path; see below
+acf service stop             # stop ACF's service when you are done
 ```
 
-Windows (PowerShell):
+Windows (PowerShell), from the folder you cloned:
 
 ```powershell
-$env:ACF_SRC = "$HOME\acf-opencode"     # where you cloned this repository
+$env:ACF_SRC = (Get-Location).Path      # this repository
 $env:ACF_HOME = "$HOME\acf-oc-home"     # a new, empty folder for ACF's settings and data
+Remove-Item Env:OPENCODE_CONFIG, Env:OPENCODE_CONFIG_DIR, Env:OPENCODE_CONFIG_CONTENT -ErrorAction SilentlyContinue
 $env:XDG_CONFIG_HOME = "$env:ACF_HOME\config"; $env:XDG_DATA_HOME = "$env:ACF_HOME\data"
 $env:XDG_STATE_HOME = "$env:ACF_HOME\state"; $env:XDG_CACHE_HOME = "$env:ACF_HOME\cache"
 $env:OPENCODE_DB = "$env:ACF_HOME\data\acf.db"
 function acf { bun --cwd "$env:ACF_SRC\packages\cli" --no-env-file --no-install "$env:ACF_SRC\packages\cli\src\index.ts" @args }
 
-acf debug paths     # the config, data, state, cache and db lines should be under $env:ACF_HOME
-acf auth login      # connect a model provider
-acf models          # list the models it can use
-acf C:\path\to\project
-acf service stop    # stop the background service when you are done
+acf debug paths              # stop here unless the config, data, state, cache and db lines are under $env:ACF_HOME
+acf service set port 28911   # any free port, so ACF's service never meets another OpenCode's
+acf service status           # should say "stopped"
+acf auth login               # connect a model provider (starts ACF's service)
+acf models                   # list the models it can use
+acf C:\path\to\project       # a full path; see below
+acf service stop             # stop ACF's service when you are done
 ```
 
 Give the project as a full path, for example `acf "$PWD"` for the current folder: `--cwd` runs the command from the
 fork's `packages/cli` folder, so a relative path is read from there.
-
-If another OpenCode run from source already has a background service on this machine, the two use the same default
-port. Give ACF's service its own port before starting it, for example `acf service set port 28911`.
 
 The Bun flags matter: `--cwd` makes Bun use this repository's settings, and `--no-env-file` and `--no-install` stop
 it from loading a project's `.env` file or installing packages. They do not stop OpenCode from reading
 `opencode.json`, `opencode.jsonc` or `.opencode` folders in the project and the folders above it, so start in a
 project you trust. To check without the background service, add `--standalone`, which runs a private server for
 that one command; Interlink needs the background service.
-
 ## Tests
 
 From the repository root, each package runs its own tests, for example:
@@ -152,9 +155,10 @@ OpenCode's own documentation applies to everything ACF does not change:
 
 ## Platform status
 
-All package suites were run for this release with Bun 1.4.2 and Node.js 24.12, on Windows 10 and on Ubuntu 24.04
-under WSL 2 (ext4 file system). Failures are compared by test name, and a failing test that also exists upstream was
-run on upstream OpenCode v2.2.5 as well.
+The test suites of all 14 packages ran on this release's code with Bun 1.4.2 and Node.js 24.12, on Windows 10 and
+on Ubuntu 24.04 under WSL 2 (ext4 file system), before the release's last documentation, comment and test-fixture
+edits; the test files changed by those edits were rerun on Windows and pass. Failures are compared by test name. A
+failing test that also exists upstream was run on upstream OpenCode v2.2.5 on Linux.
 
 **On both platforms:**
 
@@ -186,6 +190,7 @@ Use a tagged release of this repository, not the tip of a branch. ACF's plugins 
 they were tested against, and that release is the one to run them with. Release notes list what changed and how it
 was tested.
 
+<!-- RELEASE-NAMING: confirm the version decision before publishing; also the checkout example above. -->
 Releases are named after the upstream OpenCode release they build on, for example `v2.2.5-acf.1` for a first
 release on OpenCode v2.2.5. When ACF moves to a newer upstream release, its changes are re-qualified on the new base:
 some are carried forward and retested, and some are retired because upstream now does the same thing.

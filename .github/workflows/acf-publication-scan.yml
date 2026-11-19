@@ -4,10 +4,12 @@
 # run scan every commit since the upstream base (ACF_UPSTREAM_BASE; update it at each upstream move); a pull request
 # scans the commits it adds. A deleted branch is skipped. The base must be an ancestor of what is scanned.
 #
-# What: gitleaks for secrets, and .github/acf/scan-private.py for private material (messages, path names, added
-# lines). Project-specific patterns come from the repository secret ACF_PRIVATE_PATTERNS (one regex per line).
-# Pull requests from forks never receive that secret, so their check covers the generic patterns only; the job
-# summary says which. This job runs after commits reach GitHub: scan the exact refs locally before the first push.
+# What: gitleaks for secrets, and .github/acf/scan-private.py for private material (messages, identities, path
+# names, added lines). Project-specific patterns come from the repository secret ACF_PRIVATE_PATTERNS (one regex per
+# line) and approved commit identities from the repository variable ACF_APPROVED_IDENTITIES. Pull requests from
+# forks never receive the secret, so their check covers the generic patterns only and is advisory; the job summary
+# says which. This job runs after commits reach GitHub and does not see tags: scan the exact commits and the release
+# tag locally before any push (scan-private.py --range ... --tag ...).
 # Turn on GitHub secret scanning and push protection as well; this job does not replace them.
 name: acf-publication-scan
 
@@ -73,4 +75,9 @@ jobs:
       - name: Private-material scan
         env:
           ACF_PRIVATE_PATTERNS: ${{ secrets.ACF_PRIVATE_PATTERNS }}
-        run: python3 .github/acf/scan-private.py --range "$ACF_RANGE" --label "($ACF_SCOPE)"
+          ACF_APPROVED_IDENTITIES: ${{ vars.ACF_APPROVED_IDENTITIES }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Pull request authors publish their own identities; pushes and manual runs check them.
+          metadata=""; [ "$EVENT" = "pull_request" ] && metadata="--no-metadata"
+          python3 .github/acf/scan-private.py --range "$ACF_RANGE" $metadata --label "($ACF_SCOPE)"
