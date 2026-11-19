@@ -32,8 +32,7 @@ test("upstream Anthropic input-only count uses only a known effective input wind
 })
 
 test("XR-2 the attested Anthropic maximum wins over catalog and unknown windows", () => {
-  // Actual terminal error reported by Sean on 2026-01-19T22:05:18.060Z:
-  // ses_427d468c1ffeeZKvUuCco9mjgM / msg_bd84a7965001o7pZ7dx65x12Ej (System Error Message).
+  // Actual terminal error from a real session on 2026-01-19T22:05:18.060Z (System Error Message).
   // Independent existing v1 fixture: packages/opencode/test/session/message-v2.test.ts:1902,
   // upstream 99ea1351ce701e9b186ab9f76e84a7848869a829 (#12777), uses 213462 / 200000.
   const message = "prompt is too long: 202279 tokens > 200000 maximum"

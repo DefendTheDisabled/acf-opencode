@@ -1,6 +1,7 @@
 // Author: Partner-GPT 2026-10-31T17:03:55-05:00
 // CP v0.23 S-4: production resolver, not a substitute count-query spike. Measure only after ISC timing admission.
 import assert from "node:assert/strict"
+import { isAbsolute } from "node:path"
 import { sql, type SQL } from "drizzle-orm"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
@@ -13,8 +14,9 @@ import { graph, observe, seed } from "../test/acf/context/real-fixture"
 import { fixtureRows } from "../test/acf/context/suite"
 
 const verify = Bun.argv.includes("--verify")
+// CP097_ROOT names an owned, disposable run root outside any repository; the script writes only below it.
 const root = process.env.CP097_ROOT
-if (!root?.startsWith("C:\\ai-work\\testing\\_test-runs\\cp097-m1b-")) throw new Error("Missing owned M1b root")
+if (!root || !isAbsolute(root)) throw new Error("Set CP097_ROOT to an owned, absolute M1b run root")
 globalThis.fetch = Object.assign(() => Promise.reject(new Error("Networking is forbidden in ordinal timing")), {
   preconnect: fetch.preconnect,
 })

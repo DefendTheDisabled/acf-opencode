@@ -196,7 +196,7 @@ export const make = Effect.gen(function* () {
           return yield* Effect.failCause(stream.cause)
         if (!overflowFailure && publisher.hasStarted()) yield* publisher.streamed()
 
-        // The accepted-response gate (CP-ocp-053 §3.1, opencode-pr:1710): a local call runs only after the response
+        // The accepted-response gate (CP-ocp-053 §3.1): a local call runs only after the response
         // that issued it finished normally and was accepted. Settle before any other branch of this block.
         const reached = publisher.record()
         // A refusal the provider finished before a later read failure is still a refusal (I4).

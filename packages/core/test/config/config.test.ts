@@ -1223,7 +1223,7 @@ describe("Config", () => {
           entry.type === "document" && entry.info.mcp?.servers?.[name] ? [entry.info.mcp.servers[name]] : [],
         )
         .at(-1)
-    const courtlistener = { type: "local", command: ["python", "server.py"], disabled: true, codemode: false }
+    const lookup = { type: "local", command: ["python", "server.py"], disabled: true, codemode: false }
     const run = (files: { global?: unknown; explicit?: unknown; project?: unknown }) => {
       const output: Array<Record<string, unknown>> = []
       const logger = Logger.map(Logger.formatStructured, (entry) => {
@@ -1262,15 +1262,15 @@ describe("Config", () => {
       Effect.gen(function* () {
         const result = yield* run({
           global: {
-            mcp: { servers: { courtlistener, other: { type: "remote", url: "https://mcp.example.com/mcp" } } },
+            mcp: { servers: { lookup, other: { type: "remote", url: "https://mcp.example.com/mcp" } } },
           },
           project: {
             $schema: "https://opencode.ai/config.json",
             tools: { x: false },
-            mcp: { courtlistener: { enabled: true } },
+            mcp: { lookup: { enabled: true } },
           },
         })
-        const server = effective(result.entries, "courtlistener")
+        const server = effective(result.entries, "lookup")
         expect(server?.type).toBe("local")
         expect(server?.disabled).toBe(false)
         expect(server?.type === "local" ? server.command : undefined).toEqual(["python", "server.py"])
@@ -1279,12 +1279,12 @@ describe("Config", () => {
         // The global document itself is unchanged; the project document carries the switched copy.
         const documents = result.entries.filter((entry): entry is Document => entry.type === "document")
         expect(
-          documents.find((item) => item.path === path.join(result.global, "opencode.json"))?.info.mcp?.servers
-            ?.courtlistener?.disabled,
+          documents.find((item) => item.path === path.join(result.global, "opencode.json"))?.info.mcp?.servers?.lookup
+            ?.disabled,
         ).toBe(true)
         expect(
-          documents.find((item) => item.path === path.join(result.project, "opencode.json"))?.info.mcp?.servers
-            ?.courtlistener?.disabled,
+          documents.find((item) => item.path === path.join(result.project, "opencode.json"))?.info.mcp?.servers?.lookup
+            ?.disabled,
         ).toBe(false)
         expect(result.output.filter((item) => item.kind === "unsupported")).toEqual([])
       }),
@@ -1293,10 +1293,10 @@ describe("Config", () => {
     it.live("disables with enabled: false, as V1 skipped such servers", () =>
       Effect.gen(function* () {
         const result = yield* run({
-          global: { mcp: { servers: { courtlistener: { ...courtlistener, disabled: false } } } },
-          project: { mcp: { courtlistener: { enabled: false } } },
+          global: { mcp: { servers: { lookup: { ...lookup, disabled: false } } } },
+          project: { mcp: { lookup: { enabled: false } } },
         })
-        expect(effective(result.entries, "courtlistener")?.disabled).toBe(true)
+        expect(effective(result.entries, "lookup")?.disabled).toBe(true)
       }),
     )
 
@@ -1304,17 +1304,17 @@ describe("Config", () => {
       Effect.gen(function* () {
         // The global file's entry precedes the project's definition, so it has nothing to switch.
         const result = yield* run({
-          global: { mcp: { courtlistener: { enabled: true } } },
-          project: { mcp: { ghost: { enabled: true }, courtlistener: { type: "local", command: ["project"] } } },
+          global: { mcp: { lookup: { enabled: true } } },
+          project: { mcp: { ghost: { enabled: true }, lookup: { type: "local", command: ["project"] } } },
         })
         expect(effective(result.entries, "ghost")).toBeUndefined()
-        expect(effective(result.entries, "courtlistener")).toMatchObject({ command: ["project"] })
-        expect(effective(result.entries, "courtlistener")?.disabled).toBeUndefined()
+        expect(effective(result.entries, "lookup")).toMatchObject({ command: ["project"] })
+        expect(effective(result.entries, "lookup")?.disabled).toBeUndefined()
         expect(
           result.output.map((item) => `${item.source}:${item.path}:${item.kind}:${item.action}`).toSorted(),
         ).toEqual(
           [
-            `${path.join(result.global, "opencode.json")}:$.mcp.courtlistener:unsupported:omitted enabled-only legacy MCP entry`,
+            `${path.join(result.global, "opencode.json")}:$.mcp.lookup:unsupported:omitted enabled-only legacy MCP entry`,
             `${path.join(result.project, "opencode.json")}:$.mcp.ghost:unsupported:omitted enabled-only legacy MCP entry`,
           ].toSorted(),
         )
@@ -1324,12 +1324,12 @@ describe("Config", () => {
     it.live("keeps omitting an entry that holds more than enabled, with the existing warning", () =>
       Effect.gen(function* () {
         const result = yield* run({
-          global: { mcp: { servers: { courtlistener } } },
-          project: { mcp: { courtlistener: { enabled: true, environment: { EXTRA: "1" } } } },
+          global: { mcp: { servers: { lookup } } },
+          project: { mcp: { lookup: { enabled: true, environment: { EXTRA: "1" } } } },
         })
-        expect(effective(result.entries, "courtlistener")?.disabled).toBe(true)
+        expect(effective(result.entries, "lookup")?.disabled).toBe(true)
         expect(result.output.map((item) => `${item.source}:${item.path}:${item.kind}`)).toEqual([
-          `${path.join(result.project, "opencode.json")}:$.mcp.courtlistener:unsupported`,
+          `${path.join(result.project, "opencode.json")}:$.mcp.lookup:unsupported`,
         ])
       }),
     )
@@ -1337,16 +1337,14 @@ describe("Config", () => {
     it.live("applies through several files in priority order", () =>
       Effect.gen(function* () {
         const result = yield* run({
-          global: { mcp: { servers: { courtlistener } } },
-          explicit: { mcp: { courtlistener: { enabled: true } } },
-          project: { mcp: { courtlistener: { enabled: false } } },
+          global: { mcp: { servers: { lookup } } },
+          explicit: { mcp: { lookup: { enabled: true } } },
+          project: { mcp: { lookup: { enabled: false } } },
         })
         const documents = result.entries.filter((entry): entry is Document => entry.type === "document")
-        expect(
-          documents.find((item) => item.path === result.explicit)?.info.mcp?.servers?.courtlistener?.disabled,
-        ).toBe(false)
-        expect(effective(result.entries, "courtlistener")?.disabled).toBe(true)
-        expect(effective(result.entries, "courtlistener")).toMatchObject({ command: ["python", "server.py"] })
+        expect(documents.find((item) => item.path === result.explicit)?.info.mcp?.servers?.lookup?.disabled).toBe(false)
+        expect(effective(result.entries, "lookup")?.disabled).toBe(true)
+        expect(effective(result.entries, "lookup")).toMatchObject({ command: ["python", "server.py"] })
       }),
     )
 
@@ -1373,10 +1371,10 @@ describe("Config", () => {
     it.live("leaves a full project definition as the project wrote it", () =>
       Effect.gen(function* () {
         const result = yield* run({
-          global: { mcp: { servers: { courtlistener } } },
-          project: { mcp: { courtlistener: { type: "local", command: ["project-server"], enabled: true } } },
+          global: { mcp: { servers: { lookup } } },
+          project: { mcp: { lookup: { type: "local", command: ["project-server"], enabled: true } } },
         })
-        const server = effective(result.entries, "courtlistener")
+        const server = effective(result.entries, "lookup")
         expect(server?.type === "local" ? server.command : undefined).toEqual(["project-server"])
         expect(server?.disabled).toBe(false)
         expect(server?.codemode).toBeUndefined()
@@ -1475,9 +1473,9 @@ describe("Config", () => {
 
   // CP-ocp-112: the agent work folder survives normalization; WorkDir validates the path later.
   test("normalizes the experimental agent work folder", () => {
-    expect(ConfigNormalize.normalize({ experimental: { work_dir: "C:\\ai-work\\scratch" } })).toEqual({
+    expect(ConfigNormalize.normalize({ experimental: { work_dir: "C:\\work\\agent-scratch" } })).toEqual({
       type: "normalized",
-      encoded: { experimental: { work_dir: "C:\\ai-work\\scratch" } },
+      encoded: { experimental: { work_dir: "C:\\work\\agent-scratch" } },
       diagnostics: [],
     })
     expect(migrateV1({ experimental: { work_dir: "/home/me/agent-work" } }).experimental?.work_dir).toBe(

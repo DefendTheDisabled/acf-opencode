@@ -303,9 +303,9 @@ describe("CP-ocp-075 hook fixtures: owners, provider-filtered callbacks, cost li
           seen[name] = { provider: event.model.providerID, notices: event.notices, declare: typeof event.declare }
         }
         const requests = yield* setup([
-          effectPlugin("anthropic-oauth-like", (event) => observe("anthropic-oauth-like", event), {
+          effectPlugin("provider-auth-like", (event) => observe("provider-auth-like", event), {
             providerID: "anthropic",
-            source: { type: "package", target: "fixture-anthropic-oauth" },
+            source: { type: "package", target: "fixture-provider-auth" },
           }),
           effectPlugin(
             "icm-like",
@@ -335,7 +335,7 @@ describe("CP-ocp-075 hook fixtures: owners, provider-filtered callbacks, cost li
         })
         const policy = { requestOnly: "refuse", source: "plugin" }
         const anthropic = yield* run("anthropic")
-        expect(anthropic.ran).toEqual(["anthropic-oauth-like", "icm-like", "sams-like", "unfiltered-control"])
+        expect(anthropic.ran).toEqual(["provider-auth-like", "icm-like", "sams-like", "unfiltered-control"])
         for (const name of anthropic.ran)
           expect(anthropic.seen[name]).toEqual({ provider: "anthropic", notices: policy, declare: "function" })
         expect(anthropic.undone).toEqual([])

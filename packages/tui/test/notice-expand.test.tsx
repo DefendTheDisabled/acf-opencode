@@ -190,7 +190,7 @@ const receipt = {
   metadata: { acf: { userOnly: true } },
   time: { created: 2.5 },
 }
-// The badge text removed from user-only notes (Sean, 2026-11-13): a note is an ordinary collapsible notice row.
+// The badge text removed from user-only notes (maintainer, 2026-11-13): a note is an ordinary collapsible notice row.
 const disclosure = "User only · not sent to model"
 const readable = (frame: string) => frame.replace(/\s+/g, " ")
 

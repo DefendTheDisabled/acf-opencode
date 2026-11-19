@@ -24,7 +24,7 @@ test("preserves permission roots and self-contained metadata", () => {
 
 test("named path title, pattern lines and Always preview agree instead of trimming the first wildcard", () => {
   for (const pattern of [
-    "C:/ai-work/DTD/opencode-pr/Artifacts_*",
+    "C:/work/project/Artifacts_*",
     "C:/outside/*/bin",
     "C:/outside/a?",
     "C:/outside/a[12]",

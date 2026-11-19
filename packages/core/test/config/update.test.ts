@@ -90,10 +90,10 @@ const reloaded = (config: Config.Interface, patch: Patch) =>
 
 describe("Config.update partial patch (CP-ocp-104 2.2)", () => {
   it.live("a username-only patch keeps shell, comments and unrelated keys byte for byte", () =>
-    withDocument(ORIGINAL, (config) => reloaded(config, { username: "Sean" })).pipe(
+    withDocument(ORIGINAL, (config) => reloaded(config, { username: "Alex" })).pipe(
       Effect.map(({ result, text }) => {
         expect(result).toBe(true)
-        expect(text).toBe(ORIGINAL.replace('"username": "Old"', '"username": "Sean"'))
+        expect(text).toBe(ORIGINAL.replace('"username": "Old"', '"username": "Alex"'))
       }),
     ),
   )
@@ -120,7 +120,7 @@ describe("Config.update partial patch (CP-ocp-104 2.2)", () => {
   it.live("both keys at once; username: null removes it; a missing document is created", () =>
     withDocument(undefined, (config) =>
       Effect.gen(function* () {
-        yield* config.update!({ shell: "/bin/fish", username: "Sean" })
+        yield* config.update!({ shell: "/bin/fish", username: "Alex" })
         yield* config.update!({ username: null })
       }),
     ).pipe(
@@ -155,7 +155,7 @@ describe("Config.Patch decoding (the route's payload)", () => {
     expect(decode({})).toEqual({})
   })
   test("a username is trimmed; an empty or whitespace-only one is rejected", () => {
-    expect(decode({ username: "  Sean " })).toEqual({ username: "Sean" })
+    expect(decode({ username: "  Alex " })).toEqual({ username: "Alex" })
     expect(decode({ username: null })).toEqual({ username: null })
     expect(() => decode({ username: "" })).toThrow()
     expect(() => decode({ username: "   " })).toThrow()

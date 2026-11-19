@@ -16,7 +16,7 @@ export const MethodID = IntegrationMethodID
 export type MethodID = typeof MethodID.Type
 
 /**
- * Asks Connect to show a method's saved sign-in rows as one entry with this label, such as "Claude subscription".
+ * Asks Connect to show a method's saved sign-in rows as one entry with this label, such as "Work accounts".
  * Connect groups them only while the integration offers an action that manages them; the entry shows no count,
  * because one account can have several saved sign-ins.
  */

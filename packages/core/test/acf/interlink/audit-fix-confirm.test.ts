@@ -83,7 +83,7 @@ const texts = (items: ReadonlyArray<{ type: string; payload?: unknown }>) =>
   items.flatMap((item) =>
     item.type === "user" || item.type === "synthetic" ? [(item.payload as { text: string }).text] : [],
   )
-// v0.10.18 (Sean, 2026-11-09, option 3): the switch governs whether Interlink is available, as OpenCode's own
+// v0.10.18 (maintainer, 2026-11-09, option 3): the switch governs whether Interlink is available, as OpenCode's own
 // configuration switches do. A send already under way when a reload turns it off may finish, so the "off" cases below
 // assert that convention (the send completes and is delivered), not a refusal. The native facts they rest on (the
 // reload changes the switch without disposing the permission service; a claimed reply outlives a teardown) still hold.

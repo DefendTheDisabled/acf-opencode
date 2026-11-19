@@ -1,5 +1,5 @@
 // Track E probes (subagent lifecycle and result fidelity): shared harness. Investigation only; no product code is changed.
-// Author: Assistant-Sonnet 2026-10-22T11:20-05:00 for Partner-Opus ses_e9bcd0722ffeqvXwY7AOK4BqEr (opencode-pr v1->v2 migration).
+// Author: Assistant-Sonnet 2026-10-22T11:20-05:00 for Partner-Opus (v1->v2 migration).
 // Edited by: Associate-GPT 2026-10-26T18:05-05:00 — CP-ocp-083 opt-in shell/hook registration and event-driven hold witness.
 // Edited by: Associate-Opus 2026-10-30T21:38:14-05:00 — M0 v2.2.5: Job records are `job` table rows; row seeding and
 // job-write SQL interception replace the old KV fixtures and hooks.

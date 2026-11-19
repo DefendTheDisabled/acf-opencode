@@ -21,8 +21,8 @@ describe("CP-ocp-102 configuration schema", () => {
   test("keeps model permissions separate from the agent rules and preserves array order", () => {
     const base = [{ action: "*", resource: "*", effect: "allow" as const }]
     const rules = [
-      { action: "courtlistener_*", resource: "*", effect: "deny" as const },
-      { action: "courtlistener_search", resource: "approved", effect: "ask" as const },
+      { action: "lookup_*", resource: "*", effect: "deny" as const },
+      { action: "lookup_search", resource: "approved", effect: "ask" as const },
     ]
     const input = {
       permissions: base,

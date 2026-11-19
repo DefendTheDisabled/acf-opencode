@@ -1104,7 +1104,7 @@ const replayChild = (root: string, payload: unknown, prefix: "CP075_T20A" | "CP0
           purpose:
             prefix === "CP075_T20A" ? "CP-ocp-075 T-20a fake-transport replay" : "CP-ocp-075 T-5 actual runner replay",
           parentPID: process.pid,
-          owner: "Partner-GPT ses_e8b3157c9ffeD00sWi6tDb2EAl",
+          owner: "Partner-GPT ses_0a1b2c3d4ffeExampleOwner01",
           entry: import.meta.path,
           credentials: "none copied or used; child environment allowlisted",
           retention: "owned disposable fixture",
@@ -11103,7 +11103,7 @@ describe("content-filter recovery (CP-ocp-053)", () => {
   // A provider can refuse by failing the stream with its typed content-policy error after text has streamed (for
   // example the OpenAI-compatible error event, `ai/src/protocols/openai-chat.ts:1015-1025`). The step then stores
   // finish `error` with error `provider.content-filter`; that text is refused content too and is never sent again
-  // (CP-053 §3.7, opencode-pr:1710; CP-065 slice-3 audit M1). Paired with an ordinary error and an accepted answer.
+  // (CP-053 §3.7; CP-065 slice-3 audit M1). Paired with an ordinary error and an accepted answer.
   const failedAfterText = (reason: AIError["reason"], text: string) =>
     TestLLM.failAfter(
       new AIError({ reason }),

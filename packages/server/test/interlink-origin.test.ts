@@ -310,13 +310,13 @@ it.live("managed, Interlink and its marker on: labels by route; the user name fo
         .update({ username: "   " })
         .then(() => "accepted")
         .catch(() => "refused")
-      await configured.experimental.config.update({ username: "Sean" })
+      await configured.experimental.config.update({ username: "Alex" })
       // Until the configuration reloads, input keeps the previous name; the first after it carries the new one.
       const named: string[][] = []
       for (let attempt = 0; attempt < 100; attempt++) {
         await send({ "x-acf-client": "tui" }, `typed after the patch #${attempt}.`)
         named.push(labels(find(root, `typed after the patch #${attempt}.`)))
-        if (named.at(-1)?.[0]?.startsWith("[From Sean ")) break
+        if (named.at(-1)?.[0]?.startsWith("[From Alex ")) break
         await Bun.sleep(50)
       }
       return { afterEmpty, blank, named, file: await fs.readFile(global, "utf8") }
@@ -343,8 +343,8 @@ it.live("managed, Interlink and its marker on: labels by route; the user name fo
     expect(find(root, "typed before any name").text).toBe("typed before any name")
     expect(result.afterEmpty).toBeUndefined()
     expect(result.blank).toBe("refused")
-    expect(JSON.parse(result.file)).toEqual({ username: "Sean" })
-    expect(result.named.at(-1)?.[0]).toMatch(new RegExp(`^\\[From Sean · terminal · ${at}\\]$`))
+    expect(JSON.parse(result.file)).toEqual({ username: "Alex" })
+    expect(result.named.at(-1)?.[0]).toMatch(new RegExp(`^\\[From Alex · terminal · ${at}\\]$`))
     expect(result.named.slice(0, -1).every((label) => label[0]?.startsWith("[From user "))).toBe(true)
   }),
 )
@@ -362,12 +362,12 @@ it.live("a project's own username still labels after the global default changes"
     yield* serve(root, "managed", async (client) => {
       const here = client({ "x-acf-client": "tui", "x-opencode-directory": encodeURIComponent(project) })
       const session = await here.session.create({ location: { directory: project } })
-      await here.experimental.config.update({ username: "Sean" })
+      await here.experimental.config.update({ username: "Alex" })
       // Wait until the project's own configuration shows the reloaded global document.
       const deadline = Date.now() + 10_000
       for (;;) {
         const entries = await here.config.get()
-        if (entries.some((entry) => entry.type === "document" && entry.info.username === "Sean")) break
+        if (entries.some((entry) => entry.type === "document" && entry.info.username === "Alex")) break
         if (Date.now() > deadline) throw new Error("the global reload was not observed")
         await Bun.sleep(20)
       }

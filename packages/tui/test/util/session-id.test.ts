@@ -10,7 +10,7 @@ import { stringWidth } from "../../src/util/string-width"
 // ACF CP-ocp-070 C9.
 describe("formatSessionIdShort", () => {
   test("keeps the prefix and the last eight characters", () => {
-    expect(formatSessionIdShort("ses_e98b35581ffeCz0aoxKE33A6lk")).toBe("ses_…KE33A6lk")
+    expect(formatSessionIdShort("ses_0a1b2c3d4ffeExampleId12345")).toBe("ses_…eId12345")
   })
   test("leaves short IDs whole and empty IDs empty", () => {
     expect(formatSessionIdShort("ses_abc")).toBe("ses_abc")

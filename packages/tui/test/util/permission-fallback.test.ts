@@ -13,7 +13,7 @@ const sams = {
   query: "DELETE FROM state_entries WHERE id = ?",
   params: "[1742]",
   write_tables: '["state_entries"]',
-  affected_entry_ids: '["opencode-pr:1742"]',
+  affected_entry_ids: '["my-project:1742"]',
 }
 
 describe("permission fallback (plugin and MCP tools)", () => {
@@ -43,7 +43,7 @@ describe("permission fallback (plugin and MCP tools)", () => {
       "query: DELETE FROM state_entries WHERE id = ?",
       "params: [1742]",
       'write_tables: ["state_entries"]',
-      'affected_entry_ids: ["opencode-pr:1742"]',
+      'affected_entry_ids: ["my-project:1742"]',
     ])
     expect(out.metadata?.reason).toBe(sams.reason)
     expect(out.metadata?.rows.map((row) => row.label)).toEqual([

@@ -1,4 +1,4 @@
-// CP-ocp-103 §2.7, §2.8 (ISC 517, Sean's November 15 requirement): when a recipient's turn ends in failure, each
+// CP-ocp-103 §2.7, §2.8 (ISC 517, the maintainer's November 15 requirement): when a recipient's turn ends in failure, each
 // sender with an open task held there, or a message that turn read or left waiting, is told once, in one notice; tasks
 // stay open; a return's sender is not told; a sender whose own last turn failed is told without being woken. A
 // running recipient's provider retry wait shows in session_status and in a send's result, and a failed last turn shows

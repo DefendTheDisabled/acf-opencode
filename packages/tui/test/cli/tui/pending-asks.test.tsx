@@ -239,7 +239,7 @@ test("on: lists the question from outside this view's family and answers it for 
   ])
 })
 
-// Sean's chord (November 8), shipped in ACF's TUI config by CP-105 rather than as a source default: the configured
+// The maintainer's chord (November 8), shipped in ACF's TUI config by CP-105 rather than as a source default: the configured
 // `<leader>p` opens the only pending question, and without that config the same keys do nothing ("none").
 for (const enabled of [true, false])
   test(`${enabled ? "on" : "off"}: the empty pending-asks chord ${enabled ? "shows a notice without typing p" : "keeps native fallthrough"}`, async () => {
