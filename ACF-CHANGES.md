@@ -8,7 +8,9 @@ to it.
 The columns:
 
 - **Default**: *On* works with no configuration; *Off* needs the named key; *Plugin* does nothing until a plugin uses
-  it.
+  it. ACF's [configuration template](acf/config/opencode.example.jsonc) turns on `retry.persistent` and, under
+  `experimental`, `acf_role_profiles`, `subagent_attached_return`, `permission_timeout`, `continue_loop_on_deny` and
+  `interlink`; the other *Off* rows stay off in it.
 - **Departs from upstream**: *Yes* means it changes something upstream OpenCode does by default; the row says what.
 
 ACF adds its own tests and changes some upstream ones. The README's *Platform status* lists the suites run for this
@@ -78,7 +80,7 @@ allowed shell command runs with your user's rights.
 
 | What it does | Default | Departs from upstream | Group |
 |---|---|---|---|
-| **Stored notices.** Notices from the host and plugins (status, reminders) are stored as model input and never start a turn. The switch to stored delivery by default was prompted by one GPT session on ACF's OpenCode 1.x build: while notices were re-added to each request, requests reused only a 37,120-token cached prefix; with notices stored, the next request reused 272,128 of the previous request's 272,255 tokens. | On | **Yes**: every model defaults to stored delivery; per-model `settings.notices.requestOnly: "allow"` restores request-only delivery | V2-10, V2-25, V2-64 |
+| **Stored notices.** Notices from OpenCode and plugins (status lines, reminders, warnings) are stored in the conversation as model input, never start a turn, and appear in every later request in the same place. On primary requests, a plugin's change to the conversation's messages is kept only if the plugin declares it, and text it adds to a single request only is removed before the request is sent, with a warning; the system prompt, tool definitions and compaction, title and generate requests are outside this. The main reason is Anthropic's [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks): on Claude models that use it, each request checks the model's earlier thinking blocks against everything before them, and text present in one request and missing from the next makes the thinking written after it fail that check, so the request can be rejected or the model works from reasoning about content that has since changed. A second reason is OpenAI's prompt cache: in one GPT session on ACF's OpenCode 1.x build, while notices were re-added to each request, requests reused only a 37,120-token cached prefix; with notices stored, the next request reused 272,128 of the previous request's 272,255 tokens. | On | **Yes**: every model defaults to stored delivery; per-model `settings.notices.requestOnly: "allow"` restores request-only delivery | V2-10, V2-25, V2-64 |
 | A configured Anthropic cache TTL is applied to every generated cache marker; cache breakpoints stay before request-only messages. | When configured | No | V2-3, V2-13 |
 | **ChatGPT usage figures.** An experimental API (`experimental.usage.subscription`) returns 5-hour and weekly usage figures for Core's own ChatGPT sign-in, on request. It does not poll in the background or expose the sign-in. | On (API) | No | V2-66 |
 
