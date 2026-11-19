@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 §17.44: errored local tools can carry a row label. Last-local nonterminal still blocks earlier placement; only a provider-executed last tool scans back for a local terminal tool. An errored target plans format:error; echo stripping edits only its local error.message before records. No numbering, API version or export path change. Census 187 JSON cases/937 steps/80 stored rows/17 codes/54 private control groups. Provider request application is Core-only.",
+  "contract": "CP-ocp-097 §17.44: errored local tools can carry a row label. Last-local nonterminal still blocks earlier placement; only a provider-executed last tool scans back for a local terminal tool. An errored target plans format:error; echo stripping edits only its local error.message before records. This test-only pin adds cases for global echo stripping, backward search, final streaming, and emit:false stripping. Census 191 JSON cases/944 steps/84 stored rows/17 codes/54 private control groups. Runtime, API version and export paths are unchanged; provider request application is Core-only.",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -167,7 +167,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
-      "sha256": "d53f5266814cca2af29f3cdd5fe4c351fe7e5af54b3b8a41b972e5d688f13b7d"
+      "sha256": "36afabdce2ed6402f4efc2139c7cca438a01fb05237f3b91589dec4c82162bb9"
     },
     {
       "path": "packages/core/test/acf/context/audit-fixtures.json",
