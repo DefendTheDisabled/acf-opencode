@@ -3,6 +3,10 @@
 # Which commits: a push scans the pushed commits; a first push, a push whose previous commit is unknown, and a manual
 # run scan every commit since the upstream base (ACF_UPSTREAM_BASE; update it at each upstream move); a pull request
 # scans the commits it adds. A deleted branch is skipped. The base must be an ancestor of what is scanned.
+# ACF's history is published as it was made. Its commit messages cite internal records, so the private-material scan
+# of a whole-history range starts after ACF_ACCEPTED_HISTORY, the last commit whose history was audited and accepted
+# for publication as-is; the secret scan still covers everything since the upstream base. Advance the marker only
+# after auditing the commits it adds.
 #
 # What: gitleaks for secrets, and .github/acf/scan-private.py for private material (messages, identities, path
 # names, added lines). Project-specific patterns come from the repository secret ACF_PRIVATE_PATTERNS (one regex per
@@ -24,6 +28,7 @@ permissions:
 
 env:
   ACF_UPSTREAM_BASE: 9bbb8ce18c80f099e0e448775f59d965ead40a21 # OpenCode v2.2.5
+  ACF_ACCEPTED_HISTORY: 9a91fc347fc43b8bb973787f9c4a14b7791be420 # audited 2026-11-18; published as-is
   GITLEAKS_VERSION: 8.30.1
   GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
 
@@ -58,9 +63,18 @@ jobs:
           fi
           has "$ACF_UPSTREAM_BASE" || { echo "::error::upstream base $ACF_UPSTREAM_BASE is not in this repository"; exit 1; }
           git merge-base --is-ancestor "$ACF_UPSTREAM_BASE" "$head" || { echo "::error::$head does not descend from the upstream base"; exit 1; }
+          # Whole-history ranges skip the accepted history for the private-material scan only.
+          private="$range"; private_scope="$scope"
+          if [ "$range" = "${ACF_UPSTREAM_BASE}..${AFTER}" ] && has "$ACF_ACCEPTED_HISTORY" \
+            && git merge-base --is-ancestor "$ACF_ACCEPTED_HISTORY" "$head"; then
+            private="${ACF_ACCEPTED_HISTORY}..${AFTER}"; private_scope="every commit after the accepted history"
+          fi
           echo "ACF_RANGE=$range" >> "$GITHUB_ENV"
           echo "ACF_SCOPE=$scope" >> "$GITHUB_ENV"
-          echo "Scanning $scope: $range ($(git rev-list --count "$range") commits)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "ACF_PRIVATE_RANGE=$private" >> "$GITHUB_ENV"
+          echo "ACF_PRIVATE_SCOPE=$private_scope" >> "$GITHUB_ENV"
+          echo "Secret scan, $scope: $range ($(git rev-list --count "$range") commits)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Private-material scan, $private_scope: $private ($(git rev-list --count "$private") commits)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install gitleaks
         run: |
@@ -80,4 +94,4 @@ jobs:
         run: |
           # Pull request authors publish their own identities; pushes and manual runs check them.
           metadata=""; [ "$EVENT" = "pull_request" ] && metadata="--no-metadata"
-          python3 .github/acf/scan-private.py --range "$ACF_RANGE" $metadata --label "($ACF_SCOPE)"
+          python3 .github/acf/scan-private.py --range "$ACF_PRIVATE_RANGE" $metadata --label "($ACF_PRIVATE_SCOPE)"

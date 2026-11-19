@@ -190,10 +190,12 @@ Use a tagged release of this repository, not the tip of a branch. ACF's plugins 
 they were tested against, and that release is the one to run them with. Release notes list what changed and how it
 was tested.
 
-<!-- RELEASE-NAMING: confirm the version decision before publishing; also the checkout example above. -->
 Releases are named after the upstream OpenCode release they build on, for example `v2.2.5-acf.1` for a first
 release on OpenCode v2.2.5. When ACF moves to a newer upstream release, its changes are re-qualified on the new base:
 some are carried forward and retested, and some are retired because upstream now does the same thing.
+
+ACF's commits are published as they were made, on top of OpenCode's history. Their messages cite ACF's internal
+change proposals and coordination records, which are not all public.
 
 Report problems with ACF's changes here. If a problem also happens in upstream OpenCode, report it upstream:
 <https://github.com/anomalyco/opencode/issues>. Offering ACF's changes upstream is separate from these releases.
