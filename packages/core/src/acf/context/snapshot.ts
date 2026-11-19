@@ -15,7 +15,7 @@ import {
   ContextReadingTable,
   ContextRecordTable,
   ContextSessionTable,
-} from "./sql.js"
+} from "./tables.js"
 
 type DB = Database.Interface["db"]
 type Snapshot = AcfContextTransfer.Snapshot

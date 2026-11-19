@@ -15,7 +15,7 @@ import { SessionSchema } from "../../session/schema.js"
 import { Tool } from "../../tool.js"
 import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkLimits } from "./limits.js"
-import { InterlinkSql } from "./sql.js"
+import { InterlinkSql } from "./tables.js"
 
 export type ID = SessionMessage.ID
 export type SessionID = SessionSchema.ID

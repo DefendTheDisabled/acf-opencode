@@ -20,7 +20,7 @@ import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
-import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
 import { asked, call, configuration, enabled, eventually, execution, party, reply, withDir } from "./harness"
 
 beforeEach(() => {

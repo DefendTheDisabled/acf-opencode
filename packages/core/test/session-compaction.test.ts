@@ -50,7 +50,7 @@ import { DateTime, Deferred, Effect, Fiber, Layer, Logger, Schema, Stream } from
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
-import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { ContextSessionTable } from "@opencode/core/acf/context/tables"
 import { ContextFixture } from "./acf/context/fixture"
 import { drain } from "./lib/clock"
 

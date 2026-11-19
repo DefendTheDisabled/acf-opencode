@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import { eq } from "drizzle-orm"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { SessionMessage } from "@opencode/schema/session-message"
-import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { ContextSessionTable } from "@opencode/core/acf/context/tables"
 import { ContextFixture } from "./fixture"
 import { testEffect } from "../../lib/effect"
 

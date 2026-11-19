@@ -11,7 +11,7 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { HOOK_BUDGETS } from "@opencode/plugin/effect/acf-context"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextStore } from "@opencode/core/acf/context/store"
-import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { ContextSessionTable } from "@opencode/core/acf/context/tables"
 import { ContextFixture } from "./fixture"
 import { testEffect } from "../../lib/effect"
 
