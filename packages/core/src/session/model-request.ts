@@ -12,7 +12,7 @@ import {
   Message,
   SystemPart,
 } from "@opencode/ai/effect"
-import type { StreamOptions } from "@opencode/ai/route"
+import type { HttpMiddleware, StreamOptions } from "@opencode/ai/route"
 import type {
   SessionCompaction,
   SessionCompactionSummary,
@@ -26,7 +26,7 @@ import type {
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { Content } from "@opencode/schema/tool"
-import { Cause, Clock, Context, Effect, Layer, Option, Result, Stream } from "effect"
+import { Cause, Context, Effect, Layer, Option, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
@@ -47,6 +47,7 @@ import { SessionNotice } from "./notice.js"
 import { SessionRefusal } from "./refusal.js"
 import type { SessionMessage } from "./message.js"
 import type { CacheHold } from "../acf/cache-hold/service.js"
+import { CacheHoldCaches } from "../acf/cache-hold/caches.js"
 import type { FloorOutcome, PresentedMessage, Source, Sources } from "@opencode/plugin/effect/acf-context"
 import type { LabelPlan } from "../acf/context/labels.js"
 import { ContextIdentity } from "../acf/context/identity.js"
@@ -69,6 +70,61 @@ const ESTIMATE_ERROR = 0.15
 const WINDOW_HEADROOM = 0.01
 // Never ask for less; only reachable with automatic compaction off, since it keeps the window from filling this far.
 const OUTPUT_TOKEN_MIN = 1_024
+
+type HookScope = {
+  readonly sessionID: SessionSchema.ID
+  readonly agent: Agent.ID
+  readonly model: Model.Ref
+  readonly kind: SessionRequestKind
+}
+
+const url = (request: HttpClientRequest.HttpClientRequest) =>
+  Option.getOrUndefined(HttpClientRequest.toUrl(request))?.toString()
+
+/**
+ * A provider plugin's HTTP hooks around one request. ACF: CP-ocp-116 shares this between real requests and delegation
+ * cache holds; `after` runs on the request the hooks produced, immediately before it is sent.
+ */
+const hookChain =
+  (
+    hooks: PluginHooks.Interface,
+    scope: HookScope,
+    after?: (sent: HttpClientRequest.HttpClientRequest, replaced: boolean) => Effect.Effect<void, Error>,
+  ): HttpMiddleware =>
+  (req, handler) =>
+    Effect.gen(function* () {
+      const request = yield* HttpClientRequest.toWeb(req)
+      const before = yield* hooks.trigger("session", "http.request", { ...scope, request })
+      // A hook that kept the request object cannot have replaced its body, so the original body is sent as is.
+      // Reading it back would hold a second full copy of the request, screenshots included, for the whole call.
+      const sent =
+        before.request === request
+          ? HttpClientRequest.setBody(HttpClientRequest.fromWeb(request), req.body)
+          : before.request.body
+            ? HttpClientRequest.bodyUint8Array(
+                HttpClientRequest.fromWeb(before.request),
+                new Uint8Array(yield* Effect.promise(() => before.request.clone().arrayBuffer())),
+                before.request.headers.get("content-type") ?? undefined,
+              )
+            : HttpClientRequest.fromWeb(before.request)
+      if (after) yield* after(sent, before.request !== request)
+      const res = yield* handler(sent)
+      const response = yield* hooks.trigger("session", "http.response", {
+        ...scope,
+        request: before.request,
+        response: new Response(
+          [204, 205, 304].includes(res.status) ? null : yield* Stream.toReadableStreamEffect(res.stream),
+          { status: res.status, headers: res.headers },
+        ),
+      })
+      return HttpClientResponse.fromWeb(sent, response.response)
+    })
+
+/** ACF: CP-ocp-116. A hold's hook chain: it keeps only the hooks service and the routing scope. */
+const replayChain =
+  (hooks: PluginHooks.Interface, scope: HookScope): CacheHold.Chain =>
+  (check) =>
+    hookChain(hooks, scope, check)
 
 /** Tool errors, plus the user declining a permission or dismissing a question. */
 export type ExecuteError = Tool.Error | Permission.DeclinedError | QuestionTool.CancelledError
@@ -434,44 +490,59 @@ export const layer = Layer.effect(
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
         (yield* hooks.has("session", "http.response", model.ref.providerID))
-      // Holds replay encoded bytes outside context preparation; their discarded replies never enter history.
-      const cacheHold = kind === "primary" && model.ref.providerID === "anthropic" ? input.cacheHold : undefined
+      // ACF: CP-ocp-116. Holds observe eligible primaries as they compile and replay outside context preparation;
+      // their discarded replies never enter history. WebSocket-bound sessions and requests whose model.request hook
+      // moved the endpoint are not held.
+      const bound = input.webSocket === "session" && model.transport === "websocket"
+      const cacheHold =
+        kind === "primary" && !bound && route === base.model.route ? input.cacheHold : undefined
+      const observed: { post?: CacheHoldCaches.Post } = {}
       const http: StreamOptions["http"] = hasHttpHooks
-        ? (req, handler) =>
-            Effect.gen(function* () {
-              const dispatched = cacheHold ? yield* Clock.currentTimeMillis : 0
-              const request = yield* HttpClientRequest.toWeb(req)
-              const before = yield* hooks.trigger("session", "http.request", { ...scope, request })
-              // The hold retains the original encoded body, not a hook's replacement; authentication is fresh at replay.
-              if (cacheHold && http) yield* cacheHold.capture(req, before.request.headers, http, dispatched)
-              // A hook that kept the request object cannot have replaced its body, so the original body is sent as is.
-              // Reading it back would hold a second full copy of the request, screenshots included, for the whole call.
-              const sent =
-                before.request === request
-                  ? HttpClientRequest.setBody(HttpClientRequest.fromWeb(request), req.body)
-                  : before.request.body
-                    ? HttpClientRequest.bodyUint8Array(
-                        HttpClientRequest.fromWeb(before.request),
-                        new Uint8Array(yield* Effect.promise(() => before.request.clone().arrayBuffer())),
-                        before.request.headers.get("content-type") ?? undefined,
+        ? hookChain(
+            hooks,
+            scope,
+            cacheHold
+              ? (sent) => {
+                  // The tap belongs to the observation this request compiled with.
+                  const post = observed.post
+                  return post
+                    ? Effect.sync(() => CacheHoldCaches.tap(post, url(sent))).pipe(
+                        Effect.catchDefect(() =>
+                          Effect.sync(() => {
+                            post.failed = true
+                          }),
+                        ),
                       )
-                    : HttpClientRequest.fromWeb(before.request)
-              const res = yield* handler(sent)
-              const after = yield* hooks.trigger("session", "http.response", {
-                ...scope,
-                request: before.request,
-                response: new Response(
-                  [204, 205, 304].includes(res.status) ? null : yield* Stream.toReadableStreamEffect(res.stream),
-                  { status: res.status, headers: res.headers },
-                ),
-              })
-              return HttpClientResponse.fromWeb(sent, after.response)
+                    : Effect.void
+                }
+              : undefined,
+          )
+        : undefined
+      const stamp = {
+        ref: model.ref,
+        package: model.package,
+        model: model.model.id,
+        route: model.model.route.id,
+        protocol: model.model.route.protocol,
+        transport: model.model.route.transport.id,
+        baseURL: model.model.route.endpoint.baseURL,
+      }
+      const observe: StreamOptions["observe"] = cacheHold
+        ? (compiled) => {
+            const post: CacheHoldCaches.Post | undefined = hasHttpHooks ? { failed: false } : undefined
+            observed.post = post
+            cacheHold.observe({
+              compiled,
+              stamp,
+              agent: input.agent,
+              ...(post ? { hooks: { chain: replayChain(hooks, scope), post } } : {}),
             })
+          }
         : undefined
       // HTTP hooks wrap every HTTP request, including the WebSocket fallback path. The route decides
       // which transport actually carries the request, so both hook families are always offered.
       const webSocket =
-        input.webSocket === "session" && model.transport === "websocket"
+        bound
           ? transport.bind(
               session.id,
               {
@@ -509,7 +580,7 @@ export const layer = Layer.effect(
               },
             }
           : {}),
-        options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
+        options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}), ...(observe ? { observe } : {}) },
         retry: (event: Parameters<Prepared["retry"]>[0]) =>
           hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
         // Permission.assert and the question tool throw declines as defects so tools cannot

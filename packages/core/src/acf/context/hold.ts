@@ -14,7 +14,7 @@ export const acquire = Effect.fn("ContextHold.acquire")(function* (
   const epoch = holds.epoch(sessionID)
   const current = { attempt: initial, refreshed: false }
   const attempt: CacheHold.Attempt | undefined = initial && {
-    capture: (...args) => Effect.suspend(() => current.attempt?.capture(...args) ?? Effect.void),
+    observe: (input) => current.attempt?.observe(input),
     accept: (...args) => Effect.suspend(() => current.attempt?.accept(...args) ?? Effect.succeed(false)),
     close: Effect.suspend(() => current.attempt?.close ?? Effect.void),
   }

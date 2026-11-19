@@ -49,6 +49,8 @@ export function migrateAgent(info: ConfigAgentV1.Info) {
       steps: info.steps,
       disabled: info.disable,
       permissions: permissions(info.permission),
+      // ACF: CP-ocp-116
+      cache_hold: info.cache_hold,
     }),
   )
 }

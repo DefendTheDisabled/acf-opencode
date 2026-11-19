@@ -172,6 +172,14 @@ export function normalize(input: unknown): Result {
     diagnostics,
     decodeEncoded,
   )
+  // ACF: CP-ocp-116. The agent schema reads an invalid cache_hold as false; report it here.
+  for (const [id, item] of Object.entries(isRecord(input.agents) ? input.agents : {}))
+    if (isRecord(item) && item.cache_hold !== undefined && typeof item.cache_hold !== "boolean")
+      diagnostics.push({
+        kind: "invalid",
+        path: ["agents", id, "cache_hold"],
+        message: "cache_hold must be true or false; holding is off for this agent",
+      })
   for (const [id, item] of Object.entries(isRecord(input.agents) ? input.agents : {})) {
     if (!isRecord(item) || !Object.hasOwn(item, "model_permissions")) continue
     const rules = decodeEncoded(

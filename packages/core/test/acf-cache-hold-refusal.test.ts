@@ -2,7 +2,6 @@
 import { describe, expect } from "bun:test"
 import { Message, SystemPart, ToolDefinition } from "@opencode/ai"
 import { LLMClient } from "@opencode/ai/route"
-import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { CacheHoldReplay } from "@opencode/core/acf/cache-hold/replay"
 import { Bus } from "@opencode/core/bus"
 import { Job } from "@opencode/core/job"
@@ -25,7 +24,7 @@ describe("refuse-policy delegation cache holds (CP-ocp-082 M1)", () => {
     it.effect(`${requestOnly}: three holds leave history, hooks and the next real request unchanged`, () =>
       Effect.gen(function* () {
         const current = yield* setup
-        const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true }).pipe(
+        const holds = yield* current.make().pipe(
           Effect.provide(current.response("end_turn", full)),
         )
         const sessions = yield* Session.Service
@@ -172,9 +171,9 @@ describe("refuse-policy delegation cache holds (CP-ocp-082 M1)", () => {
       )
       expect(yield* attempt.accept(true, result.usage)).toBe(true)
       const capture = current.holds.get(current.root.id)
-      expect(capture?.request.body._tag).toBe("Uint8Array")
-      if (capture?.request.body._tag === "Uint8Array")
-        expect(new TextDecoder().decode(capture.request.body.body)).not.toContain("undeclared request-only addition")
+      expect(capture).toBeDefined()
+      if (capture)
+        expect(new TextDecoder().decode(capture.body)).not.toContain("undeclared request-only addition")
       yield* TestClock.adjust(0)
       expect(toasts).toContainEqual(expect.objectContaining({ title: "Request-only content" }))
       expect(JSON.stringify(yield* TestConsole.logLines)).toContain("request-only changes undone")

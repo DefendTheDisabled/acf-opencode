@@ -55,7 +55,7 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   // Json still admits every config-file value; the policy owner validates its shape.
   cache_hold: Schema.Json.pipe(optional).annotate({
     description:
-      "Delegation cache hold: { enabled, interval_seconds, max_holds }. Defaults off, 3000 seconds and 3 holds per wait; max_holds 1–8. Invalid values disable the feature and log without rejecting config.",
+      "Delegation cache keep-alive: while an agent waits on a subagent, re-send its last eligible request on routes with explicit cache markers so the provider's prompt cache stays warm. Each hold is a real request and may miss. { enabled, interval_seconds, max_holds, providers }. enabled is the default for every agent (agents.<name>.cache_hold overrides it); defaults off, 3000 seconds and 3 holds per wait; max_holds 1–8. Once enabled, Anthropic's API qualifies; providers.<id>.enabled turns other providers on (or anthropic off) and providers.<id>.interval_seconds overrides the interval. Caches without explicit markers are not held yet. Invalid values disable the affected part and log without rejecting config.",
   }),
   fast_models: Schema.Array(Schema.String).pipe(optional).annotate({
     description:

@@ -1,4 +1,5 @@
-import { Cause, Context, Effect, Layer, Option, Schema, Stream } from "effect"
+import { Cause, Clock, Context, Effect, Layer, Option, Schema, Stream } from "effect"
+import { HttpClientRequest } from "effect/http"
 import { Auth } from "./auth.js"
 import { Endpoint, type EndpointPatch } from "./endpoint.js"
 import { RequestExecutor } from "./executor.js"
@@ -176,6 +177,23 @@ export interface Interface {
 export interface StreamOptions {
   readonly http?: HttpMiddleware
   readonly webSocket?: WebSocketChannelExecutor
+  /**
+   * ACF: CP-ocp-116. Called synchronously once a request has compiled and its transport is prepared, before it is
+   * sent. It receives the request as compiled, never the authenticated prepared request; a throw is ignored.
+   */
+  readonly observe?: (compiled: CompiledRequest) => void
+}
+
+/** ACF: CP-ocp-116. What `StreamOptions.observe` receives. */
+export interface CompiledRequest {
+  readonly request: LLMRequest
+  readonly route: AnyRoute
+  /** The provider-format body before any configured overlay. */
+  readonly body: unknown
+  /** The URL an HTTP transport prepared, when the prepared request is HTTP. */
+  readonly url: string | undefined
+  /** The fiber's clock when the request compiled. */
+  readonly now: number
 }
 
 export interface StreamMethod {
@@ -598,6 +616,19 @@ const compile = Effect.fn("LLM.compile")(function* (request: LLMRequest, options
 
   const body = yield* route.body.from(resolved)
   const prepared = yield* route.prepareTransport(body, resolved, options)
+  // ACF: CP-ocp-116. Observe the compiled request; a throwing observer cannot fail or delay the request.
+  const observe = options?.observe
+  if (observe) {
+    const now = yield* Clock.currentTimeMillis
+    const http = ProviderShared.isRecord(prepared) ? prepared.request : undefined
+    // The full URL, query included: a request built from a web request keeps its query separately.
+    const url = HttpClientRequest.isHttpClientRequest(http)
+      ? Option.getOrUndefined(HttpClientRequest.toUrl(http))?.toString()
+      : undefined
+    yield* Effect.sync(() => observe({ request: resolved, route, body, url, now })).pipe(
+      Effect.catchDefect(() => Effect.void),
+    )
+  }
 
   return {
     request: resolved,

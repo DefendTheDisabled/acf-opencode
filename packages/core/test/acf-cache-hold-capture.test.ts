@@ -1,175 +1,424 @@
 import { describe, expect } from "bun:test"
-import { Message, SystemPart, ToolDefinition } from "@opencode/ai"
+import { HttpOptions, LLMRequest, Message, SystemPart, ToolDefinition } from "@opencode/ai/effect"
 import { LLMClient } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { CacheHoldPool } from "@opencode/core/acf/cache-hold/pool"
+import { Agent as AgentService } from "@opencode/core/agent"
 import { Job } from "@opencode/core/job"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionStep } from "@opencode/core/session/runner/step"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Agent } from "@opencode/schema/agent"
-import { Effect, Layer } from "effect"
-import { HttpClientRequest } from "effect/http"
+import { Effect, Exit, Layer } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
 import {
-  authenticated,
+  body,
+  catalog,
+  catalogLayer,
   credential,
+  holds,
+  hour,
   measured,
-  middleware,
   model,
+  observation,
   outputs,
-  placeholder,
-  raw,
   setup,
 } from "./fixture/cache-hold"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
 const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
+const enabled = { ...CacheHold.defaults, enabled: true }
+const session = Session.ID.make("ses_hold_observe")
 
-describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
+/** Observe once and accept with measured usage: whether the request was installed. */
+const held = (
+  service: CacheHold.Interface,
+  input: CacheHold.Observation = observation(),
+  id: Session.ID = session,
+) =>
+  Effect.gen(function* () {
+    const attempt = yield* service.acquire(id)
+    if (!attempt) return yield* Effect.die("missing attempt")
+    attempt.observe(input)
+    return yield* attempt.accept(true, measured)
+  })
+
+const withHeaders = (headers: Record<string, string>) =>
+  new LLMRequest({
+    model: model("api").model,
+    system: [],
+    messages: [],
+    tools: [],
+    http: new HttpOptions({ headers }),
+  })
+
+describe("cache-hold observation boundaries (CP-ocp-116)", () => {
   for (const automatic of [false, true])
-    it.effect(`explicit-hour body is capturable only without root automatic caching: ${automatic}`, () =>
+    it.effect(`a one-hour body is a candidate only without a top-level automatic marker: ${automatic}`, () =>
       Effect.gen(function* () {
-        const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
-        const session = Session.ID.make("ses_hold_automatic")
-        const control = { type: "ephemeral", ttl: "1h" }
-        const bytes = new TextEncoder().encode(
-          JSON.stringify({
-            messages: [{ role: "user", content: [{ type: "text", text: "prefix", cache_control: control }] }],
-            ...(automatic ? { cache_control: control } : {}),
-          }),
-        )
-        const attempt = yield* holds.acquire(session)
+        const service = yield* holds()
+        const attempt = yield* service.acquire(session)
         if (!attempt) return yield* Effect.die("missing attempt")
-        yield* attempt.capture(
-          HttpClientRequest.bodyUint8Array(raw, bytes, "application/json"),
-          authenticated,
-          middleware,
-          0,
-        )
-        expect(holds.stats().pending).toBe(automatic ? 0 : 1)
+        attempt.observe(observation({ body: { ...body(), ...(automatic ? { cache_control: hour } : {}) } }))
+        expect(service.stats().pending).toBe(automatic ? 0 : 1)
         expect(yield* attempt.accept(true, measured)).toBe(!automatic)
-        expect(holds.get(session) !== undefined).toBe(!automatic)
-        expect(holds.status().circuit).toBe(false)
+        expect(service.status().circuit).toBe(false)
       }),
     )
 
-  it.effect("a changed credential must become a bearer, never an absent or Basic credential", () =>
-    Effect.gen(function* () {
-      const current = yield* setup
-      for (const authorization of [undefined, "Basic invented-value"]) {
-        const attempt = yield* current.holds.acquire(current.root.id)
-        if (!attempt) return yield* Effect.die("missing attempt")
-        yield* attempt.capture(raw, new Headers(authorization ? { authorization } : {}), middleware, 0)
-        expect(current.holds.stats().pending).toBe(0)
-        expect(yield* attempt.accept(true, measured)).toBe(false)
-      }
-    }),
-  )
-
+  // Tests 1 and 3: every Anthropic route class is observed before authentication; the capture is plain data.
   for (const route of ["plugin", "api", "bearer", "foreign"] as const)
-    it.effect(`retains only the rewritten placeholder route: ${route}`, () =>
+    it.effect(`observes the compiled request before authentication and keeps no credential: ${route}`, () =>
       Effect.gen(function* () {
         const current = yield* setup
+        const selected = model(route)
+        current.catalog.entries = catalog(selected).entries
         const attempt = yield* current.holds.acquire(current.root.id)
-        expect(attempt).toBeDefined()
-        if (!attempt) return
-        const prepared = yield* current.prepare(attempt, model(route))
+        if (!attempt) return yield* Effect.die("missing attempt")
+        const prepared = yield* current.prepare(attempt, selected)
         const generated = yield* LLMClient.generate(prepared.request, prepared.options).pipe(
           Effect.provide(current.response()),
         )
-        expect(current.holds.stats()).toEqual({ captures: 0, pending: route === "plugin" ? 1 : 0 })
-        expect(yield* attempt.accept(true, generated.usage)).toBe(route === "plugin")
+        // `foreign` has no providers entry, so it is not a candidate (the provider axis, §3.5).
+        const candidate = route !== "foreign"
+        expect(current.holds.stats()).toEqual({ captures: 0, pending: candidate ? 1 : 0 })
+        expect(yield* attempt.accept(true, generated.usage)).toBe(candidate)
         const capture = current.holds.get(current.root.id)
-        expect(capture !== undefined).toBe(route === "plugin")
+        expect(capture !== undefined).toBe(candidate)
         if (capture) {
-          expect(capture.request.headers["x-api-key"]).toBe(placeholder)
-          expect(capture.request.headers.authorization).toBeUndefined()
-          expect(capture.request.body._tag).toBe("Uint8Array")
-          if (capture.request.body._tag === "Uint8Array")
-            expect(new TextDecoder().decode(capture.request.body.body)).toBe(current.originals[0])
+          // The kept bytes are the body the transport encoded, before the plugin's hook changed it.
+          expect(new TextDecoder().decode(capture.body)).toBe(current.inputs[0]?.body)
           expect(capture.expected).toBe(120)
           expect(capture.dispatched).toBe(0)
-          expect(JSON.stringify(capture)).not.toContain(credential)
+          expect(capture.provider).toBe("anthropic")
+          expect(capture.stamp).toEqual({
+            ref: selected.ref,
+            package: selected.package,
+            model: "claude-opus-5-5",
+            route: selected.model.route.id,
+            protocol: "anthropic-messages",
+            transport: "http-json",
+            baseURL: "https://anthropic.test/v1/",
+          })
+          // Plain data: no model, route, transport or authentication object; the only function is the hook chain.
+          for (const [key, value] of Object.entries(capture))
+            expect(typeof value === "function" ? key : "data").toBe(key === "chain" ? "chain" : "data")
+          expect(Object.keys(capture.settings)).not.toContain("model")
+          const text = JSON.stringify(capture, (_key, value) => (value instanceof Uint8Array ? "bytes" : value))
+          for (const secret of [credential, "invented-api-key", "invented-configured-bearer"])
+            expect(text).not.toContain(secret)
+          expect(new TextDecoder().decode(capture.body)).not.toMatch(/invented-/)
         }
-        expect(JSON.stringify(yield* TestConsole.logLines)).not.toContain(credential)
-        expect(JSON.stringify(yield* TestConsole.logLines)).not.toContain("invented-api-key")
-        expect(JSON.stringify(yield* TestConsole.logLines)).not.toContain("invented-configured-bearer")
+        const logs = JSON.stringify(yield* TestConsole.logLines)
+        for (const secret of [credential, "invented-api-key", "invented-configured-bearer"])
+          expect(logs).not.toContain(secret)
       }),
     )
 
-  for (const fixture of [
-    { name: "single bearer placeholder", headers: { authorization: `Bearer ${placeholder}` }, eligible: true },
-    {
-      name: "mixed placeholder bearer and real key",
-      headers: { authorization: `Bearer ${placeholder}`, "x-api-key": "invented-real-key" },
-      eligible: false,
-    },
-    {
-      name: "mixed placeholder key and configured bearer",
-      headers: { authorization: "Bearer invented-real-bearer", "x-api-key": placeholder },
-      eligible: false,
-    },
+  // Test 4: configured credential fields are never kept.
+  for (const name of [
+    "Authorization",
+    "proxy-authorization",
+    "X-API-Key",
+    "api-key",
+    "x-goog-api-key",
+    "x-amz-security-token",
+    "cf-aig-authorization",
+    "Cookie",
   ])
-    it.effect(`single-credential provenance (M1): ${fixture.name}`, () =>
+    it.effect(`a configured credential header is not kept: ${name}`, () =>
       Effect.gen(function* () {
-        const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
-        const session = Session.ID.make("ses_hold_mixed_credentials")
-        const attempt = yield* holds.acquire(session)
-        expect(attempt).toBeDefined()
-        if (!attempt) return
-        const request = HttpClientRequest.removeHeader(raw, "x-api-key").pipe(
-          HttpClientRequest.setHeaders(fixture.headers),
+        const service = yield* holds()
+        expect(yield* held(service, observation({ request: withHeaders({ [name]: "invented-configured" }) }))).toBe(
+          false,
         )
-        yield* attempt.capture(request, authenticated, middleware, 0)
-        expect(holds.stats().pending).toBe(fixture.eligible ? 1 : 0)
-        expect(yield* attempt.accept(true, measured)).toBe(fixture.eligible)
-        expect(holds.get(session) !== undefined).toBe(fixture.eligible)
-        expect(JSON.stringify(yield* TestConsole.logLines)).not.toMatch(/invented-real-(?:key|bearer)/)
       }),
     )
 
+  it.effect("credential query fields and URL user information are not kept; lookalikes are", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      for (const query of ["key", "API_KEY", "apikey", "token", "access_token", "sig"]) {
+        const request = new LLMRequest({
+          model: model("api").model,
+          system: [],
+          messages: [],
+          tools: [],
+          http: new HttpOptions({ query: { [query]: "invented" } }),
+        })
+        expect(yield* held(service, observation({ request }))).toBe(false)
+        expect(
+          yield* held(service, observation({ url: `https://anthropic.test/v1/messages?${query}=invented` })),
+        ).toBe(false)
+      }
+      expect(yield* held(service, observation({ url: "https://user:invented@anthropic.test/v1/messages" }))).toBe(false)
+      expect(yield* held(service, observation({ url: "https://anthropic.test/v1/messages?keyword=1&beta=true" }))).toBe(
+        true,
+      )
+      expect(yield* held(service, observation({ request: withHeaders({ "x-authorization-mode": "plain" }) }))).toBe(
+        true,
+      )
+    }),
+  )
+
+  it.effect("a hook that sends the real request to a token URL leaves it unchanged and arms nothing", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      yield* current.hooks.register("session", "http.request", (event) =>
+        Effect.gen(function* () {
+          const url = new URL(event.request.url)
+          url.searchParams.set("token", "invented-hook-token")
+          const text = yield* Effect.promise(() => event.request.clone().text())
+          event.request = new Request(url.toString(), {
+            method: event.request.method,
+            headers: new Headers(event.request.headers),
+            body: text,
+          })
+        }),
+      )
+      const attempt = yield* current.holds.acquire(current.root.id)
+      if (!attempt) return yield* Effect.die("missing attempt")
+      const prepared = yield* current.prepare(attempt)
+      const generated = yield* LLMClient.generate(prepared.request, prepared.options).pipe(
+        Effect.provide(current.response()),
+      )
+      expect(current.sent).toHaveLength(1)
+      expect(yield* attempt.accept(true, generated.usage)).toBe(false)
+      expect(current.holds.get(current.root.id)).toBeUndefined()
+      expect(JSON.stringify(yield* TestConsole.logLines)).not.toContain("invented-hook-token")
+    }),
+  )
+
+  // Test 6: marker lifetimes against the interval in force (strictly greater).
   for (const fixture of [
-    {
-      name: "accepted",
-      finish: "end_turn",
-      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
-      accepted: true,
-    },
-    {
-      name: "refused",
-      finish: "refusal",
-      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
-      accepted: false,
-    },
-    {
-      name: "unknown finish",
-      finish: "future-stop",
-      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
-      accepted: false,
-    },
-    {
-      name: "missing finish",
-      finish: null,
-      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
-      accepted: false,
-    },
+    { name: "one hour at 3000 s", markers: [hour], interval: 3_000, held: true },
+    { name: "one hour at 3600 s", markers: [hour], interval: 3_600, held: false },
+    { name: "absent TTL at 3000 s", markers: [{ type: "ephemeral" }], interval: 3_000, held: false },
+    { name: "five minutes at 3000 s", markers: [{ type: "ephemeral", ttl: "5m" }], interval: 3_000, held: false },
+    { name: "absent TTL at 300 s", markers: [{ type: "ephemeral" }], interval: 300, held: false },
+    { name: "five minutes at 300 s", markers: [{ type: "ephemeral", ttl: "5m" }], interval: 300, held: false },
+    { name: "absent TTL at 240 s", markers: [{ type: "ephemeral" }], interval: 240, held: true },
+    { name: "five minutes at 240 s", markers: [{ type: "ephemeral", ttl: "5m" }], interval: 240, held: true },
+    { name: "mixed hour and five minutes at 3000 s", markers: [hour, { type: "ephemeral", ttl: "5m" }], interval: 3_000, held: false },
+    { name: "no marker", markers: [undefined], interval: 3_000, held: false },
+    { name: "unparseable lifetime", markers: [{ type: "ephemeral", ttl: "an hour" }], interval: 3_000, held: false },
+    { name: "wrong marker type", markers: [{ type: "persistent", ttl: "1h" }], interval: 3_000, held: false },
+  ])
+    it.effect(`qualification: ${fixture.name}`, () =>
+      Effect.gen(function* () {
+        const service = yield* holds({ ...enabled, interval: fixture.interval * 1_000 })
+        const content = fixture.markers.map((control, index) => ({
+          type: "text",
+          text: `block ${index}`,
+          ...(control === undefined ? {} : { cache_control: control }),
+        }))
+        expect(
+          yield* held(service, observation({ body: { ...body(), messages: [{ role: "user", content }] } })),
+        ).toBe(fixture.held)
+      }),
+    )
+
+  it.effect("a marker outside a real cache slot is a decoy", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      const decoy = {
+        ...body(undefined),
+        messages: [{ role: "user", cache_control: hour, content: [{ type: "text", text: "x", metadata: { cache_control: hour } }] }],
+      }
+      expect(yield* held(service, observation({ body: decoy }))).toBe(false)
+      // System and tool slots are real ones.
+      expect(
+        yield* held(
+          service,
+          observation({ body: { ...body(undefined), system: [{ type: "text", text: "s", cache_control: hour }] } }),
+        ),
+      ).toBe(true)
+      expect(
+        yield* held(
+          service,
+          observation({ body: { ...body(undefined), tools: [{ name: "t", input_schema: {}, cache_control: hour }] } }),
+        ),
+      ).toBe(true)
+    }),
+  )
+
+  // Test 7: allowed fields, declined fields and overlays.
+  for (const fixture of [
+    { name: "container", extra: { container: "invented" } },
+    { name: "container: null", extra: { container: null } },
+    { name: "mcp_servers", extra: { mcp_servers: [] } },
+    { name: "server tool", extra: { tools: [{ type: "web_search_20250305", name: "web_search" }] } },
+    { name: "unknown field", extra: { betas_unknown: true } },
+  ])
+    it.effect(`declined or unknown field is not held: ${fixture.name}`, () =>
+      Effect.gen(function* () {
+        const service = yield* holds()
+        expect(yield* held(service, observation({ body: { ...body(), ...fixture.extra } }))).toBe(false)
+      }),
+    )
+
+  it.effect("an overlay is judged merged: mcp_servers or an unknown key declines, a protected key is never overlaid", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      const overlaid = (overlay: Record<string, unknown>) =>
+        new LLMRequest({
+          model: model("api").model,
+          system: [],
+          messages: [],
+          tools: [],
+          http: new HttpOptions({ body: overlay }),
+        })
+      expect(yield* held(service, observation({ request: overlaid({ mcp_servers: [] }) }))).toBe(false)
+      expect(yield* held(service, observation({ request: overlaid({ unknown_flag: true }) }))).toBe(false)
+      expect(yield* held(service, observation({ request: overlaid({ system: "replaced" }) }))).toBe(false)
+      expect(yield* held(service, observation({ request: overlaid({ temperature: 0.2 }) }))).toBe(true)
+      // An overlay key whose value is undefined is not sent, so it is not judged.
+      expect(yield* held(service, observation({ request: overlaid({ mcp_servers: undefined }) }))).toBe(true)
+    }),
+  )
+
+  // Test 10: exclusions.
+  it.effect("non-HTTP-JSON transports and requests without an HTTP URL are never observed as candidates", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      const base = observation()
+      for (const id of ["ai-sdk", "open-responses-channel", "websocket"]) {
+        const route = { ...base.compiled.route, transport: { ...base.compiled.route.transport, id } }
+        expect(yield* held(service, { ...base, compiled: { ...base.compiled, route } })).toBe(false)
+      }
+      expect(yield* held(service, { ...base, compiled: { ...base.compiled, url: undefined } })).toBe(false)
+      expect(yield* held(service, base)).toBe(true)
+    }),
+  )
+
+  it.effect("the feature-off path, auxiliary kinds and WebSocket-bound sessions set no observer", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const off = yield* current.prepare(undefined)
+      expect(off.options.observe).toBeUndefined()
+      const attempt = yield* current.holds.acquire(current.root.id)
+      const on = yield* current.prepare(attempt)
+      expect(on.options.observe).toBeDefined()
+      const bound = yield* current.requests.primary({
+        session: current.root,
+        agent: Agent.ID.make("build"),
+        model: { ...model(), transport: "websocket" as const },
+        system: [SystemPart.make("stable agent")],
+        messages: [Message.user("first user")],
+        cacheHold: attempt,
+        webSocket: "session",
+      })
+      expect(bound.options.observe).toBeUndefined()
+    }),
+  )
+
+  it.effect("a model.request hook that moves the endpoint is never observed (E18)", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      yield* current.hooks.register("session", "model.request", (event) =>
+        Effect.sync(() => {
+          event.baseURL = "https://moved.test/v1/"
+        }),
+      )
+      const attempt = yield* current.holds.acquire(current.root.id)
+      const prepared = yield* current.prepare(attempt)
+      expect(prepared.options.observe).toBeUndefined()
+    }),
+  )
+
+  // Test 11: the observer and the delegate.
+  it.effect("each observation replaces the last; a later ineligible observation leaves nothing", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      const attempt = yield* service.acquire(session)
+      if (!attempt) return yield* Effect.die("missing attempt")
+      attempt.observe(observation())
+      expect(service.stats().pending).toBe(1)
+      attempt.observe(observation({ body: body({ type: "ephemeral", ttl: "5m" }) }))
+      expect(service.stats().pending).toBe(0)
+      expect(yield* attempt.accept(true, measured)).toBe(false)
+    }),
+  )
+
+  it.effect("the body is kept by reference and encoded only at acceptance", () =>
+    Effect.gen(function* () {
+      const pool = CacheHoldPool.make()
+      const service = yield* holds(enabled, undefined, pool)
+      const attempt = yield* service.acquire(session)
+      if (!attempt) return yield* Effect.die("missing attempt")
+      const value = body()
+      attempt.observe(observation({ body: value }))
+      expect(pool.used()).toBe(0)
+      value.messages[0]!.content[0]!.text = "changed before acceptance"
+      expect(yield* attempt.accept(true, measured)).toBe(true)
+      expect(new TextDecoder().decode(service.get(session)?.body)).toContain("changed before acceptance")
+      expect(pool.used()).toBeGreaterThan(0)
+    }),
+  )
+
+  it.effect("an observation through a stale attempt records nothing; the current attempt records normally", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      const older = yield* service.acquire(session)
+      const latest = yield* service.acquire(session)
+      if (!older || !latest) return yield* Effect.die("missing attempts")
+      older.observe(observation())
+      expect(service.stats().pending).toBe(0)
+      expect(yield* older.accept(true, measured)).toBe(false)
+      latest.observe(observation())
+      expect(service.stats().pending).toBe(1)
+      expect(yield* latest.accept(true, measured)).toBe(true)
+    }),
+  )
+
+  it.effect("on a plugin route a missing or failed post-hook URL is not holdable", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      const chain: CacheHold.Chain = (check) => (request, handler) =>
+        check(request, false).pipe(Effect.andThen(handler(request)))
+      const url = "https://anthropic.test/v1/messages"
+      for (const fixture of [
+        { post: { failed: false }, held: false },
+        { post: { failed: true }, held: false },
+        { post: { url, failed: true }, held: false },
+        { post: { url, failed: false }, held: true },
+      ])
+        expect(yield* held(service, observation({ hooks: { chain, post: fixture.post } }))).toBe(fixture.held)
+    }),
+  )
+
+  it.effect("a selection refusal at acceptance makes the capture not holdable and does not fail acceptance", () =>
+    Effect.gen(function* () {
+      const agents = Layer.mock(AgentService.Service, {
+        list: () => Effect.succeed([Agent.Info.default(Agent.ID.make("build"))]),
+        select: () => Effect.die(new Error("incompatible profile generation")),
+      })
+      const service = yield* CacheHold.make(enabled).pipe(
+        Effect.provide(catalogLayer(catalog(model("api")))),
+        Effect.provide(agents),
+      )
+      const attempt = yield* service.acquire(session)
+      if (!attempt) return yield* Effect.die("missing attempt")
+      attempt.observe(observation())
+      expect(service.stats().pending).toBe(1)
+      const exit = yield* attempt.accept(true, measured).pipe(Effect.exit)
+      expect(Exit.isSuccess(exit) && exit.value).toBe(false)
+      expect(service.get(session)).toBeUndefined()
+    }),
+  )
+
+  // Kept from CP-ocp-082: the accepted-response gate, ordering, tokens and scopes.
+  for (const fixture of [
+    { name: "accepted", finish: "end_turn", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: true },
+    { name: "refused", finish: "refusal", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: false },
+    { name: "unknown finish", finish: "future-stop", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: false },
+    { name: "missing finish", finish: null, usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, accepted: false },
     { name: "absent cache usage", finish: "end_turn", usage: {}, accepted: false },
     { name: "one absent counter", finish: "end_turn", usage: { cache_read_input_tokens: 100 }, accepted: false },
-    {
-      name: "measured zero",
-      finish: "end_turn",
-      usage: { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-      accepted: false,
-    },
-    {
-      name: "HTTP failure",
-      finish: "end_turn",
-      usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
-      status: 503,
-      accepted: false,
-    },
+    { name: "measured zero", finish: "end_turn", usage: { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, accepted: false },
+    { name: "HTTP failure", finish: "end_turn", usage: { cache_read_input_tokens: 100, cache_creation_input_tokens: 20 }, status: 503, accepted: false },
   ])
     it.effect(`accepted-response boundary: ${fixture.name}`, () =>
       Effect.gen(function* () {
@@ -248,47 +497,47 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
 
   it.effect("context epochs, supersession, consumed candidates, and overlapping tokens are independent", () =>
     Effect.gen(function* () {
-      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
-      const session = Session.ID.make("ses_hold_tokens")
-      const first = yield* holds.acquire(session)
-      if (!first) return
-      yield* first.capture(raw, authenticated, middleware, 10)
+      const service = yield* holds()
+      const id = Session.ID.make("ses_hold_tokens")
+      const first = yield* service.acquire(id)
+      if (!first) return yield* Effect.die("missing attempt")
+      first.observe(observation({ now: 10 }))
       expect(yield* first.accept(true, measured)).toBe(true)
       expect(yield* first.accept(true, measured)).toBe(false)
-      const second = yield* holds.acquire(session)
-      if (!second) return
-      expect(holds.get(session)).toBeUndefined()
-      yield* holds.invalidate(session)
-      yield* second.capture(raw, authenticated, middleware, 20)
-      expect(holds.stats().pending).toBe(0)
+      const second = yield* service.acquire(id)
+      if (!second) return yield* Effect.die("missing attempt")
+      expect(service.get(id)).toBeUndefined()
+      yield* service.invalidate(id)
+      second.observe(observation({ now: 20 }))
+      expect(service.stats().pending).toBe(0)
       expect(yield* second.accept(true, measured)).toBe(false)
-      const third = yield* holds.acquire(session)
-      if (!third) return
-      yield* third.capture(raw, authenticated, middleware, 30)
-      yield* holds.invalidate(session)
+      const third = yield* service.acquire(id)
+      if (!third) return yield* Effect.die("missing attempt")
+      third.observe(observation({ now: 30 }))
+      yield* service.invalidate(id)
       expect(yield* third.accept(true, measured)).toBe(false)
-      const older = yield* holds.acquire(session)
-      const latest = yield* holds.acquire(session)
-      if (!older || !latest) return
-      expect(holds.outstanding(session)).toBe(2)
-      yield* older.capture(raw, authenticated, middleware, 40)
-      expect(holds.stats().pending).toBe(0)
+      const older = yield* service.acquire(id)
+      const latest = yield* service.acquire(id)
+      if (!older || !latest) return yield* Effect.die("missing attempts")
+      expect(service.outstanding(id)).toBe(2)
+      older.observe(observation({ now: 40 }))
+      expect(service.stats().pending).toBe(0)
       yield* older.close
-      expect(holds.outstanding(session)).toBe(1)
-      yield* latest.capture(raw, authenticated, middleware, 50)
+      expect(service.outstanding(id)).toBe(1)
+      latest.observe(observation({ now: 50 }))
       expect(yield* latest.accept(true, measured)).toBe(true)
-      expect(holds.get(session)?.dispatched).toBe(50)
+      expect(service.get(id)?.dispatched).toBe(50)
       // A newer ineligible attempt releases the old capture even though it installs nothing.
-      const ineligible = yield* holds.acquire(session)
-      if (!ineligible) return
+      const ineligible = yield* service.acquire(id)
+      if (!ineligible) return yield* Effect.die("missing attempt")
       expect(yield* ineligible.accept(true, measured)).toBe(false)
-      expect(holds.get(session)).toBeUndefined()
+      expect(service.get(id)).toBeUndefined()
     }),
   )
 
-  it.effect("off retains nothing; auxiliary requests never capture", () =>
+  it.effect("off retains nothing; auxiliary requests never observe", () =>
     Effect.gen(function* () {
-      const off = yield* CacheHold.make()
+      const off = yield* holds(CacheHold.defaults)
       const current = yield* setup
       expect(yield* off.acquire(current.root.id)).toBeUndefined()
       for (const name of ["generate", "compaction", "title"] as const)
@@ -313,6 +562,7 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
           },
           cacheHold: attempt,
         })
+        expect(prepared.options.observe).toBeUndefined()
         yield* LLMClient.generate(prepared.request, prepared.options).pipe(Effect.provide(current.response()))
         expect(current.holds.stats().pending).toBe(0)
       }
@@ -322,23 +572,24 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
     }),
   )
 
-  it.effect("missing HTTP hooks fail closed even with a one-hour body", () =>
+  it.effect("without plugin hooks an API-key route is observed and arms (formerly declined)", () =>
     Effect.gen(function* () {
       const current = yield* setup
       yield* current.httpHook.dispose
+      current.catalog.entries = catalog(model("api")).entries
       const attempt = yield* current.holds.acquire(current.root.id)
-      if (!attempt) return
-      const prepared = yield* current.prepare(attempt)
+      if (!attempt) return yield* Effect.die("missing attempt")
+      const prepared = yield* current.prepare(attempt, model("api"))
       expect(prepared.options.http).toBeUndefined()
       const generated = yield* LLMClient.generate(prepared.request, prepared.options).pipe(
         Effect.provide(current.response()),
       )
-      expect(yield* attempt.accept(true, generated.usage)).toBe(false)
-      expect(current.holds.stats()).toEqual({ captures: 0, pending: 0 })
+      expect(yield* attempt.accept(true, generated.usage)).toBe(true)
+      expect(current.holds.get(current.root.id)?.chain).toBeUndefined()
     }),
   )
 
-  it.effect("an interrupted attempt clears its pending bytes in its own scope", () =>
+  it.effect("an interrupted attempt clears its pending observation in its own scope", () =>
     Effect.gen(function* () {
       const current = yield* setup
       yield* current.hooks.register("session", "http.response", () => Effect.interrupt)
@@ -371,50 +622,23 @@ describe("cache-hold capture boundaries (CP-ocp-082 B)", () => {
     }),
   )
 
-  it.effect("copies bytes independently and refuses absent/five-minute markers", () =>
+  it.effect("preparation failure before acceptance releases only its own attempt", () =>
     Effect.gen(function* () {
-      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
-      const session = Session.ID.make("ses_hold_bytes")
-      for (const control of [
-        undefined,
-        { type: "ephemeral" },
-        { type: "ephemeral", ttl: "5m" },
-        { type: "ephemeral", ttl: "1h" },
-      ]) {
-        const original = JSON.stringify({
-          messages: [{ role: "user", content: [{ type: "text", text: "prefix", cache_control: control }] }],
-        })
-        const bytes = new TextEncoder().encode(original)
-        const request = HttpClientRequest.bodyUint8Array(raw, bytes, "application/json")
-        const attempt = yield* holds.acquire(session)
-        if (!attempt) return
-        yield* attempt.capture(request, authenticated, middleware, 0)
-        bytes.fill(0)
-        const installed = yield* attempt.accept(true, measured)
-        expect(installed).toBe(control?.ttl === "1h")
-        const body = holds.get(session)?.request.body
-        if (body?._tag === "Uint8Array") expect(new TextDecoder().decode(body.body)).toBe(original)
-      }
-    }),
-  )
-
-  it.effect("preparation failure before capture B releases only its own attempt", () =>
-    Effect.gen(function* () {
-      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
-      const session = Session.ID.make("ses_hold_prepare_failure")
-      const other = yield* holds.acquire(session)
-      if (!other) return
+      const service = yield* holds()
+      const id = Session.ID.make("ses_hold_prepare_failure")
+      const other = yield* service.acquire(id)
+      if (!other) return yield* Effect.die("missing attempt")
       yield* Effect.gen(function* () {
-        const attempt = yield* holds.acquire(session)
+        const attempt = yield* service.acquire(id)
         if (!attempt) return
-        yield* attempt.capture(raw, authenticated, middleware, 0)
-        expect(holds.stats().pending).toBe(1)
-        yield* Effect.fail("preparation failed before B")
+        attempt.observe(observation())
+        expect(service.stats().pending).toBe(1)
+        yield* Effect.fail("preparation failed before acceptance")
       }).pipe(Effect.scoped, Effect.exit)
-      expect(holds.stats().pending).toBe(0)
-      expect(holds.outstanding(session)).toBe(1)
+      expect(service.stats().pending).toBe(0)
+      expect(service.outstanding(id)).toBe(1)
       yield* other.close
-      expect(holds.outstanding(session)).toBe(0)
+      expect(service.outstanding(id)).toBe(0)
     }),
   )
 })

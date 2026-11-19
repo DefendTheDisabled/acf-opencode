@@ -8,6 +8,7 @@ import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Job } from "@opencode/core/job"
 import { Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { Session } from "@opencode/core/session"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContentFilter } from "@opencode/core/session/content-filter"
@@ -20,18 +21,18 @@ import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { Document, Event, Info } from "@opencode/schema/config"
-import { Provider } from "@opencode/schema/provider"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { Context, Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
 import { handlerLayer } from "../../ai/test/lib/http"
-import { frames, model, outputs, setup } from "./fixture/cache-hold"
+import { frames, info, model, outputs, setup } from "./fixture/cache-hold"
 import { testEffect } from "./lib/effect"
 import { makePluginRunnerTestLayer } from "./plugin/fixture"
 
 const selected = model()
 const fallback = model("plugin", "fallback")
-const available = [Model.Info.default(Provider.ID.make("anthropic"), Model.ID.make("fallback"))]
+// ACF: CP-ocp-116. Holds resolve the same available model afresh, so both models are in the catalog.
+const available = [info(selected), info(fallback)]
 const usage = { cache_read_input_tokens: 120, cache_creation_input_tokens: 0, output_tokens: 0 }
 const state = Effect.gen(function* () {
   return {
@@ -118,6 +119,11 @@ const layer = Layer.unwrap(
         }),
       ),
       Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed(available) })),
+      ModelResolver.node.replace(
+        Layer.mock(ModelResolver.Service, {
+          resolveModel: (entry) => Effect.succeed(entry.id === "fallback" ? fallback : selected),
+        }),
+      ),
       SessionContext.node.replace(
         SessionContext.node.mapLayer((base) =>
           Layer.effect(
@@ -297,9 +303,8 @@ describe("enabled native runner cache-hold wiring", () => {
         if (mode === "context-floor" || mode === "refuse-context") {
           expect(observed).toEqual({ preRender: 2, project: 2, floor: 1, prepared: 1 })
           expect(run.acquisitions.filter((id) => id === current.root.id).length - acquired).toBe(2)
-          expect(capture?.request.body._tag).toBe("Uint8Array")
-          if (capture?.request.body._tag === "Uint8Array") {
-            const body = new TextDecoder().decode(capture.request.body.body)
+          if (capture) {
+            const body = new TextDecoder().decode(capture.body)
             expect(current.originals).toHaveLength(2)
             expect(body).toBe(current.originals.at(-1)!)
             expect(body).toContain("short context-floor replacement")
@@ -325,11 +330,19 @@ describe("enabled native runner cache-hold wiring", () => {
         }
         yield* Deferred.succeed(run.held, undefined)
         yield* TestClock.adjust(0)
+        // The hold's outcome follows the upstream response through the stream drain; wait for its log line.
+        const outcome = /"event":"(read|miss|declined)"/
+        for (const _ of Array.from({ length: 50 })) {
+          if (outcome.test(JSON.stringify(yield* TestConsole.logLines))) break
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)))
+          yield* TestClock.adjust(0)
+        }
         if (mode === "context-floor" || mode === "refuse-context")
           expect(observed).toEqual({ preRender: 2, project: 2, floor: 1, prepared: 1 })
+        // Every mode's single hold is a full read; a miss or decline here would hide behind the ping count.
+        expect(JSON.stringify(yield* TestConsole.logLines).match(outcome)?.[1]).toBe("read")
         if (mode === "fresh") {
           expect(JSON.stringify(yield* TestConsole.logLines)).toContain('"event":"armed"')
-          expect(JSON.stringify(yield* TestConsole.logLines)).toContain('"event":"read"')
           expect(current.holds.status().circuit).toBe(false)
         }
         expect(run.wire.filter((call) => call.ping)).toHaveLength(1)

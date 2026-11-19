@@ -10,7 +10,7 @@ import { Document, Event, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Effect, Layer, Schema } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
-import { authenticated, measured, middleware, raw, setup } from "./fixture/cache-hold"
+import { measured, observation, setup } from "./fixture/cache-hold"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
@@ -63,7 +63,14 @@ describe("cache-hold config and optional plugin call", () => {
           info: new Info({ experimental: new ConfigExperimental.Info({ fast_models: [] }) }),
         }),
       ])
-      expect(resolved.policy).toEqual({ enabled: true, interval: 3_000_000, maxHolds: 3, source: "virtual-config" })
+      expect(resolved.policy).toEqual({
+        enabled: true,
+        valid: true,
+        interval: 3_000_000,
+        maxHolds: 3,
+        providers: {},
+        source: "virtual-config",
+      })
       expect(CacheHoldSettings.resolve([]).policy).toEqual(CacheHold.defaults)
     }),
   )
@@ -84,16 +91,16 @@ describe("cache-hold config and optional plugin call", () => {
         const host = yield* PluginHost.make({ list: () => Effect.succeed([]) })
         const first = yield* holds.acquire(current.root.id)
         if (!first) return yield* Effect.die("config did not enable")
-        yield* first.capture(raw, authenticated, middleware, 0)
+        first.observe(observation())
         expect(yield* first.accept(true, measured)).toBe(true)
         const stale = yield* holds.acquire(current.root.id)
         if (!stale || !host.session.invalidateCachePrefix) return yield* Effect.die("missing native capability")
         yield* host.session.invalidateCachePrefix({ sessionID: current.root.id, reason: "context rewrite" })
-        yield* stale.capture(raw, authenticated, middleware, 0)
+        stale.observe(observation())
         expect(yield* stale.accept(true, measured)).toBe(false)
         const next = yield* holds.acquire(current.root.id)
         if (!next) return yield* Effect.die("missing next token")
-        yield* next.capture(raw, authenticated, middleware, 0)
+        next.observe(observation())
         expect(yield* next.accept(true, measured)).toBe(true)
         const capture = holds.get(current.root.id)
         yield* config.emitChange({ type: "update", path: "not-a-semantic-config-change" })

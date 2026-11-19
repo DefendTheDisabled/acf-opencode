@@ -1,6 +1,6 @@
 export * as ConfigAgentV1 from "./agent.js"
 
-import { Schema, SchemaGetter } from "effect"
+import { Effect, Option, Schema, SchemaGetter } from "effect"
 import { PositiveInt } from "../../schema.js"
 import { ConfigPermissionV1 } from "./permission.js"
 
@@ -36,6 +36,8 @@ const AgentSchema = Schema.StructWithRest(
     }),
     maxSteps: Schema.optional(PositiveInt).annotate({ description: "@deprecated Use 'steps' field instead." }),
     permission: Schema.optional(ConfigPermissionV1.Info),
+    // ACF: CP-ocp-116. A native agent setting, not a request option; an invalid value reads as false.
+    cache_hold: Schema.optional(Schema.Boolean.pipe(Schema.catchDecoding(() => Effect.succeed(Option.some(false))))),
   }),
   [Schema.Record(Schema.String, Schema.Any)],
 )

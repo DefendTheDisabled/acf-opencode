@@ -32,6 +32,8 @@ export function apply(agent: Types.DeepMutable<Agent.Info>, item: ConfigAgent.In
   if (item.task_budget !== undefined) agent.taskBudget = item.task_budget
   // CP-ocp-103 2.13: absent from Agent.Info when unset, as task_budget is (ISC 179).
   if (item.interlink_per_turn !== undefined) agent.interlinkPerTurn = item.interlink_per_turn
+  // ACF: CP-ocp-116. Absent when unset, so the global cache_hold default applies.
+  if (item.cache_hold !== undefined) agent.cacheHold = item.cache_hold
 }
 
 export type Conflict =
