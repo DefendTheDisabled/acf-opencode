@@ -45,8 +45,9 @@
     // Optional:
     // A separate folder for agents' working files.
     // "work_dir": "<path to an agent work folder>",
-    // Attempts to keep an Anthropic one-hour prompt cache warm while a parent waits on a subagent. It only engages when a
-    // sign-in plugin supplies the request's credential as a bearer token; ACF publishes no such plugin.
+    // While an agent waits on a subagent, re-sends its last request with a short ping to keep a one-hour prompt
+    // cache warm. Each hold is a billable request and may miss. Anthropic's API qualifies once enabled; enable other
+    // providers with "providers": { "<id>": { "enabled": true } }. agents.<name>.cache_hold overrides it per agent.
     // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
     // Replaces the built-in list of OpenAI model IDs eligible for per-conversation Fast requests; [] turns Fast off.
     // "fast_models": ["<OpenAI model id>"],
