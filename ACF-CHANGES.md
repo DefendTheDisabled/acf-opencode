@@ -78,7 +78,7 @@ allowed shell command runs with your user's rights.
 
 | What it does | Default | Departs from upstream | Group |
 |---|---|---|---|
-| **Stored notices.** Notices from the host and plugins (status, reminders) are stored as model input and never start a turn. Prompted by one GPT session on ACF's OpenCode 1.x build: while notices were re-added to each request, requests reused only a 37,120-token cached prefix; with notices stored, the next request reused 272,128 of the previous request's 272,255 tokens. | On | **Yes**: every model defaults to stored delivery; per-model `settings.notices.requestOnly: "allow"` restores request-only delivery | V2-10, V2-25, V2-64 |
+| **Stored notices.** Notices from the host and plugins (status, reminders) are stored as model input and never start a turn. The switch to stored delivery by default was prompted by one GPT session on ACF's OpenCode 1.x build: while notices were re-added to each request, requests reused only a 37,120-token cached prefix; with notices stored, the next request reused 272,128 of the previous request's 272,255 tokens. | On | **Yes**: every model defaults to stored delivery; per-model `settings.notices.requestOnly: "allow"` restores request-only delivery | V2-10, V2-25, V2-64 |
 | A configured Anthropic cache TTL is applied to every generated cache marker; cache breakpoints stay before request-only messages. | When configured | No | V2-3, V2-13 |
 | **ChatGPT usage figures.** An experimental API (`experimental.usage.subscription`) returns 5-hour and weekly usage figures for Core's own ChatGPT sign-in, on request. It does not poll in the background or expose the sign-in. | On (API) | No | V2-66 |
 
@@ -90,8 +90,8 @@ deliberate signal. Plugins get rendered owner records, readings, prepared and la
 owner's projection, user-only notes that never reach the model, exact incremental history reads, and export and
 import that keep context. Sessions that no such plugin manages still use native compaction; ACF's retry settings apply to it too.
 
-Prompted by ICM's early port to OpenCode 2. With no place in OpenCode for its decisions, it had to rebuild each
-model request itself, about 2.4 seconds per call at 20,000 messages; native `/compact` could bring back what it had
+Prompted by ICM's early port to OpenCode 2. With no place in OpenCode for its decisions, it had to repeat OpenCode's
+request conversion itself, about 2.4 seconds per call at 20,000 messages; native `/compact` could bring back what it had
 removed, and undo, fork or a restart could lose its decisions.
 
 | What it does | Default | Departs from upstream | Group |

@@ -34,18 +34,17 @@ agents used daily on OpenCode 1.x.
 
 These are built into the fork; only the context-management API needs a plugin to do anything.
 
-- **Model profiles.** An agent can offer several named models and the agent delegating to it picks one per task, so
-  the model fits the work's cost and stakes, or a review comes from another model family.
-- **Subagents that report back** (opt-in). A subagent's run stays open until the background subagents it started have
-  reported, and Stop reaches the whole branch, because otherwise the answer it writes after their results arrive
-  never reaches its caller.
+- **Model profiles.** An agent can offer several named models, and the agent delegating to it can pick one per task,
+  to fit the work's cost and stakes or to get a review from another model family.
+- **Subagents that report back** (opt-in). A subagent's run stays open until the background subagents it started
+  have reported, so its caller gets the finished answer rather than an interim reply; stopping it stops them too.
 - **Interlink** (opt-in). Lead agents in different sessions and projects on one OpenCode service can task and message
   each other, with OpenCode recording who sent what and when, because OpenCode's own delegation reaches only a
   session's own subagents.
-- **A Sessions window** in place of the bottom panel. One window shows the whole tree of agents, tasks and subagents,
-  with their shells and terminals, so you can see what is running when many agents work at once.
-- **Tools wait for a finished response.** A tool that OpenCode runs starts only after the response that asked for it
-  has finished normally, so a refused or failed response cannot start one.
+- **A Sessions window** in place of upstream's bottom panel. One window shows the tree of agents, tasks and
+  subagents, with views for shells and terminals, so you can see what is running when many agents work at once.
+- **Tools wait for a finished response.** Tools that OpenCode itself starts from a model's response wait until that
+  response has finished normally, so a refused or failed response cannot start them.
 - **Safer undo.** Undo and redo check every path before changing anything and remove only single files, because
   upstream's restore can recursively delete a directory and any repositories inside it.
 - **Recovery for unattended work** (opt-in). Persistent retries give provider outages a longer retry budget, and
@@ -53,13 +52,13 @@ These are built into the fork; only the context-management API needs a plugin to
   outage or a block need not end a turn nobody is watching.
 - **A context-management API** for plugins that curate a session's context instead of compacting it into a summary.
   OpenCode keeps the plugin's decisions with the session and applies them to each request, because without a place
-  for them a plugin had to rebuild every request itself. ICM uses it.
-- **Permissions.** Prompts show the details a plugin or MCP server sends, so you see what you approve; an unanswered
-  request can expire (opt-in), so an agent can carry on while you are away; and you can allow access until restart
-  and review or remove saved approvals.
-- **Stored notices.** Status lines and reminders from OpenCode and plugins are saved into the conversation once
-  instead of being re-added to every request, because re-adding them limited prompt-cache reuse on GPT models. This
-  is the default for every model.
+  for them a plugin had to repeat OpenCode's request conversion itself. ACF's ICM plugin uses it.
+- **Permissions.** Terminal prompts show the details a plugin or MCP server sends, so you see what you approve, and
+  an unanswered request can expire (opt-in), so an agent can carry on while you are away. In the full terminal UI, a
+  Saved approvals view lets you review and remove what "Always" saved for the project.
+- **Stored notices.** Supported notices from OpenCode and plugins, such as status lines and reminders, are saved into
+  the conversation once instead of being re-added to every request, because re-adding them kept GPT models from
+  reusing most of a long conversation from their prompt cache. Stored delivery is the default for every model.
 
 [ACF-CHANGES.md](ACF-CHANGES.md) maps the material changes: what each does, whether it is on by default, where it
 departs from upstream, and the incidents that prompted some of them.
