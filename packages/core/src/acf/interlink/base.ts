@@ -11,7 +11,7 @@ import { Project } from "../../project.js"
 import { SessionExecution } from "../../session/execution.js"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionStore } from "../../session/store.js"
-import { InterlinkSql } from "./sql.js"
+import { InterlinkSql } from "./tables.js"
 import { unordered, type Settings } from "./contract.js"
 import { project } from "./projectors.js"
 

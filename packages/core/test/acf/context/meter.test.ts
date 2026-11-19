@@ -10,7 +10,7 @@ import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextRelease } from "@opencode/core/acf/context/release"
 import { ContextTransfer } from "@opencode/core/acf/context/transfer"
-import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { ContextSessionTable } from "@opencode/core/acf/context/tables"
 import { ContextFixture } from "./fixture"
 import { testEffect } from "../../lib/effect"
 

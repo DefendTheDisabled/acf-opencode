@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect } from "bun:test"
 import { Deferred, Effect, Fiber } from "effect"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
-import { InterlinkSql } from "@opencode/core/acf/interlink/sql"
+import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
 import { Database } from "@opencode/core/database/database"
 import { Project } from "@opencode/core/project"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"

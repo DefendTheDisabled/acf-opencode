@@ -8,7 +8,7 @@ import type { Session } from "@opencode/schema/session"
 import { SessionNotice } from "../../session/notice.js"
 import type { ContextOwners } from "./owners.js"
 import type { ContextStore } from "./store.js"
-import { ContextRecordTable } from "./sql.js"
+import { ContextRecordTable } from "./tables.js"
 import { WARNING } from "./release.js"
 
 export const store = Effect.fn("ContextNotice.store")(function* (

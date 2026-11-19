@@ -7,7 +7,7 @@ import type { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import type { Database } from "../../database/database.js"
-import { ContextReadingTable } from "./sql.js"
+import { ContextReadingTable } from "./tables.js"
 
 type Row = {
   readonly id: string

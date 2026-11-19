@@ -10,7 +10,7 @@ import { InstructionState } from "../../session/instruction-state.js"
 import { SessionBlob } from "../../session/blob.js"
 import { SessionMessageTable, SessionTable } from "../../session/sql.js"
 import { ContextStore } from "./store.js"
-import { ContextSessionTable } from "./sql.js"
+import { ContextSessionTable } from "./tables.js"
 
 export class Stale extends Error {}
 

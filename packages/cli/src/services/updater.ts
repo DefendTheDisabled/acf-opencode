@@ -119,6 +119,28 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/cli/Updater") {}
 
+/**
+ * ACF: builds of the ACF fork embed the "acf" channel. OpenCode's update service and installers would replace them
+ * with upstream OpenCode, so they never check for or install updates; new versions come from ACF's releases.
+ */
+export const ACF_CHANNEL = "acf"
+export const acfBuild = OPENCODE_CHANNEL === ACF_CHANNEL
+
+/** Why the background update check does not run for this build, if it does not. */
+export function skipReason(channel: string, disabled: string | undefined) {
+  if (channel === "local") return "local-install"
+  if (channel === ACF_CHANNEL) return "acf-build"
+  if (["1", "true"].includes(disabled?.toLowerCase() ?? "")) return "disabled"
+  return undefined
+}
+
+export const acfRefusal = () =>
+  new UpgradeError({
+    title: "This ACF build does not update from OpenCode",
+    detail: "OpenCode's update service and installers would replace ACF with upstream OpenCode.",
+    retry: "Get new versions from https://github.com/DefendTheDisabled/acf-opencode/releases.",
+  })
+
 export function decodePolicy(text: string): Policy | undefined {
   // The CLI only projects this host-level preference instead of initializing
   // the location-scoped server configuration graph.
@@ -358,12 +380,14 @@ const make = Effect.gen(function* () {
     return version
   })
 
-  const latest = (selected?: Method) =>
-    (selected ? Effect.succeed(selected) : method()).pipe(
-      Effect.flatMap((method) =>
-        method === "winget" ? wingetVersion() : release(method).pipe(Effect.map((data) => data.version)),
-      ),
-    )
+  const latest = (selected?: Method): Effect.Effect<string, Error> =>
+    acfBuild
+      ? Effect.fail(acfRefusal())
+      : (selected ? Effect.succeed(selected) : method()).pipe(
+          Effect.flatMap((method) =>
+            method === "winget" ? wingetVersion() : release(method).pipe(Effect.map((data) => data.version)),
+          ),
+        )
 
   const temporaryDirectory = (prefix: string) =>
     Effect.acquireRelease(fs.makeTempDirectory({ directory: global.cache, prefix }), (directory) =>
@@ -423,6 +447,7 @@ const make = Effect.gen(function* () {
   }
 
   const upgrade = Effect.fnUntraced(function* (method: Method, input: string) {
+    if (acfBuild) return yield* Effect.fail(acfRefusal())
     if (!parseReleaseVersion(input)) return yield* Effect.fail(new Error(`Invalid version: ${input}`))
     const version = input.trim().replace(/^v/, "")
     const packageName =
@@ -531,9 +556,10 @@ const make = Effect.gen(function* () {
   })
 
   const inspect = Effect.fnUntraced(function* () {
-    if (OPENCODE_LOCAL || ["1", "true"].includes(process.env.OPENCODE_DISABLE_AUTOUPDATE?.toLowerCase() ?? "")) {
+    const reason = skipReason(OPENCODE_CHANNEL, process.env.OPENCODE_DISABLE_AUTOUPDATE)
+    if (reason) {
       yield* Effect.logInfo("update check skipped", {
-        reason: OPENCODE_LOCAL ? "local-install" : "disabled",
+        reason,
         version: OPENCODE_VERSION,
         channel: OPENCODE_CHANNEL,
       })
@@ -574,6 +600,7 @@ const make = Effect.gen(function* () {
   })
 
   const apply = Effect.fn("cli.updater.apply")(function* (version: string) {
+    if (acfBuild) return yield* Effect.fail(acfRefusal())
     if (!(yield* install(version)))
       return yield* Effect.fail(
         new Error(
@@ -588,6 +615,10 @@ const make = Effect.gen(function* () {
         type: "unavailable" as const,
         message: "This build runs from a source checkout. Use an installed OpenCode release to check for updates.",
       }
+    if (acfBuild) {
+      const refusal = acfRefusal()
+      return { type: "unavailable" as const, message: `${refusal.detail} ${refusal.retry}` }
+    }
     const detected = yield* method()
     if (!detected)
       return {

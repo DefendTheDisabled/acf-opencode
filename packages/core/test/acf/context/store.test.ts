@@ -35,7 +35,7 @@ import {
   ContextReadingTable,
   ContextRecordTable,
   ContextSessionTable,
-} from "@opencode/core/acf/context/sql"
+} from "@opencode/core/acf/context/tables"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { testEffect } from "../../lib/effect"

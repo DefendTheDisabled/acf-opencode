@@ -342,6 +342,41 @@ test("client errors keep the reason and describe the failure in the message", as
   )
 })
 
+test("a declared error status needs its JSON body; without one it stays an unexpected status", async () => {
+  // session.prompt declares UnknownError (500). A server defect also answers 500, with no body.
+  const prompt = (response: () => Response) =>
+    OpenCode.make({ baseUrl: "http://localhost:3000", fetch: async () => response() })
+      .session.prompt({ sessionID: "ses_test", text: "Hello", resume: false })
+      .catch((cause: unknown) => cause)
+
+  const declared = await prompt(() =>
+    Response.json({ _tag: "UnknownError", message: "Snapshot failed; see log", ref: "log-1" }, { status: 500 }),
+  )
+  expect(declared).toBeInstanceOf(Error)
+  expect(declared).toMatchObject({ name: "UnknownError", message: "Snapshot failed; see log", ref: "log-1" })
+
+  // A malformed but present JSON error body is still reported as malformed.
+  expect(
+    await prompt(() => new Response("{", { status: 500, headers: { "content-type": "application/json" } })),
+  ).toMatchObject({ name: "ClientError", reason: "MalformedResponse" })
+
+  for (const response of [
+    () => new Response("", { status: 500 }),
+    () => new Response(null, { status: 500 }),
+    () => new Response("<html>", { status: 500, headers: { "content-type": "text/html" } }),
+    // An empty body under a JSON header (an intermediary can leave one) is no error body either.
+    () => new Response("", { status: 500, headers: { "content-type": "application/json" } }),
+    () => new Response(null, { status: 500, headers: { "content-type": "application/problem+json" } }),
+  ]) {
+    expect(await prompt(response)).toMatchObject({
+      name: "ClientError",
+      reason: "UnexpectedStatus",
+      message: "UnexpectedStatus: 500",
+      cause: { status: 500 },
+    })
+  }
+})
+
 test("project.update uses the global project contract", async () => {
   let request: Request | undefined
   const project = {

@@ -23,7 +23,7 @@ import { ContextImport } from "./import.js"
 import { ContextRecords } from "./records.js"
 import { ContextStaleBase } from "./projector.js"
 import { ContextStore } from "./store.js"
-import { ContextCommitTable } from "./sql.js"
+import { ContextCommitTable } from "./tables.js"
 import { validate, type GoalRow } from "./validate.js"
 
 type DB = Database.Interface["db"]

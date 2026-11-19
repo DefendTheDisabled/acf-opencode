@@ -405,8 +405,12 @@ export function make(options: ClientOptions) {
   }
 
   const responseError = async (response: Response, descriptor: RequestDescriptor): Promise<never> => {
-    if (descriptor.declaredStatuses.includes(response.status))
-      throw declared((await json(response)) as DeclaredErrorBody)
+    // A declared status carries a declared JSON body. The same status without one (a server defect's bare 500, or an
+    // empty body under a JSON header) is still an unexpected status: it keeps its code.
+    if (descriptor.declaredStatuses.includes(response.status) && isJson(response)) {
+      const text = await readText(response)
+      if (text !== "") throw declared(parseJson(text) as DeclaredErrorBody)
+    }
     try {
       await response.body?.cancel()
     } catch {}
@@ -2910,19 +2914,26 @@ function appendQuery(params: URLSearchParams, key: string, value: unknown): void
 }
 
 async function json(response: Response): Promise<unknown> {
-  if (!isContentType(response, "application/json") && !response.headers.get("content-type")?.includes("+json")) {
+  if (!isJson(response)) {
     try {
       await response.body?.cancel()
     } catch {}
     throw new ClientError("UnsupportedContentType", { detail: response.headers.get("content-type") })
   }
-  let text: string
+  const text = await readText(response)
+  if (text === "") throw new ClientError("MalformedResponse")
+  return parseJson(text)
+}
+
+async function readText(response: Response) {
   try {
-    text = await response.text()
+    return await response.text()
   } catch (cause) {
     throw new ClientError("Transport", { cause })
   }
-  if (text === "") throw new ClientError("MalformedResponse")
+}
+
+function parseJson(text: string): unknown {
   try {
     return JSON.parse(text)
   } catch (cause) {
@@ -2941,6 +2952,10 @@ function declared(body: DeclaredErrorBody) {
   const error = Object.assign(new Error(body.message ?? body.data?.message), body)
   if (body._tag) error.name = body._tag
   return error
+}
+
+function isJson(response: Response) {
+  return isContentType(response, "application/json") || response.headers.get("content-type")?.includes("+json") === true
 }
 
 function isContentType(response: Response, expected: string) {

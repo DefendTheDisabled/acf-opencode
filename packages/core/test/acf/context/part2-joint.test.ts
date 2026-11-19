@@ -88,6 +88,8 @@ const it = testEffect(layer)
 const ORIGINAL = "joint original content"
 const LABEL = template.open
 const ICM: PluginSchema.Source = { type: "package", target: "icm@3.0.0" }
+// Plugin sources are absolute paths; "C:/..." is not one off Windows, so ContextInventory.source would not record it.
+const JOINT = process.platform === "win32" ? "C:/cp097-joint" : "/cp097-joint"
 const FORK: PluginSchema.Source = { type: "package", target: "icm-fork@1.0.0" }
 
 type Setup = "register" | "inactive" | "fail" | "refuse" | "register-then-fail" | "late"
@@ -333,7 +335,7 @@ const positives: ReadonlyArray<{
   {
     // config/context-inventory.test.ts "discovered folder deletion is absence": the path leaves the requests.
     name: "a folder-discovered Y's folder is deleted (disclosed residual)",
-    source: { type: "local", path: "C:/cp097-joint/.opencode/plugins/icm.ts" },
+    source: { type: "local", path: `${JOINT}/.opencode/plugins/icm.ts` },
     change: (f) => f.settle([], []),
   },
   {
@@ -348,7 +350,7 @@ const positives: ReadonlyArray<{
   },
   {
     name: "Y is removed while a TUI-only plugin is installed (requested, skipped by the server)",
-    change: (f) => f.settle([], [ContextInventory.source("C:/cp097-joint/tui-only")!]),
+    change: (f) => f.settle([], [ContextInventory.source(`${JOINT}/tui-only`)!]),
   },
 ]
 
@@ -440,12 +442,12 @@ const confusables: ReadonlyArray<{
   {
     // context-inventory.test.ts: a missing explicit directory stays among the requests.
     name: "an explicit local entry for Y whose directory was deleted stays managed",
-    source: { type: "local", path: "C:/cp097-joint/external/icm" },
+    source: { type: "local", path: `${JOINT}/external/icm` },
     change: (f) =>
       f.settle(
         [],
-        [ContextInventory.source("C:/cp097-joint/external/icm")!],
-        [failure({ type: "local", path: "C:/cp097-joint/external/icm" }, "plugin directory not found")],
+        [ContextInventory.source(`${JOINT}/external/icm`)!],
+        [failure({ type: "local", path: `${JOINT}/external/icm` }, "plugin directory not found")],
       ),
     reason: "remove its configuration entry",
   },

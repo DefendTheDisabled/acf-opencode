@@ -7,7 +7,7 @@ import { ContextOwnership } from "@opencode/core/acf/context/ownership"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextLoad } from "@opencode/core/acf/context/load"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
-import { ContextSessionTable } from "@opencode/core/acf/context/sql"
+import { ContextSessionTable } from "@opencode/core/acf/context/tables"
 import { ContextFixture } from "./fixture"
 import { testEffect } from "../../lib/effect"
 

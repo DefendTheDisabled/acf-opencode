@@ -11,7 +11,7 @@ import type { Instance } from "../../instance/service.js"
 import { ContextHooks } from "./hooks.js"
 import { ContextSnapshot } from "./snapshot.js"
 import { CONTEXT_SCHEMA_VERSION } from "./store.js"
-import { ContextSessionTable } from "./sql.js"
+import { ContextSessionTable } from "./tables.js"
 
 export class InvalidContext extends Schema.TaggedError<InvalidContext>()("ContextTransfer.InvalidContext", {
   message: Schema.String,
