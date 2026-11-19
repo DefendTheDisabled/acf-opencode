@@ -61,7 +61,14 @@ function strip(row: StoredRow, options: PresentOptions): StoredRow {
             return text === item.text ? item : { type: "text" as const, text }
           }
           // Every text item is source text, even beside files or other content. Hosted output is untouched.
-          if (item.type !== "tool" || item.executed === true || item.state.status !== "completed") return item
+          if (item.type !== "tool" || item.executed === true) return item
+          if (item.state.status === "error") {
+            const message = item.state.error.message.replace(pattern, "")
+            return message === item.state.error.message
+              ? item
+              : { ...item, state: { ...item.state, error: { ...item.state.error, message } } }
+          }
+          if (item.state.status !== "completed") return item
           const rewrite = (content: SessionMessage.ToolStateCompleted["content"][number]) =>
             content.type === "text" ? { ...content, text: content.text.replace(pattern, "") } : content
           return {

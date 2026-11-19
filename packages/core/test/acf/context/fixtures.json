@@ -404,9 +404,330 @@
         ],
         "time": { "created": 131 }
       }
+    },
+    {
+      "seq": 171,
+      "message": {
+        "id": "msg_label_ce",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "done",
+            "name": "read",
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "read complete" }] },
+            "time": { "created": 171, "completed": 172 }
+          },
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "edit",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": {
+                "type": "tool.execution",
+                "message": "local error\u003cicm-id>msg9999\u003c/icm-id>",
+                "status": 500
+              },
+              "content": [{ "type": "text", "text": "partial result" }]
+            },
+            "time": { "created": 171, "completed": 172 }
+          }
+        ],
+        "time": { "created": 171, "completed": 172 }
+      }
+    },
+    {
+      "seq": 172,
+      "message": {
+        "id": "msg_label_ec",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "local error" }
+            },
+            "time": { "created": 172, "completed": 173 }
+          },
+          {
+            "type": "tool",
+            "id": "done",
+            "name": "read",
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "read complete" }] },
+            "time": { "created": 172, "completed": 173 }
+          }
+        ],
+        "time": { "created": 172, "completed": 173 }
+      }
+    },
+    {
+      "seq": 173,
+      "message": {
+        "id": "msg_label_er",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "local error" }
+            },
+            "time": { "created": 173, "completed": 174 }
+          },
+          {
+            "type": "tool",
+            "id": "run",
+            "name": "read",
+            "state": { "status": "running", "input": {}, "metadata": {} },
+            "time": { "created": 173 }
+          }
+        ],
+        "time": { "created": 173 }
+      }
+    },
+    {
+      "seq": 174,
+      "message": {
+        "id": "msg_label_erp",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "local error" }
+            },
+            "time": { "created": 174, "completed": 175 }
+          },
+          {
+            "type": "tool",
+            "id": "run",
+            "name": "read",
+            "state": { "status": "running", "input": {}, "metadata": {} },
+            "time": { "created": 174 }
+          },
+          {
+            "type": "tool",
+            "id": "hosted",
+            "name": "search",
+            "executed": true,
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "hosted error" }
+            },
+            "time": { "created": 174, "completed": 175 }
+          }
+        ],
+        "time": { "created": 174 }
+      }
+    },
+    {
+      "seq": 175,
+      "message": {
+        "id": "msg_label_p",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "hosted",
+            "name": "search",
+            "executed": true,
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "hosted error\u003cicm-id>msg9999\u003c/icm-id>" }
+            },
+            "time": { "created": 175, "completed": 176 }
+          }
+        ],
+        "time": { "created": 175, "completed": 176 }
+      }
     }
   ],
   "cases": [
+    {
+      "name": "errored-tool-last-local-or-provider-final",
+      "slice": "M1b",
+      "rows": ["msg_error", "msg_label_ce", "msg_label_ec", "msg_label_er", "msg_label_erp", "msg_label_p"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "labels": [
+              {
+                "messageID": "msg_error",
+                "kind": "tool",
+                "callID": "bad",
+                "format": "error",
+                "text": "\n\u003cicm-id>msg0000\u003c/icm-id>"
+              },
+              {
+                "messageID": "msg_label_ce",
+                "kind": "tool",
+                "callID": "error",
+                "format": "error",
+                "text": "\n\u003cicm-id>msg0001\u003c/icm-id>"
+              },
+              {
+                "messageID": "msg_label_ec",
+                "kind": "tool",
+                "callID": "done",
+                "format": "text",
+                "text": "\n\u003cicm-id>msg0002\u003c/icm-id>"
+              },
+              {
+                "messageID": "msg_label_erp",
+                "kind": "tool",
+                "callID": "error",
+                "format": "error",
+                "text": "\n\u003cicm-id>msg0004\u003c/icm-id>"
+              },
+              { "messageID": "msg_label_p", "kind": "trailing", "text": "\n\u003cicm-id>msg0005\u003c/icm-id>" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "errored-tool-strip-replace-drop-and-disabled",
+      "slice": "M1b",
+      "rows": ["msg_label_ce", "msg_label_p"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_label_ce",
+                "tools": [
+                  { "id": "done" },
+                  {
+                    "id": "error",
+                    "error": { "type": "tool.execution", "message": "local error", "status": 500 },
+                    "content": [{ "type": "text", "text": "partial result" }]
+                  }
+                ]
+              },
+              {
+                "id": "msg_label_p",
+                "tools": [{ "id": "hosted", "error": { "message": "hosted error\u003cicm-id>msg9999\u003c/icm-id>" } }]
+              }
+            ]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              {
+                "kind": "replace",
+                "id": "r",
+                "target": { "messageID": "msg_label_ce", "callID": "error" },
+                "field": "tool.output",
+                "value": "withheld error"
+              }
+            ]
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_label_ce"],
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_label_ce",
+                "tools": [
+                  { "id": "done" },
+                  {
+                    "id": "error",
+                    "status": "error",
+                    "error": { "type": "tool.execution", "message": "withheld error" }
+                  }
+                ]
+              }
+            ],
+            "labels": [{ "messageID": "msg_label_ce", "kind": "tool", "callID": "error", "format": "error" }]
+          }
+        },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "labels": {
+              "emit": false,
+              "separator": "\n",
+              "open": "\u003cicm-id>",
+              "prefix": "msg",
+              "blockPrefix": "b",
+              "minDigits": 4,
+              "close": "\u003c/icm-id>"
+            }
+          },
+          "expect": { "ok": true }
+        },
+        { "op": "present", "expect": { "labels": [] } },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "labels": null },
+          "expect": { "ok": true }
+        },
+        { "op": "present", "expect": { "labels": [] } },
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [
+              { "kind": "dropItem", "id": "d", "target": { "messageID": "msg_label_ce", "callID": "error" } }
+            ],
+            "retire": ["r"],
+            "labels": {
+              "emit": true,
+              "separator": "\n",
+              "open": "\u003c/icm-id>",
+              "prefix": "msg",
+              "blockPrefix": "b",
+              "minDigits": 4,
+              "close": "\u003c/icm-id>"
+            }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "ids": ["msg_label_ce"],
+          "expect": {
+            "rows": [{ "id": "msg_label_ce", "tools": [{ "id": "done" }] }],
+            "labels": [{ "messageID": "msg_label_ce", "kind": "tool", "callID": "done", "format": "text" }]
+          }
+        }
+      ]
+    },
     {
       "name": "all-record-kinds-and-strip-before-products",
       "slice": "M1b",
@@ -1238,6 +1559,7 @@
               { "messageID": "msg_tools", "kind": "tool", "callID": "c2", "format": "content" },
               { "messageID": "msg_reasoning", "kind": "trailing" },
               { "messageID": "msg_hosted", "kind": "trailing" },
+              { "messageID": "msg_error", "kind": "tool", "callID": "bad", "format": "error" },
               { "messageID": "msg_mixed", "kind": "tool", "callID": "local", "format": "text" }
             ]
           }
