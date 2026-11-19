@@ -18538,6 +18538,9 @@
             "type": "integer",
             "maximum": 9007199254740991,
             "exclusiveMinimum": 0
+          },
+          "cacheHold": {
+            "type": "boolean"
           }
         },
         "required": ["id", "name", "request", "mode", "hidden", "permissions"],
@@ -18933,6 +18936,9 @@
             "type": "integer",
             "maximum": 9007199254740991,
             "exclusiveMinimum": 0
+          },
+          "cache_hold": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false
