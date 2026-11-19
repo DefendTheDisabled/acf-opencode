@@ -282,9 +282,10 @@ export class RunFooter implements FooterApi {
     // Row 4 (a6fee87a §6.1): the agent field names the agent alone; the footer's own model field beside it reads the
     // short model ID with role profiles on, so `principal · opus-5-5`.
     this.currentAgent = () => {
-      const agent = currentAgent()
-      if (agent) return agent.name
+      // Core lists its selected default first. Use it only for labels, never the picker's/admission's currentAgentID.
       const selected = selectedAgentID()
+      const agent = selected === undefined ? this.agents().at(0) : currentAgent()
+      if (agent) return agent.name
       return selected ? Locale.titlecase(selected) : "Default"
     }
     const [currentModel, setCurrentModel] = createSignal<RunInput["model"]>(options.model)

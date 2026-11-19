@@ -244,7 +244,12 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     if (state.model) return { model: state.model, variant: state.activeVariant }
     if (state.selectionError) return { model: state.defaultModel, variant: state.activeVariant }
     const resolved = resolveSavedAgent({ catalog: state.agents, session: { agent: state.agent }, interlink: false })
-    const agent = resolved.state === "ready" ? resolved.agent : state.agents?.find((agent) => agent.id === state.agent)
+    const agent =
+      state.agent === undefined
+        ? state.agents?.at(0)
+        : resolved.state === "ready"
+          ? resolved.agent
+          : state.agents?.find((agent) => agent.id === state.agent)
     const configured = (resolved.state === "ready" ? resolved.profile?.model : undefined) ?? agent?.model
     const available =
       configured && state.providers.find((provider) => provider.id === configured.providerID)?.models[configured.id]

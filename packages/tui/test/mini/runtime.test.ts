@@ -545,13 +545,15 @@ describe("run interactive runtime", () => {
     { ambiguous: false, saved: undefined, expected: "high", actor: true },
     { ambiguous: true, saved: undefined, expected: undefined, actor: true },
     { ambiguous: true, saved: "low", expected: "low", actor: true },
-    { ambiguous: false, saved: undefined, expected: undefined, actor: false },
+    { ambiguous: false, saved: undefined, expected: "high", actor: false },
   ])("Mini implicit native default does not promote a derived first-profile scalar: %j", async (input) => {
     const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
     const events: FooterEvent[] = []
     const ui = createFooterApiFixture({ events })
     const shown = defer<void>()
     const catalog = defer<void>()
+    const sent = defer<SessionTurnInput>()
+    const finished = defer<void>()
     const runtimeHost = host()
     runtimeHost.preferences.resolveVariant = async (model) =>
       model?.modelID === "second" ? "high" : model?.modelID === "first" ? input.saved : undefined
@@ -588,6 +590,7 @@ describe("run interactive runtime", () => {
       emit(event)
       if (event.type === "model" && event.selection?.modelID === "first") shown.resolve()
       if (event.type === "catalog") catalog.resolve()
+      if (event.type === "turn.idle") finished.resolve()
     }
     let lifecycle!: LifecycleInput
     const task = runInteractiveDeferredMode(
@@ -624,7 +627,9 @@ describe("run interactive runtime", () => {
           createSessionTransport: async (input) => {
             await input.onCatalogRefresh?.()
             return {
-              runPromptTurn: async () => {},
+              runPromptTurn: async (turn) => {
+                sent.resolve(turn)
+              },
               admitPromptTurn: async () => {},
               waitForIdle: async () => {},
               interruptActiveTurn: async () => {},
@@ -649,10 +654,15 @@ describe("run interactive runtime", () => {
         await lifecycle.onVariantSelect?.("low")
       }
       expect(lifecycle.selectionProblem?.()).toBeUndefined()
-      if (!input.actor)
+      if (!input.actor) {
+        // The catalog default's effort is visible, but it is not an explicit model/effort choice.
+        expect(ui.submit("display is not request intent")).toBe(true)
+        expect(await sent.promise).toMatchObject({ agent: undefined, model: undefined, variant: undefined })
+        await finished.promise
         expect(await lifecycle.onModelSelect?.({ providerID: "test", modelID: "second" })).toMatchObject({
           variant: "high",
         })
+      }
     } finally {
       ui.api.close()
       await task
