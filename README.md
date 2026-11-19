@@ -34,58 +34,35 @@ agents used daily on OpenCode 1.x.
 
 These are built into the fork; only the context-management API needs a plugin to do anything.
 
-- **Model profiles.** An agent can offer several named model profiles, and the agent delegating to it picks one per
-  task or takes the default. Upstream gives each agent one model, which a caller can override only with a raw model
-  ID; ACF uses profiles to match the model to the task's cost and stakes, or to get a review from another model
-  family. With role profiles on (opt-in), one prompt file per role holds the shared instructions and sections for
-  named models, so shared text is not copied into a separate agent for each model. The
-  [config template](acf/config/opencode.example.jsonc) sets up ACF's four roles: principal, partner, associate and
-  assistant.
-- **Subagents that report back** (opt-in). When a subagent ends its turn while its own background subagents are still
-  running, upstream returns that interim reply to the caller and never forwards the answer the subagent writes later,
-  and Stop does not reach the background work. With this on, the run waits for those results, Stop covers the whole
-  branch of running subagents, and a failed run is reported once, with the child's session ID when there is one.
-- **Interlink** (opt-in). Lead agents in different sessions and projects can task and message each other while their
-  sessions run on the same OpenCode background service. OpenCode writes each message's first line (kind, sender,
-  time) and tracks which tasks still owe an answer, so agents can see where a message came from and what is still
-  open; an optional marker labels input that came from your terminal. For sessions on one service, it replaces an
-  external messaging script that could not follow OpenCode's Stop, undo or restart.
-- **A Sessions window** in place of the bottom panel. In the terminal UI, one window shows the tree of agents, tasks
-  and subagents under the lead session, ordered by activity, with markers for pending permission requests and
-  questions, and views for background shells and terminals. Upstream's panel scrolls through either the running or
-  the inactive subagents, up to five rows high, without the lead session.
-- **Tools wait for a finished response.** Tools that OpenCode runs for a response start only after that response
-  has finished normally; calls from a response that was refused, failed or was stopped are recorded as not run. Upstream
-  starts them while the response is still streaming. On ACF's OpenCode 1.x build, a subagent task ran for 54 minutes
-  before OpenCode received the refusal of the response that started it. Tools a provider runs or drives itself are
-  outside this.
-- **Safer undo.** Undo and redo check every selected path first and refuse the whole request when one is unsafe: a
-  directory, a link, or a path inside another repository. A file missing from the snapshot is removed by unlinking
-  that file alone. Upstream removes such a path recursively, which can erase a directory and any repositories in it.
-- **Recovery for unattended work** (two opt-ins). Persistent retries extend the retry budget for provider outages;
-  upstream's standard policy waits about 84 seconds in total, over up to ten retries, when the provider gives no wait
-  time. Content-filter recovery, for models you configure, can retry a response that ends with the provider's
-  content-filter finish and, after repeated blocks, switch to a fallback model you pair with it; upstream ends the
-  turn, leaving a waiting parent agent without its result.
-- **A context-management API** for plugins that curate a session's context instead of compacting it (summarizing
-  older messages). OpenCode saves the plugin's decisions about what the model sees with the session and applies them
-  when it prepares each request. Without it, ACF's context plugin, ICM, had to rebuild each model request itself
-  (about 2.4 seconds per call at 20,000 messages in its early port to OpenCode 2); `/compact` could bring back what it
-  had removed, and undo, fork or a restart could lose its decisions.
-- **Permissions.** Terminal prompts show the details a plugin or MCP server supplies, where upstream's generic prompt
-  showed only the tool name. An opt-in timeout lets an unanswered request expire, so the agent continues and reports
-  what it could not do; if it needs that exact access, it can petition (ask again, with its reason), and the petition
-  waits for you. In the full terminal UI, "Allow until restart" covers a lead session and its subagents in that
-  folder, "Always" asks for confirmation, and a Saved approvals view lists and removes saved approvals, which upstream
-  keeps for the whole project with no such view.
-- **Stored notices.** Notices from OpenCode and plugins, such as status lines and reminders, are saved into the
-  conversation where they occur instead of being re-added to each request, and never start a turn. On ACF's OpenCode
-  1.x build, one GPT session's requests reused only a 37,120-token cached prefix while notices were re-added; with
-  notices stored, the next request reused 272,128 of the previous request's 272,255 tokens. This is the default for
-  every model here; `settings.notices.requestOnly: "allow"` restores request-only delivery for a model.
+- **Model profiles.** An agent can offer several named models and the agent delegating to it picks one per task, so
+  the model fits the work's cost and stakes, or a review comes from another model family.
+- **Subagents that report back** (opt-in). A subagent's run stays open until the background subagents it started have
+  reported, and Stop reaches the whole branch, because otherwise the answer it writes after their results arrive
+  never reaches its caller.
+- **Interlink** (opt-in). Lead agents in different sessions and projects on one OpenCode service can task and message
+  each other, with OpenCode recording who sent what and when, because OpenCode's own delegation reaches only a
+  session's own subagents.
+- **A Sessions window** in place of the bottom panel. One window shows the whole tree of agents, tasks and subagents,
+  with their shells and terminals, so you can see what is running when many agents work at once.
+- **Tools wait for a finished response.** A tool that OpenCode runs starts only after the response that asked for it
+  has finished normally, so a refused or failed response cannot start one.
+- **Safer undo.** Undo and redo check every path before changing anything and remove only single files, because
+  upstream's restore can recursively delete a directory and any repositories inside it.
+- **Recovery for unattended work** (opt-in). Persistent retries give provider outages a longer retry budget, and
+  content-filter recovery can retry a blocked response and then switch to a fallback model you choose, so a brief
+  outage or a block need not end a turn nobody is watching.
+- **A context-management API** for plugins that curate a session's context instead of compacting it into a summary.
+  OpenCode keeps the plugin's decisions with the session and applies them to each request, because without a place
+  for them a plugin had to rebuild every request itself. ICM uses it.
+- **Permissions.** Prompts show the details a plugin or MCP server sends, so you see what you approve; an unanswered
+  request can expire (opt-in), so an agent can carry on while you are away; and you can allow access until restart
+  and review or remove saved approvals.
+- **Stored notices.** Status lines and reminders from OpenCode and plugins are saved into the conversation once
+  instead of being re-added to every request, because re-adding them limited prompt-cache reuse on GPT models. This
+  is the default for every model.
 
-[ACF-CHANGES.md](ACF-CHANGES.md) maps the material changes: what each does, whether it is on by default, and where it
-departs from upstream behavior.
+[ACF-CHANGES.md](ACF-CHANGES.md) maps the material changes: what each does, whether it is on by default, where it
+departs from upstream, and the incidents that prompted some of them.
 
 ## Part of ACF
 
