@@ -565,6 +565,138 @@
         ],
         "time": { "created": 175, "completed": 176 }
       }
+    },
+    {
+      "seq": 176,
+      "message": {
+        "id": "msg_label_two_echoes",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": {
+                "type": "tool.execution",
+                "message": "first\u003cicm-id>msg1234\u003c/icm-id> second\u003cicm-id>b7\u003c/icm-id> last"
+              }
+            },
+            "time": { "created": 176, "completed": 177 }
+          }
+        ],
+        "time": { "created": 176, "completed": 177 }
+      }
+    },
+    {
+      "seq": 177,
+      "message": {
+        "id": "msg_label_ceh",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "done",
+            "name": "read",
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "read complete" }] },
+            "time": { "created": 177, "completed": 178 }
+          },
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "local error" }
+            },
+            "time": { "created": 177, "completed": 178 }
+          },
+          {
+            "type": "tool",
+            "id": "hosted",
+            "name": "search",
+            "executed": true,
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "search complete" }] },
+            "time": { "created": 177, "completed": 178 }
+          }
+        ],
+        "time": { "created": 177, "completed": 178 }
+      }
+    },
+    {
+      "seq": 178,
+      "message": {
+        "id": "msg_label_es",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "local error" }
+            },
+            "time": { "created": 178, "completed": 179 }
+          },
+          {
+            "type": "tool",
+            "id": "stream",
+            "name": "read",
+            "state": { "status": "streaming", "input": "{" },
+            "time": { "created": 178 }
+          }
+        ],
+        "time": { "created": 178 }
+      }
+    },
+    {
+      "seq": 179,
+      "message": {
+        "id": "msg_label_esh",
+        "type": "assistant",
+        "agent": "build",
+        "model": { "id": "model", "providerID": "test" },
+        "content": [
+          {
+            "type": "tool",
+            "id": "error",
+            "name": "read",
+            "state": {
+              "status": "error",
+              "input": {},
+              "error": { "type": "tool.execution", "message": "local error" }
+            },
+            "time": { "created": 179, "completed": 180 }
+          },
+          {
+            "type": "tool",
+            "id": "stream",
+            "name": "read",
+            "state": { "status": "streaming", "input": "{" },
+            "time": { "created": 179 }
+          },
+          {
+            "type": "tool",
+            "id": "hosted",
+            "name": "search",
+            "executed": true,
+            "state": { "status": "completed", "input": {}, "content": [{ "type": "text", "text": "search complete" }] },
+            "time": { "created": 179, "completed": 180 }
+          }
+        ],
+        "time": { "created": 179 }
+      }
     }
   ],
   "cases": [
@@ -709,7 +841,7 @@
             "labels": {
               "emit": true,
               "separator": "\n",
-              "open": "\u003c/icm-id>",
+              "open": "\u003cicm-id>",
               "prefix": "msg",
               "blockPrefix": "b",
               "minDigits": 4,
@@ -723,7 +855,143 @@
           "ids": ["msg_label_ce"],
           "expect": {
             "rows": [{ "id": "msg_label_ce", "tools": [{ "id": "done" }] }],
-            "labels": [{ "messageID": "msg_label_ce", "kind": "tool", "callID": "done", "format": "text" }]
+            "labels": [
+              {
+                "messageID": "msg_label_ce",
+                "kind": "tool",
+                "callID": "done",
+                "format": "text",
+                "text": "\n\u003cicm-id>msg0000\u003c/icm-id>"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "errored-tool-strips-both-echoes-in-one-message",
+      "slice": "M1b",
+      "rows": ["msg_label_two_echoes"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_label_two_echoes",
+                "tools": [{ "id": "error", "error": { "message": "first second last" } }]
+              }
+            ],
+            "labels": [{ "messageID": "msg_label_two_echoes", "kind": "tool", "callID": "error", "format": "error" }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "errored-tool-hosted-final-chooses-later-local-terminal",
+      "slice": "M1b",
+      "rows": ["msg_label_ceh"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_label_ceh",
+                "tools": [
+                  { "id": "done", "status": "completed" },
+                  { "id": "error", "status": "error" },
+                  { "id": "hosted", "status": "completed" }
+                ]
+              }
+            ],
+            "labels": [{ "messageID": "msg_label_ceh", "kind": "tool", "callID": "error", "format": "error" }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "errored-tool-streaming-blocks-only-when-final-local",
+      "slice": "M1b",
+      "rows": ["msg_label_es", "msg_label_esh"],
+      "steps": [
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_label_es",
+                "tools": [
+                  { "id": "error", "status": "error" },
+                  { "id": "stream", "status": "streaming" }
+                ]
+              },
+              {
+                "id": "msg_label_esh",
+                "tools": [
+                  { "id": "error", "status": "error" },
+                  { "id": "stream", "status": "streaming" },
+                  { "id": "hosted", "status": "completed" }
+                ]
+              }
+            ],
+            "labels": [{ "messageID": "msg_label_esh", "kind": "tool", "callID": "error", "format": "error" }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "errored-tool-echo-strips-with-emission-off-but-not-null",
+      "slice": "M1b",
+      "rows": ["msg_label_ce"],
+      "steps": [
+        {
+          "op": "commit",
+          "input": {
+            "author": { "kind": "operator" },
+            "records": [],
+            "labels": {
+              "emit": false,
+              "separator": "\n",
+              "open": "\u003cicm-id>",
+              "prefix": "msg",
+              "blockPrefix": "b",
+              "minDigits": 4,
+              "close": "\u003c/icm-id>"
+            }
+          },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_label_ce",
+                "tools": [{ "id": "done" }, { "id": "error", "error": { "message": "local error" } }]
+              }
+            ],
+            "labels": []
+          }
+        },
+        {
+          "op": "commit",
+          "input": { "author": { "kind": "operator" }, "records": [], "labels": null },
+          "expect": { "ok": true }
+        },
+        {
+          "op": "present",
+          "expect": {
+            "rows": [
+              {
+                "id": "msg_label_ce",
+                "tools": [
+                  { "id": "done" },
+                  { "id": "error", "error": { "message": "local error\u003cicm-id>msg9999\u003c/icm-id>" } }
+                ]
+              }
+            ],
+            "labels": []
           }
         }
       ]
