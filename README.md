@@ -10,28 +10,29 @@ by Anomaly, the maker of OpenCode.**
   </picture>
 </a>
 
-Agentic Collaboration Framework for OpenCode (ACF-OC, repository `acf-opencode`) is the version of OpenCode that the
-Agentic Collaboration Framework (ACF) runs on: OpenCode v2.2.5 with the changes ACF's work needed. ACF runs teams of
-AI agents on long, multi-step work. A lead agent plans the work and delegates parts of it to subagents that research,
-review and build, often several at once and several levels deep. Lead agents in other sessions and projects hand
-each other work, and the work goes on for hours, including while the user is away.
+Agentic Collaboration Framework for OpenCode (ACF-OC, repository `acf-opencode`) is the version of OpenCode, the
+open source AI coding agent, that the Agentic Collaboration Framework (ACF) runs on: OpenCode v2.2.5 with the changes
+ACF's work needed. ACF runs teams of AI agents on long, multi-step work. A lead agent plans the work and delegates
+parts of it to subagents that research, review and build, often several at once and several levels deep. Lead agents
+in other sessions and projects hand each other work, and the work goes on for hours, including while the user is
+away.
 
 That kind of work exposed limits in OpenCode. A subagent's later answer might never reach the agent that asked for
 it. An unanswered permission request left every agent depending on it waiting until someone came back. A short
 provider outage could use up the retries and end a turn nobody was watching. Two things were missing altogether: a
-way for lead agents in different sessions to give each other work inside OpenCode, and a place where a plugin could
-keep its decisions about what the model sees of a conversation. This fork handles those cases and adds what was
-missing.
+way for lead agents in different sessions to give each other work inside OpenCode, and a built-in way to save and
+apply a plugin's decisions about what the model sees of a conversation. This fork addresses those cases, some through
+opt-in settings, and adds what was missing.
 
-ACF changes OpenCode only where a safety or feature need justifies it. Many changes stay off until a setting turns
-them on, or do nothing until a plugin uses them; the ones that change what upstream does by default are marked as
-departures in [ACF-CHANGES.md](ACF-CHANGES.md). Work a plugin can do stays in a plugin, and a change to OpenCode
+ACF's rule is that each change to OpenCode needs a safety or feature reason. Many changes stay off until a setting
+turns them on, or do nothing until a plugin uses them; [ACF-CHANGES.md](ACF-CHANGES.md) records each change's default
+and marks the material departures from upstream. Work a plugin can do stays in a plugin, and a change to OpenCode
 itself has to be worth carrying through every upstream merge. Many of these changes began as patches that ACF's
 agents used daily on OpenCode 1.x.
 
 ## What ACF adds
 
-All of these work without ACF's plugins, except the context-management API, which exists for them.
+These are built into the fork; only the context-management API needs a plugin to do anything.
 
 - **Model profiles.** An agent can offer several named model profiles, and the agent delegating to it picks one per
   task or takes the default. Upstream gives each agent one model, which a caller can override only with a raw model
@@ -43,18 +44,18 @@ All of these work without ACF's plugins, except the context-management API, whic
 - **Subagents that report back** (opt-in). When a subagent ends its turn while its own background subagents are still
   running, upstream returns that interim reply to the caller and never forwards the answer the subagent writes later,
   and Stop does not reach the background work. With this on, the run waits for those results, Stop covers the whole
-  live branch, and a failed run is reported once, with the child's session ID when there is one.
+  branch of running subagents, and a failed run is reported once, with the child's session ID when there is one.
 - **Interlink** (opt-in). Lead agents in different sessions and projects can task and message each other while their
   sessions run on the same OpenCode background service. OpenCode writes each message's first line (kind, sender,
   time) and tracks which tasks still owe an answer, so agents can see where a message came from and what is still
   open; an optional marker labels input that came from your terminal. For sessions on one service, it replaces an
-  external script that could not follow OpenCode's Stop, undo or restart.
+  external messaging script that could not follow OpenCode's Stop, undo or restart.
 - **A Sessions window** in place of the bottom panel. In the terminal UI, one window shows the tree of agents, tasks
-  and subagents under the lead session, ordered by activity and marked where a session waits on a permission or a
-  question, with views for background shells and terminals. Upstream's panel scrolls through either the running or
-  the inactive subagents, five rows high, without the lead session.
-- **Tools wait for an accepted response.** Tools that OpenCode runs for a response start only after that response
-  has finished and been accepted; calls from a refused, failed or stopped response are recorded as not run. Upstream
+  and subagents under the lead session, ordered by activity, with markers for pending permission requests and
+  questions, and views for background shells and terminals. Upstream's panel scrolls through either the running or
+  the inactive subagents, up to five rows high, without the lead session.
+- **Tools wait for a finished response.** Tools that OpenCode runs for a response start only after that response
+  has finished normally; calls from a response that was refused, failed or was stopped are recorded as not run. Upstream
   starts them while the response is still streaming. On ACF's OpenCode 1.x build, a subagent task ran for 54 minutes
   before OpenCode received the refusal of the response that started it. Tools a provider runs or drives itself are
   outside this.
@@ -63,19 +64,20 @@ All of these work without ACF's plugins, except the context-management API, whic
   that file alone. Upstream removes such a path recursively, which can erase a directory and any repositories in it.
 - **Recovery for unattended work** (two opt-ins). Persistent retries extend the retry budget for provider outages;
   upstream's standard policy waits about 84 seconds in total, over up to ten retries, when the provider gives no wait
-  time. Content-filter recovery, for models you configure, retries a response the provider's content filter stopped
-  and, after repeated blocks, continues on a fallback model you pair with it; upstream ends the turn, leaving a
-  waiting parent agent without its result.
-- **A context-management API** for plugins that curate a session's context instead of compacting it. The plugin saves
-  its decisions about what the model sees with the session, and OpenCode applies them when it prepares each request.
-  Before it, ICM's early port to OpenCode 2 reproduced the request conversion itself on every model call (about 2.4
-  seconds at 20,000 messages); `/compact` could bring back what it had removed, and undo, fork or a restart could
-  lose its decisions.
+  time. Content-filter recovery, for models you configure, can retry a response that ends with the provider's
+  content-filter finish and, after repeated blocks, switch to a fallback model you pair with it; upstream ends the
+  turn, leaving a waiting parent agent without its result.
+- **A context-management API** for plugins that curate a session's context instead of compacting it (summarizing
+  older messages). OpenCode saves the plugin's decisions about what the model sees with the session and applies them
+  when it prepares each request. Without it, ACF's context plugin, ICM, had to rebuild each model request itself
+  (about 2.4 seconds per call at 20,000 messages in its early port to OpenCode 2); `/compact` could bring back what it
+  had removed, and undo, fork or a restart could lose its decisions.
 - **Permissions.** Terminal prompts show the details a plugin or MCP server supplies, where upstream's generic prompt
   showed only the tool name. An opt-in timeout lets an unanswered request expire, so the agent continues and reports
-  what it could not do; if it needs that exact access, it can petition, and the petition waits for you. "Allow until
-  restart" covers a lead session and its subagents in that folder, "Always" asks for confirmation, and a Saved
-  approvals view lists and removes saved approvals, which upstream keeps for the whole project with no such view.
+  what it could not do; if it needs that exact access, it can petition (ask again, with its reason), and the petition
+  waits for you. In the full terminal UI, "Allow until restart" covers a lead session and its subagents in that
+  folder, "Always" asks for confirmation, and a Saved approvals view lists and removes saved approvals, which upstream
+  keeps for the whole project with no such view.
 - **Stored notices.** Notices from OpenCode and plugins, such as status lines and reminders, are saved into the
   conversation where they occur instead of being re-added to each request, and never start a turn. On ACF's OpenCode
   1.x build, one GPT session's requests reused only a 37,120-token cached prefix while notices were re-added; with
@@ -109,8 +111,8 @@ When you install one of ACF's plugins, use the acf-opencode release its README n
 - **macOS:** untested.
 
 This is a working fork maintained with limited capacity. Expect rough edges, and read
-[ACF-CHANGES.md](ACF-CHANGES.md) before relying on a feature. ACF adds its own tables to any database it opens; read
-_Your data_ before pointing it at existing data.
+[ACF-CHANGES.md](ACF-CHANGES.md) before relying on a feature. ACF applies its own migrations to its session database;
+read _Your data_ before reusing an existing one.
 
 ## Requirements
 
@@ -134,7 +136,7 @@ bun install --frozen-lockfile
 
 A source checkout is not an isolated installation. It reads OpenCode's usual config, data, state and cache folders,
 where another OpenCode installation may keep its settings, plugins and sign-ins, and other source checkouts of
-OpenCode use the same default database. Before the first launch, follow [docs/acf/first-run.md](docs/acf/first-run.md):
+OpenCode can share its default database. Before the first launch, follow [docs/acf/first-run.md](docs/acf/first-run.md):
 it sets separate folders, a database path and a free service port, defines the `acf` command used below, and starts
 ACF in a project you trust.
 
