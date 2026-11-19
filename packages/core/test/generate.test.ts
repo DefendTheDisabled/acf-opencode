@@ -219,6 +219,8 @@ resolverIt.effect("resolves dynamic models with their catalog metadata", () =>
       cost: selected.cost,
       limit: selected.limit,
       notices: { requestOnly: undefined, default: undefined },
+      // ACF: CP-ocp-116 — the resolution records the package that served it.
+      package: selected.package,
     })
   }),
 )
