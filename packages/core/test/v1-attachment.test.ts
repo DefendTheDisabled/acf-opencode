@@ -924,6 +924,8 @@ describe("V1Attachment", () => {
       fs.symlinkSync(target, at, "junction")
       return at
     }
+    // Remove the link itself before the sandbox goes: a junction with rmdir on Windows, a symlink with unlink elsewhere.
+    const unlink = (at: string) => (windows ? fs.rmdirSync(at) : fs.unlinkSync(at))
 
     it("refuses a path that crosses a link without calling anything that follows one", () =>
       Effect.gen(function* () {
@@ -947,7 +949,7 @@ describe("V1Attachment", () => {
           expect(run.probe.links).not.toContain(through)
         }
         expect(relative(dir, rooted.probe.links)).toEqual(["shortcut"])
-        fs.rmdirSync(at)
+        unlink(at)
       }))
 
     it("checks each component below the root once, shallowest first, and nothing at or above it", () =>
@@ -977,7 +979,7 @@ describe("V1Attachment", () => {
 
         expect(attached(result).size).toBe(18)
         expect(relative(root, probe.links)).toEqual(["file.txt"])
-        fs.rmdirSync(view)
+        unlink(view)
       }))
 
     it("refuses without following when a link check fails, and reports a vanished component as missing", () =>

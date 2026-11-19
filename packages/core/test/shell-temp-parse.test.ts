@@ -2,6 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { ShellParse } from "@opencode/core/shell/parse"
 
+// cmd.exe is a shell only on Windows. Elsewhere ShellSelect.name keeps the ".exe", as upstream's does, so a
+// "cmd.exe" shell gets POSIX rules and the cmd cases below do not apply.
+const windows = process.platform === "win32"
+
 // The agent shell tool requests `paths`; scheduled-prompt checks read only `directories` and must stay native.
 describe("CP062 scan modes: native directories by default, DD-1 paths only on request", () => {
   const native = (command: string, shell = "pwsh") => Effect.runPromise(ShellParse.scan(command, shell, "C:/workspace"))
@@ -49,8 +53,6 @@ describe("CP062 scan modes: native directories by default, DD-1 paths only on re
     expect((await native("Remove-Item -LiteralPath 'C:/outside/f.txt'")).paths).toBeUndefined()
     expect((await requested("Remove-Item -LiteralPath 'C:/outside/f.txt'")).paths).toEqual([{ path: "C:/outside/f.txt" }])
     expect((await native("chmod +x /outside/file", "bash")).paths).toBeUndefined()
-    expect((await native("cd /d C:/outside", "cmd.exe")).directories).toEqual(["/d", "C:/outside"])
-    expect((await requested("cd /d C:/outside", "cmd.exe")).directories).toEqual(["C:/outside"])
     // Ordinary directory changes are identical in both modes.
     for (const scan of [native, requested]) {
       expect(await scan("Set-Location -LiteralPath 'C:/outside'")).toEqual({ commands: [], directories: ["C:/outside"] })
@@ -61,8 +63,13 @@ describe("CP062 scan modes: native directories by default, DD-1 paths only on re
     }
   })
 
+  test.skipIf(!windows)("cmd switch filters apply only when paths are requested", async () => {
+    expect((await native("cd /d C:/outside", "cmd.exe")).directories).toEqual(["/d", "C:/outside"])
+    expect((await requested("cd /d C:/outside", "cmd.exe")).directories).toEqual(["C:/outside"])
+  })
+
   // cmd has no backslash escapes, so this applies to both callers: POSIX reading would make C:\outside cwd-relative.
-  test("cmd backslash paths and case-insensitive heads apply in both modes", async () => {
+  test.skipIf(!windows)("cmd backslash paths and case-insensitive heads apply in both modes", async () => {
     for (const scan of [native, requested])
       expect(await scan("CD C:\\outside", "cmd.exe")).toEqual({ commands: [], directories: ["C:\\outside"] })
   })
@@ -135,14 +142,17 @@ describe("CP062 filesystem operands", () => {
     ])
   })
 
-  test("cmd switches and chmod modes do not become drive-root asks", async () => {
+  test.skipIf(!windows)("cmd switches do not become drive-root asks", async () => {
     expect((await scan("dir /s C:/outside", "cmd.exe")).paths).toEqual([{ path: "C:/outside" }])
     expect((await scan("cd /d C:/outside", "cmd.exe")).directories).toEqual(["C:/outside"])
+  })
+
+  test("chmod modes do not become path asks", async () => {
     expect((await scan("chmod +x /outside/file", "bash")).paths).toEqual([{ path: "/outside/file" }])
   })
 
   // POSIX unescaping would read C:\outside as the cwd-relative C:outside and skip the outside ask.
-  test("cmd keeps backslash paths as typed and matches heads case-insensitively", async () => {
+  test.skipIf(!windows)("cmd keeps backslash paths as typed and matches heads case-insensitively", async () => {
     expect((await scan("del C:\\outside\\file.txt", "cmd.exe")).paths).toEqual([{ path: "C:\\outside\\file.txt" }])
     expect((await scan('DIR "C:\\Program Files\\x"', "cmd.exe")).paths).toEqual([{ path: "C:\\Program Files\\x" }])
     expect(await scan("CD C:\\outside", "cmd.exe")).toEqual({ commands: [], directories: ["C:\\outside"] })
