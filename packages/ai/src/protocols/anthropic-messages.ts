@@ -915,7 +915,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
   const providerMetadataKey = request.model.route.providerMetadataKey ?? request.model.provider
   // Text updates stay where they are unless a user turn follows them; then they move after the latest
   // user turn, the nearest spot where Anthropic accepts a native system message.
-  // ACF CP-ocp-075 DD-1 A (Sean's exception): refusing routes hold updates natively too. After a reply that is not
+  // ACF CP-ocp-075 DD-1 A (the maintainer's exception): refusing routes hold updates natively too. After a reply that is not
   // kept, a held update follows user-side input stored later (a recovery notice); from the first kept reply on, every
   // request places it identically.
   const holdUpdates = supportsNativeSystemUpdates(request)

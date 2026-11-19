@@ -1,0 +1,128 @@
+# What ACF changes in OpenCode
+
+This is a user-facing map of the material changes the Agentic Collaboration Framework (ACF) fork makes to
+[OpenCode](https://github.com/anomalyco/opencode). It is not a full patch inventory. The fork is based on
+**OpenCode v2.2.5**. Each row names its group in ACF's change index (`V2-n`) so later release notes can point back
+to it.
+
+The columns:
+
+- **Default**: *On* works with no configuration; *Off* needs the named key; *Plugin* does nothing until a plugin uses
+  it.
+- **Departs from upstream**: *Yes* means it changes something upstream OpenCode does by default; the row says what.
+
+ACF adds its own tests and changes some upstream ones. The README's *Platform status* lists the suites run for this
+release and the failures ACF knows about.
+
+## Multi-agent work
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| **Model profiles.** An agent can list `model_profiles`, each an alias and a `provider/model#variant` reference; the first is its default model. The subagent tool picks one by alias (`model_profile`), so the caller chooses the model for each task. | When configured | No | V2-4 |
+| **Roles and retired agent IDs.** With the switch on, an agent's identity matches its provider and model (not the variant); a retired agent ID can point to a `role#alias` with `superseded_by` (its stored model and effort are kept) or be refused with `unavailable`; and `model_permissions` adds permission rules per model. ACF's four roles are configuration, shown in the [template](acf/config/opencode.example.jsonc). | Off: `experimental.acf_role_profiles` | No | V2-71 |
+| **Delegation limits.** The subagent tool can start a subagent asynchronously (`async`). An agent's `task_budget` caps the fresh subagents it may start per turn when it runs as a subagent (`0` turns off nested delegation), and `experimental.subagent_depth` limits nesting. | On; limits when configured | No | V2-4 |
+| **Async subagent protocol.** A run waits while its asynchronous subagents still owe it a result; results stay with the run that asked; Stop stops the live branch; each failure is reported once; receipts and a status line show what is outstanding. | Off: `experimental.subagent_attached_return` | No | V2-17 |
+| **Attached background commands.** With the same switch on, a shell command started with both `background` and `attach: true` holds a subagent until the command reports back, instead of letting it return early. | Off: same switch, then per command | No | V2-29, V2-62 |
+| **Interlink.** Top-level sessions on the same background service can message and task each other (`interlink` and `session_status` tools), with sender identity, reply tracking, a pending-asks list, limits, and reconciliation after Stop, undo or restart. Both sessions must run on the background service, not `--standalone`, and `interlink` permission rules decide who may reach whom. With `experimental.interlink.marker`, input that reaches a session over HTTP (your terminal, a script, another program) is labelled with where it came from before the model reads it. A subagent whose delegation tool is available may message its own parent (`interlink_parent`). | Off: `experimental.interlink.enabled` | No | V2-68, V2-69, V2-70 |
+| **Delegation cache hold.** While a parent waits on a subagent, ACF re-sends the parent's last eligible request to keep an Anthropic one-hour prompt cache from expiring, up to `max_holds` times. Each hold is a request to the provider and an attempt, not a guaranteed cache hit. It only engages for requests whose credential a sign-in plugin supplies as a bearer token in place of a placeholder; ACF publishes no such plugin, so with an API key it does nothing. | Off: `experimental.cache_hold` | No | V2-31, V2-60 |
+| **Fast per conversation.** A root conversation can opt into OpenAI priority ("Fast") requests with a TUI switch; its subagents follow the root's current choice. `experimental.fast_models` replaces the built-in list of eligible model IDs (`[]` turns it off). The request asks for priority; speed and billing are the provider's. | Off per conversation | No | V2-30 |
+
+## Sessions window and terminal UI
+
+TUI settings live in `cli.json` in OpenCode's config folder.
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| **Sessions window replaces the bottom panel.** One window with Sessions, Shell and Terminals views shows the conversation tree (agents, tasks, subagents) in activity order with dates, and folds idle branches; the footer counts running sessions and out-of-sight terminals. | On | **Yes**: upstream's bottom panel and its `session.subagents` setting are removed | V2-18, V2-24, V2-36, V2-51 |
+| **Stop and navigation in subagents.** In a subagent's view, Esc and Ctrl+C go to the parent session and never quit the app; the interrupt command stops the subagent on screen, and the Sessions window stops the selected session or shell (`session.tree.interrupt`, Ctrl+D). | On | **Yes**: Esc and Ctrl+C act differently in a subagent | V2-18, V2-51 |
+| Context gauge as a share of the model's input; questions and forms drawn over the panel; subagent cards with a one-line live status; scroll anchoring that keeps your place while content above changes. | On | No | V2-18, V2-21 |
+| Wall clock under messages (`session.timestamps`), `agent@project` below the prompt (`prompt.project`), and a 12- or 24-hour clock everywhere (`clock`). | Off: those `cli.json` keys | No | V2-18, V2-24 |
+| Described notices show one line that opens to the full text on click; `session.notices: "show"` opens them all. | On | No | V2-33 |
+| Named subagent continuations, a quieter subagent header, one-row tool summaries. In the full TUI, each folder keeps its unsent new-session text, saved to disk shortly after you type (best effort). | On | No | V2-67, V2-72 |
+| Short model IDs at turn end and `agent:model` labels in task cards, the Sessions window and contacts. | Off: `experimental.acf_role_profiles` | No | V2-71, V2-72 |
+
+## Safety and recovery
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| **Accepted-response tool gate.** A tool that runs on your machine starts only after the model response that asked for it has finished and been accepted. If that response is refused, fails or is stopped, no such tool runs and its calls are recorded as not run. Tools the provider runs on its own side are not held, so a failed response does not prove nothing happened there. | On | **Yes**: local tools start later than upstream, after the whole response | V2-11 |
+| **Content-filter recovery.** When a configured model's response ends with the provider's content-filter reason, the session retries it and then continues on the fallback model you configured, telling the agent what happened. Other refusals and errors do not take this path. Tested with Anthropic models. | Off: `experimental.content_filter_fallback` | No | V2-11 |
+| **Persistent retries.** Outage failures are retried after nominal waits doubling from 2 to 256 seconds. Retrying stops at the failure after eight retries in one outage, or once `give_up_after` milliseconds of failing time have passed (default three hours); that budget is checked at each failure and is not a wall-clock deadline. Usage-limit waits that a provider plugin vouches for are not counted and can each last up to seven days. | Off: `retry.persistent` | No | V2-7 |
+| **Safer undo.** Before changing anything, `/undo` and `/redo` check every path and refuse the whole request, with the reason, when a path is inside another repository or submodule, is or passes through a link, is a directory, or is otherwise unsafe; such a refusal changes no files or messages. Removal never deletes a directory, and a Windows case-only rename keeps the only copy. Snapshot capture failures are shown, redo uses exact saved state, and where files cannot be restored a separately labelled messages-only undo is offered, which leaves files as they are. | On | **Yes**: some undo and redo requests that upstream would carry out are refused | V2-5, V2-19, V2-61 |
+| Git child processes get a constructed environment rather than the caller's. | On | No | V2-1 |
+| The model catalog survives a failed cache read. | On | No | V2-2 |
+| While the TUI owns the terminal, process warnings are written to the log instead of over the screen. | On | No | V2-12 |
+| Literal zero-width joiners survive restore paths; step-limit warnings keep the request intact. | On | No | V2-27 |
+
+## Permissions
+
+Permission rules decide what a tool may do after OpenCode recognizes it. They are approvals, not a sandbox: an
+allowed shell command runs with your user's rights.
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| Permission prompts show the plugin's or MCP server's request details. | On | No | V2-6 |
+| **Timeouts and petitions.** An unanswered permission request expires after `experimental.permission_timeout` minutes; after an unanswered or expired request, the agent can petition for exact-scope access (`request_access`). Separately, with `experimental.continue_loop_on_deny`, a top-level Reject asks for a reason and the agent continues with it. | Off: each key on its own | No | V2-16 |
+| **Allow until restart and Saved approvals.** "Allow until server restart" sits between Once and Always; it is kept in memory only, for the root session and its subagents in that folder. Saving Always now asks for confirmation. A Saved approvals view lists what is saved. | On | **Yes**: Always needs a confirmation | V2-65 |
+| Named shell scopes are asked and saved exactly; a scope that cannot be saved exactly is offered Once only. | On | **Yes**: some requests offer Once only | V2-14 |
+
+## Shells and working folders
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| **Temp folder handling.** Agent shells get OpenCode's approved scratch folder as `TEMP`. For projects in a local folder, read-only access anywhere under the system temp folder skips the outside-folder (`external_directory`) prompt; the tool's own permission still applies. The first write elsewhere under system temp is refused once, with guidance to use the scratch folder. | On | **Yes**: temp reads do not ask, and shells get a different `TEMP` | V2-14 |
+| An optional separate folder for agents' working files. | Off: `experimental.work_dir` or `OPENCODE_WORK_DIR` | No | V2-14 |
+| When a source run is started with Bun's `--cwd`, `--no-env-file` and `--no-install` flags, the background service and the respawns it starts keep them, so a project's `.env` or `bunfig.toml` is not loaded by accident. | On | No | V2-35 |
+
+## Model requests and caching
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| **Stored notices.** Notices from the host and plugins (status, reminders) are stored as model input and never start a turn. | On | **Yes**: every model defaults to stored delivery; per-model `settings.notices.requestOnly: "allow"` restores request-only delivery | V2-10, V2-25, V2-64 |
+| A configured Anthropic cache TTL is applied to every generated cache marker; cache breakpoints stay before request-only messages. | When configured | No | V2-3, V2-13 |
+| **ChatGPT usage figures.** An experimental API (`experimental.usage.subscription`) returns 5-hour and weekly usage figures for Core's own ChatGPT sign-in, on request. It does not poll in the background or expose the sign-in. | On (API) | No | V2-66 |
+
+## Context management API
+
+ACF adds a Core context subsystem for context-management plugins. A plugin that registers as the context owner
+manages every session it accepts; native compaction is turned off for those sessions and is handed back only on a
+deliberate signal. Plugins get rendered owner records, readings, prepared and late hooks, an output-limit fit to the
+owner's projection, user-only notes that never reach the model, exact incremental history reads, and export and
+import that keep context. Sessions that no such plugin manages still use native compaction; ACF's retry settings apply to it too.
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| Context owner, gated compaction and handover | Plugin | No | V2-38, V2-39, V2-42, V2-47, V2-48, V2-49, V2-50, V2-52, V2-53, V2-59 |
+| Context gauge before the first reading | Plugin | No | V2-45 |
+| Stale-tool settlement reads only candidate or changed rows (performance) | On | No | V2-41, V2-54 |
+| User-only notes | Plugin | No | V2-55 |
+| Output-limit fit to the owner's projection | Plugin | No | V2-57 |
+
+ICM (Intelligent Context Management) is ACF's context-management plugin and uses this API. Its repository is
+coming: <https://github.com/DefendTheDisabled/intelligent-context-management>.
+
+## Plugin API
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| Integration actions, sign-in row edits, located integration updates; one grouped entry for a method's saved sign-ins | Plugin | No | V2-8, V2-9 |
+| Plugin session steps before a session is created and after a fork | Plugin | No | V2-20 |
+| Request tail for plugins; plugin-requested instruction refresh; true session date lines | Plugin | No | V2-13, V2-34 |
+| Incremental whole stored history with exact revisions | Plugin | No | V2-22, V2-23, V2-26 |
+| TUI: route titles, a clock value, pages beside the native sidebar, plugin-route tabs and saved-scope view | Plugin | No | V2-40, V2-44, V2-46 |
+| Specific reads accept `x-opencode-no-load: 1`, skip loading optional enrichment and say so in their response; the header does not make other reads non-loading. | API | No | V2-43 |
+
+## Moving from OpenCode v1
+
+| What it does | Default | Departs from upstream | Group |
+|---|---|---|---|
+| **The v1 importer** brings sessions over with permissions translated conservatively (valid legacy rules that cannot be expressed are narrowed; malformed ones stop the import), attachments, compaction counters and reasoning, and settles answers that were interrupted. It does not recreate v1's snapshot data, so imported history cannot restore files (messages-only undo). Re-importing a context-managed session is refused. | Used when importing | No | V2-28, V2-32, V2-56, V2-58, V2-61, V2-63 |
+| v1 `mcp.<name> = { enabled }` entries toggle the server an earlier config document defines. | On | No | V2-15 |
+
+## Not included
+
+- Launchers, deployment scripts and private configuration from ACF's own installation.
+- Sign-in add-ons that are not published.
+- ACF's skills, agent prompts and guidance documents. They live in the ACF hub repository:
+  <https://github.com/DefendTheDisabled/agentic-collaboration-framework>.
+- ACF's plugins (ICM, SAMS, ISC). Each has its own repository; see the README.

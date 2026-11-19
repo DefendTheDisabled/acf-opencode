@@ -83,7 +83,7 @@ const texts = (items: ReadonlyArray<{ type: string; payload?: unknown }>) =>
   items.flatMap((item) =>
     item.type === "user" || item.type === "synthetic" ? [(item.payload as { text: string }).text] : [],
   )
-// v0.10.18 (Sean, 2026-11-09, option 3): the switch governs whether Interlink is available, as OpenCode's own
+// v0.10.18 (maintainer, 2026-11-09, option 3): the switch governs whether Interlink is available, as OpenCode's own
 // configuration switches do. A send already under way when a reload turns it off may finish, so the "off" cases below
 // assert that convention (the send completes and is delivered), not a refusal. The native facts they rest on (the
 // reload changes the switch without disposing the permission service; a claimed reply outlives a teardown) still hold.
@@ -323,51 +323,62 @@ const compile = (text: string) => {
   if (declarations.length !== 1) throw new Error("native function is not unique")
   return new Bun.Transpiler({ loader: "ts" }).transformSync(`const ${declarations[0].getText(parsed)};`)
 }
-const before = Bun.spawnSync(["git", "show", "3bb6975e0a:packages/server/src/process.ts"], { cwd: process.cwd() })
-if (before.exitCode !== 0) throw new Error(before.stderr.toString())
-const variants = [
-  { name: "baseline", body: compile(before.stdout.toString()) },
-  { name: "current", body: compile(source) },
-]
+// The baseline is a commit in ACF's history. A shallow clone or a source archive lacks it, and the F5 tests skip.
+const baseline = "3bb6975e0a"
+const present = Bun.spawnSync(["git", "cat-file", "-e", `${baseline}^{commit}`], { cwd: process.cwd() }).exitCode === 0
+const before = present
+  ? Bun.spawnSync(["git", "show", `${baseline}:packages/server/src/process.ts`], { cwd: process.cwd() })
+  : undefined
+if (before !== undefined && before.exitCode !== 0) throw new Error(before.stderr.toString())
+const variants =
+  before === undefined
+    ? []
+    : [
+        { name: "baseline", body: compile(before.stdout.toString()) },
+        { name: "current", body: compile(source) },
+      ]
 for (const failure of [false, true])
-  test(`F5 the recovery fiber keeps native recovery's own exit after the post-step: ${failure ? "defect" : "success control"}`, async () => {
-    for (const variant of variants) {
-      const fibers: Fiber.Fiber<unknown, unknown>[] = []
-      const observed = {
-        ...Effect,
-        forkScoped: <A, E, R>(body: Effect.Effect<A, E, R>) =>
-          Effect.forkScoped(body).pipe(Effect.tap((fiber) => Effect.sync(() => fibers.push(fiber)))),
+  test.skipIf(variants.length === 0)(
+    `F5 the recovery fiber keeps native recovery's own exit after the post-step: ${failure ? "defect" : "success control"}`,
+    async () => {
+      for (const variant of variants) {
+        const fibers: Fiber.Fiber<unknown, unknown>[] = []
+        const observed = {
+          ...Effect,
+          forkScoped: <A, E, R>(body: Effect.Effect<A, E, R>) =>
+            Effect.forkScoped(body).pipe(Effect.tap((fiber) => Effect.sync(() => fibers.push(fiber)))),
+        }
+        const install = new Function("Effect", "Exit", `${variant.body}; return installRestartContinuity;`)(
+          observed,
+          Exit,
+        ) as (
+          restart: { resumeSuspendedSessions: Effect.Effect<void> },
+          after: Effect.Effect<void>,
+        ) => Effect.Effect<void, never, Scope.Scope>
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const seen: string[] = []
+              const marker = new Error("native recovery defect")
+              const native = Effect.sync(() => seen.push("native")).pipe(
+                Effect.andThen(failure ? Effect.die(marker) : Effect.void),
+              )
+              yield* install(
+                { resumeSuspendedSessions: native },
+                Effect.sync(() => {
+                  seen.push("after")
+                }),
+              )
+              expect(fibers).toHaveLength(1)
+              const result = yield* Fiber.await(fibers[0])
+              expect(seen).toEqual(["native", "after"])
+              expect(Exit.isFailure(result)).toBe(failure)
+            }),
+          ),
+        )
       }
-      const install = new Function("Effect", "Exit", `${variant.body}; return installRestartContinuity;`)(
-        observed,
-        Exit,
-      ) as (
-        restart: { resumeSuspendedSessions: Effect.Effect<void> },
-        after: Effect.Effect<void>,
-      ) => Effect.Effect<void, never, Scope.Scope>
-      await Effect.runPromise(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const seen: string[] = []
-            const marker = new Error("native recovery defect")
-            const native = Effect.sync(() => seen.push("native")).pipe(
-              Effect.andThen(failure ? Effect.die(marker) : Effect.void),
-            )
-            yield* install(
-              { resumeSuspendedSessions: native },
-              Effect.sync(() => {
-                seen.push("after")
-              }),
-            )
-            expect(fibers).toHaveLength(1)
-            const result = yield* Fiber.await(fibers[0])
-            expect(seen).toEqual(["native", "after"])
-            expect(Exit.isFailure(result)).toBe(failure)
-          }),
-        ),
-      )
-    }
-  })
+    },
+  )
 
 for (const change of [false, true])
   enabled.live(

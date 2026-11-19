@@ -253,7 +253,9 @@ const active = Effect.fnUntraced(function* (
     `Most recently active idle sessions: ${idle.length}`,
     ...idle,
     ...(idle.length < IDLE_LIMIT && candidates.length >= IDLE_CANDIDATES
-      ? ["Older contactable sessions may exist: use an exact session ID or SAMS's session tools."]
+      ? [
+          "Older contactable sessions may exist: use an exact session ID (a session search tool, where one is installed, can find it).",
+        ]
       : []),
   ]
 })

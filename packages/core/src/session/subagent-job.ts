@@ -25,7 +25,7 @@ import { SubagentCompletion } from "./subagent-completion.js"
 //   chosen, and the result is taken from that run only. Every consumer is bound to the accepted generation.
 // - C-4 delivery dispositions: already-admitted notices are only acknowledged; failures are retried, and an
 //   exhausted delivery is marked and reported in the waiting parent's result.
-// - DD-2 B (lead decision from Sean's direction): an answer finished just before a follow-up is read is sent to an
+// - DD-2 B (lead decision from the maintainer's direction): an answer finished just before a follow-up is read is sent to an
 //   async caller at once; an unsent answer is bundled into the end-of-run result, in transcript order.
 // - C-3 branch stop: a stop request stops the stopped session's live branch top-down, waits for it to settle and
 //   stores a summary; its notices become evidence.

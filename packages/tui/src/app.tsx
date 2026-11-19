@@ -1114,7 +1114,7 @@ function App() {
         },
         category: "System",
       },
-      // ACF CP-ocp-104 2.2 (Sean, feedback 1): the name the Interlink marker gives this terminal's input.
+      // ACF CP-ocp-104 2.2 (maintainer, feedback 1): the name the Interlink marker gives this terminal's input.
       {
         name: "opencode.user_name",
         title: "Set user name",

@@ -38,7 +38,7 @@ export function PromptFooter(props: {
     const count = props.context.data.session
       .family(props.sessionID)
       .filter((id) => id !== props.sessionID && props.context.data.session.status(id) === "running").length
-    // ACF CP-ocp-101 v0.5 (Sean): ACF's count names running child sessions "sessions"; upstream's says "subagents".
+    // ACF CP-ocp-101 v0.5 (maintainer): ACF's count names running child sessions "sessions"; upstream's says "subagents".
     const total = count + (props.tree?.partners ?? 0)
     return total ? `${total} ${props.tree ? "session" : "subagent"}${total === 1 ? "" : "s"}` : undefined
   })
@@ -222,7 +222,7 @@ export default Plugin.define({
             family().flatMap((id) => data.session.get(id) ?? []),
           ),
         )
-        // CP-ocp-101 v0.5 (Sean): a terminal counts only while it runs out of sight. The selected terminal is the one
+        // CP-ocp-101 v0.5 (maintainer): a terminal counts only while it runs out of sight. The selected terminal is the one
         // the right pane shows: opening the sidebar or a panel deselects it (session-frame.tsx).
         const hidden = () => {
           if (!props.sessionID || !terminals.available()) return 0

@@ -167,7 +167,7 @@ describe("persistent session retries (CP-ocp-054)", () => {
     ),
   )
 
-  // CP-ocp-054 Amendment A1 (Sean, 2026-11-15): "2 4 8 16 32 64 128 256s, then stop."
+  // CP-ocp-054 Amendment A1 (maintainer, 2026-11-15): "2 4 8 16 32 64 128 256s, then stop."
   const ladder = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000]
 
   it.effect("T-3 outage waits double from 2 s to 256 s and the failure after the eighth retry stops before hooks", () =>

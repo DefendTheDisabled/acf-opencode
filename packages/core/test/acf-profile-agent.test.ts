@@ -17,7 +17,7 @@ const definition: ProfileAgent.Definition = {
   system: 'Common role.\n<acf-model ids="test/m">\nM role.\n</acf-model>\n',
   modelPermissions: Object.freeze({
     "test/m": Object.freeze([{ action: "*", resource: "*", effect: "deny" as const }]),
-    "test/n": Object.freeze([{ action: "courtlistener_*", resource: "one", effect: "ask" as const }]),
+    "test/n": Object.freeze([{ action: "lookup_*", resource: "one", effect: "ask" as const }]),
   }),
 }
 
@@ -79,15 +79,13 @@ describe("ProfileAgent.needsModelRules", () => {
   test("only requested action matters, not map presence, selected key, resource, or rule effect", () => {
     const agent = {
       modelPermissions: {
-        "test/unselected": [{ action: "courtlistener_*", resource: "one", effect: "allow" as const }],
+        "test/unselected": [{ action: "lookup_*", resource: "one", effect: "allow" as const }],
       },
     }
     expect(ProfileAgent.needsModelRules(agent, "read")).toBe(false)
-    expect(ProfileAgent.needsModelRules(agent, "courtlistener_search")).toBe(true)
-    expect(ProfileAgent.needsModelRules({}, "courtlistener_search")).toBe(false)
-    expect(ProfileAgent.needsModelRules(agent, "COURTLISTENER_SEARCH")).toBe(
-      Wildcard.match("COURTLISTENER_SEARCH", "courtlistener_*"),
-    )
+    expect(ProfileAgent.needsModelRules(agent, "lookup_search")).toBe(true)
+    expect(ProfileAgent.needsModelRules({}, "lookup_search")).toBe(false)
+    expect(ProfileAgent.needsModelRules(agent, "LOOKUP_SEARCH")).toBe(Wildcard.match("LOOKUP_SEARCH", "lookup_*"))
   })
 })
 

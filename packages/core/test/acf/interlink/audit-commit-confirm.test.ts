@@ -1,7 +1,7 @@
 // Ported from the late-seam audit's third confirmation, Appendix L (Associate-GPT, opencode-pr 55944f26; source SHA-256
 // 494db9d34b4238474ef07fd44df0a7bbb4be9336b894336eaf1f205fdd12f1cf), CP-ocp-103 2.1. Real builtin graph, tools,
 // Location map and Config; only a real configuration-file read is held. The audit wrote J1, J3 and J5 to expect a
-// refusal when the sender's switch turns off during the send (LC-M04). Sean chose option 3 on 2026-11-09: the switch
+// refusal when the sender's switch turns off during the send (LC-M04). The maintainer chose option 3 on 2026-11-09: the switch
 // governs availability, as OpenCode's own configuration switches do, and a send already under way when it changes
 // may finish. So those cases now assert that convention (the send completes), and are named so; their on controls,
 // J2 and J4 are unchanged. J5's send from a tool snapshot taken before the reload is not under way: as Schedule

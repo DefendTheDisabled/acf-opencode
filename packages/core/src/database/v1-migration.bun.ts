@@ -1744,7 +1744,7 @@ function serializeRecent(
             .map((part) => (part.type === "text" ? part.text : ""))
             .join("\n\n")}`,
         ]
-      // A response the content filter refused is never sent to a model again (CP-ocp-053 C-15, opencode-pr:1710).
+      // A response the content filter refused is never sent to a model again (CP-ocp-053 C-15).
       if (
         normalizeFinish(message.value.finish) === "content-filter" ||
         message.value.error?.name === "ContentFilterError"

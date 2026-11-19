@@ -32,7 +32,7 @@ export interface Decision {
   readonly delay: number
 }
 
-// Outage ladder (CP-ocp-054 A1, Sean 2026-11-15): nominal waits double from 2 s to 256 s, and the
+// Outage ladder (CP-ocp-054 A1, maintainer 2026-11-15): nominal waits double from 2 s to 256 s, and the
 // failure after eight retries in one outage streak stops. A vouched wait or an incomplete answer
 // starts a new streak. A run of zero-wait vouched limits keeps its own 2 s to 60 s pacing and is
 // never stopped by the count.

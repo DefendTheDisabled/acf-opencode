@@ -84,7 +84,7 @@ for (const kind of ["message", "task", "start"] as const)
               yield* reply(a.scoped, request.id, "once")
               const result = yield* Fiber.join(pending)
               const effects = yield* rows
-              // v0.10.18 (Sean, option 3): a message already waiting on its ask when the switch turns off may finish. A task
+              // v0.10.18 (maintainer, option 3): a message already waiting on its ask when the switch turns off may finish. A task
               // or a start is still refused: after the ask its recipient can no longer return it (MF-06, LC-M02), since a
               // Location with the switch off has no Interlink tool.
               const refused = change && kind !== "message"
@@ -482,7 +482,7 @@ for (const followup of [false, true])
               yield* reply(a.scoped, request.id, "once")
               const result = yield* Fiber.join(pending)
               const sent = (yield* rows).filter((row) => row.kind === "message" && row.payload?.text.includes("second"))
-              // v0.10.18 (Sean, option 3): a send already waiting on its reset ask when the switch turns off may finish.
+              // v0.10.18 (maintainer, option 3): a send already waiting on its reset ask when the switch turns off may finish.
               expect(result.status).toBe("completed")
               expect(sent).toHaveLength(1)
             }),
@@ -594,7 +594,7 @@ for (const change of [false, true])
             expect(yield* service.on(a.session)).toBe(!change)
             yield* reply(b.scoped, request.id, "once")
             const result = yield* Fiber.join(pending)
-            // v0.10.18 (Sean, option 3): a send already waiting on its reset ask when the switch turns off may finish.
+            // v0.10.18 (maintainer, option 3): a send already waiting on its reset ask when the switch turns off may finish.
             expect(result.status).toBe("completed")
             const answer = (yield* rows).filter(
               (row) => row.kind === "message" && row.payload?.text.includes("converted answer"),

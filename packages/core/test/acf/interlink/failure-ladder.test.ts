@@ -305,7 +305,7 @@ describe("the failure notice with the retry ladder (2.7, 2.8; CP-ocp-054 A1)", (
       expect(waiting!.at - Date.now()).toBeGreaterThan(7_000_000)
       expect(yield* service.failure(b.id)).toBeUndefined()
 
-      // Stopping the wait is Sean's Stop, not a failure: the held task closes as stopped and its sender is told so
+      // Stopping the wait is the user's Stop, not a failure: the held task closes as stopped and its sender is told so
       // (2.8); no failure notice is decided, and the model is not asked again.
       const sessions = yield* Session.Service
       const asked = (yield* llm.requests()).length

@@ -380,7 +380,7 @@ for (const closing of ["cancel", "stop"] as const)
     ),
   )
 
-// OE-01 (pending Sean's answer): a reply-tool withdrawal decided while the first task's native preparation waits. While
+// OE-01 (pending the maintainer's answer): a reply-tool withdrawal decided while the first task's native preparation waits. While
 // that input is `pending` no closer writes its input fact; the first-task step settles it from native presence and
 // honours the close: Stop-like, the input is delivered, with no wake, and the caller is told once.
 enabled.live(

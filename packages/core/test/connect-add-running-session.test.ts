@@ -1,11 +1,11 @@
 // Probe: does adding a provider account through Connect (code-mode OAuth completion) interrupt a running primary session
 // and its foreground subagent at the same location? Credential-free; investigation only, no product code is changed.
-// Author: Partner-Opus 2026-10-24T02:35-05:00 (ses_e933eb1a7ffejf94bTPTUg13X4) for Principal-Opus ses_e9e5c5a23ffeK0GTY4k9POcDy7.
+// Author: Partner-Opus 2026-10-24T02:35-05:00 for Principal-Opus.
 //
 // R (primary) calls the real `subagent` tool in the foreground; child C blocks in the latch tool `probe_wait`. While C is
 // held, the probe runs the exact Core path the TUI's Connect dialog drives for a second account (Integration.oauth.connect +
 // oauth.complete -> Credential.create, which makes the new row active and publishes credential.updated + credential.switched)
-// and then the reactions the v2 Anthropic plugin performs on those events (integration.reload for its menu, model.reload when
+// and then the reactions a v2 sign-in plugin performs on those events (integration.reload for its menu, model.reload when
 // its zero-cost flag flips, provider reload). A third account is added while C's final answer is mid-stream.
 // Controls at the same point: an explicit interrupt of R (the trace must show it), and a whole-location invalidation (the v2
 // analogue of v1's instance.dispose), recorded for comparison.
@@ -91,7 +91,7 @@ for (const mode of ["add", "interrupt-control", "location-invalidate"] as const 
             .transform((editor) =>
               editor.method.update({
                 integrationID,
-                method: { id: methodID, type: "oauth", label: "Claude Pro/Max (probe)" },
+                method: { id: methodID, type: "oauth", label: "Example sign-in (probe)" },
                 authorize: () =>
                   Effect.succeed({
                     mode: "code" as const,

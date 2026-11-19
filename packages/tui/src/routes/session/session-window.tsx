@@ -138,7 +138,7 @@ export function ShellView(props: {
       }}
       actions={[
         {
-          // One word and one key end the selected row in every view of the window (Sean, CP-ocp-101 §4 item 9).
+          // One word and one key end the selected row in every view of the window (maintainer, CP-ocp-101 §4 item 9).
           command: "session.tree.interrupt",
           title: "stop",
           side: "right",
@@ -207,7 +207,7 @@ export function TerminalsView(props: {
   )
 }
 
-// "Sessions" is Sean's name for the default view (SAMS opencode-pr:2309): sessions hold agents, tasks and subagents.
+// "Sessions" is the maintainer's name for the default view: sessions hold agents, tasks and subagents.
 // The window is still the Session Tree, the name its lists carry; the view row stands in their header.
 export function viewLabel(view: SessionWindowView, count: number) {
   const name = view === "sessions" ? "Sessions" : view === "shell" ? "Shell" : "Terminals"

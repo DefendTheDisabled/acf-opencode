@@ -1,6 +1,8 @@
 // Author: Partner-GPT 2026-10-31T17:03:55-05:00
 // CP v0.23 S-4: production resolver, not a substitute count-query spike. Measure only after ISC timing admission.
 import assert from "node:assert/strict"
+import { existsSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { isAbsolute, relative, resolve, sep } from "node:path"
 import { sql, type SQL } from "drizzle-orm"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
@@ -13,8 +15,16 @@ import { graph, observe, seed } from "../test/acf/context/real-fixture"
 import { fixtureRows } from "../test/acf/context/suite"
 
 const verify = Bun.argv.includes("--verify")
+// CP097_ROOT names an existing, disposable run root outside this repository. The script writes one file there,
+// ordinal-timing.json, created exclusively, so an existing one is never replaced. It does not check who owns the folder.
 const root = process.env.CP097_ROOT
-if (!root?.startsWith("C:\\ai-work\\testing\\_test-runs\\cp097-m1b-")) throw new Error("Missing owned M1b root")
+if (!root || !isAbsolute(root) || !existsSync(root) || !statSync(root).isDirectory())
+  throw new Error("Set CP097_ROOT to an existing, absolute run-root folder")
+const inside = relative(realpathSync(resolve(import.meta.dir, "../../..")), realpathSync(root))
+if (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside))
+  throw new Error("CP097_ROOT must be outside this repository")
+if (!verify && existsSync(`${root}/ordinal-timing.json`))
+  throw new Error("CP097_ROOT already holds ordinal-timing.json; use a fresh run root")
 globalThis.fetch = Object.assign(() => Promise.reject(new Error("Networking is forbidden in ordinal timing")), {
   preconnect: fetch.preconnect,
 })
@@ -151,7 +161,7 @@ for (const shape of verify
     ])
   await run(shape.rows, true, shape.gaps).pipe(Effect.scoped, Effect.provide(graph), Effect.runPromise)
 if (!verify)
-  await Bun.write(
+  writeFileSync(
     `${root}/ordinal-timing.json`,
     JSON.stringify(
       {
@@ -165,4 +175,5 @@ if (!verify)
       null,
       2,
     ),
+    { flag: "wx" },
   )

@@ -61,7 +61,7 @@ const it = testEffect(
 
 const parentModel = Model.Ref.make({ id: Model.ID.make("parent"), providerID: Provider.ID.make("test") })
 const at = new Date(2026, 10, 9, 8, 5).getTime()
-const LABEL = "[From Sean · terminal · 08:05 · /review]"
+const LABEL = "[From Alex · terminal · 08:05 · /review]"
 
 describe("the marker in a real run (2.1, 2.2)", () => {
   it.live("a command's child is labelled for its model; the child's completion is not the user's input", () =>
@@ -71,7 +71,7 @@ describe("the marker in a real run (2.1, 2.2)", () => {
         Bun.write(
           path.join(tmp.path, "opencode.json"),
           JSON.stringify({
-            username: "Sean",
+            username: "Alex",
             experimental: { interlink: { enabled: true, marker: true } },
             agents: { reviewer: { mode: "subagent", model: "test/child" } },
             commands: { review: { description: "Review code", template: "Review $ARGUMENTS", agent: "reviewer" } },

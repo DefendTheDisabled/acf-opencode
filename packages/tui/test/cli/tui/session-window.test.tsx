@@ -656,7 +656,7 @@ test("a session with only a terminal shows it in the footer, and the count opens
   expect(terminals).toContain("htop")
 })
 
-// CP-ocp-101 v0.5 (Sean): the footer counts a terminal only while it runs out of sight.
+// CP-ocp-101 v0.5 (maintainer): the footer counts a terminal only while it runs out of sight.
 const footerRow = (frame: string) => frame.split("\n").find((row) => row.includes("2 shells")) ?? ""
 const terminalCount = (frame: string) => /\d terminal/.test(footerRow(frame))
 
@@ -711,7 +711,7 @@ test.each([76, 60])(
   },
 )
 
-// The badge text removed from user-only notes (Sean, 2026-11-13): no note shows it.
+// The badge text removed from user-only notes (maintainer, 2026-11-13): no note shows it.
 const audience = "User only · not sent to model"
 const readable = (frame: string) => frame.replace(/\s+/g, " ")
 const textarea = (node: Renderable): boolean => node instanceof TextareaRenderable || node.getChildren().some(textarea)

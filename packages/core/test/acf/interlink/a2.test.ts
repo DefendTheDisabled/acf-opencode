@@ -70,7 +70,7 @@ describe("native Interlink, slice A2 limits", () => {
           ).interlink_reset
           expect(info.count).toBe(3)
           expect(info.limit).toBe(3)
-          // Allow once or Reject only (Sean, CP-104 5.1): no save patterns, so no "Always" or "until restart".
+          // Allow once or Reject only (maintainer, CP-104 5.1): no save patterns, so no "Always" or "until restart".
           expect(ask.save ?? []).toEqual([])
           expect([...info.pair].sort()).toEqual([a.session.id, b.session.id].sort())
           // CP-104's ask body shows what the pair has been sending: each exchange's first non-blank line, trimmed and

@@ -154,7 +154,7 @@ test("a SAMS-sized request scrolls in the collapsed prompt without overwriting r
     "query: DELETE FROM state_entries WHERE id = ? AND project_id = ?",
     'params: [1742,"opencode-pr"]',
     'write_tables: ["state_entries"]',
-    'affected_entry_ids: ["opencode-pr:1742"]',
+    'affected_entry_ids: ["my-project:1742"]',
     "case: C1",
     "call: call_consent",
   ]
@@ -168,7 +168,7 @@ test("a SAMS-sized request scrolls in the collapsed prompt without overwriting r
       query: "DELETE FROM state_entries WHERE id = ? AND project_id = ?",
       params: '[1742,"opencode-pr"]',
       write_tables: '["state_entries"]',
-      affected_entry_ids: '["opencode-pr:1742"]',
+      affected_entry_ids: '["my-project:1742"]',
       case: "C1",
       call: "call_consent",
     }),

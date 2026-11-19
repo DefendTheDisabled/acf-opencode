@@ -1583,7 +1583,7 @@ export function Session(props: {
       run: openQueuedPrompts,
     },
     {
-      // ACF CP-ocp-104 §2.4: palette-only; no default chord (Sean's choice, ISC 106 condition 2).
+      // ACF CP-ocp-104 §2.4: palette-only; no default chord (the maintainer's choice, ISC 106 condition 2).
       title: "Answer pending questions",
       id: "session.pending_asks",
       group: "Session",

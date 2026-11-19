@@ -101,7 +101,7 @@ export const Plugin = {
      * 2.1 (LC-M01): on only where this Location's configuration turns it on, following each native configuration
      * reload as upstream's Schedule switch does (`tool/plugin/schedule.ts`): internal plugins are not re-run on a
      * reload, so the observer reloads the tools, and the tools and the permission defaults exist exactly while the
-     * switch is on. As with OpenCode's own configuration switches, that is the whole promise (Sean, 2026-11-09): each
+     * switch is on. As with OpenCode's own configuration switches, that is the whole promise (maintainer, 2026-11-09): each
      * call reads the switches once at entry, before any Interlink or reset ask, as Schedule rechecks its flag on each
      * call (`senderOn`, and the first reads of the other party); a send already past them, waiting on an ask or on a
      * project, may finish.
@@ -217,7 +217,7 @@ export const Plugin = {
       const reachable = yield* service.reachable(recipient).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       if (!reachable) yield* service.replyTool(recipient.id, false)
       // 2.1: a session whose Location has Interlink off is not a recipient, read before any ask. A send already past
-      // this read when the switch changes may finish (Sean, 2026-11-09).
+      // this read when the switch changes may finish (maintainer, 2026-11-09).
       if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
       if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile

@@ -36,12 +36,12 @@ test("Set user name sends only the username, and says what it sets and when it a
   expect(USER_NAME_NOTE).toContain("unless a project's own configuration sets a username, which then takes precedence")
   expect(USER_NAME_NOTE).toContain("It applies once the configuration reloads")
   expect(USER_NAME_NOTE).toContain("input sent before then carries the previous name")
-  await app.mockInput.typeText("  Sean  ")
+  await app.mockInput.typeText("  Alex  ")
   app.mockInput.pressEnter()
   await app.waitFor(() => state.patches.length > 0)
-  expect(state.patches).toEqual([{ username: "Sean" }])
-  const done = await app.waitForFrame((value) => value.includes("Default user name set to Sean"), { maxPasses: 200 })
-  expect(done).toContain("Default user name set to Sean")
+  expect(state.patches).toEqual([{ username: "Alex" }])
+  const done = await app.waitForFrame((value) => value.includes("Default user name set to Alex"), { maxPasses: 200 })
+  expect(done).toContain("Default user name set to Alex")
 })
 
 test("a blank name is not sent", async () => {

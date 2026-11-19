@@ -164,7 +164,7 @@ describe("native Interlink, session_status (§2.7)", () => {
                   .pipe(Effect.orDie)
                 return session.id
               })
-            // A burst of 40 running roots, the newest rows, at the measured v1 maximum (opencode-pr:2220).
+            // A burst of 40 running roots, the newest rows, at the measured v1 maximum.
             const running: string[] = []
             for (const index of Array.from({ length: 40 }, (_, i) => i)) {
               const id = yield* root(where, "principal", 1_000 + index)

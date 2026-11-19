@@ -3,7 +3,7 @@ export * as DelegationText from "./text.js"
 // ACF delegation governance (CP-ocp-055 §7): the model-visible text of the adapted `subagent` tool.
 // v1 source: task.txt (CP-agd-018 wording), registry.ts describeTask (CP-ocp-034), task.ts refusals.
 
-// With experimental.subagent_attached_return (CP-ocp-066 C-1): notes 2 and 3 as v1 shipped them, then Sean's Async
+// With experimental.subagent_attached_return (CP-ocp-066 C-1): notes 2 and 3 as v1 shipped them, then the maintainer's Async
 // Task Protocol (v1 tool/task-protocol.ts) reworded in v2's vocabulary only (DD-3), before the catalog.
 const NOTE_2 =
   "2. Once you have delegated work to an agent, do not duplicate that work yourself unless otherwise warranted. Continue with non-overlapping tasks, or wait for the result. If the subagent tool returns a running receipt, the result will be automatically delivered when ready."

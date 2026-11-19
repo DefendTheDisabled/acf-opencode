@@ -99,7 +99,7 @@ export function credentialConnections(integration: IntegrationInfo) {
 type CredentialConnection = ReturnType<typeof credentialConnections>[number]
 
 /**
- * Saved sign-in rows shown as one entry, for OAuth methods that ask for a group (such as "Claude subscription").
+ * Saved sign-in rows shown as one entry, for OAuth methods that ask for a group (such as "Work accounts").
  * Rows keep Core's order: the active row first, then newest first. Grouping applies only while the integration offers
  * an action, since the entry has no rename or remove and the plugin's action is what manages the rows; without one,
  * every row is listed with its own controls. The entry carries no count: one account can have several saved rows.

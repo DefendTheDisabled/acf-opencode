@@ -231,7 +231,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     /**
      * 2.1: whether a Location's configuration turns Interlink on, read without waiting on its plugins: the
      * configuration's in-memory entries (`config.ts:602-604`) in that Location's services. A Location that is not
-     * loaded is built first. It is advisory, as OpenCode's own configuration switches are (Sean, 2026-11-09): a send
+     * loaded is built first. It is advisory, as OpenCode's own configuration switches are (maintainer, 2026-11-09): a send
      * already under way when the switch changes may finish.
      */
     const switchOf = Effect.fn("AcfInterlink.switchOf")(function* (where: Location.Ref, label: string) {

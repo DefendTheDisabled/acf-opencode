@@ -57,9 +57,9 @@ it.live(
         expect(envelope.data).toEqual({ message: "done", title: "Fixture", report: "report text" })
 
         expect(
-          (await api.integration.action.run({ integrationID, actionID: "ask", location, answer: { name: "Sean" } }))
+          (await api.integration.action.run({ integrationID, actionID: "ask", location, answer: { name: "Alex" } }))
             .data,
-        ).toEqual({ message: "hello Sean" })
+        ).toEqual({ message: "hello Alex" })
 
         const relayed = await api.integration.action.run({ integrationID, actionID: "relay", location })
         const inner = JSON.parse(relayed.data.message) as { location: { directory: string }; data: unknown }

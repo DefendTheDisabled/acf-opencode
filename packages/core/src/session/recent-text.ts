@@ -8,7 +8,7 @@ const TOOL_OUTPUT_MAX_CHARS = 1_250
 
 /**
  * An assistant whose response the provider's content filter refused. Its content is never sent to a model again:
- * request conversion, this kept text and title regeneration all leave it out (CP-ocp-053 §3.7, opencode-pr:1710).
+ * request conversion, this kept text and title regeneration all leave it out (CP-ocp-053 §3.7).
  * A refusal has two stored forms: the `content-filter` finish, and the typed `provider.content-filter` error a stream
  * can fail with after streaming text, which is stored with finish `error`.
  */

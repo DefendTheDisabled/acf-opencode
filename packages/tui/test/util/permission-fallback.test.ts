@@ -3,8 +3,8 @@
 import { describe, expect, test } from "bun:test"
 import { permissionPresentation } from "../../src/util/permission"
 
-// The keys and value types SAMS's maintenance gate sends (state-model/sams/src/plugin/tools.ts: every
-// value a string; params, write_tables and affected_entry_ids already JSON text).
+// The keys and value types a state plugin's maintenance gate sends (every value a string; params,
+// write_tables and affected_entry_ids already JSON text).
 const sams = {
   reason: "Remove the duplicate entry left by the failed merge",
   operation: "DELETE",
@@ -13,7 +13,7 @@ const sams = {
   query: "DELETE FROM state_entries WHERE id = ?",
   params: "[1742]",
   write_tables: '["state_entries"]',
-  affected_entry_ids: '["opencode-pr:1742"]',
+  affected_entry_ids: '["my-project:1742"]',
 }
 
 describe("permission fallback (plugin and MCP tools)", () => {
@@ -43,7 +43,7 @@ describe("permission fallback (plugin and MCP tools)", () => {
       "query: DELETE FROM state_entries WHERE id = ?",
       "params: [1742]",
       'write_tables: ["state_entries"]',
-      'affected_entry_ids: ["opencode-pr:1742"]',
+      'affected_entry_ids: ["my-project:1742"]',
     ])
     expect(out.metadata?.reason).toBe(sams.reason)
     expect(out.metadata?.rows.map((row) => row.label)).toEqual([
