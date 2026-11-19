@@ -1,114 +1,117 @@
-<p align="center">
-  <a href="https://opencode.ai">
-    <picture>
-      <source srcset="packages/console/app/src/asset/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
-      <source srcset="packages/console/app/src/asset/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
-      <img src="packages/console/app/src/asset/logo-ornate-light.svg" alt="OpenCode logo">
-    </picture>
-  </a>
-</p>
-<p align="center">The open source AI coding agent.</p>
-<p align="center">
-  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
-  <a href="https://www.npmjs.com/package/@opencode/cli"><img alt="npm" src="https://img.shields.io/npm/v/@opencode/cli?style=flat-square" /></a>
-  <a href="https://github.com/anomalyco/opencode/actions/workflows/release.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/release.yml?style=flat-square&branch=dev" /></a>
-</p>
+# Agentic Collaboration Framework for OpenCode
 
-<p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh.md">简体中文</a> |
-  <a href="README.zht.md">繁體中文</a> |
-  <a href="README.ko.md">한국어</a> |
-  <a href="README.de.md">Deutsch</a> |
-  <a href="README.es.md">Español</a> |
-  <a href="README.fr.md">Français</a> |
-  <a href="README.it.md">Italiano</a> |
-  <a href="README.da.md">Dansk</a> |
-  <a href="README.ja.md">日本語</a> |
-  <a href="README.pl.md">Polski</a> |
-  <a href="README.ru.md">Русский</a> |
-  <a href="README.bs.md">Bosanski</a> |
-  <a href="README.ar.md">العربية</a> |
-  <a href="README.no.md">Norsk</a> |
-  <a href="README.br.md">Português (Brasil)</a> |
-  <a href="README.th.md">ไทย</a> |
-  <a href="README.tr.md">Türkçe</a> |
-  <a href="README.uk.md">Українська</a> |
-  <a href="README.bn.md">বাংলা</a> |
-  <a href="README.gr.md">Ελληνικά</a> |
-  <a href="README.vi.md">Tiếng Việt</a>
-</p>
+**An independent fork of [OpenCode](https://github.com/anomalyco/opencode). It is not affiliated with or endorsed
+by Anomaly, the maker of OpenCode.**
 
-[![OpenCode Terminal UI](packages/web/src/assets/lander/screenshot.png)](https://opencode.ai)
+<a href="https://opencode.ai">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-a-dark-20.svg">
+    <img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-a-light-20.svg" height="20">
+  </picture>
+</a>
 
----
+The Agentic Collaboration Framework (ACF, or ACF-OC for this fork) turns OpenCode into a harness for teams of
+agents that plan, delegate, review each other and keep working over long sessions. This repository is the
+OpenCode part of ACF: the terminal app, service and plugin API with ACF's changes. ACF's agent prompts, skills
+and plugins live in the ACF hub: HUB-LINK-PLACEHOLDER.
 
-### Installation
+## What ACF adds
 
-```bash
-# YOLO
-curl -fsSL https://opencode.ai/v2/install | bash
+- **Roles and model profiles.** Four agent roles (principal, partner, associate, assistant), each offering several
+  models by alias, so a delegating agent picks the model that fits the task and a reviewer can come from another
+  model family.
+- **Asynchronous subagents that report back.** A run waits while its async subagents owe it a result; Stop stops
+  the whole live branch; failures are reported once.
+- **Interlink.** Top-level sessions can message and task each other, with sender markers and reply tracking.
+- **A Sessions window** in place of the bottom panel: the tree of agents, tasks and subagents, plus shells and
+  terminals.
+- **Safety and recovery.** Tool calls run only after the response that issued them has finished and been accepted;
+  undo refuses unsafe paths before changing anything; persistent retries ride out provider outages; content-filter
+  blocks can continue on a fallback model.
+- **A context-management API** for plugins that manage a session's context instead of compacting it. ACF's ICM
+  plugin uses it.
+- **Permission improvements:** request details, timeouts, access petitions, "allow until restart" and saved
+  approvals.
 
-# Package managers
-npm i -g @opencode/cli@latest      # or bun/pnpm/yarn
-brew install anomalyco/tap/opencode-v2 # macOS and Linux (recommended, always up to date)
-brew install opencode              # macOS and Linux (official brew formula, updated less)
-sudo pacman -S opencode            # Arch Linux (Stable)
-paru -S opencode-beta              # Arch Linux (Latest from AUR)
-mise use -g opencode               # Any OS
-nix run github:anomalyco/opencode  # Nix
-```
+The full list, with what is on by default and what changes upstream behavior, is in
+[ACF-CHANGES.md](ACF-CHANGES.md).
 
-> [!TIP]
-> Remove versions older than 0.1.x before installing.
+## Status
 
-### Desktop App (BETA)
+- **Upstream base:** OpenCode v2.2.5.
+- **Windows:** ACF's daily platform.
+- **Linux:** builds and runs its test suites on Ubuntu 24.04 (WSL); see *Platform status* below.
+- **macOS:** untested.
 
-OpenCode is also available as a desktop application. Download it from [opencode.ai/download](https://opencode.ai/download).
+This is a working fork maintained with limited capacity. Expect rough edges, and read
+[ACF-CHANGES.md](ACF-CHANGES.md) before relying on a feature.
 
-| Platform              | Download                           |
-| --------------------- | ---------------------------------- |
-| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
-| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
-| Windows               | `opencode-desktop-win-x64.exe`     |
-| Linux                 | `.deb`, `.rpm`, or `.AppImage`     |
+## Build and run from source
+
+You need [Git](https://git-scm.com) and [Bun](https://bun.sh) 1.4 (ACF is tested with Bun 1.4.2).
+
+### Linux
 
 ```bash
-# macOS (Homebrew)
-brew install --cask opencode-desktop
+git clone https://github.com/DefendTheDisabled/acf-opencode.git
+cd acf-opencode
+bun install --frozen-lockfile
+
+# Run it in a project folder
+bun --cwd "$PWD/packages/cli" --no-env-file --no-install "$PWD/packages/cli/src/index.ts" ~/path/to/project
 ```
 
-#### Installation Directory
+### Windows (PowerShell)
 
-The install script installs OpenCode to `$HOME/.opencode/bin`.
+```powershell
+git clone https://github.com/DefendTheDisabled/acf-opencode.git
+cd acf-opencode
+bun install --frozen-lockfile
 
-### Agents
+# Run it in a project folder
+$acf = (Get-Location).Path
+bun --cwd "$acf\packages\cli" --no-env-file --no-install "$acf\packages\cli\src\index.ts" C:\path\to\project
+```
 
-OpenCode includes two built-in agents you can switch between with the `Tab` key.
+The flags matter: `--cwd` makes Bun use this repository's settings, and `--no-env-file` and `--no-install` stop it
+from loading a project's `.env` or installing packages. Make a shell alias or a small script for the command.
+The terminal app starts OpenCode's background service if none is running.
 
-- **build** - Default, full-access agent for development work
-- **plan** - Read-only agent for analysis and code exploration
-  - Denies file edits by default
-  - Asks permission before running bash commands
-  - Ideal for exploring unfamiliar codebases or planning changes
+### Tests
 
-Also included is a **general** subagent for complex searches and multistep tasks.
-This is used internally and can be invoked using `@general` in messages.
+Run each package's tests from its own folder, for example:
 
-Learn more about [agents](https://opencode.ai/v2/docs/agents).
+```bash
+cd packages/core && bun run test
+cd packages/tui && bun test
+```
 
-### Documentation
+## Configure
 
-For more info on how to configure OpenCode, [**head over to our docs**](https://opencode.ai/v2/docs).
+Start from [acf/config/opencode.example.jsonc](acf/config/opencode.example.jsonc). Copy it, fill in the values in
+angle brackets, and either save it as your global OpenCode config file or point `OPENCODE_CONFIG` at it. The
+agents' prompts come from the ACF hub (HUB-LINK-PLACEHOLDER); without them, delete the template's `system`
+lines and OpenCode's default prompt is used.
 
-### Contributing
+OpenCode's own configuration documentation applies: <https://opencode.ai/docs>.
 
-If you're interested in contributing to OpenCode, please read our [contributing docs](./CONTRIBUTING.md) before submitting a pull request.
+## Platform status
 
-### Building on OpenCode
+PLATFORM-STATUS-PLACEHOLDER
 
-If you are working on a project that's related to OpenCode and is using "opencode" as part of its name, for example "opencode-dashboard" or "opencode-mobile", please add a note to your README to clarify that it is not built by the OpenCode team and is not affiliated with us in any way.
+## Versions and upstream
 
----
+ACF releases are named after the upstream release they are based on: `v2.2.5-acf.1` is ACF's first release on
+OpenCode v2.2.5. When ACF moves to a newer upstream release, every ACF change is carried forward and retested, and
+the counter starts again at 1.
 
-**Join our community** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)
+Report problems with ACF's changes here. Problems that also happen in upstream OpenCode belong upstream:
+<https://github.com/anomalyco/opencode/issues>.
+
+Your data stays in OpenCode's usual folders. ACF adds its own records to OpenCode's database, so back up your
+data folder before moving between this fork and upstream OpenCode.
+
+## License
+
+MIT, like OpenCode. See [LICENSE](LICENSE) and [NOTICE](NOTICE). OpenCode and the OpenCode logo are trademarks of
+Anomaly; their use here names the software this fork is built on and does not suggest endorsement.

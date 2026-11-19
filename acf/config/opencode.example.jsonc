@@ -1,0 +1,114 @@
+// Example configuration for the Agentic Collaboration Framework for OpenCode (ACF).
+//
+// Use it as your OpenCode config file, or point OPENCODE_CONFIG at a copy of it. Replace every value in
+// <angle brackets>. Model references are "provider/model#variant"; use models your providers actually serve
+// (`opencode models` lists them). Nothing here holds a path, account or key of ACF's own installation.
+//
+// The agents' system prompts come from the ACF hub (HUB-LINK-PLACEHOLDER): put its prompts/ folder in the
+// folder OPENCODE_CONFIG_DIR names, or delete the "system" lines to use OpenCode's default prompt.
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "principal",
+
+  // Agents ask before reaching outside the project. Allow only folders you want them to use freely.
+  "permissions": [
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "external_directory", "resource": "<path to an agent work folder>/**", "effect": "allow" },
+  ],
+
+  // Retry provider outages on a doubling ladder for up to 15 minutes before giving up.
+  "retry": { "persistent": true, "give_up_after": 900000 },
+
+  "experimental": {
+    // Roles with model profiles: principal, partner, associate, assistant.
+    "acf_role_profiles": true,
+    // A run waits while its async subagents owe it a result.
+    "subagent_attached_return": true,
+    "subagent_depth": 5,
+    // Unanswered permission requests time out (minutes); a rejection can carry a reason and the agent continues.
+    "permission_timeout": 10,
+    "continue_loop_on_deny": true,
+    // Top-level sessions on one service can message and task each other.
+    "interlink": { "enabled": true, "marker": true },
+    // Optional:
+    // "work_dir": "<path to an agent work folder>",
+    // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
+    // "fast_models": ["<OpenAI model id>"],
+    // "content_filter_fallback": {
+    //   "models": { "anthropic/<model>": "anthropic/<fallback model>" },
+    //   "repeat": 4,
+    //   "window_seconds": 600,
+    // },
+  },
+
+  // ACF's plugins (for example ICM for context management) are installed from the hub:
+  // HUB-LINK-PLACEHOLDER
+  "plugins": [],
+
+  "agents": {
+    "principal": {
+      "description": "Principal. Lead agent for complex analysis, decisions and synthesis.",
+      "mode": "primary",
+      "model_profiles": [
+        { "alias": "claude", "model": "anthropic/<Claude model>#<variant>" },
+        { "alias": "gpt", "model": "openai/<GPT model>#<variant>" },
+      ],
+      "system": "{file:{env:OPENCODE_CONFIG_DIR}/prompts/roles/principal.md}",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "allow" },
+        { "action": "interlink", "resource": "principal", "effect": "allow" },
+        { "action": "interlink", "resource": "principal#*", "effect": "allow" },
+      ],
+    },
+    "partner": {
+      "description": "Partner. Senior substantive work under the Principal; may orchestrate associates and assistants.",
+      "mode": "subagent",
+      "model_profiles": [
+        { "alias": "claude", "model": "anthropic/<Claude model>#<variant>" },
+        { "alias": "gpt", "model": "openai/<GPT model>#<variant>" },
+      ],
+      "task_budget": 100,
+      "system": "{file:{env:OPENCODE_CONFIG_DIR}/prompts/roles/partner.md}",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "associate", "effect": "allow" },
+        { "action": "subagent", "resource": "assistant", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "allow" },
+      ],
+    },
+    "associate": {
+      "description": "Associate. Analysis, critique and independent review.",
+      "mode": "subagent",
+      "model_profiles": [
+        { "alias": "claude", "model": "anthropic/<Claude model>#<variant>" },
+        { "alias": "gpt", "model": "openai/<GPT model>#<variant>" },
+      ],
+      "system": "{file:{env:OPENCODE_CONFIG_DIR}/prompts/roles/associate.md}",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "allow" },
+      ],
+    },
+    "assistant": {
+      "description": "Assistant. Lower-complexity task execution.",
+      "mode": "subagent",
+      "model_profiles": [{ "alias": "fast", "model": "<provider>/<smaller model>#<variant>" }],
+      "system": "{file:{env:OPENCODE_CONFIG_DIR}/prompts/roles/assistant.md}",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+      ],
+    },
+    // Optional: keep OpenCode's built-in subagents out of the roster.
+    "explore": { "disabled": true },
+    "general": { "disabled": true },
+  },
+}
