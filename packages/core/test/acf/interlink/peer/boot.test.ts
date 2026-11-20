@@ -393,17 +393,27 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
       Effect.gen(function* () {
         const reached = yield* Deferred.make<void>()
         const held = yield* Deferred.make<void>()
-        let hold = false
-        let fail = false
-        let failTake = false
+        // What the gap cut (k.tx.after-take) or the cut after registration (k.tx.after-snapshot) does this run.
+        let mode: "none" | "hold" | "fail-after" | "die-gap" | "self-gap" | "join-gap" = "none"
+        let afterSnapshot = false
         const { base, db } = yield* boot({
           fact: facts.active,
-          cut: (name) =>
-            name === "k.tx.after-take" && hold
-              ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(held)))
-              : (name === "k.tx.after-snapshot" && fail) || (name === "k.tx.after-take" && failTake)
-                ? Effect.die(new Error("the cut failed (fixture)"))
-                : Effect.void,
+          cut: (name) => {
+            if (name === "k.tx.after-snapshot") {
+              afterSnapshot = true
+              return mode === "fail-after" ? Effect.die(new Error("the cut failed (fixture)")) : Effect.void
+            }
+            if (name !== "k.tx.after-take") return Effect.void
+            if (mode === "hold") return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(held)))
+            if (mode === "die-gap") return Effect.die(new Error("the gap cut failed (fixture)"))
+            // The co-owner's two forms: an interrupt-only cause that is the cut's own, never an external one.
+            if (mode === "self-gap") return Effect.interrupt
+            if (mode === "join-gap")
+              return Effect.gen(function* () {
+                yield* Fiber.join(yield* Effect.forkChild(Effect.interrupt))
+              })
+            return Effect.void
+          },
         })
         base.peer.readiness = "classified"
         let released = 0
@@ -427,8 +437,10 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
         )
         expect(released).toBe(1)
         // Held in the mask's gap, just after N's guard was taken and before its release is registered, the fiber is
-        // interrupted: the mask defers it to the body's start.
-        hold = true
+        // interrupted from outside: the mask defers it to the body's start, so the cut after the registration runs
+        // first (without the mask it would never be reached).
+        mode = "hold"
+        afterSnapshot = false
         const fiber = yield* InterlinkPeerScope.peerTx(
           base.atomically,
           Effect.sync(snapshot),
@@ -443,9 +455,9 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
         yield* Fiber.join(interrupting)
         expect(released).toBe(2)
         expect(ran).toBe(false)
-        // A cut that fails after the take, not one interrupted: the release is already owed, so it runs once.
-        hold = false
-        fail = true
+        expect(afterSnapshot).toBe(true)
+        // A cut that fails after the registration: the release is already owed, so it runs once.
+        mode = "fail-after"
         const failed = yield* InterlinkPeerScope.peerTx(
           base.atomically,
           Effect.sync(snapshot),
@@ -455,17 +467,20 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
         expect(failed._tag).toBe("Failure")
         expect(released).toBe(3)
         expect(ran).toBe(false)
-        // In the gap, only an interruption counts: a failing cut there is dropped, and the transaction goes on.
-        fail = false
-        failTake = true
-        yield* InterlinkPeerScope.peerTx(
-          base.atomically,
-          Effect.sync(snapshot),
-          () => Effect.sync(() => (ran = true)),
-          base.peer,
-        )
-        expect(released).toBe(4)
-        expect(ran).toBe(true)
+        // In the gap every cause of the cut is its own (an external interruption is deferred), so each is dropped and
+        // the transaction goes on: a failure, a self-interruption, a join on an interrupted fiber.
+        for (const each of ["die-gap", "self-gap", "join-gap"] as const) {
+          mode = each
+          ran = false
+          const before = released
+          const exit = yield* InterlinkPeerScope.peerTx(
+            base.atomically,
+            Effect.sync(snapshot),
+            () => Effect.sync(() => (ran = true)),
+            base.peer,
+          ).pipe(Effect.exit)
+          expect([each, exit._tag, released - before, ran]).toEqual([each, "Success", 1, true])
+        }
       }),
   )
 })

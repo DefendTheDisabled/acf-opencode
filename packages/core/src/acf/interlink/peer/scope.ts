@@ -331,9 +331,9 @@ export class Nested extends Error {}
  * an interruption between the two would strand a real N guard (C20). The release is registered as soon as a read
  * is not busy, before anything else runs, so nothing that fails after the take can strand it either. The mask waits
  * for nothing, because `validity` never waits inside `peerTx` (a busy read is `Busy`). `peer` carries two test
- * cuts, inert in production: `k.tx.after-take`, in the mask's own gap, where only an interruption can land (it is
- * deferred to the body's start); and `k.tx.after-snapshot`, after the registration, where a failing cut exits with
- * the release already owed.
+ * cuts, inert in production: `k.tx.after-take`, in the mask's own gap, where an external interruption is deferred to
+ * the body's start and every cause of the cut itself is dropped; and `k.tx.after-snapshot`, after the registration,
+ * where a failing cut exits with the release already owed.
  */
 export const peerTx = <A>(
   atomically: <X>(effect: Effect.Effect<X>) => Effect.Effect<X>,
@@ -352,14 +352,10 @@ export const peerTx = <A>(
             Effect.gen(function* () {
               const taken = yield* validity
               if ("type" in taken) return taken
-              // The mask's own gap: an interruption landing here is deferred; any other failure of this cut is
-              // dropped, because nothing may exit before the release is owed.
-              if (peer !== undefined)
-                yield* cut(peer, "k.tx.after-take").pipe(
-                  Effect.catchCause((cause) =>
-                    Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.void,
-                  ),
-                )
+              // The mask's own gap. An external interruption landing here is deferred by the mask, so any cause this
+              // cut exits with is the cut's own (a failure, its own interruption, a join on an interrupted fiber);
+              // each is dropped, because nothing may exit before the release is owed.
+              if (peer !== undefined) yield* Effect.exit(cut(peer, "k.tx.after-take"))
               yield* Scope.addFinalizer(
                 release,
                 Effect.sync(() => taken.release()),
