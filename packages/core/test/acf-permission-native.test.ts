@@ -68,10 +68,8 @@ const setup = (input: { timeout?: number; continued?: boolean } = { timeout: 1 }
       Schema.decodeUnknownSync(Document)({
         type: "document",
         info: {
-          experimental: {
-            ...(input.timeout === undefined ? {} : { permission_timeout: input.timeout }),
-            ...(input.continued === undefined ? {} : { continue_loop_on_deny: input.continued }),
-          },
+          ...(input.timeout === undefined ? {} : { permission_timeout: input.timeout }),
+          ...(input.continued === undefined ? {} : { continue_loop_on_deny: input.continued }),
         },
       }),
     ])

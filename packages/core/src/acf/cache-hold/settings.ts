@@ -57,12 +57,10 @@ const providerPolicy = (value: unknown): ProviderPolicy => {
 }
 
 export const resolve = (entries: readonly Entry[]) => {
-  // Resolve this child key, not the last entire experimental block.
-  const entry = entries.findLast(
-    (entry) => entry.type === "document" && entry.info.experimental?.cache_hold !== undefined,
-  )
+  // Resolve this key on its own (top level since CP-ocp-117), not the last entire document.
+  const entry = entries.findLast((entry) => entry.type === "document" && entry.info.cache_hold !== undefined)
   const source = entry?.type === "document" ? (entry.path ?? "virtual-config") : "default"
-  const value = decode(entry?.type === "document" ? entry.info.experimental?.cache_hold : {})
+  const value = decode(entry?.type === "document" ? entry.info.cache_hold : {})
   const interval = Option.isSome(value) ? (value.value.interval_seconds ?? 3_000) : 3_000
   const maxHolds = Option.isSome(value) ? (value.value.max_holds ?? 3) : 3
   const invalid =

@@ -24,7 +24,7 @@ export interface Loss {
 export interface Scope {
   readonly enabled: boolean
   readonly lost?: readonly Loss[]
-  /** Parsed declarations also matter off, when native definitions deliberately ignore the new field. */
+  /** Parsed role-feature declarations: evidence that role features apply (CP-ocp-117). */
   readonly declarations?: readonly Loss[]
   readonly sources?: ReadonlyMap<string, { readonly system?: string; readonly modelPermissions?: string }>
   readonly models?: ReadonlySet<string>
@@ -54,7 +54,7 @@ export function refusal(definition: Definition, scope?: Scope): ConfigurationErr
     return new ConfigurationError(
       definition.id,
       rules ? "model_permissions" : "system",
-      "this declaration requires experimental.acf_role_profiles: true",
+      "role features are on only when the configuration declares one (ACF: CP-ocp-117)",
       rules ? source?.modelPermissions : source?.system,
     )
   const key = Object.keys(definition.modelPermissions ?? {}).find((item) => !ProfileSystem.modelKey(item))
@@ -84,7 +84,7 @@ export function resolutions(agents: ReadonlyMap<Agent.ID, Definition>, scope?: S
         id,
         { reason: `Cannot resolve agent ${id}: ${detail}` },
       ]
-      if (!scope?.enabled) return refuse("this declaration requires experimental.acf_role_profiles: true.")
+      if (!scope?.enabled) return refuse("role features are not on for this configuration.")
       if ("unavailable" in entry) return [id, { reason: entry.unavailable }]
       const parts = entry.superseded_by.split("#")
       if (parts.length !== 2 || !parts[0] || !parts[1])

@@ -26,9 +26,11 @@ const input = (cause: AIError) => ({
   retry: SessionRunnerRetry.isRetryable(cause),
 })
 
-// Decisions for `count` consecutive failures of the same cause within one step.
+// Decisions for `count` consecutive failures of the same cause within one step, under the standard policy.
 const decisions = (cause: AIError, count: number) =>
   Effect.gen(function* () {
+    // ACF: CP-ocp-117. Persistent retry is on by default; these cases check the standard allowances.
+    yield* (yield* SessionRetrySettings.Service).transform((editor) => editor.configure({ persistent: false }))
     const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
     const results: boolean[] = []
     for (let i = 0; i < count; i++) results.push((yield* policy(input(cause))).retry)

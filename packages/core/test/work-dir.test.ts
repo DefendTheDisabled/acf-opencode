@@ -11,8 +11,13 @@ import { tmpdirScoped } from "./fixture/tmpdir"
 import { it } from "./lib/effect"
 
 const decode = Schema.decodeUnknownSync(Info)
-const document = (experimental: Record<string, unknown>, file = "/config/opencode.json") =>
-  new Document({ type: "document", path: AbsolutePath.make(file), info: decode({ experimental }) })
+// ACF: CP-ocp-117. `work_dir` is a top-level setting; other keys here stay under `experimental`.
+const document = ({ work_dir, ...experimental }: Record<string, unknown>, file = "/config/opencode.json") =>
+  new Document({
+    type: "document",
+    path: AbsolutePath.make(file),
+    info: decode({ ...(work_dir === undefined ? {} : { work_dir }), experimental }),
+  })
 
 // A fake OS temp folder per test, so each case has its own cache key.
 const fixture = Effect.gen(function* () {

@@ -2,6 +2,7 @@ export * as InterlinkWindow from "./window.js"
 
 import { Clock, Effect, Option } from "effect"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { LocationServiceMap } from "../../location-service-map.js"
 import { SessionErrors } from "../../session/error.js"
@@ -123,16 +124,12 @@ const gate = Effect.fnUntraced(function* (sessionID: Session.ID, model = false) 
   const flags = yield* Effect.gen(function* () {
     const config = yield* Config.Service
     const entries = yield* config.entries()
-    // Match the native Agent generation's last explicit flag, in this root's already-borrowed Location.
+    // ACF: CP-ocp-117. Role features follow what the configuration declares; the native Agent generation publishes
+    // that on every agent, so read it there, in this root's already-borrowed Location.
     // The unchanged open-task read does not request this display projection; OFF keeps the c72 wire shape/query.
-    const enabled = model
-      ? entries.findLast(
-          (entry) => entry.type === "document" && entry.info.experimental?.acf_role_profiles !== undefined,
-        )
-      : undefined
     return {
       on: InterlinkConfig.read(entries).on,
-      model: enabled?.type === "document" && enabled.info.experimental?.acf_role_profiles === true,
+      model: model ? (yield* (yield* Agent.Service).list()).some((agent) => agent.roleProfiles === true) : false,
     }
   }).pipe(Effect.provideContext(context.value))
   return { root, interlink, get, ...flags }
