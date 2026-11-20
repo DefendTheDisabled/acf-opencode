@@ -134,24 +134,32 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     )
 
     /**
-     * ACF: CP-ocp-113 (K 3.5). The holder's return on a peer task: K's one transaction (`recordReturn`) closes the task
+     * ACF: CP-ocp-113 (K 3.5). The holder's return on a peer task: K's one transaction (`recordSettlement`) closes the task
      * by native `closable` and writes the outbound `return`; `undefined` when the task was not closable, as `answer`
      * reports it, so the tool's conversion path runs; a refusal names why nothing was written.
      */
     const answerRemote = Effect.fnUntraced(function* (input: Parameters<Interface["answer"]>[0]) {
-      const result = yield* outbox.recordReturn(input.task, { prompt: input.prompt }, closable)
+      const result = yield* outbox.recordSettlement(
+        input.task,
+        {
+          kind: "return",
+          prompt: input.prompt,
+          call: { message: input.sender.messageID, call: input.sender.callID },
+        },
+        closable,
+      )
       if (result.type === "not-closable") return undefined
       if (result.type === "refused")
         return yield* new Refused({ message: InterlinkText.refusal.remoteReturn(input.task, result.why) })
       const current = (yield* outbox.peerRow(input.task))!
       return {
         id: result.id,
-        kind: "return",
+        kind: result.type === "existing" ? (result.kind as Receipt["kind"]) : "return",
         recipient: (current.peer_session ?? "") as SessionID,
         task: input.task,
-        closed: true,
+        closed: result.type !== "existing" || result.kind === "return",
         state: "pending",
-        repeated: false,
+        repeated: result.type === "existing",
       } satisfies Receipt
     })
 

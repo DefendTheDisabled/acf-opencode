@@ -220,6 +220,26 @@ export interface SenderRef {
   readonly identity: AcfAgentIdentity.Info
 }
 
+/** ACF: CP-ocp-113 (K 3.3, 7.2): the remote party of a task the tool cites: its own outbox task, or a peer task held. */
+export interface RemoteParty {
+  readonly side: "caller" | "holder"
+  readonly task: ID
+  /** The pair key, `<service>/<session>`; none for a start whose session the other service has not named yet. */
+  readonly recipient?: SessionID
+  /** What the pair's reset ask names: the task's authorized resources at A, the other service's label at B. */
+  readonly resources: readonly string[]
+  readonly label: string
+}
+
+/** ACF: CP-ocp-113 (K 4.2 item 1): an outbox item's tool result. */
+export interface RemoteSent {
+  readonly id: ID
+  readonly kind: string
+  readonly text: string
+  /** The call found the row an earlier execution wrote (L-076). */
+  readonly repeated: boolean
+}
+
 export interface DeliverInput {
   readonly kind: "task" | "message"
   readonly sender: SenderRef
@@ -562,6 +582,30 @@ export interface Interface {
     context: ContextID,
     request: QueryRequest,
   ) => Effect.Effect<QueryPeerObservation>
+  // ACF: CP-ocp-113 (K 3.1, 3.3, 3.5, 3.6; slice 5): the `interlink` tool's remote paths (`peer/tool.ts`); a disabled
+  // service has none.
+  /** L-076: the outbox item a call's first execution wrote, with its current state. */
+  readonly remoteByCall: (ref: {
+    readonly sessionID: SessionID
+    readonly messageID: ID
+    readonly callID: string
+  }) => Effect.Effect<RemoteSent | undefined>
+  /** The remote party of a task the session cites: its own outbox task, or a peer task it holds. */
+  readonly remoteParty: (sessionID: SessionID, task: ID) => Effect.Effect<RemoteParty | undefined, Refused>
+  /** A counted message citing a task across services, its first attempt inline. */
+  readonly remoteCite: (
+    sender: SenderRef,
+    party: RemoteParty,
+    input: { readonly prompt: string; readonly delivery?: "queue" | "steer" },
+  ) => Effect.Effect<RemoteSent, Refused>
+  /** The inline first attempt of an item just written (a peer task's return). */
+  readonly remoteAttempt: (id: ID) => Effect.Effect<RemoteSent | undefined>
+  /** A cancel of the session's own outbox task; undefined for a task not in the outbox. */
+  readonly remoteCancel: (
+    sessionID: SessionID,
+    task: ID,
+    reason: string | undefined,
+  ) => Effect.Effect<string | undefined, Refused>
 }
 
 /** A Stop's closure, in its two parts (§2.8 item 4). */

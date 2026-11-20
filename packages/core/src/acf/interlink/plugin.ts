@@ -372,6 +372,50 @@ export const Plugin = {
       },
     })
 
+    /** ACF: CP-ocp-113 (K 4.2 item 1): an outbox item's tool result. */
+    const remoteResult = (sent: AcfInterlink.RemoteSent, sessionID: string, extra?: string) =>
+      result({
+        title: `Interlink ${sent.kind} ${sent.id}`,
+        text: [sent.text, ...(extra === undefined ? [] : [extra])].join("\n"),
+        sessions: [sessionID],
+      })
+
+    /**
+     * ACF: CP-ocp-113 (K 3.3, 7.2): a counted message citing a task across services, through native `counted` with
+     * the remote pair key (`<service>/<session>`). A start whose session the other service has not named yet counts
+     * per turn only: its pair is bound later, once, by the merge (so its receipt reads as a repeat here). A refusal
+     * with no effect fails the send, which refunds its slot (R-M8).
+     */
+    const remoteCite = Effect.fnUntraced(function* (
+      context: Tool.Context,
+      sender: AcfInterlink.SenderRef,
+      remote: AcfInterlink.RemoteParty,
+      prompt: string,
+      delivery: Input["delivery"],
+      extra?: string,
+    ) {
+      const sent = yield* service
+        .counted(
+          {
+            sender: context.sessionID,
+            ...(remote.recipient === undefined ? {} : { recipient: remote.recipient }),
+            first: InterlinkText.firstLine(prompt),
+            ...(yield* limitsOf(context)),
+          },
+          resetAsk(context, remote.resources),
+          () => service.remoteCite(sender, remote, { prompt, ...(delivery === undefined ? {} : { delivery }) }),
+          (value) => ({
+            id: value.id,
+            kind: "message",
+            recipient: remote.recipient ?? context.sessionID,
+            state: "pending",
+            repeated: value.repeated || remote.recipient === undefined,
+          }),
+        )
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      return remoteResult(sent, context.sessionID, extra)
+    })
+
     /**
      * A send's result. It says when the send woke an idle recipient (2.5), or when the recipient is running but
      * waiting to retry its provider (ISC 517): one indexed read, only for a running recipient the send did not wake.
@@ -552,6 +596,9 @@ export const Plugin = {
         const receipt = yield* service.resume(earlier).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
         return yield* accepted(receipt, context.sessionID, receipt.recipient)
       }
+      // ACF: CP-ocp-113 (L-076): the outbox item this call's first execution wrote; nothing is written or sent again.
+      const remoteEarlier = yield* service.remoteByCall(ref)
+      if (remoteEarlier !== undefined) return remoteResult(remoteEarlier, context.sessionID)
       const caller = yield* service.session(context.sessionID)
       if (caller === undefined) return yield* fail(InterlinkText.refusal.unknown(context.sessionID))
       // §2.9: a mechanism rule, checked before any permission evaluation, whatever the rules say.
@@ -565,6 +612,16 @@ export const Plugin = {
           (field) => input[field] !== undefined,
         )
         if (extra.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone)
+        // ACF: CP-ocp-113 (K 3.6 at A): a cancel of this session's own outbox task, whatever its switch says.
+        const remoteCancel = yield* service
+          .remoteCancel(context.sessionID, input.cancel as AcfInterlink.ID, input.prompt)
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        if (remoteCancel !== undefined)
+          return result({
+            title: `Interlink cancel ${input.cancel}`,
+            text: remoteCancel,
+            sessions: [context.sessionID],
+          })
         const receipt = yield* service
           .cancel({ sender, task: input.cancel as AcfInterlink.ID, reason: input.prompt })
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
@@ -612,6 +669,12 @@ export const Plugin = {
             delivery: input.delivery,
           })
           .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        // ACF: CP-ocp-113 (K 3.5): a peer task's return was written to the outbox; its first attempt goes inline.
+        const peerTask = task.sender_session === null
+        if (closing !== undefined && peerTask) {
+          const sent = yield* service.remoteAttempt(closing.id)
+          if (sent !== undefined) return remoteResult(sent, context.sessionID, InterlinkText.receipt.closed(task.id))
+        }
         if (closing !== undefined)
           return yield* accepted(closing, context.sessionID, closing.recipient, InterlinkText.receipt.closed(task.id))
         // A closing return is not a counted send and goes through whatever either switch says; a converted one is.
@@ -619,6 +682,21 @@ export const Plugin = {
         // after the counted gates pass (Fresh R3). 2.1: its sender's switch is read here, where it becomes counted, and
         // a caller whose Location has Interlink off is not a recipient; both before any ask.
         yield* senderOn(caller)
+        // ACF: CP-ocp-113 (K 3.3): a peer task's caller is on another service: the holder's counted citation.
+        if (peerTask) {
+          const remote = yield* service
+            .remoteParty(context.sessionID, task.id)
+            .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+          if (remote === undefined) return yield* fail(InterlinkText.refusal.notHolder(input.task))
+          return yield* remoteCite(
+            context,
+            sender,
+            remote,
+            prompt,
+            input.delivery,
+            InterlinkText.receipt.asMessage(task.id),
+          )
+        }
         const taskCaller = yield* service.session(task.sender_session!)
         if (
           taskCaller !== undefined &&
@@ -651,6 +729,15 @@ export const Plugin = {
       }
 
       if (kind === "message" && input.task !== undefined) {
+        // ACF: CP-ocp-113 (K 3.3): a task whose other party is on another service, cited by its caller or its holder.
+        const remote = yield* service
+          .remoteParty(context.sessionID, input.task as AcfInterlink.ID)
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        if (remote !== undefined) {
+          if (input.sessionID !== undefined && remote.recipient?.split("/")[1] !== input.sessionID)
+            return yield* fail(InterlinkText.refusal.notParty(input.task))
+          return yield* remoteCite(context, sender, remote, prompt, input.delivery)
+        }
         // Authorized by the task: it goes to the task's other party, with no rule check.
         const task = yield* service.row(input.task as AcfInterlink.ID)
         if (task === undefined || task.kind !== "task")

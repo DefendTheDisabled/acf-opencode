@@ -144,13 +144,27 @@ export const refusal = {
   cancelAlone: "Cancel is used alone: give only cancel, and optionally prompt as a reason.",
   callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
   /** ACF: CP-ocp-113 (K 3.4 step 8, 3.5, 2.8.3 item 7): a return on a peer task that wrote nothing, and why. */
-  remoteReturn: (task: string, why: "ended" | "not-accepted" | "start-pending" | "earlier-close" | "busy") =>
+  remoteReturn: (
+    task: string,
+    why: "ended" | "not-accepted" | "start-pending" | "earlier-close" | "busy",
+    what: "return" | "message" = "return",
+  ) =>
     ({
-      ended: `Your return of task ${task} cannot be delivered: the relationship with its caller's service ended. Nothing was sent.`,
+      ended: `Your ${what} about task ${task} cannot be delivered: the relationship with its caller's service ended. Nothing was sent.`,
       "not-accepted": `Task ${task}'s start was not accepted here: its first prompt never reached this session before the task was closed. Nothing can be sent to its caller about that task; send a new message instead.`,
-      "start-pending": `Your return of task ${task} cannot be recorded yet: this session's start is still being recorded on this service. Return again in a moment.`,
-      "earlier-close": `Task ${task}'s earlier close is still being recorded on this service, so your return cannot be sent yet. Nothing was sent. Return again in a moment.`,
-      busy: `Your return of task ${task} cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Return again in a moment.`,
+      "start-pending": `Your ${what} about task ${task} cannot be recorded yet: this session's start is still being recorded on this service. Send it again in a moment.`,
+      "earlier-close": `Task ${task}'s earlier close is still being recorded on this service, so your ${what} cannot be sent yet. Nothing was sent. Send it again in a moment.`,
+      busy: `Your ${what} about task ${task} cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Send it again in a moment.`,
+    })[why],
+  /** ACF: CP-ocp-113 (K 3.1 step 7, 3.3): a caller's message citing its own remote task that wrote nothing, and why. */
+  remoteCitation: (task: string, why: "ended" | "older-lifetime" | "links-off" | "busy" | "too-large" | "no-port") =>
+    ({
+      ended: `Your message about task ${task} cannot be delivered: the relationship with its service ended. Nothing was sent.`,
+      "older-lifetime": `Your message about task ${task} cannot be delivered: that task belongs to an earlier relationship with its service, which has ended. Nothing was sent.`,
+      "links-off": `This service's links to other services are off, so your message about task ${task} was not recorded. Nothing was sent.`,
+      busy: `Your message about task ${task} cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Send it again in a moment.`,
+      "too-large": `Your message about task ${task} is too large to send to another service. Nothing was sent; shorten it and send it again.`,
+      "no-port": `This service is not joined to other services now, so your message about task ${task} was not recorded. Nothing was sent.`,
     })[why],
   off: (sessionID: string) =>
     `Interlink is turned off in the project of ${sessionID}, so it cannot receive Interlink tasks or messages.`,
@@ -483,6 +497,55 @@ export const peer = {
     },
     dependentEnded: (id: string, task: string) =>
       `Interlink message ${id} citing task ${task} was not sent: task ${task} was not delivered.`,
+  },
+  /**
+   * K 4.2 item 1: the tool's result for an item written to the outbox, from its first attempt's observation, or from
+   * the row alone when no attempt was made (no link, a scope not yet verified, a held relationship). D4: what was
+   * observed, never a guess at why; a deferred or blocked result names who said so.
+   */
+  sent: (
+    row: {
+      readonly id: string
+      readonly kind: string
+      readonly expires_at: number
+      readonly first_sent_at: number | null
+      readonly last_attempt_at: number | null
+    },
+    peer: string,
+    observation?: { readonly type: string; readonly observation?: string; readonly retryAfter?: string },
+  ) => {
+    const item = `${row.kind} ${row.id}`
+    const until = localTime(row.expires_at)
+    const withdraw =
+      row.kind === "task" || row.kind === "start" ? ` To withdraw it: \`interlink cancel: ${row.id}\`.` : ""
+    const notice = " You will get a notice when it is delivered or when it expires."
+    switch (observation?.type) {
+      case "decided":
+        return `Delivered ${item} to ${peer}. This confirms the input was accepted, not that it was read.`
+      case "unknown":
+        return `Not confirmed: ${item} was sent to ${peer} at ${localTime(row.last_attempt_at ?? row.first_sent_at ?? 0)}, but no answer came back. It may have arrived. Retrying with the same ID until ${until}; this cannot create a duplicate.${withdraw}`
+      case "reserved":
+        return `Reserved: ${peer} holds ${item} and has not finished preparing it. Asking again with the same ID until ${until}.${notice}${withdraw}`
+      case "deferred":
+        return `Not delivered yet: ${peer} deferred ${item} (${observation.observation}). Retrying until ${until}.${notice}${withdraw}`
+      case "blocked":
+        return `Not delivered yet: ${item} cannot reach ${peer} now (${observation.observation}). Retrying until ${until}.${notice}${withdraw}`
+      case "notSent":
+        return `Not delivered yet: ${peer} has not answered since ${localTime(row.last_attempt_at ?? row.first_sent_at ?? 0)}. Retrying ${item} until ${until}.${notice}${withdraw}`
+      case "ended":
+        return `Not delivered: the relationship with ${peer} has ended, so ${item} will not be sent.`
+      default:
+        return `Recorded ${item} for ${peer}; it will be sent while the link to ${peer} is available, until ${until}.${notice}${withdraw}`
+    }
+  },
+  /** A cancel of an outbox task answered here (K 3.6 at A). */
+  withdrawn: {
+    beforeSent: (task: string) => `Cancelled ${task} before it was sent; nothing reached the other service.`,
+    cancelling: (task: string) =>
+      `Cancelling ${task}: an attempt to send it is in progress; you will get a notice of what became of it.`,
+    requested: (task: string, peer: string) =>
+      `Asked ${peer} to cancel ${task}. You will get a notice of what became of it.`,
+    closed: (task: string, state: string) => `Task ${task} is already ${state}; nothing was sent.`,
   },
 }
 

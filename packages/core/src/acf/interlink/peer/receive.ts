@@ -1568,13 +1568,24 @@ export const make = (
             })
             .run()
             .pipe(Effect.orDie)
-          return { type: "committed", at } as const
+          return { type: "committed", at, bound: merged?.bound, cited: fresh } as const
         }),
       )
       if (decided.type === "collision") return yield* collided(incoming)
       if (decided.type === "stored") return yield* answerStored(decided.receipt)
       if (decided.type === "answer") return decided.answer
       if (decided.type !== "committed") return decided as ReceiverObservation
+      // K 7.2 (R-M8): a start's pair, bound once by the merge's write that first set its session; the caller exists.
+      if (decided.bound !== undefined && decided.cited.kind === "start") {
+        const start = decided.cited.payload as unknown as Extract<Item, { kind: "start" }> | null
+        limits.observe(caller.id, remoteParty(member.serviceID, decided.bound) as SessionID, {
+          id: decided.cited.id,
+          kind: "task",
+          from: caller.id,
+          at: decided.at,
+          first: InterlinkText.firstLine(start?.payload.text ?? ""),
+        })
+      }
       // K 3.5 step 4: native admission, as today; a citing message is a peer input, through the guard.
       const started = new Set<SessionID>()
       yield* Effect.uninterruptible(rowPart.admitUnder(caller.id, item.id as ID, undefined, started))

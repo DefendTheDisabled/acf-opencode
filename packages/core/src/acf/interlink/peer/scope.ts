@@ -121,6 +121,17 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   gaps: [] as { readonly from: number; readonly to: number }[],
   /** K's notice rows whose admission failed after their commit, by row ID: the worker retries them (K 2.8.8). */
   noticeRetry: new Map<string, string>(),
+  /**
+   * Owner sessions whose deletion K has still to dispose of (K 2.8.4): recorded below `classified` for the handoff
+   * (slice 6 drains them), and kept when a disposition met a busy store (V6-M2), for the worker.
+   */
+  owners: new Set<string>(),
+  /**
+   * K 7.2 point 4: the last user-channel reset of each local session, and the last one carried to each remote pair,
+   * so the next item on that pair carries `pairReset` once.
+   */
+  resets: new Map<string, number>(),
+  carried: new Map<string, number>(),
 })
 export type Peer = ReturnType<typeof make>
 
@@ -149,6 +160,27 @@ export const reread = (peer: Peer, key: string) =>
     peer.rereads.add(key)
     peer.latch.bump()
   })
+
+/** A remote pair's key in the pair map: the peer reference, `<service>/<session>` (K 7.2 point 1). */
+export const remoteParty = (service: string, session: string) => `${service}/${session}`
+
+/**
+ * K 7.2 point 4: the reset time the next item from `local` to `remote` carries: the local session's last user-channel
+ * reset when it is later than the last one carried on that pair; undefined otherwise. `done`, called once the item's
+ * write has committed, marks it carried, so a write that rolled back leaves it for the next item.
+ */
+export const carry = (peer: Peer, local: string, remote: string) => {
+  const at = peer.resets.get(local)
+  if (at === undefined) return undefined
+  const pair = `${local} ${remote}`
+  if ((peer.carried.get(pair) ?? -1) >= at) return undefined
+  return {
+    at,
+    done: () => {
+      if ((peer.carried.get(pair) ?? -1) < at) peer.carried.set(pair, at)
+    },
+  }
+}
 
 /** A named cut (CP-ocp-113 2.21): a call into the test's controls when present, nothing otherwise. */
 export const cut = (peer: Peer, name: KCut) => peer.test?.cut?.(name) ?? Effect.void

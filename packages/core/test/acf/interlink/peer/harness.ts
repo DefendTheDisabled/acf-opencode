@@ -13,6 +13,7 @@ import { InterlinkPeerReceive } from "@opencode/core/acf/interlink/peer/receive"
 import { InterlinkPeerFacts } from "@opencode/core/acf/interlink/peer/facts"
 import { InterlinkPeerQuery } from "@opencode/core/acf/interlink/peer/query"
 import { InterlinkPeerDispatch } from "@opencode/core/acf/interlink/peer/dispatch"
+import { InterlinkPeerTool } from "@opencode/core/acf/interlink/peer/tool"
 import { InterlinkGates } from "@opencode/core/acf/interlink/gates"
 import { InterlinkLifecycle } from "@opencode/core/acf/interlink/lifecycle"
 import type { Busy, ValidatedSnapshot, Validity } from "@opencode/core/acf/interlink/network/contract"
@@ -182,10 +183,11 @@ export const parts = (
     const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
     const facts = yield* InterlinkPeerFacts.make(base, readPart)
     const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, facts)
-    const dispatch = yield* InterlinkPeerDispatch.make(base, rowPart)
+    const dispatch = yield* InterlinkPeerDispatch.make(base, rowPart, gatePart.limits)
+    const tool = yield* InterlinkPeerTool.make(base, sendPart, dispatch)
     base.peer.readiness = readiness
     base.peer.items = portDouble
-    return { base, rowPart, readPart, sendPart, gatePart, life, receivePart, facts, queryPart, dispatch }
+    return { base, rowPart, readPart, sendPart, gatePart, life, receivePart, facts, queryPart, dispatch, tool }
   })
 
 /** A real top-level session, so native admission finds its recipient. */

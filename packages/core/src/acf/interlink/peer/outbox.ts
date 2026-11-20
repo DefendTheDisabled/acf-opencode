@@ -31,6 +31,11 @@ const Rows = InterlinkPeerTables.PeerInterlinkTable
 const Out = InterlinkPeerTables.OutboxTable
 type PeerRow = InterlinkPeerTables.PeerRow
 type ID = InterlinkSql.Row["id"]
+/** A tool call's own coordinates within its session. */
+export interface Call {
+  readonly message: ID
+  readonly call: string
+}
 
 export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
   Effect.gen(function* () {
@@ -77,13 +82,14 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       body: InterlinkPeerItems.Body,
       at: number,
       attestation: SessionAttestation,
+      options: { readonly period?: number; readonly pairReset?: number } = {},
     ) {
       const port = peer.items
       const self = own()
       if (port === undefined || self === undefined) return undefined
       if (row.peer_service === null || row.peer_context === null || row.peer_host === null) return undefined
       const id = SessionMessage.ID.create()
-      const expires = at + settings.settlementPeriodMs
+      const expires = at + (options.period ?? settings.settlementPeriodMs)
       const item = InterlinkPeerItems.build(
         {
           id,
@@ -99,20 +105,24 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         },
         attestation,
         body,
+        options.pairReset === undefined ? {} : { pairReset: port.stamp(options.pairReset) },
       )
       const frozen = InterlinkPeerItems.freeze(item)
       if (frozen.type !== "frozen") return undefined
       return { id, frozen, expires } satisfies Built
     })
 
-    /** An outbox row for a built item about `row`, under `key`. */
-    const insert = (row: PeerRow, built: Built, key: string, delivery: "owed" | "ended", at: number) =>
+    /**
+     * An outbox row for a built item about `row`, under `key`; a tool call's item records its call triple, so a
+     * re-executed call finds it (L-076) and the sender's turn counts it (K 7.1).
+     */
+    const insert = (row: PeerRow, built: Built, key: string, delivery: "owed" | "ended", at: number, call?: Call) =>
       db
         .insert(Out)
         .values({
           id: built.id,
           schema_version: InterlinkSql.SCHEMA_VERSION,
-          kind: built.frozen.frozen.item.kind as "notice" | "return",
+          kind: built.frozen.frozen.item.kind as "notice" | "return" | "message",
           task: row.id,
           notice_key: key,
           context: row.peer_context!,
@@ -121,6 +131,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           peer_host: row.peer_host,
           peer_session: row.peer_session,
           local_session: row.recipient_session,
+          ...(call === undefined ? {} : { local_message: call.message, local_call: call.call }),
           payload: built.frozen.frozen.item as unknown as Record<string, unknown>,
           digest: built.frozen.frozen.digest,
           resources: [],
@@ -374,40 +385,78 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
 
     type Returned =
       | { readonly type: "returned"; readonly id: ID }
+      | { readonly type: "cited"; readonly id: ID }
+      | { readonly type: "existing"; readonly id: ID; readonly kind: string }
       | { readonly type: "not-closable" }
       | {
           readonly type: "refused"
           readonly why: "ended" | "not-accepted" | "start-pending" | "earlier-close" | "busy"
         }
 
+    /** The outbox row a tool call already wrote, by its call triple (L-076). */
+    const byCall = (session: SessionID, call: Call) =>
+      db
+        .select({ id: Out.id, kind: Out.kind })
+        .from(Out)
+        .where(and(eq(Out.local_session, session), eq(Out.local_message, call.message), eq(Out.local_call, call.call)))
+        .get()
+        .pipe(Effect.orDie)
+
     /**
-     * `answerRemote`'s transaction (K 3.5), under `peerTx`: the fence for the task's epoch; a created start's
-     * `pending` receipt settled first (C21), from the facts before any write; a predecessor close report written first
-     * when it is writable, and nothing at all when it is due but blocked (V6-M3); the task closed `returned` by
-     * native `closable`, measured as native measures it; and the outbound `return` under key `return`. A start that
-     * is not `accepted` gets no return and nothing closes, though a settlement this call made commits on its own.
+     * The holder's settlement on a peer task, in one transaction under `peerTx` (K 3.3, 3.5): the fence for the
+     * task's epoch; a created start's `pending` receipt settled first (C21), from the facts before any write; a
+     * predecessor close report written first when it is writable, and nothing at all when it is due but blocked
+     * (V6-M3). Then, for a return (`answerRemote`), the task closed `returned` by native `closable`, measured as native
+     * measures it, and the outbound `return` under key `return`; for the holder's citation (a converted return, or a
+     * message citing the task), an outbound `message` carrying the task's origin decision and source state, with the
+     * ordinary period, under its own key. A start that is not `accepted` gets neither, and nothing closes, though a
+     * settlement this call made commits on its own. A tool call's item records its call triple, so a re-executed call
+     * finds it and writes nothing (L-076); the next item on a pair a user reset carries `pairReset` (K 7.2).
      */
-    const recordReturn = Effect.fnUntraced(function* (
+    const recordSettlement = Effect.fnUntraced(function* (
       task: ID,
-      input: { readonly prompt: string },
+      input: {
+        readonly kind: "return" | "citation"
+        readonly prompt: string
+        readonly delivery?: "queue" | "steer"
+        readonly call?: Call
+      },
       closable: ReturnType<typeof or>,
     ) {
       const row = yield* peerRow(task)
       const validity = peer.validity
       if (row === undefined || row.peer_service === null || row.peer_context === null || row.peer_epoch === null)
         return { type: "refused", why: "ended" } satisfies Returned as Returned
+      if (input.call !== undefined) {
+        const earlier = yield* byCall(row.recipient_session, input.call)
+        if (earlier !== undefined)
+          return { type: "existing", id: earlier.id as ID, kind: earlier.kind } satisfies Returned as Returned
+      }
       if (validity === undefined || peer.items === undefined || own() === undefined)
         return { type: "refused", why: "busy" } satisfies Returned as Returned
       const port = peer.items
       const at = yield* now
       const facts = row.created ? yield* port.describe(row.recipient_session) : undefined
       const attestation = yield* port.attest(row.recipient_session)
+      const reset =
+        row.peer_session === null
+          ? undefined
+          : InterlinkPeerScope.carry(
+              peer,
+              row.recipient_session,
+              InterlinkPeerScope.remoteParty(row.peer_service, row.peer_session),
+            )
       const result = yield* InterlinkPeerScope.peerTx(
         atomically,
         validity(row.peer_service, row.peer_context as ContextID),
         (snapshot) =>
           Effect.gen(function* () {
             const current = (yield* peerRow(task))!
+            if (input.call !== undefined) {
+              const earlier = yield* byCall(current.recipient_session, input.call)
+              if (earlier !== undefined)
+                return { type: "existing", id: earlier.id as ID, kind: earlier.kind } satisfies Returned as Returned
+            }
             const scope = yield* InterlinkPeerScope.scopeOf(db, current.peer_service!, current.peer_context!)
             if (snapshot.value.type === "ended" || scope === undefined || scope.state === "ended")
               return { type: "refused", why: "ended" } satisfies Returned as Returned
@@ -441,20 +490,34 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             const origin = yield* originOf(current)
             if (origin === undefined) return { type: "refused", why: "not-accepted" } satisfies Returned as Returned
             const source: TaskState = InterlinkPeerItems.taskState(current, port.stamp)
+            const options = { ...(reset === undefined ? {} : { pairReset: reset.at }) }
             const built = yield* build(
               current,
-              {
-                kind: "return",
-                payload: {
-                  taskID: current.id,
-                  text: input.prompt,
-                  reportedAt: port.stamp(at),
-                  sourceState: source,
-                  originDecision: origin,
-                },
-              },
+              input.kind === "return"
+                ? {
+                    kind: "return",
+                    payload: {
+                      taskID: current.id,
+                      text: input.prompt,
+                      reportedAt: port.stamp(at),
+                      sourceState: source,
+                      originDecision: origin,
+                    },
+                  }
+                : {
+                    kind: "message",
+                    payload: {
+                      type: "holder-citation",
+                      taskID: current.id,
+                      text: input.prompt,
+                      delivery: input.delivery ?? "steer",
+                      sourceState: source,
+                      originDecision: origin,
+                    },
+                  },
               at,
               attestation,
+              input.kind === "return" ? options : { ...options, period: settings.ordinaryPeriodMs },
             )
             if (built === undefined) return { type: "refused", why: "busy" } satisfies Returned as Returned
             // History in order at B: the predecessor's report first, built from the facts it closed with.
@@ -464,6 +527,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
                 yield* insert(current, report, "close", "owed", at)
                 yield* clearMarker(current.id)
               }
+            }
+            if (input.kind === "citation") {
+              yield* insert(current, built, `message:${built.id}`, "owed", at, input.call)
+              yield* InterlinkPeerScope.mark
+              return { type: "cited", id: built.id } satisfies Returned as Returned
             }
             const measurement = (yield* rowPart.measured(current.recipient_session, [current])).get(current.id)!
             const closed = yield* db
@@ -476,7 +544,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               .get()
               .pipe(Effect.orDie)
             if (closed === undefined) return { type: "not-closable" } satisfies Returned as Returned
-            yield* insert(current, built, "return", "owed", at)
+            yield* insert(current, built, "return", "owed", at, input.call)
             yield* InterlinkPeerScope.mark
             return { type: "returned", id: built.id } satisfies Returned as Returned
           }),
@@ -484,10 +552,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       )
       if ("type" in result && result.type === "busy")
         return { type: "refused", why: "busy" } satisfies Returned as Returned
-      return result as Returned
+      const settled = result as Returned
+      if (reset !== undefined && (settled.type === "returned" || settled.type === "cited")) reset.done()
+      return settled
     })
 
-    return { peerRow, recorded, writeReport, holderSettle, failureNotices, recordReturn }
+    return { peerRow, recorded, writeReport, holderSettle, failureNotices, recordSettlement, byCall }
   })
 
 export type Part = Effect.Success<ReturnType<typeof make>>

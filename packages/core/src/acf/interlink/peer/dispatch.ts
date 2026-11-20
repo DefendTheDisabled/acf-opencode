@@ -22,6 +22,7 @@ import type {
 } from "../network/contract.js"
 import type { InterlinkBase } from "../base.js"
 import type { InterlinkRows } from "../rows.js"
+import type { InterlinkLimits } from "../limits.js"
 import { InterlinkPeerItems } from "./items.js"
 import { InterlinkPeerMerge } from "./merge.js"
 import { InterlinkPeerScope } from "./scope.js"
@@ -79,7 +80,7 @@ export type Enqueued =
       readonly why: "ended" | "older-lifetime" | "links-off" | "busy" | "too-large" | "no-port"
     }
 
-export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
+export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limits?: InterlinkLimits.Limits) =>
   Effect.gen(function* () {
     const db = base.db
     const peer = base.peer
@@ -126,6 +127,25 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       at >= row.expires_at && !graceEligible(row, at)
 
     const isView = (row: OutRow) => row.kind === "task" || row.kind === "start"
+
+    /**
+     * K 7.2 (R-M8): a start's pair, bound once, after the merge's write that first set its session (the once-guard),
+     * from whatever accepted evidence carried it; skipped when the local session is gone, so a deleted session's pair
+     * is never re-created. It refunds nothing.
+     */
+    const bindPair = Effect.fnUntraced(function* (row: OutRow, session: SessionID, at: number) {
+      if (limits === undefined || row.kind !== "start") return
+      if ((yield* base.store.get(row.local_session)) === undefined) return
+      const item = row.payload as unknown as Extract<Item, { kind: "start" }> | null
+      const local = row.local_session as SessionID
+      limits.observe(local, InterlinkPeerScope.remoteParty(row.peer_service, session) as SessionID, {
+        id: row.id,
+        kind: "task",
+        from: local,
+        at,
+        first: InterlinkText.firstLine(item?.payload.text ?? ""),
+      })
+    })
 
     /** The merge's write-back for a task or start row (K 5.3), with A's own close time the first time it closes. */
     const merged = (row: OutRow, evidence: InterlinkPeerMerge.Evidence, at: number) => {
@@ -177,11 +197,13 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       at: number,
       expires: number,
       resources: readonly string[] = [],
+      pairReset?: number,
     ) => {
       if (peer.items === undefined) return undefined
       return InterlinkPeerItems.freeze(
         InterlinkPeerItems.build({ ...envelope, sentAt: stamp(at), expiresAt: stamp(expires) }, attestation, body, {
           resources,
+          ...(pairReset === undefined ? {} : { pairReset: stamp(pairReset) }),
         }),
       )
     }
@@ -248,6 +270,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         .returning({ id: Out.id })
         .get()
         .pipe(Effect.orDie)
+      // One per (T, key): a repeated disposition finds the first and changes nothing.
+      if (written === undefined) return undefined
       if (isView(target))
         yield* db
           .update(Out)
@@ -273,6 +297,15 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       const at = yield* now
       const id = SessionMessage.ID.create()
       const expires = at + settings.ordinaryPeriodMs
+      // K 7.2 point 4: the next item on a pair a user reset carries the reset, once it has committed.
+      const reset =
+        intent.session === undefined
+          ? undefined
+          : InterlinkPeerScope.carry(
+              peer,
+              intent.caller,
+              InterlinkPeerScope.remoteParty(intent.service, intent.session),
+            )
       const built = frozen(
         {
           id,
@@ -289,6 +322,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         at,
         expires,
         intent.resources,
+        reset?.at,
       )
       if (built === undefined) return { type: "refused", why: "no-port" } satisfies Enqueued as Enqueued
       if (built.type !== "frozen") return { type: "refused", why: "too-large" } satisfies Enqueued as Enqueued
@@ -380,7 +414,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         peer,
       )
       if ("type" in result && result.type === "busy") return { type: "refused", why: "busy" } satisfies Enqueued
-      return result as Enqueued
+      const enqueued = result as Enqueued
+      if (enqueued.type === "written") reset?.done()
+      return enqueued
     })
 
     // ---- The claim (K 2.5's predicate) --------------------------------------------------------------------------
@@ -664,8 +700,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             }
           }
           update = { ...update, delivery }
-          if (evidence !== undefined && isView(row))
-            update = { ...update, ...merged({ ...row, ...update } as OutRow, evidence, at).set }
+          let bound: SessionID | undefined
+          if (evidence !== undefined && isView(row)) {
+            const view = merged({ ...row, ...update } as OutRow, evidence, at)
+            update = { ...update, ...view.set }
+            bound = view.result.bound as SessionID | undefined
+          }
           if (answered) update = { ...update, cancel: { ...(row.cancel ?? {}), state: "answered" } }
           yield* db.update(Out).set(update).where(eq(Out.id, row.id)).run().pipe(Effect.orDie)
           const after = (yield* outRow(id))!
@@ -673,12 +713,13 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
             : undefined
           const told = notice === undefined ? undefined : yield* tell(after, notice.text, notice.passive)
-          return { row: (yield* outRow(id))!, told, cancel }
+          return { row: (yield* outRow(id))!, told, cancel, bound }
         }),
       )
       if (decided === undefined) return undefined
       yield* admit([decided.told])
       if (decided.cancel !== undefined) peer.latch.bump()
+      if (decided.bound !== undefined) yield* bindPair(decided.row, decided.bound, at)
       return { row: decided.row, observation } satisfies Observed
     })
 
@@ -688,6 +729,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
      * `deliver` within its deadline plus K's margin, else `unknown`; then each item's observation.
      */
     const attempt = Effect.fnUntraced(function* (service: string, context: string, only?: readonly string[]) {
+      // No transport seam (a home N has not wired): nothing is claimed, so nothing is left in flight.
+      if (peer.deliver === undefined) return [] as Observed[]
       const claimed = yield* claim(service, context, only)
       const observed: Observed[] = []
       for (const row of claimed) {
@@ -862,7 +905,108 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       return result
     })
 
-    return { outRow, enqueue, claim, observe, attempt, sendNow, expire, recover, withdraw, graceEligible, past }
+    /**
+     * K 2.8.4: K's own step when a session is deleted, beside native `deleted` and isolated from it. From
+     * `classified`, the session's outbox items are disposed of under N's snapshot, one relationship at a time: owed
+     * with no claim, withdrawn locally; a claim in flight, `withdraw: requested` for that claim to carry out; a task or
+     * start possibly exposed or accepted and still open, one `cancel:owner-gone` item; an uncertain or accepted
+     * message is not recalled. Below `classified` the ID is recorded for the boot branch's handoff; while K is `off`,
+     * nothing. A busy store keeps the ID for the worker, so the disposition is made once it reads (V6-M2).
+     */
+    const deletedOwner = Effect.fnUntraced(function* (sessionID: string) {
+      if (peer.readiness === "off") return "off" as const
+      if (!InterlinkPeerScope.classified(peer.readiness)) {
+        peer.owners.add(sessionID)
+        return "recorded" as const
+      }
+      const live = and(
+        eq(Out.local_session, sessionID as SessionID),
+        inArray(Out.kind, ["task", "start", "message"]),
+        or(
+          inArray(Out.delivery, ["owed", "uncertain"]),
+          and(
+            inArray(Out.kind, ["task", "start"]),
+            eq(Out.delivery, "accepted"),
+            or(isNull(Out.task_state), eq(Out.task_state, "open")),
+          ),
+        ),
+      )
+      const groups = yield* db
+        .selectDistinct({ service: Out.peer_service, context: Out.context })
+        .from(Out)
+        .where(live)
+        .all()
+        .pipe(Effect.orDie)
+      let retained = false
+      for (const group of groups) {
+        const validity = peer.validity
+        if (validity === undefined) {
+          retained = true
+          continue
+        }
+        const done = yield* InterlinkPeerScope.peerTx(
+          atomically,
+          validity(group.service as ServiceID, group.context as ContextID),
+          (snapshot) =>
+            Effect.gen(function* () {
+              // An ended relationship's items are its sweep's (K 3.8), not this step's.
+              if (snapshot.value.type === "ended") return "skipped" as const
+              const at = yield* now
+              const rows = yield* db
+                .select()
+                .from(Out)
+                .where(and(live, eq(Out.peer_service, group.service), eq(Out.context, group.context)))
+                .all()
+                .pipe(Effect.orDie)
+              for (const row of rows) {
+                if (row.in_flight !== null) {
+                  yield* db
+                    .update(Out)
+                    .set({
+                      withdraw: "requested",
+                      ...(isView(row) ? { cancel: { state: "requested", at, reason: "caller deleted" } } : {}),
+                    })
+                    .where(eq(Out.id, row.id))
+                    .run()
+                    .pipe(Effect.orDie)
+                  continue
+                }
+                if (row.delivery === "accepted") {
+                  yield* cancelItem(row, "cancel:owner-gone", "caller deleted", at)
+                  continue
+                }
+                yield* ownerGone(row, at)
+              }
+              return "disposed" as const
+            }),
+          peer,
+        )
+        if (typeof done === "object" && done.type === "busy") retained = true
+      }
+      if (retained) {
+        peer.owners.add(sessionID)
+        peer.latch.bump()
+        return "retained" as const
+      }
+      peer.owners.delete(sessionID)
+      if (groups.length > 0) peer.latch.bump()
+      return "disposed" as const
+    })
+
+    return {
+      outRow,
+      enqueue,
+      claim,
+      observe,
+      attempt,
+      sendNow,
+      expire,
+      recover,
+      withdraw,
+      deletedOwner,
+      graceEligible,
+      past,
+    }
   })
 
 export type Part = Effect.Success<ReturnType<typeof make>>

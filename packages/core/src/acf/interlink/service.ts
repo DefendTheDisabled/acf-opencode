@@ -29,6 +29,8 @@ import { InterlinkGates } from "./gates.js"
 import { InterlinkLifecycle } from "./lifecycle.js"
 import { InterlinkPeerFacts } from "./peer/facts.js"
 import { InterlinkPeerQuery } from "./peer/query.js"
+import { InterlinkPeerDispatch } from "./peer/dispatch.js"
+import { InterlinkPeerTool } from "./peer/tool.js"
 import { InterlinkPeerReceive } from "./peer/receive.js"
 
 // Native multi-caller Interlink, the home-global service (CP-ocp-103 §2.1). It owns the `_acf_interlink` rows, their
@@ -51,6 +53,8 @@ export type {
   Settings,
   Ordering,
   SenderRef,
+  RemoteParty,
+  RemoteSent,
   DeliverInput,
   Receipt,
   TaskView,
@@ -98,6 +102,9 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
     const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
     const factsPart = yield* InterlinkPeerFacts.make(base, readPart)
     const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, factsPart)
+    // ACF: CP-ocp-113 (K 2.5, 3.1, 3.6, 2.8.4): A's outbox dispatch and the tool's remote paths.
+    const dispatchPart = yield* InterlinkPeerDispatch.make(base, rowPart, gatePart.limits)
+    const toolPart = yield* InterlinkPeerTool.make(base, sendPart, dispatchPart)
     const bus = base.bus
     const store = base.store
     const projectService = base.projectService
@@ -156,8 +163,12 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
           const item = event.data.item
           if (item.type !== "user") return
           const origin = AcfOrigin.read(item.payload.metadata)
-          if (origin?.kind === "user" && origin.channel === AcfOrigin.channels.tui)
-            limits.reset(event.data.sessionID, yield* now)
+          if (origin?.kind === "user" && origin.channel === AcfOrigin.channels.tui) {
+            const at = yield* now
+            limits.reset(event.data.sessionID, at)
+            // ACF: CP-ocp-113 (K 7.2 point 4): carried to remote pairs as `pairReset` on their next item.
+            if (base.peer.readiness !== "off") base.peer.resets.set(event.data.sessionID, at)
+          }
           return
         }
         if (event.type === SessionEvent.InboxCancelled.type) {
@@ -165,7 +176,21 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
           // finished here, with the measurements up to the withdrawal itself (2.8, 2.4a).
           return yield* withdrawn(event.data.inboxID)
         }
-        if (event.type === SessionEvent.Deleted.type) return yield* deleted(event.data.sessionID)
+        if (event.type === SessionEvent.Deleted.type) {
+          // ACF: CP-ocp-113 (K 2.8.4): K's own step for the session's outbox items, isolated from native's.
+          yield* dispatchPart
+            .deletedOwner(event.data.sessionID)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.logError("Interlink peer deletion step failed").pipe(
+                      Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                    ),
+              ),
+            )
+          return yield* deleted(event.data.sessionID)
+        }
         if (event.type === SessionEvent.RevertEvent.Committed.type) {
           yield* reconcile(event.data.sessionID)
           return
@@ -263,6 +288,11 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
       }),
       receive: receivePart.receive,
       query: queryPart.query,
+      remoteByCall: toolPart.byCall,
+      remoteParty: toolPart.party,
+      remoteCite: toolPart.cite,
+      remoteAttempt: toolPart.attempt,
+      remoteCancel: toolPart.cancel,
     })
   })
 
@@ -325,6 +355,11 @@ const disabled = Effect.gen(function* () {
     // ACF: CP-ocp-113: Interlink off, so no link; N never reaches a disabled service, and nothing is written.
     receive: () => none(offPeer),
     query: () => none(offPeer),
+    remoteByCall: () => none(undefined),
+    remoteParty: () => none(undefined),
+    remoteCite: () => refuse,
+    remoteAttempt: () => none(undefined),
+    remoteCancel: () => none(undefined),
   })
 })
 
