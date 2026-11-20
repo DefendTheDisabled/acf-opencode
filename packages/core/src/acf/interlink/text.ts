@@ -334,6 +334,38 @@ export const peer = {
   holderGone: (task: string) => `The session that holds task ${task} was deleted.`,
   revisitNew: "Send a new message or task instead.",
   defaultRevisit: "Retry later, or ask this service's owner.",
+  /** K 3.4 step 1, 7-H1: a reservation's non-final answers. */
+  preparing: "the new session is being prepared here; nothing is final yet, retry",
+  cancelling: "the cancel is being carried out here; its outcome is not known yet, retry",
+  waiting: (context: string) => `reserved here, and waiting while the relationship in ${context} is on hold`,
+  /** K 3.4 steps 2-4: a remote start refused in B's terms. A project this context may not reach reads as absent. */
+  noProject: (target: string, context: string) =>
+    `No project reachable from ${context} matches "${target}": it does not exist here, or this context may not reach it.`,
+  manyProjects: (target: string) => `"${target}" matches more than one project here.`,
+  manyProjectsRevisit: "Name the project by its ID.",
+  ownership: (target: string) =>
+    `The directory of project "${target}" does not belong to it now; no session was created.`,
+  projectOff: (project: string) => `Interlink is off in project ${project}, so no session is started there.`,
+  agentMissing: (agent: string, project: string) =>
+    `No agent "${agent}" is offered for new sessions in project ${project}.`,
+  catalogUnknown: (agent: string) => `The model profiles of agent "${agent}" could not be verified here.`,
+  rawModel: (agent: string, aliases: readonly string[]) =>
+    `Agent "${agent}" has model profiles (${aliases.join(", ")}); a start names one with model_profile, not model.`,
+  unprofiled: (agent: string) => `Agent "${agent}" has no model profiles; model_profile does not apply.`,
+  /** K 3.4 step 4 (F3 M7): the typed refusal of a start that names no profile for a profiled agent. */
+  aliasRequired: (agent: string, project: string, server: string, alias: string, aliases: readonly string[]) => {
+    const others = aliases.filter((item) => item !== alias)
+    return `Agent ${agent} in project ${project} has model profiles, so a start must name one. The one ${server} would select is \`${alias}\`${
+      others.length === 0 ? "" : `; it also offers ${others.map((item) => `\`${item}\``).join(", ")}`
+    }.`
+  },
+  aliasUnknown: (agent: string, alias: string, aliases: readonly string[]) =>
+    `Agent ${agent} here has no model profile \`${alias}\`; its profiles are ${aliases.map((item) => `\`${item}\``).join(", ")}.`,
+  aliasRevisit: (alias: string) =>
+    `Start it again with \`model_profile: ${alias}\` (or another profile it offers), which your \`interlink\` rule must allow.`,
+  unavailableModel: (model: string) => `Model ${model} is not available in that project here.`,
+  noReturnToolAgent: (agent: string) =>
+    `Agent ${agent} cannot use Interlink in a new session here, so it could not return a task.`,
 }
 
 export const receipt = {

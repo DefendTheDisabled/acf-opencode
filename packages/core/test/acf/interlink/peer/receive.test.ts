@@ -4,125 +4,29 @@
 // fence, K-T-COLLIDE, K-T-AUTHMATCH, the cold-load wait and counter (K-T-COLDTRACE), the local-host predicate and
 // the K-built origin (K-T-ORIGIN, Core side). Synthetic IDs in N's shapes only.
 import { expect } from "bun:test"
-import { and, eq } from "drizzle-orm"
 import { Effect } from "effect"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
-import { InterlinkNetworkCodec } from "@opencode/core/acf/interlink/network/codec"
-import type {
-  AuthenticatedMember,
-  Attempt,
-  Item,
-  ReceiverObservation,
-  Validity,
-} from "@opencode/core/acf/interlink/network/contract"
-import type { InterlinkNetworkFormat } from "@opencode/core/acf/interlink/network/format"
-import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
-import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
+import type { ReceiverObservation, Validity } from "@opencode/core/acf/interlink/network/contract"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
-import { location, party, withDir } from "../harness"
-import { fixtures } from "../network/contract.fixtures"
-import { located, parts, valid, validityDouble } from "./harness"
-
-const HOST = fixtures.fHost
-const A = fixtures.fA
-const B = fixtures.fB
-const CONTEXT = fixtures.fContext
-const CALLER = "ses_000000000000FixtureCall001"
-
-const fact = {
-  type: "active",
-  own: {
-    serviceID: B,
-    hostID: HOST,
-    homeGrantID: "grant-fixture",
-    context: CONTEXT,
-    admission: "admission-own-fixture",
-    profile: "local-1a-v1",
-  },
-} as const
-
-const member: AuthenticatedMember = {
-  hostID: HOST,
-  serviceID: A,
-  profile: "local-1a-v1",
-  contextID: CONTEXT,
-  admission: "admission-peer-fixture",
-  ownAdmission: "admission-own-fixture",
-  viewRevision: "1",
-}
-
-const labels = (): InterlinkNetworkFormat.LabelSnapshot => ({
-  device: { value: "workstation", source: "host-profile", revision: "1" },
-  server: { value: "daily", source: "home-grant", revision: "1" },
-  contextAlias: "this host",
-  ownContext: true,
-})
-
-const setup = (readiness: "linked" | "classified" | "links-off" = "linked", extra: Parameters<typeof parts>[1] = {}) =>
-  parts(readiness, { fact, validity: validityDouble(() => valid).read, labels, ...extra })
-
-/** A frozen item from A's caller session to `to`, and its attempt, as N hands them to K. */
-const offer = (
-  body: Pick<Extract<Item, { kind: "task" | "message" }>, "kind" | "payload">,
-  input: { to?: string; resources?: string[]; id?: string; binding?: Attempt["binding"]; from?: string } = {},
-) => {
-  const item = {
-    format: 1,
-    id: input.id ?? SessionMessage.ID.create(),
-    context: CONTEXT,
-    from: { hostID: HOST, serviceID: A, sessionID: input.from ?? CALLER },
-    to: { hostID: HOST, serviceID: B, ...(input.to === undefined ? {} : { sessionID: input.to }) },
-    sentAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-    resources: input.resources ?? ["principal"],
-    attestation: { sessionID: input.from ?? CALLER, projectID: "project-a", agentID: "principal", scope: "authorship" },
-    ...body,
-  } as Item
-  const frozen = InterlinkNetworkCodec.freezeItem(item)
-  const attempt: Attempt = {
-    context: CONTEXT,
-    originServiceID: A,
-    destinationServiceID: B,
-    itemID: item.id,
-    digest: frozen.digest,
-    claim: "1",
-    binding: input.binding ?? { origin: member.admission, destination: member.ownAdmission },
-  }
-  return { item, frozen, attempt }
-}
-
-const task = (text = "please do it") => ({ kind: "task" as const, payload: { text, delivery: "queue" as const } })
-
-const decision = (answer: ReceiverObservation) => (answer.type === "decided" ? answer.decision : undefined)
-
-const receiptOf = (db: Parameters<typeof InterlinkSql.exists>[0], id: string) =>
-  db
-    .select()
-    .from(InterlinkPeerTables.ReceiptTable)
-    .where(
-      and(eq(InterlinkPeerTables.ReceiptTable.peer_service, A), eq(InterlinkPeerTables.ReceiptTable.id, id as never)),
-    )
-    .get()
-    .pipe(Effect.orDie)
-
-const rowOf = (db: Parameters<typeof InterlinkSql.exists>[0], id: string) =>
-  db
-    .select()
-    .from(InterlinkPeerTables.PeerInterlinkTable)
-    .where(eq(InterlinkPeerTables.PeerInterlinkTable.id, id as never))
-    .get()
-    .pipe(Effect.orDie)
-
-const scopes = (db: Parameters<typeof InterlinkSql.exists>[0]) =>
-  db.select().from(InterlinkPeerTables.ScopeTable).all().pipe(Effect.orDie)
-
-/** A loaded holder session, Interlink on in its project, its agent `principal`. */
-const holder = (dir: string) =>
-  Effect.gen(function* () {
-    return (yield* party(yield* location(dir), "principal")).session
-  })
+import { location, withDir } from "../harness"
+import { located, validityDouble } from "./harness"
+import {
+  A,
+  CALLER,
+  CONTEXT,
+  HOST,
+  decision,
+  holder,
+  member,
+  offer,
+  receiptOf,
+  rowOf,
+  scopes,
+  setup,
+  task,
+} from "./receive.fixtures"
 
 located.live(
   "a task is decided once: accepted with K's origin, filled and sealed; a replay answers it unchanged (SH-02)",

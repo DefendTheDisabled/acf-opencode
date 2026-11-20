@@ -170,7 +170,7 @@ export const parts = (
     const sendPart = yield* InterlinkSend.make(base, rowPart)
     const gatePart = yield* InterlinkGates.make(base, readPart)
     const life = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
-    const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, gatePart.limits)
+    const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
     base.peer.readiness = readiness
     base.peer.items = portDouble
     return { base, rowPart, readPart, sendPart, gatePart, life, receivePart }
