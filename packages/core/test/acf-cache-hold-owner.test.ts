@@ -1,6 +1,5 @@
 import { describe, expect } from "bun:test"
 import { Usage } from "@opencode/ai"
-import type { HttpMiddleware } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { CacheHoldPool } from "@opencode/core/acf/cache-hold/pool"
 import { Bus } from "@opencode/core/bus"
@@ -13,33 +12,24 @@ import { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Effect, Exit, Layer, Schema, Scope } from "effect"
-import { HttpClientRequest } from "effect/http"
 import { TestClock, TestConsole } from "effect/testing"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
-import { model, setup } from "./fixture/cache-hold"
+import { holds as enabled, hour, model, observation, setup } from "./fixture/cache-hold"
 
 const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
 const policy = { ...CacheHold.defaults, enabled: true }
 const session = SessionSchema.ID.make("ses_hold_owner")
-const body = new TextEncoder().encode(
-  JSON.stringify({
-    system: [{ type: "text", text: "prefix", cache_control: { type: "ephemeral", ttl: "1h" } }],
-    messages: [],
-  }),
-)
-const request = HttpClientRequest.post("https://anthropic.test/messages").pipe(
-  HttpClientRequest.setHeader("x-api-key", "placeholder"),
-  HttpClientRequest.bodyUint8Array(body, "application/json"),
-)
-const authenticated = new Headers({ authorization: "Bearer invented-token" })
-const middleware: HttpMiddleware = (input, handler) => handler(input)
+// One system-prompt marker, encoded at acceptance as the transport would encode it.
+const prefix = { system: [{ type: "text", text: "prefix", cache_control: hour }], messages: [] }
+const bytes = new TextEncoder().encode(JSON.stringify(prefix)).byteLength
+const observed = () => observation({ body: prefix })
 const usage = new Usage({ cacheReadInputTokens: 100, cacheWriteInputTokens: 20 })
 const install = (holds: CacheHold.Interface, id = session) =>
   Effect.gen(function* () {
     const attempt = yield* holds.acquire(id)
     if (!attempt) return yield* Effect.die("enabled capture must return a token")
-    yield* attempt.capture(request, authenticated, middleware, 0)
+    attempt.observe(observed())
     return yield* attempt.accept(true, usage)
   })
 const child = (id: string) => ({
@@ -73,7 +63,7 @@ describe("cache-hold ownership and independent lifetimes", () => {
         const bus = yield* Bus.Service
         const attempt = yield* holds.acquire(current.root.id)
         if (!attempt) return yield* Effect.die("missing attempt")
-        yield* attempt.capture(request, authenticated, middleware, 0)
+        attempt.observe(observed())
         expect(holds.stats().pending).toBe(1)
         yield* bus.publish(
           SessionEvent.InstructionsUpdated,
@@ -91,7 +81,7 @@ describe("cache-hold ownership and independent lifetimes", () => {
     Effect.gen(function* () {
       const current = yield* setup
       const session = current.root.id
-      const holds = yield* CacheHold.make(policy)
+      const holds = yield* enabled(policy)
       const bus = yield* Bus.Service
       const sessions = yield* Session.Service
       const location = yield* Location.Service
@@ -153,7 +143,7 @@ describe("cache-hold ownership and independent lifetimes", () => {
 
   it.effect("registration begins a wait; only the last terminal transition ends it", () =>
     Effect.gen(function* () {
-      const holds = yield* CacheHold.make(policy)
+      const holds = yield* enabled(policy)
       const jobs = yield* Job.Service
       expect(yield* install(holds)).toBe(true)
       expect(holds.wait(session)).toBeUndefined()
@@ -179,7 +169,7 @@ describe("cache-hold ownership and independent lifetimes", () => {
 
   it.effect("no-delegation turn completion and live prefix events release without opening the circuit", () =>
     Effect.gen(function* () {
-      const holds = yield* CacheHold.make(policy)
+      const holds = yield* enabled(policy)
       const bus = yield* Bus.Service
       expect(yield* install(holds)).toBe(true)
       yield* holds.endTurn(session)
@@ -195,26 +185,26 @@ describe("cache-hold ownership and independent lifetimes", () => {
 
   it.effect("the byte ceiling is shared; settings revoke only their Location and fence pending tokens", () =>
     Effect.gen(function* () {
-      const pool = CacheHoldPool.make(body.byteLength * 2)
+      const pool = CacheHoldPool.make(bytes * 2)
       yield* Effect.gen(function* () {
-        const a = yield* CacheHold.make(policy, pool)
-        const b = yield* CacheHold.make(policy, pool)
-        const c = yield* CacheHold.make(policy, pool)
+        const a = yield* enabled(policy, undefined, pool)
+        const b = yield* enabled(policy, undefined, pool)
+        const c = yield* enabled(policy, undefined, pool)
         expect(yield* install(a)).toBe(true)
         expect(yield* install(b)).toBe(true)
         expect(yield* install(c)).toBe(false)
-        expect(pool.used()).toBe(body.byteLength * 2)
+        expect(pool.used()).toBe(bytes * 2)
         expect(JSON.stringify(yield* TestConsole.logLines)).toContain("memory-ceiling")
         yield* a.configure(CacheHold.defaults)
         expect(a.get(session)).toBeUndefined()
         expect(b.get(session)).toBeDefined()
-        expect(pool.used()).toBe(body.byteLength)
+        expect(pool.used()).toBe(bytes)
         expect(yield* install(c)).toBe(true)
         const token = yield* b.acquire(session)
         if (!token) return yield* Effect.die("missing token")
-        yield* token.capture(request, authenticated, middleware, 0)
+        token.observe(observed())
         yield* b.configure({ ...policy, interval: 1_000 })
-        yield* token.capture(request, authenticated, middleware, 0)
+        token.observe(observed())
         expect(b.stats().pending).toBe(0)
         expect(yield* token.accept(true, usage)).toBe(false)
         expect(b.get(session)).toBeUndefined()
@@ -227,13 +217,18 @@ describe("cache-hold ownership and independent lifetimes", () => {
     Effect.gen(function* () {
       const pool = CacheHoldPool.make()
       const scope = yield* Scope.make()
-      const holds = yield* CacheHold.make(policy, pool).pipe(Effect.provideService(Scope.Scope, scope))
-      const token = yield* holds.acquire(session)
+      const holds = yield* enabled(policy, undefined, pool).pipe(Effect.provideService(Scope.Scope, scope))
+      // ACF: CP-ocp-116. Bytes are reserved at acceptance, so an installed capture holds them while another
+      // session's observed token is still pending.
+      expect(yield* install(holds)).toBe(true)
+      expect(pool.used()).toBe(bytes)
+      const token = yield* holds.acquire(SessionSchema.ID.make("ses_hold_owner_late"))
       if (!token) return yield* Effect.die("missing token")
-      yield* token.capture(request, authenticated, middleware, 0)
-      expect(pool.used()).toBe(body.byteLength)
+      token.observe(observed())
+      expect(holds.stats().pending).toBe(1)
+      expect(pool.used()).toBe(bytes)
       yield* Scope.close(scope, Exit.void)
-      yield* token.capture(request, authenticated, middleware, 0)
+      token.observe(observed())
       expect(yield* token.accept(true, usage)).toBe(false)
       expect(holds.status().closed).toBe(true)
       expect(pool.used()).toBe(0)

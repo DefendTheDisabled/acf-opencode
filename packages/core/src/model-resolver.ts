@@ -136,6 +136,13 @@ export interface Resolved {
   readonly transport?: Provider.Transport
   /** Milliseconds without streamed data before a WebSocket exchange fails; `false` disables the limit. */
   readonly chunkTimeout?: number | false
+  /** ACF: CP-ocp-116. The catalog package the model was loaded from. */
+  readonly package?: string
+}
+
+/** ACF: CP-ocp-116. `noInstall` loads only packages already loadable, never running the package installer. */
+export interface ResolveOptions {
+  readonly noInstall?: boolean
 }
 
 export type MediaError =
@@ -148,7 +155,7 @@ export type MediaError =
 
 export interface Interface {
   readonly resolve: (requested?: Ref) => Effect.Effect<Resolved | undefined, Error>
-  readonly resolveModel: (model: Info, variant?: VariantID) => Effect.Effect<Resolved, Error>
+  readonly resolveModel: (model: Info, variant?: VariantID, options?: ResolveOptions) => Effect.Effect<Resolved, Error>
   /** An enabled image model by ref, or undefined when no image model has that ref. */
   readonly resolveImage: (ref: Ref) => Effect.Effect<ImageModel | undefined, MediaError>
   /** An enabled decision model by ref, or undefined when no decision model has that ref. */
@@ -451,6 +458,10 @@ export const layer = Layer.effect(
       loadPackage: (specifier) => Provider.loadPackage(specifier, npm),
       loadAISDK: (model) => aisdk.model(model),
     }
+    // ACF: CP-ocp-116. Installed packages resolve from where they are; nothing is installed or updated.
+    const installed: Dependencies = {
+      loadPackage: (specifier) => Provider.loadPackage(specifier, { ...npm, add: npm.resolve, update: npm.resolve }),
+    }
     const prepare = Effect.fn("ModelResolver.prepare")(function* (selected: Info, variant?: VariantID) {
       const provider = yield* providers.get(selected.providerID)
       const connection = yield* integrations.connection.active(
@@ -464,9 +475,13 @@ export const layer = Layer.effect(
       }
       return { provider, credential, runtimeInfo }
     })
-    const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
+    const load = Effect.fn("ModelResolver.resolveModel")(function* (
+      selected: Info,
+      variant?: VariantID,
+      options?: ResolveOptions,
+    ) {
       const { provider, credential, runtimeInfo } = yield* prepare(selected, variant)
-      const model = yield* fromCatalogModel(runtimeInfo, credential, dependencies)
+      const model = yield* fromCatalogModel(runtimeInfo, credential, options?.noInstall ? installed : dependencies)
       const runtime =
         provider?.activation === "enabled" &&
         credential === undefined &&
@@ -489,6 +504,7 @@ export const layer = Layer.effect(
         cache: runtimeInfo.settings?.cache,
         transport: provider?.settings?.transport,
         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
+        ...(runtimeInfo.package === undefined ? {} : { package: runtimeInfo.package }),
       }
     })
     const loadMedia = Effect.fnUntraced(function* <Runtime>(

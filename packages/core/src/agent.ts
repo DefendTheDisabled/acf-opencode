@@ -68,6 +68,8 @@ export interface Interface extends State.Transformable<Editor> {
   readonly resolve: (id?: ID | string, options?: Resolve) => Effect.Effect<Info | undefined>
   readonly select: (id?: ID) => Effect.Effect<Selection>
   readonly list: () => Effect.Effect<Info[]>
+  /** ACF: CP-ocp-116. Moves synchronously with every change to the agents, before any notification of it. */
+  readonly revision: () => number
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Agent") {}
@@ -226,6 +228,8 @@ const layer = Layer.effect(
       list: Effect.fn("Agent.list")(function* () {
         return list(state.get())
       }),
+      // ACF: CP-ocp-116
+      revision: state.revision,
     })
   }),
 )

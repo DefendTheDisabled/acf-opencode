@@ -168,7 +168,7 @@ const it = testEffect(
     Layer.mock(Form.Service, {}),
     Layer.mock(Formatter.Service, {}),
     Layer.mock(FSUtil.Service, { ...FileSystem.makeNoop({}), globMatch: () => unexpected() }),
-    Layer.mock(Job.Service, { version: () => 0, liveVersion: () => 0 }),
+    Layer.mock(Job.Service, { version: () => 0, liveVersion: () => 0, liveNow: () => [] }),
     permissionLayer(),
     Layer.mock(Session.Service, {
       revert: { stage: () => unexpected(), clear: () => unexpected(), commit: () => unexpected() },
@@ -251,6 +251,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
       get: (id) => Effect.succeed(agents.find((agent) => agent.id === id)),
       resolve: (id) => Effect.succeed(agents.find((agent) => agent.id === id)),
       list: () => Effect.succeed(agents),
+      revision: () => 0,
       transform: (callback) =>
         Effect.sync(() => {
           callback({

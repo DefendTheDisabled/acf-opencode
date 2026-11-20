@@ -1,8 +1,6 @@
 import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
-import { HttpClientRequest } from "effect/http"
 import { TestClock } from "effect/testing"
-import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { CacheHoldInvalidation } from "@opencode/core/acf/cache-hold/invalidation"
 import { Bus } from "@opencode/core/bus"
 import { Job } from "@opencode/core/job"
@@ -13,7 +11,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Workspace } from "@opencode/schema/workspace"
-import { authenticated, measured, middleware, raw, setup } from "../../fixture/cache-hold"
+import { holds as enabled, hour, measured, observation, setup } from "../../fixture/cache-hold"
 import { PluginTestLayer } from "../../plugin/fixture"
 import { testEffect } from "../../lib/effect"
 
@@ -67,21 +65,12 @@ it.effect(
     Effect.gen(function* () {
       const fixture = yield* setup
       const bus = yield* Bus.Service
-      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
+      const holds = yield* enabled()
       const capture = Effect.gen(function* () {
         const attempt = yield* holds.acquire(fixture.root.id)
         if (!attempt) throw new Error("Missing capture attempt")
-        const body = new TextEncoder().encode(
-          JSON.stringify({
-            system: [{ type: "text", text: "prefix", cache_control: { type: "ephemeral", ttl: "1h" } }],
-            messages: [],
-          }),
-        )
-        yield* attempt.capture(
-          HttpClientRequest.bodyUint8Array(raw, body, "application/json"),
-          authenticated,
-          middleware,
-          0,
+        attempt.observe(
+          observation({ body: { system: [{ type: "text", text: "prefix", cache_control: hour }], messages: [] } }),
         )
         expect(yield* attempt.accept(true, measured)).toBe(true)
       })

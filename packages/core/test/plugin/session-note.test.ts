@@ -1,6 +1,7 @@
 import { expect, spyOn } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
+import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionDomain } from "@opencode/plugin/effect/session"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
@@ -9,7 +10,6 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { Global } from "@opencode/util/global"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { SessionEvent } from "@opencode/schema/session-event"
@@ -30,7 +30,7 @@ import { tempGlobalLayer } from "../fixture/global"
 import { offlineModels } from "../fixture/models"
 import { tmpdirScoped } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
-import { authenticated, measured, middleware, raw } from "../fixture/cache-hold"
+import { agentsLayer, catalog, catalogLayer, measured, model, observation } from "../fixture/cache-hold"
 import { ContextFixture } from "../acf/context/fixture"
 
 const it = testEffect(
@@ -146,10 +146,12 @@ it.effect(
       const contexts = yield* ContextStore.Service
       yield* bus.publish(AcfContextEvent.Enrolled, { sessionID: session.id, owner: "icm", api: 1, template: null })
       const state = yield* contexts.session(session.id)
-      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true })
+      const holds = yield* CacheHold.make({ ...CacheHold.defaults, enabled: true }).pipe(
+        Effect.provide(Layer.merge(catalogLayer(catalog(model("api"))), agentsLayer())),
+      )
       const attempt = yield* holds.acquire(session.id)
       if (!attempt) throw new Error("Expected enabled cache attempt")
-      yield* attempt.capture(raw, authenticated, middleware, 0)
+      attempt.observe(observation())
       expect(yield* attempt.accept(true, measured)).toBe(true)
       const capture = holds.get(session.id)
       const epoch = holds.epoch(session.id)

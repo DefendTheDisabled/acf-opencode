@@ -4,6 +4,7 @@ export interface Pool {
   readonly take: (bytes: number) => boolean
   readonly release: (bytes: number) => void
   readonly used: () => number
+  readonly free: () => number
 }
 
 export const make = (ceiling = 64 * 1024 * 1024): Pool => {
@@ -18,6 +19,7 @@ export const make = (ceiling = 64 * 1024 * 1024): Pool => {
       state.bytes -= bytes
     },
     used: () => state.bytes,
+    free: () => ceiling - state.bytes,
   }
 }
 

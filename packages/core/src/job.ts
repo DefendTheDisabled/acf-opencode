@@ -251,6 +251,8 @@ export interface Interface {
   readonly marks: (key: { readonly id: string; readonly generation?: number } | { readonly notificationID: SessionMessage.ID }) => Effect.Effect<Marks | undefined>
   /** Every recoverable generation that is running or awaits notice acknowledgement. */
   readonly live: Effect.Effect<readonly Live[]>
+  /** `live` read synchronously from the committed state, for a decision that must not act on an earlier read (CP-ocp-116). */
+  readonly liveNow: () => readonly Live[]
   /** Recoverable registrations and terminal transitions, independent of delivery changes (CP-ocp-082). */
   readonly liveVersion: () => number
   readonly liveChanged: (since: number) => Effect.Effect<void>
@@ -688,25 +690,22 @@ export const make = Effect.gen(function* () {
     return recordMarks(decoded.success)
   })
 
-  const live: Interface["live"] = SynchronizedRef.get(state.jobs).pipe(
-    Effect.map((jobs) =>
-      [...jobs.values()].flatMap((job): Live[] =>
-        job.recovery && (job.info.status === "running" || job.info.notificationID !== undefined)
-          ? [
-              {
-                id: job.info.id,
-                generation: job.generation,
-                status: job.info.status,
-                recovery: job.recovery,
-                ...(job.info.notificationID ? { notificationID: job.info.notificationID } : {}),
-                outcome: Deferred.await(job.done),
-              },
-            ]
-          : [],
-      ),
-    ),
-    Effect.withSpan("Job.live"),
-  )
+  const liveNow: Interface["liveNow"] = () =>
+    [...SynchronizedRef.getUnsafe(state.jobs).values()].flatMap((job): Live[] =>
+      job.recovery && (job.info.status === "running" || job.info.notificationID !== undefined)
+        ? [
+            {
+              id: job.info.id,
+              generation: job.generation,
+              status: job.info.status,
+              recovery: job.recovery,
+              ...(job.info.notificationID ? { notificationID: job.info.notificationID } : {}),
+              outcome: Deferred.await(job.done),
+            },
+          ]
+        : [],
+    )
+  const live: Interface["live"] = Effect.sync(liveNow).pipe(Effect.withSpan("Job.live"))
 
   const wait: Interface["wait"] = Effect.fn("Job.wait")(function* (input) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(input.id)
@@ -939,6 +938,7 @@ export const make = Effect.gen(function* () {
     mark,
     marks: marksOf,
     live,
+    liveNow,
     liveVersion: () => liveness.version,
     liveChanged,
     version: () => counter.version,

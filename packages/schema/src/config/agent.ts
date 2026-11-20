@@ -1,6 +1,6 @@
 export * as ConfigAgent from "./agent.js"
 
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { Permission } from "../permission.js"
 import { Agent } from "../agent.js"
 import { NonNegativeInt, optional, PositiveInt } from "../schema.js"
@@ -46,6 +46,14 @@ export class Info extends Schema.Class<Info>("Config.Agent")({
   interlink_per_turn: PositiveInt.pipe(optional).annotate({
     description:
       "Interlink tasks and messages this agent may send per turn, overriding experimental.interlink.per_turn.",
+  }),
+  // ACF: CP-ocp-116. An invalid value turns holding off for this agent instead of dropping the agent.
+  cache_hold: Schema.Boolean.pipe(
+    Schema.catchDecoding(() => Effect.succeed(Option.some(false))),
+    optional,
+  ).annotate({
+    description:
+      "Delegation cache keep-alive for this agent: true or false, overriding experimental.cache_hold.enabled. Other values turn it off for this agent and log without rejecting config.",
   }),
 }) {}
 

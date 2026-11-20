@@ -55,6 +55,7 @@ Each feature below has one of four statuses:
 | [Persistent retries](#persistent-retries)                                             | Longer retry waits give a provider outage more time to clear                                                                                  | On in ACF's configuration |
 | [Content-filter recovery](#content-filter-recovery)                                   | OpenCode can retry when the provider ends a response with a content-filter refusal, and switch to a configured fallback after repeated blocks | Off unless you turn it on |
 | [Stored notices](#stored-notices)                                                     | Supported notices are saved in the conversation, removing one cause of invalidated Claude reasoning and lost GPT cache reuse                  | On by default             |
+| [Delegation cache keep-alive](#delegation-cache-keep-alive)                           | Re-sends can keep a waiting agent's prompt cache alive while it waits for subagents, so resuming need not write it again                      | Off unless you turn it on |
 | [Context-management API](#context-management-api)                                     | OpenCode saves and applies a context plugin's decisions for the sessions it manages                                                           | For plugins               |
 
 The incidents and figures below come from ACF's own records of its work. [ACF-CHANGES.md](ACF-CHANGES.md) gives each
@@ -194,6 +195,27 @@ requests with stored delivery, OpenCode removes request-only text added through 
 the conversation, and warns when it does.
 
 [preserved-thinking]: https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+
+#### Delegation cache keep-alive
+
+_Off unless you turn it on with `experimental.cache_hold`; `agents.<name>.cache_hold` turns it on or off for one
+agent._ Some providers cache the beginning of a request up to points the request marks (cache breakpoints), so a later
+request that starts the same way is read from the cache instead of being processed again. At Claude API prices, reading
+a cached prefix costs a tenth of the base input price or less, depending on the model, and writing a one-hour cache
+entry costs twice it; an entry lasts five minutes, or one hour when the request asks for it. A lead agent often waits
+longer than that for its subagents, and when it resumes, a long conversation, often hundreds of thousands of tokens, may
+have to be written into the cache again. With this feature on, while an agent waits on a subagent, OpenCode re-sends the
+agent's last eligible request with a short ping before the cache expires, every 50 minutes by default and up to three
+times per wait, so the provider can read the prefix from the cache and keep it. Each hold is a real request, billed or
+counted against usage limits like other requests, and an attempt, not a guaranteed cache hit: it can spare a rewrite
+when the agent resumes after the cache would otherwise have expired, and it costs extra when it does not. A hold goes
+only to the destination of the request it repeats, with its authentication applied afresh, and only for a native HTTP
+request whose explicit cache breakpoints outlast the interval. The formats held are Anthropic Messages (Anthropic's API
+and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat. Once the feature is on, Anthropic's API qualifies;
+the other providers qualify only after you enable each one. The generalized version is tested offline, not yet against
+the live services. Caches without explicit cache breakpoints, such as OpenAI's automatic prefix cache, are not held yet;
+support is planned. On one day of ACF's own use in November 2026, before this feature was generalized, each of 11 holds
+read the waiting agent's cached prefix, 318,000 to 627,000 tokens, from the cache and wrote nothing to it.
 
 #### Context-management API
 

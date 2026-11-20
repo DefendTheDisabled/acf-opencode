@@ -2750,6 +2750,7 @@ export type AgentInfo = {
   agentResolution?: AgentResolutionMap
   taskBudget?: number
   interlinkPerTurn?: number
+  cacheHold?: boolean
 }
 
 export type ConfigAgentEntry =
@@ -2773,6 +2774,7 @@ export type ConfigAgentEntry =
       ]
       task_budget?: number
       interlink_per_turn?: number
+      cache_hold?: boolean
     }
 
 export type SessionsResponse = {

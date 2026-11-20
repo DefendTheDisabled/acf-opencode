@@ -8,6 +8,7 @@ import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Job } from "@opencode/core/job"
 import { Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -21,7 +22,7 @@ import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { Context, Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
 import { handlerLayer } from "../../ai/test/lib/http"
-import { frames, model, outputs, setup } from "./fixture/cache-hold"
+import { frames, info, model, outputs, setup } from "./fixture/cache-hold"
 import { advance } from "./lib/clock"
 import { testEffect } from "./lib/effect"
 import { makePluginRunnerTestLayer } from "./plugin/fixture"
@@ -85,7 +86,9 @@ const layer = Layer.unwrap(
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(selected) }),
       ),
-      Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([]) })),
+      // ACF: CP-ocp-116. A hold resolves the same available model afresh.
+      Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([info(selected)]) })),
+      ModelResolver.node.replace(Layer.mock(ModelResolver.Service, { resolveModel: () => Effect.succeed(selected) })),
     ]).pipe(Layer.provideMerge(Layer.succeed(Run, run)))
   }),
 )
@@ -208,9 +211,9 @@ for (const kind of ["presentation", "state-only"] as const)
       )
       expect(capture?.expected).toBe(120)
       expect(holds.outstanding(current.root.id)).toBe(0)
-      expect(capture?.request.body._tag).toBe("Uint8Array")
-      if (capture?.request.body._tag === "Uint8Array") {
-        const body = new TextDecoder().decode(capture.request.body.body)
+      // The observed request is the one actually sent: the hook received exactly these bytes.
+      if (capture) {
+        const body = new TextDecoder().decode(capture.body)
         expect(current.originals).toHaveLength(2)
         expect(body).toBe(current.originals.at(-1)!)
         if (kind === "presentation") {

@@ -60,10 +60,9 @@ describe("cache-hold scheduling and wait budgets", () => {
           return yield* current.jobs.live
         }),
       })
-      const holds = yield* CacheHold.make(policy).pipe(
-        Effect.provide(current.response("end_turn", full)),
-        Effect.provideService(Job.Service, view),
-      )
+      const holds = yield* current
+        .make(policy)
+        .pipe(Effect.provide(current.response("end_turn", full)), Effect.provideService(Job.Service, view))
       expect(yield* current.capture(holds)).toBe(true)
       yield* current.start("coalesced-first")
       yield* TestClock.adjust("50 minutes")
@@ -89,7 +88,7 @@ describe("cache-hold scheduling and wait budgets", () => {
       const current = yield* fixture
       const sessions = yield* Session.Service
       const partner = yield* sessions.create({ parentID: current.root.id, title: "Partner" })
-      const holds = yield* CacheHold.make(policy).pipe(Effect.provide(current.response("end_turn", full)))
+      const holds = yield* current.make(policy).pipe(Effect.provide(current.response("end_turn", full)))
       expect(yield* current.capture(holds)).toBe(true)
       expect(yield* current.capture(holds, partner)).toBe(true)
       yield* current.start("principal-child")
@@ -110,7 +109,7 @@ describe("cache-hold scheduling and wait budgets", () => {
   it.effect("three holds per wait survive recaptures; an exhausted wait never receives a new allowance", () =>
     Effect.gen(function* () {
       const current = yield* fixture
-      const holds = yield* CacheHold.make(policy).pipe(Effect.provide(current.response("end_turn", full)))
+      const holds = yield* current.make(policy).pipe(Effect.provide(current.response("end_turn", full)))
       expect(holds.status().closed).toBe(false)
       expect(yield* current.capture(holds)).toBe(true)
       yield* current.start("partner")
@@ -142,7 +141,7 @@ describe("cache-hold scheduling and wait budgets", () => {
   it.effect("a Location change inherits the running wait and cannot open a fresh allowance", () =>
     Effect.gen(function* () {
       const current = yield* fixture
-      const source = yield* CacheHold.make(policy).pipe(Effect.provide(current.response("end_turn", full)))
+      const source = yield* current.make(policy).pipe(Effect.provide(current.response("end_turn", full)))
       expect(yield* current.capture(source)).toBe(true)
       yield* current.start("moving-partner")
       yield* TestClock.adjust("50 minutes")
@@ -151,14 +150,14 @@ describe("cache-hold scheduling and wait budgets", () => {
       expect(wait?.holds).toBe(2)
       // A move changes the prefix/Location owner, not the still-running Job generation.
       yield* source.invalidate(current.root.id, "session.moved")
-      const destination = yield* CacheHold.make({ ...policy, source: "destination" }).pipe(
-        Effect.provide(current.response("end_turn", full)),
-      )
+      const destination = yield* current
+        .make({ ...policy, source: "destination" })
+        .pipe(Effect.provide(current.response("end_turn", full)))
       expect(yield* current.capture(destination)).toBe(true)
       expect(destination.wait(current.root.id)).toMatchObject({ id: wait?.id, holds: 2 })
       yield* TestClock.adjust("50 minutes")
       expect(destination.wait(current.root.id)).toMatchObject({ id: wait?.id, holds: 3, stopped: true })
-      const next = yield* CacheHold.make({ ...policy, source: "next-location" })
+      const next = yield* current.make({ ...policy, source: "next-location" })
       expect(yield* current.capture(next)).toBe(false)
       expect(next.wait(current.root.id)).toMatchObject({ id: wait?.id, holds: 3, stopped: true })
       yield* current.jobs.cancel("moving-partner")
@@ -175,9 +174,9 @@ describe("cache-hold scheduling and wait budgets", () => {
   it.effect("a costly full read stops only that wait, leaving the circuit closed", () =>
     Effect.gen(function* () {
       const current = yield* fixture
-      const holds = yield* CacheHold.make(policy).pipe(
-        Effect.provide(current.response("end_turn", full, false, 200, 2_001)),
-      )
+      const holds = yield* current
+        .make(policy)
+        .pipe(Effect.provide(current.response("end_turn", full, false, 200, 2_001)))
       expect(yield* current.capture(holds)).toBe(true)
       yield* current.start("costly-partner")
       yield* TestClock.adjust("50 minutes")
@@ -193,8 +192,8 @@ describe("cache-hold scheduling and wait budgets", () => {
     Effect.gen(function* () {
       const a = yield* fixture
       const b = yield* fixture
-      const first = yield* CacheHold.make(policy).pipe(Effect.provide(a.response()))
-      const other = yield* CacheHold.make(policy).pipe(Effect.provide(b.response("end_turn", full)))
+      const first = yield* a.make(policy).pipe(Effect.provide(a.response()))
+      const other = yield* b.make(policy).pipe(Effect.provide(b.response("end_turn", full)))
       expect(yield* a.capture(first)).toBe(true)
       expect(yield* b.capture(other)).toBe(true)
       yield* a.start("miss-partner")
@@ -224,10 +223,9 @@ describe("cache-hold scheduling and wait budgets", () => {
         currentTimeMillis: Effect.sync(() => wall.now),
         sleep: (duration) => clock.sleep(duration),
       }
-      const holds = yield* CacheHold.make(policy).pipe(
-        Effect.provide(current.response("end_turn", full)),
-        Effect.provideService(Clock.Clock, jumped),
-      )
+      const holds = yield* current
+        .make(policy)
+        .pipe(Effect.provide(current.response("end_turn", full)), Effect.provideService(Clock.Clock, jumped))
       expect(yield* current.capture(holds)).toBe(true)
       yield* current.start("suspended-partner")
       wall.now = 61 * 60_000
@@ -284,7 +282,7 @@ describe("cache-hold scheduling and wait budgets", () => {
           }),
         ),
       )
-      const holds = yield* CacheHold.make(policy).pipe(Effect.provide(http))
+      const holds = yield* current.make(policy).pipe(Effect.provide(http))
       expect(yield* current.capture(holds)).toBe(true)
       yield* current.start("preempted-partner")
       yield* TestClock.adjust("50 minutes")
