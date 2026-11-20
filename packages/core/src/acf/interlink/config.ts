@@ -16,7 +16,7 @@ export interface Local {
   readonly marker: boolean
 }
 
-/** Per-key layering, as `AttachedReturn.enabledIn` reads its switch: a later document's key wins. */
+/** Per-key layering: a later document's key wins, and an unrelated key never resets this one. */
 export function read(entries: ReadonlyArray<Entry>): Local {
   const local: { on: boolean; pairLimit?: number; perTurn?: number; marker: boolean } = { on: false, marker: false }
   for (const entry of entries) {

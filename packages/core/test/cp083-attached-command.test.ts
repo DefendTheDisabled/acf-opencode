@@ -20,7 +20,6 @@ import { Shell } from "@opencode/core/shell"
 import { DelegationText } from "@opencode/core/acf/delegation/text"
 import { Money } from "@opencode/schema/money"
 import { testEffect } from "./lib/effect"
-import frozen from "./fixture/cp083-shell-schema.json"
 import { executeTool } from "./lib/tool"
 import {
   Controls,
@@ -38,20 +37,21 @@ import {
 } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
-const config = (on = true) => ({
-  experimental: { subagent_depth: 4, subagent_attached_return: on },
+// CP-ocp-117: attached return is always on; `attach: true` on a command is its only opt-in.
+const config = () => ({
+  experimental: { subagent_depth: 4 },
   compaction: { auto: false },
 })
 const command = process.platform === "win32" ? "[Console]::Out.WriteLine('GRANTED')" : "printf 'GRANTED\\n'"
 const text = (result: { content?: ReadonlyArray<{ type: string; text?: string }> }) =>
   result.content?.map((part) => part.text ?? "").join("\n") ?? ""
-const world = (steps: Record<string, readonly Responder[]> = {}, on = true, controls?: Controls) =>
+const world = (steps: Record<string, readonly Responder[]> = {}, controls?: Controls) =>
   newWorld({
     trace: makeTrace("cp083"),
     shell: true,
     retry: [],
     controls,
-    config: config(on),
+    config: config(),
     rootPrompt: "[[R]] caller",
     steps,
   })
@@ -175,29 +175,14 @@ const token = (result: { metadata?: Record<string, unknown> }) => {
 }
 
 describe("CP-083 schema and upstream controls", () => {
-  it.live("T-1 registered hooks preserve a frozen base schema and do not mutate shared properties", () =>
+  // CP-ocp-117: no switch removes `attach` any more, so the hooks are checked across repeated requests instead of
+  // across switch flips: each request offers `attach`, and the registry's shared definition is never changed.
+  it.live("T-1 registered hooks offer attach on every request and do not mutate shared properties", () =>
     Effect.gen(function* () {
       const w = yield* world()
       const local = yield* services(w)
       const baseline = (yield* w.registry.snapshot()).definitions.find((tool) => tool.name === "shell")!
-      // Captured through the real registry at ee0e63d5ea, before the production cherry-pick.
-      const state = { on: false }
-      const entries = yield* local.config.entries()
-      yield* replace(local.config, "entries", () =>
-        Effect.succeed(
-          entries.map((entry) =>
-            entry.type === "document"
-              ? {
-                  ...entry,
-                  info: {
-                    ...entry.info,
-                    experimental: { ...entry.info.experimental, subagent_attached_return: state.on },
-                  },
-                }
-              : entry,
-          ),
-        ),
-      )
+      const shared = structuredClone(baseline.inputSchema)
       const snapshot = yield* w.registry.snapshot()
       const model = SessionRunnerModel.resolved(
         LanguageModel.make({ id: "child", provider: "test", route: OpenAIChat.route }),
@@ -207,8 +192,7 @@ describe("CP-083 schema and upstream controls", () => {
           limit: { context: 200_000, output: 32_000 },
         },
       )
-      for (const on of [false, true, false, true]) {
-        state.on = on
+      for (const round of [1, 2]) {
         for (const kind of ["primary", "compaction", "generate"] as const) {
           expect(yield* local.hooks.has("session", kind === "primary" ? "context" : kind)).toBe(true)
           const prepared = yield* local.requests[kind]({
@@ -222,9 +206,7 @@ describe("CP-083 schema and upstream controls", () => {
           })
           const found = prepared.request.tools.find((tool) => tool.name === "shell")!
           if (!("inputSchema" in found)) return yield* Effect.die("Expected shell function, not namespace")
-          const schema = found.inputSchema
-          if (!on) expect(schema).toEqual(frozen)
-          if (on) expect(schema.properties).toHaveProperty("attach")
+          expect(found.inputSchema.properties, `${kind} request, round ${round}`).toHaveProperty("attach")
         }
         const refuse = yield* local.requests.primary({
           session: w.root,
@@ -237,35 +219,35 @@ describe("CP-083 schema and upstream controls", () => {
         })
         const found = refuse.request.tools.find((tool) => tool.name === "shell")!
         if (!("inputSchema" in found)) return yield* Effect.die("Expected shell function, not namespace")
-        if (!on) expect(found.inputSchema).toEqual(frozen)
-        expect(baseline.inputSchema.properties).toHaveProperty("attach")
+        expect(found.inputSchema.properties).toHaveProperty("attach")
+        expect(baseline.inputSchema).toEqual(shared)
       }
     }),
   )
 
-  for (const on of [false, true])
-    it.live(`T-2/T-3 unmarked native completion and Stop preservation (switch ${on})`, () =>
-      Effect.gen(function* () {
-        const w = yield* world({ R: [() => say("NATIVE-WAKE")] }, on)
-        yield* gateShell(w)
-        const ack = yield* acknowledgements(w)
-        const result = yield* invoke(w, { command, background: true, ...(on ? {} : { attach: true }) })
-        expect(text(result)).not.toContain("This command is attached")
-        expect(text(result)).not.toContain("This command is not attached")
-        expect(result.metadata).not.toHaveProperty("attach")
-        const record = yield* recordOf(w, w.root.id)
-        expect(record.recovery).not.toHaveProperty("attach")
-        yield* w.rt.subagents.stop(w.root.id)
-        expect((yield* w.rt.jobs.get(record.id))?.status).toBe("running")
-        const wake = yield* event(w, "session.execution.started", w.root.id)
-        yield* w.controls.release("shell:1")
-        yield* ack(record.notificationID)
-        yield* Fiber.join(wake)
-        expect(
-          (yield* rows(w, w.root.id)).find((row) => row.id === record.notificationID)?.metadata,
-        ).not.toHaveProperty(SessionNotice.KEY)
-      }),
-    )
+  // CP-ocp-117 retired the switch-off variant: with no switch, `attach: true` is always honoured.
+  it.live("T-2/T-3 unmarked native completion and Stop preservation", () =>
+    Effect.gen(function* () {
+      const w = yield* world({ R: [() => say("NATIVE-WAKE")] })
+      yield* gateShell(w)
+      const ack = yield* acknowledgements(w)
+      const result = yield* invoke(w, { command, background: true })
+      expect(text(result)).not.toContain("This command is attached")
+      expect(text(result)).not.toContain("This command is not attached")
+      expect(result.metadata).not.toHaveProperty("attach")
+      const record = yield* recordOf(w, w.root.id)
+      expect(record.recovery).not.toHaveProperty("attach")
+      yield* w.rt.subagents.stop(w.root.id)
+      expect((yield* w.rt.jobs.get(record.id))?.status).toBe("running")
+      const wake = yield* event(w, "session.execution.started", w.root.id)
+      yield* w.controls.release("shell:1")
+      yield* ack(record.notificationID)
+      yield* Fiber.join(wake)
+      expect((yield* rows(w, w.root.id)).find((row) => row.id === record.notificationID)?.metadata).not.toHaveProperty(
+        SessionNotice.KEY,
+      )
+    }),
+  )
 })
 
 describe("CP-083 invocation and answer fidelity", () => {
@@ -846,7 +828,6 @@ describe("CP-083 observer handoff", () => {
               () => say("AFTER-RESULT"),
             ],
           },
-          true,
           controls,
         )
         yield* gateShell(w)
@@ -1134,35 +1115,32 @@ describe("CP-083 raw-history consumers", () => {
 })
 
 describe("CP-083 recovery, termination and exhaustion", () => {
-  for (const on of [false, true])
-    it.live(`T-1/T-3 unattached command returns its subagent at turn-end (switch=${on})`, () =>
-      Effect.gen(function* () {
-        const w = yield* world(
-          {
-            C: [
-              () => callTool("shell", { command, background: true, ...(on ? {} : { attach: true }) }),
-              () => say("UNATTACHED-ANSWER"),
-              () => say("LATE-NATIVE-WAKE"),
-            ],
-          },
-          on,
-        )
-        yield* gateShell(w)
-        const ack = yield* acknowledgements(w)
-        const result = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] work" }, "default")
-        expect(text(result)).toContain("UNATTACHED-ANSWER")
-        const record = yield* recordOf(w, childOf(result))
-        expect(record.recovery).not.toHaveProperty("attach")
-        const part = (yield* w.rt.store.messages({ sessionID: childOf(result), order: "asc" }))
-          .flatMap((row) => (row.type === "assistant" ? row.content : []))
-          .find((part) => part.type === "tool" && part.name === "shell")
-        const receipt = part?.type === "tool" && part.state.status === "completed" ? text(part.state) : ""
-        expect(receipt).toContain("You will be notified automatically")
-        expect(receipt.includes("This command is not attached")).toBe(on)
-        yield* w.controls.release("shell:1")
-        yield* ack(record.notificationID)
-      }),
-    )
+  // CP-ocp-117 retired the switch-off variant: with no switch, `attach: true` is always honoured.
+  it.live("T-1/T-3 unattached command returns its subagent at turn-end", () =>
+    Effect.gen(function* () {
+      const w = yield* world({
+        C: [
+          () => callTool("shell", { command, background: true }),
+          () => say("UNATTACHED-ANSWER"),
+          () => say("LATE-NATIVE-WAKE"),
+        ],
+      })
+      yield* gateShell(w)
+      const ack = yield* acknowledgements(w)
+      const result = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] work" }, "default")
+      expect(text(result)).toContain("UNATTACHED-ANSWER")
+      const record = yield* recordOf(w, childOf(result))
+      expect(record.recovery).not.toHaveProperty("attach")
+      const part = (yield* w.rt.store.messages({ sessionID: childOf(result), order: "asc" }))
+        .flatMap((row) => (row.type === "assistant" ? row.content : []))
+        .find((part) => part.type === "tool" && part.name === "shell")
+      const receipt = part?.type === "tool" && part.state.status === "completed" ? text(part.state) : ""
+      expect(receipt).toContain("You will be notified automatically")
+      expect(receipt).toContain("This command is not attached")
+      yield* w.controls.release("shell:1")
+      yield* ack(record.notificationID)
+    }),
+  )
   for (const kind of ["timeout", "remove"] as const)
     it.live(`T-9 ${kind} settles attached debt and admits the terminal notice`, () =>
       Effect.gen(function* () {

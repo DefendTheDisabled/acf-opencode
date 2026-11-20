@@ -249,7 +249,6 @@ describe("ACF delegation governance", () => {
               experimental: {
                 ...configuration.experimental,
                 acf_role_profiles: enabled,
-                subagent_attached_return: true,
               },
             })
             const coordinator = yield* SubagentJob.Service

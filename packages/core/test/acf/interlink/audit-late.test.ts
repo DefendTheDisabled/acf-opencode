@@ -232,7 +232,7 @@ for (const source of ["interlink", "isc", "interlink-cli", "INTERLINK", undefine
   enabled.live(`L5 literal resume predicate: ${source ?? "absent metadata"}`, () =>
     withDir((dir) =>
       Effect.gen(function* () {
-        const loc = yield* where(dir, { ...off, experimental: { ...off.experimental, subagent_attached_return: true } })
+        const loc = yield* where(dir, { ...off, experimental: { ...off.experimental } })
         const a = yield* party(loc, "principal")
         execution.interrupts.length = 0
         yield* Session.Service.use((sessions) =>
@@ -347,7 +347,7 @@ for (const mode of ["absent", "off", "on", "matched"] as const)
         Effect.gen(function* () {
           const attached = (config: typeof on) => ({
             ...config,
-            experimental: { ...config.experimental, subagent_attached_return: true },
+            experimental: { ...config.experimental },
           })
           const loc = yield* where(home, attached(mode === "absent" ? off : on))
           const a = yield* party(loc, "principal")
@@ -379,7 +379,7 @@ for (const mode of ["absent", "off", "on", "matched"] as const)
           })
           const fence = Promise.withResolvers<void>()
           const sweep = Effect.gen(function* () {
-            // A native create, both Stop paths, boot/afterRecovery, real promotion/revert/cancel/selection/deletion.
+            // A native create, two Stops, boot/afterRecovery, real promotion/revert/cancel/selection/deletion.
             const extra = yield* sessions.create({ location: fresh.session.location, agent: Agent.ID.make("plain") })
             const boundary = SessionMessage.ID.create()
             yield* sessions.prompt({
@@ -403,7 +403,8 @@ for (const mode of ["absent", "off", "on", "matched"] as const)
             yield* SubagentJob.Service.use((jobs) => jobs.stop(subject.session.id, { resume: true }))
             const dir = mode === "matched" ? home : project
             const config = mode === "matched" ? attached(on) : subjectConfig
-            yield* where(dir, { ...config, experimental: { ...config.experimental, subagent_attached_return: false } })
+            // CP-ocp-117: there is no plain-interrupt Stop path any more; the second Stop follows a re-registered Location.
+            yield* where(dir, config)
             const locations = yield* LocationServiceMap.Service
             yield* locations.invalidate(LocationServiceMap.canonical(subject.session.location))
             yield* SubagentJob.Service.use((jobs) => jobs.stop(subject.session.id))
@@ -490,62 +491,57 @@ for (const followup of [false, true])
         ),
     )
 
-for (const attached of [false, true])
-  for (const held of [false, true])
-    enabled.live(
-      `L10 native Stop returns before caller notice gate (${attached ? "attached" : "off"}, ${held ? "held" : "free"})`,
-      () =>
-        withDir((dir) =>
-          Effect.gen(function* () {
-            const loc = yield* where(dir, {
-              ...on,
-              experimental: { ...on.experimental, subagent_attached_return: attached },
-            })
-            const a = yield* party(loc, "principal")
-            const b = yield* party(loc, "principal")
-            const sessions = yield* Session.Service
-            // Makes the on-path walk produce the real native summary, not just the empty-branch fast path.
-            const child = yield* sessions.create({ agent: Agent.ID.make("worker"), parentID: b.session.id })
-            execution.running.add(child.id)
-            const task = yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "owned task" })
-            const id = String(task.metadata?.id)
-            const entered = yield* Deferred.make<void>()
-            const release = yield* Deferred.make<void>()
-            const gate = held
-              ? yield* SessionInbox.serialized(
-                  a.session.id,
-                  Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
-                ).pipe(Effect.forkChild)
-              : undefined
-            if (held) yield* Deferred.await(entered)
-            const route = yield* SubagentJob.Service.use((jobs) => jobs.stop(b.session.id)).pipe(Effect.forkChild)
-            const beforeRelease = yield* Fiber.join(route).pipe(Effect.timeoutOption("1 second"))
-            yield* Deferred.succeed(release, undefined)
-            if (gate) yield* Fiber.join(gate)
-            yield* Fiber.join(route)
-            yield* eventually(
-              sessions
-                .inbox(a.session.id)
-                .pipe(
-                  Effect.map((items) =>
-                    items.some(
-                      (item) => (item.type === "user" || item.type === "synthetic") && item.payload.text.includes(id),
-                    ),
-                  ),
+// CP-ocp-117 retired the attached-return-off variant: every Stop now walks the branch.
+for (const held of [false, true])
+  enabled.live(`L10 native Stop returns before caller notice gate (attached, ${held ? "held" : "free"})`, () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const loc = yield* where(dir, on)
+        const a = yield* party(loc, "principal")
+        const b = yield* party(loc, "principal")
+        const sessions = yield* Session.Service
+        // Makes the on-path walk produce the real native summary, not just the empty-branch fast path.
+        const child = yield* sessions.create({ agent: Agent.ID.make("worker"), parentID: b.session.id })
+        execution.running.add(child.id)
+        const task = yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "owned task" })
+        const id = String(task.metadata?.id)
+        const entered = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const gate = held
+          ? yield* SessionInbox.serialized(
+              a.session.id,
+              Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            ).pipe(Effect.forkChild)
+          : undefined
+        if (held) yield* Deferred.await(entered)
+        const route = yield* SubagentJob.Service.use((jobs) => jobs.stop(b.session.id)).pipe(Effect.forkChild)
+        const beforeRelease = yield* Fiber.join(route).pipe(Effect.timeoutOption("1 second"))
+        yield* Deferred.succeed(release, undefined)
+        if (gate) yield* Fiber.join(gate)
+        yield* Fiber.join(route)
+        yield* eventually(
+          sessions
+            .inbox(a.session.id)
+            .pipe(
+              Effect.map((items) =>
+                items.some(
+                  (item) => (item.type === "user" || item.type === "synthetic") && item.payload.text.includes(id),
                 ),
-            )
-            const notices = yield* sessions.inbox(a.session.id)
-            const count = notices.filter(
-              (item) => (item.type === "user" || item.type === "synthetic") && item.payload.text.includes(id),
-            ).length
-            const stopped = (yield* rows).find((row) => row.id === id)
-            expect(Option.isSome(beforeRelease)).toBe(true)
-            expect(count).toBe(1)
-            expect(stopped?.state).toBe("stopped")
-            expect(execution.interrupts.some((item) => item.sessionID === child.id)).toBe(attached)
-          }),
-        ),
-    )
+              ),
+            ),
+        )
+        const notices = yield* sessions.inbox(a.session.id)
+        const count = notices.filter(
+          (item) => (item.type === "user" || item.type === "synthetic") && item.payload.text.includes(id),
+        ).length
+        const stopped = (yield* rows).find((row) => row.id === id)
+        expect(Option.isSome(beforeRelease)).toBe(true)
+        expect(count).toBe(1)
+        expect(stopped?.state).toBe("stopped")
+        expect(execution.interrupts.some((item) => item.sessionID === child.id)).toBe(true)
+      }),
+    ),
+  )
 
 test("L11 application scope can cancel afterRecovery joining its earlier service-scope stage", async () => {
   await Effect.runPromise(

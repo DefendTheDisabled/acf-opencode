@@ -618,16 +618,14 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.interlink = value
       }
-      // CP-ocp-065 C-1: attached return for subagent runs (optional boolean, default off).
-      if (own(experimental, "subagent_attached_return")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.subagent_attached_return,
-          experimental.subagent_attached_return,
-          ["experimental", "subagent_attached_return"],
-          diagnostics,
-        )
-        if (value !== undefined) result.subagent_attached_return = value
-      }
+      // ACF: CP-ocp-117. The async subagent protocol (CP-ocp-065/066) is always on; its old switch is ignored with a
+      // warning so a configuration that still sets it keeps loading.
+      if (own(experimental, "subagent_attached_return"))
+        diagnostics.push({
+          kind: "unsupported",
+          path: ["experimental", "subagent_attached_return"],
+          message: "ignored retired setting: the async subagent protocol is always on",
+        })
       if (own(experimental, "location_idle_timeout")) {
         const value = decodeEncoded(
           ConfigExperimental.Info.fields.location_idle_timeout,

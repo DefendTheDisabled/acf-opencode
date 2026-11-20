@@ -703,7 +703,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         "session.interrupt",
         Effect.fn(function* (ctx) {
           yield* requireSession(ctx.params.sessionID)
-          // CP-ocp-065 C-3: a stop request; with experimental.subagent_attached_return it also stops the live branch.
+          // ACF: CP-ocp-117. CP-ocp-065 C-3: a stop request also stops the live branch, always.
           return { interrupted: yield* subagents.stop(ctx.params.sessionID, { resume: ctx.query.resume }) }
         }),
       )

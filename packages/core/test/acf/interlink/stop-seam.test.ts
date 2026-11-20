@@ -23,7 +23,7 @@ import {
 } from "./harness"
 
 const Table = InterlinkSql.InterlinkTable
-const attached = { ...configuration, experimental: { subagent_attached_return: true } }
+const attached = { ...configuration, experimental: {} }
 
 beforeEach(() => {
   execution.running.clear()

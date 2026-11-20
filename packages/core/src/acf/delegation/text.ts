@@ -3,8 +3,8 @@ export * as DelegationText from "./text.js"
 // ACF delegation governance (CP-ocp-055 §7): the model-visible text of the adapted `subagent` tool.
 // v1 source: task.txt (CP-agd-018 wording), registry.ts describeTask (CP-ocp-034), task.ts refusals.
 
-// With experimental.subagent_attached_return (CP-ocp-066 C-1): notes 2 and 3 as v1 shipped them, then the maintainer's Async
-// Task Protocol (v1 tool/task-protocol.ts) reworded in v2's vocabulary only (DD-3), before the catalog.
+// CP-ocp-066 C-1 (always on since CP-ocp-117): notes 2 and 3 as v1 shipped them, then the maintainer's Async Task
+// Protocol (v1 tool/task-protocol.ts) reworded in v2's vocabulary only (DD-3), before the catalog.
 const NOTE_2 =
   "2. Once you have delegated work to an agent, do not duplicate that work yourself unless otherwise warranted. Continue with non-overlapping tasks, or wait for the result. If the subagent tool returns a running receipt, the result will be automatically delivered when ready."
 const NOTE_3 =
@@ -73,7 +73,7 @@ export function withReceipt<A extends ToolResult>(result: A): A {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
-export const description = [
+const base = [
   "Launch a new agent to handle complex, multistep tasks autonomously.",
   "",
   "When using the subagent tool, you must specify an agent parameter to select which agent type to use.",
@@ -104,18 +104,18 @@ export interface CatalogEntry {
   readonly modelID?: string
 }
 
-/** The description; with the attached-return switch, v1's notes 2 and 3 and the protocol (CP-ocp-066 C-1). */
-export function describe(attached: boolean) {
-  if (!attached) return description
-  const notes = description.split("\n").map((line) => (line.startsWith("2. ") ? NOTE_2 : line.startsWith("3. ") ? NOTE_3 : line))
-  return [...notes, "", protocol].join("\n")
-}
+/** The subagent tool's description: v1's notes 2 and 3 and the protocol (CP-ocp-066 C-1; always on since CP-ocp-117). */
+export const description = [
+  ...base.split("\n").map((line) => (line.startsWith("2. ") ? NOTE_2 : line.startsWith("3. ") ? NOTE_3 : line)),
+  "",
+  protocol,
+].join("\n")
 
 /** The description followed by the catalog of targets the caller may use, sorted by agent ID. */
-export function withCatalog(entries: ReadonlyArray<CatalogEntry>, attached = false) {
-  if (entries.length === 0) return describe(attached)
+export function withCatalog(entries: ReadonlyArray<CatalogEntry>) {
+  if (entries.length === 0) return description
   return [
-    describe(attached),
+    description,
     "",
     "Available agent types and the tools they have access to:",
     "Set `model_profile` only for a target whose entry below includes `model_profile aliases:`; omit it for all other targets.",

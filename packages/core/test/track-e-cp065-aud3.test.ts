@@ -15,7 +15,7 @@ import { testEffect } from "./lib/effect"
 import { Controls, gatedSay, newWorld, parentModel, probe, quiesce, say, seedJob, until, type WorldType } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
-const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
+const ON = { experimental: { subagent_depth: 4 } }
 const OFF = { experimental: { subagent_depth: 4 } }
 let ordinal = 0
 const truncated = (text: string) => {
@@ -56,9 +56,10 @@ const ended = (w: WorldType, child: any, text: string) => Effect.gen(function* (
   return id
 })
 
+// CP-ocp-117 retired the switch-off mode: attached return is always on.
 describe("aud3 C-5 exhausted recovery", () => {
-  for (const mode of ["on", "off", "sent"] as const) it.live(`exhausted recovery keeps the ${mode} delivery disposition`, () => probe(`aud3-exhaust-${mode}`, (t) => Effect.gen(function* () {
-    const w = yield* newWorld({ trace: t, config: mode === "off" ? OFF : ON, rootPrompt: "[[R]] parent", steps: {} })
+  for (const mode of ["on", "sent"] as const) it.live(`exhausted recovery keeps the ${mode} delivery disposition`, () => probe(`aud3-exhaust-${mode}`, (t) => Effect.gen(function* () {
+    const w = yield* newWorld({ trace: t, config: ON, rootPrompt: "[[R]] parent", steps: {} })
     const child = yield* w.rt.sessions.create({ parentID: w.root.id, title: "C", agent: Agent.ID.make("reviewer") })
     const prompt = yield* w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] original task", resume: false })
     yield* w.rt.bus.publish(SessionEvent.InboxDelivered, { sessionID: child.id, inboxID: prompt.id })
@@ -78,11 +79,6 @@ describe("aud3 C-5 exhausted recovery", () => {
     expect(result.text).toContain("the server restarted repeatedly")
     expect(w.rt.script.count("C")).toBe(0)
     console.log("AUD3 exhaustion", { mode, first: result.text.includes(first), lastFull: result.text.includes(last), lastPrefix: result.text.includes("SECOND-OWED-ANSWER"), body: result.text })
-    if (mode === "off") {
-      expect(result.text).not.toContain(first)
-      expect(result.text).toContain("code points omitted")
-      return
-    }
     expect(result.text).toContain(first)
     if (mode === "sent") expect(result.text).not.toContain("SECOND-OWED-ANSWER")
     if (mode === "on") expect(result.text).toContain(last)

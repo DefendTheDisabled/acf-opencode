@@ -119,11 +119,11 @@ export const layer = Layer.effect(
       })
     })
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
-      // CP-ocp-065 C-1: with experimental.subagent_attached_return, a subagent run waits for owed results.
+      // ACF: CP-ocp-117. CP-ocp-065 C-1, always on: a subagent run waits for owed results.
       hold: {
         version: jobs.version,
         changed: jobs.changed,
-        decide: (sessionID, scope) => AttachedReturn.decide({ jobs, db, store, instances }, sessionID, scope),
+        decide: (sessionID, scope) => AttachedReturn.decide({ jobs, db }, sessionID, scope),
       },
       started: (sessionID) =>
         reportLifecycle(

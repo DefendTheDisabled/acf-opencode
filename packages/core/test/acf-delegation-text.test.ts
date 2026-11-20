@@ -17,12 +17,33 @@ When NOT to use the subagent tool:
 
 Usage notes:
 1. Launch multiple agents concurrently whenever possible, to maximize performance; to do that, use a single message with multiple tool uses
-2. Once you have delegated work to an agent, do not duplicate that work yourself unless otherwise warranted. Continue with non-overlapping tasks, or wait for the result. If the subagent tool returns a running result, the result will be automatically delivered when ready.
-3. When the agent is done, its final response is returned to you. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result. The output includes a sessionID you can reuse later to continue the same subagent session.
+2. Once you have delegated work to an agent, do not duplicate that work yourself unless otherwise warranted. Continue with non-overlapping tasks, or wait for the result. If the subagent tool returns a running receipt, the result will be automatically delivered when ready.
+3. When the agent is done, it will return a single message back to you for each answer it completes. The result returned by the agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result. The output includes a sessionID you can reuse later to continue the same subagent session.
 4. Each agent invocation starts with a fresh context unless you provide sessionID to resume the same session (which continues with its previous messages and tool outputs). When starting fresh, your prompt should contain a highly detailed task description for the agent to perform autonomously and you should specify exactly what information the agent should return back to you in its A2A return.
 5. Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent. Tell it how to verify its work if possible (e.g., relevant test commands).
 6. If the agent description mentions that it should be used proactively, then you should try your best to use it without the user having to ask for it first. Use your judgement.
-7. Use async only for independent work that can run while you continue elsewhere.`
+7. Use async only for independent work that can run while you continue elsewhere.
+
+**Async Subagent Protocol**
+
+Usage:
+
+\`async: true\` starts the agent asynchronously; the subagent tool produces a running receipt without waiting for the agent's A2A return. When \`async\` is omitted, the subagent tool waits for the A2A return.
+
+A prompt sent with a running subagent's \`sessionID\` joins that subagent's conversation as a supplemental prompt. It is registered and queued for admission immediately. Once admitted, the model incorporates it at the next history reload; if the turn has already ended, it starts a new one.
+
+Because async subagent results and errors are delivered automatically, sleeping, polling for progress, or requesting status is unnecessary.
+
+Continue with non-overlapping tasks, or yield/wait for the result.
+
+Returning to Caller:
+
+A called-agent cannot A2A-return to its caller-agent while any async subagent attached to that subagent invocation remains outstanding.
+While attached async subagents remain, a turn-end response is a yield and does not return to caller.
+
+After a subagent invocation has had attached async subagents and none remain attached, the system will report to the subagent invocation's agent \`[attached async subagents: 0]\`. When no attached subagents remain, a called-agent's next turn-end response is relayed as the A2A-return to its caller-agent.
+
+The A2A-return must be a complete, self-contained answer to the caller's task, based on the task, relevant results and context, and the agent(s) reasoning.`
 
 describe("DelegationText approved wording (T-15)", () => {
   test("tool description and catalog", () => {

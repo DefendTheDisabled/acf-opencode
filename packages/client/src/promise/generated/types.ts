@@ -3036,7 +3036,6 @@ export type ConfigEntry =
           artifacts?: boolean
           subagent_depth?: number
           interlink?: ConfigExperimentalInterlink
-          subagent_attached_return?: boolean
           location_idle_timeout?: string | false
           content_filter_fallback?: ConfigExperimentalContentFilterFallback
           permission_timeout?: number

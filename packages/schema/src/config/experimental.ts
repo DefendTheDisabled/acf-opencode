@@ -98,13 +98,10 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   subagent_depth: NonNegativeInt.pipe(optional).annotate({
     description: "Maximum subagent nesting depth. Defaults to 1.",
   }),
+  // ACF: CP-ocp-117. `subagent_attached_return` was removed here: the async subagent protocol is always on.
   interlink: Interlink.pipe(optional).annotate({
     description:
       "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn, marker }. Off unless enabled is true.",
-  }),
-  subagent_attached_return: Schema.Boolean.pipe(optional).annotate({
-    description:
-      "A subagent does not report back while background subagents it launched still owe it a result: its run stays open until they arrive. Stop also stops the stopped session's subagents, and their late results are kept as quiet notices. Defaults to false.",
   }),
   location_idle_timeout: Schema.Union([Schema.DurationFromString, Schema.Literal(false)])
     .pipe(optional)

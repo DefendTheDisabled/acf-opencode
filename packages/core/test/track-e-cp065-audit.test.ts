@@ -7,7 +7,7 @@ import { testEffect } from "./lib/effect"
 import { Controls, buildRuntime, callTool, gatedSay, globalAt, interceptJobWrites, newDir, newWorld, probe, quiesce, ready, say, sayWithHook, seedJob, starts, textsOf, until, vacuumInto } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
-const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
+const ON = { experimental: { subagent_depth: 4 } }
 const recoveryOf = (parent: string, child: string) => ({ kind: "subagent" as const, parentSessionID: parent as never, childSessionID: child as never, agent: "reviewer", description: "audit child" })
 
 // Opposite controls: an ancestor stop DOES await this same cleanup; a direct stop must too.

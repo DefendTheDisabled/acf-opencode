@@ -93,7 +93,6 @@ import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigCompaction } from "@opencode/schema/config/compaction"
-import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Tool } from "@opencode/core/tool"
 import type { Info as ToolInfo } from "@opencode/schema/tool"
 import { InstructionStateTable, SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
@@ -492,31 +491,9 @@ const kernel = Layer.unwrap(
         }),
       }),
     ]
-    const config = Layer.effect(
-      Config.Service,
-      Effect.gen(function* () {
-        const base = yield* Config.Service.pipe(Effect.provide(Config.testLayer(documents)))
-        return Config.Service.of({
-          ...base,
-          entries: () =>
-            base.entries().pipe(
-              Effect.map((entries) =>
-                state.attachedEnabled
-                  ? [
-                      ...entries,
-                      new Document({
-                        type: "document",
-                        info: new Info({
-                          experimental: new ConfigExperimental.Info({ subagent_attached_return: true }),
-                        }),
-                      }),
-                    ]
-                  : entries,
-              ),
-            ),
-        })
-      }),
-    )
+    // ACF: CP-ocp-117. Attached return is always on, so the configuration no longer carries a switch; `attachedEnabled`
+    // only selects the fake run below.
+    const config = Layer.effect(Config.Service, Config.Service.pipe(Effect.provide(Config.testLayer(documents))))
     // Keep native Job behavior for the upstream background/idle scenarios; only attached-return controls fake a run.
     const jobs = Job.node.mapLayer((layer) =>
       Layer.effect(
