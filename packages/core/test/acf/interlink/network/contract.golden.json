@@ -84,5 +84,6 @@
     "sha256": "cf0f495fec76ae08f3b7fd99eddc38958b5140f339f625df5304f3dd98b34c56"
   },
   { "name": "local-label-snapshot", "sha256": "a0a25fbbced9d384b00dc6b7a2d67f9c2c31727272d885031511fbb64a73391e" },
-  { "name": "local-label-unknown", "sha256": "c96ebf45edd36e97854da01de5d97878306fdeddcdce1611254c2e9a8920380d" }
+  { "name": "local-label-unknown", "sha256": "c96ebf45edd36e97854da01de5d97878306fdeddcdce1611254c2e9a8920380d" },
+  { "name": "local-busy-verification", "sha256": "b5ffb4fca70a89036ce580dbed19738c8eb1e85e892073a3ce7e8d681a2f2871" }
 ]
