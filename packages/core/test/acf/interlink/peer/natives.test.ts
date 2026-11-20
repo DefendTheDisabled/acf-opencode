@@ -289,6 +289,37 @@ describe("(y5) finishCancel on a peer row reads only its own input", () => {
       expect((yield* rowOf(base, "msg_fixture_own_cancel"))?.admitted).toBe("withdrawn")
     }),
   )
+
+  routes.live("a created start's own input, read with its payload cleared: settled and told (C23 AMEND 1)", () =>
+    Effect.gen(function* () {
+      const { base, life } = yield* parts("classified")
+      const holder = yield* session
+      // The cancel closed it with `cancel` owed, `cancelInbox` failed, then native promotion read the entry: the row
+      // is `read`, its payload gone, and its own `user` first prompt is in the transcript.
+      yield* nativeInput(holder, "msg_fixture_read_start", "user", peerMetadata("task", "msg_fixture_read_start"))
+      expect(yield* promote(holder)).toBe(1)
+      yield* peerRow(base, {
+        id: "msg_fixture_read_start",
+        kind: "task",
+        recipient: holder,
+        created: true,
+        created_at: 1,
+        admitted: "read",
+        read_seq: 1,
+        payload: null,
+        state: "cancelled",
+        owed: owedCancel,
+      })
+      yield* life.reconcile(holder)
+      const row = yield* rowOf(base, "msg_fixture_read_start")
+      expect(row?.admitted).toBe("read")
+      expect(row?.owed).toBeNull()
+      const told = yield* notices(base, holder)
+      expect(told).toHaveLength(1)
+      expect(told[0]?.notice).toBe("cancelled")
+      expect(told[0]?.task).toBe(id("msg_fixture_read_start"))
+    }),
+  )
 })
 
 describe("withdrawIn's pending branch on a peer row", () => {
@@ -351,12 +382,57 @@ describe("settleFirst on a marked start reads its own `user` input", () => {
       const holder = yield* session
       yield* nativeInput(holder, "msg_fixture_start_conflict", "user")
       yield* peerRow(base, start({ id: "msg_fixture_start_conflict", recipient: holder }))
-      yield* sendPart.settleFirst(holder, id("msg_fixture_start_conflict"))
+      const collect = new Set<Session.ID>()
+      yield* sendPart.settleFirst(holder, id("msg_fixture_start_conflict"), collect)
       const row = yield* rowOf(base, "msg_fixture_start_conflict")
       expect(row?.admitted).toBe("undeliverable")
       expect(row?.admitted_reason).toBe("conflicting input")
       expect(row?.enqueued_seq).toBeNull()
       expect(yield* inboxEntry("msg_fixture_start_conflict")).toBeDefined()
+      // A conflict is never woken for (CP-ocp-113 10.3; the co-owner's C23 AMEND 2).
+      expect([...collect]).toEqual([])
+    }),
+  )
+
+  routes.live("open, its own input in the inbox: settled and woken, exactly as a native start (C23 AMEND 2)", () =>
+    Effect.gen(function* () {
+      const { base, sendPart } = yield* parts("classified")
+      const holder = yield* session
+      yield* nativeInput(holder, "msg_fixture_open_own", "user", peerMetadata("task", "msg_fixture_open_own"))
+      yield* peerRow(base, start({ id: "msg_fixture_open_own", recipient: holder }))
+      const collect = new Set<Session.ID>()
+      yield* sendPart.settleFirst(holder, id("msg_fixture_open_own"), collect)
+      expect((yield* rowOf(base, "msg_fixture_open_own"))?.admitted).toBe("admitted")
+      expect([...collect]).toEqual([holder])
+
+      // The native control: the same open start, its input in the inbox, wakes the same way.
+      const native = yield* session
+      const caller = yield* session
+      yield* nativeInput(native, "msg_fixture_open_native", "user")
+      yield* base.db
+        .insert(InterlinkSql.InterlinkTable)
+        .values({
+          id: id("msg_fixture_open_native"),
+          schema_version: 1,
+          kind: "task",
+          sender_session: caller,
+          sender_message: id("msg_fixture_open_native_sender"),
+          sender_call: "call_fixture_open",
+          recipient_session: native,
+          created: true,
+          created_at: 1,
+          payload: start({ id: "msg_fixture_open_native", recipient: native }).payload,
+          admitted: "pending",
+          state: "open",
+          followups: 0,
+          time_created: 1,
+        })
+        .run()
+        .pipe(Effect.orDie)
+      const nativeCollect = new Set<Session.ID>()
+      yield* sendPart.settleFirst(native, id("msg_fixture_open_native"), nativeCollect)
+      expect((yield* rowOf(base, "msg_fixture_open_native"))?.admitted).toBe("admitted")
+      expect([...nativeCollect]).toEqual([native])
     }),
   )
 

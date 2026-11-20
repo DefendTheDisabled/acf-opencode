@@ -36,10 +36,13 @@ export interface Expect {
   readonly delivery: SessionInbox.Delivery
 }
 
+/**
+ * Chosen from `created` alone (the co-owner's C23 AMEND 1): a created row's own input is always its first prompt,
+ * and `created` is never cleared, while native clears `payload` on read, settle, withdrawal and undeliverable. A read
+ * start whose payload is gone is still matched as `user`, so its owed cancel is settled and told as native does.
+ */
 export const expectOf = (row: InterlinkSql.Row): Expect =>
-  row.created && row.payload?.type === "user"
-    ? { type: "user", delivery: "queue" }
-    : { type: "synthetic", delivery: row.payload?.delivery ?? "steer" }
+  row.created ? { type: "user", delivery: "queue" } : { type: "synthetic", delivery: row.payload?.delivery ?? "steer" }
 
 /** A peer row's own columns, read through K's declaration (K 2.8.1). Only a marked row has them set. */
 export const peerOf = (db: DB, id: string) =>
