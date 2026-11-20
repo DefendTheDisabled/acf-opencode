@@ -371,8 +371,8 @@ run on upstream OpenCode v2.2.5.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
-| Windows  | 15,446 |   13 | 1,185 |
-| Linux    | 16,213 |    3 |   427 |
+| Windows  | 15,673 |   13 | 1,186 |
+| Linux    | 16,438 |    5 |   428 |
 
 **Windows:**
 
@@ -391,6 +391,10 @@ run on upstream OpenCode v2.2.5.
 
 - 3 upstream tests fail only when the suites run as root, and pass as an ordinary user. Upstream v2.2.5 fails them
   as root too.
+- 2 upstream tests failed on timing. `packages/core/test/config/reload.test.ts` waits about one second for a
+  configuration reload; run alone 20 times, it had one failing test in 4 runs on upstream v2.2.5 and in 3 runs on
+  this release, a different test each time. A lock test in `packages/core/test/util/flock.test.ts` failed in the
+  full run and passed 5 times alone, as it does on upstream v2.2.5.
 - The type check passes in every package.
 
 **Bun 1.4.2:** running from source works. The suites also ran with Bun 1.4.2 on both platforms, before this
