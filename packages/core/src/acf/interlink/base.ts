@@ -12,7 +12,7 @@ import { SessionExecution } from "../../session/execution.js"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionStore } from "../../session/store.js"
 import { InterlinkSql } from "./tables.js"
-import { unordered, type Settings } from "./contract.js"
+import { unordered, type KTestControls, type NetworkInput, type Settings } from "./contract.js"
 import { project } from "./projectors.js"
 import { InterlinkPeerScope } from "./peer/scope.js"
 
@@ -20,7 +20,11 @@ import { InterlinkPeerScope } from "./peer/scope.js"
 // Stop ordering and the transaction helper; it registers the projectors when enabled. One of the AcfInterlink
 // service's parts (CP-ocp-103); service.ts composes them.
 
-export const make = (settings: Settings) =>
+export const make = (
+  settings: Settings,
+  // ACF: CP-ocp-113 (2.8, 2.21): N's fixed fact and the test controls, both absent on a home that never enrolled.
+  peerInput?: { readonly network?: NetworkInput; readonly test?: KTestControls },
+) =>
   Effect.gen(function* () {
     const database = yield* Database.Service
     const db = database.db
@@ -44,7 +48,7 @@ export const make = (settings: Settings) =>
     })
     const now = Clock.currentTimeMillis
     // ACF: CP-ocp-113 (K 2.8.0). K's readiness and latch, in memory; `off` on a home that never enrolled.
-    const peer = InterlinkPeerScope.make()
+    const peer = InterlinkPeerScope.make(peerInput)
     /**
      * One immediate transaction. It holds the database's only connection permit (`database/sqlite.ts:62-71`), so no
      * other statement in this process interleaves with its reads and writes.

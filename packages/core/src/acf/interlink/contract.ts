@@ -16,6 +16,8 @@ import { Tool } from "../../tool.js"
 import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./tables.js"
+import type { EnrollmentFact, PeerSetupFailure } from "./network/contract.js"
+import type { Readiness } from "./peer/scope.js"
 
 export type ID = SessionMessage.ID
 export type SessionID = SessionSchema.ID
@@ -29,9 +31,123 @@ export interface Settings {
   readonly pairLimit: number
   readonly perTurn: number
   readonly bootStageMs: number
+  /** ACF: CP-ocp-113 (2.13). The kernel's constants; not user-settable in phase 1, fields so tests can shorten them. */
+  readonly peer: PeerSettings
 }
 
-export const defaults: Settings = { enabled: false, pairLimit: 100, perTurn: 64, bootStageMs: 2_000 }
+/** ACF: CP-ocp-113 (2.13). Every duration is in milliseconds. */
+export interface PeerSettings {
+  /** A task, start, plain message or cancel is attempted for this long (D7). */
+  readonly ordinaryPeriodMs: number
+  /** A return or notice is attempted for this long (D7). */
+  readonly settlementPeriodMs: number
+  /** One attempt after a restart, for an item whose period ended while the service was not running (K 2.6). */
+  readonly restartGraceMs: number
+  /** Contact after this much silence marks a reconcile round due (L17). */
+  readonly reconcileGapMs: number
+  /** How long a receive waits for a cold Location before it defers (L15). */
+  readonly coldLoadWaitMs: number
+  /** Remote cold loads at once, and distinct projects per hour, per context (N 16.5). */
+  readonly coldLoadsAtOnce: number
+  readonly coldLoadsPerHour: number
+  /** The open-relationship validity check (ISC 1270). */
+  readonly openCheckMs: number
+  /** The delivery retry steps, then every `retryEveryMs`. */
+  readonly retrySteps: readonly number[]
+  readonly retryEveryMs: number
+  /** The bounded reread of an unverified scope, then every `rereadEveryMs`. */
+  readonly rereadSteps: readonly number[]
+  readonly rereadEveryMs: number
+  /** IDs per reconcile page, and its hourly retry once a round has gone unanswered this long. */
+  readonly reconcilePage: number
+  readonly reconcileHourlyAfterMs: number
+  /** Retries of a K-written notice's admission, then every `noticeRetryEveryMs`. */
+  readonly noticeRetrySteps: readonly number[]
+  readonly noticeRetryEveryMs: number
+  /** The input guard's untaken call records: at most this many, each dropped after `guardRecordMs` (2.15). */
+  readonly guardRecords: number
+  readonly guardRecordMs: number
+  /** A validity sample is fresh enough to admit at the cut for this long (V5-M2, V6-M1). */
+  readonly sampleAgeMs: number
+}
+
+const second = 1_000
+const minute = 60 * second
+const hour = 60 * minute
+
+export const peerDefaults: PeerSettings = {
+  ordinaryPeriodMs: hour,
+  settlementPeriodMs: 24 * hour,
+  restartGraceMs: 15 * minute,
+  reconcileGapMs: 10 * minute,
+  coldLoadWaitMs: 4 * second,
+  coldLoadsAtOnce: 2,
+  coldLoadsPerHour: 8,
+  openCheckMs: minute,
+  retrySteps: [10 * second, 30 * second, minute, 2 * minute, 5 * minute],
+  retryEveryMs: 5 * minute,
+  rereadSteps: [second, 2 * second, 5 * second],
+  rereadEveryMs: 10 * second,
+  reconcilePage: 100,
+  reconcileHourlyAfterMs: 24 * hour,
+  noticeRetrySteps: [second, 5 * second, 30 * second],
+  noticeRetryEveryMs: 5 * minute,
+  guardRecords: 1_000,
+  guardRecordMs: minute,
+  sampleAgeMs: minute,
+}
+
+export const defaults: Settings = {
+  enabled: false,
+  pairLimit: 100,
+  perTurn: 64,
+  bootStageMs: 2_000,
+  peer: peerDefaults,
+}
+
+/**
+ * ACF: CP-ocp-113 (2.21). The named cuts a test can hold, fail or interrupt K at. Each is a barrier in K's code, and
+ * absent in production: no configuration key, environment variable, HTTP route or tool field reaches it.
+ */
+export type KCut =
+  | "k.branch.after-storage"
+  | "k.branch.after-prepass"
+  | "k.branch.after-owner-repair"
+  | "k.tx.before-commit"
+  | "k.claim.after-commit"
+  | "k.end.after-fence"
+  | "k.report.before-write"
+  | "k.resume.before-gate"
+  | "k.publish.after-state"
+  | "k.open.before-cut"
+  | "k.decision.before-gate"
+  | "il.admit.after-enqueue"
+
+/**
+ * ACF: CP-ocp-113 (2.21). The `kernel` part of CP-ocp-114's `Lifecycle.test` carrier, passed only through
+ * `configured`'s `test` argument. Settings overrides travel in `Settings`; tests replace Effect's `Clock`.
+ */
+export interface KTestControls {
+  /** Called at each named cut, when present. */
+  readonly cut?: (name: KCut) => Effect.Effect<void>
+}
+
+/**
+ * ACF: CP-ocp-113 (2.8; CP-ocp-114 2.2 step 7). What N hands K at construction: this boot's fixed enrolment fact,
+ * read from memory. Absent on a home that never enrolled. Later slices add N's local surface here.
+ */
+export interface NetworkInput {
+  readonly fact: EnrollmentFact
+}
+
+/** ACF: CP-ocp-113 (2.8.0, 2.11). K's state in memory, for the own view and `peers`; nothing about it is stored. */
+export interface PeerState {
+  readonly readiness: Readiness
+  /** N's cause when its fact is `unavailable`: kept for the own view, never acted on. */
+  readonly unavailable?: PeerSetupFailure
+  /** A branch step that failed: K stays at the state it reached (K 2.8.0). */
+  readonly failed?: { readonly step: string; readonly cause: string; readonly since: number }
+}
 
 /**
  * The Stop boundary (§2.1 ordering point 1): SubagentJob's delivery lock and its `stopped` predicate. Slice A4
@@ -382,6 +498,8 @@ export interface Interface {
   readonly boot: Effect.Effect<Boot>
   /** §2.14 boot step 3, after native recovery: finish what the stage did not reach, then wake re-admitted inputs. */
   readonly afterRecovery: (boot: Boot) => Effect.Effect<void>
+  /** ACF: CP-ocp-113 (2.8.0). K's readiness and its in-memory diagnostics; reads no table. */
+  readonly peerState: Effect.Effect<PeerState>
 }
 
 /** A Stop's closure, in its two parts (§2.8 item 4). */

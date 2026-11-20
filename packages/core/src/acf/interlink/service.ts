@@ -19,7 +19,7 @@ import { SessionStore } from "../../session/store.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { InterlinkIdentity } from "./identity.js"
 import { InterlinkText } from "./text.js"
-import { defaults, Refused, type Settings, type Interface } from "./contract.js"
+import { defaults, Refused, type Settings, type Interface, type KTestControls, type NetworkInput } from "./contract.js"
 import { InterlinkBase } from "./base.js"
 import { InterlinkContacts } from "./contacts.js"
 import { InterlinkRows } from "./rows.js"
@@ -63,6 +63,11 @@ export type {
   StopClosure,
   Notified,
   Boot,
+  PeerSettings,
+  KCut,
+  KTestControls,
+  NetworkInput,
+  PeerState,
 } from "./contract.js"
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/Interlink") {}
@@ -78,9 +83,9 @@ const watched = [
   SessionEvent.Execution.Failed,
 ] as const
 
-const make = (settings: Settings) =>
+const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; readonly test?: KTestControls }) =>
   Effect.gen(function* () {
-    const base = yield* InterlinkBase.make(settings)
+    const base = yield* InterlinkBase.make(settings, peerInput)
     const rowPart = yield* InterlinkRows.make(base)
     const readPart = yield* InterlinkReads.make(base, rowPart)
     const sendPart = yield* InterlinkSend.make(base, rowPart)
@@ -241,6 +246,14 @@ const make = (settings: Settings) =>
       captureStop,
       boot,
       afterRecovery,
+      peerState: Effect.sync(() => {
+        const peer = base.peer
+        return {
+          readiness: peer.readiness,
+          ...(peer.unavailable === undefined ? {} : { unavailable: peer.unavailable }),
+          ...(peer.failed === undefined ? {} : { failed: { ...peer.failed } }),
+        }
+      }),
     })
   })
 
@@ -292,6 +305,7 @@ const disabled = Effect.gen(function* () {
     captureStop: () => none(undefined),
     boot: none({ complete: true, wakes: new Set() }),
     afterRecovery: () => Effect.void,
+    peerState: none({ readiness: "off" }),
   })
 })
 
@@ -310,15 +324,24 @@ const deps = [
 ] as const
 
 /** The managed service path supplies the enabling settings (§2.1); every other entrypoint gets the disabled node. */
-export function configured(
-  input?: Partial<Settings>,
-): LayerNode.Provider<Service, never, typeof Node.tags.values.global> {
-  const settings = { ...defaults, ...input }
+export function configured(input?: Input): LayerNode.Provider<Service, never, typeof Node.tags.values.global> {
+  const { peer, network, test, ...rest } = input ?? {}
+  const settings: Settings = { ...defaults, ...rest, peer: { ...defaults.peer, ...peer } }
   return makeGlobalNode({
     service: Service,
-    layer: Layer.effect(Service, settings.enabled ? make(settings) : disabled),
+    layer: Layer.effect(Service, settings.enabled ? make(settings, { network, test }) : disabled),
     deps,
   })
+}
+
+/**
+ * What `configured` takes: settings, partly overridden (K's constants one by one), and, ACF: CP-ocp-113, N's fixed
+ * fact (2.8; CP-ocp-114 2.2 step 7) and the test controls (2.21), which only a programmatic test composition passes.
+ */
+export type Input = Partial<Omit<Settings, "peer">> & {
+  readonly peer?: Partial<Settings["peer"]>
+  readonly network?: NetworkInput
+  readonly test?: KTestControls
 }
 
 export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.global> = configured()

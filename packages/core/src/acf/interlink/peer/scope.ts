@@ -1,10 +1,18 @@
 export * as InterlinkPeerScope from "./scope.js"
 
-import { Context, Deferred, Effect, Exit } from "effect"
+import { and, eq } from "drizzle-orm"
+import { Context, Deferred, Effect, Exit, Fiber, Scope } from "effect"
+import type { Database } from "../../../database/database.js"
+import type { InterlinkSql } from "../tables.js"
+import type { Busy, EnrollmentFact, PeerSetupFailure, ValidatedSnapshot } from "../network/contract.js"
+import type { KCut, KTestControls, NetworkInput } from "../contract.js"
+import { InterlinkPeerTables } from "./tables.js"
 
-// ACF: CP-ocp-113 (K 2.8.0, 2.8.8; slice 1). K's per-service readiness and the post-commit signal native
-// `atomically` uses: the state, the latch the worker waits on, and the transaction's signal cell. The readiness
-// transition table, the scope record, `peerTx` and the predicates join this file in later slices.
+// ACF: CP-ocp-113 (K 2.8.0, 2.8.3, 2.8.5, 2.8.7, 2.8.8; slice 1). K's per-service readiness and its transition table,
+// the post-commit signal native `atomically` uses, the scope record, `peerTx`, and the two guards' decisions as pure
+// functions: `peerAdmission` and the owed-report predicates.
+
+type DB = Database.Interface["db"]
 
 /** K's readiness, in memory per boot; nothing about it is stored (K 2.8.0). */
 export type Readiness = "off" | "storing" | "stored" | "classified" | "publishing" | "linked" | "links-off" | "retired"
@@ -12,11 +20,43 @@ export type Readiness = "off" | "storing" | "stored" | "classified" | "publishin
 /** From `stored` on, the peer columns exist and native peer branches apply K's marker term (K 2.8.3). */
 export const stored = (readiness: Readiness) => readiness !== "off" && readiness !== "storing"
 
+/** From `classified` on, private repair is done and the guards decide from the scope (K 2.8.0). */
+export const classified = (readiness: Readiness) => stored(readiness) && readiness !== "stored"
+
+/**
+ * The transitions K 2.8.0's table allows. `links-off` and `retired` are final for the boot: no path leads back to
+ * `linked` before a restart.
+ */
+const transitions: Record<Readiness, readonly Readiness[]> = {
+  off: ["storing"],
+  storing: ["stored"],
+  stored: ["classified"],
+  classified: ["publishing", "links-off", "retired"],
+  publishing: ["linked", "links-off"],
+  linked: ["links-off"],
+  "links-off": [],
+  retired: [],
+}
+
+export class Transition extends Error {}
+
+/** Moves K to `to`, or dies: an illegal transition is a defect in K, never a runtime outcome. */
+export const advance = (peer: Peer, to: Readiness) =>
+  Effect.suspend(() => {
+    if (!transitions[peer.readiness].includes(to))
+      return Effect.die(new Transition(`Interlink peer readiness cannot move from ${peer.readiness} to ${to}`))
+    peer.readiness = to
+    return Effect.void
+  })
+
 /**
  * The reason K's own fence paths store on a task they cancel because its relationship ended (K 3.8). Native paths
  * never write it, so a cancel with this reason is a relationship end, never a cancel the peer requested (K 2.8.3).
  */
 export const RELATIONSHIP_ENDED = "relationship ended"
+
+/** Native's reason for a user's withdrawal of a task's input, written only by its projector (`projectors.ts:81`). */
+export const WITHDRAWN_BY_USER = "withdrawn by user"
 
 /**
  * K's latch: a generation the worker samples, and a signal it registers before rechecking (K 2.8.8). `bump` moves the
@@ -39,9 +79,26 @@ export const latch = () => {
 }
 export type Latch = ReturnType<typeof latch>
 
+const absent: EnrollmentFact = { type: "absent" }
+
 /** K's mutable per-service holder; one per Interlink service, created with it. */
-export const make = () => ({ readiness: "off" as Readiness, latch: latch() })
+export const make = (input?: { readonly network?: NetworkInput; readonly test?: KTestControls }) => ({
+  readiness: "off" as Readiness,
+  latch: latch(),
+  /** This boot's enrolment fact, fixed at construction (CP-ocp-114 2.2 step 7). */
+  fact: input?.network?.fact ?? absent,
+  test: input?.test,
+  /** N's cause when its fact is `unavailable` and K stays `off`: for the own view only. */
+  unavailable: undefined as PeerSetupFailure | undefined,
+  /** The branch step that failed, if one did: K stays at the state it reached. */
+  failed: undefined as { step: string; cause: string; since: number } | undefined,
+  /** K's boot branch, while it runs: peer resume waits for it (slice 6). */
+  branch: undefined as Fiber.Fiber<void> | undefined,
+})
 export type Peer = ReturnType<typeof make>
+
+/** A named cut (CP-ocp-113 2.21): a call into the test's controls when present, nothing otherwise. */
+export const cut = (peer: Peer, name: KCut) => peer.test?.cut?.(name) ?? Effect.void
 
 /** A transaction's signal cell: marked by a producer inside the transaction, read on its exit (K 2.8.8). */
 export interface Cell {
@@ -58,3 +115,185 @@ export const mark = Effect.gen(function* () {
   const cell = yield* SignalCell
   if (cell !== undefined) cell.marked = true
 })
+
+// ---- The scope record (K 2.4a) ------------------------------------------------------------------------------------
+
+export type Scope = typeof InterlinkPeerTables.ScopeTable.$inferSelect
+
+/** One primary-key read of a relationship's committed fence row; undefined when there is none. */
+export const scopeOf = (db: DB, peerService: string, context: string) =>
+  db
+    .select()
+    .from(InterlinkPeerTables.ScopeTable)
+    .where(
+      and(
+        eq(InterlinkPeerTables.ScopeTable.peer_service, peerService),
+        eq(InterlinkPeerTables.ScopeTable.context, context),
+      ),
+    )
+    .get()
+    .pipe(Effect.orDie)
+
+// ---- peerTx: the one acquirer of N's guard (K 2.8.7, C20) ------------------------------------------------------
+
+const InPeerTx = Context.Reference<boolean>("@opencode/AcfInterlink/PeerTx", { defaultValue: () => false })
+
+export class Nested extends Error {}
+
+/**
+ * One top-level K transaction holding N's validated snapshot through its commit (K 2.8.7). The database's permit is
+ * taken, then N's guard inside the transaction, once; the guard is released only after the whole transaction has
+ * exited (committed, rolled back or interrupted), never at the callback's return. Lock order is permit, then N's
+ * guard, never the reverse. A busy read runs nothing and returns `Busy`: no receipt, claim or preparation. It refuses
+ * to nest inside another transaction; inner helpers take the snapshot as an argument.
+ */
+export const peerTx = <A>(
+  atomically: <X>(effect: Effect.Effect<X>) => Effect.Effect<X>,
+  validity: Effect.Effect<ValidatedSnapshot | Busy>,
+  body: (snapshot: ValidatedSnapshot) => Effect.Effect<A>,
+): Effect.Effect<A | Busy> =>
+  Effect.gen(function* () {
+    if ((yield* InPeerTx) || (yield* SignalCell) !== undefined)
+      return yield* Effect.die(new Nested("peerTx runs only as a top-level transaction"))
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const release = yield* Scope.Scope
+        return yield* atomically(
+          Effect.gen(function* () {
+            const taken = yield* validity
+            if ("type" in taken) return taken
+            yield* Scope.addFinalizer(
+              release,
+              Effect.sync(() => taken.release()),
+            )
+            return yield* body(taken)
+          }).pipe(Effect.provideService(InPeerTx, true)),
+        )
+      }),
+    )
+  })
+
+// ---- The admission guard's decision (K 2.8.5, CP-ocp-113 2.19) ------------------------------------------------
+
+export type Admission = "admit" | "withdraw" | "wait"
+
+/** A NULL-sender task or message is a peer input; returns and notices are never guarded (K 2.8.1). */
+export const peerInput = (row: { readonly kind: string; readonly sender_session: string | null }) =>
+  row.sender_session === null && (row.kind === "task" || row.kind === "message")
+
+/**
+ * `peerAdmission`, a pure function of K's readiness, the row and its scope, read in the recipient's gate (K 2.8.5).
+ * - `wait` below `classified`, with no committed scope, with N's fact not `active` (no scope is verified), with the
+ *   scope unverified or busy, for a `held` scope while K is not `linked`, or without a sample of the row's lifetime
+ *   at most `sampleAgeMs` old at this instant (V6-M1: the caller then asks for the out-of-gate reread);
+ * - `withdraw` for a message of an ended scope or an older lifetime (a copy's inheritance included); a task there
+ *   waits for the sweep's shared cancel entry, so the guard never nests a gate;
+ * - `admit` otherwise: a `valid` scope in the row's lifetime, whatever the link's state, or a `held` one once linked.
+ */
+export const peerAdmission = (input: {
+  readonly readiness: Readiness
+  readonly fact: EnrollmentFact
+  readonly kind: "task" | "message"
+  /** The row's `peer_epoch`. */
+  readonly epoch: number | null
+  readonly scope: Pick<Scope, "state" | "epoch"> | undefined
+  /** In memory: the scope is locally verified this boot and not busy. */
+  readonly verified: boolean
+  /** In memory: the scope's last successful validity read, on the monotonic clock. */
+  readonly sampled: { readonly epoch: number; readonly at: number } | undefined
+  readonly now: number
+  readonly sampleAgeMs: number
+}): Admission => {
+  if (!classified(input.readiness) || input.scope === undefined || input.epoch === null) return "wait"
+  if (input.scope.state === "ended" || input.epoch < input.scope.epoch)
+    return input.kind === "message" ? "withdraw" : "wait"
+  if (input.fact.type !== "active" || !input.verified) return "wait"
+  if (input.scope.state === "held" && input.readiness !== "linked") return "wait"
+  const sample = input.sampled
+  if (sample === undefined || sample.epoch !== input.scope.epoch || input.now - sample.at > input.sampleAgeMs)
+    return "wait"
+  return "admit"
+}
+
+// ---- The owed report: duty and eligibility (K 2.8.3, CP-ocp-113 2.17) -----------------------------------------
+
+export type ReceiptDecision = typeof InterlinkPeerTables.ReceiptTable.$inferSelect.decision
+
+/** The durable facts of a peer row the report table reads. */
+export interface ReportFacts {
+  readonly kind: string
+  readonly sender_session: string | null
+  readonly peer_service: string | null
+  readonly peer_epoch: number | null
+  readonly created: boolean
+  readonly state: InterlinkSql.TaskState | null
+  readonly reason: string | null
+  readonly admitted: InterlinkSql.Admitted
+  readonly owed: InterlinkSql.Owed | null
+  /** A created start's receipt decision; undefined when none is stored. */
+  readonly receipt?: ReceiptDecision
+}
+
+export type ReportScope = Pick<Scope, "state" | "epoch" | "end_cause">
+
+/** K 2.8.3's three columns: a current lifetime, an `other` end, or nothing to record. */
+const column = (row: ReportFacts, scope: ReportScope | undefined) => {
+  if (scope === undefined) return "current"
+  if (row.peer_epoch !== null && row.peer_epoch < scope.epoch) return "none"
+  if (scope.state !== "ended") return "current"
+  return scope.end_cause === "peer" || scope.end_cause === "copy" ? "none" : "other"
+}
+
+const unsettledStart = (row: ReportFacts) => row.created && (row.receipt === undefined || row.receipt === "pending")
+
+/**
+ * `reportDue`, the duty: K 2.8.3's table over durable facts, with no outbox row under `(row.id, "close")` yet
+ * (`recorded`). `swept`, revival and the rollback proof count it, blocked and parked rows included.
+ */
+export const reportDue = (row: ReportFacts, scope: ReportScope | undefined, recorded: boolean) => {
+  if (!peerInput(row) || row.peer_service === null || recorded) return false
+  const where = column(row, scope)
+  if (where === "none") return false
+  if (row.kind === "message") return row.admitted === "undeliverable" && where === "current"
+  if (row.state === null || row.state === "open" || row.state === "returned") return false
+  // A created start whose receipt is unsettled is undetermined and counted as due (V5-H4); one settled other than
+  // `accepted` owes nothing: its decision is its outcome.
+  if (row.created && row.receipt !== "accepted") return unsettledStart(row)
+  if (row.state === "stopped" || row.state === "closed") return true
+  if (row.reason === WITHDRAWN_BY_USER) return true
+  if (row.reason === RELATIONSHIP_ENDED) return where === "other"
+  return false
+}
+
+/**
+ * `reportWritable`, the eligibility: the duty holds, native debt (`withdrawal`, `cancel`) is discharged, a start's
+ * receipt is settled, and the scope is ended or locally verified (`verified`).
+ */
+export const reportWritable = (
+  row: ReportFacts,
+  scope: ReportScope | undefined,
+  recorded: boolean,
+  verified: boolean,
+) =>
+  reportDue(row, scope, recorded) &&
+  row.owed?.type !== "withdrawal" &&
+  row.owed?.type !== "cancel" &&
+  !unsettledStart(row) &&
+  (scope?.state === "ended" || verified)
+
+/**
+ * The one classification the writer, the sweep and the backstop take (K 2.8.3): write it, leave it `blocked` (native
+ * debt or an unsettled receipt) or `parked` (an unverified scope), clear a marker the facts no longer ask for, or
+ * nothing. Only a `report` marker is ever cleared, never native debt.
+ */
+export const classify = (
+  row: ReportFacts,
+  scope: ReportScope | undefined,
+  recorded: boolean,
+  verified: boolean,
+): "write" | "blocked" | "parked" | "clear" | "none" => {
+  if (!reportDue(row, scope, recorded)) return row.owed?.type === "report" ? "clear" : "none"
+  if (reportWritable(row, scope, recorded, verified)) return "write"
+  if (row.owed?.type === "withdrawal" || row.owed?.type === "cancel" || unsettledStart(row)) return "blocked"
+  return "parked"
+}

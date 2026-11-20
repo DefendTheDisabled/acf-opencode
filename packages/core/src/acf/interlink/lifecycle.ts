@@ -25,6 +25,7 @@ import type { InterlinkReads } from "./reads.js"
 import type { InterlinkSend } from "./send.js"
 import type { InterlinkGates } from "./gates.js"
 import { InterlinkPeerScope } from "./peer/scope.js"
+import { InterlinkPeerTables } from "./peer/tables.js"
 
 // Lifecycle: the reply tool withdrawn, the presence reconcile, deletion, Stop capture and boot. One of the
 // AcfInterlink service's parts (CP-ocp-103); service.ts composes them.
@@ -601,6 +602,72 @@ export const make = (
       wakes: Set<SessionID>
     } = { at: 0, wakes: new Set() }
 
+    // ACF: CP-ocp-113 (K 2.8.1 step 2; slice 1). K's branch, forked by `detect` below, in this service's scope, beside
+    // the stage and never joining native work. This slice's branch runs storage and stops at `stored`: native
+    // `ensure` when the table is absent, the base step, then the peer tables. A failed step leaves K where it was,
+    // flagged with its cause, while native runs.
+    const peer = base.peer
+    const branch = Effect.gen(function* () {
+      yield* base.ensure
+      yield* InterlinkPeerTables.baseStep(db)
+      yield* InterlinkPeerTables.peerTables(db)
+      yield* InterlinkPeerScope.advance(peer, "stored")
+      yield* InterlinkPeerScope.cut(peer, "k.branch.after-storage")
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : Effect.gen(function* () {
+              peer.failed = { step: "storage", cause: Cause.pretty(cause), since: yield* now }
+              yield* Effect.logError("Interlink peer storage failed; native work continues").pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+              )
+            }),
+      ),
+    )
+    /** K's footprint: any of its peer tables. One catalog read. */
+    const footprint = db
+      .all<{
+        name: string
+      }>(
+        sql.raw(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('_acf_interlink_out', '_acf_interlink_in', '_acf_interlink_scope')",
+        ),
+      )
+      .pipe(
+        Effect.orDie,
+        Effect.map((tables) => tables.length > 0),
+      )
+    /**
+     * K's detection (K 2.8.1 step 2), contained, before native's `!state.ready` return, so it runs whether or not the
+     * native table exists. It forks K's branch on N's `active` or `retired` fact, which proves this home is or was
+     * enrolled, or on K's footprint, found by one catalog read when native's table exists (a failed read is logged and
+     * K stays `off`). An `unavailable` fact alone migrates nothing: K stays `off` and keeps N's cause in memory.
+     * `storing` is set synchronously before the fork, so every transaction that starts after it owns a signal cell.
+     */
+    const detect = Effect.gen(function* () {
+      if (peer.readiness !== "off") return
+      const fact = peer.fact
+      if (fact.type === "unavailable") peer.unavailable = fact.failure
+      const proved = fact.type === "active" || fact.type === "retired"
+      const found =
+        !proved && state.ready
+          ? yield* footprint.pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.logError("Interlink peer detection failed; links stay off this boot").pipe(
+                      Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                      Effect.as(false),
+                    ),
+              ),
+            )
+          : false
+      if (!proved && !found) return
+      yield* InterlinkPeerScope.advance(peer, "storing")
+      peer.branch = yield* branch.pipe(Effect.forkIn(scope, { startImmediately: true }))
+    })
+
     /**
      * §2.14: the stage runs in its own fiber, in this service's scope, and boot waits for it at most `bootStageMs`
      * (MF-02). The bound is on the whole stage, including waits on a held gate or a first preparation inside it: at the
@@ -612,6 +679,7 @@ export const make = (
       started.at = yield* now
       started.wakes = wakes
       started.stage = undefined
+      yield* detect
       if (!state.ready) return { complete: true, wakes }
       const fiber = yield* stage(wakes, started.at).pipe(
         Effect.catchCause((cause) =>
