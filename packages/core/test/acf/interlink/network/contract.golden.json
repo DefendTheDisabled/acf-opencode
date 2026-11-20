@@ -78,5 +78,6 @@
   { "name": "ack", "sha256": "9bc03d3e8625085c06f5bc9e75b7e40751a399a1a8113e680af48c8482f35109" },
   { "name": "own-opt-out", "sha256": "52c19eef30dca1f77cbc0ba3fab7b48f6016454a131edcaff5f56d7b28fc3b39" },
   { "name": "own-revoked", "sha256": "ac47aa71109e098e952ed3fecfde008a4c1d4e4b15182722be2dc5271467f0b0" },
-  { "name": "query-local-unknown", "sha256": "bea4ae050defd54621260be1d07227503f6460c2a1fa203a11098046279d71a4" }
+  { "name": "query-local-unknown", "sha256": "bea4ae050defd54621260be1d07227503f6460c2a1fa203a11098046279d71a4" },
+  { "name": "local-authenticated-member", "sha256": "cf0f495fec76ae08f3b7fd99eddc38958b5140f339f625df5304f3dd98b34c56" }
 ]

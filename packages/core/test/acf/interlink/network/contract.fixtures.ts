@@ -2,6 +2,7 @@
 import type {
   AdminAck,
   Attempt,
+  AuthenticatedMember,
   BeforeInputState,
   Binding,
   CancelInputFate,
@@ -349,6 +350,15 @@ const fRevoked = {
   generation: "2",
   revokedAt: 0,
 } satisfies OwnHomeOptOutResult
+const fMember = {
+  hostID: fHost,
+  serviceID: fB,
+  profile: "local-1a-v1",
+  contextID: fContext,
+  admission: fPair.destination,
+  ownAdmission: fPair.origin,
+  viewRevision: "2",
+} satisfies AuthenticatedMember
 const fLocalOwn = {
   serviceID: fA,
   hostID: fHost,
@@ -412,6 +422,9 @@ const fUnconfirmedCancel = {
 
 // Every negative is used below, so noUnusedLocals cannot masquerade as its type error.
 // Keep each bad literal on one line so its expected diagnostic stays anchored.
+// prettier-ignore
+// @ts-expect-error verification proofs are N-private, not part of the local K facade
+const badMemberPrivateProof:AuthenticatedMember = {...fMember,verifiedHome:{role:"home"}}
 // prettier-ignore
 // @ts-expect-error an unconfirmed closed input is not accepted origin authority
 const badUnconfirmedOrigin:OriginDecision = {...fOrigin,decision:fUnconfirmed}
@@ -522,6 +535,7 @@ const badOwnEndEvent:LocalPeerEvent = {type:"own-home-ended",serviceID:fA,contex
 const badDispatchResult:DispatchOpenResult = {type:"off"}
 
 export const negativeTypeBodies = [
+  badMemberPrivateProof,
   badUnconfirmedOrigin,
   badUnconfirmedCreated,
   badDispatchEvent,
@@ -616,6 +630,7 @@ export const fixtureBodies = [
   { name: "own-opt-out", body: fLocal },
   { name: "own-revoked", body: fRevoked },
   { name: "query-local-unknown", body: { type: "unknown", observation: "response lost" } satisfies QueryObservation },
+  { name: "local-authenticated-member", body: fMember },
 ]
 
 // Concrete exports are test inputs, not an independent decision cache.
