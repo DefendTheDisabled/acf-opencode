@@ -1,7 +1,7 @@
 import path from "path"
 import fs from "fs/promises"
 import { describe, expect, test } from "bun:test"
-import { Arbitrary, Effect, Fiber, Layer, Logger, Schema, Stream } from "effect"
+import { Arbitrary, Effect, Fiber, Layer, Logger, Schema, Stream, Tracer } from "effect"
 import { Config } from "@opencode/core/config"
 import { ConfigDiscovery } from "@opencode/core/config/discovery"
 import { ConfigIntegration } from "@opencode/core/config/integration"
@@ -31,7 +31,8 @@ import { Wildcard } from "@opencode/core/util/wildcard"
 import { Integration } from "@opencode/schema/integration"
 import { emptyCredentialNode, emptyWellknownNode } from "../fixture/config-nodes"
 import { location } from "../fixture/location"
-import { tmpdir } from "../fixture/tmpdir"
+import { tmpdir, withTempDir } from "../fixture/tmpdir"
+import { advance, drain } from "../lib/clock"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(Layer.empty)
@@ -787,6 +788,84 @@ describe("Config", () => {
       ),
     ),
   )
+
+  describe("config watcher reloads", () => {
+    for (const [relative, expected] of [
+      ["global/logs/icm/context/probe.jsonl", "ignored"],
+      ["global/opencode.jsonc", "changed"],
+      ["global/logs.jsonc", "equal"],
+      ["project/.opencode/logs/probe.jsonl", "equal"],
+      ["global/AGENTS.md", "equal"],
+      ["global/skills/demo/SKILL.md", "equal"],
+      ["global/commands/demo.md", "equal"],
+      ["global/icm.jsonc", "equal"],
+      ["global/sams.json", "equal"],
+      ["global/isc.jsonc", "equal"],
+    ] as const) {
+      it.effect(`${relative}: ${expected}`, () =>
+        withTempDir((tmp) =>
+          Effect.gen(function* () {
+            const global = path.join(tmp.path, "global")
+            const project = path.join(tmp.path, "project")
+            const file = path.join(tmp.path, relative)
+            yield* Effect.promise(async () => {
+              await fs.mkdir(path.join(project, ".opencode"), { recursive: true })
+              await fs.mkdir(global)
+              await Bun.write(path.join(global, "opencode.jsonc"), JSON.stringify({ shell: "before" }))
+            })
+
+            let started = 0
+            let finished = 0
+            const tracer = Tracer.make({
+              span: (options) => {
+                const span = Tracer.nativeTracer.span(options)
+                if (options.name !== "Config.reload") return span
+                started++
+                const end = span.end.bind(span)
+                span.end = (time, exit) => {
+                  end(time, exit)
+                  finished++
+                }
+                return span
+              },
+            })
+            yield* Effect.gen(function* () {
+              const config = yield* Config.Service
+              const watcher = yield* Watcher.Test
+              const bus = yield* Bus.Service
+              // Readiness queues its own reload even when no update path has been reported.
+              yield* advance(() => finished > 0)
+              yield* drain
+              const before = started
+              const completed = finished
+
+              let published = 0
+              yield* bus.subscribe(Event.Updated).pipe(
+                Stream.runForEach(() => Effect.sync(() => void published++)),
+                Effect.forkScoped({ startImmediately: true }),
+              )
+              const raw = yield* config
+                .changes()
+                .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
+              yield* Effect.promise(() => Bun.write(file, JSON.stringify({ shell: "after" })))
+              const reported =
+                expected === "ignored" && process.platform === "win32" ? file.toUpperCase().replaceAll("\\", "/") : file
+              const update = { path: reported, type: "update" } as const
+              yield* watcher.emit(update)
+              expect(Array.from(yield* Fiber.join(raw))).toEqual([update])
+
+              if (expected !== "ignored") yield* advance(() => finished > completed)
+              yield* drain
+              if (expected === "ignored") expect(started - before).toBe(0)
+              // Equal rereads (including plugin-owned settings) do not publish a semantic update.
+              expect(published).toBe(expected === "changed" ? 1 : 0)
+              expect(Config.latest(yield* config.entries(), "shell")).toBe(expected === "changed" ? "after" : "before")
+            }).pipe(Effect.provide(testLayer(project, global)), Effect.withTracer(tracer))
+          }),
+        ),
+      )
+    }
+  })
 
   // Real watcher on purpose: the regression this pins (a deleted config file's
   // watch being torn down, making recreation invisible) only reproduces with
