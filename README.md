@@ -169,11 +169,11 @@ about 84 seconds in all if it uses all ten of its standard retries, then ends th
 watching. In unattended work a short outage can use up those retries, and a lead agent waiting on that subagent is left
 without its result. Persistent retries use exponential backoff, with nominal delays (before jitter) from 2 seconds to
 about 4 minutes and up to eight retries in an outage streak: about eight and a half minutes of scheduled waits if all
-eight are used, against about 84 seconds for stock's schedule. A usage-limit wait whose length a provider plugin
-supplies, or a retry of an incomplete response, resets the outage retry count. A separate time limit (15 minutes in
-ACF's template) starts at the first retryable outage failure and is checked at later failures rather than enforced as a
-deadline. On an outage failure, OpenCode stops retrying and returns the error if all eight retries in that streak have
-already been used or the outage time budget has expired.
+eight are used, against about 84 seconds for stock's schedule. Retrying an incomplete response resets the outage retry
+count. So does a wait that a provider plugin explicitly identifies as a usage-limit wait and supplies a delay for. A
+separate time limit (15 minutes in ACF's template) starts at the first retryable outage failure and is checked at later
+failures rather than enforced as a deadline. On an outage failure, OpenCode stops retrying and returns the error if all
+eight retries in that streak have already been used or the outage time budget has expired.
 
 #### Content-filter recovery
 
@@ -220,21 +220,21 @@ before the cache expires: the agent's last eligible request again, with a short 
 and up to three times per wait, so the provider can read the prefix from the cache and keep it. Holds require OpenCode's
 native HTTP transport (not WebSocket), a supported request format, and explicit cache breakpoints whose TTLs exceed the
 hold interval. Five-minute breakpoints do not qualify at the default 50-minute interval. Set
-`providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL on supported breakpoints. OpenCode's log shows
-whether a request qualified: a `prompt-cache-hold event=armed` line for each request it can hold, and an `event=read` or
-`event=miss` line for each hold. OpenCode skips requests with server-side tools or other recognized options that can
-start additional work at the provider. It checks the hold response for cache usage and discards the reply content. The
-formats held are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat.
-The `anthropic` provider on Anthropic Messages needs no separate provider opt-in; other provider IDs, including
-Anthropic-compatible gateways, must each be enabled with `experimental.cache_hold.providers.<id>.enabled`. OpenAI
-requests are not held; support for caches without explicit breakpoints is planned. A hold goes only to the destination
-of the request it repeats, with its authentication applied afresh. Each hold is a real request, billed or counted
-against usage limits like other requests. Even on a full cache hit, usage includes the cached prefix read, any uncached
-input (including the ping), and the generated output. A hold is an attempt, not a guaranteed cache hit: it can spare a
-cache write when the agent resumes after the cache would otherwise have expired, and it costs extra when it does not.
-The net effect on cost is not yet quantitatively measured. In ACF's own use, each of 2 holds read the waiting agent's
-cached prefix, 343,213 to 420,821 tokens, from the cache and wrote nothing to it. Offline fixtures cover other provider
-and authentication configurations; these holds do not establish broader live coverage.
+`providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL on supported breakpoints. At the default INFO
+level, look for `prompt-cache-hold` in the service log (`acf debug paths log` prints its directory). `event=armed`
+confirms OpenCode captured a native HTTP request for a possible hold; its absence does not identify the transport.
+`event=read` records a full cache read, `event=miss` means a full read was not verified, and `event=declined` means the
+hold was not sent. OpenCode skips requests with server-side tools or other recognized options that can start additional
+work at the provider. It checks the hold response for cache usage and discards the reply content. The formats held are
+Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat. The `anthropic`
+provider on Anthropic Messages needs no separate provider opt-in; other provider IDs, including Anthropic-compatible
+gateways, must each be enabled with `experimental.cache_hold.providers.<id>.enabled`. OpenAI requests are not held;
+support for caches without explicit breakpoints is planned. A hold goes only to the destination of the request it
+repeats, with its authentication applied afresh. Each hold is a real request, billed or counted against usage limits
+like other requests. Even on a full cache hit, usage includes the cached prefix read, any uncached input (including the
+ping), and the generated output. A hold is an attempt, not a guaranteed cache hit: it can spare a cache write when the
+agent resumes after the cache would otherwise have expired, and it costs extra when it does not. The net effect on cost
+is not yet quantitatively measured.
 
 #### Context-management API
 
