@@ -590,6 +590,8 @@ export const make = (base: InterlinkBase.Part) =>
       measured,
       record,
       closeTasks,
+      // ACF: CP-ocp-113 (K 2.8.3): deletion's bulk update marks a peer message with the same term.
+      messageReportMarker,
       withdraw,
       discharge,
       cancelInbox,

@@ -24,6 +24,7 @@ import type { InterlinkRows } from "./rows.js"
 import type { InterlinkReads } from "./reads.js"
 import type { InterlinkSend } from "./send.js"
 import type { InterlinkGates } from "./gates.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
 
 // Lifecycle: the reply tool withdrawn, the presence reconcile, deletion, Stop capture and boot. One of the
 // AcfInterlink service's parts (CP-ocp-103); service.ts composes them.
@@ -307,12 +308,21 @@ export const make = (
                 { state: "closed", reason: "deleted", time_closed: at },
                 and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
               )
+              // ACF: CP-ocp-113 (K 2.8.3): from `stored`, a peer message's report is marked owed, as `undeliverable`
+              // marks it; a task's by `closeTasks` above.
+              const marked = InterlinkPeerScope.stored(base.peer.readiness)
               yield* db
                 .update(Table)
-                .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
+                .set({
+                  admitted: "undeliverable",
+                  admitted_reason: "deleted",
+                  payload: null,
+                  ...(marked ? { owed: rowPart.messageReportMarker } : {}),
+                })
                 .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
                 .run()
                 .pipe(Effect.orDie)
+              if (marked) yield* InterlinkPeerScope.mark
               // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
               yield* db
                 .update(Table)

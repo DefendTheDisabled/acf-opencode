@@ -52,20 +52,28 @@ export const make = (settings: Settings) =>
      * ACF: CP-ocp-113 (C22, K 2.8.8). Once K has left `off`, the outermost call owns a signal cell, which a nested
      * call joins, so a savepoint's release never signals. Producers mark it inside the transaction. On the call's real
      * exit a marked cell bumps K's latch: after `db.transaction` returns on success (after `COMMIT`), and on an
-     * interruption, since the commit may have happened. A failure (a rollback) drops it. With K `off` this is today's.
+     * interruption, since the commit may have happened. A failure (a rollback) drops it.
+     *
+     * With K `off` at entry there is no cell: a home that never joins pays one comparison and an exit check. Readiness
+     * is read before the permit, and the permit is not handed to waiters in order (`database/sqlite.ts:122-131`), so a
+     * call that read `off` can still run its body once K is `stored` and mark. That window is normally empty: K leaves
+     * `off` only in `boot`'s own step, before native work starts (K 2.8.1, review H1; no live first use or
+     * enrolment reload). The exit check is the backstop if that ever changes: a call that read `off`, on a success or
+     * interruption exit, bumps the latch if K has left `off` since, so such a mark costs at most one extra scan.
      */
+    const bump = Effect.sync(() => peer.latch.bump())
+    const exited = (marked: boolean, exit: Exit.Exit<unknown, unknown>) =>
+      marked && (Exit.isSuccess(exit) || Exit.hasInterrupts(exit)) ? bump : Effect.void
     const atomically = <A>(effect: Effect.Effect<A>) =>
       Effect.gen(function* () {
         const transaction = db.transaction(() => effect, { behavior: "immediate" }).pipe(Effect.orDie)
-        if (peer.readiness === "off" || (yield* InterlinkPeerScope.SignalCell) !== undefined) return yield* transaction
+        if (peer.readiness === "off")
+          return yield* transaction.pipe(Effect.onExit((exit) => exited(peer.readiness !== "off", exit)))
+        if ((yield* InterlinkPeerScope.SignalCell) !== undefined) return yield* transaction
         const cell: InterlinkPeerScope.Cell = { marked: false }
         return yield* transaction.pipe(
           Effect.provideService(InterlinkPeerScope.SignalCell, cell),
-          Effect.onExit((exit) =>
-            Effect.sync(() => {
-              if (cell.marked && (Exit.isSuccess(exit) || Exit.hasInterrupts(exit))) peer.latch.bump()
-            }),
-          ),
+          Effect.onExit((exit) => exited(cell.marked, exit)),
         )
       })
 
