@@ -893,6 +893,11 @@ describe("partial miss (CP-ocp-116 amendment A1)", () => {
       const jobs = yield* Job.Service
       yield* child(jobs, "partial-wait", current.root.id)
       yield* child(jobs, "second-wait", other.id)
+      // An observation already pending on the provider when the partial miss happens.
+      const fresh = yield* service.acquire(Session.ID.make("ses_after_partial"))
+      if (!fresh) return yield* Effect.die("missing attempt")
+      fresh.observe(observation({ resolved: model() }))
+      expect(service.stats().pending).toBe(1)
       yield* TestClock.adjust("50 minutes")
       expect(yield* count("miss", 1)).toBe(true)
       expect(yield* count("read", 1)).toBe(true)
@@ -917,10 +922,8 @@ describe("partial miss (CP-ocp-116 amendment A1)", () => {
       const released = (yield* events("disarmed")).filter((line) => line.fields.session === current.root.id)
       expect(released.map((line) => line.fields.reason)).toEqual(["partial-miss"])
       expect(service.get(other.id)).toBeDefined()
-      // A new observation on the provider is still kept.
-      const fresh = yield* service.acquire(Session.ID.make("ses_after_partial"))
-      if (!fresh) return yield* Effect.die("missing attempt")
-      fresh.observe(observation({ resolved: model() }))
+      // The pending observation survives the partial miss and is still kept.
+      expect(service.stats().pending).toBe(1)
       expect(yield* fresh.accept(true, measured)).toBe(true)
       // Released without a wait: that line too leaves the absent wait out.
       yield* service.endTurn(Session.ID.make("ses_after_partial"))
@@ -939,7 +942,7 @@ describe("partial miss (CP-ocp-116 amendment A1)", () => {
   it.effect("repeated partial misses in one wait never open the circuit, and they count against max_holds", () =>
     Effect.gen(function* () {
       const current = yield* setup
-      const answers = [partial, partial, full]
+      const answers = [partial, partial, partial]
       const remote = upstream(() => Effect.succeed(answers.shift() ?? full))
       const service = yield* current.make(resolve(production).policy).pipe(Effect.provide(remote.layer))
       const jobs = yield* Job.Service
@@ -954,10 +957,11 @@ describe("partial miss (CP-ocp-116 amendment A1)", () => {
         expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(true)
       }
       yield* TestClock.adjust("50 minutes")
-      expect(yield* count("read", 1)).toBe(true)
-      // Three holds in this wait, the two partial ones included: the cap is reached and holding stops.
+      expect(yield* count("miss", 3)).toBe(true)
+      // Three holds in this wait, all partial: the cap is reached and the wait stops, so it takes no fourth capture.
       expect(service.wait(current.root.id)).toMatchObject({ holds: 3, stopped: true })
       expect(service.get(current.root.id)).toBeUndefined()
+      expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(false)
       const pings = remote.sent.filter((text) => text.includes(keepalive))
       expect(pings).toHaveLength(3)
       yield* TestClock.adjust("4 hours")

@@ -679,11 +679,13 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                   state.anchor = result.dispatched
                   if (result.output > 2_000 || wait.holds >= owner.policy.maxHolds) wait.stopped = true
                 }
-                // A partial read (some of the prefix read, the rest written) shows the provider serving this route's
-                // cache; what it could not read is specific to this conversation's request. One way this happens: the
-                // ping closes the request's open tool-use turn, and the provider handles a thinking block in that turn
-                // differently once a context change has invalidated it. Holding again could not reach what the agent's
-                // resumed request will send, so a partial miss releases only this session and opens no circuit.
+                // Policy, not proof of where the fault lies: a partial read (some of the prefix read, the rest written)
+                // is treated as this conversation's problem, so it releases only this session and opens no circuit. One
+                // observed cause: the ping closes the request's open tool-use turn, and the provider handles a thinking
+                // block in that turn differently once a context change has invalidated it, so holding again could not
+                // reach what the resumed request will send. A provider-wide change that leaves shared prefixes warm
+                // would also look partial; repeated partial misses across sessions are a reason to investigate. Cold
+                // reads, errors and refusals still open the circuit.
                 const partial = result.type === "miss" && result.reason === "partial"
                 if (result.type === "miss" && !partial) {
                   owner.circuits.add(capture.provider)
@@ -704,6 +706,8 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                   wait: wait.id,
                 })
                 if (partial) {
+                  // The hold was sent and counts: at the cap or after a costly reply this wait takes no more captures.
+                  if ((result.output ?? 0) > 2_000 || wait.holds >= owner.policy.maxHolds) wait.stopped = true
                   yield* release(sessionID, "partial-miss")
                   return
                 }
