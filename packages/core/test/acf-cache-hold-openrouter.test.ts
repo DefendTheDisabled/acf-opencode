@@ -1,6 +1,7 @@
 // ACF: CP-ocp-116. The OpenRouter Chat row end to end: an observed real request, its acceptance, and replays through
 // the conversation's hooks against an OpenAI-Chat-format upstream.
 import { describe, expect } from "bun:test"
+import { LanguageModel } from "@opencode/ai"
 import { OpenRouter } from "@opencode/ai/providers"
 import { LLMClient } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
@@ -131,6 +132,32 @@ describe("OpenRouter Chat row", () => {
         Effect.provide(armed.remote.layer),
       )
       expect(result.type).toBe("miss")
+    }),
+  )
+
+  // The row's model rules are checked on the model resolved at the hold: a catalog change can relax the finish-reason
+  // requirement under the same stamp, and its decoder would then synthesize the finish a truncated reply lacks.
+  it.effect("compatibility relaxed under the same stamp declines before sending; unchanged, it is a miss", () =>
+    Effect.gen(function* () {
+      const armed = yield* arm({ usage: usage(120, 0) }, { finish: null, usage: usage(120, 0) })
+      const relaxed = {
+        ...selected,
+        model: LanguageModel.update(selected.model, {
+          compatibility: { ...selected.model.compatibility, requireFinishReason: false },
+        }),
+      }
+      armed.current.catalog.entries = catalog(relaxed).entries
+      const declined = yield* CacheHoldReplay.send(armed.capture!, armed.current.dependencies()).pipe(
+        Effect.provide(armed.remote.layer),
+      )
+      expect(declined).toEqual({ type: "declined", reason: "binding" })
+      expect(armed.remote.sent).toHaveLength(1)
+      armed.current.catalog.entries = catalog(selected).entries
+      const missed = yield* CacheHoldReplay.send(armed.capture!, armed.current.dependencies()).pipe(
+        Effect.provide(armed.remote.layer),
+      )
+      expect(missed.type).toBe("miss")
+      expect(armed.remote.sent).toHaveLength(2)
     }),
   )
 

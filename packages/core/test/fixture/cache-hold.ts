@@ -15,7 +15,7 @@ import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { Agent } from "@opencode/schema/agent"
-import { Effect, Layer } from "effect"
+import { Clock, Effect, Layer } from "effect"
 import { handlerLayer, runtimeLayer } from "../../../ai/test/lib/http"
 import { sseEvents } from "../../../ai/test/lib/sse"
 
@@ -111,14 +111,21 @@ export const catalogLayer = (state: Catalog) =>
     Layer.mock(Model.Service, { available: () => Effect.sync(() => state.entries.map((entry) => entry.info)) }),
     Layer.mock(ModelResolver.Service, { resolveModel: resolve(state) }),
   )
-/** What `CacheHoldReplay.send` needs, for driving one replay directly. */
+/** What `CacheHoldReplay.send` needs, for driving one replay directly; `currency` yields a decline reason or none. */
 export const dependencies = (
   state: Catalog,
   currency: Effect.Effect<string | undefined> = Effect.succeed(undefined),
 ): CacheHoldReplay.Dependencies => ({
   models: { available: () => Effect.sync(() => state.entries.map((entry) => entry.info)) },
   resolver: { resolveModel: resolve(state) },
-  currency,
+  currency: Effect.gen(function* () {
+    const reason = yield* currency
+    const clock = yield* Clock.Clock
+    return () => {
+      const now = clock.currentTimeMillisUnsafe()
+      return reason === undefined ? { now } : { reason, now }
+    }
+  }),
 })
 
 /** An Agent service for suites without one: agents by ID with their cache_hold setting, selected as listed. */

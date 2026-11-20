@@ -1,8 +1,15 @@
 export * as CacheHoldCaches from "./caches.js"
 
+import { createHmac, randomBytes } from "node:crypto"
 import type { LanguageModel } from "@opencode/ai"
 
 // ACF: CP-ocp-116. What a delegation cache hold may re-send, by wire format. A protocol without a row is never held.
+
+// Destinations are kept only as keyed fingerprints: a URL an authentication step or hook produced can carry a
+// credential under a name no list recognises, and a hold needs only to know that it would go to the same place.
+const key = randomBytes(32)
+/** A process-keyed fingerprint of a URL, for equality only. */
+export const fingerprint = (value: string) => createHmac("sha256", key).update(value).digest("base64url")
 
 type Json = Record<string, unknown>
 
@@ -104,6 +111,13 @@ const anthropic: Row = {
     // `container: null` is still sent, so it declines too.
     present(body, "container") ||
     present(body, "mcp_servers") ||
+    // Context-management edits ask the provider to compact: remote work a hold must not start.
+    (present(body, "context_management") &&
+      !(
+        record(body.context_management) &&
+        Array.isArray(body.context_management.edits) &&
+        body.context_management.edits.length === 0
+      )) ||
     items(body.tools).some((tool) => !record(tool) || (tool.type !== undefined && tool.type !== "custom")),
   lifetimes: (body) =>
     lifetimes([
@@ -254,19 +268,21 @@ export const safeURL = (value: string) => {
   return ![...url.searchParams.keys()].some((key) => credentialQuery.has(key.toLowerCase()))
 }
 
-/** The URL a plugin's hooks sent one observed real request to; written only by that request's tap. */
+/** Where a plugin's hooks sent one observed real request; written only by that request's tap. */
 export interface Post {
+  /** The post-hook URL's fingerprint, never the URL. */
   url?: string
   failed: boolean
 }
 
-/** Records the post-hook URL; an unsafe, missing or changing URL makes the observation not holdable. */
+/** Records the post-hook URL's fingerprint; an unsafe, missing or changing URL makes the observation not holdable. */
 export const tap = (post: Post, url: string | undefined) => {
   if (post.failed) return
-  if (url === undefined || !safeURL(url) || (post.url !== undefined && post.url !== url)) {
+  const print = url === undefined || !safeURL(url) ? undefined : fingerprint(url)
+  if (print === undefined || (post.url !== undefined && post.url !== print)) {
     post.failed = true
     post.url = undefined
     return
   }
-  post.url = url
+  post.url = print
 }

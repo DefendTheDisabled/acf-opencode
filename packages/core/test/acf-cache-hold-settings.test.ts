@@ -483,6 +483,33 @@ describe("currency while a hold is inside a plugin hook (CP-ocp-116 test 12)", (
         if (action === "a real attempt starts") yield* jobs.cancel("preempt-wait")
       }),
     )
+
+  // With global holding off, turning off the only opted-in agent leaves nothing that may hold: the hold in flight
+  // is stopped at once, and a real attempt that follows does not run beside it.
+  it.effect("the sole opted-in agent turned off while its hold is in the hook: pre-empted, never dispatched", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      yield* enroll("build", true)
+      const remote = upstream()
+      const service = yield* current.make({ ...CacheHold.defaults, enabled: false }).pipe(Effect.provide(remote.layer))
+      expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(true)
+      const latch = yield* latched(current)
+      const jobs = yield* Job.Service
+      yield* child(jobs, "sole-opt-in", current.root.id)
+      yield* TestClock.adjust("50 minutes")
+      yield* Deferred.await(latch.entered)
+      yield* enroll("build", false)
+      expect(yield* count("preempted", 1)).toBe(true)
+      expect(yield* service.acquire(current.root.id)).toBeUndefined()
+      yield* Deferred.succeed(latch.release, undefined)
+      yield* TestClock.adjust(0)
+      expect(remote.sent).toHaveLength(1)
+      expect((yield* events("read")).length + (yield* events("miss")).length).toBe(0)
+      expect(service.get(current.root.id)).toBeUndefined()
+      expect(service.status().circuit).toBe(false)
+      yield* jobs.cancel("sole-opt-in")
+    }),
+  )
 })
 
 describe("A3 settings parity with today's production block", () => {
@@ -644,7 +671,9 @@ describe("per-provider circuit and the hold log lines (CP-ocp-116 test 13)", () 
       expect(yield* count("miss", 1)).toBe(true)
       const miss = (yield* events("miss"))[0]
       expect(miss?.fields.read).toBe(120)
-      expect(miss?.fields.creation).toBeUndefined()
+      // The file logger writes every own field as key=value, so an unreported counter must not be a field at all.
+      expect(Object.keys(miss?.fields ?? {})).not.toContain("creation")
+      expect(Object.keys(miss?.fields ?? {})).toContain("output")
       expect((yield* events("circuit"))[0]?.fields).toMatchObject({ provider: "anthropic", reason: "usage" })
       yield* jobs.cancel("absent-counter")
     }),

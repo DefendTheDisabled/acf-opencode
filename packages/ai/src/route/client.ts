@@ -616,18 +616,19 @@ const compile = Effect.fn("LLM.compile")(function* (request: LLMRequest, options
 
   const body = yield* route.body.from(resolved)
   const prepared = yield* route.prepareTransport(body, resolved, options)
-  // ACF: CP-ocp-116. Observe the compiled request; a throwing observer cannot fail or delay the request.
+  // ACF: CP-ocp-116. Observe the compiled request. Everything done only for the observer, including reading the
+  // route's opaque prepared value, runs inside the defect boundary, so it cannot fail or delay the request.
   const observe = options?.observe
   if (observe) {
     const now = yield* Clock.currentTimeMillis
-    const http = ProviderShared.isRecord(prepared) ? prepared.request : undefined
-    // The full URL, query included: a request built from a web request keeps its query separately.
-    const url = HttpClientRequest.isHttpClientRequest(http)
-      ? Option.getOrUndefined(HttpClientRequest.toUrl(http))?.toString()
-      : undefined
-    yield* Effect.sync(() => observe({ request: resolved, route, body, url, now })).pipe(
-      Effect.catchDefect(() => Effect.void),
-    )
+    yield* Effect.sync(() => {
+      const http = ProviderShared.isRecord(prepared) ? prepared.request : undefined
+      // The full URL, query included: a request built from a web request keeps its query separately.
+      const url = HttpClientRequest.isHttpClientRequest(http)
+        ? Option.getOrUndefined(HttpClientRequest.toUrl(http))?.toString()
+        : undefined
+      observe({ request: resolved, route, body, url, now })
+    }).pipe(Effect.catchDefect(() => Effect.void))
   }
 
   return {

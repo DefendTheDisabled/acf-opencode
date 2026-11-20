@@ -2,7 +2,9 @@ import { describe, expect } from "bun:test"
 import { HttpOptions, LLMRequest, Message, SystemPart, ToolDefinition } from "@opencode/ai/effect"
 import { LLMClient } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { CacheHoldCaches } from "@opencode/core/acf/cache-hold/caches"
 import { CacheHoldPool } from "@opencode/core/acf/cache-hold/pool"
+import { CacheHoldReplay } from "@opencode/core/acf/cache-hold/replay"
 import { Agent as AgentService } from "@opencode/core/agent"
 import { Job } from "@opencode/core/job"
 import { Session } from "@opencode/core/session"
@@ -103,13 +105,16 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
             route: selected.model.route.id,
             protocol: "anthropic-messages",
             transport: "http-json",
-            baseURL: "https://anthropic.test/v1/",
+            // Destinations are kept only as fingerprints.
+            baseURL: CacheHoldCaches.fingerprint("https://anthropic.test/v1/"),
           })
+          expect(capture.url).toBe(CacheHoldCaches.fingerprint("https://anthropic.test/v1/messages?beta=true"))
           // Plain data: no model, route, transport or authentication object anywhere in the capture (each carries
           // functions); the only function reachable is the hook chain.
           expect(functions(capture).filter((path) => path !== "capture.chain")).toEqual([])
           expect(Object.keys(capture.settings)).not.toContain("model")
           const text = JSON.stringify(capture, (_key, value) => (value instanceof Uint8Array ? "bytes" : value))
+          expect(text).not.toContain("anthropic.test")
           for (const secret of [credential, "invented-api-key", "invented-configured-bearer"])
             expect(text).not.toContain(secret)
           expect(new TextDecoder().decode(capture.body)).not.toMatch(/invented-/)
@@ -191,6 +196,47 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
       expect(yield* attempt.accept(true, generated.usage)).toBe(false)
       expect(current.holds.get(current.root.id)).toBeUndefined()
       expect(JSON.stringify(yield* TestConsole.logLines)).not.toContain("invented-hook-token")
+    }),
+  )
+
+  // A credential in a URL under a name no list knows (a presigned query): the destination is kept only as a
+  // fingerprint, so the signature is in no capture or log; a hold signed afresh goes nowhere the fence did not check.
+  it.effect("a hook that presigns the URL leaves no signature in the capture or logs; a fresh signature declines", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const signed = { count: 0 }
+      yield* current.hooks.register("session", "http.request", (event) =>
+        Effect.gen(function* () {
+          signed.count++
+          const url = new URL(event.request.url)
+          url.searchParams.set("X-Amz-Credential", "invented-presign-credential")
+          url.searchParams.set("X-Amz-Signature", `invented-presign-signature-${signed.count}`)
+          const text = yield* Effect.promise(() => event.request.clone().text())
+          event.request = new Request(url.toString(), {
+            method: event.request.method,
+            headers: new Headers(event.request.headers),
+            body: text,
+          })
+        }),
+      )
+      const attempt = yield* current.holds.acquire(current.root.id)
+      if (!attempt) return yield* Effect.die("missing attempt")
+      const prepared = yield* current.prepare(attempt)
+      const generated = yield* LLMClient.generate(prepared.request, prepared.options).pipe(
+        Effect.provide(current.response()),
+      )
+      expect(yield* attempt.accept(true, generated.usage)).toBe(true)
+      const capture = current.holds.get(current.root.id)
+      if (!capture) return yield* Effect.die("missing capture")
+      const kept = () => JSON.stringify(capture, (_key, value) => (value instanceof Uint8Array ? "bytes" : value))
+      expect(kept()).not.toContain("invented-presign")
+      const result = yield* CacheHoldReplay.send(capture, current.dependencies()).pipe(
+        Effect.provide(current.response("end_turn", { cache_read_input_tokens: 120, cache_creation_input_tokens: 0 })),
+      )
+      expect(result).toEqual({ type: "declined", reason: "hook" })
+      expect(current.sent).toHaveLength(1)
+      expect(kept()).not.toContain("invented-presign")
+      expect(JSON.stringify(yield* TestConsole.logLines)).not.toContain("invented-presign")
     }),
   )
 

@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test"
 import { LanguageModel, Usage } from "@opencode/ai/effect"
 import { Auth, LLMClient } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
+import { CacheHoldCaches } from "@opencode/core/acf/cache-hold/caches"
 import { CacheHoldReplay } from "@opencode/core/acf/cache-hold/replay"
 import type { ModelResolver } from "@opencode/core/model-resolver"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -9,13 +10,14 @@ import { GoogleVertexMessages } from "@opencode/ai/providers"
 import { Job } from "@opencode/core/job"
 import { Session } from "@opencode/core/session"
 import { Clock, Deferred, Effect, Fiber, Layer, Ref } from "effect"
-import { Headers as HttpHeaders, HttpClient, HttpClientResponse } from "effect/http"
+import { FetchHttpClient, Headers as HttpHeaders, HttpClient, HttpClientResponse } from "effect/http"
 import { TestClock } from "effect/testing"
 import { sseEvents } from "../../ai/test/lib/sse"
 import {
   catalog,
   credential,
   dependencies,
+  frames,
   holds,
   info,
   measured,
@@ -130,11 +132,14 @@ describe("cache-hold replay (CP-ocp-116)", () => {
       expect(yield* attempt.accept(true, generated.usage)).toBe(true)
       const capture = service.get(current.root.id)
       if (!capture) return yield* Effect.die("missing capture")
-      expect(capture.url).toContain("claude-opus-4-5@20251101:streamRawPredict")
+      expect(current.inputs[0]?.url).toContain("claude-opus-4-5@20251101:streamRawPredict")
+      // The capture keeps the destination's fingerprint only.
+      expect(capture.url).toBe(CacheHoldCaches.fingerprint(current.inputs[0]!.url))
       const result = yield* CacheHoldReplay.send(capture, current.dependencies()).pipe(
         Effect.provide(current.response("end_turn", full)),
       )
       expect(result).toMatchObject({ type: "full", read: 120, creation: 0 })
+      expect(current.inputs.at(-1)?.url).toBe(current.inputs[0]?.url)
       const held = JSON.parse(current.sent[1]!)
       const original = JSON.parse(current.sent[0]!)
       expect("model" in held).toBe(false)
@@ -275,7 +280,7 @@ describe("cache-hold replay (CP-ocp-116)", () => {
       // Same binding, but the prepared URL differs from the original's.
       expect(
         yield* CacheHoldReplay.send(
-          { ...current.capture, url: "https://anthropic.test/v1/messages?project=other" },
+          { ...current.capture, url: CacheHoldCaches.fingerprint("https://anthropic.test/v1/messages?project=other") },
           current.dependencies(),
         ),
       ).toEqual({ type: "declined", reason: "destination" })
@@ -370,6 +375,7 @@ describe("cache-hold replay (CP-ocp-116)", () => {
     { name: "a hook moving the URL", reason: "hook", change: "url" },
     { name: "a hook changing the method", reason: "hook", change: "method" },
     { name: "a hook adding a server tool", reason: "hook", change: "tool" },
+    { name: "a hook adding a compaction edit", reason: "hook", change: "compact" },
     { name: "a hook compressing its replacement", reason: "hook", change: "encoding" },
     { name: "a hook replacing the body with non-JSON", reason: "hook", change: "text" },
   ] as const)
@@ -390,6 +396,10 @@ describe("cache-hold replay (CP-ocp-116)", () => {
             if (fixture.change === "url") url.pathname = "/v1/elsewhere"
             const parsed = JSON.parse(text)
             if (fixture.change === "tool") parsed.tools = [{ type: "web_search_20250305", name: "web_search" }]
+            if (fixture.change === "compact")
+              parsed.context_management = {
+                edits: [{ type: "compact_20260112", trigger: { type: "input_tokens", value: 50000 } }],
+              }
             const headers = new Headers(event.request.headers)
             if (fixture.change === "encoding") headers.set("content-encoding", "gzip")
             event.request = new Request(url.toString(), {
@@ -427,6 +437,92 @@ describe("cache-hold replay (CP-ocp-116)", () => {
       yield* TestClock.adjust("120 seconds")
       expect(yield* Fiber.join(fiber)).toEqual({ type: "declined", reason: "hook" })
       expect(current.sent).toHaveLength(1)
+    }),
+  )
+
+  // Liveness or agents that change while a hold is checked make its verdict stale: it is read again, and one that
+  // stays stale declines rather than sends.
+  for (const fixture of [
+    { name: "stale once at the early check, then current", stale: (call: number) => call === 1, expected: "full" },
+    { name: "stale at every check", stale: () => true, expected: "wait" },
+    { name: "current at the early check, stale at the fence", stale: (call: number) => call > 1, expected: "wait" },
+  ] as const)
+    it.effect(`a stale currency verdict is read again: ${fixture.name}`, () =>
+      Effect.gen(function* () {
+        const current = yield* armed()
+        const calls = { count: 0 }
+        const result = yield* CacheHoldReplay.send(current.capture, {
+          ...current.dependencies(),
+          currency: Effect.sync(() => {
+            calls.count++
+            const stale = fixture.stale(calls.count)
+            return () => (stale ? { reason: "stale", now: 0 } : { now: 0 })
+          }),
+        }).pipe(Effect.provide(current.response("end_turn", full)))
+        if (fixture.expected === "full") expect(result).toMatchObject({ type: "full" })
+        else expect(result).toEqual({ type: "declined", reason: fixture.expected })
+        expect(current.sent).toHaveLength(fixture.expected === "full" ? 2 : 1)
+      }),
+    )
+
+  // The hold's own client sends only what its fence admitted: a transport that reports HTTP JSON but forwards
+  // without the middleware cannot carry the hold past the fence.
+  it.effect("a transport that skips the middleware cannot send the hold (control: one that keeps it is held)", () =>
+    Effect.gen(function* () {
+      const current = yield* armed("api")
+      const inner = current.selected.model.route.transport
+      const rebound = (skip: boolean) => {
+        const transport = {
+          ...inner,
+          execute: (...args: Parameters<typeof inner.execute>) =>
+            inner.execute(skip ? { ...args[0], middleware: undefined } : args[0], args[1], args[2], args[3]),
+        }
+        const resolved = {
+          ...current.selected,
+          model: LanguageModel.update(current.selected.model, {
+            route: current.selected.model.route.with({ transport }),
+          }),
+        }
+        current.catalog.entries = [{ info: info(resolved), resolved }]
+      }
+      rebound(true)
+      expect(
+        yield* CacheHoldReplay.send(current.capture, current.dependencies()).pipe(
+          Effect.provide(current.response("end_turn", full)),
+        ),
+      ).toEqual({ type: "declined", reason: "fence" })
+      expect(current.sent).toHaveLength(1)
+      rebound(false)
+      expect(
+        yield* CacheHoldReplay.send(current.capture, current.dependencies()).pipe(
+          Effect.provide(current.response("end_turn", full)),
+        ),
+      ).toMatchObject({ type: "full" })
+      expect(current.sent).toHaveLength(2)
+    }),
+  )
+
+  // A redirect could carry the hold's body somewhere the fence never checked: the hold's fetch refuses to follow it,
+  // and the refused redirect is a miss after dispatch. A real request's fetch options are untouched.
+  it.effect("a hold never follows a redirect: its fetch asks for redirect errors, and a redirect is a miss", () =>
+    Effect.gen(function* () {
+      const current = yield* armed("api")
+      const calls: Array<{ url: string; redirect: string | undefined }> = []
+      // A server that redirects: fetch follows unless told not to, and then answers from the other destination.
+      const redirecting = ((...[input, init]: Parameters<typeof globalThis.fetch>) => {
+        calls.push({ url: String(input), redirect: init?.redirect })
+        if (init?.redirect === "error") return Promise.reject(new TypeError("fetch failed: redirect"))
+        return Promise.resolve(
+          new Response(frames("end_turn", full), { headers: { "content-type": "text/event-stream" } }),
+        )
+      }) as typeof globalThis.fetch
+      const result = yield* CacheHoldReplay.send(current.capture, current.dependencies()).pipe(
+        Effect.provide(FetchHttpClient.layer),
+        Effect.provideService(FetchHttpClient.Fetch, redirecting),
+      )
+      expect(calls).toHaveLength(1)
+      expect(calls[0]?.redirect).toBe("error")
+      expect(result).toMatchObject({ type: "miss" })
     }),
   )
 

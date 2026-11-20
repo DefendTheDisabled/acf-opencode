@@ -3,8 +3,8 @@ export * as CacheHoldReplay from "./replay.js"
 import { LLMRequest } from "@opencode/ai"
 import type { Usage } from "@opencode/ai/effect"
 import { Auth, RequestExecutor, type HttpMiddleware } from "@opencode/ai/route"
-import { Clock, Context, Effect, Layer, Option, Schema, Scope, Stream } from "effect"
-import { HttpClient, HttpClientRequest } from "effect/http"
+import { Context, Effect, Layer, Option, Schema, Scope, Stream } from "effect"
+import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http"
 import type { Model } from "../../model.js"
 import type { ModelResolver } from "../../model-resolver.js"
 import { CacheHoldCaches } from "./caches.js"
@@ -63,19 +63,46 @@ export class Declined extends Error {
   }
 }
 
+/**
+ * A synchronous currency check over state read just before: a decline reason, `"stale"` when what it read has
+ * changed since, or no reason while the hold is still wanted; with the clock's time.
+ */
+export type Verdict = () => { readonly reason?: string; readonly now: number }
+
 export interface Dependencies {
   readonly models: Pick<Model.Interface, "available">
   readonly resolver: Pick<ModelResolver.Interface, "resolveModel">
-  /** Every currency check: a decline reason, or undefined while the hold is still wanted. */
-  readonly currency: Effect.Effect<string | undefined>
+  /** Reads what every currency check needs and returns the synchronous check over it. */
+  readonly currency: Effect.Effect<Verdict>
 }
 
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))
 const full = (request: HttpClientRequest.HttpClientRequest) =>
   Option.getOrUndefined(HttpClientRequest.toUrl(request))?.toString()
+const print = (request: HttpClientRequest.HttpClientRequest) => {
+  const url = full(request)
+  return url === undefined ? undefined : CacheHoldCaches.fingerprint(url)
+}
 const finishes = new Set(["stop", "length", "tool-calls"])
 // The phase a failure before dispatch happened in names its decline.
 type Phase = "unresolved" | "prepare" | "hook"
+// Liveness that keeps changing while a hold is checked declines it rather than racing it.
+const rounds = 3
+
+/** Runs a currency check, reading again while what it read has gone stale. */
+const settle = <A>(currency: Effect.Effect<Verdict>, decide: (verdict: ReturnType<Verdict>) => A) =>
+  Effect.gen(function* () {
+    for (const _ of Array.from({ length: rounds })) {
+      const verdict = yield* currency
+      // Deciding and acting on the verdict happen in one synchronous step.
+      const result = yield* Effect.sync(() => {
+        const current = verdict()
+        return current.reason === "stale" ? undefined : { value: decide(current) }
+      })
+      if (result) return result.value
+    }
+    return decide({ reason: "wait", now: 0 })
+  })
 
 /** A hook's replacement must be inspectable and must not add remote work. */
 const inspectable = (request: HttpClientRequest.HttpClientRequest, row: CacheHoldCaches.Row) => {
@@ -89,10 +116,17 @@ const inspectable = (request: HttpClientRequest.HttpClientRequest, row: CacheHol
  * the same destination, through the conversation's plugin hooks, behind a fence immediately before the HTTP call.
  */
 export const send = (capture: Capture, context: Dependencies) => {
-  const progress: { phase: Phase; dispatched?: number; declined?: string } = { phase: "unresolved" }
+  const progress: {
+    phase: Phase
+    dispatched?: number
+    declined?: string
+    /** The fingerprint of the one request the fence admitted, and whether the client has sent it. */
+    admitted?: string
+    sent?: boolean
+  } = { phase: "unresolved" }
   const declined = (reason: string): Outcome => ({ type: "declined", reason })
   return Effect.gen(function* () {
-    const early = yield* context.currency
+    const early = yield* settle(context.currency, (verdict) => verdict.reason)
     if (early !== undefined) return declined(early)
     const stamp = capture.stamp
     const info = (yield* context.models.available()).find(
@@ -113,11 +147,15 @@ export const send = (capture: Capture, context: Dependencies) => {
       route.id !== stamp.route ||
       route.protocol !== stamp.protocol ||
       route.transport.id !== stamp.transport ||
-      route.endpoint.baseURL !== stamp.baseURL
+      (stamp.baseURL === undefined
+        ? route.endpoint.baseURL !== undefined
+        : route.endpoint.baseURL === undefined || CacheHoldCaches.fingerprint(route.endpoint.baseURL) !== stamp.baseURL)
     )
       return declined("binding")
     if (capture.hadAuth && route.auth === Auth.none) return declined("credential-removed")
     const row = CacheHoldCaches.rows[capture.protocol]
+    // The row's model rules apply to the model resolved now, which a catalog change can alter under the same stamp.
+    if (row?.model && !row.model(model)) return declined("binding")
     const parsed = decode(new TextDecoder().decode(capture.body))
     const body = row && Option.isSome(parsed) ? row.ping(parsed.value, text) : undefined
     if (!row || !body) return declined("prepare")
@@ -125,37 +163,65 @@ export const send = (capture: Capture, context: Dependencies) => {
     const request = new LLMRequest({ ...capture.settings, model, system: [], messages: [] })
     const destination = capture.post ?? capture.url
     const fence: Check = (sent, replaced) =>
-      Effect.gen(function* () {
-        const reason = yield* context.currency
+      settle(context.currency, (verdict) => {
+        const target = print(sent)
         const failed =
-          reason ??
-          (sent.method !== "POST" || full(sent) !== destination || (replaced && !inspectable(sent, row))
+          verdict.reason ??
+          (sent.method !== "POST" || target !== destination || (replaced && !inspectable(sent, row))
             ? "hook"
             : undefined)
         if (failed !== undefined) {
           progress.declined = failed
-          return yield* Effect.fail(new Declined(failed))
+          return failed
         }
-        progress.dispatched = yield* Clock.currentTimeMillis
-      })
+        progress.dispatched = verdict.now
+        progress.admitted = target
+        return undefined
+      }).pipe(Effect.flatMap((failed) => (failed === undefined ? Effect.void : Effect.fail(new Declined(failed)))))
     const http: HttpMiddleware = capture.chain
       ? capture.chain(fence)
       : (sent, handler) => fence(sent, false).pipe(Effect.andThen(handler(sent)))
     const prepared = yield* route.prepareTransport(body, request, { http }).pipe(Effect.option)
     if (Option.isNone(prepared)) return declined("prepare")
     const preparedRequest = CacheHoldCaches.record(prepared.value) ? prepared.value.request : undefined
-    if (!HttpClientRequest.isHttpClientRequest(preparedRequest) || full(preparedRequest) !== capture.url)
+    if (!HttpClientRequest.isHttpClientRequest(preparedRequest) || print(preparedRequest) !== capture.url)
       return declined("destination")
     progress.phase = "hook"
     const scope = yield* Scope.Scope
     const client = yield* HttpClient.HttpClient
+    const init = Option.getOrUndefined(yield* Effect.serviceOption(FetchHttpClient.RequestInit))
     // withScope explicitly aborts/closes the HTTP resource on every hold exit, including before body parsing.
     const scoped = HttpClient.transformResponse(HttpClient.withScope(client), (effect) =>
       effect.pipe(Effect.provideService(Scope.Scope, scope)),
     )
+    // The hold's own client sends only the one request its fence admitted, to the admitted destination, and never
+    // follows a redirect: a transport that skips the middleware, or a server that redirects, cannot carry the hold
+    // somewhere the fence did not check.
+    const gated = HttpClient.transform(scoped, (effect, outgoing) =>
+      Effect.gen(function* () {
+        const allowed = yield* Effect.sync(() => {
+          if (progress.dispatched === undefined || progress.sent || print(outgoing) !== progress.admitted) {
+            if (progress.dispatched === undefined) progress.declined = "fence"
+            return false
+          }
+          progress.sent = true
+          return true
+        })
+        if (!allowed)
+          return yield* Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({
+                request: outgoing,
+                description: "cache hold: request not admitted by its fence",
+              }),
+            }),
+          )
+        return yield* effect.pipe(Effect.provideService(FetchHttpClient.RequestInit, { ...init, redirect: "error" }))
+      }),
+    )
     const executor = yield* RequestExecutor.Service.pipe(
       Effect.provide(
-        Layer.fresh(RequestExecutor.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, scoped)))),
+        Layer.fresh(RequestExecutor.layer.pipe(Layer.provide(Layer.succeed(HttpClient.HttpClient, gated)))),
       ),
     )
     const seen: { error: boolean; finish?: string; usage?: Usage } = { error: false }

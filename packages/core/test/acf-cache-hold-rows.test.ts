@@ -60,6 +60,36 @@ const resolved = (name: Name) => ({
   package: pkg,
 })
 
+describe("context management on Anthropic Messages", () => {
+  // A context-management edit asks the provider to compact: remote work a hold must not start (§3.7).
+  it.effect("an encoder-produced compaction edit declines; an explicit empty edit list does not", () =>
+    Effect.gen(function* () {
+      const compiled = yield* compileRequest(
+        ai.request({
+          model: models["anthropic-messages"],
+          system: "Sys",
+          tools,
+          messages: conversation,
+          cache: { ttl: "1h" } as never,
+          providerOptions: {
+            contextManagement: {
+              edits: [{ type: "compact_20260112", trigger: { type: "input_tokens", value: 50000 } }],
+            },
+          },
+        }),
+      )
+      const body = compiled.body as Record<string, unknown>
+      expect(body.context_management).toBeDefined()
+      expect(row("anthropic-messages").declined(CacheHoldCaches.wire(body))).toBe(true)
+      expect(row("anthropic-messages").declined({ ...body, context_management: { edits: [] } })).toBe(false)
+      expect(row("anthropic-messages").declined({ ...body, context_management: { edits: "bad" } })).toBe(true)
+      const plain = yield* compile("anthropic-messages")
+      expect(plain.context_management).toBeUndefined()
+      expect(row("anthropic-messages").declined(plain)).toBe(false)
+    }),
+  )
+})
+
 describe("table rows over encoder-produced requests", () => {
   for (const name of Object.keys(models) as Name[]) {
     it.effect(`${name}: one-hour markers in every real slot, allowed fields only, nothing declined`, () =>

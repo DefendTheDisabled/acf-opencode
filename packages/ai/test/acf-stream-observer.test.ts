@@ -95,4 +95,44 @@ describe("stream-options observer", () => {
       expect(thrown.sent).toEqual(plain.sent)
     }),
   )
+
+  // A route's prepared value is opaque: reading it only for the observer must not be able to fail the request.
+  it.effect("an opaque prepared value that faults when read for the observer leaves the request unchanged", () =>
+    Effect.gen(function* () {
+      const inner = model.route.transport
+      const opaque = model.route
+        .with({
+          transport: {
+            id: inner.id,
+            prepare: (input) =>
+              inner.prepare(input).pipe(
+                Effect.map((prepared) =>
+                  Object.defineProperty({ hidden: prepared }, "request", {
+                    enumerable: true,
+                    get: () => {
+                      throw new Error("not readable by observers")
+                    },
+                  }),
+                ),
+              ),
+            execute: (prepared, request, runtime, options) =>
+              inner.execute((prepared as unknown as { hidden: never }).hidden, request, runtime, options),
+          } as never,
+        })
+        .model({ id: "claude-opus-5-5" })
+      const faulting = LLMRequest.update(request, { model: opaque })
+      const plain = upstream()
+      const control = yield* LLMClient.generate(faulting).pipe(Effect.provide(plain.layer))
+      const observed = upstream()
+      const calls = { count: 0 }
+      const response = yield* LLMClient.generate(faulting, { observe: () => void calls.count++ }).pipe(
+        Effect.provide(observed.layer),
+      )
+      expect(control.text).toBe("ok")
+      expect(response.text).toBe(control.text)
+      expect(observed.sent).toEqual(plain.sent)
+      // The projection faulted before the callback, inside the boundary.
+      expect(calls.count).toBe(0)
+    }),
+  )
 })

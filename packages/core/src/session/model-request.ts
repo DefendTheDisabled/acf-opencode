@@ -491,10 +491,13 @@ export const layer = Layer.effect(
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
         (yield* hooks.has("session", "http.response", model.ref.providerID))
       // ACF: CP-ocp-116. Holds observe eligible primaries as they compile and replay outside context preparation;
-      // their discarded replies never enter history. WebSocket-bound sessions and requests whose model.request hook
-      // moved the endpoint are not held.
+      // their discarded replies never enter history. WebSocket-bound sessions, transports other than HTTP JSON and
+      // requests whose model.request hook moved the endpoint are not held, so they are not observed.
       const bound = input.webSocket === "session" && model.transport === "websocket"
-      const cacheHold = kind === "primary" && !bound && route === base.model.route ? input.cacheHold : undefined
+      const cacheHold =
+        kind === "primary" && !bound && route === base.model.route && route.transport.id === "http-json"
+          ? input.cacheHold
+          : undefined
       const observed: { post?: CacheHoldCaches.Post } = {}
       const http: StreamOptions["http"] = hasHttpHooks
         ? hookChain(
@@ -517,22 +520,21 @@ export const layer = Layer.effect(
               : undefined,
           )
         : undefined
-      const stamp = {
-        ref: model.ref,
-        package: model.package,
-        model: model.model.id,
-        route: model.model.route.id,
-        protocol: model.model.route.protocol,
-        transport: model.model.route.transport.id,
-        baseURL: model.model.route.endpoint.baseURL,
-      }
       const observe: StreamOptions["observe"] = cacheHold
         ? (compiled) => {
             const post: CacheHoldCaches.Post | undefined = hasHttpHooks ? { failed: false } : undefined
             observed.post = post
             cacheHold.observe({
               compiled,
-              stamp,
+              stamp: {
+                ref: model.ref,
+                package: model.package,
+                model: model.model.id,
+                route: model.model.route.id,
+                protocol: model.model.route.protocol,
+                transport: model.model.route.transport.id,
+                baseURL: model.model.route.endpoint.baseURL,
+              },
               agent: input.agent,
               ...(post ? { hooks: { chain: replayChain(hooks, scope), post } } : {}),
             })

@@ -37,6 +37,7 @@ export interface Stamp {
   readonly route: string
   readonly protocol: string
   readonly transport: string
+  /** The route's base URL; in a pending or installed capture, only its fingerprint. */
   readonly baseURL: string | undefined
 }
 
@@ -67,9 +68,9 @@ export interface Capture {
   readonly body: Uint8Array
   readonly settings: Settings
   readonly stamp: Stamp
-  /** The URL the original request was prepared for. */
+  /** The fingerprint of the URL the original request was prepared for. */
   readonly url: string
-  /** On a plugin route, the URL its hooks sent the original request to. */
+  /** On a plugin route, the fingerprint of the URL its hooks sent the original request to. */
   readonly post?: string
   readonly chain?: Chain
   readonly agent: string
@@ -172,14 +173,14 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
       signal: Deferred.makeUnsafe<void>(),
       // Per-agent settings for the observer and the wake-up predicate; selection is still checked through Agent.
       agents: new Map<string, boolean | undefined>(),
+      // Whether any agent opts in, and a count of agent snapshots, so a verdict can tell its selection is stale.
+      opted: false,
+      revision: 0,
     }
     const sessions = new Map<SessionSchema.ID, Session>()
     const waits = new Map<SessionSchema.ID, Wait>()
     const pending = new Map<Attempt, Pending>()
-    const active = () =>
-      !owner.closed &&
-      owner.policy.valid &&
-      (owner.policy.enabled || [...owner.agents.values()].some((setting) => setting === true))
+    const active = () => !owner.closed && owner.policy.valid && (owner.policy.enabled || owner.opted)
     const changed = () => {
       const signal = owner.signal
       owner.signal = Deferred.makeUnsafe<void>()
@@ -257,6 +258,10 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
     const snapshot = Effect.gen(function* () {
       const list = yield* agents.list().pipe(Effect.catchDefect(() => Effect.succeed([])))
       owner.agents = new Map(list.map((agent) => [agent.id, agent.cacheHold]))
+      owner.opted = list.some((agent) => agent.cacheHold === true)
+      owner.revision++
+      // With nothing left that may hold, stop what is installed or in flight now rather than at its next check.
+      if (!active()) for (const sessionID of sessions.keys()) yield* release(sessionID, "inactive")
       changed()
     })
     const invalidate: Interface["invalidate"] = (sessionID, reason = "invalidate") =>
@@ -276,7 +281,15 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
     const acquire: Interface["acquire"] = (sessionID) =>
       Effect.acquireRelease(
         Effect.gen(function* () {
-          if ((yield* CacheHoldReplay.Replay) || !active()) return undefined
+          if (yield* CacheHoldReplay.Replay) return undefined
+          if (!active()) {
+            // A real request still pre-empts a hold installed or in flight, even when no new capture may arm.
+            const existing = sessions.get(sessionID)
+            if (!existing) return undefined
+            yield* release(sessionID, "superseded")
+            for (const previous of existing.attempts) pending.delete(previous)
+            return undefined
+          }
           const state = sessions.get(sessionID) ?? { epoch: 0, attempts: new Set<Attempt>(), anchor: 0 }
           sessions.set(sessionID, state)
           yield* release(sessionID, "superseded")
@@ -333,8 +346,13 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 promptCacheKey: request.promptCacheKey,
                 metadata: request.metadata,
               },
-              stamp: input.stamp,
-              url: compiled.url,
+              // Destinations are kept only as fingerprints (§3.3).
+              stamp: {
+                ...input.stamp,
+                baseURL:
+                  input.stamp.baseURL === undefined ? undefined : CacheHoldCaches.fingerprint(input.stamp.baseURL),
+              },
+              url: CacheHoldCaches.fingerprint(compiled.url),
               ...(input.hooks ? { chain: input.hooks.chain, hooks: input.hooks.post } : {}),
               agent: input.agent,
               lifetime: Math.min(...lifetimes),
@@ -389,19 +407,23 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                   changed()
                   return false
                 }
+                // Nothing is encoded for a full pool, and the bytes are allocated only once the pool has room.
+                const ceiling = (bytes: number) =>
+                  Effect.logWarning("prompt-cache-hold", { event: "memory-ceiling", session: sessionID, bytes })
+                if (pool.free() <= 0) {
+                  yield* ceiling(0)
+                  return false
+                }
                 const text = yield* Effect.sync(() => ProviderShared.encodeJson(candidate.value)).pipe(
                   Effect.catchDefect(() => Effect.succeed(undefined)),
                 )
                 if (text === undefined) return false
-                const body = new TextEncoder().encode(text)
-                if (!pool.take(body.byteLength)) {
-                  yield* Effect.logWarning("prompt-cache-hold", {
-                    event: "memory-ceiling",
-                    session: sessionID,
-                    bytes: body.byteLength,
-                  })
+                const size = Buffer.byteLength(text, "utf8")
+                if (!pool.take(size)) {
+                  yield* ceiling(size)
                   return false
                 }
+                const body = new TextEncoder().encode(text)
                 state.capture = {
                   provider: candidate.provider,
                   protocol: candidate.protocol,
@@ -441,26 +463,42 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
         (attempt) => attempt?.close ?? Effect.void,
       )
 
-    // Every check a hold repeats before it is sent: asynchronous reads first, synchronous checks last.
-    const currency = (sessionID: SessionSchema.ID, state: Session, flight: Flight) =>
+    // Every check a hold repeats before it is sent. The asynchronous reads come first; the verdict they return is
+    // synchronous, so the fence decides and marks dispatch in one step. A liveness or agent change after those
+    // reads makes the verdict stale, never silently current.
+    const currency = (
+      sessionID: SessionSchema.ID,
+      state: Session,
+      flight: Flight,
+    ): Effect.Effect<CacheHoldReplay.Verdict> =>
       Effect.gen(function* () {
         const capture = flight.capture
+        const revision = owner.revision
+        const version = jobs.liveVersion()
         const live = yield* jobs.live
-        const selected = yield* holding(capture.agent)
-        const now = yield* Clock.currentTimeMillis
-        if (owner.closed || state.flight !== flight || state.capture !== capture || state.attempts.size > 0)
-          return "fence"
-        if (capture.epoch !== state.epoch || capture.generation !== owner.generation) return "fence"
-        if (owner.circuits.has(capture.provider)) return "fence"
         const running = live.some(
           (job) =>
             job.status === "running" && job.recovery.kind === "subagent" && job.recovery.parentSessionID === sessionID,
         )
-        if (!running || waits.get(sessionID) !== flight.wait || registry.waits.get(sessionID) !== flight.wait)
-          return "wait"
-        if (!selected) return "agent"
-        if (now < state.anchor || now >= state.anchor + capture.lifetime) return "horizon"
-        return undefined
+        // Selection reads asynchronously; a job or agent change while it does makes the verdict stale.
+        const selected = yield* holding(capture.agent)
+        const clock = yield* Clock.Clock
+        return () => {
+          const now = clock.currentTimeMillisUnsafe()
+          const reason = (() => {
+            if (jobs.liveVersion() !== version || owner.revision !== revision) return "stale"
+            if (owner.closed || state.flight !== flight || state.capture !== capture || state.attempts.size > 0)
+              return "fence"
+            if (capture.epoch !== state.epoch || capture.generation !== owner.generation) return "fence"
+            if (owner.circuits.has(capture.provider)) return "fence"
+            if (!running || waits.get(sessionID) !== flight.wait || registry.waits.get(sessionID) !== flight.wait)
+              return "wait"
+            if (!selected) return "agent"
+            if (now < state.anchor || now >= state.anchor + capture.lifetime) return "horizon"
+            return undefined
+          })()
+          return reason === undefined ? { now } : { reason, now }
+        }
       })
 
     const service = Service.of({
@@ -642,15 +680,16 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                   for (const [attempt, value] of pending)
                     if (value.provider === capture.provider) pending.delete(attempt)
                 }
+                // A counter the provider did not report is left out of the line, never written as undefined.
                 yield* Effect.logInfo("prompt-cache-hold", {
                   event: result.type === "full" ? "read" : "miss",
                   session: sessionID,
                   provider: capture.provider,
                   holds: wait.holds,
                   expected: capture.expected,
-                  read: result.read,
-                  creation: result.creation,
-                  output: result.output,
+                  ...(result.read === undefined ? {} : { read: result.read }),
+                  ...(result.creation === undefined ? {} : { creation: result.creation }),
+                  ...(result.output === undefined ? {} : { output: result.output }),
                   wait: wait.id,
                 })
                 if (result.type === "miss") {
