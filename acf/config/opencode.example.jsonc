@@ -10,21 +10,22 @@
 // The agents' system prompts come from the ACF hub
 // (https://github.com/DefendTheDisabled/agentic-collaboration-framework). The "system" lines below read
 // prompts/roles/<role>.md next to this file; put the hub's prompts folder there, or delete the "system" lines to use
-// OpenCode's default prompt. If a prompt file is missing or unreadable, OpenCode logs a warning and the agent uses
-// OpenCode's default system prompt.
+// OpenCode's default prompt. OpenCode logs a warning if a referenced prompt file is missing or unreadable; an agent
+// whose "system" resolves to empty uses OpenCode's default system prompt.
 {
   "default_agent": "principal",
 
   // For projects in a local folder, agents ask before using folders outside the project, except folders allowed
   // below. Read-only file access under the system temp folder skips this check; the tool's own permissions still
-  // apply. Elsewhere under system temp, the first write outside OpenCode's temp folder is refused once, with guidance,
-  // and an identical retry follows these rules (see ACF-CHANGES.md in the acf-opencode repository, Shells and working
-  // folders). The last matching rule applies. Permission rules are approvals for the tools OpenCode recognizes, not a
-  // sandbox.
+  // apply. Under the system temp folder, the first write outside both the project and OpenCode's temp folder is
+  // refused once, with guidance, and retrying the same path follows these rules (see ACF-CHANGES.md in the
+  // acf-opencode repository, Shells and working folders). The last matching rule applies. Permission rules are
+  // approvals for the tools OpenCode recognizes, not a sandbox.
   "permissions": [
     { "action": "external_directory", "resource": "*", "effect": "ask" },
     // OpenCode's own temp folder: replace the placeholder with the path `debug paths` prints as tmp, keep the /**
-    // suffix, and use forward slashes on Windows.
+    // suffix, and use forward slashes on Windows. Omit this rule if that path contains a literal * or ?, or a literal
+    // backslash on Linux or macOS.
     { "action": "external_directory", "resource": "<OpenCode temp folder>/**", "effect": "allow" },
     // Optional: a folder agents may use without asking.
     // { "action": "external_directory", "resource": "<path to an agent work folder>/**", "effect": "allow" },
@@ -53,10 +54,12 @@
     // A separate folder for agents' working files.
     // "work_dir": "<path to an agent work folder>",
     // While an agent waits on a subagent, re-sends its last eligible request with a short ping to keep a one-hour
-    // prompt cache warm. Each hold is a real request, billed or counted against usage limits, and may miss. At the
-    // default interval only one-hour cache breakpoints are held: set the provider's "settings": { "cache": { "ttl":
-    // "1h" } }. The anthropic provider qualifies once enabled; other providers (Claude on Vertex, Bedrock,
-    // OpenRouter, Anthropic-compatible gateways) need their own entry inside this block, for example "providers":
+    // prompt cache warm. Each hold is a real request, billed or counted against usage limits, and may miss. Holds
+    // need requests on OpenCode's native HTTP transport with explicit cache breakpoints whose TTLs exceed the
+    // interval; five-minute breakpoints do not qualify at the default interval. To request one-hour breakpoints, set
+    // "settings": { "cache": { "ttl": "1h" } } on the provider's entry under "providers". The anthropic provider on
+    // Anthropic Messages needs no separate opt-in; other providers (Claude on Vertex, Bedrock, OpenRouter,
+    // Anthropic-compatible gateways) need their own entry inside this block, for example "providers":
     // { "amazon-bedrock": { "enabled": true } } next to "enabled". agents.<name>.cache_hold overrides it per agent.
     // OpenAI requests are not held; support for caches without explicit breakpoints is planned.
     // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
