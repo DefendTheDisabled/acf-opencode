@@ -416,6 +416,8 @@ routes.live(
       yield* set(made, uncertain.id, { delivery: "uncertain", first_sent_at: Date.now() - 60_000 })
       made.base.peer.readiness = "links-off"
       made.base.peer.failed = { step: "publication", cause: "the address could not be published", since: 1 }
+      // This process started long before: a period that ended a millisecond ago never gets the restart grace.
+      made.base.peer.startedAt = 0
       for (const id of [owed.id, uncertain.id]) yield* set(made, id, { expires_at: Date.now() - 1 })
       expect(yield* made.dispatch.expire()).toBe(2)
       const told = yield* texts(made, caller)
@@ -428,6 +430,7 @@ routes.live(
       const held = yield* parts("linked", { validity: validityDouble(() => valid).read })
       const item = yield* write(held, caller)
       yield* held.base.db.update(InterlinkPeerTables.ScopeTable).set({ state: "held" }).run().pipe(Effect.orDie)
+      held.base.peer.startedAt = 0
       yield* set(held, item.id, { expires_at: Date.now() - 1 })
       expect(yield* held.dispatch.expire()).toBe(1)
       expect((yield* texts(held, caller)).find((text) => text.includes(item.id))).toContain("on hold since")
