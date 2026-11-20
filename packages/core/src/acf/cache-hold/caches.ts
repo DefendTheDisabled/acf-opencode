@@ -29,9 +29,11 @@ export const seal = (request: {
         : undefined
       : undefined
   if (bytes === undefined) return undefined
-  const hmac = createHmac("sha256", key).update(`${request.method}\n${request.url}\n`)
-  for (const name of Object.keys(request.headers).sort()) hmac.update(`${name}: ${request.headers[name]}\n`)
-  return hmac.update("\n").update(bytes).digest("base64url")
+  // Framed, not delimited: header strings are not validated here, so a value carrying a line break must not be able
+  // to stand in for two headers. JSON escapes every control character, so a NUL cannot occur inside the head.
+  const names = Object.keys(request.headers).sort()
+  const head = JSON.stringify([request.method, request.url, names.map((name) => [name, request.headers[name]])])
+  return createHmac("sha256", key).update(head).update("\0").update(bytes).digest("base64url")
 }
 
 type Json = Record<string, unknown>

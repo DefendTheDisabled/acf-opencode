@@ -1,6 +1,6 @@
 // ACF: CP-ocp-116. The table rows over encoder-produced requests: markers and their lifetimes, allowed and declined
 // fields, the ping's shape and position, and the whole observation gate per row.
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { ai, type LanguageModel, Message } from "@opencode/ai"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { AmazonBedrock, GoogleVertexMessages, OpenRouter } from "@opencode/ai/providers"
@@ -234,4 +234,37 @@ describe("table rows over encoder-produced requests", () => {
         )
       }),
     )
+})
+
+describe("cache-hold request seal (CP-ocp-116 audit 2)", () => {
+  const bytes = (text: string) => ({ _tag: "Uint8Array", body: new TextEncoder().encode(text) })
+  const request = (
+    headers: Record<string, string>,
+    body = bytes("{}"),
+    url = "https://anthropic.test/v1/messages",
+  ) => ({
+    method: "POST",
+    url,
+    headers,
+    body,
+  })
+
+  test("a header value carrying a line break cannot stand in for two headers", () => {
+    const one = CacheHoldCaches.seal(request({ a: "x\nb: y" }))
+    const two = CacheHoldCaches.seal(request({ a: "x", b: "y" }))
+    expect(one).toBeDefined()
+    expect(two).toBeDefined()
+    expect(one).not.toBe(two)
+  })
+
+  test("the same request seals alike regardless of header order; a changed field or body does not", () => {
+    const base = CacheHoldCaches.seal(request({ a: "x", b: "y" }))
+    expect(CacheHoldCaches.seal(request({ b: "y", a: "x" }))).toBe(base)
+    expect(CacheHoldCaches.seal(request({ a: "x", b: "z" }))).not.toBe(base)
+    expect(CacheHoldCaches.seal(request({ a: "x", b: "y" }, bytes("{ }")))).not.toBe(base)
+    expect(CacheHoldCaches.seal(request({ a: "x", b: "y" }, bytes("{}"), "https://anthropic.test/v1/other"))).not.toBe(
+      base,
+    )
+    expect(CacheHoldCaches.seal({ ...request({}), body: { _tag: "Stream" } })).toBeUndefined()
+  })
 })
