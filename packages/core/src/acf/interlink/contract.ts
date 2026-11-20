@@ -141,6 +141,8 @@ export type KCut =
   | "k.publish.after-state"
   | "k.open.before-cut"
   | "k.decision.before-gate"
+  /** Slice 5: between the worker's scan and its waiter's registration (K-FI-NH8 (s), (s2)). */
+  | "k.worker.after-scan"
   | "il.admit.after-enqueue"
 
 /**

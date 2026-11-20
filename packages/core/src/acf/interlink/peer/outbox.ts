@@ -557,7 +557,48 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       return settled
     })
 
-    return { peerRow, recorded, writeReport, holderSettle, failureNotices, recordSettlement, byCall }
+    /**
+     * The backstop (K 2.8.3 item 3; slice 5): from `classified`, in every state, each closed peer task or undeliverable
+     * peer message the report table says is due and that carries no marker gets one, in its own transaction, and the
+     * worker writes it. It catches a close no marker reached, such as one committed by a build that had none. A start
+     * whose receipt settled other than `accepted` owes nothing, so it is never marked (K-CTL-7).
+     */
+    const backstop = Effect.fnUntraced(function* () {
+      const rows = yield* db
+        .select()
+        .from(Rows)
+        .where(
+          and(
+            sql`${Rows.sender_session} IS NULL`,
+            sql`${Rows.peer_service} IS NOT NULL`,
+            sql`${Rows.owed} IS NULL`,
+            inArray(Rows.kind, ["task", "message"]),
+            or(inArray(Rows.state, ["stopped", "closed", "cancelled"]), eq(Rows.admitted, "undeliverable")),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      let marked = 0
+      for (const row of rows) {
+        const read = yield* factsOf(row)
+        if (!InterlinkPeerScope.reportDue(read.facts, read.scope, read.recorded)) continue
+        yield* atomically(
+          Effect.gen(function* () {
+            yield* db
+              .update(Rows)
+              .set({ owed: { type: "report" } })
+              .where(and(eq(Rows.id, row.id), sql`${Rows.owed} IS NULL`))
+              .run()
+              .pipe(Effect.orDie)
+            yield* InterlinkPeerScope.mark
+          }),
+        )
+        marked++
+      }
+      return marked
+    })
+
+    return { peerRow, recorded, writeReport, holderSettle, failureNotices, recordSettlement, byCall, backstop }
   })
 
 export type Part = Effect.Success<ReturnType<typeof make>>

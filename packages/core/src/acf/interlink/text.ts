@@ -467,9 +467,10 @@ export const peer = {
           : `${item} was not delivered: its retry period ended at ${localTime(row.expires_at)}, before this service started at ${localTime(restart.startedAt)}, so it was not sent again.`
       if (!exposed)
         return `${item} was not delivered: ${peer} did not take it before ${localTime(row.expires_at)}${last === undefined ? "" : ` (last: ${last})`}. It will not be sent. Send it again when ${peer} is back.`
+      const why = last === undefined ? "" : ` (${last})`
       if (row.admission === "reserved")
-        return `${item}: ${peer} reserved it and had not finished preparing it by ${localTime(Math.min(at, row.expires_at))}. It may still start there. Its outcome can still reach you, or be checked when ${peer} next answers. To stop it, cancel it.`
-      return `${item}: delivery unknown.${sent} Retrying stopped at ${localTime(row.expires_at)}. If it arrived, its outcome can still reach you while the relationship lasts. To stop it running if it arrived, cancel it.`
+        return `${item}: ${peer} reserved it and had not finished preparing it by ${localTime(Math.min(at, row.expires_at))}${why}. It may still start there. Its outcome can still reach you, or be checked when ${peer} next answers. To stop it, cancel it.`
+      return `${item}: delivery unknown${why}.${sent} Retrying stopped at ${localTime(row.expires_at)}. If it arrived, its outcome can still reach you while the relationship lasts. To stop it running if it arrived, cancel it.`
     },
     cancelled: (task: string, peer: string, outcome: CancelResult) => {
       const fate = (input: CancelInputFate) =>
@@ -497,6 +498,32 @@ export const peer = {
     },
     dependentEnded: (id: string, task: string) =>
       `Interlink message ${id} citing task ${task} was not sent: task ${task} was not delivered.`,
+  },
+  /** What held an expiring item back (RK8, K-FI-NH10): named, never guessed at. */
+  heldNote: (peer: string, since: number) => `the relationship with ${peer} has been on hold since ${localTime(since)}`,
+  linksOffNote: (cause?: string) =>
+    `this service's links to other services are off${cause === undefined ? "" : `: ${cause}`}`,
+  /**
+   * K 4.4: one notice per caller session for a reconcile page's findings, from B's own account at its time. A
+   * finding of `no record` changes nothing here and says how to foreclose the task.
+   */
+  reconciled: (peer: string, at: number, lines: readonly string[]) =>
+    [`Reconciled with ${peer} (it answered at ${localTime(at)}).`, ...lines].join("\n"),
+  reconcile: {
+    running: (task: string) => `Task ${task} is still running there.`,
+    reserved: (task: string) => `Task ${task} is being prepared there.`,
+    returnNotDelivered: (task: string, peer: string, at: number) =>
+      `Task ${task} returned at ${localTime(at)}, but its return was not delivered. To read it, run \`session_status task:${task} return\`, which asks ${peer} for its text.`,
+    returnUnrecorded: (task: string, at: number) =>
+      `Task ${task} returned at ${localTime(at)}; its return was delivered, but this service holds no record of it.`,
+    closed: (task: string, state: string, at: number | undefined) =>
+      `Task ${task} was ${state} there${at === undefined ? "" : ` at ${localTime(at)}`}.`,
+    notAdmitted: (task: string) => `Task ${task} was not admitted there.`,
+    beforeInput: (task: string) => `Task ${task}'s session was closed there before its first prompt reached it.`,
+    noRecord: (task: string, peer: string, at: number) =>
+      `${peer} had no record of task ${task} at ${localTime(at)}. If an earlier attempt is still arriving, it may yet be accepted. To make sure it never runs, cancel it: ${peer} will then refuse it if it arrives.`,
+    noRecordConflict: (task: string, peer: string, at: number) =>
+      `${peer} had no record of task ${task} at ${localTime(at)}, though it had accepted it earlier. Nothing was changed here.`,
   },
   /**
    * K 4.2 item 1: the tool's result for an item written to the outbox, from its first attempt's observation, or from

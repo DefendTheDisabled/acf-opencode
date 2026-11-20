@@ -774,7 +774,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
     /**
      * Expiry of rows with no claim in flight (K 2.5): whichever first finds one past its envelope, by a conditional
      * update. Owed: `expired`, `closed (not delivered)`; uncertain: `expired`, the view open, admission unchanged.
-     * Runs in every state from `classified`, with or without a link.
+     * Runs in every state from `classified`, with or without a link. The notice names what held the item back: a
+     * relationship on hold (RK8), or this service's links being off (K-FI-NH10). Returns how many it expired.
      */
     const expire = Effect.fnUntraced(function* () {
       const at = yield* now
@@ -786,6 +787,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
         .all()
         .pipe(Effect.orDie)
       const told: (Notified | undefined)[] = []
+      let expired = 0
       for (const candidate of rows) {
         if (!past(candidate, at)) continue
         told.push(
@@ -794,7 +796,15 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
               const row = yield* outRow(candidate.id)
               if (row === undefined || row.in_flight !== null || FINAL.has(row.delivery) || !past(row, at))
                 return undefined
+              expired++
               const exposed = row.delivery === "uncertain"
+              const scope = yield* InterlinkPeerScope.scopeOf(db, row.peer_service, row.context)
+              const held =
+                scope?.state === "held" ? InterlinkText.peer.heldNote(serverOf(row), scope.since ?? at) : undefined
+              const off =
+                peer.readiness === "links-off"
+                  ? InterlinkText.peer.linksOffNote(peer.unavailable?.observation ?? peer.failed?.cause)
+                  : undefined
               const view = isView(row) ? merged(row, { kind: "expiry", exposed, at: stamp(at) }, at).set : {}
               yield* db
                 .update(Out)
@@ -807,7 +817,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
                 serverOf(row),
                 exposed,
                 at,
-                (row.last_observation?.["observation"] as string | undefined) ?? undefined,
+                held ?? off ?? (row.last_observation?.["observation"] as string | undefined) ?? undefined,
                 row.expires_at < peer.startedAt ? { startedAt: peer.startedAt } : undefined,
               )
               return yield* tell((yield* outRow(row.id))!, text, false)
@@ -816,7 +826,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
         )
       }
       yield* admit(told)
-      return rows.length
+      return expired
     })
 
     /**
@@ -1006,6 +1016,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       deletedOwner,
       graceEligible,
       past,
+      // For the reconcile rounds (slice 5): the same pair binding, notice admission and labels.
+      bindPair,
+      admit,
+      serverOf,
+      stamp,
     }
   })
 

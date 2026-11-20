@@ -1,0 +1,355 @@
+export * as InterlinkPeerWorker from "./worker.js"
+
+import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm"
+import { Cause, Deferred, Effect, Fiber, Option } from "effect"
+import type { ContextID, ServiceID } from "../network/contract.js"
+import type { SessionID } from "../contract.js"
+import type { InterlinkBase } from "../base.js"
+import type { InterlinkRows } from "../rows.js"
+import type { InterlinkPeerDispatch } from "./dispatch.js"
+import type { InterlinkPeerOutbox } from "./outbox.js"
+import type { InterlinkPeerReceive } from "./receive.js"
+import type { InterlinkPeerReconcile } from "./reconcile.js"
+import { InterlinkPeerScope } from "./scope.js"
+import { InterlinkPeerTables } from "./tables.js"
+
+// ACF: CP-ocp-113 (K 2.8.8; slice 5). K's one scheduler: a fiber that scans its work set, does what is runnable, and
+// sleeps on the latch until a bump or the earliest deadline. Local safety work runs in every state from
+// `classified`; claims and reconcile pages only while `linked`. Parked work (a report in an unverified scope, an
+// input waiting for its scope, an owed item while K is not linked) is not found work, so a home that stays
+// `links-off` is idle but for real deadlines. Peer resume starts it (slice 6).
+
+const Out = InterlinkPeerTables.OutboxTable
+const Rows = InterlinkPeerTables.PeerInterlinkTable
+const Scopes = InterlinkPeerTables.ScopeTable
+const Receipts = InterlinkPeerTables.ReceiptTable
+
+/** A scheduler gap: woken this long after its own deadline, the worker counts the time between as not running. */
+const GAP_MS = 60_000
+
+/** The retry schedule of a step list (K 2.8.8, 4.1): each step in turn, then every `every`. */
+const step = (steps: readonly number[], every: number, tries: number) => steps[tries - 1] ?? every
+
+export interface Pass {
+  /** Runnable work was done: the loop scans again at once. */
+  readonly found: boolean
+  /** The earliest deadline of the work it left, if any. */
+  readonly deadline?: number
+}
+
+export const make = (
+  base: InterlinkBase.Part,
+  rowPart: InterlinkRows.Part,
+  dispatch: InterlinkPeerDispatch.Part,
+  outbox: InterlinkPeerOutbox.Part,
+  reconcile: InterlinkPeerReconcile.Part,
+  receive: Pick<InterlinkPeerReceive.Part, "resumePending">,
+) =>
+  Effect.gen(function* () {
+    const db = base.db
+    const peer = base.peer
+    const now = base.now
+    const settings = base.settings.peer
+
+    /** Per item of each retry set: the failed tries and the next time (K 2.8.8). */
+    const notices = new Map<string, { tries: number; next: number }>()
+    const owners = new Map<string, { tries: number; next: number }>()
+    const rereads = new Map<string, { tries: number; next: number }>()
+    let fiber: Fiber.Fiber<void> | undefined
+
+    const schedule = (
+      map: Map<string, { tries: number; next: number }>,
+      key: string,
+      at: number,
+      steps: readonly number[],
+      every: number,
+    ) => {
+      const entry = map.get(key) ?? { tries: 0, next: at }
+      entry.tries++
+      entry.next = at + step(steps, every, entry.tries)
+      map.set(key, entry)
+      return entry.next
+    }
+
+    const failed = <A>(effect: Effect.Effect<A>) =>
+      effect.pipe(
+        Effect.as(true),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(false),
+        ),
+      )
+
+    /**
+     * A scope's reread (K 2.8.0, V6-M1): one validity read outside any transaction, its guard released at once. A
+     * read of the scope's own stored pair (or of its hold) samples the lifetime; then the inputs and reservations the
+     * guards left waiting there are re-driven through native entries (V5-M2: after the fresh sample, never before).
+     * A busy read is retried on the reread steps; any other answer is left to the scope's own transitions (slice 6).
+     */
+    const reread = Effect.fnUntraced(function* (key: string) {
+      const [service, context] = key.split("\u0000") as [string, string]
+      const scope = yield* InterlinkPeerScope.scopeOf(db, service, context)
+      const validity = peer.validity
+      // With no `active` fact nothing is verified (K 2.8.2a): every scope stays parked, and no N read is made.
+      if (scope === undefined || scope.state === "ended" || validity === undefined || peer.fact.type !== "active")
+        return "dropped" as const
+      const read = yield* Effect.acquireUseRelease(
+        validity(service as ServiceID, context as ContextID),
+        (taken) =>
+          Effect.succeed(
+            "type" in taken
+              ? ("busy" as const)
+              : (taken.value.type === "valid" &&
+                    scope.state === "valid" &&
+                    taken.value.admission === scope.admission &&
+                    taken.value.ownAdmission === scope.own_admission) ||
+                  (taken.value.type === "held" && scope.state === "held")
+                ? ("verified" as const)
+                : ("dropped" as const),
+          ),
+        (taken) => ("type" in taken ? Effect.void : Effect.sync(() => taken.release())),
+      )
+      if (read !== "verified") return read
+      yield* InterlinkPeerScope.sampled(peer, key, scope.epoch)
+      const waiting = yield* db
+        .select({ id: Rows.id, recipient: Rows.recipient_session })
+        .from(Rows)
+        .where(
+          and(
+            eq(Rows.peer_service, service),
+            eq(Rows.peer_context, context),
+            sql`${Rows.sender_session} IS NULL`,
+            inArray(Rows.kind, ["task", "message"]),
+            eq(Rows.admitted, "pending"),
+            eq(Rows.created, false),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      for (const row of waiting) yield* rowPart.admitUnder(row.recipient as SessionID, row.id)
+      const pending = yield* db
+        .select()
+        .from(Receipts)
+        .where(and(eq(Receipts.peer_service, service), eq(Receipts.context, context), eq(Receipts.decision, "pending")))
+        .all()
+        .pipe(Effect.orDie)
+      for (const receipt of pending) yield* receive.resumePending(receipt)
+      return "verified" as const
+    })
+
+    /** The earliest expiry or grace end of an item still owed or uncertain, with no claim (K 2.5, 4.1). */
+    const expiryDeadline = Effect.fnUntraced(function* (at: number) {
+      const rows = yield* db
+        .select({ expires: Out.expires_at, grace: Out.grace_attempt })
+        .from(Out)
+        .where(and(inArray(Out.delivery, ["owed", "uncertain"]), isNull(Out.in_flight)))
+        .all()
+        .pipe(Effect.orDie)
+      let next: number | undefined
+      for (const row of rows) {
+        const end =
+          row.expires > at
+            ? row.expires
+            : dispatch.graceEligible({ expires_at: row.expires, grace_attempt: row.grace }, at)
+              ? row.expires + settings.restartGraceMs
+              : undefined
+        if (end !== undefined && (next === undefined || end < next)) next = end
+      }
+      return next
+    })
+
+    /** Due claims, per relationship whose scope is valid in the item's lifetime (K 4.1: one attempt per peer). */
+    const claimable = Effect.fnUntraced(function* (at: number) {
+      const live = and(
+        inArray(Out.delivery, ["owed", "uncertain"]),
+        isNull(Out.in_flight),
+        isNull(Out.withdraw),
+        eq(Scopes.state, "valid"),
+        eq(Scopes.epoch, Out.epoch),
+      )
+      const joined = (where: ReturnType<typeof and>) =>
+        db
+          .select({ service: Out.peer_service, context: Out.context, next: Out.next_attempt_at })
+          .from(Out)
+          .innerJoin(Scopes, and(eq(Scopes.peer_service, Out.peer_service), eq(Scopes.context, Out.context)))
+          .where(where)
+          .all()
+          .pipe(Effect.orDie)
+      const due = yield* joined(and(live, or(isNull(Out.next_attempt_at), lte(Out.next_attempt_at, at))))
+      const later = yield* joined(and(live, gt(Out.next_attempt_at, at)))
+      const groups = new Map<string, { service: string; context: string }>()
+      for (const row of due) groups.set(InterlinkPeerScope.scopeKey(row.service, row.context), row)
+      const next = later.reduce<number | undefined>(
+        (min, row) => (row.next !== null && (min === undefined || row.next < min) ? row.next : min),
+        undefined,
+      )
+      return { groups: [...groups.values()], next }
+    })
+
+    /** One scan of the work set, doing what is runnable now (K 2.8.8). */
+    const pass = Effect.gen(function* () {
+      if (!InterlinkPeerScope.classified(peer.readiness)) return { found: false } satisfies Pass as Pass
+      const at = yield* now
+      const deadlines: number[] = []
+      let found = false
+
+      // Notices whose admission failed after their commit: 1, 5 and 30 s, then every 5 minutes, never each pass.
+      for (const [id, recipient] of [...peer.noticeRetry]) {
+        const entry = notices.get(id)
+        if (entry !== undefined && at < entry.next) {
+          deadlines.push(entry.next)
+          continue
+        }
+        const notice = { id: id as Parameters<typeof rowPart.admitUnder>[1], recipient: recipient as SessionID }
+        if (yield* failed(rowPart.admitAll([notice]))) {
+          peer.noticeRetry.delete(id)
+          notices.delete(id)
+          found = true
+        } else deadlines.push(schedule(notices, id, at, settings.noticeRetrySteps, settings.noticeRetryEveryMs))
+      }
+
+      // Deleted owners: the boot branch's handoff, and those a busy store kept (K 2.8.4, V5-M4, V6-M2).
+      for (const id of [...peer.owners]) {
+        const entry = owners.get(id)
+        if (entry !== undefined && at < entry.next) {
+          deadlines.push(entry.next)
+          continue
+        }
+        if ((yield* dispatch.deletedOwner(id)) === "disposed") {
+          owners.delete(id)
+          found = true
+        } else deadlines.push(schedule(owners, id, at, settings.rereadSteps, settings.rereadEveryMs))
+      }
+
+      // Scopes a guard found without a fresh sample (K 2.8.0): reread, then re-drive what waits on them.
+      for (const key of [...peer.rereads]) {
+        const entry = rereads.get(key)
+        if (entry !== undefined && at < entry.next) {
+          deadlines.push(entry.next)
+          continue
+        }
+        const read = yield* reread(key)
+        if (read === "busy") {
+          deadlines.push(schedule(rereads, key, at, settings.rereadSteps, settings.rereadEveryMs))
+          continue
+        }
+        peer.rereads.delete(key)
+        rereads.delete(key)
+        if (read === "verified") found = true
+      }
+
+      // Owed close reports (K 2.8.3): written or cleared is work done; blocked and parked rows wait for a bump.
+      const marked = yield* db
+        .select({ id: Rows.id })
+        .from(Rows)
+        .where(sql`json_extract(${Rows.owed}, '$.type') = 'report'`)
+        .limit(100)
+        .all()
+        .pipe(Effect.orDie)
+      for (const row of marked) {
+        const written = yield* outbox.writeReport(row.id)
+        if (written === "written" || written === "cleared") found = true
+      }
+
+      // Expiry, in every state (K 2.5): independent of any claim window.
+      if ((yield* dispatch.expire()) > 0) found = true
+      const expiry = yield* expiryDeadline(at)
+      if (expiry !== undefined) deadlines.push(expiry)
+
+      if (peer.readiness === "linked") {
+        const claims = yield* claimable(at)
+        for (const group of claims.groups)
+          if ((yield* dispatch.attempt(group.service, group.context)).length > 0) found = true
+        if (claims.next !== undefined) deadlines.push(claims.next)
+        for (const scope of yield* reconcile.due) {
+          const page = yield* reconcile.page(scope.service, scope.context)
+          if (page.applied) found = true
+          if (page.next !== undefined && page.next > at) deadlines.push(page.next)
+        }
+      }
+
+      const deadline = deadlines.length === 0 ? undefined : Math.min(...deadlines)
+      return { found, ...(deadline === undefined ? {} : { deadline }) } satisfies Pass as Pass
+    })
+
+    /**
+     * The loop (K 2.8.8): read the generation, scan; with nothing runnable, register the waiter, then recheck the
+     * generation, so a bump between the scan and the registration is never lost; sleep until a bump or the earliest
+     * deadline. A timer that fires more than a minute late marks a scheduler gap: the time between is not running
+     * (K 2.5, 4.1; the restart grace applies to an item whose period ended in it).
+     */
+    const run: Effect.Effect<void> = Effect.gen(function* () {
+      yield* outbox.backstop()
+      while (true) {
+        const generation = peer.latch.generation()
+        const result = yield* pass
+        if (result.found) continue
+        yield* InterlinkPeerScope.cut(peer, "k.worker.after-scan")
+        const signal = peer.latch.register()
+        if (peer.latch.generation() !== generation) continue
+        if (result.deadline === undefined) {
+          yield* Deferred.await(signal)
+          continue
+        }
+        const at = yield* now
+        const woken = yield* Deferred.await(signal).pipe(Effect.timeoutOption(Math.max(0, result.deadline - at)))
+        const after = yield* now
+        if (Option.isNone(woken) && after - result.deadline > GAP_MS)
+          peer.gaps.push({ from: result.deadline, to: after })
+      }
+    })
+
+    /** Starts the worker once, in the service's scope (peer resume, slice 6). */
+    const start = Effect.suspend(() =>
+      fiber !== undefined
+        ? Effect.succeed(fiber)
+        : run.pipe(
+            Effect.forkIn(base.scope, { startImmediately: true }),
+            Effect.tap((started) => Effect.sync(() => (fiber = started))),
+          ),
+    )
+
+    /**
+     * The rollback inventory's K rows (K 8.1, 16; S82): every outbox item not yet final, with its delivery, claim and
+     * expiry; every pending receipt; every scope not plainly valid, or with a round due. `session_status peers`
+     * words it (slice 7).
+     */
+    const inventory = Effect.gen(function* () {
+      const items = yield* db
+        .select({
+          id: Out.id,
+          kind: Out.kind,
+          delivery: Out.delivery,
+          claim: Out.in_flight,
+          expires: Out.expires_at,
+          service: Out.peer_service,
+          context: Out.context,
+        })
+        .from(Out)
+        .where(inArray(Out.delivery, ["owed", "uncertain"]))
+        .all()
+        .pipe(Effect.orDie)
+      const receipts = yield* db
+        .select({ id: Receipts.id, kind: Receipts.kind, service: Receipts.peer_service, context: Receipts.context })
+        .from(Receipts)
+        .where(eq(Receipts.decision, "pending"))
+        .all()
+        .pipe(Effect.orDie)
+      const scopes = yield* db
+        .select({
+          service: Scopes.peer_service,
+          context: Scopes.context,
+          state: Scopes.state,
+          swept: Scopes.swept,
+          due: Scopes.reconcile_due,
+        })
+        .from(Scopes)
+        .where(or(ne(Scopes.state, "valid"), sql`${Scopes.reconcile_due} IS NOT NULL`))
+        .all()
+        .pipe(Effect.orDie)
+      return { items, receipts, scopes, owners: [...peer.owners], notices: peer.noticeRetry.size }
+    })
+
+    return { pass, run, start, inventory }
+  })
+
+export type Part = Effect.Success<ReturnType<typeof make>>

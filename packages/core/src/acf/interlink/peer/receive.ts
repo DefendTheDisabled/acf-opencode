@@ -984,6 +984,28 @@ export const make = (
       return yield* prepareAndSettle(stored.peer_service, row)
     })
 
+    /**
+     * The worker's re-drive of a `pending` receipt once its scope is verified (K 2.8.8; slice 5): a current
+     * reservation is carried on as a join would carry it, in the service's scope, without waiting for it; a held or
+     * ended one is left to its scope's own transitions. Returns whether it was carried on.
+     */
+    const resumePending = Effect.fnUntraced(function* (stored: Receipt) {
+      if (stored.decision !== "pending") return false
+      const targetID = (stored.kind === "cancel" ? stored.target : stored.row_id) ?? (stored.id as ID)
+      const row = yield* sendPart.outbox.peerRow(targetID)
+      if (row === undefined || (yield* lifetimeOf(row)) !== "current") return false
+      const work: Effect.Effect<void> =
+        stored.kind === "cancel"
+          ? Effect.asVoid(carryOut(stored.peer_service, stored.id, targetID))
+          : Effect.asVoid(
+              sendPart
+                .finishFirst(row)
+                .pipe(Effect.andThen(Effect.suspend(() => settleStart(stored.peer_service, row.id, null)))),
+            )
+      yield* work.pipe(Effect.forkIn(base.scope, { startImmediately: true }))
+      return true
+    })
+
     // ---- A remote new-session start (K 3.4) -----------------------------------------------------------------------
 
     /**
@@ -1594,7 +1616,20 @@ export const make = (
       return yield* fillAndAnswer(member.serviceID, item.id as ID, caller.id, "message", started.has(caller.id))
     })
 
-    return { receive, decide, refuse, answerStored, seal, attestedOf, labelOf, deferred, refusal, linked, collides }
+    return {
+      receive,
+      decide,
+      refuse,
+      answerStored,
+      seal,
+      attestedOf,
+      labelOf,
+      deferred,
+      refusal,
+      linked,
+      collides,
+      resumePending,
+    }
   })
 
 export type Part = Effect.Success<ReturnType<typeof make>>
