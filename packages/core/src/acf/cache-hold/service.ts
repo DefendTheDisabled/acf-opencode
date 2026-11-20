@@ -207,12 +207,14 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
           })
         }
         if (!capture) return
+        const wait = waits.get(sessionID)?.id
         yield* Effect.logInfo("prompt-cache-hold", {
           event: "disarmed",
           session: sessionID,
           provider: capture.provider,
           reason,
-          wait: waits.get(sessionID)?.id,
+          // Left out, not written as undefined, when the session is not waiting.
+          ...(wait === undefined ? {} : { wait }),
         })
       })
     const refresh = Effect.gen(function* () {
@@ -443,12 +445,13 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 }
                 state.anchor = candidate.dispatched
                 changed()
+                const wait = waits.get(sessionID)?.id
                 yield* Effect.logInfo("prompt-cache-hold", {
                   event: "armed",
                   session: sessionID,
                   provider: candidate.provider,
                   expected: read + write,
-                  wait: waits.get(sessionID)?.id,
+                  ...(wait === undefined ? {} : { wait }),
                 })
                 return true
               }),
@@ -676,7 +679,13 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                   state.anchor = result.dispatched
                   if (result.output > 2_000 || wait.holds >= owner.policy.maxHolds) wait.stopped = true
                 }
-                if (result.type === "miss") {
+                // A partial read (some of the prefix read, the rest written) shows the provider serving this route's
+                // cache; what it could not read is specific to this conversation's request. One way this happens: the
+                // ping closes the request's open tool-use turn, and the provider handles a thinking block in that turn
+                // differently once a context change has invalidated it. Holding again could not reach what the agent's
+                // resumed request will send, so a partial miss releases only this session and opens no circuit.
+                const partial = result.type === "miss" && result.reason === "partial"
+                if (result.type === "miss" && !partial) {
                   owner.circuits.add(capture.provider)
                   for (const [attempt, value] of pending)
                     if (value.provider === capture.provider) pending.delete(attempt)
@@ -691,8 +700,13 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                   ...(result.read === undefined ? {} : { read: result.read }),
                   ...(result.creation === undefined ? {} : { creation: result.creation }),
                   ...(result.output === undefined ? {} : { output: result.output }),
+                  ...(result.type === "miss" ? { kind: result.reason } : {}),
                   wait: wait.id,
                 })
+                if (partial) {
+                  yield* release(sessionID, "partial-miss")
+                  return
+                }
                 if (result.type === "miss") {
                   // The provider's circuit is open: holds on it stop until the cache-hold policy changes.
                   yield* Effect.logWarning("prompt-cache-hold", {

@@ -14,6 +14,8 @@ import { PluginTestLayer } from "./plugin/fixture"
 const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerge(PluginTestLayer)))
 const policy = { ...CacheHold.defaults, enabled: true }
 const full = { cache_read_input_tokens: 120, cache_creation_input_tokens: 0, output_tokens: 0 }
+// A cold read opens the provider's circuit; a partial read releases only its session (CP-ocp-116 amendment A1).
+const cold = { cache_read_input_tokens: 0, cache_creation_input_tokens: 120, output_tokens: 0 }
 const fixture = Effect.gen(function* () {
   const current = yield* setup
   const jobs = yield* Job.Service
@@ -192,7 +194,7 @@ describe("cache-hold scheduling and wait budgets", () => {
     Effect.gen(function* () {
       const a = yield* fixture
       const b = yield* fixture
-      const first = yield* a.make(policy).pipe(Effect.provide(a.response()))
+      const first = yield* a.make(policy).pipe(Effect.provide(a.response("end_turn", cold)))
       const other = yield* b.make(policy).pipe(Effect.provide(b.response("end_turn", full)))
       expect(yield* a.capture(first)).toBe(true)
       expect(yield* b.capture(other)).toBe(true)
