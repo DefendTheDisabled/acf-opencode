@@ -748,10 +748,12 @@ export function decodeLocalRequest(operation: string, input: Uint8Array | string
   return value
 }
 
-export function parse(input: Uint8Array | string): unknown {
+/** Storage may supply its own fixed byte bound; peer frame codecs always use the default, never negotiation. */
+export function parse(input: Uint8Array | string, maxBytes = MAX_FRAME_BYTES): unknown {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new CodecError("size", "Invalid JSON byte bound")
   if (typeof input === "string" && !input.isWellFormed()) throw new CodecError("json", "Malformed Unicode")
   const bytes = typeof input === "string" ? encoder.encode(input) : input
-  if (bytes.byteLength > MAX_FRAME_BYTES) throw new CodecError("size", "Peer frame exceeds the byte bound")
+  if (bytes.byteLength > maxBytes) throw new CodecError("size", "Encoded JSON exceeds the byte bound")
   try {
     const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
     // A full syntax tree amplifies small-value frames into millions of retained nodes.
@@ -840,6 +842,14 @@ export function canonical(value: unknown): string {
   const encoded = canonicalize(value)
   if (encoded === undefined) throw new CodecError("json", "Value has no canonical JSON representation")
   return encoded
+}
+
+/** Epoch milliseconds to the wire's RFC3339 scalar; zero is a real time, never a missing-value convention. */
+export function stamp(ms: number): InterlinkNetworkContract.Timestamp {
+  if (!Number.isSafeInteger(ms)) throw new CodecError("body", "Invalid epoch milliseconds")
+  const value = new Date(ms)
+  if (!Number.isFinite(value.getTime())) throw new CodecError("body", "Epoch milliseconds are outside Date range")
+  return body(Scalars.timestamp, value.toISOString())
 }
 
 export function base32(bytes: Uint8Array): string {

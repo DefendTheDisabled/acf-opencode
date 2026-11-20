@@ -58,7 +58,7 @@ describe("revision-8 codec conformance", () => {
   }
 
   test("accounts explicitly for every structural fixture, including later and local-only bodies", () => {
-    expect(fixtureBodies).toHaveLength(81)
+    expect(fixtureBodies).toHaveLength(83)
     expect(fixtureBodies.filter((entry) => schemaFor(entry.name) !== null)).toHaveLength(58)
   })
 
@@ -446,5 +446,26 @@ describe("canonical items and reconcile byte budgets", () => {
     expect<unknown>(
       InterlinkNetworkCodec.decode(InterlinkNetworkCodec.QueryPeerObservation, JSON.stringify(value)),
     ).toEqual(value)
+  })
+})
+
+describe("shared scalar and fixed store-bound reuse", () => {
+  test("Stamp encodes real epoch milliseconds without a missing-time convention", () => {
+    expect(InterlinkNetworkCodec.stamp(0)).toBe("1970-01-01T00:00:00.000Z")
+    expect(InterlinkNetworkCodec.stamp(-1)).toBe("1969-12-31T23:59:59.999Z")
+    expect(InterlinkNetworkCodec.stamp(946684800123)).toBe("2000-01-01T00:00:00.123Z")
+  })
+
+  test.each([NaN, Infinity, -Infinity, 0.5, Number.MAX_SAFE_INTEGER, 253402300800000])(
+    "Stamp refuses noncanonical or unrepresentable milliseconds: %s",
+    (value) => expect(() => InterlinkNetworkCodec.stamp(value)).toThrow(InterlinkNetworkCodec.CodecError),
+  )
+
+  test("the store can use a fixed 8 MiB parser budget without widening a frame", () => {
+    const raw = JSON.stringify(frame({ fixture: "x".repeat(InterlinkNetworkCodec.MAX_FRAME_BYTES) }))
+    expect(InterlinkNetworkCodec.parse(raw, 8 * 1024 * 1024)).toEqual(JSON.parse(raw))
+    expect(() => InterlinkNetworkCodec.decode(Schema.Unknown, raw)).toThrow("byte bound")
+    expect(() => InterlinkNetworkCodec.parse(raw, raw.length - 1)).toThrow("byte bound")
+    expect(() => InterlinkNetworkCodec.parse("{}", 0)).toThrow("Invalid JSON byte bound")
   })
 })

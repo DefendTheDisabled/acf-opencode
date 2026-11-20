@@ -1,7 +1,16 @@
 // ACF: CP-ocp-114 (pure identity encodings, references and peer labels).
 export * as InterlinkNetworkFormat from "./format.js"
 
-import type { ContextID, HostID, NetworkID, Revision, ServiceID, SessionAttestation, SessionID } from "./contract.js"
+import type {
+  ContextID,
+  HostID,
+  LabelSnapshot,
+  NetworkID,
+  ServiceID,
+  SessionAttestation,
+  SessionID,
+} from "./contract.js"
+export type { LabelFact, LabelSnapshot } from "./contract.js"
 
 const hash = /^[a-z2-7]{51}[aq]$/
 const namedHash = (value: unknown, prefix: string): value is string =>
@@ -63,21 +72,6 @@ export function atom(value: string): string {
     /[!'()*]/g,
     (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
   )
-}
-
-export interface LabelFact {
-  value: string | null
-  source: "host-profile" | "home-grant" | "address" | "unknown"
-  revision: Revision | null
-}
-
-/** These labels and the own-context flag come from the verified local view, never the peer's choice of a name. */
-export interface LabelSnapshot {
-  device: LabelFact
-  server: LabelFact
-  contextAlias: string
-  ownContext: boolean
-  collisions?: { hostIDs: readonly HostID[]; serviceIDs: readonly ServiceID[] }
 }
 
 export interface PeerFormatInput {

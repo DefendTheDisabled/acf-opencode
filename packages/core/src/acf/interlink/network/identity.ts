@@ -89,10 +89,10 @@ export function key(key: KeyObject): PublicKey {
   return { algorithm: "Ed25519", spki: Buffer.from(publicBytes(key)).toString("base64url") }
 }
 
-export function readKey(value: PublicKey): KeyObject {
-  InterlinkNetworkCodec.body(PublicKey, value)
+export function readKey(value: unknown): KeyObject {
+  const encoded = InterlinkNetworkCodec.body(PublicKey, value)
   try {
-    const bytes = Buffer.from(value.spki, "base64url")
+    const bytes = Buffer.from(encoded.spki, "base64url")
     const parsed = AsnParser.parse(bytes, SubjectPublicKeyInfo)
     if (
       parsed.algorithm.algorithm !== ed25519 ||
@@ -172,6 +172,34 @@ export interface LocalProfileInput {
   now: number
 }
 
+/** Local grant authority is independent of its replaceable TLS certificate attachment. Terminal readers need no expired/removed leaf. */
+export function verifyLocalGrant(value: unknown, pinned: KeyObject) {
+  const proof = verifyRecord(value, pinned)
+  const grant = InterlinkNetworkCodec.body(homeGrantData, proof.body.data)
+  const host = hostID(pinned)
+  const home = readKey(grant.homePublicKey)
+  const service = serviceID(home)
+  const cuts = [...grant.notNarrowableBy].sort()
+  if (
+    proof.body.type !== "home-grant" ||
+    proof.body.issuerRole !== "enroll" ||
+    proof.body.issuerServiceID !== undefined ||
+    proof.body.issuerHostID !== host ||
+    proof.body.subject.hostID !== host ||
+    proof.body.subject.serviceID !== service ||
+    proof.body.scope !== `host:${host}` ||
+    grant.hostID !== host ||
+    grant.enrollKeyID !== keyID(pinned) ||
+    grant.serviceID !== service ||
+    Buffer.from(publicBytes(home)).equals(Buffer.from(publicBytes(pinned))) ||
+    new Set(cuts).size !== cuts.length ||
+    cuts.some((cut, index) => cut !== grant.notNarrowableBy[index]) ||
+    proof.body.crit.some((feature) => feature !== "notNarrowableBy")
+  )
+    throw new IdentityError("Home grant does not bind this local principal")
+  return { proof, grant, hostID: host, serviceID: service }
+}
+
 /** This proves the fixed key/role/profile path, not current enrollment, folder custody or K's admission pair. */
 export function verifyLocalProfile(input: LocalProfileInput) {
   if (
@@ -197,27 +225,10 @@ export function verifyLocalProfile(input: LocalProfileInput) {
   ) {
     throw new IdentityError("Local certificate chain did not verify")
   }
-  const proof = verifyRecord(input.grant, pinned)
-  const grant = InterlinkNetworkCodec.body(homeGrantData, proof.body.data)
-  const host = hostID(pinned),
-    service = serviceID(home.publicKey)
-  const cuts = [...grant.notNarrowableBy].sort()
+  const { proof, grant, hostID: host, serviceID: service } = verifyLocalGrant(input.grant, pinned)
   if (
-    proof.body.type !== "home-grant" ||
-    proof.body.issuerRole !== "enroll" ||
-    proof.body.issuerServiceID !== undefined ||
-    proof.body.issuerHostID !== host ||
-    proof.body.subject.hostID !== host ||
-    proof.body.subject.serviceID !== service ||
-    proof.body.scope !== `host:${host}` ||
-    grant.hostID !== host ||
-    grant.enrollKeyID !== keyID(pinned) ||
-    grant.serviceID !== service ||
     (input.expectedServiceID !== undefined && input.expectedServiceID !== service) ||
-    !Buffer.from(publicBytes(readKey(grant.homePublicKey))).equals(Buffer.from(publicBytes(home.publicKey))) ||
-    new Set(cuts).size !== cuts.length ||
-    cuts.some((cut, index) => cut !== grant.notNarrowableBy[index]) ||
-    proof.body.crit.some((feature) => feature !== "notNarrowableBy")
+    !Buffer.from(publicBytes(readKey(grant.homePublicKey))).equals(Buffer.from(publicBytes(home.publicKey)))
   )
     throw new IdentityError("Home grant does not bind this local principal")
   return {
@@ -292,6 +303,6 @@ function signingBytes(body: RecordBody): Uint8Array {
   return encoder.encode(`${recordDomain}\0${InterlinkNetworkCodec.canonical(body)}`)
 }
 
-function isBytes(value: string): boolean {
+export function isBytes(value: string): boolean {
   return /^[A-Za-z0-9_-]+$/.test(value) && Buffer.from(value, "base64url").toString("base64url") === value
 }

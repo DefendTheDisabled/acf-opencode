@@ -28,6 +28,7 @@ import type {
   InputResult,
   Item,
   ItemReply,
+  LabelSnapshot,
   LocalPeerEvent,
   NoticePayload,
   Offer,
@@ -367,6 +368,18 @@ const fLocalOwn = {
   admission: fPair.origin,
   profile: "local-1a-v1",
 } satisfies OwnHomeIdentity
+const fLabels = {
+  device: { value: "Fixture device", source: "host-profile", revision: "1" },
+  server: { value: "Fixture server", source: "home-grant", revision: "1" },
+  contextAlias: "Fixture local",
+  ownContext: true,
+} satisfies LabelSnapshot
+const fUnknownLabels = {
+  device: { value: null, source: "unknown", revision: null },
+  server: { value: null, source: "unknown", revision: null },
+  contextAlias: "unknown context",
+  ownContext: false,
+} satisfies LabelSnapshot
 const fSetupFailure = {
   cause: "store-busy",
   observation: "host registry was busy at startup",
@@ -422,6 +435,12 @@ const fUnconfirmedCancel = {
 
 // Every negative is used below, so noUnusedLocals cannot masquerade as its type error.
 // Keep each bad literal on one line so its expected diagnostic stays anchored.
+// prettier-ignore
+// @ts-expect-error an unverified peer header is not a verified label source
+const badLabelSource:LabelSnapshot = {...fLabels,device:{...fLabels.device,source:"peer-header"}}
+// prettier-ignore
+// @ts-expect-error an own-context claim is a local policy boolean, not peer text
+const badLabelContext:LabelSnapshot = {...fLabels,ownContext:"same user"}
 // prettier-ignore
 // @ts-expect-error verification proofs are N-private, not part of the local K facade
 const badMemberPrivateProof:AuthenticatedMember = {...fMember,verifiedHome:{role:"home"}}
@@ -535,6 +554,8 @@ const badOwnEndEvent:LocalPeerEvent = {type:"own-home-ended",serviceID:fA,contex
 const badDispatchResult:DispatchOpenResult = {type:"off"}
 
 export const negativeTypeBodies = [
+  badLabelSource,
+  badLabelContext,
   badMemberPrivateProof,
   badUnconfirmedOrigin,
   badUnconfirmedCreated,
@@ -631,6 +652,8 @@ export const fixtureBodies = [
   { name: "own-revoked", body: fRevoked },
   { name: "query-local-unknown", body: { type: "unknown", observation: "response lost" } satisfies QueryObservation },
   { name: "local-authenticated-member", body: fMember },
+  { name: "local-label-snapshot", body: fLabels },
+  { name: "local-label-unknown", body: fUnknownLabels },
 ]
 
 // Concrete exports are test inputs, not an independent decision cache.

@@ -1,0 +1,272 @@
+// ACF: CP-ocp-114 (Linux x64 ext4 identity, close-on-exec guards and directory-fsynced publication).
+export * as InterlinkNetworkStorePosix from "./store.posix.js"
+
+import { dlopen, read } from "bun:ffi"
+import { randomUUID } from "node:crypto"
+import { basename, dirname, isAbsolute, normalize } from "node:path"
+import { BackendError } from "./store.js"
+import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
+
+const create = 0o100
+const exclusive = 0o200
+const directory = 0o200000
+const nofollow = 0o400000
+const cloexec = 0o2000000
+
+export function make(controls: BackendControls = {}): Backend {
+  if (process.platform !== "linux" || process.arch !== "x64") throw new BackendError("runtime", "unsupported")
+  const library = dlopen("libc.so.6", {
+    open: { args: ["ptr", "i32", "u32"], returns: "i32" },
+    openat: { args: ["i32", "ptr", "i32", "u32"], returns: "i32" },
+    close: { args: ["i32"], returns: "i32" },
+    read: { args: ["i32", "ptr", "u64"], returns: "i64" },
+    write: { args: ["i32", "ptr", "u64"], returns: "i64" },
+    readlink: { args: ["ptr", "ptr", "u64"], returns: "i64" },
+    fsync: { args: ["i32"], returns: "i32" },
+    flock: { args: ["i32", "i32"], returns: "i32" },
+    fcntl: { args: ["i32", "i32"], returns: "i32" },
+    mkdir: { args: ["ptr", "u32"], returns: "i32" },
+    renameat2: { args: ["i32", "ptr", "i32", "ptr", "u32"], returns: "i32" },
+    unlinkat: { args: ["i32", "ptr", "i32"], returns: "i32" },
+    statx: { args: ["i32", "ptr", "i32", "u32", "ptr"], returns: "i32" },
+    fstatfs: { args: ["i32", "ptr"], returns: "i32" },
+    ioctl: { args: ["i32", "u64", "ptr"], returns: "i32" },
+    flistxattr: { args: ["i32", "ptr", "u64"], returns: "i64" },
+    geteuid: { args: [], returns: "u32" },
+    __errno_location: { args: [], returns: "ptr" },
+  })
+  const native = library.symbols
+  const directories = new Map<string, { fd: number; canonical: string }>()
+  const errno = () => {
+    const pointer = native.__errno_location()
+    if (pointer === null) throw new BackendError("errno", "unavailable")
+    return read.i32(pointer)
+  }
+  const fail = (operation: string, phase: "before" | "uncertain" = "before") =>
+    new BackendError(operation, errno(), phase)
+  const bytes = (value: string) => {
+    if (!value.isWellFormed() || value.includes("\0")) throw new BackendError("path", "invalid")
+    return Buffer.from(`${value}\0`)
+  }
+  const pathBytes = (value: string) => {
+    if (!isAbsolute(value)) throw new BackendError("path", "relative")
+    return bytes(value)
+  }
+  const close = (fd: number) => {
+    // Linux releases the descriptor even when close returns EINTR: never retry a potentially reused number.
+    if (native.close(fd) !== 0) {
+      const code = errno()
+      if (code !== 4) throw new BackendError("close", code)
+    }
+  }
+  const stat = (fd: number) => {
+    const value = Buffer.alloc(256)
+    if (native.statx(fd, bytes(""), 0x1000, 0xfff, value) !== 0) throw fail("statx")
+    return value
+  }
+  const canonical = (fd: number) => {
+    const value = Buffer.alloc(4096)
+    const count = native.readlink(bytes(`/proc/self/fd/${fd}`), value, BigInt(value.byteLength))
+    if (count < 0n) throw fail("canonical-path")
+    if (count === 0n || count >= BigInt(value.byteLength)) throw new BackendError("canonical-path", "size")
+    const result = new TextDecoder("utf-8", { fatal: true }).decode(value.subarray(0, Number(count)))
+    if (!isAbsolute(result) || result.endsWith(" (deleted)")) throw new BackendError("canonical-path", "unavailable")
+    return result
+  }
+  const noninherited = (fd: number) => {
+    const flags = native.fcntl(fd, 1)
+    if (flags < 0) throw fail("descriptor-flags")
+    if ((flags & 1) === 0) throw new BackendError("descriptor-flags", "inherited")
+  }
+  const privateFD = (fd: number, dir: boolean) => {
+    noninherited(fd)
+    const value = stat(fd)
+    const mode = value.readUInt16LE(28)
+    if (
+      value.readUInt32LE(20) !== native.geteuid() ||
+      (mode & 0o170000) !== (dir ? 0o40000 : 0o100000) ||
+      (mode & 0o7777) !== (dir ? 0o700 : 0o600) ||
+      (!dir && value.readUInt32LE(16) !== 1)
+    )
+      throw new BackendError("permissions", "owner-mode-kind-or-links")
+    const length = native.flistxattr(fd, null, 0n)
+    if (length < 0n) throw fail("acl-readback")
+    if (length > 65536n) throw new BackendError("acl-readback", "size")
+    if (length > 0n) {
+      const names = Buffer.alloc(Number(length))
+      if (native.flistxattr(fd, names, length) !== length) throw fail("acl-readback")
+      if (
+        names
+          .toString()
+          .split("\0")
+          .some((name) => name === "system.posix_acl_access" || name === "system.posix_acl_default")
+      )
+        throw new BackendError("acl-readback", "extended-acl")
+    }
+    return value
+  }
+  const identity = (fd: number): BoundObject => {
+    noninherited(fd)
+    const value = stat(fd)
+    const filesystem = Buffer.alloc(128)
+    if (native.fstatfs(fd, filesystem) !== 0) throw fail("filesystem")
+    if (filesystem.readBigInt64LE(0) !== 0xef53n || (value.readUInt32LE(0) & 0x800) === 0)
+      throw new BackendError("binding", "unsupported-filesystem-or-birth")
+    if ((value.readUInt16LE(28) & 0o170000) !== 0o40000) throw new BackendError("binding", "not-directory")
+    const generation = new Uint32Array(2)
+    if (native.ioctl(fd, 0x80087601n, generation) !== 0) throw fail("inode-generation")
+    return {
+      canonicalPath: canonical(fd),
+      platformObjectIdentity: {
+        platform: "linux",
+        filesystem: `${filesystem.readUInt32LE(56).toString(16).padStart(8, "0")}${filesystem.readUInt32LE(60).toString(16).padStart(8, "0")}`,
+        inode: value.readBigUInt64LE(32).toString(),
+        generation: generation[0].toString(),
+        birth: `${value.readBigInt64LE(80)}:${value.readUInt32LE(88)}`,
+      },
+    }
+  }
+  const parent = (path: string) => {
+    pathBytes(path)
+    const held = directories.get(normalize(dirname(path)))
+    if (!held || canonical(held.fd) !== held.canonical) throw new BackendError("private-parent", "unavailable-or-moved")
+    const name = basename(path)
+    if (!name || name === "." || name === "..") throw new BackendError("private-path", "invalid")
+    return { fd: held.fd, name }
+  }
+  const openPrivate = (path: string, flags: number) => {
+    const target = parent(path)
+    const fd = native.openat(target.fd, bytes(target.name), flags | cloexec | nofollow, 0o600)
+    if (fd < 0) throw fail("open")
+    try {
+      privateFD(fd, false)
+      return fd
+    } catch (cause) {
+      close(fd)
+      throw cause
+    }
+  }
+
+  return {
+    close() {
+      for (const held of directories.values()) close(held.fd)
+      directories.clear()
+    },
+    canonical(path) {
+      const fd = native.open(pathBytes(path), directory | cloexec, 0)
+      if (fd < 0) throw fail("binding-open")
+      try {
+        return identity(fd)
+      } finally {
+        close(fd)
+      }
+    },
+    directory(path, make) {
+      if (make && native.mkdir(pathBytes(path), 0o700) !== 0) {
+        const code = errno()
+        if (code !== 17) throw new BackendError("mkdir", code)
+      }
+      const fd = native.open(pathBytes(path), directory | cloexec | nofollow, 0)
+      if (fd < 0) throw fail("directory-open")
+      try {
+        privateFD(fd, true)
+        const bound = identity(fd)
+        const previous = directories.get(normalize(path))
+        if (previous) close(previous.fd)
+        directories.set(normalize(path), { fd, canonical: bound.canonicalPath })
+      } catch (cause) {
+        close(fd)
+        throw cause
+      }
+    },
+    read(path, maxBytes) {
+      controls.cut?.("before-read")
+      const fd = openPrivate(path, 0)
+      try {
+        const size = stat(fd).readBigUInt64LE(40)
+        if (size > BigInt(maxBytes)) throw new BackendError("read", "oversize")
+        const value = Buffer.alloc(Number(size) + 1)
+        let offset = 0
+        while (offset < value.byteLength) {
+          const count = native.read(fd, value.subarray(offset), BigInt(value.byteLength - offset))
+          if (count < 0n) {
+            const code = errno()
+            if (code === 4) continue
+            throw new BackendError("read", code)
+          }
+          if (count === 0n) break
+          offset += Number(count)
+        }
+        if (BigInt(offset) !== size) throw new BackendError("read", "changed-size")
+        controls.cut?.("after-read")
+        return value.subarray(0, offset)
+      } finally {
+        close(fd)
+      }
+    },
+    write(path, value, replace) {
+      const target = parent(path)
+      const temp = `${target.name}.tmp.${randomUUID()}`
+      let created = false
+      try {
+        const fd = native.openat(target.fd, bytes(temp), 1 | create | exclusive | cloexec | nofollow, 0o600)
+        if (fd < 0) throw fail("temp-open")
+        created = true
+        try {
+          privateFD(fd, false)
+          let offset = 0
+          while (offset < value.byteLength) {
+            const count = native.write(fd, value.subarray(offset), BigInt(value.byteLength - offset))
+            if (count < 0n) {
+              const code = errno()
+              if (code === 4) continue
+              throw new BackendError("write", code)
+            }
+            if (count === 0n) throw new BackendError("write", "no-progress")
+            offset += Number(count)
+          }
+          if (native.fsync(fd) !== 0) throw fail("flush")
+        } finally {
+          close(fd)
+        }
+        controls.cut?.("before-replace")
+        if (native.renameat2(target.fd, bytes(temp), target.fd, bytes(target.name), replace ? 0 : 1) !== 0) {
+          const code = errno()
+          throw new BackendError("replace", code, !replace && code === 17 ? "before" : "uncertain")
+        }
+        try {
+          controls.cut?.("after-replace")
+          if (native.fsync(target.fd) !== 0) throw fail("directory-flush", "uncertain")
+        } catch (cause) {
+          if (cause instanceof BackendError) throw cause
+          throw new BackendError("replace", "post-publication", "uncertain")
+        }
+      } catch (cause) {
+        // Only this call's unreferenced unique temp, best effort; crashes may still leave ignored private orphans.
+        if (created) native.unlinkat(target.fd, bytes(temp), 0)
+        throw cause
+      }
+    },
+    lock(path): Release | null {
+      const fd = openPrivate(path, 2 | create)
+      if (native.flock(fd, 2 | 4) !== 0) {
+        const code = errno()
+        close(fd)
+        if (code === 11) return null
+        throw new BackendError("lock", code)
+      }
+      try {
+        controls.cut?.("lock-acquired")
+      } catch (cause) {
+        close(fd)
+        throw cause
+      }
+      let released = false
+      return () => {
+        if (released) return
+        close(fd)
+        released = true
+      }
+    },
+  }
+}

@@ -1,0 +1,1241 @@
+// ACF: CP-ocp-114 (one private registry, native guards and folder-only binding).
+export * as InterlinkNetworkStore from "./store.js"
+
+import { Effect, Exit, Schema } from "effect"
+import { createHash, createPrivateKey, KeyObject } from "node:crypto"
+import { isAbsolute, join, relative, sep } from "node:path"
+import { InterlinkNetworkCodec } from "./codec.js"
+import { InterlinkNetworkFormat } from "./format.js"
+import { InterlinkNetworkIdentity } from "./identity.js"
+import type {
+  Busy,
+  ContextID,
+  Ended,
+  EnrollmentFact,
+  HostID,
+  LabelSnapshot,
+  OpaqueLocalRegistryView,
+  OwnHomeIdentity,
+  DispatchOpenResult,
+  PeerSetupFailure,
+  RegisteredContact,
+  ServiceID,
+  ValidatedSnapshot,
+  Validity,
+} from "./contract.js"
+
+export type BoundObject = {
+  canonicalPath: string
+  platformObjectIdentity:
+    | { platform: "win32"; volume: string; fileID: string; birth: string }
+    | { platform: "linux"; filesystem: string; inode: string; generation: string; birth: string }
+}
+export type HomeBinding = { home: BoundObject; data: BoundObject; state: BoundObject }
+export type Release = () => void
+export type StoreCut =
+  | "before-read"
+  | "after-read"
+  | "before-replace"
+  | "after-replace"
+  | "lock-acquired"
+  | "guard-acquired"
+  | "guard-tracked"
+  | "snapshot-ready"
+  | "validity-return"
+export type BackendControls = { readonly cut?: (name: StoreCut) => void }
+
+/** Native errors contain an operation/code, never key bytes. Uncertain replacement is never assumed rolled back. */
+export class BackendError extends Error {
+  constructor(
+    readonly operation: string,
+    readonly code: number | string,
+    readonly phase: "before" | "uncertain" = "before",
+  ) {
+    super(`Private store ${operation} failed (${code})`)
+  }
+}
+
+export interface Backend {
+  canonical(path: string): BoundObject
+  directory(path: string, create: boolean): void
+  read(path: string, maxBytes: number): Uint8Array
+  write(path: string, bytes: Uint8Array, replace: boolean): void
+  lock(path: string): Release | null
+  close(): void
+}
+
+export const MAX_REGISTRY_BYTES = 8 * 1024 * 1024
+const registryName = "registry.json"
+const scalar = InterlinkNetworkCodec.Scalars
+const map = Schema.Record(Schema.String, Schema.Unknown)
+const envelope = Schema.Struct({
+  formatMajor: Schema.Literal(1),
+  formatMinor: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  generation: scalar.revision,
+  activeProfileID: scalar.host,
+  profiles: map,
+  bindings: map,
+  keys: map,
+})
+export type Registry = typeof envelope.Type & Record<string, unknown>
+const localShape = Schema.Struct({
+  profile: Schema.Literal("local-1a-v1"),
+  hostID: scalar.host,
+  state: Schema.Literals(["active", "retired"]),
+  enroll: Schema.Struct({
+    keyID: scalar.text,
+    publicKey: Schema.Unknown,
+    certificate: Schema.optionalKey(Schema.Unknown),
+  }),
+  certificates: Schema.optionalKey(Schema.Unknown),
+  homeGrants: Schema.mutable(Schema.Array(scalar.record)),
+  selected: Schema.Record(Schema.String, scalar.text),
+  records: map,
+  addresses: Schema.Record(Schema.String, scalar.record),
+  counters: Schema.Record(Schema.String, scalar.revision),
+  issuedHashes: Schema.mutable(Schema.Array(scalar.record)),
+  endRecordIDs: Schema.mutable(Schema.Array(scalar.record)),
+  requiredFeatures: Schema.mutable(Schema.Array(scalar.label)),
+})
+type LoadedProfile = typeof localShape.Type
+export type LocalProfile = Omit<LoadedProfile, "enroll" | "certificates"> & {
+  enroll: LoadedProfile["enroll"] & { certificate: string }
+  certificates: Record<string, string>
+}
+const windowsObject = Schema.Struct({
+  platform: Schema.Literal("win32"),
+  volume: scalar.text,
+  fileID: scalar.text,
+  birth: scalar.text,
+})
+const linuxObject = Schema.Struct({
+  platform: Schema.Literal("linux"),
+  filesystem: scalar.text,
+  inode: scalar.text,
+  generation: scalar.text,
+  birth: scalar.text,
+})
+const boundObject = Schema.Struct({
+  canonicalPath: Schema.String,
+  platformObjectIdentity: Schema.Union([windowsObject, linuxObject]),
+})
+const bindingShape = Schema.Struct({ home: boundObject, data: boundObject, state: boundObject })
+const keyReference = Schema.Struct({
+  relativeFile: scalar.text,
+  publicKey: Schema.Unknown,
+  kind: Schema.Literals(["online-pkcs8", "sealed-root"]),
+})
+export type FolderPaths = { home: string; data: string; state: string }
+export type Reference = {
+  format: 1
+  homeRoot: string
+  vault: string
+  bindingID: string
+  serviceID: ServiceID
+  homeGrantID: string
+  profileID: HostID
+}
+export type LeaseHolder = { kind: "helper" | "service"; pid: number; birth: string; executable: string }
+export type HomeLease = { readonly home: BoundObject; readonly holder: LeaseHolder; readonly release: Release }
+type HeldLease = { home: BoundObject; released: boolean }
+
+export class StoreError extends Error {
+  constructor(
+    override readonly cause: "vault" | "home-mismatch" | "identity" | "attach",
+    message: string,
+  ) {
+    super(message)
+  }
+}
+export class PublicationUnconfirmed extends Error {
+  constructor(
+    readonly visibleGeneration: string | null,
+    readonly attemptedGeneration: string,
+  ) {
+    super("publication observed, durability unconfirmed")
+  }
+}
+const busy = (observation: string): Busy => ({ type: "busy", observation })
+
+function decodeRegistry(value: unknown): Registry {
+  const raw = Schema.decodeUnknownSync(map)(value)
+  // Preserve unknown envelope/inactive-profile data. Interpret only known fields; never reconstruct a lossy writer.
+  return Object.assign(raw, Schema.decodeUnknownSync(envelope)(raw))
+}
+function localProfile(registry: Registry, id: HostID): LoadedProfile {
+  const value = Schema.decodeUnknownSync(localShape, { onExcessProperty: "error" })(registry.profiles[id])
+  if (
+    value.hostID !== id ||
+    value.enroll.keyID !== InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(value.enroll.publicKey))
+  )
+    throw new StoreError("identity", "Local profile does not bind its enroll key")
+  if (InterlinkNetworkIdentity.hostID(InterlinkNetworkIdentity.readKey(value.enroll.publicKey)) !== id)
+    throw new StoreError("identity", "Local profile does not bind its HostID")
+  checkIndexes(value)
+  return value
+}
+function checkIndexes(profile: LoadedProfile): void {
+  const ends = new Set(profile.endRecordIDs),
+    grants = new Set(profile.homeGrants)
+  const grantIDs = new Set<string>()
+  if (ends.size && !grants.size) throw new StoreError("identity", "Terminal authority requires retained home grants")
+  if (ends.size !== profile.endRecordIDs.length || grants.size !== profile.homeGrants.length)
+    throw new StoreError("identity", "The local authority indexes contain duplicate record IDs")
+  for (const id of [...ends, ...grants]) {
+    const raw = profile.records[id]
+    if (
+      !isObject(raw) ||
+      !isObject(raw.body) ||
+      (ends.has(id)
+        ? raw.body.type !== "home-revoke" && raw.body.type !== "profile-end"
+        : raw.body.type !== "home-grant")
+    )
+      throw new StoreError("identity", "An authority index does not name its retained record")
+    if (grants.has(id)) {
+      if (!isObject(raw.body.data) || typeof raw.body.data.grantID !== "string" || grantIDs.has(raw.body.data.grantID))
+        throw new StoreError("identity", "Home grant IDs are unique and never reissued")
+      grantIDs.add(raw.body.data.grantID)
+    }
+  }
+  for (const id of Object.keys(profile.records)) {
+    const raw = profile.records[id]
+    if (!isObject(raw) || !isObject(raw.body)) continue
+    if (
+      ((raw.body.type === "home-revoke" || raw.body.type === "profile-end") && !ends.has(id)) ||
+      (raw.body.type === "home-grant" && !grants.has(id))
+    )
+      throw new StoreError("identity", "A retained authority record is missing from its index")
+  }
+}
+/** issuedHashes/end indexes contain RecordIDs; reserve their grants, never reinterpret a RecordID as a GrantID. */
+function issuedGrants(profile: LoadedProfile): Set<string> {
+  const result = new Set<string>()
+  for (const id of new Set([...profile.homeGrants, ...profile.issuedHashes, ...profile.endRecordIDs])) {
+    const raw = profile.records[id]
+    if (!isObject(raw) || !isObject(raw.body) || !isObject(raw.body.data)) continue
+    const data = raw.body.data
+    if (raw.body.type === "home-grant" && typeof data.grantID === "string") result.add(data.grantID)
+    if (raw.body.type === "home-revoke" && typeof data.homeGrantID === "string") result.add(data.homeGrantID)
+    if (raw.body.type === "profile-end" && Array.isArray(data.homeGrantIDs))
+      for (const grantID of data.homeGrantIDs) if (typeof grantID === "string") result.add(grantID)
+  }
+  return result
+}
+function preserveMap(previous: Record<string, unknown>, next: Record<string, unknown>, component: string): void {
+  for (const id of Object.keys(previous))
+    if (!Object.hasOwn(next, id) || !same(previous[id], next[id]))
+      throw new StoreError("vault", `Prior ${component} must be retained unchanged`)
+}
+function preserveIDs(previous: readonly string[], next: readonly string[]): void {
+  const retained = new Set(next)
+  if (previous.some((id) => !retained.has(id))) throw new StoreError("vault", "Signed history indexes are append-only")
+}
+function certificate(value: string): Uint8Array {
+  if (
+    value.length > Math.ceil((InterlinkNetworkIdentity.MAX_CERTIFICATE_BYTES * 4) / 3) ||
+    !InterlinkNetworkIdentity.isBytes(value)
+  )
+    throw new StoreError("identity", "Invalid or oversized certificate encoding")
+  const bytes = Buffer.from(value, "base64url")
+  if (bytes.byteLength > InterlinkNetworkIdentity.MAX_CERTIFICATE_BYTES)
+    throw new StoreError("identity", "Oversized certificate")
+  return bytes
+}
+function same(left: unknown, right: unknown): boolean {
+  return InterlinkNetworkCodec.canonical(left) === InterlinkNetworkCodec.canonical(right)
+}
+function outside(vault: string, root: string): boolean {
+  const part = relative(root, vault)
+  return part === ".." || part.startsWith(`..${sep}`) || isAbsolute(part)
+}
+
+/** Explicit vault path only; platform preparation happens before any K transaction or private-key access. */
+export async function open(
+  path: string,
+  options: { create?: boolean; controls?: BackendControls } = {},
+): Promise<Vault> {
+  if (typeof Bun === "undefined" || process.arch !== "x64" || !isAbsolute(path))
+    throw new StoreError("vault", "Unsupported runtime or vault path")
+  const backend =
+    process.platform === "win32"
+      ? (await import("./store.win32.js")).InterlinkNetworkStoreWin32.make(options.controls)
+      : process.platform === "linux"
+        ? (await import("./store.posix.js")).InterlinkNetworkStorePosix.make(options.controls)
+        : null
+  if (!backend) throw new StoreError("vault", "Unsupported private-store platform")
+  try {
+    backend.directory(path, options.create === true)
+    const root = backend.canonical(path).canonicalPath
+    backend.directory(root, false)
+    backend.directory(join(root, "keys"), options.create === true)
+    backend.directory(join(root, "leases"), options.create === true)
+    return new Vault(root, backend, options.controls)
+  } catch (cause) {
+    backend.close()
+    throw cause
+  }
+}
+
+export class Vault {
+  private readonly leases = new Map<HomeLease, HeldLease>()
+  private readonly guards = new Set<Release>()
+  private closed = false
+  constructor(
+    readonly path: string,
+    private readonly backend: Backend,
+    private readonly controls: BackendControls = {},
+  ) {}
+
+  close(): void {
+    if (this.closed) return
+    if (this.guards.size) throw new StoreError("vault", "A validated read still owns the registry guard")
+    for (const lease of this.leases.keys()) lease.release()
+    this.backend.close()
+    this.closed = true
+  }
+  bind(paths: FolderPaths): HomeBinding {
+    const result = {
+      home: this.backend.canonical(paths.home),
+      data: this.backend.canonical(paths.data),
+      state: this.backend.canonical(paths.state),
+    }
+    if (Object.values(result).some((folder) => !outside(this.path, folder.canonicalPath)))
+      throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
+    return result
+  }
+  lease(homeRoot: string, holder: LeaseHolder): HomeLease | Busy {
+    if (this.closed) throw new StoreError("vault", "The private store is closed")
+    const home = this.backend.canonical(homeRoot)
+    const name = createHash("sha256")
+      .update("opencode-interlink-home-lease-v1\0")
+      .update(home.canonicalPath)
+      .digest("hex")
+    const releaseHandle = this.backend.lock(join(this.path, "leases", `${name}.lock`))
+    if (!releaseHandle) return busy("The enrolled home lease is held by another start or helper")
+    const held: HeldLease = { home: structuredClone(home), released: false }
+    const lease: HomeLease = Object.freeze({
+      home: structuredClone(home),
+      holder: Object.freeze({ ...holder }),
+      release: () => {
+        if (held.released) return
+        releaseHandle()
+        held.released = true
+        this.leases.delete(lease)
+      },
+    })
+    this.leases.set(lease, held)
+    try {
+      // Diagnostic metadata is not ownership authority; the lock is never renamed or deleted.
+      this.backend.write(
+        join(this.path, "leases", `${name}.json`),
+        new TextEncoder().encode(InterlinkNetworkCodec.canonical({ ...holder, home: home.canonicalPath })),
+        true,
+      )
+    } catch (cause) {
+      lease.release()
+      throw cause
+    }
+    return lease
+  }
+  private requireLease(lease: HomeLease): void {
+    const held = this.leases.get(lease)
+    if (!held || held.released || !same(held.home, this.backend.canonical(held.home.canonicalPath)))
+      throw new StoreError("home-mismatch", "The commissioned home lease is unavailable or its folder changed")
+  }
+  private guard(): Release | null {
+    if (this.closed) throw new StoreError("vault", "The private store is closed")
+    const native = this.backend.lock(join(this.path, "registry.lock"))
+    if (!native) return null
+    try {
+      this.controls.cut?.("guard-acquired")
+    } catch (cause) {
+      native()
+      throw cause
+    }
+    let released = false
+    const release = () => {
+      if (released) return
+      native()
+      released = true
+      this.guards.delete(release)
+    }
+    try {
+      this.guards.add(release)
+      this.controls.cut?.("guard-tracked")
+      return release
+    } catch (cause) {
+      release()
+      throw cause
+    }
+  }
+  private readHeld(): Registry {
+    this.backend.directory(this.path, false)
+    return decodeRegistry(
+      InterlinkNetworkCodec.parse(
+        this.backend.read(join(this.path, registryName), MAX_REGISTRY_BYTES),
+        MAX_REGISTRY_BYTES,
+      ),
+    )
+  }
+  /** Strict helper/setup read: only NB contention is Busy; unreadable/unverified bytes throw a vault fault. */
+  read(): { registry: Registry; release: Release } | Busy {
+    const release = this.guard()
+    if (!release) return busy("The host registry is busy")
+    try {
+      return { registry: this.readHeld(), release }
+    } catch (cause) {
+      release()
+      throw new StoreError(
+        "vault",
+        cause instanceof BackendError ? cause.message : "The current host registry could not be verified",
+      )
+    }
+  }
+  publish(
+    lease: HomeLease,
+    expected: string | null,
+    candidate: unknown,
+  ): { type: "published"; generation: string } | { type: "stale"; generation: string | null } | Busy {
+    this.requireLease(lease)
+    if (lease.holder.kind !== "helper")
+      throw new StoreError("vault", "Membership and certificate publication requires a stopped helper")
+    const release = this.guard()
+    if (!release) return busy("The host registry is busy")
+    try {
+      let previous: Registry | null = null
+      try {
+        previous = this.readHeld()
+      } catch (cause) {
+        if (!(expected === null && cause instanceof BackendError && cause.code === 2)) throw cause
+      }
+      if ((previous?.generation ?? null) !== expected)
+        return { type: "stale", generation: previous?.generation ?? null }
+      const next = decodeRegistry(candidate)
+      if (next.generation !== (BigInt(expected ?? "0") + 1n).toString())
+        throw new StoreError("vault", "Registry generation must advance once")
+      if (next.formatMinor !== 0) throw new StoreError("vault", "Unsupported registry format is read-only")
+      const active = localProfile(next, next.activeProfileID)
+      Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.String))(active.certificates)
+      if (typeof active.enroll.certificate !== "string")
+        throw new StoreError("vault", "The stored enroll certificate must be encoded bytes")
+      if (active.requiredFeatures.length || active.state !== "active")
+        throw new StoreError("vault", "Unsupported active profile is read-only")
+      const old = previous ? localProfile(previous, previous.activeProfileID) : null
+      const reserved = old ? issuedGrants(old) : null
+      if (previous && old && reserved) {
+        if (
+          previous.formatMinor !== 0 ||
+          old.state !== "active" ||
+          old.requiredFeatures.length ||
+          previous.activeProfileID !== next.activeProfileID
+        )
+          throw new StoreError("vault", "Unsupported active profile or cutover is read-only")
+        for (const [id, profile] of Object.entries(previous.profiles)) {
+          if (id !== previous.activeProfileID && !same(profile, next.profiles[id]))
+            throw new StoreError("vault", "Inactive profiles must be preserved without interpretation")
+        }
+        const known = new Set([
+          "formatMajor",
+          "formatMinor",
+          "generation",
+          "activeProfileID",
+          "profiles",
+          "bindings",
+          "keys",
+        ])
+        for (const key of Object.keys(previous))
+          if (!known.has(key) && (!Object.hasOwn(next, key) || !same(previous[key], next[key])))
+            throw new StoreError("vault", "Unknown envelope fields must be preserved without interpretation")
+        preserveMap(previous.bindings, next.bindings, "folder bindings")
+        preserveMap(previous.keys, next.keys, "write-once key references")
+        preserveMap(old.records, active.records, "signed records")
+        preserveIDs(old.homeGrants, active.homeGrants)
+        preserveIDs(old.endRecordIDs, active.endRecordIDs)
+        preserveIDs(old.issuedHashes, active.issuedHashes)
+        for (const id of active.homeGrants) {
+          const raw = active.records[id]
+          if (
+            !Object.hasOwn(old.records, id) &&
+            isObject(raw) &&
+            isObject(raw.body) &&
+            isObject(raw.body.data) &&
+            typeof raw.body.data.grantID === "string" &&
+            reserved.has(raw.body.data.grantID)
+          )
+            throw new StoreError("vault", "A previously issued or ended grant ID cannot be reissued")
+        }
+        for (const service of Object.keys(old.selected))
+          if (!Object.hasOwn(active.selected, service))
+            throw new StoreError("vault", "The current-or-last home selection is retained for terminal readers")
+      }
+      for (const [service, id] of Object.entries(active.selected)) {
+        const selected = grant(active, id, service)
+        if (!Object.hasOwn(next.bindings, selected.grant.bindingID))
+          throw new StoreError("vault", "A selected grant requires its retained folder binding")
+        if (old && reserved) {
+          if (old.selected[service] !== id && reserved.has(id))
+            throw new StoreError("vault", "A home selection may advance only to a fresh grant")
+        }
+      }
+      // Append-only authority must be readable before it becomes permanent. Reuse the reader, not a second validator.
+      const pinned = InterlinkNetworkIdentity.readKey(active.enroll.publicKey)
+      const now = Date.now()
+      const previousEnds = new Set(old?.endRecordIDs ?? [])
+      const newEnds = active.endRecordIDs.filter((id) => !previousEnds.has(id))
+      for (const id of active.homeGrants) {
+        const home = InterlinkNetworkIdentity.verifyLocalGrant(active.records[id], pinned)
+        if (home.proof.id !== id || home.hostID !== active.hostID)
+          throw new StoreError("vault", "A retained home grant does not bind its profile and index")
+        const context: ContextID = `host:${active.hostID}`
+        const admission = InterlinkNetworkIdentity.admissionID(context, home.serviceID, home.grant.grantID, null)
+        ended(active, home, admission, now)
+        // An earlier known end must not hide a newly appended malformed end from the write check.
+        for (const endID of newEnds) ended({ ...active, endRecordIDs: [endID] }, home, admission, now)
+      }
+      for (const raw of Object.values(next.bindings)) {
+        const binding = InterlinkNetworkCodec.body(bindingShape, raw)
+        if ([binding.home, binding.data, binding.state].some((folder) => !outside(this.path, folder.canonicalPath)))
+          throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
+      }
+      const encoded = new TextEncoder().encode(InterlinkNetworkCodec.canonical(next))
+      if (encoded.byteLength > MAX_REGISTRY_BYTES)
+        throw new StoreError("vault", "The new registry exceeds its byte bound")
+      try {
+        this.backend.write(join(this.path, registryName), encoded, true)
+      } catch (cause) {
+        if (!(cause instanceof BackendError) || cause.phase !== "uncertain") throw cause
+        let visible: string | null = null
+        try {
+          visible = this.readHeld().generation
+        } catch {
+          /* Unknown is not the attempted generation by guess. */
+        }
+        throw new PublicationUnconfirmed(visible, next.generation)
+      }
+      return { type: "published", generation: next.generation }
+    } finally {
+      release()
+    }
+  }
+  writeKey(
+    lease: HomeLease,
+    paths: FolderPaths,
+    key: KeyObject,
+  ):
+    | {
+        keyID: string
+        reference: { relativeFile: string; publicKey: InterlinkNetworkIdentity.PublicKey; kind: "online-pkcs8" }
+      }
+    | Busy {
+    this.requireLease(lease)
+    const binding = this.bind(paths)
+    if (!same(binding.home, this.leases.get(lease)?.home))
+      throw new StoreError("home-mismatch", "The key target is not the leased home")
+    if (lease.holder.kind !== "helper" || key.type !== "private" || key.asymmetricKeyType !== "ed25519")
+      throw new StoreError("identity", "Only a stopped helper writes a new Ed25519 private key")
+    const release = this.guard()
+    if (!release) return busy("The host registry is busy")
+    try {
+      const keyID = InterlinkNetworkIdentity.keyID(key)
+      const relativeFile = `keys/${keyID}.pk8`
+      const encoded = key.export({ format: "der", type: "pkcs8" })
+      try {
+        this.backend.write(join(this.path, relativeFile), encoded, false)
+      } finally {
+        encoded.fill(0)
+      }
+      return { keyID, reference: { relativeFile, publicKey: InterlinkNetworkIdentity.key(key), kind: "online-pkcs8" } }
+    } finally {
+      release()
+    }
+  }
+
+  private keyHeld(registry: Registry, id: string, expected: unknown): KeyObject {
+    const publicKey = InterlinkNetworkIdentity.key(InterlinkNetworkIdentity.readKey(expected))
+    const stored = InterlinkNetworkCodec.body(keyReference, registry.keys[id])
+    if (
+      stored.kind !== "online-pkcs8" ||
+      stored.relativeFile !== `keys/${id}.pk8` ||
+      !same(stored.publicKey, publicKey)
+    )
+      throw new StoreError("identity", "The private key reference does not bind its expected public key")
+    this.backend.directory(join(this.path, "keys"), false)
+    const bytes = this.backend.read(join(this.path, stored.relativeFile), 4096)
+    try {
+      const input = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      const key = createPrivateKey({ key: input, format: "der", type: "pkcs8" })
+      const canonical = key.export({ format: "der", type: "pkcs8" })
+      try {
+        if (
+          key.asymmetricKeyType !== "ed25519" ||
+          !input.equals(canonical) ||
+          !same(InterlinkNetworkIdentity.key(key), publicKey)
+        )
+          throw new StoreError("identity", "The private key does not match its expected public key")
+      } finally {
+        canonical.fill(0)
+      }
+      return key
+    } finally {
+      bytes.fill(0)
+    }
+  }
+
+  /** Stopped-helper signer load only; no issuance, sealed root or unguarded key reader. */
+  enrollKey(lease: HomeLease, paths: FolderPaths): KeyObject | Busy {
+    this.requireLease(lease)
+    if (lease.holder.kind !== "helper")
+      throw new StoreError("vault", "Only a stopped helper loads the local enroll signer")
+    if (!same(this.bind(paths).home, this.leases.get(lease)?.home))
+      throw new StoreError("home-mismatch", "The signer target is not the leased home")
+    const taken = this.read()
+    if ("type" in taken) return taken
+    try {
+      const profile = localProfile(taken.registry, taken.registry.activeProfileID)
+      if (taken.registry.formatMinor !== 0 || profile.state !== "active" || profile.requiredFeatures.length)
+        throw new StoreError("vault", "Unsupported or retired profiles cannot load an online signer")
+      return this.keyHeld(taken.registry, profile.enroll.keyID, profile.enroll.publicKey)
+    } finally {
+      taken.release()
+    }
+  }
+
+  /** Fixed boot fact and credentials. Every folder comparison precedes opening the private key. */
+  attach(reference: Reference, paths: FolderPaths, lease: HomeLease, clock: () => number): Provider | Busy {
+    if (
+      reference.format !== 1 ||
+      !InterlinkNetworkFormat.isHostID(reference.profileID) ||
+      !InterlinkNetworkFormat.isServiceID(reference.serviceID)
+    )
+      throw new StoreError("attach", "Invalid local enrollment reference")
+    this.requireLease(lease)
+    const actual = this.bind(paths)
+    if (
+      !same(actual.home, this.leases.get(lease)?.home) ||
+      this.backend.canonical(reference.homeRoot).canonicalPath !== actual.home.canonicalPath ||
+      this.backend.canonical(reference.vault).canonicalPath !== this.path
+    )
+      throw new StoreError("home-mismatch", "The enrollment reference does not name this commissioned home and vault")
+    const taken = this.read()
+    if ("type" in taken) return taken
+    try {
+      const profile = localProfile(taken.registry, reference.profileID)
+      const ownGrant = grant(profile, reference.homeGrantID, reference.serviceID)
+      if (
+        ownGrant.grant.bindingID !== reference.bindingID ||
+        !same(actual, InterlinkNetworkCodec.body(bindingShape, taken.registry.bindings[reference.bindingID]))
+      )
+        throw new StoreError("home-mismatch", "The actual home, data or state folder does not match its binding")
+      const own = ownIdentity(profile, ownGrant)
+      const end = ended(profile, ownGrant, own.admission, clock())
+      if (end?.type === "held") throw new StoreError("identity", "The own admission has unverified terminal authority")
+      if (end?.type === "ended") {
+        return new Provider(
+          this,
+          reference,
+          paths,
+          lease,
+          clock,
+          {
+            type: "retired",
+            own,
+            endRecordID: end.evidence.endRecordIDs[0],
+            revokedAt: Date.parse(end.evidence.observedAt),
+          },
+          null,
+          null,
+          null,
+          this.controls,
+        )
+      }
+      requireActive(taken.registry, profile, ownGrant)
+      try {
+        const checked = verifyCertificate(profile, ownGrant, clock())
+        const id = InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(ownGrant.grant.homePublicKey))
+        const key = this.keyHeld(taken.registry, id, ownGrant.grant.homePublicKey)
+        return new Provider(
+          this,
+          reference,
+          paths,
+          lease,
+          clock,
+          { type: "active", own },
+          { key, chain: checked.chain },
+          null,
+          checked.verify,
+          this.controls,
+        )
+      } catch (cause) {
+        // Positive grant/binding proof survives a credential fault. N-07 consumes this off result, never unavailable.
+        return new Provider(
+          this,
+          reference,
+          paths,
+          lease,
+          clock,
+          { type: "active", own },
+          null,
+          {
+            cause: "identity",
+            observation: cause instanceof Error ? cause.message : "The local TLS credential could not be loaded",
+            since: clock(),
+          },
+          null,
+          this.controls,
+        )
+      }
+    } finally {
+      taken.release()
+    }
+  }
+
+  /** N's one current read; the caller, not this function, owns the successful snapshot's release boundary. */
+  sample(
+    reference: Reference,
+    paths: FolderPaths,
+    lease: HomeLease,
+    service: ServiceID,
+    context: ContextID,
+    now: number,
+  ): Sample | Busy {
+    this.requireLease(lease)
+    const taken = this.read()
+    if ("type" in taken) return taken
+    try {
+      const profile = localProfile(taken.registry, reference.profileID)
+      if (context !== `host:${profile.hostID}`)
+        throw new StoreError("identity", "This provider has no authority in that context")
+      const own = grant(profile, reference.homeGrantID, reference.serviceID)
+      if (
+        own.grant.bindingID !== reference.bindingID ||
+        !same(this.bind(paths), InterlinkNetworkCodec.body(bindingShape, taken.registry.bindings[reference.bindingID]))
+      )
+        throw new StoreError("home-mismatch", "The actual home folders no longer match their binding")
+      const ownID = InterlinkNetworkIdentity.admissionID(context, reference.serviceID, own.grant.grantID, null)
+      const ownEnd = ended(profile, own, ownID, now)
+      const peerID = profile.selected[service]
+      const peer = peerID === undefined ? null : grant(profile, peerID, service)
+      const admission =
+        peer === null ? null : InterlinkNetworkIdentity.admissionID(context, service, peer.grant.grantID, null)
+      const peerEnd = peer === null || admission === null ? null : ended(profile, peer, admission, now)
+      const terminal = ownEnd?.type === "ended" ? ownEnd : peerEnd?.type === "ended" ? peerEnd : (ownEnd ?? peerEnd)
+      const contact = emptyContact()
+      let value: Validity
+      let labels: LabelSnapshot | null = null
+      if (terminal) value = terminal
+      else {
+        if (peer === null || admission === null)
+          throw new StoreError("identity", "No verified selected home grant is known")
+        requireActive(taken.registry, profile, own)
+        // Membership authority is not TLS lifetime. Certificate checks belong to credential/connection loading;
+        // expiry must not turn an active grant into an end or stop already-committed local K work.
+        const address = registeredAddress(profile, peer)
+        Object.assign(contact, address.contact)
+        value = address.conflict
+          ? {
+              type: "held",
+              evidence: {
+                contextID: context,
+                affectedAdmissionIDs: [admission],
+                recordIDs: address.conflict,
+                viewRevision: taken.registry.generation,
+                observedAt: InterlinkNetworkCodec.stamp(now),
+                reason: "key-conflict",
+              },
+            }
+          : { type: "valid", admission, ownAdmission: ownID }
+        labels = labelFacts(profile, peer, taken.registry.generation, address.label, address.contact.addressVersion)
+      }
+      if (value.type === "held") value.evidence.viewRevision = taken.registry.generation
+      // Controlled nominal witness: no untrusted object is cast into an authority capability.
+      const view = Object.freeze({ __registryView: Symbol("registry-view") }) as OpaqueLocalRegistryView
+      this.controls.cut?.("snapshot-ready")
+      return {
+        snapshot: {
+          value,
+          viewRevision: taken.registry.generation,
+          registeredContact: contact,
+          view,
+          release: taken.release,
+        },
+        labels,
+        hostID: profile.hostID,
+        serviceID: service,
+        contextID: context,
+      }
+    } catch (cause) {
+      taken.release()
+      throw cause
+    }
+  }
+}
+
+type Grant = ReturnType<typeof InterlinkNetworkIdentity.verifyLocalGrant>
+type Sample = {
+  snapshot: ValidatedSnapshot
+  labels: LabelSnapshot | null
+  hostID: HostID
+  serviceID: ServiceID
+  contextID: ContextID
+}
+const emptyContact = (): RegisteredContact => ({ endpoints: [], bootID: null, addressVersion: null })
+const unknownLabels = (): LabelSnapshot => ({
+  device: { value: null, source: "unknown", revision: null },
+  server: { value: null, source: "unknown", revision: null },
+  contextAlias: "unknown context",
+  ownContext: false,
+})
+
+export class Provider {
+  private readonly labels = new Map<
+    string,
+    { hostID: HostID; serviceID: ServiceID; contextID: ContextID; value: LabelSnapshot }
+  >()
+  constructor(
+    private readonly vault: Vault,
+    private readonly reference: Reference,
+    private readonly paths: FolderPaths,
+    private readonly lease: HomeLease,
+    private readonly clock: () => number,
+    readonly fact: Extract<EnrollmentFact, { type: "active" | "retired" }>,
+    private readonly material: { key: KeyObject; chain: readonly Uint8Array[] } | null,
+    private readonly credentialFailure: PeerSetupFailure | null = null,
+    private readonly checkCertificate: ((now: number) => void) | null = null,
+    private readonly controls: BackendControls = {},
+  ) {}
+
+  /** Credential readiness is separate from the fixed enrollment fact; this does not open a listener. */
+  readonly credentials = ():
+    | { type: "ready"; key: KeyObject; chain: readonly Uint8Array[] }
+    | Extract<DispatchOpenResult, { type: "off" }> => {
+    if (!this.material)
+      return {
+        type: "off",
+        failure: this.credentialFailure ?? {
+          cause: "not-active",
+          observation: "This home is retired",
+          since: this.clock(),
+        },
+      }
+    try {
+      this.checkCertificate?.(this.clock())
+    } catch {
+      return {
+        type: "off",
+        failure: {
+          cause: "identity",
+          observation: "The local TLS certificate is outside its verified profile or validity window",
+          since: this.clock(),
+        },
+      }
+    }
+    return { type: "ready", key: this.material.key, chain: this.material.chain.map((value) => new Uint8Array(value)) }
+  }
+
+  readonly validity = (service: ServiceID, context: ContextID): Effect.Effect<ValidatedSnapshot | Busy> =>
+    Effect.suspend(() => {
+      let acquired: Release | undefined
+      return Effect.sync(() => {
+        try {
+          const read = this.vault.sample(this.reference, this.paths, this.lease, service, context, this.clock())
+          if ("type" in read) return read
+          acquired = read.snapshot.release
+          if (read.labels)
+            this.labels.set(`${context}\0${read.hostID}\0${service}`, {
+              hostID: read.hostID,
+              serviceID: service,
+              contextID: context,
+              value: structuredClone(read.labels),
+            })
+          this.controls.cut?.("validity-return")
+          return read.snapshot
+        } catch {
+          acquired?.()
+          return busy("The current local admission could not be verified")
+        }
+      }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? Effect.sync(() => acquired?.()) : Effect.void)))
+    })
+
+  /** Descriptive view only: no disk sample, guard acquisition, async wait or authority cache. */
+  readonly labelSnapshot = (host: HostID, service: ServiceID, context: ContextID): LabelSnapshot => {
+    const held = this.labels.get(`${context}\0${host}\0${service}`)
+    if (!held) return unknownLabels()
+    const value = structuredClone(held.value)
+    const peers = [...this.labels.values()].filter((entry) => entry.contextID === context)
+    const hostIDs = [
+      ...new Set(
+        peers
+          .filter(
+            (entry) =>
+              entry.hostID !== host &&
+              entry.value.device.value !== null &&
+              entry.value.device.value === value.device.value,
+          )
+          .map((entry) => entry.hostID),
+      ),
+    ]
+    const serviceIDs = peers
+      .filter(
+        (entry) =>
+          entry.serviceID !== service &&
+          entry.value.server.value !== null &&
+          entry.value.server.value === value.server.value,
+      )
+      .map((entry) => entry.serviceID)
+    if (hostIDs.length || serviceIDs.length) value.collisions = { hostIDs, serviceIDs }
+    return value
+  }
+}
+
+function grant(profile: LoadedProfile, id: string, service: ServiceID): Grant {
+  const pinned = InterlinkNetworkIdentity.readKey(profile.enroll.publicKey)
+  for (const recordID of profile.homeGrants) {
+    const raw = profile.records[recordID]
+    if (!isObject(raw) || !isObject(raw.body) || !isObject(raw.body.data) || raw.body.data.grantID !== id) continue
+    const value = InterlinkNetworkIdentity.verifyLocalGrant(raw, pinned)
+    if (value.proof.id !== recordID || value.serviceID !== service || value.hostID !== profile.hostID)
+      throw new StoreError("identity", "The selected grant does not bind its local principal")
+    return value
+  }
+  throw new StoreError("identity", "The selected home grant is unavailable")
+}
+function ownIdentity(profile: LoadedProfile, value: Grant): OwnHomeIdentity {
+  const context: ContextID = `host:${profile.hostID}`
+  return {
+    hostID: profile.hostID,
+    serviceID: value.serviceID,
+    homeGrantID: value.grant.grantID,
+    context,
+    admission: InterlinkNetworkIdentity.admissionID(context, value.serviceID, value.grant.grantID, null),
+    profile: "local-1a-v1",
+  }
+}
+function requireActive(registry: Registry, profile: LoadedProfile, own: Grant): void {
+  if (
+    registry.formatMinor !== 0 ||
+    registry.activeProfileID !== profile.hostID ||
+    profile.state !== "active" ||
+    profile.requiredFeatures.length ||
+    profile.selected[own.serviceID] !== own.grant.grantID
+  )
+    throw new StoreError("identity", "Unsupported or retired profiles cannot authorize current peer work")
+}
+function verifyCertificate(profile: LoadedProfile, value: Grant, now: number) {
+  const attachments = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.String))(profile.certificates)
+  const leaf = attachments[value.grant.grantID]
+  if (leaf === undefined) throw new StoreError("identity", "The selected home grant has no certificate attachment")
+  if (typeof profile.enroll.certificate !== "string")
+    throw new StoreError("identity", "The enroll certificate attachment is unavailable")
+  const chain = [certificate(leaf), certificate(profile.enroll.certificate)]
+  const input = {
+    profile: "local-1a-v1",
+    chain,
+    grant: value.proof,
+    pinnedAnchor: InterlinkNetworkIdentity.key(InterlinkNetworkIdentity.readKey(profile.enroll.publicKey)),
+    expectedServiceID: value.serviceID,
+  } satisfies Omit<InterlinkNetworkIdentity.LocalProfileInput, "now">
+  const verify = (time: number) => {
+    InterlinkNetworkIdentity.verifyLocalProfile({ ...input, now: time })
+  }
+  try {
+    verify(now)
+  } catch {
+    throw new StoreError("identity", "The certificate does not match its grant or current local profile")
+  }
+  return { chain, verify }
+}
+const homeEndData = Schema.Struct({ homeGrantID: Schema.String, authorityRecordID: scalar.record, reason: scalar.text })
+const profileEndData = Schema.Struct({
+  profileID: scalar.host,
+  homeGrantIDs: Schema.Array(Schema.String),
+  authorityRecordIDs: Schema.Array(scalar.record),
+  admissionIDs: Schema.Array(scalar.admission),
+  transitionVersion: scalar.revision,
+  newProfileID: Schema.optionalKey(scalar.host),
+})
+
+function ended(
+  profile: LoadedProfile,
+  target: Grant,
+  admission: string,
+  now: number,
+): Extract<Validity, { type: "held" }> | Ended | null {
+  const pinned = InterlinkNetworkIdentity.readKey(profile.enroll.publicKey)
+  let held: Extract<Validity, { type: "held" }> | null = null
+  for (const id of profile.endRecordIDs) {
+    const raw = profile.records[id]
+    if (!isObject(raw) || !isObject(raw.body) || !isObject(raw.body.data))
+      throw new StoreError("identity", "Malformed terminal record")
+    if (
+      raw.body.type === "home-revoke" &&
+      typeof raw.body.data.homeGrantID === "string" &&
+      raw.body.data.homeGrantID !== target.grant.grantID
+    )
+      continue
+    if (
+      raw.body.type === "profile-end" &&
+      Array.isArray(raw.body.data.homeGrantIDs) &&
+      !raw.body.data.homeGrantIDs.includes(target.grant.grantID)
+    )
+      continue
+    const record = InterlinkNetworkIdentity.verifyRecord(raw, pinned)
+    const body = record.body
+    if (
+      id !== record.id ||
+      body.scope !== `host:${profile.hostID}` ||
+      body.issuerRole !== "enroll" ||
+      body.issuerServiceID !== undefined ||
+      body.issuerHostID !== profile.hostID ||
+      body.subject.hostID !== profile.hostID
+    )
+      throw new StoreError("identity", "The terminal record has no eligible local issuer")
+    let applies = false
+    let affected = [admission]
+    if (body.type === "home-revoke") {
+      const data = Schema.decodeUnknownSync(homeEndData)(body.data)
+      applies =
+        body.subject.serviceID === target.serviceID &&
+        data.homeGrantID === target.grant.grantID &&
+        data.authorityRecordID === target.proof.id
+    }
+    if (body.type === "profile-end") {
+      const data = Schema.decodeUnknownSync(profileEndData)(body.data)
+      if (
+        !data.homeGrantIDs.length ||
+        new Set(data.homeGrantIDs).size !== data.homeGrantIDs.length ||
+        data.authorityRecordIDs.length !== data.homeGrantIDs.length ||
+        data.admissionIDs.length !== data.homeGrantIDs.length ||
+        new Set(data.authorityRecordIDs).size !== data.homeGrantIDs.length ||
+        new Set(data.admissionIDs).size !== data.homeGrantIDs.length
+      )
+        throw new StoreError("identity", "The terminal profile proof names no exact admissions")
+      const grants = new Set<string>()
+      const admissions = new Set<string>()
+      const eligible: string[] = []
+      for (const recordID of data.authorityRecordIDs) {
+        if (!profile.homeGrants.includes(recordID))
+          throw new StoreError("identity", "The profile end cites an unknown home authority")
+        const home = InterlinkNetworkIdentity.verifyLocalGrant(profile.records[recordID], pinned)
+        const localAdmission = InterlinkNetworkIdentity.admissionID(
+          body.scope,
+          home.serviceID,
+          home.grant.grantID,
+          null,
+        )
+        if (
+          home.proof.id !== recordID ||
+          !data.homeGrantIDs.includes(home.grant.grantID) ||
+          !data.admissionIDs.includes(localAdmission)
+        )
+          throw new StoreError("identity", "The profile end does not bind its declared grants and admissions")
+        grants.add(home.grant.grantID)
+        admissions.add(localAdmission)
+        if (!home.grant.notNarrowableBy.includes(body.issuerKeyID)) eligible.push(localAdmission)
+      }
+      if (grants.size !== data.homeGrantIDs.length || admissions.size !== data.admissionIDs.length)
+        throw new StoreError("identity", "The profile end repeats a home authority")
+      affected = eligible
+      applies =
+        body.subject.serviceID === undefined && data.profileID === profile.hostID && affected.includes(admission)
+    }
+    if (!applies || target.grant.notNarrowableBy.includes(body.issuerKeyID)) continue
+    if (body.crit.length) {
+      held = {
+        type: "held",
+        evidence: {
+          contextID: body.scope,
+          affectedAdmissionIDs: [affected[0], ...affected.slice(1)],
+          recordIDs: [id],
+          viewRevision: "0",
+          observedAt: InterlinkNetworkCodec.stamp(now),
+          reason: "unknown-critical-end",
+        },
+      }
+      continue
+    }
+    return {
+      type: "ended",
+      stable: true,
+      evidence: {
+        contextID: body.scope,
+        affectedAdmissionIDs: [affected[0], ...affected.slice(1)],
+        endRecordIDs: [id],
+        decidedBy: { hostID: profile.hostID, keyRole: "enroll", operation: body.type },
+        peerDecided: false,
+        observedAt: body.createdAt,
+      },
+    }
+  }
+  return held
+}
+
+const addressData = Schema.Struct({
+  hostID: scalar.host,
+  serviceID: scalar.service,
+  homeGrantID: Schema.String,
+  addressVersion: scalar.revision,
+  bootID: scalar.correlation,
+  homeLabel: scalar.label,
+  hostProfileID: scalar.host,
+  endpoints: Schema.Array(
+    Schema.Struct({ kind: Schema.Literal("direct-tls"), url: scalar.text, scope: Schema.Literal("host") }),
+  ),
+  issuedAt: scalar.timestamp,
+  refreshAfter: scalar.timestamp,
+  protocolMajors: Schema.Array(Schema.Int),
+  capabilities: Schema.Array(scalar.label),
+  certificate: Schema.String,
+})
+function registeredAddress(
+  profile: LoadedProfile,
+  value: Grant,
+): { contact: RegisteredContact; label: string | null; conflict: [string, ...string[]] | null } {
+  const id = profile.addresses[value.serviceID]
+  const key = InterlinkNetworkIdentity.readKey(value.grant.homePublicKey)
+  const decode = (recordID: string, raw: unknown) => {
+    const record = InterlinkNetworkIdentity.verifyRecord(raw, key)
+    const data = InterlinkNetworkCodec.body(addressData, record.body.data)
+    const body = record.body
+    if (
+      record.id !== recordID ||
+      body.type !== "address" ||
+      body.issuerRole !== "home" ||
+      body.issuerHostID !== profile.hostID ||
+      body.issuerServiceID !== value.serviceID ||
+      body.subject.hostID !== profile.hostID ||
+      body.subject.serviceID !== value.serviceID ||
+      body.scope !== `host:${profile.hostID}` ||
+      body.crit.length ||
+      data.hostID !== profile.hostID ||
+      data.serviceID !== value.serviceID ||
+      data.homeGrantID !== value.grant.grantID ||
+      data.hostProfileID !== profile.hostID
+    )
+      throw new StoreError("identity", "The registered address does not bind its home grant")
+    const endpoints = data.endpoints.map((endpoint) => InterlinkNetworkCodec.localEndpoint(endpoint.url).url)
+    return { record, data, endpoints }
+  }
+  let chosen: ReturnType<typeof decode> | null = null
+  let conflicts: string[] = []
+  if (id !== undefined) {
+    try {
+      chosen = decode(id, profile.records[id])
+      conflicts = [id]
+    } catch {
+      /* Contact metadata cannot invalidate grant/end authority. */
+    }
+  }
+  for (const [otherID, raw] of Object.entries(profile.records)) {
+    if (
+      (otherID === id && chosen !== null) ||
+      !isObject(raw) ||
+      !isObject(raw.body) ||
+      raw.body.type !== "address" ||
+      raw.body.issuerServiceID !== value.serviceID ||
+      raw.body.scope !== `host:${profile.hostID}` ||
+      !isObject(raw.body.data) ||
+      raw.body.data.homeGrantID !== value.grant.grantID ||
+      typeof raw.body.data.addressVersion !== "string"
+    )
+      continue
+    const version = raw.body.data.addressVersion
+    // Only a work-avoidance filter: accepted candidates still pass the shared uint64/record codec and signature.
+    if (
+      version.length > 20 ||
+      (chosen !== null &&
+        (version.length < chosen.data.addressVersion.length ||
+          (version.length === chosen.data.addressVersion.length && version < chosen.data.addressVersion)))
+    )
+      continue
+    try {
+      const other = decode(otherID, raw)
+      if (chosen === null || BigInt(other.data.addressVersion) > BigInt(chosen.data.addressVersion)) {
+        chosen = other
+        conflicts = [otherID]
+      } else if (other.data.addressVersion === chosen.data.addressVersion) conflicts.push(otherID)
+    } catch {
+      /* An invalid signature is not conflicting authority. */
+    }
+  }
+  if (chosen === null) return { contact: emptyContact(), label: null, conflict: null }
+  return {
+    contact: { endpoints: chosen.endpoints, bootID: chosen.data.bootID, addressVersion: chosen.data.addressVersion },
+    label: chosen.data.homeLabel,
+    conflict: conflicts.length > 1 ? [conflicts[0], ...conflicts.slice(1)] : null,
+  }
+}
+const hostLabelData = Schema.Struct({ deviceLabel: scalar.label, contextAlias: scalar.label, version: scalar.revision })
+function labelFacts(
+  profile: LoadedProfile,
+  peer: Grant,
+  revision: string,
+  addressLabel: string | null,
+  addressRevision: string | null,
+): LabelSnapshot {
+  let value = unknownLabels()
+  value.server = {
+    value: addressLabel ?? peer.grant.homeLabel,
+    source: addressLabel === null ? "home-grant" : "address",
+    revision: addressLabel === null ? revision : addressRevision,
+  }
+  value.ownContext = true
+  value.contextAlias = "this host"
+  const key = InterlinkNetworkIdentity.readKey(profile.enroll.publicKey)
+  let version = -1n
+  let conflicting = false
+  for (const [id, raw] of Object.entries(profile.records)) {
+    if (
+      !isObject(raw) ||
+      !isObject(raw.body) ||
+      raw.body.type !== "host-profile" ||
+      raw.body.scope !== `host:${profile.hostID}`
+    )
+      continue
+    if (
+      isObject(raw.body.data) &&
+      typeof raw.body.data.version === "string" &&
+      version >= 0n &&
+      raw.body.data.version.length <= 20 &&
+      /^\d+$/.test(raw.body.data.version) &&
+      BigInt(raw.body.data.version) < version
+    )
+      continue
+    try {
+      const record = InterlinkNetworkIdentity.verifyRecord(raw, key)
+      const data = InterlinkNetworkCodec.body(hostLabelData, record.body.data)
+      if (
+        record.id !== id ||
+        record.body.issuerRole !== "enroll" ||
+        record.body.issuerHostID !== profile.hostID ||
+        record.body.issuerServiceID !== undefined ||
+        record.body.subject.hostID !== profile.hostID ||
+        record.body.subject.serviceID !== undefined ||
+        record.body.crit.length
+      )
+        continue
+      if (BigInt(data.version) > version) {
+        version = BigInt(data.version)
+        conflicting = false
+        value = {
+          ...value,
+          device: { value: data.deviceLabel, source: "host-profile", revision: data.version },
+          contextAlias: data.contextAlias,
+        }
+      } else if (
+        BigInt(data.version) === version &&
+        (value.device.value !== data.deviceLabel || value.contextAlias !== data.contextAlias)
+      )
+        conflicting = true
+    } catch {
+      /* Unverified descriptive facts are unknown, not authority-level Busy. */
+    }
+  }
+  if (conflicting) {
+    value.device = { value: null, source: "unknown", revision: null }
+    value.contextAlias = "this host"
+  }
+  return value
+}
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
