@@ -366,6 +366,35 @@ export const peer = {
   unavailableModel: (model: string) => `Model ${model} is not available in that project here.`,
   noReturnToolAgent: (agent: string) =>
     `Agent ${agent} cannot use Interlink in a new session here, so it could not return a task.`,
+  /** K 3.5 and 3.7 at A: a return, notice or citing message about one of this service's own items. */
+  callerGone: (item: string, server: string) => `The session that sent ${item} was deleted on ${server}.`,
+  olderLifetime: (item: string, context: string) =>
+    `${item} belongs to an earlier relationship in ${context}, which has ended here.`,
+  /** K 5.3's labels: where a return or notice falls in its task's history. */
+  history: {
+    earlier: "(about an earlier state of this task)",
+    "earlier-since-returned": "(about an earlier state of this task; it has since returned)",
+    "after-close": (state: string, at: number | undefined) =>
+      `(arrived after the task was closed: ${state}${at === undefined ? "" : ` ${localTime(at)}`})`,
+    conflict: "(this conflicts with what this service recorded for the task; both are kept)",
+  },
+  /** K 3.7: a notice's text, in A's words, from its typed body. */
+  closed: (task: string, server: string, state: string, reason?: string) =>
+    `Task ${task} was ${state} on ${server}${reason === undefined ? "" : ` (${reason})`}.`,
+  turnFailed: (item: string, server: string, error: string | null) =>
+    `The turn on ${server} that held ${item} failed${error === null ? "" : `: "${error}"`}.`,
+  undelivered: (message: string, server: string, why: string) => `Message ${message} to ${server} ${why}.`,
+  /** K 3.7: what A records on its message row for each typed cause. */
+  messageLost: {
+    "recipient-deleted": "was lost: its recipient was deleted",
+    "input-missing": "was lost: its stored input was missing",
+    "input-conflict": "was lost: another input used its ID",
+    other: "was not delivered",
+    "turn-failed": "reached a turn that failed",
+  },
+  /** CP-ocp-113 2.11: the project catalog has no 1a caller (a start names its agent; its refusal lists profiles). */
+  catalogNot: "This build does not list its projects to other services.",
+  catalogRevisit: "Start a session by naming its project and agent; a refusal names the agent's profiles.",
 }
 
 export const receipt = {

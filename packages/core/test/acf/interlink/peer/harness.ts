@@ -10,6 +10,8 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import { InterlinkBase } from "@opencode/core/acf/interlink/base"
 import { defaults, type NetworkInput, type PeerSettings } from "@opencode/core/acf/interlink/contract"
 import { InterlinkPeerReceive } from "@opencode/core/acf/interlink/peer/receive"
+import { InterlinkPeerFacts } from "@opencode/core/acf/interlink/peer/facts"
+import { InterlinkPeerQuery } from "@opencode/core/acf/interlink/peer/query"
 import { InterlinkGates } from "@opencode/core/acf/interlink/gates"
 import { InterlinkLifecycle } from "@opencode/core/acf/interlink/lifecycle"
 import type { Busy, ValidatedSnapshot, Validity } from "@opencode/core/acf/interlink/network/contract"
@@ -171,9 +173,11 @@ export const parts = (
     const gatePart = yield* InterlinkGates.make(base, readPart)
     const life = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
     const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
+    const facts = yield* InterlinkPeerFacts.make(base, readPart)
+    const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, facts)
     base.peer.readiness = readiness
     base.peer.items = portDouble
-    return { base, rowPart, readPart, sendPart, gatePart, life, receivePart }
+    return { base, rowPart, readPart, sendPart, gatePart, life, receivePart, facts, queryPart }
   })
 
 /** A real top-level session, so native admission finds its recipient. */

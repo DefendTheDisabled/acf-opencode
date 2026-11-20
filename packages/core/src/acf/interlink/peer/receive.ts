@@ -37,6 +37,7 @@ import type {
 } from "../network/contract.js"
 import { InterlinkNetworkFormat } from "../network/format.js"
 import { InterlinkPeerItems } from "./items.js"
+import { InterlinkPeerMerge } from "./merge.js"
 import { InterlinkPeerReceipts } from "./receipts.js"
 import { InterlinkPeerScope } from "./scope.js"
 import { InterlinkPeerTables } from "./tables.js"
@@ -828,7 +829,8 @@ export const make = (
         return yield* callerCitation(incoming, label)
       if (item.kind === "start") return yield* remoteStart(incoming, label)
       if (item.kind === "cancel") return yield* cancelAt(incoming)
-      return yield* others(incoming, label)
+      // At A: a return, a notice or the holder's citing message about one of this service's own items.
+      return yield* atCaller(incoming, label)
     })
 
     // ---- Reservations and joins (K 3.2 step 2, 3.4 steps 1, 7-8, 3.6 steps 2-4; 7-H1, 7-M2) ----------------------
@@ -1294,12 +1296,240 @@ export const make = (
       return decided as ReceiverObservation
     })
 
-    /** Returns, notices and holder citations at A (slice 4 c). */
-    const others = (incoming: Incoming, _label: string) =>
-      refuse(
-        incoming,
-        refusal(InterlinkText.peer.unsupported(incoming.item.kind), InterlinkText.peer.unsupportedRevisit),
+    // ---- At A: returns, notices and the holder's citing messages (K 3.3, 3.5, 3.7, 5.3) ---------------------------
+
+    type Settlement = Extract<Item, { kind: "return" | "notice" | "message" }>
+    type OutRow = typeof Out.$inferSelect
+
+    const outboxOf = (id: string) =>
+      db
+        .select()
+        .from(Out)
+        .where(eq(Out.id, id as ID))
+        .get()
+        .pipe(Effect.orDie)
+
+    /** The outbox item a settlement cites, and the kinds it may cite (N 16.2.3's targets). */
+    const citedOf = (item: Settlement) => {
+      if (item.kind === "return") return { target: item.payload.taskID, kinds: ["task", "start"] }
+      if (item.kind === "message")
+        return { target: (item.payload as { taskID: string }).taskID, kinds: ["task", "start"] }
+      const kinds =
+        item.payload.type === "task-closed"
+          ? ["task", "start"]
+          : item.payload.type === "message-undeliverable"
+            ? ["message"]
+            : ["task", "start", "message"]
+      return { target: item.payload.targetItemID, kinds }
+    }
+
+    /**
+     * K 3.5 step 1: the cited item is this service's, to that peer, in that context, sent to the attested session; or a
+     * start whose answer never arrived, whose session the item names first (R1 LOW-8: bound in the decision).
+     */
+    const partyOf = (incoming: Incoming, target: OutRow | undefined, kinds: readonly string[]) => {
+      const attested = (incoming.item as Settlement).attestation.sessionID
+      if (
+        target === undefined ||
+        !kinds.includes(target.kind) ||
+        target.peer_service !== incoming.member.serviceID ||
+        target.context !== incoming.member.contextID
       )
+        return undefined
+      if (target.peer_session === null) return target.kind === "start" ? { bind: attested } : undefined
+      return target.peer_session === attested ? {} : undefined
+    }
+
+    /** The evidence a settlement carries about its task, for the merge (K 5.3); none for a message's notice. */
+    const evidenceOf = (item: Settlement, target: OutRow): InterlinkPeerMerge.Evidence | undefined => {
+      const sessionID = item.attestation.sessionID
+      if (target.kind === "message") return undefined
+      if (item.kind === "return") return { kind: "return", at: item.payload.reportedAt, sessionID }
+      if (item.kind === "message") return { kind: "accepted", sessionID }
+      if (item.payload.type === "task-closed") return { kind: "close-notice", state: item.payload.state, sessionID }
+      return { kind: "failure-notice", sessionID }
+    }
+
+    /** A notice's native kind on A's row, which `told` and the views read. */
+    const noticeKind = (payload: Extract<Settlement, { kind: "notice" }>["payload"]): InterlinkSql.Notice =>
+      payload.type === "turn-failed"
+        ? "failed"
+        : payload.type === "task-closed" && (payload.state.state === "stopped" || payload.state.state === "cancelled")
+          ? payload.state.state
+          : "closed"
+
+    /** What A's session is told: the return's or message's text, or a notice in A's words from its typed body. */
+    const textOf = (item: Settlement, target: OutRow, server: string) => {
+      if (item.kind !== "notice") return item.payload.text
+      const payload = item.payload
+      if (payload.type === "task-closed")
+        return InterlinkText.peer.closed(target.id, server, payload.state.state, payload.state.reason)
+      if (payload.type === "turn-failed") return InterlinkText.peer.turnFailed(target.id, server, payload.error)
+      return InterlinkText.peer.undelivered(target.id, server, InterlinkText.peer.messageLost[payload.cause])
+    }
+
+    /**
+     * K 3.5 and 3.7 at A, and K 3.3's holder citation: one transaction under the fence for T's lifetime, the merge
+     * from T's view as it stands, the inbound row and its receipt; then native admission, by the merge's mode. A
+     * message's notice records its cause on the message's row and touches no task (R3 S42).
+     */
+    const atCaller = Effect.fnUntraced(function* (incoming: Incoming, label: string) {
+      const { member } = incoming
+      const item = incoming.item as Settlement
+      const cited = citedOf(item)
+      const target = yield* outboxOf(cited.target)
+      const party = partyOf(incoming, target, cited.kinds)
+      if (party === undefined || target === undefined)
+        return yield* refuse(
+          incoming,
+          refusal(InterlinkText.peer.notParty(cited.target), InterlinkText.peer.revisitNew),
+        )
+      const self = own()!
+      const caller = yield* base.store.get(target.local_session)
+      if (caller === undefined)
+        return yield* refuse(
+          incoming,
+          refusal(
+            InterlinkText.peer.callerGone(cited.target, serverOf(self.hostID, self.serviceID, member.contextID)),
+            InterlinkText.peer.revisitNew,
+          ),
+        )
+      const citing = item.kind === "message"
+      const facts = citing ? yield* peer.items!.describe(caller.id as SessionID) : undefined
+      const server = serverOf(member.hostID, member.serviceID, member.contextID)
+      const failed = item.kind === "notice" && item.payload.type === "turn-failed" && caller.outcome === "failed"
+      const decided = yield* decide(member, (epoch) =>
+        Effect.gen(function* () {
+          const fresh = yield* outboxOf(target.id)
+          if (fresh === undefined || fresh.epoch !== epoch)
+            return yield* writeRefusal(
+              incoming,
+              refusal(InterlinkText.peer.olderLifetime(target.id, member.contextID), InterlinkText.peer.revisitNew),
+              epoch,
+            ).pipe(Effect.map((stored) => ({ type: "stored", receipt: stored }) as const))
+          if (party.bind !== undefined && fresh.peer_session !== null && fresh.peer_session !== party.bind)
+            return yield* writeRefusal(
+              incoming,
+              refusal(InterlinkText.peer.notParty(target.id), InterlinkText.peer.revisitNew),
+              epoch,
+            ).pipe(Effect.map((stored) => ({ type: "stored", receipt: stored }) as const))
+          if (yield* collides(item.id)) return { type: "collision" } as const
+          yield* InterlinkPeerScope.cut(peer, "k.decision.before-gate")
+          if (!linked()) return { type: "answer", answer: yield* deferred(InterlinkText.peer.starting) } as const
+          const at = yield* now
+          const evidence = evidenceOf(item, fresh)
+          const merged =
+            evidence === undefined
+              ? undefined
+              : InterlinkPeerMerge.merge(InterlinkPeerMerge.viewOf(fresh, stamp), evidence)
+          if (merged !== undefined)
+            yield* db
+              .update(Out)
+              .set({
+                ...InterlinkPeerMerge.columnsOf(merged.view, fresh),
+                ...(item.kind === "return" && fresh.return_id === null ? { return_id: item.id as ID } : {}),
+                ...(merged.view.state !== "open" && fresh.closed_seen_at === null ? { closed_seen_at: at } : {}),
+              })
+              .where(eq(Out.id, fresh.id))
+              .run()
+              .pipe(Effect.orDie)
+          else if (item.kind === "notice")
+            yield* db
+              .update(Out)
+              .set({
+                task_reason:
+                  InterlinkText.peer.messageLost[
+                    item.payload.type === "message-undeliverable" ? item.payload.cause : "turn-failed"
+                  ],
+              })
+              .where(eq(Out.id, fresh.id))
+              .run()
+              .pipe(Effect.orDie)
+          const admit = merged?.conflict !== undefined ? undefined : merged?.admit
+          const history =
+            merged?.conflict !== undefined
+              ? InterlinkText.peer.history.conflict
+              : admit?.mode !== "passive"
+                ? undefined
+                : admit.history === "after-close"
+                  ? InterlinkText.peer.history["after-close"](
+                      merged!.view.state,
+                      merged!.view.closedAt === null ? undefined : Date.parse(merged!.view.closedAt),
+                    )
+                  : InterlinkText.peer.history[admit.history]
+          const kind = item.kind
+          yield* db
+            .insert(Rows)
+            .values({
+              id: item.id as ID,
+              schema_version: InterlinkSql.SCHEMA_VERSION,
+              kind,
+              ...(kind === "notice" ? { notice: noticeKind(item.payload) } : {}),
+              task: fresh.id,
+              sender_session: null,
+              recipient_session: caller.id,
+              created: false,
+              payload: rowPart.peerPayload({
+                kind,
+                attested: attestedOf(incoming, label),
+                task: fresh.id,
+                prompt: textOf(item, fresh, server),
+                delivery: kind === "message" ? item.payload.delivery : "steer",
+                at,
+                sentAt: Date.parse(item.sentAt) || undefined,
+                server,
+                wake: merged?.conflict === undefined && admit?.mode !== "passive" && !failed,
+                history,
+              }),
+              admitted: "pending",
+              followups: 0,
+              time_created: at,
+              peer_service: member.serviceID,
+              peer_host: member.hostID,
+              peer_context: member.contextID,
+              peer_session: item.attestation.sessionID,
+              peer_sent_at: Date.parse(item.sentAt) || null,
+              peer_epoch: epoch,
+            })
+            .run()
+            .pipe(Effect.orDie)
+          const recorded = {
+            kind: kind === "return" ? "return-recorded" : "notice-recorded",
+            itemID: item.id,
+            targetItemID: fresh.id,
+            recordedAt: stamp(at),
+          }
+          yield* db
+            .insert(Receipts)
+            .values({
+              peer_service: member.serviceID,
+              id: item.id as ID,
+              context: member.contextID,
+              kind,
+              digest: incoming.frozen.digest,
+              decision: "accepted",
+              result: citing ? committed(facts!, "message") : recorded,
+              row_id: item.id as ID,
+              epoch,
+              time_created: at,
+              time_decided: at,
+            })
+            .run()
+            .pipe(Effect.orDie)
+          return { type: "committed", at } as const
+        }),
+      )
+      if (decided.type === "collision") return yield* collided(incoming)
+      if (decided.type === "stored") return yield* answerStored(decided.receipt)
+      if (decided.type === "answer") return decided.answer
+      if (decided.type !== "committed") return decided as ReceiverObservation
+      // K 3.5 step 4: native admission, as today; a citing message is a peer input, through the guard.
+      const started = new Set<SessionID>()
+      yield* Effect.uninterruptible(rowPart.admitUnder(caller.id, item.id as ID, undefined, started))
+      if (!citing) return yield* answerStored((yield* receiptOf(member.serviceID, item.id))!)
+      observePair(incoming, caller.id, decided.at)
+      return yield* fillAndAnswer(member.serviceID, item.id as ID, caller.id, "message", started.has(caller.id))
+    })
 
     return { receive, decide, refuse, answerStored, seal, attestedOf, labelOf, deferred, refusal, linked, collides }
   })

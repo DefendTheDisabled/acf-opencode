@@ -120,6 +120,8 @@ export const OutboxTable = sqliteTable(
     admission: text(),
     task_state: text().$type<InterlinkSql.TaskState>(),
     task_reason: text(),
+    /** A's own cause for a close it made itself (K 5.3's local causes); NULL when the state is B's. */
+    task_local: text(),
     cancel: text({ mode: "json" }).$type<Record<string, unknown>>(),
     return_id: text().$type<SessionMessage.ID>(),
     followups: integer(),
@@ -196,7 +198,7 @@ export const PEER_INDEX =
 
 /** The peer tables and their indexes, each idempotent (K 2.8.1 step 4). */
 export const peerTableStatements = [
-  "CREATE TABLE IF NOT EXISTS _acf_interlink_out (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, task TEXT, notice_key TEXT, context TEXT NOT NULL, epoch INTEGER NOT NULL, peer_service TEXT NOT NULL, peer_host TEXT, peer_session TEXT, local_session TEXT NOT NULL, local_message TEXT, local_call TEXT, attestation TEXT, payload TEXT, digest TEXT, resources TEXT, delivery_mode TEXT, delivery TEXT NOT NULL, attempts INTEGER NOT NULL, first_sent_at INTEGER, last_attempt_at INTEGER, next_attempt_at INTEGER, expires_at INTEGER NOT NULL, in_flight INTEGER, in_flight_at INTEGER, in_flight_binding TEXT, withdraw TEXT, grace_attempt INTEGER, last_observation TEXT, decided_at INTEGER, refusal TEXT, ended TEXT, result TEXT, told TEXT, admission TEXT, task_state TEXT, task_reason TEXT, cancel TEXT, return_id TEXT, followups INTEGER, ends INTEGER, models TEXT, time_closed INTEGER, closed_seen_at INTEGER, reconciled_at INTEGER, time_created INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS _acf_interlink_out (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, kind TEXT NOT NULL, task TEXT, notice_key TEXT, context TEXT NOT NULL, epoch INTEGER NOT NULL, peer_service TEXT NOT NULL, peer_host TEXT, peer_session TEXT, local_session TEXT NOT NULL, local_message TEXT, local_call TEXT, attestation TEXT, payload TEXT, digest TEXT, resources TEXT, delivery_mode TEXT, delivery TEXT NOT NULL, attempts INTEGER NOT NULL, first_sent_at INTEGER, last_attempt_at INTEGER, next_attempt_at INTEGER, expires_at INTEGER NOT NULL, in_flight INTEGER, in_flight_at INTEGER, in_flight_binding TEXT, withdraw TEXT, grace_attempt INTEGER, last_observation TEXT, decided_at INTEGER, refusal TEXT, ended TEXT, result TEXT, told TEXT, admission TEXT, task_state TEXT, task_reason TEXT, task_local TEXT, cancel TEXT, return_id TEXT, followups INTEGER, ends INTEGER, models TEXT, time_closed INTEGER, closed_seen_at INTEGER, reconciled_at INTEGER, time_created INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_out_local_state_idx ON _acf_interlink_out(local_session, task_state)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_out_schedule_idx ON _acf_interlink_out(delivery, next_attempt_at)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_out_peer_delivery_idx ON _acf_interlink_out(peer_service, delivery)",

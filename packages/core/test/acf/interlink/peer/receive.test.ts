@@ -10,7 +10,7 @@ import type { ReceiverObservation, Validity } from "@opencode/core/acf/interlink
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
 import { SessionMessage } from "@opencode/core/session/message"
-import { location, withDir } from "../harness"
+import { configuration, location, party, withDir } from "../harness"
 import { located, validityDouble } from "./harness"
 import {
   A,
@@ -18,6 +18,7 @@ import {
   CONTEXT,
   HOST,
   decision,
+  fact,
   holder,
   member,
   offer,
@@ -308,6 +309,53 @@ located.live(
         const answer = decision(yield* receivePart.receive(member, stranger.attempt, stranger.frozen))
         expect(answer?.type).toBe("refused")
         expect((yield* rowOf(base.db, sent.item.id))?.followups).toBe(1)
+      }),
+    ),
+)
+
+located.live(
+  "K-T-ENABLED and REMOTE-REFUSALS: refused at B with a receipt naming B; once Interlink is on again a new ID is accepted and the refused one stays refused",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const { base, receivePart } = yield* setup()
+        const target = yield* holder(dir)
+        const locations = yield* LocationServiceMap.Service
+        const switched = (config: unknown) =>
+          Effect.gen(function* () {
+            yield* locations.invalidate(LocationServiceMap.canonical(yield* location(dir, config)))
+          })
+        yield* switched({ ...configuration, interlink: { enabled: false } })
+        const off = offer(task(), { to: target.id })
+        const refused = decision(yield* receivePart.receive(member, off.attempt, off.frozen)) as {
+          type: string
+          reason: string
+          decidedBy: { serviceID: string }
+        }
+        expect(refused).toMatchObject({ type: "refused", decidedBy: { serviceID: fact.own.serviceID } })
+        expect(refused.reason).toContain("Interlink is off")
+        expect((yield* receiptOf(base.db, off.item.id))?.decision).toBe("refused")
+        yield* switched(configuration)
+        expect(decision(yield* receivePart.receive(member, off.attempt, off.frozen))?.type).toBe("refused")
+        const again = offer(task(), { to: target.id })
+        expect(decision(yield* receivePart.receive(member, again.attempt, again.frozen))?.type).toBe("accepted")
+        // A session whose agent cannot use Interlink: a task, which it could not return, is refused; a message is not.
+        const plain = (yield* party(yield* location(dir), "plain")).session
+        const toPlain = offer(task(), { to: plain.id, resources: ["plain"] })
+        const noTool = decision(yield* receivePart.receive(member, toPlain.attempt, toPlain.frozen)) as {
+          type: string
+          reason: string
+        }
+        expect(noTool.type).toBe("refused")
+        expect(noTool.reason).toContain("could not return a task")
+        const note = offer(
+          { kind: "message", payload: { type: "plain", text: "fyi", delivery: "queue" } },
+          {
+            to: plain.id,
+            resources: ["plain"],
+          },
+        )
+        expect(decision(yield* receivePart.receive(member, note.attempt, note.frozen))?.type).toBe("accepted")
       }),
     ),
 )

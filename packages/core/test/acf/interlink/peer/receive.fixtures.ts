@@ -60,8 +60,17 @@ export const setup = (
 
 /** A frozen item from A's caller session to `to`, and its attempt, as N hands them to K. */
 export const offer = (
-  body: Pick<Extract<Item, { kind: "task" | "message" | "start" | "cancel" }>, "kind" | "payload">,
-  input: { to?: string; resources?: string[]; id?: string; binding?: Attempt["binding"]; from?: string } = {},
+  body: Pick<
+    Extract<Item, { kind: "task" | "message" | "start" | "cancel" | "return" | "notice" }>,
+    "kind" | "payload"
+  >,
+  input: {
+    to?: string
+    resources?: string[]
+    id?: string
+    binding?: Attempt["binding"]
+    from?: string
+  } = {},
 ) => {
   const item = {
     format: 1,

@@ -27,6 +27,9 @@ import { InterlinkReads } from "./reads.js"
 import { InterlinkSend } from "./send.js"
 import { InterlinkGates } from "./gates.js"
 import { InterlinkLifecycle } from "./lifecycle.js"
+import { InterlinkPeerFacts } from "./peer/facts.js"
+import { InterlinkPeerQuery } from "./peer/query.js"
+import { InterlinkPeerReceive } from "./peer/receive.js"
 
 // Native multi-caller Interlink, the home-global service (CP-ocp-103 §2.1). It owns the `_acf_interlink` rows, their
 // monotone transitions and every admission into a recipient. Location hooks (the tools, the catalog hook and the
@@ -91,6 +94,10 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
     const sendPart = yield* InterlinkSend.make(base, rowPart)
     const gatePart = yield* InterlinkGates.make(base, readPart)
     const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
+    // ACF: CP-ocp-113 (K 3.2, 8.2): B's `receive` and `query`, which N calls (slice 6 hands them to N).
+    const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
+    const factsPart = yield* InterlinkPeerFacts.make(base, readPart)
+    const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, factsPart)
     const bus = base.bus
     const store = base.store
     const projectService = base.projectService
@@ -254,8 +261,17 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
           ...(peer.failed === undefined ? {} : { failed: { ...peer.failed } }),
         }
       }),
+      receive: receivePart.receive,
+      query: queryPart.query,
     })
   })
+
+/** ACF: CP-ocp-113: a disabled service's answer to N, which never reaches one: retryable, nothing written. */
+const offPeer = {
+  type: "deferred",
+  observation: InterlinkText.peer.starting,
+  decidedBy: { serviceID: "", component: "interlink" },
+} as const
 
 /** The disabled service: registers nothing, writes nothing, reads nothing. */
 const disabled = Effect.gen(function* () {
@@ -306,6 +322,9 @@ const disabled = Effect.gen(function* () {
     boot: none({ complete: true, wakes: new Set() }),
     afterRecovery: () => Effect.void,
     peerState: none({ readiness: "off" }),
+    // ACF: CP-ocp-113: Interlink off, so no link; N never reaches a disabled service, and nothing is written.
+    receive: () => none(offPeer),
+    query: () => none(offPeer),
   })
 })
 

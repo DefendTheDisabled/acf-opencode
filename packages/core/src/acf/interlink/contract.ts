@@ -17,11 +17,17 @@ import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./tables.js"
 import type {
+  Attempt,
+  AuthenticatedMember,
   Busy,
   ContextID,
   EnrollmentFact,
+  FrozenItem,
   HostID,
   PeerSetupFailure,
+  QueryPeerObservation,
+  QueryRequest,
+  ReceiverObservation,
   ServiceID,
   ValidatedSnapshot,
 } from "./network/contract.js"
@@ -520,6 +526,21 @@ export interface Interface {
   readonly afterRecovery: (boot: Boot) => Effect.Effect<void>
   /** ACF: CP-ocp-113 (2.8.0). K's readiness and its in-memory diagnostics; reads no table. */
   readonly peerState: Effect.Effect<PeerState>
+  /**
+   * ACF: CP-ocp-113 (K 3.2; N 16.2 `K.receive`). One peer item from an authenticated member, decided once and answered
+   * from its receipt ever after; retryable `deferred`, with nothing written, unless K is `linked`.
+   */
+  readonly receive: (
+    member: AuthenticatedMember,
+    attempt: Attempt,
+    frozen: FrozenItem,
+  ) => Effect.Effect<ReceiverObservation>
+  /** ACF: CP-ocp-113 (K 8.2; N 16.2 `K.query`). A non-durable read for a peer; the seal is its only write. */
+  readonly query: (
+    member: AuthenticatedMember,
+    context: ContextID,
+    request: QueryRequest,
+  ) => Effect.Effect<QueryPeerObservation>
 }
 
 /** A Stop's closure, in its two parts (§2.8 item 4). */

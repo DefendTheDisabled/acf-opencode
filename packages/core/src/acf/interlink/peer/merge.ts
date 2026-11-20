@@ -48,6 +48,45 @@ export interface View {
   readonly cancelling: boolean
 }
 
+/** The view's columns on an outbox task or start row (K 2.3). */
+export interface Columns {
+  readonly task_state: View["state"] | null
+  readonly task_reason: string | null
+  readonly task_local: string | null
+  readonly admission: string | null
+  readonly time_closed: number | null
+  readonly peer_session: string | null
+  readonly cancel: Record<string, unknown> | null
+}
+
+/** A's view of T from its outbox row; `stamp` is N's time encoding. */
+export const viewOf = (row: Columns, stamp: (ms: number) => Timestamp): View => ({
+  state: row.task_state ?? "open",
+  reason: row.task_reason,
+  local: row.task_local as LocalCause | null,
+  admission: (row.admission ?? "unknown") as Admission,
+  closedAt: row.time_closed === null ? null : stamp(row.time_closed),
+  peerSession: row.peer_session as SessionID | null,
+  cancelling: row.cancel?.["state"] === "requested",
+})
+
+/**
+ * The columns a merged view writes back. A cancel still `requested` when other evidence closed T is marked
+ * `superseded`, its request kept; its own answer, when it comes, is merged as what it reports.
+ */
+export const columnsOf = (view: View, before: Columns) => ({
+  task_state: view.state,
+  task_reason: view.reason,
+  task_local: view.local,
+  admission: view.admission,
+  time_closed: view.closedAt === null ? null : Date.parse(view.closedAt),
+  peer_session: view.peerSession,
+  cancel:
+    before.cancel?.["state"] === "requested" && !view.cancelling
+      ? { ...before.cancel, state: "superseded" }
+      : before.cancel,
+})
+
 /** K 5.3's four views. */
 export type Column = "open" | "returnable-closed" | "returned" | "closed"
 

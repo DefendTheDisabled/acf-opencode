@@ -331,7 +331,7 @@ export const make = (base: InterlinkBase.Part) =>
      * a passive-notice marker: K 3.2's strict strip holds by construction.
      */
     const peerPayload = (input: {
-      readonly kind: "task" | "return" | "message"
+      readonly kind: "task" | "return" | "message" | "notice"
       readonly attested: AcfOrigin.Attested
       readonly task?: ID
       readonly prompt: string
@@ -341,6 +341,10 @@ export const make = (base: InterlinkBase.Part) =>
       readonly sentAt?: number
       /** The sending server's label, for the "sent … (its clock)" note. */
       readonly server: string
+      /** At A (K 5.3): false for a passive return or notice, which is stored and never wakes. */
+      readonly wake?: boolean
+      /** At A (K 5.3): where the item falls in its task's history, said on the label's line. */
+      readonly history?: string
     }): InterlinkSql.Payload => {
       const relation = { kind: input.kind, ...(input.task === undefined ? {} : { task: input.task }) }
       const label = InterlinkText.peer.label({
@@ -353,7 +357,7 @@ export const make = (base: InterlinkBase.Part) =>
       })
       return {
         type: "synthetic",
-        text: `${label}\n${input.prompt}`,
+        text: `${label}${input.history === undefined ? "" : ` ${input.history}`}\n${input.prompt}`,
         description: `Interlink: ${input.kind} ${input.attested.label}`,
         metadata: metadata({
           kind: "agent",
@@ -363,7 +367,7 @@ export const make = (base: InterlinkBase.Part) =>
           attested: input.attested,
         }),
         delivery: input.delivery,
-        wake: true,
+        wake: input.wake ?? true,
       }
     }
 
