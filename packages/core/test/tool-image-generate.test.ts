@@ -327,7 +327,7 @@ describe("experimental_image_generate", () => {
       yield* config.setEntries([
         new Document({
           type: "document",
-          info: new Info({ experimental: new ConfigExperimental.Info({ work_dir: work }) }),
+          info: new Info({ work_dir: work }),
         }),
       ])
       const result = yield* run({ prompt: "a cat" })

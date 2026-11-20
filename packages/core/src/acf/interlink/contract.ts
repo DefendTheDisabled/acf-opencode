@@ -24,7 +24,7 @@ export type DB = Database.Interface["db"]
 export const Table = InterlinkSql.InterlinkTable
 
 export interface Settings {
-  /** The enabling switch. Only the managed service path sets it, from `experimental.interlink.enabled`. */
+  /** The enabling switch. Only the managed service path sets it, from `interlink.enabled`. */
   readonly enabled: boolean
   readonly pairLimit: number
   readonly perTurn: number
@@ -332,9 +332,9 @@ export interface Interface {
   readonly failure: (sessionID: SessionID) => Effect.Effect<SessionError.Error | undefined>
   /**
    * CP-ocp-111 §2.3, the send bound: whether a parent that is itself a subagent still has a run that waits on this
-   * sender. Its Job is running and it is not being stopped; the sender's Job is running; a background sender also
-   * needs attached return on in the parent's Location. A sample, for the sender's information: the wake rule is the
-   * protection.
+   * sender. Its Job is running and it is not being stopped, and the sender's Job is running (attached return, always
+   * on since CP-ocp-117, keeps the parent's run open for a background sender too). A sample, for the sender's
+   * information: the wake rule is the protection.
    */
   readonly parentOpen: (parent: SessionID, sender: SessionID) => Effect.Effect<boolean>
   /**

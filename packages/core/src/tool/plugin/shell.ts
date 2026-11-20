@@ -16,7 +16,6 @@ import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SessionMessage } from "../../session/message.js"
-import { AttachedReturn } from "../../session/attached-return.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { Shell } from "../../shell.js"
 import { ShellParse } from "../../shell/parse.js"
@@ -325,8 +324,8 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
-              const attached =
-                Option.isSome(subagents) && input.attach === true && AttachedReturn.enabledIn(yield* config.entries())
+              // ACF: CP-ocp-117. `attach: true` is the command's own opt-in; no global switch gates it.
+              const attached = Option.isSome(subagents) && input.attach === true
               const timeout = input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
               let finalTimeout = timeout
               const info = yield* shell.create(
@@ -432,10 +431,7 @@ export const Plugin = {
                   if (!attached) yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
                   // Only a subagent invocation (the hold's own test) that declined an offered attach gets the note.
                   const subagent = attached || Option.isNone(subagents) ? undefined : yield* jobs.get(context.sessionID)
-                  const unattached =
-                    subagent?.type === "subagent" &&
-                    subagent.status === "running" &&
-                    AttachedReturn.enabledIn(yield* config.entries())
+                  const unattached = subagent?.type === "subagent" && subagent.status === "running"
                   return toolResult(
                     backgroundResult(info.id, info.file),
                     attached ? receipt?.notificationID : undefined,
@@ -474,7 +470,7 @@ export const Plugin = {
         const tool = event.tools[name]
         if (!tool) return
         const entries = yield* config.entries()
-        if (Option.isNone(subagents) || !AttachedReturn.enabledIn(entries)) {
+        if (Option.isNone(subagents)) {
           const properties = { ...(tool.input.properties as Record<string, unknown>) }
           delete properties.attach
           tool.input = { ...tool.input, properties }

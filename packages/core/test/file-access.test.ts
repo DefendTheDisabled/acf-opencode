@@ -274,7 +274,7 @@ describe("CP112 refusal guidance", () => {
     new Document({
       type: "document",
       path: AbsolutePath.make(path.resolve("/config/opencode.json")),
-      info: Schema.decodeUnknownSync(Info)({ experimental: { work_dir: work } }),
+      info: Schema.decodeUnknownSync(Info)({ work_dir: work }),
     }),
   ]
   const tail = [

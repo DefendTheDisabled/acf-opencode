@@ -487,7 +487,7 @@ describe("inert where no Location has it on (2.1)", () => {
       Effect.gen(function* () {
         const where = yield* location(dark, {
           ...off,
-          experimental: { ...off.experimental, subagent_attached_return: true },
+          experimental: { ...off.experimental },
         })
         const a = yield* party(where, "principal")
         const b = yield* party(where, "principal")
@@ -502,7 +502,7 @@ describe("inert where no Location has it on (2.1)", () => {
   enabled.live("the same sweep reads Interlink's table once one exists (confusable control)", () =>
     withDir((on) =>
       Effect.gen(function* () {
-        const where = yield* location(on, { ...configuration, experimental: { subagent_attached_return: true } })
+        const where = yield* location(on, { ...configuration, experimental: {} })
         const a = yield* party(where, "principal")
         const b = yield* party(where, "principal")
         const c = yield* party(where, "principal")
@@ -528,13 +528,9 @@ describe("a Location with the switch off, once the table exists (2.1, ISC 308)",
     })
   const darkConfig = {
     ...configuration,
-    experimental: { interlink: { enabled: false }, subagent_attached_return: true },
+    experimental: { interlink: { enabled: false } },
   }
-  const onConfig = { ...configuration, experimental: { interlink: { enabled: true }, subagent_attached_return: true } }
-  const attached = (config: typeof onConfig, value: boolean) => ({
-    ...config,
-    experimental: { ...config.experimental, subagent_attached_return: value },
-  })
+  const onConfig = { ...configuration, experimental: { interlink: { enabled: true } } }
 
   /** Rows written to Interlink's table, counted by triggers, which fire only for rows actually changed. */
   const audit = Effect.gen(function* () {
@@ -591,7 +587,7 @@ describe("a Location with the switch off, once the table exists (2.1, ISC 308)",
     ).pipe(Effect.map((all) => all.flat()))
   })
 
-  /** Each native event the reviewer named, against one session: both Stop paths, boot, undo, a cancel, an agent
+  /** Each native event the reviewer named, against one session: two Stops, boot, undo, a cancel, an agent
    * selection and the deletion. */
   const nativeWork = (dir: string, config: typeof onConfig, subject: Party) =>
     Effect.gen(function* () {
@@ -599,7 +595,8 @@ describe("a Location with the switch off, once the table exists (2.1, ISC 308)",
       const sessions = yield* Session.Service
       const service = yield* AcfInterlink.Service
       yield* jobs.stop(subject.session.id)
-      yield* turn(dir, attached(config, false))
+      // CP-ocp-117: the second Stop follows a re-registered Location; there is no plain-interrupt Stop path any more.
+      yield* turn(dir, config)
       yield* jobs.stop(subject.session.id)
       yield* service.afterRecovery(yield* service.boot)
       const boundary = SessionMessage.ID.create()

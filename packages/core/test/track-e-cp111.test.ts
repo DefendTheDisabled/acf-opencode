@@ -31,7 +31,7 @@ import {
 } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
-const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
+const ON = { experimental: { subagent_depth: 4 } }
 const LABEL = "[Interlink message"
 const ANSWER = "Z: C's answer with G's result"
 const REPLY = "M: C's reply to G's message"

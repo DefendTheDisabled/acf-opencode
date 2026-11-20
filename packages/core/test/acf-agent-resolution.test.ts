@@ -261,15 +261,16 @@ it.effect("a raw builder cannot make a retired intermediate into a one-hop super
   }),
 )
 
-it.effect("OFF new declarations refuse locally without publishing either snapshot", () =>
+// ACF: CP-ocp-117. The old switch is ignored: a retirement declares a role feature, so role features are on and the
+// retired ID resolves, even with experimental.acf_role_profiles: false.
+it.effect("a retirement turns role features on even with the retired switch set to false", () =>
   Effect.gen(function* () {
     const agents = yield* install([document({ principal: role, old: { superseded_by: "principal#opus-5-5" } }, false)])
-    expect((yield* agents.select(Agent.ID.make("old"))).reason).toContain("requires experimental.acf_role_profiles")
+    const selected = yield* agents.select(Agent.ID.make("old"))
+    expect(selected.reason).toBeUndefined()
+    expect(selected.profile?.model).toEqual(opus)
     expect((yield* agents.select(Agent.ID.make("principal"))).info).toBeDefined()
-    for (const entry of yield* agents.list()) {
-      expect(Object.hasOwn(entry, "agentResolution")).toBe(false)
-      expect(Object.hasOwn(entry, "roleProfiles")).toBe(false)
-    }
+    for (const entry of yield* agents.list()) expect(entry.roleProfiles).toBe(true)
   }),
 )
 

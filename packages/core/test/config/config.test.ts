@@ -29,6 +29,9 @@ import { KV } from "@opencode/core/kv"
 import { ManagedPolicy } from "@opencode/core/managed-policy"
 import { Wildcard } from "@opencode/core/util/wildcard"
 import { Integration } from "@opencode/schema/integration"
+import { LocationServiceMap } from "@opencode/core/location-services"
+import { Database } from "../../src/database/database"
+import { offlineModels } from "../fixture/models"
 import { emptyCredentialNode, emptyWellknownNode } from "../fixture/config-nodes"
 import { location } from "../fixture/location"
 import { tmpdir } from "../fixture/tmpdir"
@@ -1214,6 +1217,151 @@ describe("Config", () => {
     ).pipe(Effect.provide(Logger.layer([logger])))
   })
 
+  // ACF: CP-ocp-117. Config loads again after any write under a watched root, as a plugin's log in the config folder.
+  // A diagnostic the app already reported is not logged again; a new one is.
+  it.live("logs each distinct normalization diagnostic once across reloads", () => {
+    const output: Array<Record<string, unknown>> = []
+    const logger = Logger.map(Logger.formatStructured, (entry) => {
+      if (!Array.isArray(entry.message) || entry.message[0] !== "configuration normalization diagnostic") return
+      const details = entry.message[1]
+      if (typeof details === "object" && details !== null) output.push(details as Record<string, unknown>)
+    })
+    return Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const global = path.join(tmp.path, "global")
+          const project = path.join(tmp.path, "project")
+          const file = path.join(global, "opencode.json")
+          const work = path.join(tmp.path, "work")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(path.join(global, "logs"), { recursive: true })
+            await fs.mkdir(project, { recursive: true })
+            await fs.writeFile(file, JSON.stringify({ experimental: { permission_timeout: 5 } }))
+          })
+          return yield* Effect.gen(function* () {
+            const config = yield* Config.Service
+            const bus = yield* Bus.Service
+            const watcher = yield* Watcher.Test
+            expect(Config.latest(yield* config.entries(), "permission_timeout")).toBe(5)
+            // Not configuration: the reload reads the same document again.
+            yield* watcher.emit({ type: "update", path: path.join(global, "logs", "context.json") })
+            yield* Effect.sleep("300 millis")
+            const changed = yield* bus
+              .subscribe(Event.Updated)
+              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
+            yield* Effect.sleep("10 millis")
+            yield* Effect.promise(() =>
+              fs.writeFile(file, JSON.stringify({ experimental: { permission_timeout: 5, work_dir: work } })),
+            )
+            yield* watcher.emit({ type: "update", path: file })
+            expect(yield* Fiber.join(changed)).toHaveLength(1)
+            expect(Config.latest(yield* config.entries(), "work_dir")).toBe(work)
+            expect(output.map((item) => `${item.path}:${item.kind}`)).toEqual([
+              "$.experimental.permission_timeout:deprecated",
+              "$.experimental.work_dir:deprecated",
+            ])
+          }).pipe(Effect.provide(testLayer(project, global, project, undefined, Watcher.testLayer)))
+        }),
+      ),
+      Effect.provide(Logger.layer([logger])),
+    )
+  })
+
+  // ACF: CP-ocp-117. Two diagnostics whose dotted display paths are equal (IDs can contain dots) are still distinct.
+  it.live("keeps diagnostics with the same dotted path apart", () => {
+    const output: Array<Record<string, unknown>> = []
+    const logger = Logger.map(Logger.formatStructured, (entry) => {
+      if (!Array.isArray(entry.message) || entry.message[0] !== "configuration normalization diagnostic") return
+      const details = entry.message[1]
+      if (typeof details === "object" && details !== null) output.push(details as Record<string, unknown>)
+    })
+    return Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const global = path.join(tmp.path, "global")
+          const project = path.join(tmp.path, "project")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global, { recursive: true })
+            await fs.mkdir(project, { recursive: true })
+            await fs.writeFile(
+              path.join(global, "opencode.json"),
+              JSON.stringify({
+                provider: {
+                  lab: { models: { "one.models.two": { status: "beta" } } },
+                  "lab.models.one": { models: { two: { status: "beta" } } },
+                },
+              }),
+            )
+          })
+          yield* Config.Service.use((config) => config.entries()).pipe(Effect.provide(testLayer(project, global)))
+          expect(
+            output.filter(
+              (item) => item.path === "$.provider.lab.models.one.models.two.status" && item.kind === "unsupported",
+            ),
+          ).toHaveLength(2)
+        }),
+      ),
+      Effect.provide(Logger.layer([logger])),
+    )
+  })
+
+  // ACF: CP-ocp-117. Locations share the app's Global service, so a diagnostic is logged once for the app, not once
+  // in each Location.
+  it.live("logs a normalization diagnostic once for the app across Locations", () => {
+    const output: Array<Record<string, unknown>> = []
+    const logger = Logger.map(Logger.formatStructured, (entry) => {
+      if (!Array.isArray(entry.message) || entry.message[0] !== "configuration normalization diagnostic") return
+      const details = entry.message[1]
+      if (typeof details === "object" && details !== null) output.push(details as Record<string, unknown>)
+    })
+    return Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const config = path.join(tmp.path, "config")
+          const data = path.join(tmp.path, "data")
+          const cache = path.join(tmp.path, "cache")
+          const projects = [path.join(tmp.path, "one"), path.join(tmp.path, "two")]
+          yield* Effect.promise(async () => {
+            await fs.mkdir(config, { recursive: true })
+            await Promise.all(projects.map((directory) => fs.mkdir(directory, { recursive: true })))
+            await fs.writeFile(
+              path.join(config, "opencode.json"),
+              JSON.stringify({ experimental: { permission_timeout: 5 } }),
+            )
+          })
+          const global = Global.layerWith({
+            data,
+            cache,
+            config,
+            state: path.join(tmp.path, "state"),
+            tmp: path.join(tmp.path, "tmp"),
+            systemTmp: path.join(tmp.path, "system-temp"),
+            bin: path.join(cache, "bin"),
+            log: path.join(data, "log"),
+            repos: path.join(data, "repos"),
+          })
+          const app = AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, LocationServiceMap.node]), [
+            Global.node.replace(global),
+            offlineModels,
+          ])
+          const timeouts = yield* Effect.gen(function* () {
+            const locations = yield* LocationServiceMap.Service
+            return yield* Effect.forEach(projects, (directory) =>
+              Config.Service.use((service) => service.entries()).pipe(
+                Effect.map((entries) => Config.latest(entries, "permission_timeout")),
+                Effect.scoped,
+                Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory) }))),
+              ),
+            )
+          }).pipe(Effect.provide(app))
+          expect(timeouts).toEqual([5, 5])
+          expect(output.filter((item) => item.path === "$.experimental.permission_timeout")).toHaveLength(1)
+        }),
+      ),
+      Effect.provide(Logger.layer([logger])),
+    )
+  })
+
   // ACF: V1 project files switch a globally defined MCP server on or off with `mcp.<name>: { enabled }`.
   describe("V1 enabled-only MCP entries", () => {
     // Mirrors ConfigMcpPlugin: the last document that defines a server wins (config/plugin/mcp.ts).
@@ -1440,12 +1588,113 @@ describe("Config", () => {
     expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_depth).toBe(2)
   })
 
-  // CP-ocp-065 C-1: the attached-return switch is carried; absent means off.
-  test("carries the experimental attached-return switch", () => {
-    expect(migrateV1({ experimental: { subagent_attached_return: true } }).experimental?.subagent_attached_return).toBe(
-      true,
-    )
-    expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_attached_return).toBeUndefined()
+  // ACF: CP-ocp-117. The async subagent protocol is always on. Its old switch, either value, is dropped with one warning
+  // diagnostic and the rest of the configuration still loads.
+  test("drops the retired attached-return switch with a warning", () => {
+    for (const value of [true, false]) {
+      const result = ConfigNormalize.normalize({ experimental: { subagent_attached_return: value, subagent_depth: 2 } })
+      expect(result.type).toBe("normalized")
+      if (result.type !== "normalized") return
+      expect(result.encoded).toEqual({ experimental: { subagent_depth: 2 } })
+      expect(result.diagnostics).toEqual([
+        {
+          kind: "unsupported",
+          path: ["experimental", "subagent_attached_return"],
+          message: "ignored retired setting: the async subagent protocol is always on",
+        },
+      ])
+    }
+  })
+
+  // ACF: CP-ocp-117. Role features follow the configuration's own declarations; the old switch, either value, is
+  // dropped with one warning diagnostic and the rest of the configuration still loads.
+  test("drops the retired role-profile switch with a warning", () => {
+    for (const value of [true, false]) {
+      const result = ConfigNormalize.normalize({ experimental: { acf_role_profiles: value, subagent_depth: 2 } })
+      expect(result.type).toBe("normalized")
+      if (result.type !== "normalized") return
+      expect(result.encoded).toEqual({ experimental: { subagent_depth: 2 } })
+      expect(result.diagnostics).toEqual([
+        {
+          kind: "unsupported",
+          path: ["experimental", "acf_role_profiles"],
+          message: "ignored retired setting: role features apply wherever the configuration declares them",
+        },
+      ])
+    }
+  })
+
+  // ACF: CP-ocp-117. Core ACF settings live at the top level. Each old experimental name still works, with one
+  // deprecation diagnostic, and a top-level value wins over it with a conflict diagnostic.
+  const moved = {
+    interlink: { enabled: true, marker: false },
+    permission_timeout: 10,
+    continue_loop_on_deny: true,
+    work_dir: "/home/me/agent-work",
+    content_filter_fallback: { models: { "anthropic/opus-5-5": "anthropic/opus-5" }, repeat: 4 },
+    cache_hold: { enabled: true, interval_seconds: 240 },
+  }
+  test("reads the top-level core ACF settings without diagnostics", () => {
+    const result = ConfigNormalize.normalize(moved)
+    expect(result).toEqual({ type: "normalized", encoded: moved, diagnostics: [] })
+    expect(migrateV1(moved)).toMatchObject(moved)
+  })
+
+  test("reads each old experimental name as a deprecated alias of its top-level setting", () => {
+    for (const [key, value] of Object.entries(moved)) {
+      const result = ConfigNormalize.normalize({ experimental: { [key]: value, subagent_depth: 2 } })
+      expect(result).toEqual({
+        type: "normalized",
+        encoded: { [key]: value, experimental: { subagent_depth: 2 } },
+        diagnostics: [
+          { kind: "deprecated", path: ["experimental", key], message: `deprecated setting: use top-level ${key}` },
+        ],
+      })
+      expect(migrateV1({ experimental: { [key]: value } })).toMatchObject({ [key]: value })
+    }
+  })
+
+  test("a top-level core ACF setting wins over its deprecated alias", () => {
+    const result = ConfigNormalize.normalize({ permission_timeout: 5, experimental: { permission_timeout: 10 } })
+    expect(result.type).toBe("normalized")
+    if (result.type !== "normalized") return
+    expect(result.encoded).toEqual({ permission_timeout: 5 })
+    expect(result.diagnostics).toEqual([
+      {
+        kind: "deprecated",
+        path: ["experimental", "permission_timeout"],
+        message: "deprecated setting: use top-level permission_timeout",
+      },
+      { kind: "conflict", path: ["permission_timeout"], message: "retained native value over legacy value" },
+    ])
+    const same = ConfigNormalize.normalize({ work_dir: "/a", experimental: { work_dir: "/a" } })
+    expect(same.type === "normalized" ? same.diagnostics.map((item) => item.kind) : []).toEqual(["deprecated"])
+  })
+
+  // ACF: CP-ocp-117. Within one document the top-level value replaces its alias whole. cache_hold is lenient JSON that
+  // its owner validates, so even a malformed top-level value is the one kept; a strictly typed value that fails to
+  // decode is dropped first, so its valid alias survives.
+  test("a top-level object, or a lenient cache_hold value, replaces its alias whole", () => {
+    const kept = (input: unknown) => {
+      const result = ConfigNormalize.normalize(input)
+      return result.type === "normalized"
+        ? { encoded: result.encoded, kinds: result.diagnostics.map((item) => item.kind) }
+        : undefined
+    }
+    expect(
+      kept({ interlink: { enabled: true }, experimental: { interlink: { enabled: false, marker: false } } }),
+    ).toEqual({
+      encoded: { interlink: { enabled: true } },
+      kinds: ["deprecated", "conflict"],
+    })
+    expect(kept({ cache_hold: null, experimental: { cache_hold: { enabled: true } } })).toEqual({
+      encoded: { cache_hold: null },
+      kinds: ["deprecated", "conflict"],
+    })
+    expect(kept({ permission_timeout: 0, experimental: { permission_timeout: 10 } })).toEqual({
+      encoded: { permission_timeout: 10 },
+      kinds: ["deprecated", "invalid"],
+    })
   })
 
   // CP-ocp-053 C-6: the v1 content-filter recovery block is kept with its meaning.
@@ -1456,36 +1705,23 @@ describe("Config", () => {
       repeat: 4,
       window_seconds: 600,
     }
-    expect(
-      migrateV1({ experimental: { content_filter_fallback: block } }).experimental?.content_filter_fallback,
-    ).toEqual(block)
-    expect(
-      migrateV1({ experimental: { content_filter_fallback: { models: {} } } }).experimental?.content_filter_fallback,
-    ).toEqual({ models: {} })
-  })
-
-  // CP-ocp-061 C-6: permission timeout and continue_loop_on_deny
-  test("normalizes experimental permission timeout and continue_loop_on_deny", () => {
-    expect(
-      migrateV1({ experimental: { permission_timeout: 10, continue_loop_on_deny: true } }).experimental,
-    ).toMatchObject({ permission_timeout: 10, continue_loop_on_deny: true })
+    expect(migrateV1({ experimental: { content_filter_fallback: block } }).content_filter_fallback).toEqual(block)
+    expect(migrateV1({ experimental: { content_filter_fallback: { models: {} } } }).content_filter_fallback).toEqual({
+      models: {},
+    })
   })
 
   // CP-ocp-112: the agent work folder survives normalization; WorkDir validates the path later.
-  test("normalizes the experimental agent work folder", () => {
-    expect(ConfigNormalize.normalize({ experimental: { work_dir: "C:\\work\\agent-scratch" } })).toEqual({
+  test("normalizes the agent work folder", () => {
+    expect(ConfigNormalize.normalize({ work_dir: "C:\\work\\agent-scratch" })).toEqual({
       type: "normalized",
-      encoded: { experimental: { work_dir: "C:\\work\\agent-scratch" } },
+      encoded: { work_dir: "C:\\work\\agent-scratch" },
       diagnostics: [],
     })
-    expect(migrateV1({ experimental: { work_dir: "/home/me/agent-work" } }).experimental?.work_dir).toBe(
-      "/home/me/agent-work",
-    )
-    const invalid = ConfigNormalize.normalize({ experimental: { work_dir: 7 } })
-    expect(invalid.type === "normalized" ? invalid.encoded.experimental : undefined).toBeUndefined()
+    const invalid = ConfigNormalize.normalize({ work_dir: 7 })
+    expect(invalid.type === "normalized" ? invalid.encoded.work_dir : undefined).toBeUndefined()
     expect(invalid.type === "normalized" ? invalid.diagnostics.length : 0).toBe(1)
   })
-
   test("migrates the v1 update policy", () => {
     expect(migrateV1({ autoupdate: false }).update).toBe("disable")
     expect(migrateV1({ autoupdate: "notify" }).update).toBe("notify")

@@ -105,7 +105,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
         },
         urls,
         // ACF (CP-ocp-103 2.1): native Interlink runs only on the managed path, where each Location's own
-        // `experimental.interlink.enabled` then turns it on for its sessions. Everywhere else it is the disabled node.
+        // `interlink.enabled` then turns it on for its sessions. Everywhere else it is the disabled node.
         lifecycle ? [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true }))] : [],
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,

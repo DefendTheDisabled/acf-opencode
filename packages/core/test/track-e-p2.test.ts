@@ -16,7 +16,6 @@ import {
   probe,
   quiesce,
   say,
-  sayWithHook,
   snap,
   starts,
   syntheticsInto,
@@ -32,107 +31,9 @@ const runningHas = (mark: any, label: string) =>
   ((mark?.runningBackground ?? []) as Array<{ child?: string }>).some((entry) => entry.child === label)
 
 describe("Track E P2 (U-13): attached-return gap", () => {
-  // Predictions 1 and 2: R's foreground call returns C's yield Y while G still runs; G's completion later wakes C into a
-  // new turn whose answer Z reaches R by no path.
-  it.live(
-    "P2-base: R's foreground call returns Y while G runs; G's notice wakes C; Z reaches R by no path",
-    () =>
-      probe("P2-base", (t) =>
-        Effect.gen(function* () {
-          const controls = new Controls()
-          let w: any
-          w = yield* newWorld({
-            trace: t,
-            controls,
-            wake: true,
-            rootPrompt: "[[R]] delegate to child C in the foreground and use its answer",
-            steps: {
-              R: [
-                () =>
-                  callTool("subagent", {
-                    agent: "reviewer",
-                    description: "child C",
-                    prompt: "[[C]] launch G in the background, then say you are waiting",
-                  }),
-                () =>
-                  sayWithHook(
-                    "R-final: R used C's answer",
-                    snap(w.rt, "R's second request (after the subagent tool result) is being answered", {
-                      gProviderBlocked: controls.hasReached("g-hold") && !controls.latch("g-hold").releasedFlag,
-                    }),
-                  ),
-              ],
-              C: [
-                () =>
-                  callTool("subagent", {
-                    agent: "reviewer",
-                    description: "grandchild G",
-                    prompt: "[[G]] do the long work",
-                    background: true,
-                  }),
-                // Background admission need not have entered G's provider yet. Establish this scenario's held-G
-                // premise before C finishes Y; otherwise the snapshot at R races the provider's first scheduling.
-                () => sayWithHook("Y: I am waiting for G", controls.reached("g-hold")),
-                () => say("Z: C's real answer, produced after G finished"),
-              ],
-              G: [() => gatedSay(controls, "g-hold", "G-final: G's result")],
-            },
-          })
-          yield* until("R's final answer", () => Effect.sync(() => textsOf(t, "R").some((x) => x.startsWith("R-final"))))
-          yield* quiesce(w.rt, 15_000, ["G"])
-          yield* snap(w.rt, "R has returned; G still held at its latch")
-          const rRequestsBefore = w.rt.script.count("R")
-          yield* controls.release("g-hold")
-          yield* until("C's second turn (after G's notice)", () =>
-            Effect.sync(() => textsOf(t, "C").some((x) => x.startsWith("Z:"))),
-          )
-          yield* wrapUp(w.rt, ["R", "C", "G"])
-          const requests = w.rt.script.requests
-          const r1 = requests.find((request: any) => request.key === "R" && request.n === 1)
-          const c2 = requests.find((request: any) => request.key === "C" && request.n === 2)
-          const markAtR: any = t.entries.find(
-            (entry) => entry.kind === "mark" && String(entry.what).startsWith("R's second request"),
-          )
-          const verdicts = {
-            prediction1_rToolResultCarriesY:
-              r1?.rendered.some((line: string) => line.includes("tool-result:subagent") && line.includes("Y: I am waiting for G")) ??
-              false,
-            prediction1_gStillRunningWhenRWasAnswered: runningHas(markAtR, "G") && markAtR?.gProviderBlocked === true,
-            prediction2_cWokeAfterGNotice: starts(t, "C") === 2,
-            prediction2_cSecondTurnRequestHasGNotice:
-              c2?.rendered.some((line: string) => line.includes("<subagent") && line.includes("G-final")) ?? false,
-            prediction2_zReachedR:
-              JSON.stringify(t.notes["R-context"]).includes("Z:") ||
-              w.rt.script.count("R") !== rRequestsBefore ||
-              syntheticsInto(t, "R").length > 0,
-            syntheticsIntoR: syntheticsInto(t, "R").length,
-            syntheticsIntoC: syntheticsInto(t, "C").map((entry) => entry.fullText),
-            rLlmRequests: w.rt.script.count("R"),
-            cLlmRequests: w.rt.script.count("C"),
-            gLlmRequests: w.rt.script.count("G"),
-            cExecutionStarts: starts(t, "C"),
-            rExecutionStarts: starts(t, "R"),
-          }
-          t.note("verdicts", verdicts)
-          expect(verdicts).toMatchObject({
-            prediction1_rToolResultCarriesY: true,
-            prediction1_gStillRunningWhenRWasAnswered: true,
-            prediction2_cWokeAfterGNotice: true,
-            prediction2_cSecondTurnRequestHasGNotice: true,
-            prediction2_zReachedR: false,
-            syntheticsIntoR: 0,
-            rLlmRequests: 2,
-            cLlmRequests: 3,
-            gLlmRequests: 1,
-            cExecutionStarts: 2,
-            rExecutionStarts: 1,
-          })
-          expect(verdicts.syntheticsIntoC).toHaveLength(1)
-          expect(String(verdicts.syntheticsIntoC[0])).toContain("G-final")
-        }),
-      ),
-    60_000,
-  )
+  // ACF: CP-ocp-117. P2-base pinned the stock gap itself (upstream #48826): R's foreground call returned C's yield Y,
+  // and C's later answer Z reached R by no path. The async subagent protocol, now always on, closes that gap, so the
+  // probe can no longer observe it; its fixed behaviour is pinned in track-e-cp065.test.ts.
 
   // Variant (prediction 3 and 4): R is interrupted while C is mid-turn and blocked and G runs in the background.
   it.live(

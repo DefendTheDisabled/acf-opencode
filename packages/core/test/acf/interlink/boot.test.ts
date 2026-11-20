@@ -235,7 +235,7 @@ describe("native Interlink, boot", () => {
     enabled.live(`a Stop under way keeps a boot-admitted input stored without a wake (${state} recipient)`, () =>
       withDir((dir) =>
         Effect.gen(function* () {
-          const where = yield* location(dir, { ...configuration, experimental: { subagent_attached_return: true } })
+          const where = yield* location(dir, { ...configuration, experimental: {} })
           const a = yield* party(where, "principal")
           const b = yield* party(where, "principal")
           yield* call(a, "interlink", { sessionID: b.session.id, prompt: "before the stop" })

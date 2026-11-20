@@ -9,7 +9,7 @@ import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
 import { SessionEvent } from "@opencode/core/session/event"
 
 const it = testEffect(Layer.empty)
-const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
+const ON = { experimental: { subagent_depth: 4 } }
 const recoveryOf = (parent: string, child: string) => ({ kind: "subagent" as const, parentSessionID: parent as never, childSessionID: child as never, agent: "reviewer", description: "confirmation child" })
 const reply = (id: string, text: string): any => ({ id, type: "assistant", finish: "stop", content: [{ type: "text", text }], time: { created: 0, completed: 1 } })
 const prompt = (id: string): any => ({ id, type: "user", text: "prompt", time: { created: 0 } })
@@ -199,17 +199,19 @@ it.effect("confirmation a receiptless recovered launch counts from the restart n
 it.live("confirmation a failed watcher setup keeps the completion route", () => probe("cf-watch-setup", (t) => Effect.gen(function* () {
   const w = yield* newWorld({ trace: t, config: ON, rootPrompt: "[[R]] parent", steps: { C: [() => say("C-answer")] } })
   const child = yield* w.rt.sessions.create({ parentID: w.root.id, agent: "reviewer" as never, title: "C" })
-  const get = w.rt.store.get
+  // CP-ocp-117: the watcher no longer reads the child's configuration, so its subscription is the step that fails.
+  const subscribe = w.rt.bus.subscribe
   const ready = w.rt.jobs.ready
   let armed = false
   let fired = false
   ;(w.rt.jobs as any).ready = (...args: any[]) => (ready as any)(...args).pipe(Effect.tap(() => Effect.sync(() => { if (args[0] === child.id) armed = true })))
-  ;(w.rt.store as any).get = (id: any) => {
-    if (!armed || fired || id !== child.id) return get(id)
+  ;(w.rt.bus as any).subscribe = (def: any, ...rest: any[]) => {
+    if (!armed || fired || def !== SessionEvent.InboxDelivered) return (subscribe as any)(def, ...rest)
     fired = true
-    return Effect.die(new Error("injected child lookup failure in watcher setup"))
+    // Thrown at the call itself, so the failure lands in the watcher's setup effect, not in the forked stream.
+    throw new Error("injected subscription failure in watcher setup")
   }
-  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.store as any).get = get; (w.rt.jobs as any).ready = ready }))
+  yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.bus as any).subscribe = subscribe; (w.rt.jobs as any).ready = ready }))
   const exit = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,
     admit: w.rt.sessions.prompt({ sessionID: child.id, text: "[[C]] task", resume: false }),
   }).pipe(Effect.exit)

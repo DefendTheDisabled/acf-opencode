@@ -27,17 +27,19 @@ const it = testEffect(AppNodeBuilder.build(LayerNode.group([Agent.node, Bus.node
 const model = Model.Ref.parse("test/m#high")
 const system = 'Shared role.\n<acf-model ids="test/m">\nM instructions.\n</acf-model>\n'
 const rule = { action: "icm_compress", resource: "*", effect: "deny" as const }
-const document = (enabled: boolean | undefined) =>
+// ACF: CP-ocp-117. Declaring a role feature turns role features on; an unusable declaration makes an incompatible
+// generation (the old switch-off state no longer exists for a configuration that declares one).
+const broken = 'Shared role.\n<acf-model ids="">\nM instructions.\n</acf-model>\n'
+const document = (valid = true) =>
   new Document({
     type: "document",
     info: Info.make({
-      ...(enabled === undefined ? {} : { experimental: { acf_role_profiles: enabled } }),
       agents: {
         retained: {
           mode: "subagent",
           hidden: true,
           model: { providerID: model.providerID, model: model.id, variant: model.variant },
-          system,
+          system: valid ? system : broken,
           model_permissions: { "test/m": [rule] },
         },
         ordinary: { system: "Ordinary role", permissions: [{ action: "read", resource: "kept", effect: "deny" }] },
@@ -46,15 +48,13 @@ const document = (enabled: boolean | undefined) =>
   })
 
 describe("role-profile normalization evidence", () => {
-  test("the flag survives; native maps are separate and legacy new declarations visibly require migration", () => {
+  test("native maps are separate and legacy new declarations visibly require migration", () => {
     for (const key of ["agent", "mode", "agents"]) {
       const result = ConfigNormalize.normalize({
-        experimental: { acf_role_profiles: true },
         [key]: { worker: { model_permissions: { "test/m": [rule] } } },
       })
       expect(result.type).toBe("normalized")
       if (result.type !== "normalized") throw new Error("expected native normalization")
-      expect(result.encoded.experimental).toEqual({ acf_role_profiles: true })
       if (key === "agents") {
         expect(result.encoded.agents).toMatchObject({ worker: { model_permissions: { "test/m": [rule] } } })
         expect(result.profileLosses).toBeUndefined()
@@ -127,7 +127,7 @@ it.effect("one Agent generation publishes the same derived flag and actual-model
     const agents = yield* Agent.Service
     yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agents) }))
     yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agents) })).pipe(
-      Effect.provide(Config.testLayer([document(true)])),
+      Effect.provide(Config.testLayer([document()])),
     )
     const listed = yield* agents.list()
     expect(listed.every((item) => item.roleProfiles === true)).toBe(true)
@@ -204,18 +204,23 @@ it.effect(
       if (Exit.isFailure(refused)) expect(Cause.squash(refused.cause)).toBeInstanceOf(ProfileAgent.ConfigurationError)
       expect(failures).toEqual([])
       expect((yield* agents.get(Agent.ID.make("retained")))?.hidden).toBe(true)
-      expect((yield* agents.get(Agent.ID.make("ordinary")))?.system).toBe("Ordinary role")
+      // An incompatible generation that declares role features keeps every ID but shows the refusal and denies all.
+      expect((yield* agents.get(Agent.ID.make("ordinary")))?.system).toContain(
+        "Role/model profile configuration refused for retained",
+      )
       expect((yield* agents.list()).map((item) => item.id)).toContain(Agent.ID.make("ordinary"))
-      yield* config.setEntries([document(true)])
+      yield* config.setEntries([document()])
       yield* bus.publish(ConfigEvent.Updated, {})
       yield* advance(() => reloads >= 2)
       expect((yield* agents.resolve("retained", { model }))?.system).toBe("Shared role.\nM instructions.\n")
-    }).pipe(Effect.provide(Config.testLayer([document(true)]))),
+    }).pipe(Effect.provide(Config.testLayer([document()]))),
 )
 
+// ACF: CP-ocp-117. A lost declaration is still a declaration: role features are on and the generation refuses. Before,
+// with the switch off, these sources kept native definitions and refused for the missing switch.
 for (const invalid of [false, true])
   it.effect(
-    `OFF decode/loss paths preserve native definitions (${invalid ? "lost old fields" : "invalid new map"})`,
+    `a lost declaration turns role features on and refuses the generation (${invalid ? "lost old fields" : "invalid new map"})`,
     () =>
       Effect.gen(function* () {
         const agents = yield* Agent.Service
@@ -238,14 +243,18 @@ for (const invalid of [false, true])
             profileLosses: () => result.profileLosses ?? [],
           }),
         )
-        expect(JSON.stringify(yield* agents.get(Agent.ID.make("build")))).toBe(before)
-        expect((yield* agents.get(Agent.ID.make("build")))?.mode).toBe("primary")
-        expect((yield* agents.get(Agent.ID.make("build")))?.hidden).not.toBe(true)
+        const build = yield* agents.get(Agent.ID.make("build"))
+        expect(JSON.stringify(build)).not.toBe(before)
+        expect(build?.system).toContain("Role/model profile configuration refused for build")
+        expect(build?.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }])
+        expect(build?.mode).toBe(invalid ? "subagent" : "primary")
+        expect(build?.hidden).toBe(invalid)
         const blocked = yield* agents.select(Agent.ID.make("build")).pipe(Effect.exit)
         expect(Exit.isFailure(blocked)).toBe(true)
       }).pipe(Effect.provide(Config.testLayer([]))),
   )
 
+// ACF: CP-ocp-117. Each file declares a role feature, so role features are on and the generation refuses.
 for (const sample of [
   {
     name: "native new-map decoder",
@@ -268,10 +277,12 @@ for (const sample of [
     body: system,
     present: false,
     legacy: false,
+    // The refusal stub keeps the rejected entry's mode and visibility.
+    kept: { mode: "subagent" as const, hidden: true },
   },
   { name: "malformed frontmatter loss", header: "broken: [", body: system, present: false, legacy: false },
 ])
-  it.live(`OFF Markdown ${sample.name} retains 8b36 definitions and refuses separately`, () =>
+  it.live(`Markdown ${sample.name}: the declaration turns role features on and the generation refuses`, () =>
     Effect.gen(function* () {
       const agents = yield* Agent.Service
       const fs = yield* FSUtil.Service
@@ -282,22 +293,48 @@ for (const sample of [
         `---\n${sample.header}\n---\n${sample.body}`,
       )
       yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agents) }))
-      const baseline = JSON.stringify(yield* agents.list())
       const entry = new Directory({ type: "directory", path: AbsolutePath.make(directory.path) })
       yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agents) })).pipe(
         Effect.provide(Config.testLayer([entry])),
       )
       const reviewer = yield* agents.get(Agent.ID.make("reviewer"))
-      if (!sample.present) {
-        expect(reviewer).toBeUndefined()
-        expect(JSON.stringify(yield* agents.list())).toBe(baseline)
-      } else {
-        expect(reviewer?.system).toBe("Unconditional role")
-        expect(reviewer?.modelPermissions).toBeUndefined()
-        expect(reviewer?.roleProfiles).toBeUndefined()
-        if (sample.legacy) expect(reviewer?.request.body).toEqual({ model_permissions: { "test/m": [rule] } })
-        else expect(reviewer?.request.body).toEqual({})
-      }
+      expect(reviewer?.system).toContain("Role/model profile configuration refused for reviewer")
+      expect(reviewer?.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }])
+      expect(reviewer?.roleProfiles).toBe(true)
+      if (sample.kept) expect({ mode: reviewer?.mode, hidden: reviewer?.hidden }).toEqual(sample.kept)
       expect(Exit.isFailure(yield* agents.select(Agent.ID.make("build")).pipe(Effect.exit))).toBe(true)
+    }),
+  )
+
+// ACF: CP-ocp-117. Role features follow the configuration's own declarations, configuration-wide: any declaration
+// (a model-tagged prompt, model_permissions or a retirement) turns them on for every agent, including agents that
+// declare none; model_profiles alone gives profile selection only.
+const profiles = [{ alias: "m", model: { providerID: model.providerID, model: model.id, variant: model.variant } }]
+for (const example of [
+  { name: "model_profiles alone", agents: { reviewer: { system: "Plain role", model_profiles: profiles } }, on: false },
+  {
+    name: "one agent's model_permissions, another plain",
+    agents: { reviewer: { system: "Plain role", model_permissions: { "test/m": [rule] } }, plain: { system: "Plain" } },
+    on: true,
+  },
+  {
+    name: "one agent's tagged prompt, another with profiles only",
+    agents: { reviewer: { system }, plain: { system: "Plain", model_profiles: profiles } },
+    on: true,
+  },
+  { name: "a retirement only", agents: { old: { unavailable: "Retired." }, plain: { system: "Plain" } }, on: true },
+])
+  it.effect(`role features follow the configuration's declarations: ${example.name}`, () =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agents) }))
+      const entry = new Document({ type: "document", info: Schema.decodeUnknownSync(Info)({ agents: example.agents }) })
+      yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agents) })).pipe(
+        Effect.provide(Config.testLayer([entry])),
+      )
+      const listed = yield* agents.list()
+      expect(listed.length).toBeGreaterThan(1)
+      // Every agent, built-in ones included, carries the same derived state.
+      expect(listed.every((item) => (item.roleProfiles === true) === example.on)).toBe(true)
     }),
   )

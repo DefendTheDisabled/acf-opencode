@@ -1,5 +1,6 @@
-// CP-ocp-103 2.13 config seam: `experimental.interlink` and the per-agent `interlink_per_turn`, through the real
-// normalizer and, for the per-agent limit, the real Location's agents and the real counted gate.
+// CP-ocp-103 2.13 config seam: `interlink` (top level since CP-ocp-117; `experimental.interlink` is its deprecated
+// alias) and the per-agent `interlink_per_turn`, through the real normalizer and, for the per-agent limit, the real
+// Location's agents and the real counted gate.
 import { beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
@@ -24,32 +25,51 @@ beforeEach(() => {
   execution.wakes.length = 0
 })
 
-const experimental = (input: unknown) => {
-  const result = ConfigNormalize.normalize({ experimental: input })
+const top = (input: unknown) => {
+  const result = ConfigNormalize.normalize({ interlink: input })
   if (result.type !== "normalized") throw new Error("rejected")
-  return { experimental: result.encoded.experimental, diagnostics: result.diagnostics }
+  return { interlink: result.encoded.interlink, diagnostics: result.diagnostics }
 }
 
-describe("experimental.interlink", () => {
+describe("interlink", () => {
   test("keeps its four keys (CP-104 B2 adds marker) and ignores others", () => {
-    const result = experimental({
-      interlink: { enabled: true, pair_limit: 3, per_turn: 5, boot_stage_ms: 0, marker: false },
-    })
-    expect(result.experimental).toEqual({ interlink: { enabled: true, pair_limit: 3, per_turn: 5, marker: false } })
+    const result = top({ enabled: true, pair_limit: 3, per_turn: 5, boot_stage_ms: 0, marker: false })
+    expect(result.interlink).toEqual({ enabled: true, pair_limit: 3, per_turn: 5, marker: false })
     expect(result.diagnostics).toEqual([])
-    expect(experimental({ interlink: { marker: "yes" } }).experimental).toBeUndefined()
+    expect(top({ marker: "yes" }).interlink).toBeUndefined()
   })
 
   test("a block without enabled stays a block without enabled; nothing defaults it on", () => {
-    expect(experimental({ interlink: { pair_limit: 3 } }).experimental).toEqual({ interlink: { pair_limit: 3 } })
-    expect(experimental({ interlink: {} }).experimental).toEqual({ interlink: {} })
+    expect(top({ pair_limit: 3 }).interlink).toEqual({ pair_limit: 3 })
+    expect(top({}).interlink).toEqual({})
   })
 
   test("an invalid block is dropped with a diagnostic, never half-applied", () => {
-    const result = experimental({ interlink: { enabled: true, pair_limit: 0 } })
-    expect(result.experimental).toBeUndefined()
-    expect(result.diagnostics.map((item) => item.path.join("."))).toEqual(["experimental.interlink"])
-    expect(experimental({ interlink: { enabled: "yes" } }).experimental).toBeUndefined()
+    const result = top({ enabled: true, pair_limit: 0 })
+    expect(result.interlink).toBeUndefined()
+    expect(result.diagnostics.map((item) => item.path.join("."))).toEqual(["interlink"])
+    expect(top({ enabled: "yes" }).interlink).toBeUndefined()
+  })
+
+  test("the experimental name is a deprecated alias with the same validation", () => {
+    const alias = ConfigNormalize.normalize({ experimental: { interlink: { enabled: true, per_turn: 5 } } })
+    expect(alias).toEqual({
+      type: "normalized",
+      encoded: { interlink: { enabled: true, per_turn: 5 } },
+      diagnostics: [
+        {
+          kind: "deprecated",
+          path: ["experimental", "interlink"],
+          message: "deprecated setting: use top-level interlink",
+        },
+      ],
+    })
+    const invalid = ConfigNormalize.normalize({ experimental: { interlink: { enabled: true, pair_limit: 0 } } })
+    expect(invalid.type === "normalized" ? invalid.encoded.interlink : "rejected").toBeUndefined()
+    expect(invalid.type === "normalized" ? invalid.diagnostics.map((item) => item.kind) : []).toEqual([
+      "deprecated",
+      "invalid",
+    ])
   })
 })
 
@@ -101,8 +121,7 @@ describe("interlink_per_turn", () => {
 })
 
 describe("InterlinkConfig.read (per Location, per key)", () => {
-  const doc = (interlink: unknown) =>
-    new Document({ type: "document", info: new Info({ experimental: { interlink } as never }) })
+  const doc = (interlink: unknown) => new Document({ type: "document", info: new Info({ interlink } as never) })
   test("off unless a document sets enabled: true; a later document's key wins, other keys are kept", () => {
     expect(InterlinkConfig.read([])).toEqual({ on: false, marker: false })
     expect(InterlinkConfig.read([doc({ pair_limit: 3 })])).toEqual({ on: false, pairLimit: 3, marker: false })
@@ -111,7 +130,7 @@ describe("InterlinkConfig.read (per Location, per key)", () => {
       on: true,
       perTurn: 9,
       pairLimit: 4,
-      marker: false,
+      marker: true,
     })
     expect(InterlinkConfig.read([doc({ enabled: true }), doc({ enabled: false })])).toEqual({
       on: false,
@@ -123,5 +142,13 @@ describe("InterlinkConfig.read (per Location, per key)", () => {
       on: true,
       marker: false,
     })
+  })
+
+  // ACF: CP-ocp-117. An unset marker follows `enabled`: on wherever Interlink is on; an explicit false turns it off.
+  test("an unset marker follows enabled", () => {
+    expect(InterlinkConfig.read([doc({ enabled: true })])).toEqual({ on: true, marker: true })
+    expect(InterlinkConfig.read([doc({ enabled: true, marker: false })])).toEqual({ on: true, marker: false })
+    expect(InterlinkConfig.read([doc({ marker: false }), doc({ enabled: true })])).toEqual({ on: true, marker: false })
+    expect(InterlinkConfig.read([doc({ enabled: false })])).toEqual({ on: false, marker: false })
   })
 })

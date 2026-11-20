@@ -173,9 +173,7 @@ const ready = Effect.fnUntraced(function* (warmup = true, refusing = false) {
     }),
   )
   const config = yield* Config.Test
-  yield* config.setEntries([
-    new Document({ type: "document", info: new Info({ experimental: { cache_hold: { enabled: true } } }) }),
-  ])
+  yield* config.setEntries([new Document({ type: "document", info: new Info({ cache_hold: { enabled: true } }) })])
   const bus = yield* Bus.Service
   yield* bus.publish(Event.Updated, {})
   yield* TestClock.adjust(0)

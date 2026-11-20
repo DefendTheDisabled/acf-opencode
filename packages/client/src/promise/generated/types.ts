@@ -417,14 +417,9 @@ export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
 
-export type ConfigExperimentalInterlink = {
-  enabled?: boolean
-  pair_limit?: number
-  per_turn?: number
-  marker?: boolean
-}
+export type ConfigInterlink = { enabled?: boolean; pair_limit?: number; per_turn?: number; marker?: boolean }
 
-export type ConfigExperimentalContentFilterFallback = {
+export type ConfigContentFilterFallback = {
   models: { [x: string]: string }
   retry_only?: Array<string>
   repeat?: number
@@ -3023,9 +3018,13 @@ export type ConfigEntry =
             }
           }
         }
+        interlink?: ConfigInterlink
+        permission_timeout?: number
+        continue_loop_on_deny?: boolean
+        work_dir?: string
+        content_filter_fallback?: ConfigContentFilterFallback
+        cache_hold?: JsonValue
         experimental?: {
-          acf_role_profiles?: boolean
-          cache_hold?: JsonValue
           fast_models?: Array<string>
           portable_shell_scanner?: boolean
           todo?: boolean
@@ -3035,13 +3034,7 @@ export type ConfigEntry =
           schedules?: boolean
           artifacts?: boolean
           subagent_depth?: number
-          interlink?: ConfigExperimentalInterlink
-          subagent_attached_return?: boolean
           location_idle_timeout?: string | false
-          content_filter_fallback?: ConfigExperimentalContentFilterFallback
-          permission_timeout?: number
-          continue_loop_on_deny?: boolean
-          work_dir?: string
           policies?: Array<{
             action:
               | "provider.use"

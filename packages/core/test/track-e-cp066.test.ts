@@ -1,5 +1,5 @@
 // CP-ocp-066 C-1 through the real host (Core's registered plugin set and hook pipeline): the assembled subagent tool
-// description with and without experimental.subagent_attached_return, the running receipts by kind, and the
+// description (always with the protocol since CP-ocp-117), the running receipts by kind, and the
 // `[attached async subagents: 0]` status line's predicate on primary requests only (T-1).
 // Author: Partner-Opus 2026-10-22T19:34-05:00.
 import { describe, expect } from "bun:test"
@@ -79,13 +79,13 @@ const it = testEffect(
   ),
 )
 
-const config = (attached: boolean) => ({
-  experimental: { subagent_depth: 3, ...(attached ? { subagent_attached_return: true } : {}) },
+const config = () => ({
+  experimental: { subagent_depth: 3 },
   agents: { plain: { mode: "subagent", model: "test/child" } },
 })
 
-const project = Effect.fn("Cp066Test.project")(function* (dir: string, attached: boolean) {
-  yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config(attached))))
+const project = Effect.fn("Cp066Test.project")(function* (dir: string) {
+  yield* Effect.promise(() => Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config())))
   const location = Location.Ref.make({ directory: AbsolutePath.make(dir) })
   const sessions = yield* Session.Service
   const root = yield* sessions.create({ location, model: ref("test/parent") })
@@ -164,15 +164,14 @@ const record = (parent: Session.ID, notificationID: string, extra: Partial<Job.M
 const notice = (extra: Record<string, unknown> = {}) => ({ source: "subagent", childID: "ses_g", agent: "plain", state: "completed", ...extra })
 
 describe("CP-ocp-066 C-1 text and receipts", () => {
-  it.effect("the protocol, notes 2 and 3 and the receipts appear only with the switch on", () =>
+  it.effect("the protocol and notes 2 and 3 are always in the description (CP-ocp-117)", () =>
     Effect.sync(() => {
-      const on = DelegationText.describe(true)
-      expect(DelegationText.describe(false)).toBe(DelegationText.description)
+      const on = DelegationText.description
       expect(on).toContain("2. Once you have delegated work to an agent, do not duplicate that work yourself unless otherwise warranted. Continue with non-overlapping tasks, or wait for the result. If the subagent tool returns a running receipt, the result will be automatically delivered when ready.")
       expect(on).toContain("3. When the agent is done, it will return a single message back to you for each answer it completes.")
       expect(on).not.toContain("its final response is returned to you")
       // Note 7 stays; the protocol follows the notes and precedes the catalog.
-      const catalog = DelegationText.withCatalog([{ id: "plain", modelID: "child" }], true)
+      const catalog = DelegationText.withCatalog([{ id: "plain", modelID: "child" }])
       expect(catalog.indexOf("7. Use async only")).toBeLessThan(catalog.indexOf("**Async Subagent Protocol**"))
       expect(catalog.indexOf("**Async Subagent Protocol**")).toBeLessThan(catalog.indexOf("Available agent types"))
       expect(catalog).toContain(`the system will report to the subagent invocation's agent \`${DelegationText.STATUS}\``)
@@ -198,16 +197,15 @@ describe("CP-ocp-066 C-1 text and receipts", () => {
     }),
   )
 
-  for (const attached of [true, false])
-    it.live(`the assembled description and an async receipt through the wrapped tool (switch ${attached ? "on" : "off"})`, () =>
+  it.live("the assembled description and an async receipt through the wrapped tool", () =>
       withDir((dir) =>
         Effect.gen(function* () {
-          const setup = yield* project(dir, attached)
+          const setup = yield* project(dir)
           const definition = (yield* toolDefinitions(setup.registry)).find((tool) => tool.name === SubagentTool.name)
           const event: any = yield* setup.hooks.trigger("session", "context", request(setup, setup.root.id) as never)
           const text: string = event.tools[SubagentTool.name]?.description ?? ""
-          expect(text.includes("**Async Subagent Protocol**")).toBe(attached)
-          expect(text.startsWith(attached ? DelegationText.describe(true) : DelegationText.description)).toBe(true)
+          expect(text.includes("**Async Subagent Protocol**")).toBe(true)
+          expect(text.startsWith(DelegationText.description)).toBe(true)
           expect((definition?.inputSchema as any).properties.async.description).toBe(DelegationText.field.async)
           const result: any = yield* executeTool(setup.registry, {
             sessionID: setup.root.id,
@@ -218,8 +216,8 @@ describe("CP-ocp-066 C-1 text and receipts", () => {
           const content = JSON.stringify(result.content)
           expect(result.metadata?.status).toBe("running")
           expect(result.metadata?.receipt).toBe("started")
-          expect(content.includes(DelegationText.receipt.started)).toBe(attached)
-          expect(content.includes("working in the background")).toBe(!attached)
+          expect(content.includes(DelegationText.receipt.started)).toBe(true)
+          expect(content.includes("working in the background")).toBe(false)
           expect(content).toContain(String(result.metadata?.sessionID))
         }),
       ),
@@ -230,7 +228,7 @@ describe("CP-ocp-066 C-1 status line", () => {
   it.live("present once the run's attached results have arrived; absent while one is owed, then again after it", () =>
     withDir((dir) =>
       Effect.gen(function* () {
-        const setup = yield* project(dir, true)
+        const setup = yield* project(dir)
         const child = yield* runningChild(setup)
         // Nothing attached in this run yet.
         expect(yield* statusOf(setup, child)).toBe(false)
@@ -255,10 +253,10 @@ describe("CP-ocp-066 C-1 status line", () => {
     ),
   )
 
-  it.live("absent after an exhausted delivery or a stop's evidence, for a root, and with the switch off", () =>
+  it.live("absent after an exhausted delivery or a stop's evidence, and for a root", () =>
     withDir((dir) =>
       Effect.gen(function* () {
-        const on = yield* project(dir, true)
+        const on = yield* project(dir)
         const exhausted = yield* runningChild(on)
         yield* deliver(exhausted, { type: "synthetic", metadata: notice() })
         expect(yield* statusOf(on, exhausted)).toBe(true)
@@ -274,14 +272,4 @@ describe("CP-ocp-066 C-1 status line", () => {
     ),
   )
 
-  it.live("absent with the switch off", () =>
-    withDir((dir) =>
-      Effect.gen(function* () {
-        const off = yield* project(dir, false)
-        const child = yield* runningChild(off)
-        yield* deliver(child, { type: "synthetic", metadata: notice() })
-        expect(yield* statusOf(off, child)).toBe(false)
-      }),
-    ),
-  )
 })

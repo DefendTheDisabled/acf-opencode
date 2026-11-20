@@ -99,7 +99,7 @@ export function interlinkWindowFixture(on = true) {
       project: { id: "proj_b5", directory: interlinkDirectory, canonical: interlinkDirectory },
     }
     if (url.pathname === "/api/config")
-      return Response.json([{ type: "document", info: { experimental: { interlink: { enabled: on } } } }])
+      return Response.json([{ type: "document", info: { interlink: { enabled: on } } }])
     if (url.pathname === "/api/project")
       return Response.json([
         {
