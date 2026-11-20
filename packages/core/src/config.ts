@@ -537,7 +537,13 @@ export const layer = (options?: Options) =>
             .subscribe(target, requestReload)
             .pipe(
               Effect.flatMap(
-                Stream.runForEach((update) => PubSub.publish(updates, update).pipe(Effect.andThen(requestReload))),
+                Stream.runForEach((update) =>
+                  PubSub.publish(updates, update).pipe(
+                    Effect.andThen(
+                      ConfigWatch.isGlobalLogUpdate(sources.global, update.path) ? Effect.void : requestReload,
+                    ),
+                  ),
+                ),
               ),
               FiberMap.run(watched, key, { onlyIfMissing: true, startImmediately: true }),
             )

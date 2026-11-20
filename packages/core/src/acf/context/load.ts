@@ -11,7 +11,7 @@ import type { ItemPositions } from "./identity.js"
 import type { LabelPlan } from "./labels.js"
 import type { LabelTemplate } from "@opencode/plugin/effect/acf-context"
 import type { RecordEntry } from "./validate.js"
-import { lineage, type Lineage } from "./present.js"
+import { lineage, present, type Lineage } from "./present.js"
 import { ContextPresentation } from "./presentation.js"
 import { ContextStore } from "./store.js"
 import { ContextSelection } from "./selection.js"
@@ -29,6 +29,7 @@ export interface Presentation {
   readonly tailSeq: number
   readonly watermark: number
   readonly labels: readonly LabelPlan[]
+  readonly ordinalTail?: ContextOrdinals.Tail
   readonly items: ItemPositions
 }
 export interface Source {
@@ -184,20 +185,21 @@ export const build = Effect.fn("ContextLoad.build")(function* (
       lineage: resolved,
       template: state.template,
     })
-    const ordinals = state.template?.emit
-      ? (numbering ??
-        (yield* ContextOrdinals.resolve(
-          db,
-          sessionID,
-          rows.map((row) => ({
-            id: row.message.id,
-            type: row.message.type,
-            seq: row.seq,
-            ...(userOnly(row.message) ? { userOnly: true as const } : {}),
-          })),
-          { intervals: clock.intervals, skipped: clock.skipped },
-        )))
-      : new Map<StoredRow["message"]["id"], number | undefined>()
+    const numbered =
+      state.template?.emit && !numbering
+        ? yield* ContextOrdinals.resolveWithTail(
+            db,
+            sessionID,
+            rows.map((row) => ({
+              id: row.message.id,
+              type: row.message.type,
+              seq: row.seq,
+              ...(userOnly(row.message) ? { userOnly: true as const } : {}),
+            })),
+            { intervals: clock.intervals, skipped: clock.skipped },
+          )
+        : undefined
+    const ordinals = numbering ?? numbered?.ordinals ?? new Map<StoredRow["message"]["id"], number | undefined>()
     return {
       entries: shown,
       presentation: {
@@ -208,11 +210,43 @@ export const build = Effect.fn("ContextLoad.build")(function* (
         tailSeq,
         watermark,
         labels: plan(shown, ordinals, state.template),
+        ordinalTail: numbered?.tail,
         items: ContextIdentity.items(rows.map((row) => row.message)),
       } satisfies Presentation,
     }
   })
   return { source, render }
+})
+
+/** Decorate fresh host rows without loading history again or changing the text the runner pushed. */
+export const appendLabels = Effect.fnUntraced(function* (
+  db: Database.Interface["db"],
+  presentation: Presentation | undefined,
+  rows: readonly PresentedMessage[],
+  loadedCount: number,
+) {
+  const template = presentation?.state.template
+  if (!presentation || !template?.emit || rows.length === loadedCount) return presentation?.labels
+  const appended = rows
+    .slice(loadedCount)
+    .filter((message): message is StoredRow["message"] => !message.id.startsWith("ctx_"))
+  const last = appended.at(-1)
+  if (!last) return presentation.labels
+  const numbered = yield* ContextOrdinals.fromTail(
+    db,
+    presentation.state.sessionID,
+    presentation.watermark,
+    presentation.ordinalTail,
+    last.id,
+  )
+  const seqs = new Map(numbered.keys.map((row) => [row.id, row.seq]))
+  const stored = appended.flatMap((message) => {
+    const seq = seqs.get(message.id)
+    return seq === undefined ? [] : [{ seq, message }]
+  })
+  // Existing records can't cover fresh IDs or future seqs. Reuse echo stripping and visibility for placement.
+  const labels = plan(present(stored, [], { template }), numbered.ordinals, template)
+  return labels.length ? [...presentation.labels, ...labels] : presentation.labels
 })
 
 /** Present kept text without reading attachment bytes. User file refs pass around the pure function unchanged. */
