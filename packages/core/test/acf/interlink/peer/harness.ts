@@ -274,6 +274,9 @@ export interface PeerRowInput {
   readonly payload?: InterlinkSql.Payload | null
   readonly time_closed?: number | null
   readonly task?: string | null
+  /** The relationship, when not the fixed fixture one (slice 6's real-store tests). */
+  readonly service?: string
+  readonly context?: string
 }
 
 /** A peer row, through K's declaration: no sender, `peer_*` set, a synthetic payload with K's origin by default. */
@@ -309,9 +312,9 @@ export const peerRow = (base: InterlinkBase.Part, value: PeerRowInput) =>
       followups: 0,
       time_created: 1,
       time_closed: value.time_closed ?? null,
-      peer_service: PEER,
+      peer_service: value.service ?? PEER,
       peer_host: HOST,
-      peer_context: CONTEXT,
+      peer_context: value.context ?? CONTEXT,
       peer_session: "ses_fixture_peer_caller",
       peer_epoch: value.epoch ?? 1,
     })
@@ -321,15 +324,24 @@ export const peerRow = (base: InterlinkBase.Part, value: PeerRowInput) =>
 /** The relationship's scope row, `valid` in epoch 1 by default, with the stored admission pair. */
 export const scope = (
   base: InterlinkBase.Part,
-  value: { state?: "valid" | "held" | "ended"; epoch?: number; end_cause?: "peer" | "copy" | "other" } = {},
+  value: {
+    state?: "valid" | "held" | "ended"
+    epoch?: number
+    end_cause?: "peer" | "copy" | "other"
+    /** The relationship and its pair, when not the fixed fixture ones (slice 6's real-store tests). */
+    service?: string
+    context?: string
+    admission?: string
+    own_admission?: string
+  } = {},
 ) =>
   base.db
     .insert(InterlinkPeerTables.ScopeTable)
     .values({
-      peer_service: PEER,
-      context: CONTEXT,
-      admission: "admission-peer-fixture",
-      own_admission: "admission-own-fixture",
+      peer_service: value.service ?? PEER,
+      context: value.context ?? CONTEXT,
+      admission: value.admission ?? "admission-peer-fixture",
+      own_admission: value.own_admission ?? "admission-own-fixture",
       epoch: value.epoch ?? 1,
       state: value.state ?? "valid",
       since: 5,

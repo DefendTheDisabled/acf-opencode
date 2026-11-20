@@ -328,9 +328,12 @@ export class Nested extends Error {}
  * to nest inside another transaction; inner helpers take the snapshot as an argument.
  *
  * Taking the guard and registering its release are one uninterruptible step, and only the body runs interruptible:
- * an interruption between the two would strand a real N guard (C20). The mask waits for nothing, because `validity`
- * never waits inside `peerTx` (a busy read is `Busy`). `peer` carries the test cut `k.tx.after-snapshot`, at the
- * point where that interruption once landed; inert in production.
+ * an interruption between the two would strand a real N guard (C20). The release is registered as soon as a read
+ * is not busy, before anything else runs, so nothing that fails after the take can strand it either. The mask waits
+ * for nothing, because `validity` never waits inside `peerTx` (a busy read is `Busy`). `peer` carries two test
+ * cuts, inert in production: `k.tx.after-take`, in the mask's own gap, where only an interruption can land (it is
+ * deferred to the body's start); and `k.tx.after-snapshot`, after the registration, where a failing cut exits with
+ * the release already owed.
  */
 export const peerTx = <A>(
   atomically: <X>(effect: Effect.Effect<X>) => Effect.Effect<X>,
@@ -349,11 +352,19 @@ export const peerTx = <A>(
             Effect.gen(function* () {
               const taken = yield* validity
               if ("type" in taken) return taken
-              if (peer !== undefined) yield* cut(peer, "k.tx.after-snapshot")
+              // The mask's own gap: an interruption landing here is deferred; any other failure of this cut is
+              // dropped, because nothing may exit before the release is owed.
+              if (peer !== undefined)
+                yield* cut(peer, "k.tx.after-take").pipe(
+                  Effect.catchCause((cause) =>
+                    Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.void,
+                  ),
+                )
               yield* Scope.addFinalizer(
                 release,
                 Effect.sync(() => taken.release()),
               )
+              if (peer !== undefined) yield* cut(peer, "k.tx.after-snapshot")
               return yield* restore(body(taken))
             }),
           ).pipe(Effect.provideService(InPeerTx, true)),

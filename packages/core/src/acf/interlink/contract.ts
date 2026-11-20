@@ -136,6 +136,8 @@ export type KCut =
   | "k.branch.after-prepass"
   | "k.branch.after-owner-repair"
   | "k.tx.before-commit"
+  /** Slice 6 (C20): between N's take and the release's registration; only an interruption can land there. */
+  | "k.tx.after-take"
   | "k.tx.after-snapshot"
   | "k.claim.after-commit"
   | "k.end.after-fence"

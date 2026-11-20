@@ -30,17 +30,11 @@ import { RELATIONSHIP_ENDED, WITHDRAWN_BY_USER } from "./scope.js"
 
 type DB = Database.Interface["db"]
 
-/**
- * N's scalar encoding of a time, from epoch milliseconds.
- * TODO(CP-ocp-113, N-02): N-02 adds a pure, checked `Stamp`; until then the caller sets it (`Port.stamp`).
- */
+/** N's scalar encoding of a time, from epoch milliseconds (`Port.stamp`). */
 export type Stamp = (ms: number) => Timestamp
 
-/**
- * The item port's stamp in production (slice 6): RFC 3339 UTC with milliseconds, the form N's codec writes.
- * TODO(CP-ocp-113, N-02): replace with N's checked stamp from `InterlinkNetworkCodec` when N-02 lands.
- */
-export const stamp: Stamp = (ms) => new Date(ms).toISOString()
+/** The item port's stamp in production: N's checked encoding (N-02), RFC 3339 UTC with milliseconds. */
+export const stamp: Stamp = InterlinkNetworkCodec.stamp
 
 /**
  * What an item K writes needs beyond its row: N's time encoding (`stamp`) and two of K's own reads, the holder

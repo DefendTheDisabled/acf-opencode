@@ -388,18 +388,22 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
   )
 
   it.live(
-    "an interruption right after the snapshot is taken still releases N's guard exactly once (C20); control: a normal commit releases once",
+    "an interruption, or a failure, right after the snapshot is taken still releases N's guard exactly once (C20); control: a normal commit releases once",
     () =>
       Effect.gen(function* () {
         const reached = yield* Deferred.make<void>()
         const held = yield* Deferred.make<void>()
         let hold = false
+        let fail = false
+        let failTake = false
         const { base, db } = yield* boot({
           fact: facts.active,
           cut: (name) =>
-            name === "k.tx.after-snapshot" && hold
+            name === "k.tx.after-take" && hold
               ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(held)))
-              : Effect.void,
+              : (name === "k.tx.after-snapshot" && fail) || (name === "k.tx.after-take" && failTake)
+                ? Effect.die(new Error("the cut failed (fixture)"))
+                : Effect.void,
         })
         base.peer.readiness = "classified"
         let released = 0
@@ -422,7 +426,8 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
           base.peer,
         )
         expect(released).toBe(1)
-        // Held at the cut, just after N's guard was taken, the fiber is interrupted.
+        // Held in the mask's gap, just after N's guard was taken and before its release is registered, the fiber is
+        // interrupted: the mask defers it to the body's start.
         hold = true
         const fiber = yield* InterlinkPeerScope.peerTx(
           base.atomically,
@@ -438,6 +443,29 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
         yield* Fiber.join(interrupting)
         expect(released).toBe(2)
         expect(ran).toBe(false)
+        // A cut that fails after the take, not one interrupted: the release is already owed, so it runs once.
+        hold = false
+        fail = true
+        const failed = yield* InterlinkPeerScope.peerTx(
+          base.atomically,
+          Effect.sync(snapshot),
+          () => Effect.sync(() => (ran = true)),
+          base.peer,
+        ).pipe(Effect.exit)
+        expect(failed._tag).toBe("Failure")
+        expect(released).toBe(3)
+        expect(ran).toBe(false)
+        // In the gap, only an interruption counts: a failing cut there is dropped, and the transaction goes on.
+        fail = false
+        failTake = true
+        yield* InterlinkPeerScope.peerTx(
+          base.atomically,
+          Effect.sync(snapshot),
+          () => Effect.sync(() => (ran = true)),
+          base.peer,
+        )
+        expect(released).toBe(4)
+        expect(ran).toBe(true)
       }),
   )
 })
