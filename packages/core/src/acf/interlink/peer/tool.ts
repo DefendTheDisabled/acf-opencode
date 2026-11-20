@@ -40,11 +40,7 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
       readonly peer_host: string | null
       readonly peer_service: string
       readonly context: string
-    }) =>
-      (row.peer_host === null
-        ? undefined
-        : peer.labels?.(row.peer_host as HostID, row.peer_service as ServiceID, row.context as ContextID).server
-            .value) ?? row.peer_service
+    }) => InterlinkPeerScope.serverLabel(peer, row.peer_host, row.peer_service, row.context)
 
     /** An outbox row's tool result: from its first attempt's observation, or from its current state (L-076). */
     const describe = (row: OutRow, observation: TransportObservation | undefined, repeated: boolean): RemoteSent => {

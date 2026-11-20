@@ -1,17 +1,15 @@
 export * as InterlinkPeerDispatch from "./dispatch.js"
 
-import { and, asc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm"
-import { Cause, Effect, Option } from "effect"
+import { and, asc, eq, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm"
+import { Cause, Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { SessionMessage } from "../../../session/message.js"
-import { InterlinkSql } from "../tables.js"
 import { InterlinkText } from "../text.js"
 import type { Notified, SessionID } from "../contract.js"
 import type {
   Binding,
   CancelResult,
   ContextID,
-  FinalDecision,
   FrozenItem,
   HostID,
   Item,
@@ -25,6 +23,7 @@ import type { InterlinkRows } from "../rows.js"
 import type { InterlinkLimits } from "../limits.js"
 import { InterlinkPeerItems } from "./items.js"
 import { InterlinkPeerMerge } from "./merge.js"
+import { InterlinkPeerRecords } from "./records.js"
 import { InterlinkPeerScope } from "./scope.js"
 import { InterlinkPeerTables } from "./tables.js"
 
@@ -36,7 +35,6 @@ import { InterlinkPeerTables } from "./tables.js"
 // gate is held across a claim, an attempt or an observation (G1 constraint 2).
 
 const Out = InterlinkPeerTables.OutboxTable
-const Scopes = InterlinkPeerTables.ScopeTable
 export type OutRow = typeof Out.$inferSelect
 type ID = SessionMessage.ID
 
@@ -90,12 +88,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
 
     /** N's time encoding when its port is set; A's own clock as ISO time otherwise (A's local labels only). */
     const stamp = (ms: number): Timestamp => peer.items?.stamp(ms) ?? new Date(ms).toISOString()
-    const own = () => (peer.fact.type === "active" ? peer.fact.own : undefined)
-    const linked = () => peer.readiness === "linked"
+    const own = () => InterlinkPeerScope.own(peer)
+    const linked = () => InterlinkPeerScope.linked(peer)
     const serverOf = (row: Pick<OutRow, "peer_host" | "peer_service" | "context">) =>
-      (row.peer_host === null
-        ? undefined
-        : peer.labels?.(row.peer_host, row.peer_service, row.context as ContextID).server.value) ?? row.peer_service
+      InterlinkPeerScope.serverLabel(peer, row.peer_host, row.peer_service, row.context)
+    const setOut = (id: string, values: Parameters<typeof InterlinkPeerRecords.setOut>[2], guard?: SQL) =>
+      InterlinkPeerRecords.setOut(db, id, values, guard)
 
     const outRow = (id: string) =>
       db
@@ -106,11 +104,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
         .pipe(Effect.orDie)
 
     /** The schedule (K 4.1): after attempt `attempts`, the next step, then every `retryEveryMs`. */
-    const nextAt = (attempts: number, at: number, retryAfter?: Timestamp) => {
-      const step = at + (settings.retrySteps[attempts - 1] ?? settings.retryEveryMs)
-      const after = retryAfter === undefined ? Number.NaN : Date.parse(retryAfter)
-      return Number.isNaN(after) ? step : Math.max(step, after)
-    }
+    const nextAt = (attempts: number, at: number, retryAfter?: Timestamp) =>
+      InterlinkPeerScope.retryAt(
+        at,
+        InterlinkPeerScope.step(settings.retrySteps, settings.retryEveryMs, attempts),
+        retryAfter,
+      )
 
     /**
      * The restart grace (K 2.5, 4.1): one attempt, within 15 minutes of the period's end, for an item whose period
@@ -150,13 +149,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
     /** The merge's write-back for a task or start row (K 5.3), with A's own close time the first time it closes. */
     const merged = (row: OutRow, evidence: InterlinkPeerMerge.Evidence, at: number) => {
       const result = InterlinkPeerMerge.merge(InterlinkPeerMerge.viewOf(row, stamp), evidence)
-      return {
-        result,
-        set: {
-          ...InterlinkPeerMerge.columnsOf(result.view, row),
-          ...(result.view.state !== "open" && row.closed_seen_at === null ? { closed_seen_at: at } : {}),
-        },
-      }
+      return { result, set: InterlinkPeerMerge.setOf(result.view, row, at) }
     }
 
     /** A final notice to the row's owner (K 4.2 F8): a native pending row decided in the caller's transaction. */
@@ -169,8 +162,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
         text,
         passive,
       })
-      if (told !== undefined)
-        yield* db.update(Out).set({ told: told.id }).where(eq(Out.id, row.id)).run().pipe(Effect.orDie)
+      if (told !== undefined) yield* setOut(row.id, { told: told.id })
       return told
     })
 
@@ -245,41 +237,28 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       if (built === undefined || built.type !== "frozen") return undefined
       const written = yield* db
         .insert(Out)
-        .values({
-          id,
-          schema_version: InterlinkSql.SCHEMA_VERSION,
-          kind: "cancel",
-          task: target.id,
-          notice_key: key,
-          context: target.context,
-          epoch: target.epoch,
-          peer_service: target.peer_service,
-          peer_host: target.peer_host,
-          peer_session: target.peer_session,
-          local_session: target.local_session,
-          attestation: target.attestation,
-          payload: built.frozen.item as unknown as Record<string, unknown>,
-          digest: built.frozen.digest,
-          resources: [],
-          delivery: "owed",
-          attempts: 0,
-          expires_at: expires,
-          time_created: at,
-        })
+        .values(
+          InterlinkPeerRecords.outValues({
+            frozen: built.frozen,
+            task: target.id,
+            key,
+            context: target.context,
+            epoch: target.epoch,
+            peer: { service: target.peer_service, host: target.peer_host, session: target.peer_session },
+            local: target.local_session,
+            attestation: target.attestation,
+            expires,
+            at,
+          }),
+        )
         .onConflictDoNothing()
         .returning({ id: Out.id })
         .get()
         .pipe(Effect.orDie)
       // One per (T, key): a repeated disposition finds the first and changes nothing.
       if (written === undefined) return undefined
-      if (isView(target))
-        yield* db
-          .update(Out)
-          .set({ cancel: { state: "requested", at, reason, item: written?.id ?? null } })
-          .where(eq(Out.id, target.id))
-          .run()
-          .pipe(Effect.orDie)
-      return written?.id
+      if (isView(target)) yield* setOut(target.id, { cancel: { state: "requested", at, reason, item: written.id } })
+      return written.id
     })
 
     /**
@@ -347,20 +326,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             if (snapshot.value.type === "ended") return { type: "refused", why: "ended" } satisfies Enqueued as Enqueued
             let scope = yield* InterlinkPeerScope.scopeOf(db, intent.service, intent.context)
             if (scope === undefined && snapshot.value.type === "valid") {
-              yield* db
-                .insert(Scopes)
-                .values({
-                  peer_service: intent.service,
-                  context: intent.context,
-                  admission: snapshot.value.admission,
-                  own_admission: snapshot.value.ownAdmission,
-                  epoch: 1,
-                  state: "valid",
-                  since: at,
-                  swept: false,
-                })
-                .run()
-                .pipe(Effect.orDie)
+              yield* InterlinkPeerRecords.firstScope(db, intent.service, intent.context, snapshot.value, at)
               scope = yield* InterlinkPeerScope.scopeOf(db, intent.service, intent.context)
             }
             if (scope === undefined || scope.state === "ended")
@@ -373,42 +339,30 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             const row = yield* db
               .insert(Out)
               .values({
-                id,
-                schema_version: InterlinkSql.SCHEMA_VERSION,
-                kind: intent.kind,
-                task: intent.cites?.id ?? null,
-                context: intent.context,
-                epoch: scope.epoch,
-                peer_service: intent.service,
-                peer_host: intent.host,
-                peer_session: intent.session ?? null,
-                local_session: intent.caller,
-                local_message: intent.call.message,
-                local_call: intent.call.call,
-                attestation: intent.identity,
-                payload: built.frozen.item as unknown as Record<string, unknown>,
-                digest: built.frozen.digest,
-                resources: newReach ? [...intent.resources] : [],
+                ...InterlinkPeerRecords.outValues({
+                  frozen: built.frozen,
+                  task: intent.cites?.id ?? null,
+                  context: intent.context,
+                  epoch: scope.epoch,
+                  peer: { service: intent.service, host: intent.host, session: intent.session ?? null },
+                  local: intent.caller,
+                  call: intent.call,
+                  attestation: intent.identity,
+                  resources: newReach ? [...intent.resources] : [],
+                  expires,
+                  at,
+                }),
                 delivery_mode:
                   "delivery" in intent.body.payload ? (intent.body.payload.delivery as "queue" | "steer") : null,
-                delivery: "owed",
-                attempts: 0,
-                expires_at: expires,
                 admission: "unknown",
                 ...(intent.kind === "message" ? {} : { task_state: "open" as const, followups: 0 }),
-                time_created: at,
               })
               .returning()
               .get()
               .pipe(Effect.orDie)
             // A caller's citation of its open task is a follow-up, counted once with the row (as il/send.ts:87-95).
             if (intent.cites !== undefined && (intent.cites.task_state ?? "open") === "open")
-              yield* db
-                .update(Out)
-                .set({ followups: sql`coalesce(${Out.followups}, 0) + 1` })
-                .where(eq(Out.id, intent.cites.id))
-                .run()
-                .pipe(Effect.orDie)
+              yield* setOut(intent.cites.id, { followups: sql`coalesce(${Out.followups}, 0) + 1` })
             return { type: "written", row } satisfies Enqueued as Enqueued
           }),
         peer,
@@ -429,24 +383,13 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
      * uncertain message is left alone (no recall, L6) and still sent. No local notice: the owner is gone.
      */
     const ownerGone = Effect.fnUntraced(function* (row: OutRow, at: number) {
-      if (row.delivery === "owed") {
-        const view = isView(row) ? merged(row, { kind: "withdrawal", exposed: false, at: stamp(at) }, at).set : {}
-        yield* db
-          .update(Out)
-          .set({ delivery: "withdrawn", ...view })
-          .where(and(eq(Out.id, row.id), isNull(Out.in_flight)))
-          .run()
-          .pipe(Effect.orDie)
-        return "disposed" as const
+      const exposed = row.delivery !== "owed"
+      if (exposed) {
+        if (!isView(row)) return "keep" as const
+        yield* cancelItem(row, "cancel:owner-gone", "caller deleted", at)
       }
-      if (!isView(row)) return "keep" as const
-      yield* cancelItem(row, "cancel:owner-gone", "caller deleted", at)
-      yield* db
-        .update(Out)
-        .set({ delivery: "withdrawn", ...merged(row, { kind: "withdrawal", exposed: true, at: stamp(at) }, at).set })
-        .where(and(eq(Out.id, row.id), isNull(Out.in_flight)))
-        .run()
-        .pipe(Effect.orDie)
+      const view = isView(row) ? merged(row, { kind: "withdrawal", exposed, at: stamp(at) }, at).set : {}
+      yield* setOut(row.id, { delivery: "withdrawn", ...view }, isNull(Out.in_flight))
       return "disposed" as const
     })
 
@@ -534,20 +477,15 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
               const held = yield* dependency(row)
               if (held === "hold") continue
               if (held === "end") {
-                yield* db
-                  .update(Out)
-                  .set({ delivery: "withdrawn", last_observation: { type: "held", at } })
-                  .where(eq(Out.id, row.id))
-                  .run()
-                  .pipe(Effect.orDie)
+                yield* setOut(row.id, { delivery: "withdrawn", last_observation: { type: "held", at } })
                 const notice = yield* tell(row, InterlinkText.peer.outcome.dependentEnded(row.id, row.task!), false)
                 if (notice !== undefined) told.push(notice)
                 continue
               }
               const n = row.attempts + 1
-              yield* db
-                .update(Out)
-                .set({
+              yield* setOut(
+                row.id,
+                {
                   in_flight: n,
                   in_flight_at: at,
                   in_flight_binding: binding,
@@ -555,10 +493,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
                   last_attempt_at: at,
                   first_sent_at: row.first_sent_at ?? at,
                   ...(grace ? { grace_attempt: n } : {}),
-                })
-                .where(and(eq(Out.id, row.id), isNull(Out.in_flight)))
-                .run()
-                .pipe(Effect.orDie)
+                },
+                isNull(Out.in_flight),
+              )
               claimed.push({ ...row, in_flight: n, in_flight_binding: binding })
             }
             return claimed
@@ -572,22 +509,6 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
     })
 
     // ---- The observation (K 2.5's transition table) -------------------------------------------------------------
-
-    /** The merge evidence a decision carries about the item's own view. */
-    const decisionEvidence = (decision: FinalDecision): InterlinkPeerMerge.Evidence => {
-      switch (decision.type) {
-        case "accepted": {
-          const result = decision.result as { readonly sessionID?: SessionID }
-          return { kind: "accepted", ...(result.sessionID === undefined ? {} : { sessionID: result.sessionID }) }
-        }
-        case "refused":
-          return { kind: "refused" }
-        case "tombstone":
-          return { kind: "tombstoned" }
-        default:
-          return { kind: decision.type, sessionID: decision.result.sessionID, state: decision.result.taskState }
-      }
-    }
 
     const observationText = (observation: TransportObservation) =>
       observation.type === "decided"
@@ -644,16 +565,15 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
                 if (decision.type === "accepted" && target !== undefined) {
                   const outcome = decision.result as CancelResult
                   const view = merged(target, { kind: "cancel", outcome }, at)
-                  yield* db
-                    .update(Out)
-                    .set({ ...view.set, cancel: { ...(target.cancel ?? {}), state: "answered", outcome } })
-                    .where(eq(Out.id, target.id))
-                    .run()
-                    .pipe(Effect.orDie)
+                  yield* setOut(target.id, {
+                    ...view.set,
+                    cancel: { ...(target.cancel ?? {}), state: "answered", outcome },
+                  })
                   notice = { text: InterlinkText.peer.outcome.cancelled(target.id, label, outcome), passive: false }
                 } else notice = { text: InterlinkText.peer.outcome.refused(row, label, decision), passive: false }
               } else {
-                evidence = decisionEvidence(decision)
+                const result = "result" in decision ? (decision.result as { readonly sessionID?: string }) : undefined
+                evidence = InterlinkPeerMerge.fromDecision(decision, result?.sessionID)
                 if (refused || decision.type === "closed-before-input" || decision.type === "closed-input-unconfirmed")
                   notice = { text: InterlinkText.peer.outcome.refused(row, label, decision), passive: false }
                 else if (row.attempts > 1 && OWNED.has(row.kind))
@@ -707,7 +627,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             bound = view.result.bound as SessionID | undefined
           }
           if (answered) update = { ...update, cancel: { ...(row.cancel ?? {}), state: "answered" } }
-          yield* db.update(Out).set(update).where(eq(Out.id, row.id)).run().pipe(Effect.orDie)
+          yield* setOut(row.id, update)
           const after = (yield* outRow(id))!
           const cancel = cancelling
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
@@ -735,28 +655,21 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       const observed: Observed[] = []
       for (const row of claimed) {
         const fresh = yield* outRow(row.id)
-        let observation: TransportObservation
-        if (fresh === undefined || fresh.withdraw !== null || FINAL.has(fresh.delivery))
-          observation = { type: "notSent", cause: "transport", observation: "withdrawn before it was sent" }
-        else {
-          const answer = yield* peer.deliver!(
-            context as ContextID,
-            service as ServiceID,
-            { item: fresh.payload as unknown as Item, digest: fresh.digest! } satisfies FrozenItem,
-            row.in_flight_binding,
-            String(row.in_flight),
-          ).pipe(
-            Effect.catchCause((cause) =>
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.failCause(cause)
-                : Effect.succeed({ type: "unknown", observation: "the attempt failed here" } as TransportObservation),
-            ),
-            Effect.timeoutOption(peer.attemptDeadline + DEADLINE_MARGIN_MS),
-          )
-          observation = Option.isNone(answer)
-            ? { type: "unknown", observation: "no answer by the attempt deadline" }
-            : answer.value
-        }
+        const observation: TransportObservation =
+          fresh === undefined || fresh.withdraw !== null || FINAL.has(fresh.delivery)
+            ? { type: "notSent", cause: "transport", observation: "withdrawn before it was sent" }
+            : yield* InterlinkPeerScope.bounded<TransportObservation>(
+                peer.deliver!(
+                  context as ContextID,
+                  service as ServiceID,
+                  { item: fresh.payload as unknown as Item, digest: fresh.digest! } satisfies FrozenItem,
+                  row.in_flight_binding,
+                  String(row.in_flight),
+                ),
+                peer.attemptDeadline + DEADLINE_MARGIN_MS,
+                { type: "unknown", observation: "the attempt failed here" },
+                { type: "unknown", observation: "no answer by the attempt deadline" },
+              )
         const result = yield* observe(row.id, row.in_flight, observation)
         if (result !== undefined) observed.push(result)
       }
@@ -806,12 +719,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
                   ? InterlinkText.peer.linksOffNote(peer.unavailable?.observation ?? peer.failed?.cause)
                   : undefined
               const view = isView(row) ? merged(row, { kind: "expiry", exposed, at: stamp(at) }, at).set : {}
-              yield* db
-                .update(Out)
-                .set({ delivery: "expired", ...view })
-                .where(eq(Out.id, row.id))
-                .run()
-                .pipe(Effect.orDie)
+              yield* setOut(row.id, { delivery: "expired", ...view })
               const text = InterlinkText.peer.outcome.expired(
                 row,
                 serverOf(row),
@@ -844,17 +752,10 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             if (row === undefined || row.in_flight === null) return
             const uncertain = FINAL.has(row.delivery) ? row.delivery : "uncertain"
             const cleared = { in_flight: null, in_flight_at: null, in_flight_binding: null, delivery: uncertain }
-            if (row.withdraw === "requested" && uncertain === "uncertain") {
+            const withdrawn = row.withdraw === "requested" && uncertain === "uncertain"
+            if (withdrawn)
               yield* cancelItem({ ...row, ...cleared } as OutRow, "cancel", row.cancel?.["reason"] as string, at)
-              yield* db
-                .update(Out)
-                .set({ ...cleared, delivery: "withdrawn" })
-                .where(eq(Out.id, row.id))
-                .run()
-                .pipe(Effect.orDie)
-              return
-            }
-            yield* db.update(Out).set(cleared).where(eq(Out.id, row.id)).run().pipe(Effect.orDie)
+            yield* setOut(row.id, withdrawn ? { ...cleared, delivery: "withdrawn" } : cleared)
           }),
         )
       return rows.length
@@ -874,25 +775,15 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
           if (row === undefined) return { type: "none" } as const
           const view = InterlinkPeerMerge.viewOf(row, stamp)
           if (row.delivery === "owed" && row.in_flight === null) {
-            yield* db
-              .update(Out)
-              .set({
-                delivery: "withdrawn",
-                ...merged(row, { kind: "withdrawal", exposed: false, at: stamp(at) }, at).set,
-                cancel: { state: "answered", at, reason: reason ?? null },
-              })
-              .where(eq(Out.id, row.id))
-              .run()
-              .pipe(Effect.orDie)
+            yield* setOut(row.id, {
+              delivery: "withdrawn",
+              ...merged(row, { kind: "withdrawal", exposed: false, at: stamp(at) }, at).set,
+              cancel: { state: "answered", at, reason: reason ?? null },
+            })
             return { type: "withdrawn" } as const
           }
           if (row.in_flight !== null && (row.delivery === "owed" || row.delivery === "uncertain")) {
-            yield* db
-              .update(Out)
-              .set({ withdraw: "requested", cancel: { state: "requested", at, reason: reason ?? null } })
-              .where(eq(Out.id, row.id))
-              .run()
-              .pipe(Effect.orDie)
+            yield* setOut(row.id, { withdraw: "requested", cancel: { state: "requested", at, reason: reason ?? null } })
             return { type: "cancelling" } as const
           }
           const mayRun =
@@ -902,8 +793,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
               (view.admission === "unknown" && row.delivery !== "owed"))
           if (!mayRun) return { type: "closed", view } as const
           const cancel = yield* cancelItem(row, "cancel", reason ?? "", at)
-          if (row.delivery === "uncertain")
-            yield* db.update(Out).set({ delivery: "withdrawn" }).where(eq(Out.id, row.id)).run().pipe(Effect.orDie)
+          if (row.delivery === "uncertain") yield* setOut(row.id, { delivery: "withdrawn" })
           return { type: "requested", cancel } as const
         }),
       )
@@ -970,15 +860,10 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
                 .pipe(Effect.orDie)
               for (const row of rows) {
                 if (row.in_flight !== null) {
-                  yield* db
-                    .update(Out)
-                    .set({
-                      withdraw: "requested",
-                      ...(isView(row) ? { cancel: { state: "requested", at, reason: "caller deleted" } } : {}),
-                    })
-                    .where(eq(Out.id, row.id))
-                    .run()
-                    .pipe(Effect.orDie)
+                  yield* setOut(row.id, {
+                    withdraw: "requested",
+                    ...(isView(row) ? { cancel: { state: "requested", at, reason: "caller deleted" } } : {}),
+                  })
                   continue
                 }
                 if (row.delivery === "accepted") {

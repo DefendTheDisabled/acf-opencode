@@ -27,8 +27,8 @@ const Receipts = InterlinkPeerTables.ReceiptTable
 /** A scheduler gap: woken this long after its own deadline, the worker counts the time between as not running. */
 const GAP_MS = 60_000
 
-/** The retry schedule of a step list (K 2.8.8, 4.1): each step in turn, then every `every`. */
-const step = (steps: readonly number[], every: number, tries: number) => steps[tries - 1] ?? every
+/** One retry set's tries: per key, the failed tries and the next time (K 2.8.8). */
+type Tries = Map<string, { tries: number; next: number }>
 
 export interface Pass {
   /** Runnable work was done: the loop scans again at once. */
@@ -51,25 +51,44 @@ export const make = (
     const now = base.now
     const settings = base.settings.peer
 
-    /** Per item of each retry set: the failed tries and the next time (K 2.8.8). */
-    const notices = new Map<string, { tries: number; next: number }>()
-    const owners = new Map<string, { tries: number; next: number }>()
-    const rereads = new Map<string, { tries: number; next: number }>()
+    const notices: Tries = new Map()
+    const owners: Tries = new Map()
+    const rereads: Tries = new Map()
     let fiber: Fiber.Fiber<void> | undefined
 
-    const schedule = (
-      map: Map<string, { tries: number; next: number }>,
-      key: string,
+    /**
+     * One retry set (K 2.8.8): each key whose time has come is tried once. `done` (work found) and `dropped` forget
+     * it; `retry` waits for its next step, then every `every`, never each pass. Returns whether work was done.
+     */
+    const retried = Effect.fnUntraced(function* (
+      keys: readonly string[],
+      tries: Tries,
+      wait: { readonly steps: readonly number[]; readonly every: number },
       at: number,
-      steps: readonly number[],
-      every: number,
-    ) => {
-      const entry = map.get(key) ?? { tries: 0, next: at }
-      entry.tries++
-      entry.next = at + step(steps, every, entry.tries)
-      map.set(key, entry)
-      return entry.next
-    }
+      deadlines: number[],
+      run: (key: string) => Effect.Effect<"done" | "retry" | "dropped">,
+    ) {
+      let found = false
+      for (const key of keys) {
+        const entry = tries.get(key)
+        if (entry !== undefined && at < entry.next) {
+          deadlines.push(entry.next)
+          continue
+        }
+        const result = yield* run(key)
+        if (result === "retry") {
+          const next = entry ?? { tries: 0, next: at }
+          next.tries++
+          next.next = at + InterlinkPeerScope.step(wait.steps, wait.every, next.tries)
+          tries.set(key, next)
+          deadlines.push(next.next)
+          continue
+        }
+        tries.delete(key)
+        if (result === "done") found = true
+      }
+      return found
+    })
 
     const failed = <A>(effect: Effect.Effect<A>) =>
       effect.pipe(
@@ -192,50 +211,39 @@ export const make = (
       const deadlines: number[] = []
       let found = false
 
+      const rereadSteps = { steps: settings.rereadSteps, every: settings.rereadEveryMs }
       // Notices whose admission failed after their commit: 1, 5 and 30 s, then every 5 minutes, never each pass.
-      for (const [id, recipient] of [...peer.noticeRetry]) {
-        const entry = notices.get(id)
-        if (entry !== undefined && at < entry.next) {
-          deadlines.push(entry.next)
-          continue
-        }
-        const notice = { id: id as Parameters<typeof rowPart.admitUnder>[1], recipient: recipient as SessionID }
-        if (yield* failed(rowPart.admitAll([notice]))) {
-          peer.noticeRetry.delete(id)
-          notices.delete(id)
-          found = true
-        } else deadlines.push(schedule(notices, id, at, settings.noticeRetrySteps, settings.noticeRetryEveryMs))
-      }
-
+      const notice = { steps: settings.noticeRetrySteps, every: settings.noticeRetryEveryMs }
+      if (
+        yield* retried([...peer.noticeRetry.keys()], notices, notice, at, deadlines, (id) =>
+          Effect.gen(function* () {
+            const recipient = peer.noticeRetry.get(id) as SessionID
+            if (!(yield* failed(rowPart.admitAll([{ id: id as Parameters<typeof rowPart.admitUnder>[1], recipient }]))))
+              return "retry" as const
+            peer.noticeRetry.delete(id)
+            return "done" as const
+          }),
+        )
+      )
+        found = true
       // Deleted owners: the boot branch's handoff, and those a busy store kept (K 2.8.4, V5-M4, V6-M2).
-      for (const id of [...peer.owners]) {
-        const entry = owners.get(id)
-        if (entry !== undefined && at < entry.next) {
-          deadlines.push(entry.next)
-          continue
-        }
-        if ((yield* dispatch.deletedOwner(id)) === "disposed") {
-          owners.delete(id)
-          found = true
-        } else deadlines.push(schedule(owners, id, at, settings.rereadSteps, settings.rereadEveryMs))
-      }
-
+      if (
+        yield* retried([...peer.owners], owners, rereadSteps, at, deadlines, (id) =>
+          Effect.map(dispatch.deletedOwner(id), (done) => (done === "disposed" ? "done" : "retry")),
+        )
+      )
+        found = true
       // Scopes a guard found without a fresh sample (K 2.8.0): reread, then re-drive what waits on them.
-      for (const key of [...peer.rereads]) {
-        const entry = rereads.get(key)
-        if (entry !== undefined && at < entry.next) {
-          deadlines.push(entry.next)
-          continue
-        }
-        const read = yield* reread(key)
-        if (read === "busy") {
-          deadlines.push(schedule(rereads, key, at, settings.rereadSteps, settings.rereadEveryMs))
-          continue
-        }
-        peer.rereads.delete(key)
-        rereads.delete(key)
-        if (read === "verified") found = true
-      }
+      if (
+        yield* retried([...peer.rereads], rereads, rereadSteps, at, deadlines, (key) =>
+          Effect.map(reread(key), (read) => {
+            if (read === "busy") return "retry" as const
+            peer.rereads.delete(key)
+            return read === "verified" ? ("done" as const) : ("dropped" as const)
+          }),
+        )
+      )
+        found = true
 
       // Owed close reports (K 2.8.3): written or cleared is work done; blocked and parked rows wait for a bump.
       const marked = yield* db

@@ -18,6 +18,7 @@ import type { InterlinkBase } from "../base.js"
 import type { InterlinkRows } from "../rows.js"
 import { InterlinkPeerItems } from "./items.js"
 import { InterlinkPeerReceipts } from "./receipts.js"
+import { InterlinkPeerRecords } from "./records.js"
 import { InterlinkPeerScope } from "./scope.js"
 import { InterlinkPeerTables } from "./tables.js"
 
@@ -59,7 +60,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         )
 
     /** This home's own party, from N's fact: only an `active` or `retired` home has one. */
-    const own = () => (peer.fact.type === "active" || peer.fact.type === "retired" ? peer.fact.own : undefined)
+    const own = () => InterlinkPeerScope.own(peer, true)
 
     /** Clears a `report` marker the facts no longer ask for; native debt never matches (K 2.8.3 item 2). */
     const clearMarker = (id: ID) =>
@@ -119,27 +120,21 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     const insert = (row: PeerRow, built: Built, key: string, delivery: "owed" | "ended", at: number, call?: Call) =>
       db
         .insert(Out)
-        .values({
-          id: built.id,
-          schema_version: InterlinkSql.SCHEMA_VERSION,
-          kind: built.frozen.frozen.item.kind as "notice" | "return" | "message",
-          task: row.id,
-          notice_key: key,
-          context: row.peer_context!,
-          epoch: row.peer_epoch!,
-          peer_service: row.peer_service!,
-          peer_host: row.peer_host,
-          peer_session: row.peer_session,
-          local_session: row.recipient_session,
-          ...(call === undefined ? {} : { local_message: call.message, local_call: call.call }),
-          payload: built.frozen.frozen.item as unknown as Record<string, unknown>,
-          digest: built.frozen.frozen.digest,
-          resources: [],
-          delivery,
-          attempts: 0,
-          expires_at: built.expires,
-          time_created: at,
-        })
+        .values(
+          InterlinkPeerRecords.outValues({
+            frozen: built.frozen.frozen,
+            task: row.id,
+            key,
+            context: row.peer_context!,
+            epoch: row.peer_epoch!,
+            peer: { service: row.peer_service!, host: row.peer_host, session: row.peer_session },
+            local: row.recipient_session,
+            call,
+            delivery,
+            expires: built.expires,
+            at,
+          }),
+        )
         .onConflictDoNothing()
         .run()
         .pipe(Effect.orDie, Effect.asVoid)

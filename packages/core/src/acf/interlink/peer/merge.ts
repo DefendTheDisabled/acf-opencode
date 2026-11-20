@@ -4,6 +4,7 @@ import type {
   BeforeInputState,
   CancelResult,
   ClosedTaskState,
+  FinalDecision,
   OriginalInputReceipt,
   SessionID,
   Timestamp,
@@ -87,6 +88,12 @@ export const columnsOf = (view: View, before: Columns) => ({
       : before.cancel,
 })
 
+/** The write-back of a merged view, with A's own clock the first time T is seen closed (`closed_seen_at`, RK9). */
+export const setOf = (view: View, before: Columns & { readonly closed_seen_at: number | null }, at: number) => ({
+  ...columnsOf(view, before),
+  ...(view.state !== "open" && before.closed_seen_at === null ? { closed_seen_at: at } : {}),
+})
+
 /** K 5.3's four views. */
 export type Column = "open" | "returnable-closed" | "returned" | "closed"
 
@@ -128,6 +135,24 @@ export type Evidence =
   | { readonly kind: "relationship-end"; readonly at: Timestamp }
   | { readonly kind: "expiry"; readonly exposed: boolean; readonly at: Timestamp }
   | { readonly kind: "withdrawal"; readonly exposed: boolean; readonly at: Timestamp }
+
+/** B's final decision as evidence; an acceptance binds `sessionID` when the carrier names B's session. */
+export const fromDecision = (decision: FinalDecision, sessionID?: string): Evidence => {
+  switch (decision.type) {
+    case "accepted":
+      return { kind: "accepted", ...(sessionID === undefined ? {} : { sessionID: sessionID as SessionID }) }
+    case "refused":
+      return { kind: "refused" }
+    case "tombstone":
+      return { kind: "tombstoned" }
+    default:
+      return {
+        kind: decision.type,
+        sessionID: decision.result.sessionID as SessionID,
+        state: decision.result.taskState,
+      }
+  }
+}
 
 /** How an incoming return or notice is admitted, and where it falls in T's history (K 5.3's labels). */
 export type Admit =

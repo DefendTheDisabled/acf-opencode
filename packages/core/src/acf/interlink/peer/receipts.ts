@@ -19,6 +19,7 @@ import type {
 } from "../network/contract.js"
 import { InterlinkPeerItems } from "./items.js"
 import { InterlinkPeerInputs } from "./inputs.js"
+import { InterlinkPeerRecords } from "./records.js"
 import { RELATIONSHIP_ENDED, WITHDRAWN_BY_USER } from "./scope.js"
 import { InterlinkPeerTables } from "./tables.js"
 
@@ -274,53 +275,24 @@ export const reserveStart = Effect.fnUntraced(function* (
     readonly id: ID
     readonly sessionID: InterlinkSql.Row["recipient_session"]
     readonly payload: InterlinkSql.Payload
-    readonly peer: {
-      readonly service: string
-      readonly host: string | null
-      readonly context: string
-      readonly session: string | null
-      readonly sentAt: number | null
-      readonly epoch: number
-    }
+    readonly peer: InterlinkPeerRecords.From
     readonly digest: string
     readonly at: number
   },
 ) {
-  yield* db
-    .insert(InterlinkPeerTables.PeerInterlinkTable)
-    .values({
-      id: input.id,
-      schema_version: InterlinkSql.SCHEMA_VERSION,
-      kind: "task",
-      recipient_session: input.sessionID,
-      created: true,
-      payload: input.payload,
-      admitted: "pending",
-      state: "open",
-      followups: 0,
-      time_created: input.at,
-      peer_service: input.peer.service,
-      peer_host: input.peer.host,
-      peer_context: input.peer.context,
-      peer_session: input.peer.session,
-      peer_sent_at: input.peer.sentAt,
-      peer_epoch: input.peer.epoch,
-    })
-    .run()
-    .pipe(Effect.orDie)
-  yield* db
-    .insert(Receipts)
-    .values({
-      peer_service: input.peer.service,
-      id: input.id,
-      context: input.peer.context,
-      kind: "start",
-      digest: input.digest,
-      decision: "pending",
-      row_id: input.id,
-      epoch: input.peer.epoch,
-      time_created: input.at,
-    })
-    .run()
-    .pipe(Effect.orDie)
+  const { id, peer, at } = input
+  yield* InterlinkPeerRecords.putRow(db, {
+    id,
+    kind: "task",
+    recipient: input.sessionID,
+    payload: input.payload,
+    from: peer,
+    at,
+    created: true,
+  })
+  yield* InterlinkPeerRecords.putReceipt(
+    db,
+    { service: peer.service, id, context: peer.context, kind: "start", digest: input.digest },
+    { decision: "pending", rowID: id, epoch: peer.epoch, at },
+  )
 })

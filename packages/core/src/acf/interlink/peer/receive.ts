@@ -25,7 +25,6 @@ import type {
   Attempt,
   CancelResult,
   ClosedTaskState,
-  ContextID,
   Decider,
   Deferred,
   FinalRefusal,
@@ -40,6 +39,7 @@ import { InterlinkNetworkFormat } from "../network/format.js"
 import { InterlinkPeerItems } from "./items.js"
 import { InterlinkPeerMerge } from "./merge.js"
 import { InterlinkPeerReceipts } from "./receipts.js"
+import { InterlinkPeerRecords } from "./records.js"
 import { InterlinkPeerScope } from "./scope.js"
 import { InterlinkPeerTables } from "./tables.js"
 
@@ -57,7 +57,6 @@ type Receipt = InterlinkPeerReceipts.Receipt
 
 const Rows = InterlinkPeerTables.PeerInterlinkTable
 const Receipts = InterlinkPeerTables.ReceiptTable
-const Scopes = InterlinkPeerTables.ScopeTable
 const Out = InterlinkPeerTables.OutboxTable
 
 /** The 4-second join and cold-load wait (K 3.2 step 5; L15), then `retryAfter` for the next attempt. */
@@ -71,13 +70,27 @@ interface Incoming {
   readonly item: Item
 }
 
+/** One inbound task or message B commits (K 3.2 step 8, 3.3), with its follow-up counted when it cites a task. */
+interface Input {
+  readonly recipient: SessionID
+  readonly kind: "task" | "message"
+  readonly task?: ID
+  readonly payload: InterlinkSql.Payload
+  readonly facts: InputFacts
+  readonly followup?: ID
+}
+
 /** What a decision transaction found at the fence: the scope's current epoch, or the answer to give instead. */
 type Fenced =
   | { readonly type: "ok"; readonly epoch: number }
   | { readonly type: "stop"; readonly answer: ReceiverObservation }
 
+/** K's own words to a peer (K 9; N's words never become K's sentences). */
+const words = InterlinkText.peer
+
 /** A remote party's key in the pair map: its service and session (K 7.2 point 1). */
-export const remoteParty = (service: string, sessionID: string) => `${service}/${sessionID}` as SessionID
+const remoteParty = (service: string, sessionID: string) =>
+  InterlinkPeerScope.remoteParty(service, sessionID) as SessionID
 
 export const make = (
   base: InterlinkBase.Part,
@@ -94,37 +107,41 @@ export const make = (
     const now = base.now
     const atomically = base.atomically
 
-    const own = () => (peer.fact.type === "active" ? peer.fact.own : undefined)
+    const own = () => InterlinkPeerScope.own(peer)
     const stamp = (ms: number) => peer.items!.stamp(ms)
 
     // ---- Answers, in K's own words (K 9; N's words never become K's sentences) ---------------------------------
 
-    const decider = (extra?: Partial<Decider>): Decider => ({
+    const decider = (): Decider => ({
       serviceID: own()?.serviceID ?? "",
       ...(own() === undefined ? {} : { hostID: own()!.hostID }),
       component: "interlink",
-      ...extra,
     })
+    /** A retryable answer with nothing written: `deferred`, or `reserved` from an existing reservation (7-H1). */
+    const later = (type: "deferred" | "reserved", observation: string, retryMs?: number) =>
+      Effect.map(now, (at) => ({
+        type,
+        observation,
+        decidedBy: decider(),
+        ...(retryMs === undefined || peer.items === undefined ? {} : { retryAfter: stamp(at + retryMs) }),
+      }))
     const deferred = (observation: string, retryMs?: number) =>
-      Effect.map(
-        now,
-        (at): Deferred => ({
-          type: "deferred",
-          observation,
-          decidedBy: decider(),
-          ...(retryMs === undefined || peer.items === undefined ? {} : { retryAfter: stamp(at + retryMs) }),
-        }),
-      )
-    const refusal = (reason: string, revisit: string, extra?: Partial<Decider>): FinalRefusal => ({
+      later("deferred", observation, retryMs) as Effect.Effect<Deferred>
+    const reserved = (observation: string) =>
+      later("reserved", observation, RETRY_LOADING_MS) as Effect.Effect<ReceiverObservation>
+    const refusal = (reason: string, revisit: string = words.defaultRevisit): FinalRefusal => ({
       type: "refused",
       reason,
-      decidedBy: decider(extra),
+      decidedBy: decider(),
       revisit,
     })
+    /** A refusal answered with no receipt: a malformed attempt is N's defect; a reused ID keeps its receipt. */
+    const unrecorded = (reason: string, revisit: string) =>
+      ({ type: "decided", decision: refusal(reason, revisit) }) as ReceiverObservation
 
     /** The server label this service's own refusals and notes name: its own label in N's view, else its ID. */
     const serverOf = (hostID: string, serviceID: string, context: string) =>
-      peer.labels?.(hostID, serviceID, context as ContextID).server.value ?? serviceID
+      InterlinkPeerScope.serverLabel(peer, hostID, serviceID, context)
 
     /**
      * K 6.2: the sender's label, from N's formatter over N's verified label view (revision 8.2). Without that seam,
@@ -175,6 +192,38 @@ export const make = (
         sentAt: incoming.item.sentAt,
       }
     }
+
+    /** An incoming item's receipt key (K 2.4). */
+    const keyOf = ({ member, item, frozen }: Incoming): InterlinkPeerRecords.ReceiptKey => ({
+      service: member.serviceID,
+      id: item.id,
+      context: member.contextID,
+      kind: item.kind,
+      digest: frozen.digest,
+    })
+
+    /** Where an incoming item came from, for its row (K 2.2), in the lifetime its decision committed under. */
+    const fromOf = ({ member, item }: Incoming, epoch: number): InterlinkPeerRecords.From => ({
+      service: member.serviceID,
+      host: member.hostID,
+      context: member.contextID,
+      session: (item as Extract<Item, { attestation: { sessionID: string } }>).attestation.sessionID,
+      sentAt: Date.parse(item.sentAt) || null,
+      epoch,
+    })
+
+    /** An inbound row's input with K's origin (K 6.1): the attested sender, its label, its clock, the server label. */
+    const payloadOf = (
+      incoming: Incoming,
+      label: string,
+      input: Omit<Parameters<typeof rowPart.peerPayload>[0], "attested" | "sentAt" | "server">,
+    ) =>
+      rowPart.peerPayload({
+        ...input,
+        attested: attestedOf(incoming, label),
+        sentAt: Date.parse(incoming.item.sentAt) || undefined,
+        server: serverOf(incoming.member.hostID, incoming.member.serviceID, incoming.member.contextID),
+      })
 
     // ---- Receipts: replay, seal and refusal (K 2.4, 2.8.6, 3.2 steps 2 and 10) ------------------------------------
 
@@ -229,31 +278,18 @@ export const make = (
       const value = snapshot.value
       if (value.type === "ended") return { type: "stop", answer: value } satisfies Fenced as Fenced
       if (value.type === "held")
-        return { type: "stop", answer: yield* deferred(InterlinkText.peer.held(member.contextID)) } as Fenced
-      if (value.admission !== member.admission || value.ownAdmission !== member.ownAdmission)
-        return { type: "stop", answer: yield* deferred(InterlinkText.peer.stale(member.contextID)) } as Fenced
+        return { type: "stop", answer: yield* deferred(words.held(member.contextID)) } as Fenced
+      const stale = Effect.map(deferred(words.stale(member.contextID)), (answer): Fenced => ({ type: "stop", answer }))
+      if (value.admission !== member.admission || value.ownAdmission !== member.ownAdmission) return yield* stale
       const scope = yield* InterlinkPeerScope.scopeOf(db, member.serviceID, member.contextID)
-      if (scope === undefined) {
-        yield* db
-          .insert(Scopes)
-          .values({
-            peer_service: member.serviceID,
-            context: member.contextID,
-            admission: value.admission,
-            own_admission: value.ownAdmission,
-            epoch: 1,
-            state: "valid",
-            since: yield* now,
-            swept: false,
-          })
-          .run()
-          .pipe(Effect.orDie)
-      } else if (
+      if (scope === undefined)
+        yield* InterlinkPeerRecords.firstScope(db, member.serviceID, member.contextID, value, yield* now)
+      else if (
         scope.state !== "valid" ||
         scope.admission !== value.admission ||
         scope.own_admission !== value.ownAdmission
       )
-        return { type: "stop", answer: yield* deferred(InterlinkText.peer.stale(member.contextID)) } as Fenced
+        return yield* stale
       const epoch = scope?.epoch ?? 1
       yield* InterlinkPeerScope.sampled(peer, InterlinkPeerScope.scopeKey(member.serviceID, member.contextID), epoch)
       return { type: "ok", epoch } satisfies Fenced as Fenced
@@ -272,7 +308,7 @@ export const make = (
     ): Effect.Effect<A | ReceiverObservation> =>
       Effect.gen(function* () {
         const validity = peer.validity
-        if (validity === undefined) return yield* deferred(InterlinkText.peer.starting)
+        if (validity === undefined) return yield* deferred(words.starting)
         const result = yield* InterlinkPeerScope.peerTx(
           atomically,
           validity(member.serviceID, member.contextID),
@@ -285,7 +321,7 @@ export const make = (
           peer,
         )
         if (typeof result === "object" && result !== null && "type" in result && result.type === "busy")
-          return yield* deferred(InterlinkText.peer.busy)
+          return yield* deferred(words.busy)
         return result as A | ReceiverObservation
       })
 
@@ -293,10 +329,11 @@ export const make = (
      * A final refusal, recorded before it is answered (K 3.2: every refusal's receipt commits first). A concurrent
      * copy that lost the receipt key answers the winner's decision.
      */
-    const refuse = (incoming: Incoming, answer: FinalRefusal) =>
+    const refuse = (incoming: Incoming, reason: string | FinalRefusal, revisit?: string) =>
       decide(incoming.member, (epoch) =>
         Effect.gen(function* () {
-          if (!linked()) return yield* deferred(InterlinkText.peer.starting)
+          if (!linked()) return yield* deferred(words.starting)
+          const answer = typeof reason === "string" ? refusal(reason, revisit) : reason
           const stored = yield* writeRefusal(incoming, answer, epoch)
           return { type: "decided", decision: InterlinkPeerReceipts.finalOf(stored)! } as ReceiverObservation
         }),
@@ -305,23 +342,12 @@ export const make = (
     /** The refusal's receipt, inside a decision transaction its caller holds; returns the receipt as it then stands. */
     const writeRefusal = Effect.fnUntraced(function* (incoming: Incoming, answer: FinalRefusal, epoch: number) {
       const at = yield* now
-      yield* db
-        .insert(Receipts)
-        .values({
-          peer_service: incoming.member.serviceID,
-          id: incoming.item.id as ID,
-          context: incoming.member.contextID,
-          kind: incoming.item.kind,
-          digest: incoming.frozen.digest,
-          decision: "refused",
-          reason: answer as unknown as Record<string, unknown>,
-          epoch,
-          time_created: at,
-          time_decided: at,
-        })
-        .onConflictDoNothing()
-        .run()
-        .pipe(Effect.orDie)
+      yield* InterlinkPeerRecords.putReceipt(
+        db,
+        keyOf(incoming),
+        { decision: "refused", reason: answer, epoch, at },
+        true,
+      )
       return (yield* receiptOf(incoming.member.serviceID, incoming.item.id))!
     })
 
@@ -373,7 +399,7 @@ export const make = (
           return { type: "read", read: yield* read } as const
         const project = where.directory
         if (!coldTake(context, project, yield* now))
-          return { type: "defer", answer: yield* deferred(InterlinkText.peer.loadsBusy, RETRY_LOADING_MS) } as const
+          return { type: "defer", answer: yield* deferred(words.loadsBusy, RETRY_LOADING_MS) } as const
         const fiber = yield* read.pipe(
           Effect.ensuring(coldDone(context)),
           Effect.forkIn(base.scope, { startImmediately: true }),
@@ -382,7 +408,7 @@ export const make = (
         if (Option.isNone(done))
           return {
             type: "defer",
-            answer: yield* deferred(InterlinkText.peer.loading(project), RETRY_LOADING_MS),
+            answer: yield* deferred(words.loading(project), RETRY_LOADING_MS),
           } as const
         return { type: "read", read: done.value } as const
       })
@@ -411,7 +437,7 @@ export const make = (
         ),
       )
     const rolesBroken = (target: string, broken: { readonly configuration: boolean }) =>
-      deferred(InterlinkText.peer.roles(target, broken.configuration), RETRY_LOADING_MS)
+      deferred(words.roles(target, broken.configuration), RETRY_LOADING_MS)
 
     /** The target's identity, read in its own Location, within the cold-load wait. */
     const identified = (session: SessionSchema.Info, context: string) =>
@@ -564,66 +590,34 @@ export const make = (
      * link cut after the last read, the row with K's origin, the receipt with the commit-time facts, and a follow-up
      * counted once (SH-02). Returns the committed epoch, or the answer to give instead.
      */
-    const commitInput = (
-      incoming: Incoming,
-      input: {
-        readonly recipient: SessionID
-        readonly kind: "task" | "message"
-        readonly task?: ID
-        readonly payload: InterlinkSql.Payload
-        readonly facts: InputFacts
-        readonly followup?: ID
-      },
-    ) =>
+    const commitInput = (incoming: Incoming, input: Input) =>
       decide(incoming.member, (epoch) =>
         Effect.gen(function* () {
-          const { member, item } = incoming
-          if (yield* collides(item.id)) return "collision" as const
+          const id = incoming.item.id as ID
+          if (yield* collides(id)) return "collision" as const
           // The link cut after the last suspending read (V6-G2): a pass authorizes this commit.
           yield* InterlinkPeerScope.cut(peer, "k.decision.before-gate")
-          if (!linked()) return yield* deferred(InterlinkText.peer.starting)
+          if (!linked()) return yield* deferred(words.starting)
           const at = yield* now
-          yield* db
-            .insert(Rows)
-            .values({
-              id: item.id as ID,
-              schema_version: InterlinkSql.SCHEMA_VERSION,
-              kind: input.kind,
-              task: input.kind === "task" ? null : (input.task ?? null),
-              sender_session: null,
-              recipient_session: input.recipient,
-              created: false,
-              payload: input.payload,
-              admitted: "pending",
-              state: input.kind === "task" ? "open" : null,
-              followups: 0,
-              time_created: at,
-              peer_service: member.serviceID,
-              peer_host: member.hostID,
-              peer_context: member.contextID,
-              peer_session: (item as Extract<Item, { kind: "task" | "message" }>).attestation.sessionID,
-              peer_sent_at: Date.parse(item.sentAt) || null,
-              peer_epoch: epoch,
-            })
-            .run()
-            .pipe(Effect.orDie)
-          yield* db
-            .insert(Receipts)
-            .values({
-              peer_service: member.serviceID,
-              id: item.id as ID,
-              context: member.contextID,
-              kind: item.kind,
-              digest: incoming.frozen.digest,
-              decision: "accepted",
-              result: committed(input.facts, input.kind),
-              row_id: item.id as ID,
-              epoch,
-              time_created: at,
-              time_decided: at,
-            })
-            .run()
-            .pipe(Effect.orDie)
+          const { recipient, kind, payload } = input
+          const task = kind === "task" ? undefined : input.task
+          yield* InterlinkPeerRecords.putRow(db, {
+            id,
+            kind,
+            recipient,
+            payload,
+            task,
+            from: fromOf(incoming, epoch),
+            at,
+          })
+          const result = committed(input.facts, kind)
+          yield* InterlinkPeerRecords.putReceipt(db, keyOf(incoming), {
+            decision: "accepted",
+            result,
+            rowID: id,
+            epoch,
+            at,
+          })
           if (input.followup !== undefined)
             yield* db
               .update(Rows)
@@ -637,93 +631,81 @@ export const make = (
 
     /** A collision found inside the decision transaction: refused "conflicting item ID", with its receipt (C1 cond. 1). */
     const collided = (incoming: Incoming) =>
-      refuse(incoming, refusal(InterlinkText.peer.conflicting(incoming.item.id), InterlinkText.peer.conflictingRevisit))
+      refuse(incoming, words.conflicting(incoming.item.id), words.conflictingRevisit)
+
+    /**
+     * Steps 8-10 of new reach and of a caller's citation: under the Stop ordering lock, the decision transaction and
+     * native admission through the guard (a task to a session under a stop intent stays a refusal); then the pair
+     * observed and the stored result filled and sealed.
+     */
+    const commitAndAnswer = Effect.fnUntraced(function* (incoming: Incoming, input: Input) {
+      const id = incoming.item.id as ID
+      const decided = yield* state.ordering.withLock(
+        Effect.gen(function* () {
+          if (input.kind === "task" && (yield* state.ordering.stopped(input.recipient)))
+            return { type: "stopping" } as const
+          const committed = yield* commitInput(incoming, input)
+          if (committed === "collision" || !("type" in committed) || committed.type !== "committed")
+            return { type: "answer", answer: committed } as const
+          // Step 9: native admission through the guard, still under the lock.
+          const started = new Set<SessionID>()
+          yield* Effect.uninterruptible(rowPart.admitInGate(input.recipient, id, undefined, started))
+          return { type: "admitted", at: committed.at, started: started.has(input.recipient) } as const
+        }),
+      )
+      if (decided.type === "stopping") return yield* refuse(incoming, words.stopping)
+      if (decided.type === "answer")
+        return decided.answer === "collision" ? yield* collided(incoming) : (decided.answer as ReceiverObservation)
+      observePair(incoming, input.recipient, decided.at)
+      return yield* fillAndAnswer(incoming.member.serviceID, id, input.recipient, input.kind, decided.started)
+    })
 
     const newReach = Effect.fnUntraced(function* (incoming: Incoming, label: string) {
       const { member, item } = incoming
       const kind = item.kind as "task" | "message"
       const to = item.to.sessionID
       const missing = () =>
-        refuse(
-          incoming,
-          refusal(
-            InterlinkText.peer.nonexistent(to ?? "(none)", member.contextID),
-            InterlinkText.peer.nonexistentRevisit,
-          ),
-        )
+        refuse(incoming, words.nonexistent(to ?? "(none)", member.contextID), words.nonexistentRevisit)
       if (to === undefined || !InterlinkNetworkFormat.isSessionID(to)) return yield* missing()
       const session = yield* base.store.get(to as SessionID)
       // Step 3: exposure is the constant "all" in 1a; a session that does not exist gets the one wording.
       if (session === undefined) return yield* missing()
-      if (session.parentID !== undefined)
-        return yield* refuse(incoming, refusal(InterlinkText.peer.notTopLevel(to), InterlinkText.peer.revisitNew))
+      if (session.parentID !== undefined) return yield* refuse(incoming, words.notTopLevel(to), words.revisitNew)
       // Steps 4-5, outside every lock: the target's own Location, loaded within the wait or deferred.
       const read = yield* identified(session, member.contextID)
       if (read.type === "defer") return read.answer
       if (read.read.type === "broken") return yield* rolesBroken(to, read.read)
       const found = read.read.value
-      if (found === undefined)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.nonexistent(to, member.contextID), InterlinkText.peer.nonexistentRevisit),
-        )
-      if (!found.on) return yield* refuse(incoming, refusal(InterlinkText.peer.off(to), InterlinkText.peer.offRevisit))
+      if (found === undefined) return yield* missing()
+      if (!found.on) return yield* refuse(incoming, words.off(to), words.offRevisit)
       // An unresolved agent is refused, never authorized as the empty resource (K 3.2 step 4).
       const agentID = found.missing ? undefined : (found.identity.agentID ?? session.agent)
-      if (agentID === undefined || agentID === "")
-        return yield* refuse(incoming, refusal(InterlinkText.peer.noAgent(to), InterlinkText.peer.defaultRevisit))
+      if (agentID === undefined || agentID === "") return yield* refuse(incoming, words.noAgent(to))
       if (kind === "task") {
         const reachable = yield* roles(
           readPart.reachable(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(false))),
         )
         if (reachable.type === "broken") return yield* rolesBroken(to, reachable)
-        if (!reachable.value)
-          return yield* refuse(incoming, refusal(InterlinkText.peer.noReturnTool(to), InterlinkText.peer.revisitNew))
+        if (!reachable.value) return yield* refuse(incoming, words.noReturnTool(to), words.revisitNew)
       }
       const profile = found.identity.profile
-      if (profile.state === "unknown")
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.profileUnknown(to), InterlinkText.peer.defaultRevisit),
-        )
+      if (profile.state === "unknown") return yield* refuse(incoming, words.profileUnknown(to))
       // Step 6: the authorization match, after B's own pointer resolution (C1).
       const match = yield* authorized(session, item.resources, agentID, profile)
       if (typeof match === "object") return yield* rolesBroken(to, match)
-      if (!match) return yield* refuse(incoming, refusal(InterlinkText.peer.changed, InterlinkText.peer.changedRevisit))
+      if (!match) return yield* refuse(incoming, words.changed, words.changedRevisit)
       // Step 7: no pair refusal at B (L4); B observes after the commit.
       const facts = yield* peer.items!.describe(session.id)
-      const at = yield* now
       // A task's and a plain message's bodies are both text with its delivery.
       const body = item.payload as { readonly text: string; readonly delivery: "queue" | "steer" }
-      const payload = rowPart.peerPayload({
+      const payload = payloadOf(incoming, label, {
         kind,
-        attested: attestedOf(incoming, label),
         task: kind === "task" ? (item.id as ID) : undefined,
         prompt: body.text,
         delivery: body.delivery,
-        at,
-        sentAt: Date.parse(item.sentAt) || undefined,
-        server: serverOf(member.hostID, member.serviceID, member.contextID),
+        at: yield* now,
       })
-      // Step 8, under the Stop ordering lock: a task to a session under a stop intent stays a refusal.
-      const decided = yield* state.ordering.withLock(
-        Effect.gen(function* () {
-          if (kind === "task" && (yield* state.ordering.stopped(session.id))) return { type: "stopping" } as const
-          const committed = yield* commitInput(incoming, { recipient: session.id, kind, payload, facts })
-          if (committed === "collision" || !("type" in committed) || committed.type !== "committed")
-            return { type: "answer", answer: committed } as const
-          // Step 9: native admission through the guard, still under the lock.
-          const started = new Set<SessionID>()
-          yield* Effect.uninterruptible(rowPart.admitInGate(session.id, item.id as ID, undefined, started))
-          return { type: "admitted", at: committed.at, started: started.has(session.id) } as const
-        }),
-      )
-      if (decided.type === "stopping")
-        return yield* refuse(incoming, refusal(InterlinkText.peer.stopping, InterlinkText.peer.defaultRevisit))
-      if (decided.type === "answer")
-        return decided.answer === "collision" ? yield* collided(incoming) : (decided.answer as ReceiverObservation)
-      observePair(incoming, session.id, decided.at)
-      return yield* fillAndAnswer(member.serviceID, item.id as ID, session.id, kind, decided.started)
+      return yield* commitAndAnswer(incoming, { recipient: session.id, kind, payload, facts })
     })
 
     /**
@@ -733,68 +715,41 @@ export const make = (
      */
     const callerCitation = Effect.fnUntraced(function* (incoming: Incoming, label: string) {
       const { member, item } = incoming
-      const payload = (item as Extract<Item, { kind: "message" }>).payload as Extract<
-        Extract<Item, { kind: "message" }>["payload"],
-        { type: "caller-citation" }
-      >
+      const message = item as Extract<Item, { kind: "message" }>
+      const payload = message.payload as Extract<typeof message.payload, { type: "caller-citation" }>
       const task = yield* db
         .select()
         .from(Rows)
         .where(eq(Rows.id, payload.taskID as ID))
         .get()
         .pipe(Effect.orDie)
-      const attested = (item as Extract<Item, { kind: "message" }>).attestation.sessionID
       if (
         task === undefined ||
         task.kind !== "task" ||
         task.sender_session !== null ||
         task.peer_service !== member.serviceID ||
         task.peer_context !== member.contextID ||
-        task.peer_session !== attested
+        task.peer_session !== message.attestation.sessionID
       )
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.notParty(payload.taskID), InterlinkText.peer.revisitNew),
-        )
+        return yield* refuse(incoming, words.notParty(payload.taskID), words.revisitNew)
       const holder = yield* base.store.get(task.recipient_session)
-      if (holder === undefined)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.holderGone(payload.taskID), InterlinkText.peer.revisitNew),
-        )
+      if (holder === undefined) return yield* refuse(incoming, words.holderGone(payload.taskID), words.revisitNew)
       const facts = yield* peer.items!.describe(holder.id)
-      const at = yield* now
-      const rowPayload = rowPart.peerPayload({
+      const rowPayload = payloadOf(incoming, label, {
         kind: "message",
-        attested: attestedOf(incoming, label),
         task: task.id,
         prompt: payload.text,
         delivery: payload.delivery,
-        at,
-        sentAt: Date.parse(item.sentAt) || undefined,
-        server: serverOf(member.hostID, member.serviceID, member.contextID),
+        at: yield* now,
       })
-      const decided = yield* state.ordering.withLock(
-        Effect.gen(function* () {
-          const committed = yield* commitInput(incoming, {
-            recipient: holder.id,
-            kind: "message",
-            task: task.id,
-            payload: rowPayload,
-            facts,
-            followup: task.id,
-          })
-          if (committed === "collision" || !("type" in committed) || committed.type !== "committed")
-            return { type: "answer", answer: committed } as const
-          const started = new Set<SessionID>()
-          yield* Effect.uninterruptible(rowPart.admitInGate(holder.id, item.id as ID, undefined, started))
-          return { type: "admitted", at: committed.at, started: started.has(holder.id) } as const
-        }),
-      )
-      if (decided.type === "answer")
-        return decided.answer === "collision" ? yield* collided(incoming) : (decided.answer as ReceiverObservation)
-      observePair(incoming, holder.id, decided.at)
-      return yield* fillAndAnswer(member.serviceID, item.id as ID, holder.id, "message", decided.started)
+      return yield* commitAndAnswer(incoming, {
+        recipient: holder.id,
+        kind: "message",
+        task: task.id,
+        payload: rowPayload,
+        facts,
+        followup: task.id,
+      })
     })
 
     // ---- `receive` (K 3.2) --------------------------------------------------------------------------------------
@@ -809,61 +764,35 @@ export const make = (
       frozen: FrozenItem,
     ) {
       const self = own()
-      if (!linked() || self === undefined || peer.items === undefined)
-        return yield* deferred(InterlinkText.peer.starting)
+      if (!linked() || self === undefined || peer.items === undefined) return yield* deferred(words.starting)
       const incoming: Incoming = { member, attempt, frozen, item: frozen.item }
       const item = frozen.item
+      const unsupported = (what: string) => refuse(incoming, words.unsupported(what), words.unsupportedRevisit)
       // Step 1: the framing and the local-host predicate. A mismatched attempt is N's defect, never recorded.
       const framed = framing(incoming, self)
-      if (framed === "malformed")
-        return {
-          type: "decided",
-          decision: refusal(InterlinkText.peer.unsupported("malformed"), InterlinkText.peer.unsupportedRevisit),
-        } as ReceiverObservation
+      if (framed === "malformed") return unrecorded(words.unsupported("malformed"), words.unsupportedRevisit)
       // Step 2: replay and joins come before every other check.
       const stored = yield* receiptOf(member.serviceID, item.id)
       if (stored !== undefined) {
-        if (conflicts(stored, incoming))
-          return {
-            type: "decided",
-            decision: refusal(InterlinkText.peer.conflicting(item.id), InterlinkText.peer.conflictingRevisit),
-          } as ReceiverObservation
+        if (conflicts(stored, incoming)) return unrecorded(words.conflicting(item.id), words.conflictingRevisit)
         if (stored.decision !== "pending") return yield* answerStored(stored)
         return yield* joinPending(incoming, stored)
       }
       // N's check of the frozen item: after replay, before any new effect (N-01 `verifyFrozen`).
       const verified = InterlinkPeerItems.verify(frozen)
-      if (verified === "malformed")
-        return {
-          type: "decided",
-          decision: refusal(InterlinkText.peer.unsupported("malformed"), InterlinkText.peer.unsupportedRevisit),
-        } as ReceiverObservation
-      if (verified === "too-large")
-        return yield* refuse(incoming, refusal(InterlinkText.peer.tooLarge, InterlinkText.peer.revisitNew))
+      if (verified === "malformed") return unrecorded(words.unsupported("malformed"), words.unsupportedRevisit)
+      if (verified === "too-large") return yield* refuse(incoming, words.tooLarge, words.revisitNew)
       // The attempt's binding (F3 H1): stale → `deferred`, no receipt, no row, no count; the end handler not run.
       if (attempt.binding.origin !== member.admission || attempt.binding.destination !== member.ownAdmission)
-        return yield* deferred(InterlinkText.peer.stale(member.contextID))
-      if (framed === "unsupported")
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.unsupported(member.contextID), InterlinkText.peer.unsupportedRevisit),
-        )
-      if (framed === "other-host")
-        return yield* refuse(incoming, refusal(InterlinkText.peer.otherHost, InterlinkText.peer.defaultRevisit))
-      if (item.kind === "warning")
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.unsupported("warning"), InterlinkText.peer.unsupportedRevisit),
-        )
+        return yield* deferred(words.stale(member.contextID))
+      if (framed === "unsupported") return yield* unsupported(member.contextID)
+      if (framed === "other-host") return yield* refuse(incoming, words.otherHost)
+      if (item.kind === "warning") return yield* unsupported("warning")
       const label = labelOf(incoming)
-      if (label === undefined)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.unsupported("inconsistent"), InterlinkText.peer.unsupportedRevisit),
-        )
+      if (label === undefined) return yield* unsupported("inconsistent")
       // K's content rules over the decoded item (N 16.2.3).
       const broken = InterlinkPeerItems.check(item)
-      if (broken !== undefined) return yield* refuse(incoming, refusal(broken, InterlinkText.peer.unsupportedRevisit))
+      if (broken !== undefined) return yield* refuse(incoming, broken, words.unsupportedRevisit)
       if (item.kind === "task" || (item.kind === "message" && item.payload.type === "plain"))
         return yield* newReach(incoming, label)
       if (item.kind === "message" && item.payload.type === "caller-citation")
@@ -875,18 +804,6 @@ export const make = (
     })
 
     // ---- Reservations and joins (K 3.2 step 2, 3.4 steps 1, 7-8, 3.6 steps 2-4; 7-H1, 7-M2) ----------------------
-
-    /** A non-final answer from an existing reservation (7-H1): the caller treats the item as possibly admitted. */
-    const reserved = (observation: string) =>
-      Effect.map(
-        now,
-        (at): ReceiverObservation => ({
-          type: "reserved",
-          observation,
-          decidedBy: decider(),
-          ...(peer.items === undefined ? {} : { retryAfter: stamp(at + RETRY_LOADING_MS) }),
-        }),
-      )
 
     /** A reservation's own lifetime (7-M2): its row's epoch against the scope, read outside every transaction. */
     const lifetimeOf = Effect.fnUntraced(function* (row: PeerRow) {
@@ -963,7 +880,7 @@ export const make = (
         )
       const done = yield* Fiber.join(fiber).pipe(Effect.timeoutOption(settings.coldLoadWaitMs))
       const settled = Option.getOrUndefined(done)
-      if (settled === undefined || settled.decision === "pending") return yield* reserved(InterlinkText.peer.preparing)
+      if (settled === undefined || settled.decision === "pending") return yield* reserved(words.preparing)
       return yield* answerStored(settled)
     })
 
@@ -974,12 +891,12 @@ export const make = (
      */
     const joinPending = Effect.fnUntraced(function* (incoming: Incoming, stored: Receipt) {
       const targetID = (stored.kind === "cancel" ? stored.target : stored.row_id) ?? (stored.id as ID)
-      const observation = stored.kind === "cancel" ? InterlinkText.peer.cancelling : InterlinkText.peer.preparing
+      const observation = stored.kind === "cancel" ? words.cancelling : words.preparing
       const row = yield* sendPart.outbox.peerRow(targetID)
       if (row === undefined) return yield* reserved(observation)
       const life = yield* lifetimeOf(row)
       if (life === "ended") return yield* endedJoin(incoming.member, observation)
-      if (life === "held") return yield* reserved(InterlinkText.peer.waiting(incoming.member.contextID))
+      if (life === "held") return yield* reserved(words.waiting(incoming.member.contextID))
       if (stored.kind === "cancel") return yield* carryOut(stored.peer_service, stored.id, targetID)
       return yield* prepareAndSettle(stored.peer_service, row)
     })
@@ -1020,11 +937,7 @@ export const make = (
       const start = item as Extract<Item, { kind: "start" }>
       const body = start.payload
       const target = body.targetProject.value
-      const missing = () =>
-        refuse(
-          incoming,
-          refusal(InterlinkText.peer.noProject(target, member.contextID), InterlinkText.peer.nonexistentRevisit),
-        )
+      const missing = () => refuse(incoming, words.noProject(target, member.contextID), words.nonexistentRevisit)
       // Step 2: B's project table, by the kind A named, with B's case folding.
       const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value)
       const matches = (yield* base.projectService.list()).flatMap((project) => {
@@ -1038,15 +951,11 @@ export const make = (
         return directory === undefined ? [] : [{ project, directory }]
       })
       if (matches.length === 0) return yield* missing()
-      if (matches.length > 1)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.manyProjects(target), InterlinkText.peer.manyProjectsRevisit),
-        )
+      if (matches.length > 1) return yield* refuse(incoming, words.manyProjects(target), words.manyProjectsRevisit)
       const match = matches[0]
       const projectName = match.project.name ?? match.project.id
       if ((yield* readPart.preflight(match.directory)) !== match.project.id)
-        return yield* refuse(incoming, refusal(InterlinkText.peer.ownership(target), InterlinkText.peer.defaultRevisit))
+        return yield* refuse(incoming, words.ownership(target))
       // Step 3: the agent and its profiles in the project's Location, loaded within the wait or deferred.
       const where = Location.Ref.make({ directory: AbsolutePath.make(path.resolve(match.directory)) })
       const raw =
@@ -1066,34 +975,17 @@ export const make = (
       if (read.read.type === "broken") return yield* rolesBroken(target, read.read)
       const catalog = read.read.value
       if (catalog === undefined) return yield* missing()
-      if (!catalog.on)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.projectOff(projectName), InterlinkText.peer.offRevisit),
-        )
+      if (!catalog.on) return yield* refuse(incoming, words.projectOff(projectName), words.offRevisit)
       if (catalog.agent === undefined || catalog.agent.hidden)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.agentMissing(body.agentID, projectName), InterlinkText.peer.defaultRevisit),
-        )
-      if (catalog.read?.state !== "ready")
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.catalogUnknown(body.agentID), InterlinkText.peer.defaultRevisit),
-        )
+        return yield* refuse(incoming, words.agentMissing(body.agentID, projectName))
+      if (catalog.read?.state !== "ready") return yield* refuse(incoming, words.catalogUnknown(body.agentID))
       const agentID = catalog.agent.id as string
       const profiles = catalog.read.profiles
       const aliases = profiles.map((profile) => profile.alias)
       if (profiles.length > 0 && body.model !== undefined)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.rawModel(agentID, aliases), InterlinkText.peer.defaultRevisit),
-        )
+        return yield* refuse(incoming, words.rawModel(agentID, aliases))
       if (profiles.length === 0 && body.modelProfile !== undefined)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.unprofiled(agentID), InterlinkText.peer.defaultRevisit),
-        )
+        return yield* refuse(incoming, words.unprofiled(agentID))
       // Native's own default (`il/plugin.ts` `startSession`'s `choose`): the profile on the agent's selected default
       // model, else the first. Named in the typed refusal, never chosen silently (F3 M7).
       const selected = catalog.read.default
@@ -1102,45 +994,32 @@ export const make = (
           (profile) => profile.model.providerID === selected?.providerID && profile.model.id === selected.id,
         ) ?? profiles[0]
       const typed = (code: "alias-required" | "alias-unknown", reason: string): FinalRefusal => ({
-        ...refusal(reason, InterlinkText.peer.aliasRevisit(fallback.alias)),
+        ...refusal(reason, words.aliasRevisit(fallback.alias)),
         detail: { code, agentID, defaultAlias: fallback.alias, aliases, aliasesComplete: true },
       })
       const self = own()!
+      const server = serverOf(self.hostID, self.serviceID, member.contextID)
       if (profiles.length > 0 && body.modelProfile === undefined)
         return yield* refuse(
           incoming,
-          typed(
-            "alias-required",
-            InterlinkText.peer.aliasRequired(
-              agentID,
-              projectName,
-              serverOf(self.hostID, self.serviceID, member.contextID),
-              fallback.alias,
-              aliases,
-            ),
-          ),
+          typed("alias-required", words.aliasRequired(agentID, projectName, server, fallback.alias, aliases)),
         )
       const chosen = profiles.find((profile) => profile.alias === body.modelProfile)
       if (profiles.length > 0 && chosen === undefined)
         return yield* refuse(
           incoming,
-          typed("alias-unknown", InterlinkText.peer.aliasUnknown(agentID, body.modelProfile ?? "", aliases)),
+          typed("alias-unknown", words.aliasUnknown(agentID, body.modelProfile ?? "", aliases)),
         )
-      if (!catalog.reachable)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.noReturnToolAgent(agentID), InterlinkText.peer.defaultRevisit),
-        )
+      if (!catalog.reachable) return yield* refuse(incoming, words.noReturnToolAgent(agentID))
       // Step 4: the item's resources must equal what B would assert: the agent, and the alias of the profile B uses.
       const resources = InterlinkIdentity.resources(
         agentID,
         chosen === undefined ? { state: "none" } : { state: "known", alias: chosen.alias },
       )
       if ([...item.resources].sort().join("\n") !== [...resources].sort().join("\n"))
-        return yield* refuse(incoming, refusal(InterlinkText.peer.changed, InterlinkText.peer.changedRevisit))
+        return yield* refuse(incoming, words.changed, words.changedRevisit)
       // The model, as native start decides it: the preflighted profile model, else the raw model served there.
-      const unavailable = (model: string) =>
-        refuse(incoming, refusal(InterlinkText.peer.unavailableModel(model), InterlinkText.peer.defaultRevisit))
+      const unavailable = (model: string) => refuse(incoming, words.unavailableModel(model))
       if (chosen !== undefined && catalog.selection === undefined) return yield* unavailable(chosen.alias)
       const parsed =
         catalog.selection !== undefined || raw === undefined
@@ -1153,18 +1032,8 @@ export const make = (
       // Steps 5-6: B chooses the session ID, and reserves the start in one decision transaction.
       const sessionID = SessionSchema.ID.create()
       const at = yield* now
-      const sentAt = Date.parse(item.sentAt) || undefined
       const payload: InterlinkSql.Payload = {
-        ...rowPart.peerPayload({
-          kind: "task",
-          attested: attestedOf(incoming, label),
-          task: item.id as ID,
-          prompt: body.text,
-          delivery: "queue",
-          at,
-          sentAt,
-          server: serverOf(member.hostID, member.serviceID, member.contextID),
-        }),
+        ...payloadOf(incoming, label, { kind: "task", task: item.id as ID, prompt: body.text, delivery: "queue", at }),
         type: "user",
         create: { location: where, agent: agentID, ...(model === undefined ? {} : { model }) },
       }
@@ -1172,19 +1041,12 @@ export const make = (
         Effect.gen(function* () {
           if (yield* collides(item.id)) return "collision" as const
           yield* InterlinkPeerScope.cut(peer, "k.decision.before-gate")
-          if (!linked()) return yield* deferred(InterlinkText.peer.starting)
+          if (!linked()) return yield* deferred(words.starting)
           yield* InterlinkPeerReceipts.reserveStart(db, {
             id: item.id as ID,
             sessionID,
             payload,
-            peer: {
-              service: member.serviceID,
-              host: member.hostID,
-              context: member.contextID,
-              session: start.attestation.sessionID,
-              sentAt: sentAt ?? null,
-              epoch,
-            },
+            peer: fromOf(incoming, epoch),
             digest: incoming.frozen.digest,
             at,
           })
@@ -1207,7 +1069,7 @@ export const make = (
      */
     const carryOut = Effect.fnUntraced(function* (service: string, id: string, targetID: ID) {
       const first = yield* receiptOf(service, id)
-      if (first === undefined) return yield* reserved(InterlinkText.peer.cancelling)
+      if (first === undefined) return yield* reserved(words.cancelling)
       if (first.decision !== "pending") return yield* answerStored(first)
       const reason = (first.pending_input as { readonly reason?: string } | null)?.reason
       yield* sendPart.cancelEntry(targetID, {}, InterlinkText.notice.cancelled(targetID, reason), true)
@@ -1222,7 +1084,7 @@ export const make = (
           return yield* InterlinkPeerReceipts.settle(db, current, { decision: "accepted", result: outcome }, at)
         }),
       )
-      if (settled.decision === "pending") return yield* reserved(InterlinkText.peer.cancelling)
+      if (settled.decision === "pending") return yield* reserved(words.cancelling)
       return yield* answerStored(settled)
     })
 
@@ -1253,31 +1115,22 @@ export const make = (
                 target.peer_session === caller)) &&
             (original === undefined || original.context === member.contextID)
           yield* InterlinkPeerScope.cut(peer, "k.decision.before-gate")
-          if (!linked()) return yield* deferred(InterlinkText.peer.starting)
+          if (!linked()) return yield* deferred(words.starting)
           if (!party) {
-            const refused = refusal(InterlinkText.peer.notParty(targetItemID), InterlinkText.peer.revisitNew)
+            const refused = refusal(words.notParty(targetItemID), words.revisitNew)
             return { type: "stored", receipt: yield* writeRefusal(incoming, refused, epoch) } as const
           }
           const at = yield* now
+          const key = keyOf(incoming)
           const accept = (result: CancelResult) =>
             Effect.gen(function* () {
-              yield* db
-                .insert(Receipts)
-                .values({
-                  peer_service: member.serviceID,
-                  id: item.id as ID,
-                  context: member.contextID,
-                  kind: "cancel",
-                  digest: incoming.frozen.digest,
-                  decision: "accepted",
-                  result: result as unknown as Record<string, unknown>,
-                  target: targetID,
-                  epoch,
-                  time_created: at,
-                  time_decided: at,
-                })
-                .run()
-                .pipe(Effect.orDie)
+              yield* InterlinkPeerRecords.putReceipt(db, key, {
+                decision: "accepted",
+                result,
+                target: targetID,
+                epoch,
+                at,
+              })
               return { type: "stored", receipt: (yield* receiptOf(member.serviceID, item.id))! } as const
             })
           if (target === undefined && original === undefined) {
@@ -1288,22 +1141,11 @@ export const make = (
               cause: targetKind === "message" ? "withdrawn-before-arrival" : "cancelled-before-arrival",
               causedByItemID: item.id,
             }
-            yield* db
-              .insert(Receipts)
-              .values({
-                peer_service: member.serviceID,
-                id: targetID,
-                context: member.contextID,
-                kind: targetKind,
-                digest: null,
-                decision: "tombstone",
-                result: tombstone as unknown as Record<string, unknown>,
-                epoch,
-                time_created: at,
-                time_decided: at,
-              })
-              .run()
-              .pipe(Effect.orDie)
+            yield* InterlinkPeerRecords.putReceipt(
+              db,
+              { ...key, id: targetID, kind: targetKind, digest: null },
+              { decision: "tombstone", result: tombstone, epoch, at },
+            )
             return yield* accept({
               kind: "tombstoned",
               original: { itemID: targetItemID, kind: targetKind, digest: null, decision: tombstone },
@@ -1332,28 +1174,19 @@ export const make = (
           // A receipt with no row should not exist (rows are never deleted): nothing is decided, and it is logged.
           if (target === undefined) return "orphan" as const
           if (target.kind === "message") return yield* accept({ kind: "already-delivered" })
-          yield* db
-            .insert(Receipts)
-            .values({
-              peer_service: member.serviceID,
-              id: item.id as ID,
-              context: member.contextID,
-              kind: "cancel",
-              digest: incoming.frozen.digest,
-              decision: "pending",
-              target: targetID,
-              pending_input: { reason },
-              epoch,
-              time_created: at,
-            })
-            .run()
-            .pipe(Effect.orDie)
+          yield* InterlinkPeerRecords.putReceipt(db, key, {
+            decision: "pending",
+            target: targetID,
+            pendingInput: { reason },
+            epoch,
+            at,
+          })
           return { type: "run" } as const
         }),
       )
       if (decided === "orphan") {
         yield* Effect.logWarning("Interlink cancel's target has a receipt but no row", { id: item.id, targetItemID })
-        return yield* deferred(InterlinkText.peer.busy)
+        return yield* deferred(words.busy)
       }
       if (decided.type === "stored")
         return decided.receipt.decision === "pending"
@@ -1430,9 +1263,9 @@ export const make = (
       if (item.kind !== "notice") return item.payload.text
       const payload = item.payload
       if (payload.type === "task-closed")
-        return InterlinkText.peer.closed(target.id, server, payload.state.state, payload.state.reason)
-      if (payload.type === "turn-failed") return InterlinkText.peer.turnFailed(target.id, server, payload.error)
-      return InterlinkText.peer.undelivered(target.id, server, InterlinkText.peer.messageLost[payload.cause])
+        return words.closed(target.id, server, payload.state.state, payload.state.reason)
+      if (payload.type === "turn-failed") return words.turnFailed(target.id, server, payload.error)
+      return words.undelivered(target.id, server, words.messageLost[payload.cause])
     }
 
     /**
@@ -1447,19 +1280,14 @@ export const make = (
       const target = yield* outboxOf(cited.target)
       const party = partyOf(incoming, target, cited.kinds)
       if (party === undefined || target === undefined)
-        return yield* refuse(
-          incoming,
-          refusal(InterlinkText.peer.notParty(cited.target), InterlinkText.peer.revisitNew),
-        )
+        return yield* refuse(incoming, words.notParty(cited.target), words.revisitNew)
       const self = own()!
       const caller = yield* base.store.get(target.local_session)
       if (caller === undefined)
         return yield* refuse(
           incoming,
-          refusal(
-            InterlinkText.peer.callerGone(cited.target, serverOf(self.hostID, self.serviceID, member.contextID)),
-            InterlinkText.peer.revisitNew,
-          ),
+          words.callerGone(cited.target, serverOf(self.hostID, self.serviceID, member.contextID)),
+          words.revisitNew,
         )
       const citing = item.kind === "message"
       const facts = citing ? yield* peer.items!.describe(caller.id as SessionID) : undefined
@@ -1467,22 +1295,18 @@ export const make = (
       const failed = item.kind === "notice" && item.payload.type === "turn-failed" && caller.outcome === "failed"
       const decided = yield* decide(member, (epoch) =>
         Effect.gen(function* () {
+          const stored = (reason: string) =>
+            writeRefusal(incoming, refusal(reason, words.revisitNew), epoch).pipe(
+              Effect.map((receipt) => ({ type: "stored", receipt }) as const),
+            )
           const fresh = yield* outboxOf(target.id)
           if (fresh === undefined || fresh.epoch !== epoch)
-            return yield* writeRefusal(
-              incoming,
-              refusal(InterlinkText.peer.olderLifetime(target.id, member.contextID), InterlinkText.peer.revisitNew),
-              epoch,
-            ).pipe(Effect.map((stored) => ({ type: "stored", receipt: stored }) as const))
+            return yield* stored(words.olderLifetime(target.id, member.contextID))
           if (party.bind !== undefined && fresh.peer_session !== null && fresh.peer_session !== party.bind)
-            return yield* writeRefusal(
-              incoming,
-              refusal(InterlinkText.peer.notParty(target.id), InterlinkText.peer.revisitNew),
-              epoch,
-            ).pipe(Effect.map((stored) => ({ type: "stored", receipt: stored }) as const))
+            return yield* stored(words.notParty(target.id))
           if (yield* collides(item.id)) return { type: "collision" } as const
           yield* InterlinkPeerScope.cut(peer, "k.decision.before-gate")
-          if (!linked()) return { type: "answer", answer: yield* deferred(InterlinkText.peer.starting) } as const
+          if (!linked()) return { type: "answer", answer: yield* deferred(words.starting) } as const
           const at = yield* now
           const evidence = evidenceOf(item, fresh)
           const merged =
@@ -1490,106 +1314,65 @@ export const make = (
               ? undefined
               : InterlinkPeerMerge.merge(InterlinkPeerMerge.viewOf(fresh, stamp), evidence)
           if (merged !== undefined)
-            yield* db
-              .update(Out)
-              .set({
-                ...InterlinkPeerMerge.columnsOf(merged.view, fresh),
-                ...(item.kind === "return" && fresh.return_id === null ? { return_id: item.id as ID } : {}),
-                ...(merged.view.state !== "open" && fresh.closed_seen_at === null ? { closed_seen_at: at } : {}),
-                // K 2.5: evidence of acceptance stops T's retries; a claim in flight still resolves by its own reply.
-                ...(merged.view.admission === "accepted" &&
-                (fresh.delivery === "owed" || fresh.delivery === "uncertain")
-                  ? { delivery: "accepted" }
-                  : {}),
-              })
-              .where(eq(Out.id, fresh.id))
-              .run()
-              .pipe(Effect.orDie)
+            yield* InterlinkPeerRecords.setOut(db, fresh.id, {
+              ...InterlinkPeerMerge.setOf(merged.view, fresh, at),
+              ...(item.kind === "return" && fresh.return_id === null ? { return_id: item.id as ID } : {}),
+              // K 2.5: evidence of acceptance stops T's retries; a claim in flight still resolves by its own reply.
+              ...(merged.view.admission === "accepted" && (fresh.delivery === "owed" || fresh.delivery === "uncertain")
+                ? { delivery: "accepted" }
+                : {}),
+            })
           else if (item.kind === "notice")
-            yield* db
-              .update(Out)
-              .set({
-                task_reason:
-                  InterlinkText.peer.messageLost[
-                    item.payload.type === "message-undeliverable" ? item.payload.cause : "turn-failed"
-                  ],
-              })
-              .where(eq(Out.id, fresh.id))
-              .run()
-              .pipe(Effect.orDie)
+            yield* InterlinkPeerRecords.setOut(db, fresh.id, {
+              task_reason:
+                words.messageLost[item.payload.type === "message-undeliverable" ? item.payload.cause : "turn-failed"],
+            })
           // A citation held on T's admission may now go (K 5.2): the worker wakes after this commit.
           if (merged !== undefined) yield* InterlinkPeerScope.mark
           const admit = merged?.conflict !== undefined ? undefined : merged?.admit
           const history =
             merged?.conflict !== undefined
-              ? InterlinkText.peer.history.conflict
+              ? words.history.conflict
               : admit?.mode !== "passive"
                 ? undefined
                 : admit.history === "after-close"
-                  ? InterlinkText.peer.history["after-close"](
+                  ? words.history["after-close"](
                       merged!.view.state,
                       merged!.view.closedAt === null ? undefined : Date.parse(merged!.view.closedAt),
                     )
-                  : InterlinkText.peer.history[admit.history]
+                  : words.history[admit.history]
           const kind = item.kind
-          yield* db
-            .insert(Rows)
-            .values({
-              id: item.id as ID,
-              schema_version: InterlinkSql.SCHEMA_VERSION,
+          yield* InterlinkPeerRecords.putRow(db, {
+            id: item.id as ID,
+            kind,
+            ...(kind === "notice" ? { notice: noticeKind(item.payload) } : {}),
+            task: fresh.id,
+            recipient: caller.id,
+            payload: payloadOf(incoming, label, {
               kind,
-              ...(kind === "notice" ? { notice: noticeKind(item.payload) } : {}),
               task: fresh.id,
-              sender_session: null,
-              recipient_session: caller.id,
-              created: false,
-              payload: rowPart.peerPayload({
-                kind,
-                attested: attestedOf(incoming, label),
-                task: fresh.id,
-                prompt: textOf(item, fresh, server),
-                delivery: kind === "message" ? item.payload.delivery : "steer",
-                at,
-                sentAt: Date.parse(item.sentAt) || undefined,
-                server,
-                wake: merged?.conflict === undefined && admit?.mode !== "passive" && !failed,
-                history,
-              }),
-              admitted: "pending",
-              followups: 0,
-              time_created: at,
-              peer_service: member.serviceID,
-              peer_host: member.hostID,
-              peer_context: member.contextID,
-              peer_session: item.attestation.sessionID,
-              peer_sent_at: Date.parse(item.sentAt) || null,
-              peer_epoch: epoch,
-            })
-            .run()
-            .pipe(Effect.orDie)
+              prompt: textOf(item, fresh, server),
+              delivery: kind === "message" ? item.payload.delivery : "steer",
+              at,
+              wake: merged?.conflict === undefined && admit?.mode !== "passive" && !failed,
+              history,
+            }),
+            from: fromOf(incoming, epoch),
+            at,
+          })
           const recorded = {
             kind: kind === "return" ? "return-recorded" : "notice-recorded",
             itemID: item.id,
             targetItemID: fresh.id,
             recordedAt: stamp(at),
           }
-          yield* db
-            .insert(Receipts)
-            .values({
-              peer_service: member.serviceID,
-              id: item.id as ID,
-              context: member.contextID,
-              kind,
-              digest: incoming.frozen.digest,
-              decision: "accepted",
-              result: citing ? committed(facts!, "message") : recorded,
-              row_id: item.id as ID,
-              epoch,
-              time_created: at,
-              time_decided: at,
-            })
-            .run()
-            .pipe(Effect.orDie)
+          yield* InterlinkPeerRecords.putReceipt(db, keyOf(incoming), {
+            decision: "accepted",
+            result: citing ? committed(facts!, "message") : recorded,
+            rowID: item.id as ID,
+            epoch,
+            at,
+          })
           return { type: "committed", at, bound: merged?.bound, cited: fresh } as const
         }),
       )
@@ -1600,7 +1383,7 @@ export const make = (
       // K 7.2 (R-M8): a start's pair, bound once by the merge's write that first set its session; the caller exists.
       if (decided.bound !== undefined && decided.cited.kind === "start") {
         const start = decided.cited.payload as unknown as Extract<Item, { kind: "start" }> | null
-        limits.observe(caller.id, remoteParty(member.serviceID, decided.bound) as SessionID, {
+        limits.observe(caller.id, remoteParty(member.serviceID, decided.bound), {
           id: decided.cited.id,
           kind: "task",
           from: caller.id,

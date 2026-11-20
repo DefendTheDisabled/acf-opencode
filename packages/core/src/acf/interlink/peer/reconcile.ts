@@ -1,7 +1,7 @@
 export * as InterlinkPeerReconcile from "./reconcile.js"
 
 import { and, asc, eq, gt, inArray, isNull, ne, sql } from "drizzle-orm"
-import { Cause, Effect, Option } from "effect"
+import { Effect } from "effect"
 import { InterlinkSql } from "../tables.js"
 import { InterlinkText } from "../text.js"
 import type { Notified, SessionID } from "../contract.js"
@@ -18,6 +18,7 @@ import type { InterlinkBase } from "../base.js"
 import type { InterlinkRows } from "../rows.js"
 import type { InterlinkPeerDispatch } from "./dispatch.js"
 import { InterlinkPeerMerge } from "./merge.js"
+import { InterlinkPeerRecords } from "./records.js"
 import { InterlinkPeerScope } from "./scope.js"
 import { InterlinkPeerTables } from "./tables.js"
 
@@ -180,24 +181,6 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, disp
 
     // ---- One page's answers through the merge (K 4.4, 5.3) ---------------------------------------------------------
 
-    /** B's receipt as merge evidence; a start's session from B's task snapshot. */
-    const decided = (decision: FinalDecision, task: TaskSnapshot | null): InterlinkPeerMerge.Evidence => {
-      switch (decision.type) {
-        case "accepted":
-          return { kind: "accepted", ...(task === null ? {} : { sessionID: task.holderSessionID as SessionID }) }
-        case "refused":
-          return { kind: "refused" }
-        case "tombstone":
-          return { kind: "tombstoned" }
-        default:
-          return {
-            kind: decision.type,
-            sessionID: decision.result.sessionID as SessionID,
-            state: decision.result.taskState,
-          }
-      }
-    }
-
     /** B's account of an accepted task, by its state: running changes nothing; a return or close is merged. */
     const snapshot = (task: TaskSnapshot, returnHere: boolean): InterlinkPeerMerge.Evidence | undefined => {
       const state = task.state
@@ -283,7 +266,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, disp
                 ? [{ kind: "no-record" }]
                 : answer.type === "reserved"
                   ? [{ kind: "reserved" }]
-                  : [decided(answer.receipt.decision as FinalDecision, answer.task)]
+                  : [
+                      InterlinkPeerMerge.fromDecision(
+                        answer.receipt.decision as FinalDecision,
+                        answer.task?.holderSessionID ?? undefined,
+                      ),
+                    ]
             if (answer.type === "decided" && answer.task !== null && answer.receipt.decision.type === "accepted") {
               const returnHere =
                 (yield* db
@@ -305,17 +293,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, disp
               session = (merged.bound as SessionID | undefined) ?? session
             }
             const accepted = view.admission === "accepted" && (row.delivery === "owed" || row.delivery === "uncertain")
-            yield* db
-              .update(Out)
-              .set({
-                ...InterlinkPeerMerge.columnsOf(view, row),
-                ...(view.state !== "open" && row.closed_seen_at === null ? { closed_seen_at: at } : {}),
-                ...(accepted && row.in_flight === null ? { delivery: "accepted" as const } : {}),
-                reconciled_at: at,
-              })
-              .where(eq(Out.id, row.id))
-              .run()
-              .pipe(Effect.orDie)
+            yield* InterlinkPeerRecords.setOut(db, row.id, {
+              ...InterlinkPeerMerge.setOf(view, row, at),
+              ...(accepted && row.in_flight === null ? { delivery: "accepted" as const } : {}),
+              reconciled_at: at,
+            })
             applied++
             if (session !== undefined) bound.push({ row, session })
             const found = finding(row, answer, before, view, notify, server, at)
@@ -365,12 +347,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, disp
     const later = (key: string, due: number, at: number, retryAfter?: string) => {
       const round = rounds.get(key) ?? { tries: 0, next: at }
       round.tries++
-      const step =
+      const wait =
         at - due >= settings.reconcileHourlyAfterMs
           ? HOURLY_MS
-          : (settings.retrySteps[round.tries - 1] ?? settings.retryEveryMs)
-      const after = retryAfter === undefined ? Number.NaN : Date.parse(retryAfter)
-      round.next = Number.isNaN(after) ? at + step : Math.max(at + step, after)
+          : InterlinkPeerScope.step(settings.retrySteps, settings.retryEveryMs, round.tries)
+      round.next = InterlinkPeerScope.retryAt(at, wait, retryAfter)
       rounds.set(key, round)
     }
 
@@ -397,27 +378,13 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, disp
         return { applied: true }
       }
       asking.add(service)
-      const observation = yield* peer
-        .query(context as ContextID, service as ServiceID, {
-          kind: "reconcile",
-          ids: ids as unknown as ReconcileQuery["ids"],
-          return: false,
-        })
-        .pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.failCause(cause)
-              : Effect.succeed({ type: "unknown", observation: "the query failed here" } as QueryObservation),
-          ),
-          Effect.timeoutOption(peer.attemptDeadline + MARGIN_MS),
-          Effect.map((answer) =>
-            Option.getOrElse(
-              answer,
-              (): QueryObservation => ({ type: "unknown", observation: "no answer by the attempt deadline" }),
-            ),
-          ),
-          Effect.ensuring(Effect.sync(() => asking.delete(service))),
-        )
+      const request = { kind: "reconcile", ids: ids as unknown as ReconcileQuery["ids"], return: false } as const
+      const observation = yield* InterlinkPeerScope.bounded<QueryObservation>(
+        peer.query(context as ContextID, service as ServiceID, request),
+        peer.attemptDeadline + MARGIN_MS,
+        { type: "unknown", observation: "the query failed here" },
+        { type: "unknown", observation: "no answer by the attempt deadline" },
+      ).pipe(Effect.ensuring(Effect.sync(() => asking.delete(service))))
       const answered = yield* now
       if (observation.type === "answer" && observation.answer.kind === "reconcile") {
         const result = yield* apply(service, context, scope.epoch, answered, observation.answer.tasks)

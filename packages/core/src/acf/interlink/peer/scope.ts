@@ -1,10 +1,18 @@
 export * as InterlinkPeerScope from "./scope.js"
 
 import { and, eq } from "drizzle-orm"
-import { Context, Deferred, Effect, Exit, Fiber, Scope } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Option, Scope } from "effect"
 import type { Database } from "../../../database/database.js"
 import type { InterlinkSql } from "../tables.js"
-import type { Busy, EnrollmentFact, PeerSetupFailure, ValidatedSnapshot } from "../network/contract.js"
+import type {
+  Busy,
+  ContextID,
+  EnrollmentFact,
+  HostID,
+  PeerSetupFailure,
+  ServiceID,
+  ValidatedSnapshot,
+} from "../network/contract.js"
 import type { KCut, KTestControls, NetworkInput } from "../contract.js"
 import type { Port } from "./items.js"
 import { InterlinkPeerTables } from "./tables.js"
@@ -163,6 +171,39 @@ export const reread = (peer: Peer, key: string) =>
 
 /** A remote pair's key in the pair map: the peer reference, `<service>/<session>` (K 7.2 point 1). */
 export const remoteParty = (service: string, session: string) => `${service}/${session}`
+
+/** This home's own party when its fact is `active` (and, with `retired`, a retired home's too); else undefined. */
+export const own = (peer: Peer, retired = false) =>
+  peer.fact.type === "active" || (retired && peer.fact.type === "retired") ? peer.fact.own : undefined
+
+/** The link cut (V5-H2, V6-G2): K is `linked`. */
+export const linked = (peer: Peer) => peer.readiness === "linked"
+
+/** A peer's server label in N's view (revision 8.2), else its service ID. */
+export const serverLabel = (peer: Peer, host: string | null, service: string, context: string) =>
+  (host === null
+    ? undefined
+    : peer.labels?.(host as HostID, service as ServiceID, context as ContextID).server.value) ?? service
+
+/** A retry schedule's wait (K 2.8.8, 4.1): the step after `tries` failed tries, then every `every`. */
+export const step = (steps: readonly number[], every: number, tries: number) => steps[tries - 1] ?? every
+
+/** The next try: `wait` after `at`, never before a peer's `retryAfter` (K 4.1). */
+export const retryAt = (at: number, wait: number, retryAfter?: string) => {
+  const after = retryAfter === undefined ? Number.NaN : Date.parse(retryAfter)
+  return Number.isNaN(after) ? at + wait : Math.max(at + wait, after)
+}
+
+/**
+ * One call to N with a deadline (K 2.5, 4.4): its answer; `failed` when it fails here, `late` when no answer comes by
+ * the deadline. An interruption passes through.
+ */
+export const bounded = <A>(call: Effect.Effect<A>, deadline: number, failed: A, late: A) =>
+  call.pipe(
+    Effect.catchCause((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(failed))),
+    Effect.timeoutOption(deadline),
+    Effect.map((answer) => Option.getOrElse(answer, () => late)),
+  )
 
 /**
  * K 7.2 point 4: the reset time the next item from `local` to `remote` carries: the local session's last user-channel
