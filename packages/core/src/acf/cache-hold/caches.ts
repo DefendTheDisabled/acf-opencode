@@ -10,6 +10,19 @@ import type { LanguageModel } from "@opencode/ai"
 const key = randomBytes(32)
 /** A process-keyed fingerprint of a URL, for equality only. */
 export const fingerprint = (value: string) => createHmac("sha256", key).update(value).digest("base64url")
+/**
+ * A process-keyed digest of an HTTP request body, so a hold's client can tell the body it is handed is the one the
+ * fence approved. Bodies that are not already in memory have none and are never sent.
+ */
+export const digest = (body: { readonly _tag: string; readonly body?: unknown }) => {
+  const bytes =
+    body._tag === "Uint8Array" || body._tag === "Raw"
+      ? body.body instanceof Uint8Array || typeof body.body === "string"
+        ? body.body
+        : undefined
+      : undefined
+  return bytes === undefined ? undefined : createHmac("sha256", key).update(bytes).digest("base64url")
+}
 
 type Json = Record<string, unknown>
 

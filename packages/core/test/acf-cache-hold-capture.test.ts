@@ -456,6 +456,7 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
       const agents = Layer.mock(AgentService.Service, {
         list: () => Effect.succeed([Agent.Info.default(Agent.ID.make("build"))]),
         select: () => Effect.die(new Error("incompatible profile generation")),
+        revision: () => 0,
       })
       const service = yield* CacheHold.make(enabled).pipe(
         Effect.provide(catalogLayer(catalog(model("api")))),

@@ -118,10 +118,11 @@ const inspectable = (request: HttpClientRequest.HttpClientRequest, row: CacheHol
 export const send = (capture: Capture, context: Dependencies) => {
   const progress: {
     phase: Phase
+    /** Set only when the hold's client accepts the send. */
     dispatched?: number
     declined?: string
-    /** The fingerprint of the one request the fence admitted, and whether the client has sent it. */
-    admitted?: string
+    /** The one request the fence approved after the hooks: its method, destination and body. */
+    approved?: { readonly method: string; readonly url: string | undefined; readonly body: string }
     sent?: boolean
   } = { phase: "unresolved" }
   const declined = (reason: string): Outcome => ({ type: "declined", reason })
@@ -162,20 +163,25 @@ export const send = (capture: Capture, context: Dependencies) => {
     progress.phase = "prepare"
     const request = new LLMRequest({ ...capture.settings, model, system: [], messages: [] })
     const destination = capture.post ?? capture.url
+    // After the hooks: what they produced must still be the hold, going to the same place. The approved request is
+    // recorded; the send itself is admitted, and marked dispatched, only by the hold's client below.
     const fence: Check = (sent, replaced) =>
       settle(context.currency, (verdict) => {
         const target = print(sent)
+        const body = CacheHoldCaches.digest(sent.body)
         const failed =
           verdict.reason ??
-          (sent.method !== "POST" || target !== destination || (replaced && !inspectable(sent, row))
+          (sent.method !== "POST" ||
+          target !== destination ||
+          body === undefined ||
+          (replaced && !inspectable(sent, row))
             ? "hook"
             : undefined)
-        if (failed !== undefined) {
-          progress.declined = failed
-          return failed
+        if (failed !== undefined || body === undefined) {
+          progress.declined = failed ?? "hook"
+          return failed ?? "hook"
         }
-        progress.dispatched = verdict.now
-        progress.admitted = target
+        progress.approved = { method: sent.method, url: target, body }
         return undefined
       }).pipe(Effect.flatMap((failed) => (failed === undefined ? Effect.void : Effect.fail(new Declined(failed)))))
     const http: HttpMiddleware = capture.chain
@@ -194,25 +200,38 @@ export const send = (capture: Capture, context: Dependencies) => {
     const scoped = HttpClient.transformResponse(HttpClient.withScope(client), (effect) =>
       effect.pipe(Effect.provideService(Scope.Scope, scope)),
     )
-    // The hold's own client sends only the one request its fence admitted, to the admitted destination, and never
-    // follows a redirect: a transport that skips the middleware, or a server that redirects, cannot carry the hold
-    // somewhere the fence did not check.
+    // The hold's own client admits one send: the exact request the fence approved (method, destination and body),
+    // while the hold is still current. That check and marking it dispatched are one synchronous step, so neither a
+    // transport that skips or alters what the middleware saw, nor a change in the wait, agent or flight since the
+    // fence, can carry the hold. It never follows a redirect. A refused handoff sends nothing and is a decline.
     const gated = HttpClient.transform(scoped, (effect, outgoing) =>
       Effect.gen(function* () {
-        const allowed = yield* Effect.sync(() => {
-          if (progress.dispatched === undefined || progress.sent || print(outgoing) !== progress.admitted) {
-            if (progress.dispatched === undefined) progress.declined = "fence"
-            return false
+        const refused = yield* settle(context.currency, (verdict) => {
+          const approved = progress.approved
+          const reason =
+            verdict.reason ??
+            (approved === undefined ||
+            progress.sent ||
+            outgoing.method !== approved.method ||
+            print(outgoing) !== approved.url ||
+            CacheHoldCaches.digest(outgoing.body) !== approved.body
+              ? "fence"
+              : undefined)
+          if (reason !== undefined) {
+            // A second send after the first is not a decline: the hold already went.
+            if (progress.dispatched === undefined) progress.declined = reason
+            return reason
           }
+          progress.dispatched = verdict.now
           progress.sent = true
-          return true
+          return undefined
         })
-        if (!allowed)
+        if (refused !== undefined)
           return yield* Effect.fail(
             new HttpClientError.HttpClientError({
               reason: new HttpClientError.TransportError({
                 request: outgoing,
-                description: "cache hold: request not admitted by its fence",
+                description: `cache hold: send not admitted (${refused})`,
               }),
             }),
           )

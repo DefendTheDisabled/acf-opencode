@@ -1,7 +1,8 @@
 // ACF: CP-ocp-116. The provider and agent axes, settings parity with today's production block, the per-provider
 // circuit and the hold log lines, through the real settings parser, real agent selection and the hold scheduler.
 import { describe, expect } from "bun:test"
-import { LLMClient } from "@opencode/ai/route"
+import { LanguageModel } from "@opencode/ai"
+import { LLMClient, type HttpMiddleware } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { CacheHoldSettings } from "@opencode/core/acf/cache-hold/settings"
 import { Agent as AgentService } from "@opencode/core/agent"
@@ -16,6 +17,7 @@ import { Agent } from "@opencode/schema/agent"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Deferred, Effect, Layer, Schema, Scope } from "effect"
+import { HttpClientRequest } from "effect/http"
 import { TestClock, TestConsole } from "effect/testing"
 import { handlerLayer, runtimeLayer } from "../../ai/test/lib/http"
 import {
@@ -510,6 +512,189 @@ describe("currency while a hold is inside a plugin hook (CP-ocp-116 test 12)", (
       yield* jobs.cancel("sole-opt-in")
     }),
   )
+})
+
+describe("the hold's client admits only the approved request, while it is current (CP-ocp-116 audit 2 and 4)", () => {
+  /**
+   * Rebinds the hold's fresh resolution to a transport that keeps the middleware but runs `between` after the fence
+   * approved the request and before the hold's client is handed it, the place an extension transport could act.
+   */
+  const handoff = (
+    current: Current,
+    between: (approved: HttpClientRequest.HttpClientRequest) => Effect.Effect<HttpClientRequest.HttpClientRequest>,
+  ) => {
+    const selected = model()
+    const inner = selected.model.route.transport
+    const transport = {
+      ...inner,
+      execute: (...args: Parameters<typeof inner.execute>) => {
+        const prepared = args[0] as { readonly middleware?: HttpMiddleware }
+        const middleware = prepared.middleware
+        const wrapped: HttpMiddleware | undefined =
+          middleware &&
+          ((request, handler) => middleware(request, (approved) => between(approved).pipe(Effect.flatMap(handler))))
+        return inner.execute(
+          { ...args[0], middleware: wrapped } as Parameters<typeof inner.execute>[0],
+          args[1],
+          args[2],
+          args[3],
+        )
+      },
+    }
+    const resolved = {
+      ...selected,
+      model: LanguageModel.update(selected.model, { route: selected.model.route.with({ transport }) }),
+    }
+    current.catalog.entries = [{ info: info(resolved), resolved }]
+  }
+  /** Arms the root with one original request and starts a wait; the hold falls due 50 minutes later. */
+  const due = (current: Current, remote: ReturnType<typeof upstream>, id: string) =>
+    Effect.gen(function* () {
+      const service = yield* current.make({ ...CacheHold.defaults, enabled: true }).pipe(Effect.provide(remote.layer))
+      expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(true)
+      const jobs = yield* Job.Service
+      yield* child(jobs, id, current.root.id)
+      return { service, jobs }
+    })
+  const adjusted = (approved: HttpClientRequest.HttpClientRequest) =>
+    Effect.gen(function* () {
+      if (approved.body._tag !== "Uint8Array") return yield* Effect.die("unexpected body")
+      const parsed = JSON.parse(new TextDecoder().decode(approved.body.body))
+      return HttpClientRequest.bodyText(approved, JSON.stringify({ ...parsed, max_tokens: 1 }), "application/json")
+    })
+
+  for (const fixture of [
+    { name: "a different body at the same destination", between: adjusted },
+    {
+      name: "a different method",
+      between: (approved: HttpClientRequest.HttpClientRequest) =>
+        Effect.succeed(HttpClientRequest.setMethod(approved, "PUT")),
+    },
+  ])
+    it.effect(`${fixture.name} after the fence is refused at the handoff: nothing sent, no circuit, no re-anchor`, () =>
+      Effect.gen(function* () {
+        const current = yield* setup
+        const remote = upstream()
+        const run = yield* due(current, remote, "altered-handoff")
+        handoff(current, fixture.between)
+        yield* TestClock.adjust("50 minutes")
+        expect(yield* count("declined", 1)).toBe(true)
+        expect((yield* events("declined"))[0]?.fields).toMatchObject({
+          reason: "fence",
+          provider: "anthropic",
+          holds: 1,
+        })
+        expect(remote.sent).toHaveLength(1)
+        expect(run.service.status().circuit).toBe(false)
+        expect(run.service.get(current.root.id)).toBeUndefined()
+        expect((yield* events("read")).length + (yield* events("miss")).length).toBe(0)
+        yield* run.jobs.cancel("altered-handoff")
+      }),
+    )
+
+  it.effect("control: a transport that hands over the approved request unchanged is held in full", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const remote = upstream()
+      const run = yield* due(current, remote, "faithful-handoff")
+      handoff(current, (approved) => Effect.succeed(approved))
+      yield* TestClock.adjust("50 minutes")
+      expect(yield* count("read", 1)).toBe(true)
+      expect((yield* events("read"))[0]?.fields).toMatchObject({ provider: "anthropic", read: 120, creation: 0 })
+      expect(remote.sent).toHaveLength(2)
+      yield* run.jobs.cancel("faithful-handoff")
+    }),
+  )
+
+  // A real change between the fence and the handoff: the agent is turned off while global holding stays on, so
+  // nothing pre-empts the hold. The client's own check is what stops it.
+  it.effect("an agent turned off after the fence approved the request is declined at the handoff", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const remote = upstream()
+      const run = yield* due(current, remote, "agent-at-handoff")
+      const agents = yield* AgentService.Service
+      const scope = yield* Scope.Scope
+      handoff(current, (approved) =>
+        agents
+          .transform((editor) =>
+            editor.update(Agent.ID.make("build"), (agent) => {
+              agent.cacheHold = false
+            }),
+          )
+          .pipe(Effect.provideService(Scope.Scope, scope), Effect.as(approved)),
+      )
+      yield* TestClock.adjust("50 minutes")
+      expect(yield* count("declined", 1)).toBe(true)
+      expect((yield* events("declined"))[0]?.fields.reason).toBe("agent")
+      expect(yield* events("preempted")).toHaveLength(0)
+      expect(remote.sent).toHaveLength(1)
+      expect(run.service.status().circuit).toBe(false)
+      yield* run.jobs.cancel("agent-at-handoff")
+    }),
+  )
+
+  // Changes that land after the handoff's selection is read but before its verdict: the agents' own revision makes
+  // that selection stale, and the wait is read from the committed job state at the verdict itself. Neither is
+  // stopped by the job watcher, whose view of liveness does not move here.
+  for (const change of ["the agent is turned off", "the wait ends"] as const)
+    it.effect(`${change} just after the handoff reads the agent: declined, never sent`, () =>
+      Effect.gen(function* () {
+        const current = yield* setup
+        const remote = upstream()
+        const real = yield* AgentService.Service
+        const jobs = yield* Job.Service
+        const scope = yield* Scope.Scope
+        const state = { handoff: false, landed: false, ended: false }
+        const agents = AgentService.Service.of({
+          ...real,
+          select: (id) =>
+            real.select(id).pipe(
+              Effect.tap(() =>
+                !state.handoff || state.landed
+                  ? Effect.void
+                  : Effect.gen(function* () {
+                      state.landed = true
+                      if (change === "the wait ends") {
+                        state.ended = true
+                        return
+                      }
+                      yield* real
+                        .transform((editor) =>
+                          editor.update(Agent.ID.make("build"), (agent) => {
+                            agent.cacheHold = false
+                          }),
+                        )
+                        .pipe(Effect.provideService(Scope.Scope, scope))
+                    }),
+              ),
+            ),
+        })
+        const view = Job.Service.of({ ...jobs, liveNow: () => (state.ended ? [] : jobs.liveNow()) })
+        const service = yield* current
+          .make({ ...CacheHold.defaults, enabled: true })
+          .pipe(
+            Effect.provide(remote.layer),
+            Effect.provideService(AgentService.Service, agents),
+            Effect.provideService(Job.Service, view),
+          )
+        expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(true)
+        yield* child(jobs, "decision-instant", current.root.id)
+        handoff(current, (approved) =>
+          Effect.sync(() => {
+            state.handoff = true
+            return approved
+          }),
+        )
+        yield* TestClock.adjust("50 minutes")
+        expect(yield* count("declined", 1)).toBe(true)
+        expect((yield* events("declined"))[0]?.fields.reason).toBe(change === "the wait ends" ? "wait" : "agent")
+        expect(state.landed).toBe(true)
+        expect(remote.sent).toHaveLength(1)
+        expect(service.status().circuit).toBe(false)
+        yield* jobs.cancel("decision-instant")
+      }),
+    )
 })
 
 describe("A3 settings parity with today's production block", () => {

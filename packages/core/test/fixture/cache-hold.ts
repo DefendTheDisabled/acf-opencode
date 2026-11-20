@@ -141,6 +141,7 @@ export const agentsLayer = (settings: Readonly<Record<string, boolean | undefine
         id: id ?? Agent.ID.make("build"),
         info: id !== undefined && id in settings ? entry(id) : undefined,
       }),
+    revision: () => 0,
   })
 }
 

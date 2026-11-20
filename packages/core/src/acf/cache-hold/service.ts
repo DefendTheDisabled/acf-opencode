@@ -173,9 +173,8 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
       signal: Deferred.makeUnsafe<void>(),
       // Per-agent settings for the observer and the wake-up predicate; selection is still checked through Agent.
       agents: new Map<string, boolean | undefined>(),
-      // Whether any agent opts in, and a count of agent snapshots, so a verdict can tell its selection is stale.
+      // Whether any agent opts in.
       opted: false,
-      revision: 0,
     }
     const sessions = new Map<SessionSchema.ID, Session>()
     const waits = new Map<SessionSchema.ID, Wait>()
@@ -259,7 +258,6 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
       const list = yield* agents.list().pipe(Effect.catchDefect(() => Effect.succeed([])))
       owner.agents = new Map(list.map((agent) => [agent.id, agent.cacheHold]))
       owner.opted = list.some((agent) => agent.cacheHold === true)
-      owner.revision++
       // With nothing left that may hold, stop what is installed or in flight now rather than at its next check.
       if (!active()) for (const sessionID of sessions.keys()) yield* release(sessionID, "inactive")
       changed()
@@ -463,9 +461,10 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
         (attempt) => attempt?.close ?? Effect.void,
       )
 
-    // Every check a hold repeats before it is sent. The asynchronous reads come first; the verdict they return is
-    // synchronous, so the fence decides and marks dispatch in one step. A liveness or agent change after those
-    // reads makes the verdict stale, never silently current.
+    // Every check a hold repeats before it is sent. Agent selection is read first, through Agent; everything else is
+    // read by the verdict itself, synchronously, at the moment the caller acts on it: the fence after the hooks, and
+    // the hold's client when it admits the send. The agents' own revision, which moves with a change and not with
+    // its later notification, makes a selection read before a change stale.
     const currency = (
       sessionID: SessionSchema.ID,
       state: Session,
@@ -473,24 +472,26 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
     ): Effect.Effect<CacheHoldReplay.Verdict> =>
       Effect.gen(function* () {
         const capture = flight.capture
-        const revision = owner.revision
-        const version = jobs.liveVersion()
-        const live = yield* jobs.live
-        const running = live.some(
-          (job) =>
-            job.status === "running" && job.recovery.kind === "subagent" && job.recovery.parentSessionID === sessionID,
-        )
-        // Selection reads asynchronously; a job or agent change while it does makes the verdict stale.
+        const revision = agents.revision()
         const selected = yield* holding(capture.agent)
         const clock = yield* Clock.Clock
         return () => {
           const now = clock.currentTimeMillisUnsafe()
           const reason = (() => {
-            if (jobs.liveVersion() !== version || owner.revision !== revision) return "stale"
+            if (agents.revision() !== revision) return "stale"
             if (owner.closed || state.flight !== flight || state.capture !== capture || state.attempts.size > 0)
               return "fence"
             if (capture.epoch !== state.epoch || capture.generation !== owner.generation) return "fence"
             if (owner.circuits.has(capture.provider)) return "fence"
+            // The wait is current only while its subagent's job is running in the committed job state now.
+            const running = jobs
+              .liveNow()
+              .some(
+                (job) =>
+                  job.status === "running" &&
+                  job.recovery.kind === "subagent" &&
+                  job.recovery.parentSessionID === sessionID,
+              )
             if (!running || waits.get(sessionID) !== flight.wait || registry.waits.get(sessionID) !== flight.wait)
               return "wait"
             if (!selected) return "agent"
