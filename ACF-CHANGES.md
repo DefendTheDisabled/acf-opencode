@@ -56,6 +56,7 @@ TUI settings live in `cli.json` in OpenCode's config folder.
 | The model catalog survives a failed cache read. | On | No | V2-2 |
 | While the TUI owns the terminal, process warnings are written to the log instead of over the screen. | On | No | V2-12 |
 | Literal zero-width joiners survive restore paths; step-limit warnings keep the request intact. | On | No | V2-27 |
+| **Config watcher stopgap.** Writes under the `logs` folder of OpenCode's global config folder (`config` in `debug paths`) no longer reload the configuration; the watcher still passes them to its other subscribers, and other writes in the config folders reload it as before. In ACF's installation ICM writes a context log there on each model request, which made each request reload the configuration of every open project. This is ACF's own code standing in for upstream [#62158](https://github.com/anomalyco/opencode/pull/62158), which reloads only when a configuration input changes (merged into upstream `dev` on 2026-11-18, after v2.3.2); it is removed once that change reaches the base. | On | **Yes**: a `{file:}` source kept under that `logs` folder no longer reloads the configuration when it changes | V2-78 |
 
 ## Permissions
 
