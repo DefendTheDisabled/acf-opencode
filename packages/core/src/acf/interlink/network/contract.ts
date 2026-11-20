@@ -50,6 +50,19 @@ export type SessionAttestation = {
   servedModel?: Model
   scope: "authorship" | "selection"
 }
+// ACF: CP-ocp-114 (revision-8.2 local label read; no wire or member-facade change).
+export type LabelFact = {
+  value: string | null
+  source: "host-profile" | "home-grant" | "address" | "unknown"
+  revision: Revision | null
+}
+export type LabelSnapshot = {
+  device: LabelFact
+  server: LabelFact
+  contextAlias: string
+  ownContext: boolean
+  collisions?: { hostIDs: readonly HostID[]; serviceIDs: readonly ServiceID[] }
+}
 export type CredentialHolder = {
   kind: "credential-holder"
   serviceID: ServiceID
