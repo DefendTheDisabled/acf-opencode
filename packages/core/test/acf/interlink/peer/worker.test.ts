@@ -493,3 +493,49 @@ routes.live(
       expect(listed.scopes.map((row) => row.state)).toEqual(["held"])
     }),
 )
+
+routes.live(
+  "local revision 8.4 pair: a read that fails verification marks its scope unverified from the first such read; plain contention does not; the next read that is not busy clears it",
+  () =>
+    Effect.gen(function* () {
+      let answer: "contention" | "failure" | "valid" = "contention"
+      const valids = validityDouble(() => valid)
+      const read: NonNullable<NetworkInput["validity"]> = (service, context) =>
+        answer === "valid"
+          ? valids.read(service, context)
+          : Effect.succeed({
+              type: "busy",
+              observation: "The current local admission could not be verified",
+              ...(answer === "failure"
+                ? {
+                    failure: {
+                      cause: "home-mismatch",
+                      observation: "The actual home folders no longer match their binding",
+                    },
+                  }
+                : {}),
+            } as const)
+      const made = yield* parts("linked", { validity: read, peer: { rereadSteps: [0], rereadEveryMs: 0 } })
+      yield* scope(made.base)
+      made.base.peer.rereads.add(KEY)
+      // Contention: retried, and nothing recorded.
+      yield* made.worker.pass
+      expect(made.base.peer.unverified.has(KEY)).toBe(false)
+      expect(made.base.peer.rereads.has(KEY)).toBe(true)
+      // A failure: recorded from its first read, with N's safe observation; a later failure keeps the first time.
+      answer = "failure"
+      yield* made.worker.pass
+      const first = made.base.peer.unverified.get(KEY)
+      expect(first?.observation).toBe("The actual home folders no longer match their binding")
+      yield* tick
+      yield* made.worker.pass
+      expect(made.base.peer.unverified.get(KEY)?.since).toBe(first?.since)
+      // Contention after a failure leaves it; the next read that is not busy clears it.
+      answer = "contention"
+      yield* made.worker.pass
+      expect(made.base.peer.unverified.get(KEY)?.since).toBe(first?.since)
+      answer = "valid"
+      yield* made.worker.pass
+      expect(made.base.peer.unverified.has(KEY)).toBe(false)
+    }),
+)

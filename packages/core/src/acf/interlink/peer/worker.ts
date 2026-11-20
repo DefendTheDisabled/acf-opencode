@@ -151,11 +151,24 @@ export const make = (
         validity(service as ServiceID, context as ContextID),
         (taken) =>
           Effect.succeed(
-            "type" in taken ? undefined : { value: taken.value, contact: JSON.stringify(taken.registeredContact) },
+            "type" in taken
+              ? { busy: taken.failure }
+              : { value: taken.value, contact: JSON.stringify(taken.registeredContact) },
           ),
         (taken) => ("type" in taken ? Effect.void : Effect.sync(() => taken.release())),
       )
-      if (read === undefined) return "busy" as const
+      // ACF: CP-ocp-113 (local revision 8.4): a read that fails verification marks the scope unverified from its
+      // first such read; contention does not; the next read that is not busy clears it.
+      if ("busy" in read) {
+        const failure = read.busy
+        if (failure !== undefined)
+          peer.unverified.set(key, {
+            since: peer.unverified.get(key)?.since ?? (yield* now),
+            observation: failure.observation,
+          })
+        return "busy" as const
+      }
+      peer.unverified.delete(key)
       const value = read.value
       // ACF: CP-ocp-113 (R1-M1; slice 6): a changed endpoint or incarnation since the last read asks for a round.
       const seen = peer.contacts.get(key)

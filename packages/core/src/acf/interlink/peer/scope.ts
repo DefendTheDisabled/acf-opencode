@@ -181,6 +181,12 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   fatal: undefined as PeerSetupFailure | undefined,
   /** Per scope, the registered endpoint and incarnation its last read saw (R1-M1): a change asks for reconciliation. */
   contacts: new Map<string, string>(),
+  /**
+   * Per scope, since when its reads have failed verification, on the wall clock, with N's last safe observation
+   * (local revision 8.4): set by a busy read that carries a `failure`, kept across reads, cleared by the next read that
+   * is not busy. Plain contention, a busy read with no `failure`, neither sets nor clears it. N keeps no clock for it.
+   */
+  unverified: new Map<string, { readonly since: number; readonly observation: string }>(),
 })
 export type Peer = ReturnType<typeof make>
 
