@@ -8,6 +8,7 @@ import type {
   ClosedCause,
   FrozenItem,
   Hash,
+  InputFacts,
   InputKind,
   InputResult,
   Item,
@@ -35,6 +36,19 @@ export type Stamp = (ms: number) => Timestamp
 export interface Canonical {
   readonly bytes: (item: Item) => Uint8Array
   readonly digest: (bytes: Uint8Array) => Hash
+}
+
+/**
+ * What an item K writes at B needs beyond its row (slice 3): N's codec (`canonical`, `stamp`; N-01) and two of K's
+ * own reads that slice 4 builds, the holder session's first-hand attestation (K 6.1) and a session's facts for a
+ * stored result (K 3.2 step 10). Until all four are set, K's writers leave each duty in place (it is derived from
+ * durable facts, K 2.8.3): nothing is fabricated and nothing is lost.
+ */
+export interface Port {
+  readonly canonical: Canonical
+  readonly stamp: Stamp
+  readonly attest: (sessionID: SessionID) => Effect.Effect<SessionAttestation>
+  readonly describe: (sessionID: SessionID) => Effect.Effect<InputFacts>
 }
 
 /** The frozen item's canonical size bound, checked before any native effect or outbox write (CP-ocp-113 3.2). */
@@ -79,7 +93,12 @@ export const build = (
 export type Frozen = { readonly type: "frozen"; readonly frozen: FrozenItem; readonly size: number }
 export type TooLarge = { readonly type: "too-large"; readonly size: number; readonly limit: number }
 
-/** Freezes an item: its canonical size within the bound, then its digest. Over the bound nothing is frozen. */
+/**
+ * Freezes an item: its canonical size within the bound, then its digest. Over the bound nothing is frozen.
+ *
+ * TODO(CP-ocp-113, N-01): this measures the Item's bytes alone. N will expose a checked helper for the frozen
+ * item's total size and digest; the check stays K's, made through that helper, which replaces this body.
+ */
 export const freeze = (item: Item, canonical: Canonical): Frozen | TooLarge => {
   const bytes = canonical.bytes(item)
   if (bytes.byteLength > ITEM_LIMIT) return { type: "too-large", size: bytes.byteLength, limit: ITEM_LIMIT }

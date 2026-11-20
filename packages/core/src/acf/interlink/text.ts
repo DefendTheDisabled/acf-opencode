@@ -141,6 +141,15 @@ export const refusal = {
   unknownTask: (task: string) => `No Interlink task ${task} exists.`,
   cancelAlone: "Cancel is used alone: give only cancel, and optionally prompt as a reason.",
   callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
+  /** ACF: CP-ocp-113 (K 3.4 step 8, 3.5, 2.8.3 item 7): a return on a peer task that wrote nothing, and why. */
+  remoteReturn: (task: string, why: "ended" | "not-accepted" | "start-pending" | "earlier-close" | "busy") =>
+    ({
+      ended: `Your return of task ${task} cannot be delivered: the relationship with its caller's service ended. Nothing was sent.`,
+      "not-accepted": `Task ${task}'s start was not accepted here: its first prompt never reached this session before the task was closed. Nothing can be sent to its caller about that task; send a new message instead.`,
+      "start-pending": `Your return of task ${task} cannot be recorded yet: this session's start is still being recorded on this service. Return again in a moment.`,
+      "earlier-close": `Task ${task}'s earlier close is still being recorded on this service, so your return cannot be sent yet. Nothing was sent. Return again in a moment.`,
+      busy: `Your return of task ${task} cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Return again in a moment.`,
+    })[why],
   off: (sessionID: string) =>
     `Interlink is turned off in the project of ${sessionID}, so it cannot receive Interlink tasks or messages.`,
   projectOff: (project: string) => `Interlink is turned off in project ${project}, so no session can be started there.`,
@@ -231,6 +240,15 @@ export const notice = {
         ? `Task ${task} is closed: its recipient session now runs agent "${agent}", which cannot use Interlink, so it cannot return the task.`
         : `Task ${task} is closed: its recipient session now runs agent "${agent}" on ${model.providerID}/${model.id}, which cannot use Interlink, so it cannot return the task.`,
   withdrawn: (task: string) => `Task ${task} was withdrawn by the user before its recipient read it.`,
+  /**
+   * ACF: CP-ocp-113 (K 3.7, terminal-evidence rule): a close in an ended relationship, recorded and never sent. The
+   * peer's label comes through N's formatter in slice 4; until then its ServiceID.
+   */
+  reportEnded: (task: string, peer: string, at: number) =>
+    `${peer} was not told that task ${task} closed here: the relationship ended at ${localTime(at)}. Its task there closes when ${peer}'s own network records show that end.`,
+  /** ACF: CP-ocp-113 (K 3.8): a peer task closed because the relationship with its caller's service ended. */
+  relationshipEnded: (task: string) =>
+    `Task ${task} is closed: the relationship with its caller's service ended. No answer is needed.`,
   /**
    * A recipient's turn ended in failure (ISC 517): one notice to each sender with open tasks there, or messages that
    * turn read or left waiting. Tasks stay open.

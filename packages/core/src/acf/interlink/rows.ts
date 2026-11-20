@@ -25,6 +25,7 @@ import {
   type Notified,
 } from "./contract.js"
 import type { InterlinkBase } from "./base.js"
+import { InterlinkPeerInputs } from "./peer/inputs.js"
 import { InterlinkPeerScope } from "./peer/scope.js"
 
 // ACF: CP-ocp-113 (K 2.8.3). The marker's `SET` terms: a peer row (with `peer_service`) owing nothing yet is marked as
@@ -193,6 +194,32 @@ export const make = (base: InterlinkBase.Part) =>
             if (found.type !== "absent") yield* settle(id, found)
             return yield* row(id)
           }
+          // ACF: CP-ocp-113 (C23, K 2.8.5): a peer input's admission guard, here in the gate, in native's order. Below
+          // `classified` it waits. Its own entry already stored means the admission began, and native's path below
+          // finishes it (no second enqueue, native's wake rule); another entry under its ID is native's conflict; with
+          // none, the guard decides.
+          if (InterlinkPeerScope.peerInput(current)) {
+            if (!InterlinkPeerScope.classified(base.peer.readiness)) return current
+            const own = yield* InterlinkPeerInputs.ownInput(db, inbox, presence, recipient, current, {
+              type: "synthetic",
+              delivery: marker === undefined ? payload.delivery : "steer",
+            })
+            if (own.type === "conflict") {
+              yield* undeliverable(id, "conflicting input")
+              return yield* row(id)
+            }
+            if (own.type === "none") {
+              const verdict = yield* InterlinkPeerInputs.admission(db, base.peer, base.settings.peer.sampleAgeMs, {
+                id,
+                kind: current.kind === "task" ? "task" : "message",
+              })
+              if (verdict === "wait") return current
+              if (verdict === "withdraw") {
+                yield* InterlinkPeerInputs.withdrawEnded(db, id)
+                return yield* row(id)
+              }
+            }
+          }
           const admitted = yield* inbox
             .admit({
               id,
@@ -216,6 +243,8 @@ export const make = (base: InterlinkBase.Part) =>
             yield* undeliverable(id, "conflicting input")
             return yield* row(id)
           }
+          // ACF: CP-ocp-113 (C27): a test cut between the enqueue and Interlink's settle; nothing in production.
+          yield* InterlinkPeerScope.cut(base.peer, "il.admit.after-enqueue")
           const after = yield* presence(recipient, id)
           if (after.type !== "absent") yield* settle(id, after)
           // The wake rule (§2.5): taken in the admission's own section, never deferred. A passive notice never wakes.

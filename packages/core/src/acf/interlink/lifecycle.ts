@@ -24,6 +24,7 @@ import type { InterlinkRows } from "./rows.js"
 import type { InterlinkReads } from "./reads.js"
 import type { InterlinkSend } from "./send.js"
 import type { InterlinkGates } from "./gates.js"
+import { InterlinkPeerInputs } from "./peer/inputs.js"
 import { InterlinkPeerScope } from "./peer/scope.js"
 import { InterlinkPeerTables } from "./peer/tables.js"
 
@@ -64,7 +65,7 @@ export const make = (
     const ruledModel = readPart.ruledModel
     const finishCancel = sendPart.finishCancel
     const unfinishedCancel = sendPart.unfinishedCancel
-    const withdrawIn = sendPart.withdrawIn
+    const cancelEntry = sendPart.cancelEntry
     const finishFirst = sendPart.finishFirst
     const limits = gatePart.limits
     // ---- §2.7 reply tool withdrawn -----------------------------------------------------------------------------
@@ -197,6 +198,19 @@ export const make = (
             .pipe(Effect.orDie)
           for (const current of admitted) {
             if ((yield* presence(sessionID, current.id)).type !== "absent") continue
+            // ACF: CP-ocp-113 (C23, K 2.8.5): the undo site, for a peer input absent after a revert: wait, withdraw
+            // ('relationship ended'), or let native re-admit it.
+            if (InterlinkPeerScope.peerInput(current)) {
+              const verdict = yield* InterlinkPeerInputs.admission(db, base.peer, settings.peer.sampleAgeMs, {
+                id: current.id,
+                kind: current.kind === "task" ? "task" : "message",
+              })
+              if (verdict === "wait") continue
+              if (verdict === "withdraw") {
+                yield* InterlinkPeerInputs.withdrawEnded(db, current.id)
+                continue
+              }
+            }
             const payload = current.payload
             if (payload === null) {
               yield* undeliverable(current.id, "no stored input")
@@ -353,12 +367,16 @@ export const make = (
         .where(and(eq(Table.sender_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
         .all()
         .pipe(Effect.orDie)
-      const withdrawn = yield* Effect.forEach(sent, (item) =>
-        Effect.uninterruptible(
-          withdrawIn(item.id, { reason: "caller deleted" }, InterlinkText.notice.callerDeleted(item.id)),
-        ).pipe(Effect.map((result) => result.decided)),
+      yield* admitAll(decided)
+      // ACF: CP-ocp-113 (C10, narrowed): each through the shared cancel entry, which admits what it decided, then
+      // finishes a first task whose cancel was already owed (a cancel that closed it before this select) when no
+      // finisher runs. A close this deletion wins itself is unchanged.
+      yield* Effect.forEach(
+        sent,
+        (item) =>
+          cancelEntry(item.id, { reason: "caller deleted" }, InterlinkText.notice.callerDeleted(item.id), false),
+        { discard: true },
       )
-      yield* admitAll([...decided, ...withdrawn])
     })
 
     // ---- §2.8 withdrawal by the user ---------------------------------------------------------------------------
@@ -391,7 +409,18 @@ export const make = (
                   text: InterlinkText.notice.withdrawn(id),
                   passive: false,
                 })
-          yield* discharge(id, "withdrawal")
+          // ACF: CP-ocp-113 (K 2.8.3 item 5, C22): from `stored`, a peer row's withdrawal debt becomes its report duty
+          // in this transaction, which signals K after its commit. Below `stored` it is discharged as before; the
+          // duty is derived from the row's facts (`reportDue`), so the backstop still finds it.
+          if (InterlinkPeerScope.peerInput(current) && InterlinkPeerScope.stored(base.peer.readiness)) {
+            yield* db
+              .update(Table)
+              .set({ owed: { type: "report" } })
+              .where(and(eq(Table.id, id), sql`json_extract(${Table.owed}, '$.type') = 'withdrawal'`))
+              .run()
+              .pipe(Effect.orDie)
+            yield* InterlinkPeerScope.mark
+          } else yield* discharge(id, "withdrawal")
           return told
         }),
       )
@@ -480,6 +509,20 @@ export const make = (
         decided.push({ recipient: sender, id })
       }
       yield* admitAll(decided)
+      // ACF: CP-ocp-113 (K 3.7): remote senders, after native's loop, in K's own transactions under K's own catch.
+      const remote = items.filter((item) => item.sender === null)
+      if (remote.length > 0)
+        yield* sendPart.outbox
+          .failureNotices(sessionID, { seq: failure.seq, error }, remote)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("Interlink failure notices to remote senders were not written").pipe(
+                    Effect.annotateLogs({ sessionID, cause: Cause.pretty(cause) }),
+                  ),
+            ),
+          )
     })
 
     const captureStop: Interface["captureStop"] = Effect.fn("AcfInterlink.captureStop")(function* (sessionID) {

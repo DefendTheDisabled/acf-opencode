@@ -16,7 +16,14 @@ import { Tool } from "../../tool.js"
 import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./tables.js"
-import type { EnrollmentFact, PeerSetupFailure } from "./network/contract.js"
+import type {
+  Busy,
+  ContextID,
+  EnrollmentFact,
+  PeerSetupFailure,
+  ServiceID,
+  ValidatedSnapshot,
+} from "./network/contract.js"
 import type { Readiness } from "./peer/scope.js"
 
 export type ID = SessionMessage.ID
@@ -138,6 +145,11 @@ export interface KTestControls {
  */
 export interface NetworkInput {
   readonly fact: EnrollmentFact
+  /**
+   * N's `validity(service, context)` (N 16.2): a validated snapshot held until K's transaction exits, or `busy`. Only
+   * `peerTx` calls it (K 2.8.7). Absent, no fresh preparation of a peer row is authorized: it waits (slice 3).
+   */
+  readonly validity?: (service: ServiceID, context: ContextID) => Effect.Effect<ValidatedSnapshot | Busy>
 }
 
 /** ACF: CP-ocp-113 (2.8.0, 2.11). K's state in memory, for the own view and `peers`; nothing about it is stored. */

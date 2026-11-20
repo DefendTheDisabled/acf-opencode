@@ -6,6 +6,7 @@ import type { Database } from "../../../database/database.js"
 import type { InterlinkSql } from "../tables.js"
 import type { Busy, EnrollmentFact, PeerSetupFailure, ValidatedSnapshot } from "../network/contract.js"
 import type { KCut, KTestControls, NetworkInput } from "../contract.js"
+import type { Port } from "./items.js"
 import { InterlinkPeerTables } from "./tables.js"
 
 // ACF: CP-ocp-113 (K 2.8.0, 2.8.3, 2.8.5, 2.8.7, 2.8.8; slice 1). K's per-service readiness and its transition table,
@@ -94,8 +95,46 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   failed: undefined as { step: string; cause: string; since: number } | undefined,
   /** K's boot branch, while it runs: peer resume waits for it (slice 6). */
   branch: undefined as Fiber.Fiber<void> | undefined,
+  /** N's validity read, when N supplies one (contract.ts `NetworkInput`). */
+  validity: input?.network?.validity,
+  /**
+   * Per scope (`scopeKey`), its last successful validity read: the lifetime it was of and when, on the monotonic
+   * clock (K 2.8.0, V6-M1). A scope with no entry is unverified this boot. The prepass, the reread, the minute
+   * check and a decision's own snapshot write it (slice 6); a busy read removes it.
+   */
+  samples: new Map<string, Sample>(),
+  /** Scopes a guard found without a fresh sample: the worker rereads and re-drives them (K 2.8.0; slice 5). */
+  rereads: new Set<string>(),
+  /** What K's item writers need from N's codec and slice 4 (`items.ts` `Port`); unset, they leave duties in place. */
+  items: undefined as Port | undefined,
 })
 export type Peer = ReturnType<typeof make>
+
+export interface Sample {
+  /** The scope's epoch the read was of. */
+  readonly epoch: number
+  /** Monotonic milliseconds (`monotonic`). */
+  readonly at: number
+}
+
+/** A scope's key in K's in-memory maps. */
+export const scopeKey = (peerService: string, context: string) => `${peerService}\u0000${context}`
+
+/** The monotonic clock samples are kept on (K 2.8.0, V6-M1): never the wall clock, which can step. */
+export const monotonic = Effect.sync(() => performance.now())
+
+/** Records a successful validity read of a scope's current lifetime (K 2.8.0). */
+export const sampled = (peer: Peer, key: string, epoch: number) =>
+  Effect.map(monotonic, (at) => {
+    peer.samples.set(key, { epoch, at })
+  })
+
+/** Asks the worker to reread a scope and re-drive what waits on it, and signals it (K 2.8.0, V6-M1). */
+export const reread = (peer: Peer, key: string) =>
+  Effect.sync(() => {
+    peer.rereads.add(key)
+    peer.latch.bump()
+  })
 
 /** A named cut (CP-ocp-113 2.21): a call into the test's controls when present, nothing otherwise. */
 export const cut = (peer: Peer, name: KCut) => peer.test?.cut?.(name) ?? Effect.void
